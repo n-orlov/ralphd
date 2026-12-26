@@ -203,6 +203,26 @@ marker, for one) settles nothing: the petition stays outstanding:
 The run never grants itself a severity, a curability, or a petition outcome
 — only review adjudicates.
 
+## Replacement criteria for a task
+
+When review CONFIRMS a petition of type `contradictory-clauses` or
+`self-referential` that is about a task's own criteria, one clause of them
+included, it writes `task_id` (that task's id) and `replacement_criteria` (the
+full new text of the task's `successCriteria`) on that entry. The engine
+rewrites the task's criteria, resets its validation attempts and records
+`task.criteria_amended`.
+
+If such an entry comes without the replacement and the task can still be worked
+on (its status is not terminal), the engine asks the judge **once** more before
+the verdict settles, in the final review and in one in the middle of a run. A
+petition is about a task's criteria when its obligation opens with `task <id>:`,
+or names no task and holds the task's whole criteria or quotes at least 24
+characters of them. No question is asked for an `environmental`, `temporal` or
+`external` petition, for one about a PRD requirement, or for a task with a
+terminal status. The question is advice: the judge may answer that no
+replacement is needed, and a missing or unusable answer leaves the first
+verdict as it was. It is never a failed contract, a retry or a hold.
+
 ## Verify's own awareness of an open filing (task 014, requirement E.7, #212)
 
 **Decision: decline.** E.7 asks whether `verify` should itself be made aware

@@ -2726,6 +2726,30 @@ being omitted entirely. `"adjudicated"` is illegal everywhere else: an
 ordinary run-ending review that answers it is a contract
 violation like any other malformed `verdict`.
 
+**The replacement criteria, and the one further question (PRD v0.45 E.1).**
+When the judge CONFIRMS a petition of type `contradictory-clauses` or
+`self-referential` that is about a task's own criteria, one clause of them
+included, it writes `task_id` and `replacement_criteria` (the full new text) on
+that entry; `prompts/review.md` says so under "Criteria amendment authority"
+and in the verdict description, and the mid-run episode's instruction says the
+same. A CONFIRMED entry without a replacement is asked about **once** more,
+before the verdict settles, when its filed petition has one of those two types
+and is about the own criteria of a task whose status is not in
+`TASK_TERMINAL_STATUSES` (`petitions.replacement_criteria_questions`): the
+obligation opens by naming the task (`task <id>:`), or it names none and holds
+the task's whole criteria or quotes at least 24 characters of them. This holds
+for every review that settles adjudications, the final review and the ones in
+the middle of a run alike. One question covers every such entry of the verdict.
+It is a text-only side call on the review hat's model
+(`LoopSupervisor._ask_for_replacement_criteria`; no tools, no iteration slot,
+usage in `usage.byPhase["review"]` and held to the spend caps, bounded by
+`brief_timeout_s`, transcript `artifacts/replacement-question/NNNN.jsonl`), and
+it is advice, not a contract check: the judge may answer that no replacement is
+needed. A usable answer is written into the verdict's own entry and applied by
+its settlement, once. An answer that is missing or unusable leaves the first
+verdict as it was, and that one settles: no contract violation, no re-ask and
+no hold.
+
 `COMPLETE` is matched in `engine/runner.py` (`IterationResult.saw_complete`) as
 before, but see the diagnostic-only demotion just above: the retired `VERIFIED`
 sentinel is still matched too (`saw_verified`), for the same "mentioned but

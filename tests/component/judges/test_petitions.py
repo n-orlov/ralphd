@@ -378,9 +378,10 @@ def test_episode_answering_adjudicated_settles_with_no_agent_fault(tmp_path):
 
     asyncio.run(sup._step_worker())
 
-    # exactly one "review" call -- the episode settled on its first
-    # attempt, never re-asked.
-    assert agent.calls.get("review") == 1
+    # the episode settled on its first attempt, never re-asked: the second
+    # "review" call is the one question of PRD v0.45 E.1, asked because the
+    # obligation names task 1 and the ruling carries no replacement.
+    assert agent.calls.get("review") == 2
     assert agent.calls.get("verify") == 1
 
     events = [json.loads(x) for x in

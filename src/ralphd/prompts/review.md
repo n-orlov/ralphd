@@ -293,24 +293,21 @@ one of those obligations is.
 
 ### Criteria amendment authority
 
-When you adjudicate a petition CONFIRMED and its `Type` is `contradictory-
-clauses` or `self-referential` AND its obligation is the affected task's OWN
-`successCriteria` text (not a PRD requirement letter, not a Definition-of-
-done item, not another task's criteria) -- you, and only you, MAY re-scope
-that one task by adding two fields to that entry: `task_id` (the exact id of
-the task whose criteria this is) and `replacement_criteria` (the full
-replacement text for that task's `successCriteria`, written so the task is
-actually achievable). The engine applies your amendment itself: it rewrites
-the task's `successCriteria`, recomputes its fingerprint and resets its
-validation-attempt counter, and records a `task.criteria_amended` event
+When you CONFIRM a petition of type `contradictory-clauses` or
+`self-referential` that is about a task's own criteria, one clause of them
+included, write `task_id` (that task's id) and `replacement_criteria` (the full
+new text of its `successCriteria`) on that entry. Write the text so that the
+task is actually achievable. The engine applies your amendment itself: it
+rewrites the task's `successCriteria`, recomputes its fingerprint and resets
+its validation-attempt counter, and records a `task.criteria_amended` event
 carrying the old text, the new text and this adjudication. This authority is
-narrow and yours alone: you cannot amend the PRD, a Definition-of-done item,
+narrow and yours alone (you, and only you, MAY re-scope a task this way):
+you cannot amend the PRD, a Definition-of-done item,
 any OTHER task's criteria, or anything under `/config` -- only the ONE task
 the CONFIRMED petition's obligation is genuinely about, and only for these
 two petition types. A CONFIRMED petition about a PRD obligation (not a task's
 own criteria) is never amended -- it converts to a disclosed residual,
-with no text rewritten anywhere. Omit both fields on any
-CONFIRMED entry you are not re-scoping (the overwhelming common case).
+with no text rewritten anywhere. Write neither field on any other entry.
 
 ### Settling a petitioned task
 
@@ -573,16 +570,18 @@ exactly one JSON object:
   `"petition_adjudications": [{"obligation": "<as named there>", "adjudication":
   "CONFIRMED"|"REFUTED", "remedy": "<required when REFUTED, otherwise omit>",
   "remedy_type": "form"|"substance" (<REFUTED only, default substance>),
-  "task_id": "<only when re-scoping that ONE task's own criteria, see below>",
-  "replacement_criteria": "<only alongside task_id above>",
+  "task_id": "<CONFIRMED petition about a task's own criteria, see below>",
+  "replacement_criteria": "<alongside task_id above>",
   "replacement_task_id": "<only when a CONFIRMED entry settles a petitioned
   task and its dependents also need a different task, see below>"}]`
   to whichever verdict object above you report, one entry per open petition --
   every open petition gets an adjudication regardless of whether your overall
-  verdict is `verified` or `rejected`. `task_id`/`replacement_criteria` are
-  described under "Criteria amendment authority" above -- add them only on a
-  CONFIRMED, `contradictory-clauses`/`self-referential` entry whose obligation
-  is that task's own `successCriteria`; omit both on every other entry.
+  verdict is `verified` or `rejected`. When you CONFIRM a petition of type
+  `contradictory-clauses` or `self-referential` that is about a task's own
+  criteria, one clause of them included, write `task_id` (that task's id) and
+  `replacement_criteria` (the full new text of its `successCriteria`) on that
+  entry (see "Criteria amendment authority" above); write neither field on any
+  other entry.
   `replacement_task_id` is described under "Settling a petitioned task" above
   -- add it only on a CONFIRMED entry that settles a `petitioned` task whose
   dependents should also wait on a different task; omit it on every other

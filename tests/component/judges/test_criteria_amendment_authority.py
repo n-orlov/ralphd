@@ -70,6 +70,7 @@ from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json
 from tests.conftest import make_supervisor
+from tests.event_wait import scaled
 
 
 def _ok(text: str) -> IterationResult:
@@ -434,3 +435,69 @@ def test_the_applied_amendment_and_its_adjudication_are_recorded_and_citable(
     raw_lines = [l for l in events_path.read_text().splitlines()
                 if '"task.criteria_amended"' in l]
     assert len(raw_lines) == 1
+
+
+# ---------------------------------------------------------------------------
+# PRD v0.45 E.1: the built prompts hold the rule for the replacement text --
+# in "Criteria amendment authority", in the verdict description and, in the
+# middle of a run, in the episode's own instruction.
+# ---------------------------------------------------------------------------
+
+_REPLACEMENT_RULE = (
+    "When you CONFIRM a petition of type `contradictory-clauses` or "
+    "`self-referential` that is about a task's own criteria, one clause of "
+    "them included, write `task_id` (that task's id) and "
+    "`replacement_criteria` (the full new text of its `successCriteria`) on "
+    "that entry")
+
+
+def _built_review_prompt(tmp_path, *, midrun: bool) -> str:
+    root = tmp_path / "run"
+    root.mkdir(parents=True)
+    sup = _supervisor(root, "replacement-rule-prompt")
+    sup._approach = 1
+    text = "a criterion that can only be met after it has been met"
+    atomic_write_json(sup.run.tasks_file, {"version": 1, "tasks": [
+        {"id": "1", "title": "subject task", "status": "awaiting-validation",
+         "successCriteria": text, "validationAttempts": 1,
+         "dependsOn": [], "tier": "normal",
+         "criteriaFingerprint": LoopSupervisor._criteria_fingerprint(text)},
+    ]})
+    _make_petitions_file(root, text, "self-referential")
+    prompts: list[str] = []
+
+    async def _review(prompt, transcript, **kw):
+        prompts.append(prompt)
+        return _ok(json.dumps({"verdict": "rejected", "reason": "not met"}))
+
+    sup.runner.run = _review  # type: ignore[method-assign]
+    step = (sup._maybe_run_midrun_adjudication_episode if midrun
+            else sup._step_review)
+
+    async def _bounded():
+        return await asyncio.wait_for(step(), scaled(10.0))
+
+    asyncio.run(_bounded())
+    return " ".join(prompts[0].split())
+
+
+def _section(prompt: str, start: str, end: str) -> str:
+    return prompt[prompt.index(start):prompt.index(end, prompt.index(start))]
+
+
+@pytest.mark.parametrize("midrun", [False, True], ids=["final", "midrun"])
+def test_the_built_review_prompt_holds_the_replacement_rule(tmp_path, midrun):
+    prompt = _built_review_prompt(tmp_path, midrun=midrun)
+
+    authority = _section(prompt, "### Criteria amendment authority",
+                         "### Settling a petitioned task")
+    assert _REPLACEMENT_RULE in authority
+    assert "common case" not in authority
+    verdict = _section(prompt, "one entry per open petition",
+                       "**Mid-run adjudication episodes.**")
+    assert _REPLACEMENT_RULE in verdict
+    if midrun:
+        episode = prompt[prompt.index(
+            "## Mid-run petition adjudication episode"):]
+        assert _REPLACEMENT_RULE in episode
+        assert "you MAY confirm it and re-scope" not in episode

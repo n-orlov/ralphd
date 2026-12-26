@@ -129,8 +129,10 @@ this section adds a path, it narrows none.
 
 A CONFIRMED adjudication — mid-run or approach-end — whose petition names a
 task's own `successCriteria` (never the PRD, never a Definition-of-done
-item, never another task, and never anything under `/config`) may carry a
-replacement criteria text for that **one** task, authored by the
+item, never another task, and never anything under `/config`) carries a
+replacement criteria text for that **one** task (the engine asks the judge
+once more when a `contradictory-clauses` or `self-referential` ruling comes
+without it, `docs/petition-format.md`), authored by the
 adjudicating judge and by no one else: not the worker who filed the
 petition, not the planner who wrote the original text, not the run acting
 on its own initiative. Applying it is recorded, never silent: a

@@ -17158,6 +17158,90 @@ class LoopSupervisor:
                 findings_list=findings_list)
         return verified, payload, contract_errors
 
+    async def _settle_review_verdict(
+        self, result: IterationResult, mid_run: bool = False,
+    ) -> tuple:
+        """Settle a review reply (`_review_verdict`), after the one further
+        question of PRD v0.45 E.1 where it is owed. Every review call site
+        settles through here."""
+        result = await self._ask_for_replacement_criteria(result)
+        return self._review_verdict(result, mid_run=mid_run)
+
+    async def _ask_for_replacement_criteria(
+        self, result: IterationResult,
+    ) -> IterationResult:
+        """PRD v0.45 E.1: when the reply CONFIRMS a petition about a task's
+        own criteria and writes no replacement
+        (`petitions.replacement_criteria_questions`), ask the judge for it
+        once, before the reply settles. A usable answer is written into the
+        reply's own entry, so it is applied by the settlement and nowhere
+        else; a missing or unusable one returns `result` as it came.
+
+        The question is advice: an uncharged, text-only side call with no
+        contract, no re-ask and no hold. A spend cap that refuses or cuts it
+        leaves the answer missing, and takes effect at the next dispatch."""
+        if result is None:
+            return result
+        try:
+            parsed = json.loads(last_nonblank_line(result.final_text))
+        except (json.JSONDecodeError, TypeError, RecursionError):
+            return result
+        if not isinstance(parsed, dict):
+            return result
+        entries = parsed.get("petition_adjudications")
+        # Nothing below (the petition read emits events) runs for a reply
+        # that confirms nothing without a replacement.
+        if not isinstance(entries, list) or not any(
+                isinstance(e, dict) and e.get("adjudication") == "CONFIRMED"
+                and not str(e.get("replacement_criteria") or "").strip()
+                for e in entries):
+            return result
+        if time.monotonic() >= self.deadline or self._abort_reason is not None:
+            return result
+        contract_text = self._contract_text()
+        tasks = self.run.read_tasks().get("tasks") or []
+        questions = petitions.replacement_criteria_questions(
+            entries,
+            petitions.open_unconfirmed_petitions(
+                self.workspace, self.run, contract_text=contract_text,
+                tasks=tasks),
+            tasks)
+        if not questions:
+            return result
+        prompt = petitions.replacement_question_prompt(
+            questions,
+            (result.final_text or "")[-CONTRACT_REASK_FINAL_TEXT_MAX_CHARS:],
+            contract_text)
+        call_dir = self.run.artifacts_dir / "replacement-question"
+        call_dir.mkdir(parents=True, exist_ok=True)
+        number = 1
+        while (call_dir / f"{number:04d}.jsonl").exists():
+            number += 1
+        scratch = call_dir / f"{number:04d}.cwd"
+        scratch.mkdir(exist_ok=True)
+        timeout = self.cfg.brief_timeout_s
+        try:
+            text, _usage = await self._run_side_call(
+                "review", "review", prompt, call_dir / f"{number:04d}.jsonl",
+                usage_phase="review", timeout_s=timeout,
+                runner_kw={"cwd": scratch, "no_tools": True,
+                           "startup_timeout_s": min(
+                               self.cfg.infra_startup_timeout_s, timeout)})
+        except _SpendCapSpent:
+            return result
+        except Exception:
+            log.warning("the question for replacement criteria failed",
+                           exc_info=True)
+            return result
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
+        answers = petitions.replacement_answers(text, questions)
+        if not answers:
+            return result
+        for index, answer in answers.items():
+            entries[index] = {**entries[index], **answer}
+        return dataclasses.replace(result, final_text=json.dumps(parsed))
+
     async def _review_contract_ladder(
         self, result: IterationResult | None, mid_run: bool = False, *,
         petition_only: bool | None = None,
@@ -19033,7 +19117,8 @@ class LoopSupervisor:
             result = await self._run_review_iteration(approach)
         if result is None:
             return self._review_unjudged_at_budget_end(approach)
-        verified, payload, contract_errors = self._review_verdict(result)
+        verified, payload, contract_errors = (
+            await self._settle_review_verdict(result))
         if not self._review_contract_unrepaired and not self._review_findings_unusable:
             # A usable verdict ends the judge-fault episode (v0.36 F.3).
             self._reset_judge_fault_episode()
@@ -19404,7 +19489,7 @@ class LoopSupervisor:
                         self.run.update_status(gateRejectionEnding=None)
                         continue
                     verified, payload, contract_errors = (
-                        self._review_verdict(result))
+                        await self._settle_review_verdict(result))
                     fault = ("review_contract_unrepaired"
                              if self._review_contract_unrepaired
                              else "review_findings_unusable"
@@ -26420,7 +26505,7 @@ class LoopSupervisor:
                 return True
             result = await self._review_contract_ladder(
                 result, mid_run=True, petition_only=True)
-            self._review_verdict(result, mid_run=True)
+            await self._settle_review_verdict(result, mid_run=True)
             return True
         finally:
             self._release_review_channel()
@@ -26482,16 +26567,11 @@ class LoopSupervisor:
             "end state that will be true once it is done), and classify a "
             "remedy that changes no deliverable as `form` instead. "
             + petitions.REMEDY_SHAPE_RULE + "\n"
-            "\nTask 006 (requirement B.1, #114): if a petition's `Type` is "
-            "`contradictory-clauses` or `self-referential` AND its "
-            "obligation IS the affected task's own `successCriteria` text "
-            "(never a PRD requirement, a Definition-of-done item, or "
-            "another task's criteria), you MAY confirm it and re-scope "
-            "that ONE task by adding `task_id` (that task's id) and "
-            "`replacement_criteria` (the full, achievable replacement "
-            "text) to that entry -- the engine applies the rewrite, the "
-            "fingerprint recompute and the validation-attempt reset "
-            "itself. Omit both fields on every other entry.\n",
+            "\n" + petitions.REPLACEMENT_CRITERIA_RULE + " The engine "
+            "applies the rewrite, the fingerprint recompute and the "
+            "validation-attempt reset itself. A PRD requirement, a "
+            "Definition-of-done item and another task's criteria are not "
+            "that: write neither field on any other entry.\n",
         ]
         for p in open_petitions:
             lines.append(
@@ -26705,7 +26785,7 @@ class LoopSupervisor:
         # cures are built from its accepted record like any other review's.
         result = await self._review_contract_ladder(
             result, mid_run=True, petition_only=False)
-        self._review_verdict(result, mid_run=True)
+        await self._settle_review_verdict(result, mid_run=True)
         findings_list = self._review_findings(mid_run=True, accepted=True) or []
         blocking = [f for f in findings_list if f.get("severity") == "blocking"]
         if not blocking:

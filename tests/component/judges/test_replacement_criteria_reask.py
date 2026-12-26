@@ -1,0 +1,284 @@
+"""PRD v0.45 E.1: a judge that CONFIRMS a petition about a task's own criteria
+and writes no replacement is asked for it once more, before the verdict
+settles. The question is advice: a missing or unusable answer leaves the first
+verdict as it was.
+
+Every test drives a real `LoopSupervisor` with a scripted judge through both
+kinds of review: the final review (`_step_review`) and the episode in the
+middle of a run (`_maybe_run_midrun_adjudication_episode`).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+
+import pytest
+
+from ralphd.engine import petitions
+from ralphd.engine.loop import LoopSupervisor, _SpendCapSpent
+from ralphd.engine.runner import IterationResult
+from ralphd.engine.state import TASK_TERMINAL_STATUSES, atomic_write_json
+from tests.conftest import make_supervisor
+from tests.event_wait import scaled
+
+KINDS = ("final", "midrun")
+AMENDABLE = petitions.CRITERIA_AMENDMENT_TYPES
+CLAUSE = "the report must quote its own not-yet-written commit id"
+CRITERIA = f"The report is written, and {CLAUSE}."
+NEW_CRITERIA = "The report is written and names the commit it was built from."
+QUESTION = "One question before your ruling settles."
+
+
+def _ok(text: str) -> IterationResult:
+    r = IterationResult(exit_code=0)
+    r.final_text = text
+    r.duration_s = 1.0
+    r.usage = {"input": 1, "output": 1, "totalTokens": 2}
+    return r
+
+
+def _answer(*items: dict) -> str:
+    return json.dumps({"replacements": list(items)})
+
+
+USABLE = _answer({"task_id": "1", "replacement_criteria": NEW_CRITERIA})
+
+
+class _Judge:
+    """The scripted judge: one ruling, then `answer` to the question."""
+
+    def __init__(self, entries: list[dict], answer=USABLE):
+        self.ruling = _ok("my ruling\n" + json.dumps(
+            {"verdict": "rejected", "reason": "not met",
+             "petition_adjudications": entries}))
+        self.answer = answer
+        self.prompts: list[str] = []
+        self.kwargs: list[dict] = []
+        self.running = False
+
+    def interrupt(self) -> bool:
+        return self.running
+
+    @property
+    def questions(self) -> list[str]:
+        return [p for p in self.prompts if QUESTION in p]
+
+    async def run(self, prompt, transcript, **kw) -> IterationResult:
+        self.prompts.append(prompt)
+        self.kwargs.append(kw)
+        if QUESTION in prompt:
+            if isinstance(self.answer, BaseException):
+                raise self.answer
+            if isinstance(self.answer, IterationResult):
+                return self.answer
+            return _ok(self.answer)
+        return self.ruling
+
+
+def _setup(tmp_path: Path, judge: _Judge, obligation: str = CRITERIA,
+           ptype: str = "self-referential",
+           status: str = "awaiting-validation",
+           criteria: str = CRITERIA) -> LoopSupervisor:
+    root = tmp_path / "run"
+    root.mkdir(parents=True)
+    sup = make_supervisor(
+        root, run_id="replacement-criteria", cfg_defaults=False,
+        status={"state": "running"},
+        prd="# PRD\n\n## A.1 The report\n\nWrite the report.\n",
+        iterations=10, max_approaches=3, vigilant=True, on_complete="exit",
+        infra_retry_backoff_s=[0.0], infra_retry_backoff_max_s=0.0,
+        infra_outage_budget_s=1000.0, dead_end_resolutions=0,
+        operator_input_needed_pause=False,
+        model_overrides={"worker": "prov/worker-model-x",
+                         "review": "prov/review-model-y"})
+    sup._approach = 1
+    atomic_write_json(sup.run.tasks_file, {"version": 1, "tasks": [
+        {"id": "1", "title": "write the report", "status": status,
+         "successCriteria": criteria, "validationAttempts": 2,
+         "dependsOn": [], "tier": "normal",
+         "criteriaFingerprint":
+             LoopSupervisor._criteria_fingerprint(criteria)}]})
+    reports = root / "artifacts" / "reports"
+    reports.mkdir(parents=True, exist_ok=True)
+    (reports / "v0.16-petitions.md").write_text(
+        "# petitions\n\n## Petition: one\n\n"
+        f"**Obligation**: {obligation}\n"
+        f"**Type**: {ptype}\n"
+        "**Evidence**: the clause cannot be met as written\n")
+    sup.runner = judge  # type: ignore[assignment]
+    return sup
+
+
+def _confirmed(obligation: str = CRITERIA, **fields) -> dict:
+    return {"obligation": obligation, "adjudication": "CONFIRMED", **fields}
+
+
+def _review(sup: LoopSupervisor, kind: str):
+    step = (sup._step_review if kind == "final"
+            else sup._maybe_run_midrun_adjudication_episode)
+
+    async def _bounded():
+        return await asyncio.wait_for(step(), scaled(10.0))
+
+    return asyncio.run(_bounded())
+
+
+def _events(sup: LoopSupervisor, *types: str) -> list[dict]:
+    lines = (sup.run.root / "events.jsonl").read_text().splitlines()
+    events = [json.loads(x) for x in lines if x.strip()]
+    return [e for e in events if not types or e.get("type") in types]
+
+
+def _task(sup: LoopSupervisor) -> dict:
+    return sup.run.read_tasks()["tasks"][0]
+
+
+def _assert_settled(sup: LoopSupervisor, obligation: str) -> None:
+    confirmed, tampered = petitions.confirmed_obligations(sup.run)
+    assert not tampered
+    assert petitions._normalize_obligation(obligation) in confirmed
+
+
+@pytest.mark.parametrize("obligation", [
+    CRITERIA, CLAUSE, f"task 1: {CLAUSE}",
+], ids=["whole-text", "clause", "clause-naming-the-task"])
+@pytest.mark.parametrize("ptype", AMENDABLE)
+@pytest.mark.parametrize("kind", KINDS)
+def test_one_question_and_its_answer_is_applied_once(
+        tmp_path, kind, ptype, obligation):
+    judge = _Judge([_confirmed(obligation)])
+    sup = _setup(tmp_path, judge, obligation=obligation, ptype=ptype)
+    asked_before_settling = []
+    settle = petitions.record_confirmed_adjudications
+
+    def _record(run, adjudications):
+        asked_before_settling.append(len(judge.questions))
+        settle(run, adjudications)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(petitions, "record_confirmed_adjudications", _record)
+        _review(sup, kind)
+
+    assert asked_before_settling == [1]
+    assert len(judge.questions) == 1
+    question = judge.questions[0]
+    for part in (petitions.REPLACEMENT_CRITERIA_RULE, obligation, CRITERIA,
+                 ptype, "Write the report."):
+        assert part in question
+    assert judge.kwargs[-1]["no_tools"] is True
+
+    assert _task(sup)["successCriteria"] == NEW_CRITERIA
+    assert _task(sup)["validationAttempts"] == 0
+    amended = _events(sup, "task.criteria_amended")
+    assert len(amended) == 1
+    assert amended[0]["taskId"] == "1"
+    assert amended[0]["newCriteria"] == NEW_CRITERIA
+    _assert_settled(sup, obligation)
+
+
+@pytest.mark.parametrize("status", ["pending", "in-progress"])
+def test_a_task_that_can_still_be_worked_on_is_asked_about(tmp_path, status):
+    judge = _Judge([_confirmed()])
+    sup = _setup(tmp_path, judge, status=status)
+
+    _review(sup, "midrun")
+
+    assert len(judge.questions) == 1
+    assert _task(sup)["successCriteria"] == NEW_CRITERIA
+
+
+def _assert_no_question(sup, judge, kind, obligation):
+    _review(sup, kind)
+    assert judge.prompts, "the review itself did not run"
+    assert judge.questions == []
+    _assert_settled(sup, obligation)
+
+
+@pytest.mark.parametrize("ptype", ["environmental", "temporal", "external"])
+@pytest.mark.parametrize("kind", KINDS)
+def test_no_question_for_a_claim_about_the_world(tmp_path, kind, ptype):
+    judge = _Judge([_confirmed()])
+    sup = _setup(tmp_path, judge, ptype=ptype)
+
+    _assert_no_question(sup, judge, kind, CRITERIA)
+
+
+@pytest.mark.parametrize("obligation", [
+    "requirement A.1: the report cannot be both short and complete",
+    "requirement A.1",
+])
+@pytest.mark.parametrize("kind", KINDS)
+def test_no_question_for_a_petition_about_a_requirement(
+        tmp_path, kind, obligation):
+    judge = _Judge([_confirmed(obligation)])
+    sup = _setup(tmp_path, judge, obligation=obligation,
+                 criteria="The report meets requirement A.1 in full.")
+
+    _assert_no_question(sup, judge, kind, obligation)
+
+
+@pytest.mark.parametrize("status", TASK_TERMINAL_STATUSES)
+@pytest.mark.parametrize("kind", KINDS)
+def test_no_question_for_a_task_with_a_terminal_status(tmp_path, kind, status):
+    judge = _Judge([_confirmed()])
+    sup = _setup(tmp_path, judge, status=status)
+
+    _assert_no_question(sup, judge, kind, CRITERIA)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_no_question_when_the_ruling_came_with_its_replacement(tmp_path, kind):
+    judge = _Judge([_confirmed(task_id="1",
+                               replacement_criteria=NEW_CRITERIA)])
+    sup = _setup(tmp_path, judge)
+
+    _assert_no_question(sup, judge, kind, CRITERIA)
+    assert _task(sup)["successCriteria"] == NEW_CRITERIA
+    assert len(_events(sup, "task.criteria_amended")) == 1
+
+
+def _failed_call() -> IterationResult:
+    r = _ok("")
+    r.exit_code = 1
+    r.error_message = "the endpoint refused the call"
+    return r
+
+
+NOT_AN_ANSWER = {
+    "missing": "",
+    "failed-call": _failed_call(),
+    "raised": RuntimeError("the runner broke"),
+    "cap-refused": _SpendCapSpent(
+        type("Cap", (), {"reason": "spend:review"})(), "exhausted", "review"),
+    "prose": "I would rather keep it.",
+    "not-an-object": "[1, 2]",
+    "another-task": _answer(
+        {"task_id": "2", "replacement_criteria": NEW_CRITERIA}),
+    "empty-text": _answer({"task_id": "1", "replacement_criteria": "  "}),
+    "none-needed": _answer(),
+}
+
+
+@pytest.mark.parametrize("answer", NOT_AN_ANSWER.values(),
+                         ids=NOT_AN_ANSWER.keys())
+@pytest.mark.parametrize("kind", KINDS)
+def test_without_a_usable_answer_the_first_verdict_settles(
+        tmp_path, kind, answer):
+    judge = _Judge([_confirmed()], answer=answer)
+    sup = _setup(tmp_path, judge)
+
+    outcome = _review(sup, kind)
+
+    assert len(judge.prompts) == 2  # the ruling and one question, no re-ask
+    assert _task(sup)["successCriteria"] == CRITERIA
+    assert _events(sup, "task.criteria_amended") == []
+    assert _events(sup, "contract.violation", "contract.agent_fault",
+                   "review.contract_fault") == []
+    status = sup.run.read_status()
+    assert status["state"] == "running"
+    assert not status.get("pauseReason")
+    _assert_settled(sup, CRITERIA)
+    if kind == "final":
+        assert outcome[0] == "advance"

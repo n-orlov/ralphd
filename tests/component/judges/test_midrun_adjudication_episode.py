@@ -156,8 +156,11 @@ def test_episode_runs_before_verify_on_the_review_hat_model_and_confirms_at_run_
     # before the "verify" call for the task that was awaiting-validation.
     assert "review" in agent.order and "verify" in agent.order
     assert agent.order.index("review") < agent.order.index("verify")
-    assert agent.calls.get("review") == 1
+    # The episode, then the one question of PRD v0.45 E.1: the obligation
+    # names task 1 and the ruling carries no replacement.
+    assert agent.calls.get("review") == 2
     assert agent.calls.get("verify") == 1
+    assert set(agent.model_calls["review"]) == {sup.cfg.model_for("review")}
 
     # 2. the review-hat's OWN model was used for the episode, never the
     # worker's -- proved against two genuinely different configured refs.

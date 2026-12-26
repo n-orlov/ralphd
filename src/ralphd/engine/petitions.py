@@ -3074,6 +3074,172 @@ def refuted_remedy_cure_findings(adjudications, open_petitions,
 # what a judge's `replacement_criteria` field says.
 CRITERIA_AMENDMENT_TYPES = ("contradictory-clauses", "self-referential")
 
+# PRD v0.45 E.1: the rule the judge is held to. `prompts/review.md` carries
+# the same words in "Criteria amendment authority" and in its verdict
+# description; the mid-run episode and the one further question say it from
+# here.
+REPLACEMENT_CRITERIA_RULE = (
+    "When you CONFIRM a petition of type `contradictory-clauses` or "
+    "`self-referential` that is about a task's own criteria, one clause of "
+    "them included, write `task_id` (that task's id) and "
+    "`replacement_criteria` (the full new text of its `successCriteria`) on "
+    "that entry.")
+
+
+def _obligation_is_about(obligation: str, task: dict,
+                         task_ids: set[str]) -> bool:
+    """Whether `obligation` is about `task`'s own `successCriteria`. One
+    that opens by naming a task (`_task_named_by`; `task_ids` are the plan's,
+    lower-cased, and a name with a digit in it counts as an id too) is about
+    that task and no other, whatever its text contains. One that names none
+    is matched by its text: the criteria or a part of them, or more than
+    them, under `_normalize_obligation`."""
+    current = task.get("successCriteria")
+    if not isinstance(current, str) or not current.strip():
+        return False
+    norm_obligation = _normalize_obligation(obligation)
+    named = _task_named_by(norm_obligation)
+    if named is not None and (named in task_ids
+                              or any(c.isdigit() for c in named)):
+        return named == str(task.get("id")).lower()
+    norm_current = _normalize_obligation(current)
+    return (norm_current in norm_obligation
+            or norm_obligation in norm_current)
+
+
+def replacement_criteria_questions(adjudications, open_petitions,
+                                   tasks: list[dict]) -> list[dict]:
+    """PRD v0.45 E.1: the CONFIRMED entries of `adjudications` the judge is
+    asked about once more -- those without `replacement_criteria` whose FILED
+    petition (`open_petitions`, matched as `criteria_amendment_candidates`
+    matches it) is of a `CRITERIA_AMENDMENT_TYPES` type and is about the own
+    criteria of a task that can still be worked on (its status is not in
+    `state.TASK_TERMINAL_STATUSES`). An obligation that names no task is
+    about one only when it holds that task's whole criteria, or quotes at
+    least `_MIN_CRITERION_CLAUSE_ANCHOR` characters of them: a bare
+    requirement reference that some criteria mention is not a clause of
+    theirs.
+
+    One dict per such entry: `{"index": <position in `adjudications`>,
+    "petition": <the filed petition>, "tasks": <the tasks it is about>}`."""
+    from ralphd.engine.state import task_is_terminal
+
+    if not isinstance(adjudications, list):
+        return []
+    filed: dict[str, dict] = {}
+    for p in open_petitions or []:
+        if isinstance(p, dict) and isinstance(p.get("obligation"), str):
+            filed.setdefault(_normalize_obligation(p["obligation"]), p)
+    tasks = [t for t in tasks or [] if isinstance(t, dict)]
+    task_ids = {str(t.get("id")).lower() for t in tasks}
+    out: list[dict] = []
+    for index, item in enumerate(adjudications):
+        if not isinstance(item, dict) or item.get("adjudication") != "CONFIRMED":
+            continue
+        replacement = item.get("replacement_criteria")
+        if isinstance(replacement, str) and replacement.strip():
+            continue
+        obligation = item.get("obligation")
+        if not isinstance(obligation, str) or not obligation.strip():
+            continue
+        norm = _normalize_obligation(obligation)
+        petition = filed.get(norm)
+        if petition is None or petition.get("type") not in CRITERIA_AMENDMENT_TYPES:
+            continue
+        about = [
+            t for t in tasks
+            if _obligation_is_about(obligation, t, task_ids)
+            and (_task_named_by(norm) in task_ids
+                 or len(norm) >= _MIN_CRITERION_CLAUSE_ANCHOR
+                 or _normalize_obligation(t["successCriteria"]) in norm)]
+        named_by_entry = [t for t in about
+                          if t.get("id") == item.get("task_id")]
+        about = [t for t in named_by_entry or about if not task_is_terminal(t)]
+        if about:
+            out.append({"index": index, "petition": petition, "tasks": about})
+    return out
+
+
+def replacement_question_prompt(questions: list[dict], ruling: str,
+                                contract_text: str) -> str:
+    """PRD v0.45 E.1: the one further question, for every entry of
+    `replacement_criteria_questions` at once. The call has no tools, so the
+    prompt carries what the answer needs: the petitions, the tasks' criteria,
+    the judge's own reply (`ruling`) and the contract."""
+    parts = [
+        "You are the judge of this run and you have just ruled on its "
+        "impossibility petitions. One question before your ruling settles.\n\n"
+        + REPLACEMENT_CRITERIA_RULE + "\n\n"
+        "You CONFIRMED each petition below and wrote no "
+        "`replacement_criteria`, so its task keeps the criteria as they are. "
+        "Write the replacement now, or say that none is needed. The question "
+        "is advice: your verdict and your rulings stay as they are.\n"]
+    for number, question in enumerate(questions, start=1):
+        petition = question["petition"]
+        parts.append(
+            f"\n## Petition {number}\n\n"
+            f"- **Obligation**: {petition.get('obligation')}\n"
+            f"- **Type**: {petition.get('type')}\n"
+            f"- **Evidence**: {petition.get('evidence')}\n")
+        for task in question["tasks"]:
+            parts.append(
+                f"\n### Task `{task.get('id')}`: {task.get('title', '')}\n\n"
+                "Current `successCriteria`:\n\n"
+                f"{task.get('successCriteria')}\n")
+    parts.append(f"\n## Your reply with the ruling\n\n{ruling}\n")
+    if contract_text:
+        parts.append(f"\n## The contract (PRD)\n\n{contract_text}\n")
+    parts.append(
+        "\n## Your answer\n\n"
+        "Reply with ONLY one JSON object, one item per task you re-scope:\n\n"
+        '{"replacements": [{"task_id": "<the task\'s id>", '
+        '"replacement_criteria": "<the full new text of its '
+        'successCriteria>"}]}\n\n'
+        'If no replacement is needed, reply {"replacements": []}.\n')
+    return "".join(parts)
+
+
+def replacement_answers(text: str, questions: list[dict]) -> dict[int, dict]:
+    """The usable part of the judge's answer to
+    `replacement_question_prompt`: `{<entry's position>: {"task_id": str,
+    "replacement_criteria": str}}`. An item counts when it names a task its
+    question was about and carries a non-empty text; each question and each
+    task takes one. A missing or unreadable answer gives nothing."""
+    body = (text or "").strip()
+    fenced = re.search(r"```(?:json)?\s*\n(.*?)\n\s*```", body, re.DOTALL)
+    lines = body.splitlines()
+    parsed = None
+    for candidate in (body, fenced.group(1) if fenced else "",
+                      lines[-1] if lines else ""):
+        try:
+            parsed = json.loads(candidate)
+            break
+        except (ValueError, RecursionError):
+            continue
+    items = parsed.get("replacements") if isinstance(parsed, dict) else None
+    if not isinstance(items, list):
+        return {}
+    out: dict[int, dict] = {}
+    taken: set[str] = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        task_id = item.get("task_id")
+        replacement = item.get("replacement_criteria")
+        if (not isinstance(task_id, str) or task_id in taken
+                or not isinstance(replacement, str) or not replacement.strip()):
+            continue
+        for question in questions:
+            if (question["index"] not in out
+                    and any(t.get("id") == task_id
+                            for t in question["tasks"])):
+                out[question["index"]] = {
+                    "task_id": task_id,
+                    "replacement_criteria": replacement.strip()}
+                taken.add(task_id)
+                break
+    return out
+
 
 def criteria_amendment_candidates(adjudications, open_petitions,
                                    tasks: list[dict]) -> list[dict]:
@@ -3113,15 +3279,13 @@ def criteria_amendment_candidates(adjudications, open_petitions,
        adjudication entry itself, exactly the same 'decide from the
        filed fact, not the claim about it' discipline
        `duplicate_petition_obligations` already applies structurally.
-    5. The named task's OWN, CURRENT `successCriteria` text fuzzy-matches
-       (`_normalize_obligation`, substring either direction -- the same
-       rule `_obligation_confirmed` already applies for the identical
-       reason: two free-text channels rarely agree on exact wording) the
-       petition's `obligation` text -- this is the 'subject is the
-       task's own successCriteria' gate the PRD's B.1 draws: a CONFIRMED,
-       correctly-typed petition about something ELSE (a PRD requirement
-       letter, another task's criteria) is never eligible here, however
-       its `task_id`/`replacement_criteria` fields read.
+    5. The petition's `obligation` is about the named task's OWN, CURRENT
+       `successCriteria` (`_obligation_is_about`: it opens by naming that
+       task, or names none and its text fuzzy-matches the criteria) -- the
+       'subject is the task's own successCriteria' gate the PRD's B.1
+       draws: a CONFIRMED, correctly-typed petition about something ELSE (a
+       PRD requirement letter, another task's criteria) is never eligible
+       here, however its `task_id`/`replacement_criteria` fields read.
 
     Returns one dict per valid amendment, in `adjudications` order:
     `{"task": <the matching dict from `tasks`, the SAME object -- a
@@ -3140,6 +3304,7 @@ def criteria_amendment_candidates(adjudications, open_petitions,
             key = _normalize_obligation(p["obligation"])
             petitions_by_obligation.setdefault(key, p)
     tasks_by_id = {t.get("id"): t for t in tasks or [] if isinstance(t, dict)}
+    task_ids = {str(i).lower() for i in tasks_by_id}
     out: list[dict] = []
     for item in adjudications:
         if not isinstance(item, dict) or item.get("adjudication") != "CONFIRMED":
@@ -3159,16 +3324,11 @@ def criteria_amendment_candidates(adjudications, open_petitions,
         petition = petitions_by_obligation.get(_normalize_obligation(obligation))
         if petition is None or petition.get("type") not in CRITERIA_AMENDMENT_TYPES:
             continue
-        current = task.get("successCriteria")
-        if not isinstance(current, str) or not current.strip():
-            continue
-        norm_current = _normalize_obligation(current)
-        norm_obligation = _normalize_obligation(obligation)
-        if not (norm_current in norm_obligation or norm_obligation in norm_current):
+        if not _obligation_is_about(obligation, task, task_ids):
             continue
         out.append({
             "task": task,
-            "old_criteria": current,
+            "old_criteria": task["successCriteria"],
             "new_criteria": replacement.strip(),
             "obligation": obligation,
             "adjudication": dict(item),
