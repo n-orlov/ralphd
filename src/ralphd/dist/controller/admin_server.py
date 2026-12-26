@@ -24,7 +24,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from ralphd.dist import admin
-from ralphd.dist.controller import assignments, audit, commands, delivery, node_keys, policy, writes
+from ralphd.dist.controller import assignments, audit, commands, delivery, enrolment, node_keys, policy, writes
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Decision, Ledger, View, Write
 from ralphd.dist.controller.stop_holds import held_causes, stop_causes
@@ -165,7 +165,7 @@ class Admin:
 
     async def _register(self, request: audit.Request) -> Arguments:
         """A new name, or the first key of a node that never had one. Without a public key only under
-        ``node_auth: none``. A key ends the node's link."""
+        ``node_auth: none``. A key ends the node's link and closes its open enrolment token."""
         node, identity = request.target, request.given["identity"]
         public = request.given.get("public_key")
         key = None if public is None else node_keys.parse(public)
@@ -196,11 +196,13 @@ class Admin:
                 "INSERT INTO node_keys (key_id, node, public_key, current, created_generation) VALUES (?, ?, ?, 1, ?)",
                 (key.key_id, node, key.hex, view.next_generation),
             ))
+            if seam.enabled("key_change_closes_tokens"):
+                made.append(enrolment.close_open(node))
             return made, {"node": node}
 
         done = self._commit(request, effect=register)
         if key is not None and not done.replayed:
-            delivery.drop_link(self.controller, self.ledger, node)  # nothing awaited since the commit
+            delivery.key_changed(self.controller, self.ledger, node)  # nothing awaited since the commit
         return done.answer
 
     async def _submit(self, request: audit.Request) -> Arguments:

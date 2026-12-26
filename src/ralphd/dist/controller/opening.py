@@ -7,12 +7,12 @@ the `connect` names its current key, in either mode, and is else refused ``node_
 revoked one is refused ``node_revoked``. A `join` is always challenged.
 
 Stage 2 is the `proof` of the challenge, verified with the key the catalogue holds (``bad_proof``), and
-answered with `proceed`, which names the catalogue as the `challenge` does; after a `join` it is the
-`enrol`, which this build refuses (``enrolment_token_invalid``). Then comes the `hello`, which names the
-node and identity of stage 1.
+answered with `proceed`, which names the catalogue as the `challenge` does. Then comes the `hello`,
+which names the node and identity of stage 1. After a `join` it is the `enrol`, judged and committed by
+``ralphd.dist.controller.enrolment``: accepted it is answered `enrolled`, and the connection ends there.
 
-Nothing here writes but what a refusal leaves: its count (B.7) and, for ``node_unknown`` on a `connect`,
-the row of the disconnect history. A refused opening is closed with its reason. Any other frame at a
+Nothing else here writes but what a refusal leaves: its count (B.7) and, for ``node_unknown`` on a
+`connect`, the row of the disconnect history. A refused opening is closed with its reason. Any other frame at a
 stage, and one of stages 1 and 2 above `frames.OPENING_MAX_BYTES` bytes, ends the link.
 
 A connection has one deadline, of the heartbeat's length, from its accept to its `welcome`, and no more
@@ -25,7 +25,7 @@ import secrets
 import sys
 from typing import Any, NamedTuple
 
-from ralphd.dist.controller import audit, node_keys
+from ralphd.dist.controller import audit, enrolment, node_keys
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.delivery import record_disconnect
 from ralphd.dist.controller.ledger import Ledger, View
@@ -36,15 +36,14 @@ IDENTITY_MISMATCH = "identity_mismatch"
 NODE_KEY_MISSING = "node_key_missing"
 NODE_KEY_NOT_CURRENT = "node_key_not_current"
 NODE_REVOKED = "node_revoked"
-BAD_PROOF = "bad_proof"
-TOKEN_INVALID = "enrolment_token_invalid"
+BAD_PROOF = enrolment.BAD_PROOF
 TOO_LONG = "opening_too_long"
 BROWSER = "browser_request_refused"
 TOO_MANY = "too_many_unwelcomed"
 # what an opening is refused with, beside the frames' `unsupported_version`
 REFUSAL_REASONS: tuple[str, ...] = (
     NODE_UNKNOWN, IDENTITY_MISMATCH, NODE_KEY_MISSING, NODE_KEY_NOT_CURRENT, NODE_REVOKED, BAD_PROOF,
-    TOKEN_INVALID, TOO_LONG, BROWSER, TOO_MANY,
+    *(reason for reason in enrolment.REFUSAL_REASONS if reason != BAD_PROOF), TOO_LONG, BROWSER, TOO_MANY,
 )
 # what is only counted, of a frame the opening cannot take
 UNREADABLE = "unreadable"
@@ -66,15 +65,20 @@ class _Refused(Exception):
         self.reason, self.name, self.cut, self.action = reason, name, cut, action
 
 
+def _peer(connection: Any) -> str | None:
+    address = getattr(connection, "remote_address", None)  # a transport need not have one
+    return address[0] if address else None
+
+
 def count(
     controller: Controller, ledger: Ledger, connection: Any, reason: str, node: str | None = None,
     action: str = "connect",
 ) -> None:
     """One refused opening of the worker listener: who was refused is not authenticated, and its row
     holds the peer's address, the reason and at most a node name."""
-    address = getattr(connection, "remote_address", None)  # a transport need not have one
-    peer = address[0] if address else None
-    request = audit.Request(None, "worker", action, node if audit.is_node_name(node) else None, peer=peer)
+    request = audit.Request(
+        None, "worker", action, node if audit.is_node_name(node) else None, peer=_peer(connection)
+    )
     controller.refusals.tally(ledger, request, reason)
 
 
@@ -196,15 +200,23 @@ async def _send(connection: Any, frame_type: str, **fields: Any) -> None:
     await transport.send_text(connection, frames.encode_frame(frame_type, **fields).decode())
 
 
-async def _stages(controller: Controller, ledger: Ledger, connection: Any) -> Proceeded:
+async def _stages(controller: Controller, ledger: Ledger, connection: Any) -> Proceeded | None:
+    """Stages 1 and 2: what the `hello` is then judged by, or ``None`` for a `join` that enrolled."""
     text, stage1 = await _staged(connection, "connect", "join")
     name, identity = stage1["name"], stage1["identity"]
     random = secrets.token_hex(32)
     if stage1.type == "join":
         catalogue = ledger.read(lambda view: view.catalogue_id)
         await _send(connection, "challenge", catalogue=catalogue, random=random)
-        await _staged(connection, "enrol")
-        raise _Refused(TOKEN_INVALID, name, action="enrol")
+        _, offered = await _staged(connection, "enrol")
+        reason = enrolment.enrol(controller, ledger, enrolment.Offer(
+            name, identity, stage1["key"], offered["public_key"], offered["signature"], offered["token"],
+            catalogue=catalogue, random=random, stage1=text, peer=_peer(connection),
+        ))
+        if reason is not None:
+            raise _Refused(reason, name, action="enrol")
+        await _send(connection, "enrolled")
+        return None
     node = ledger.read(lambda view: _judge(view, stage1, controller.node_auth))
     if node.reason == NODE_UNKNOWN and audit.is_node_name(name):  # a name no row may hold leaves none
         record_disconnect(controller, ledger, name, next(controller.link_ids), "closed", refused_dial=True)
@@ -222,10 +234,15 @@ async def _stages(controller: Controller, ledger: Ledger, connection: Any) -> Pr
 async def hear(
     controller: Controller, ledger: Ledger, connection: Any, watch: transport.Deadline, deadline: float
 ) -> str | bytes | None:
-    """Take the connection through the opening and give its `hello` as received; ``None`` when it was
-    refused, which is then closed and counted. A connection that ends raises `ConnectionClosed`."""
+    """Take the connection through the opening and give its `hello` as received; ``None`` when there is
+    none to come, the connection then closed: it enrolled, or it was refused, which is also counted. A
+    connection that ends raises `ConnectionClosed`."""
     try:
         proceeded = await _stages(controller, ledger, connection)
+        if proceeded is None:
+            watch.cancel()  # its deadline ends at the `enrolled`
+            await transport.finish(connection, clock=controller.clock, deadline=deadline)
+            return None
         if proceeded.key is not None:
             controller.proven[connection] = proceeded.key  # for the check at admission
         message = await connection.recv()

@@ -36,6 +36,7 @@ SCHEMES: tuple[str, ...] = ("ws", "wss")
 MAX_FRAME_BYTES = 1 << 20
 # the close code of a connection refused with a reason (policy violation)
 REFUSED_CODE = 1008
+FINISHED_CODE = 1000
 # the close codes the library sends of a message it cannot read: protocol error, bad data, too long
 UNREADABLE_CODES: tuple[int, ...] = (1002, 1007, 1009)
 # the library's server logs a request's line and headers at DEBUG, which this logger never is (B.7)
@@ -264,9 +265,21 @@ async def refuse(
 ) -> None:
     """Close with `reason` as the close reason; a peer that has not answered the close within
     `deadline` seconds is aborted."""
+    await _close(connection, REFUSED_CODE, reason, clock=clock, deadline=deadline)
+
+
+async def finish(connection: ClientConnection | ServerConnection, *, clock: Clock, deadline: float) -> None:
+    """Close a connection that has nothing more to say, a peer that does not answer being aborted as
+    by `refuse`."""
+    await _close(connection, FINISHED_CODE, "", clock=clock, deadline=deadline)
+
+
+async def _close(
+    connection: ClientConnection | ServerConnection, code: int, reason: str, *, clock: Clock, deadline: float
+) -> None:
     timer = clock.call_later(deadline, lambda: abort(connection))
     try:
-        await connection.close(REFUSED_CODE, reason)
+        await connection.close(code, reason)
     finally:
         timer.cancel()
 
@@ -290,6 +303,6 @@ async def send_text(connection: ClientConnection | ServerConnection, text: str) 
 
 __all__ = [
     "HANDSHAKE_TIMEOUT", "HEARTBEAT_TIMEOUT", "LINK_ERRORS", "MAX_FRAME_BYTES", "SCHEMES", "REFUSAL_REASONS",
-    "Deadline", "Server", "TransportRefusal", "abort", "check_context", "check_url", "dial", "listen", "recv_text",
-    "refusal_reason", "refuse", "send_text", "tls_context",
+    "Deadline", "Server", "TransportRefusal", "abort", "check_context", "check_url", "dial", "finish", "listen",
+    "recv_text", "refusal_reason", "refuse", "send_text", "tls_context",
 ]

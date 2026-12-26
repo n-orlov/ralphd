@@ -34,9 +34,9 @@ from ralphd.dist.store import schema2
 PREFIX = schema2.TOKEN_PREFIXES[0]
 ID_BYTES = 16
 SECRET_BYTES = 32
-# the catalogue's id is 32 hexadecimal characters; a version 1 catalogue's may hold capitals
+# after the prefix; the catalogue's id is 32 hexadecimal characters, a version 1 catalogue's may hold capitals
 _SHAPE = re.compile(
-    rf"{PREFIX}([0-9a-fA-F]{{32}})_([0-9a-f]{{{2 * ID_BYTES}}})_([0-9a-f]{{{2 * SECRET_BYTES}}})\Z"
+    rf"([0-9a-fA-F]{{32}})_([0-9a-f]{{{2 * ID_BYTES}}})_([0-9a-f]{{{2 * SECRET_BYTES}}})\Z"
 )
 _DAY = 24 * 60 * 60
 CREATE, REVOKE = "token_create", "token_revoke"
@@ -68,18 +68,18 @@ class Stored:
         return audit.Principal(self.token_id, self.name, self.role, self.actions)
 
 
-def mint(catalogue_id: str) -> Minted:
+def mint(catalogue_id: str, prefix: str = PREFIX) -> Minted:
     token_id = secrets.token_hex(ID_BYTES)
-    return Minted(token_id, f"{PREFIX}{catalogue_id}_{token_id}_{secrets.token_hex(SECRET_BYTES)}")
+    return Minted(token_id, f"{prefix}{catalogue_id}_{token_id}_{secrets.token_hex(SECRET_BYTES)}")
 
 
 def sha256(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
-def named(presented: str) -> tuple[str, str] | None:
+def named(presented: str, prefix: str = PREFIX) -> tuple[str, str] | None:
     """The controller id and the token id that `presented` names; ``None`` when it has no token's shape."""
-    shaped = _SHAPE.match(presented)
+    shaped = _SHAPE.match(presented, len(prefix)) if presented.startswith(prefix) else None
     return None if shaped is None else (shaped[1], shaped[2])
 
 

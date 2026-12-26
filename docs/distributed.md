@@ -137,8 +137,8 @@ A `connect` is judged by the node's state:
 | has a key, and `connect` names another or none | `node_key_not_current` |
 | revoked | `node_revoked`, under either mode |
 
-A `join` is always challenged. This build enrols no node by token: every `enrol` is refused
-`enrolment_token_invalid`.
+A `join` is always challenged, whatever the node's state, and is judged at its `enrol`
+([enrolment](#enrolment)). The connection ends there, with `enrolled` or a refusal.
 
 The `proof` is an Ed25519 signature over a domain label, the version, the catalogue id, the random
 bytes and the SHA-256 of the exact text of stage 1 ([node keys](#node-keys)); one that does not verify
@@ -179,6 +179,49 @@ a browser is no worker. One deadline of `heartbeat_deadline` seconds covers the 
 end (under "Heartbeats and the handshake timeout"). No more than `max_unwelcomed_connections`
 connections without a `welcome` exist at once; one more is closed at once and counted as
 `too_many_unwelcomed`.
+
+### Enrolment
+
+An enrolment token lets one node name take a key over the worker listener. Its issue is a write of the
+controller's ledger (`ralphd.dist.controller.enrolment`) that no route or verb reaches; its shape, life
+and retry are in [controller-api.md](controller-api.md#enrolment-tokens). **A name has at most one open
+token** [`one_open_token`]: issuing one closes the one before. **Every change of a node's key, by any
+path, closes the name's open token in the same transition** [`key_change_closes_tokens`], so a token
+issued before a change is worth nothing after it. An `enrol` leaves its token `used`, naming the key; a
+`register` that gives a key leaves it `closed`, and one without a key changes no key and leaves it open.
+
+**An `enrol` is one ledger transition** [`enrol_atomic`], so of two that present one token at once, one
+takes a new key. It is judged in this order, the first refusal winning:
+
+| # | What is judged | Refusal |
+|---|---|---|
+| 1 | the public key is a valid one, it is the one the `join` named, and the signature is its own | `bad_proof` |
+| 2 | the token is one this controller issued for the `join`'s node name | `enrolment_token_invalid` |
+| 3 | the stop does not stand | `stopped` |
+| 4 | the name is not registered with another identity | `node_registered` |
+| 5 | the identity is not registered under another name | `identity_registered` |
+| 6 | the token and the key, by the table below | |
+
+| Token | Key offered | Answer |
+|---|---|---|
+| used, by this very key, which is still current | the same | `enrolled`; nothing changes, so a lost answer is repeated |
+| used | any other case | `enrolment_token_used` |
+| closed | any | `enrolment_token_revoked` |
+| open, expired | any | `enrolment_token_expired` |
+| open | dead, or another node's | `key_not_acceptable`; the token stays open |
+| open | the node's current key | `enrolled`; the token is used |
+| open | new | `enrolled`; the token is used; the name and identity are registered if new; a revoked node is revoked no more; the key becomes current and the one before is dead |
+
+**A dead key**, one that stopped being current, opens no link and is never enrolled again
+[`dead_key_stays_dead`]. **A change of a node's key ends the node's link in the same step**
+[`key_change_ends_link`]: a replacement, and a first key for a node that had none. Every frame of that
+link not yet applied is stale, nothing more is sent on it, and an admission still waiting for the ledger
+fails ("What was proven must still hold" above).
+
+An accepted `enrol` has an audit row on the interface `worker`, of the principal `node:<name>`, whose
+target is the token's id; the repeat of one is marked `replayed`. It has no request id. A refused one is
+[counted](#counted-refusals), as every refused opening is, and writes nothing else; under the stop the
+token stays open.
 
 ### The transport
 
@@ -271,7 +314,8 @@ one name per identity, and a registration is never replaced. The one thing a reg
 its first key: a node that never had one, registered with that same identity, gets it, and its link ends
 in the same step. A node with a key, or a revoked one, is `node_registered`; a retry with the same
 request id gets the first answer. Without `public_key` a new name is registered only under `node_auth`
-`none` (else `node_key_missing`). A `public_key` that is no valid one is `bad_request`, and one that any
+`none` (else `node_key_missing`). A key that a `register` gives closes the name's open
+[enrolment token](#enrolment). A `public_key` that is no valid one is `bad_request`, and one that any
 node holds or has held is `key_not_acceptable`. A `node` or `identity` over the bound of
 [names](#closed-directories-and-bounded-names) is `bad_request`, and so is such a `node` of a `submit`.
 
@@ -2127,6 +2171,11 @@ The guards of the authenticated controller are an inventory of their own beside 
 | Guard of the authenticated controller | Refusals |
 |---|---|
 | [`key_current_at_admission`] | `node_key_not_current` |
+| [`one_open_token`] | `enrolment_token_revoked` |
+| [`key_change_closes_tokens`] | `enrolment_token_revoked` |
+| [`enrol_atomic`] | `enrolment_token_used` |
+| [`dead_key_stays_dead`] | `key_not_acceptable` |
+| [`key_change_ends_link`] | `stale` |
 | [`offloopback_needs_node_key`] | `worker_listener_needs_keys` |
 | [`no_plaintext_off_loopback`] | `plaintext_off_loopback` |
 | [`private_directories`] | `directory_not_private` |
@@ -2234,7 +2283,15 @@ Each closes the connection before it is a link and changes nothing but the refus
 | a `hello` after the node's key changed, or it was revoked, since its connection's opening | `node_key_not_current` |
 | a `connect` of a revoked node | `node_revoked` |
 | a `proof` that does not verify | `bad_proof` |
-| an `enrol` | `enrolment_token_invalid` |
+| an `enrol` whose key is no valid one or not the one its `join` named, or whose signature is not its own | `bad_proof` |
+| an `enrol` whose token is none of the node name's | `enrolment_token_invalid` |
+| an `enrol` under the stop | `stopped` |
+| an `enrol` of a name registered with another identity | `node_registered` |
+| an `enrol` of an identity registered under another name | `identity_registered` |
+| an `enrol` with a used token, but the repeat of the one that used it while its key is current | `enrolment_token_used` |
+| an `enrol` with a closed token | `enrolment_token_revoked` |
+| an `enrol` with an open token past its expiry | `enrolment_token_expired` |
+| an `enrol` of a dead key or of another node's | `key_not_acceptable` |
 | a frame of stages 1 and 2 above 4,096 bytes | `opening_too_long` |
 | an upgrade that carries `Origin` | `browser_request_refused` |
 | a connection beyond `max_unwelcomed_connections` without a `welcome` | `too_many_unwelcomed` |

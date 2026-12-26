@@ -12,7 +12,8 @@ id to one `Witness` per deterministic scenario:
 A `category` is what a kill of the guard shows: an invariant ``J1`` to ``J8``, ``drain`` for the
 drain contract, ``audit`` for a write without its audit row or under one that names another
 action, ``mint`` for a start that makes a credential it must not, or ``refusal``, whose `codes` are the refusals the guard gives (``codec`` is the
-classification of a frame the codec refuses).
+classification of a frame the codec refuses, ``stale`` that of a frame of a link that is no longer
+the node's).
 
 The guards of the authenticated controller (ids of the v1.0-b1 contract) are an inventory of their
 own, after those of P: each has witnesses of the same form and the same categories.
@@ -229,6 +230,27 @@ GUARDS: dict[str, tuple[Witness, ...]] = {
         ),
     ),
     "mismatch_reaches_the_stop": (_row("opening", "mismatch_reaches_the_stop", "another_catalogue", "J7"),),
+    "one_open_token": (
+        _row("enrolment", "one_open_token", "a_second_token", REFUSAL)._replace(codes=("enrolment_token_revoked",)),
+    ),
+    "key_change_closes_tokens": (
+        _row("enrolment", "key_change_closes_tokens", "a_first_key_by_register", REFUSAL)._replace(
+            codes=("enrolment_token_revoked",)
+        ),
+    ),
+    "enrol_atomic": (
+        _row("enrolment", "enrol_atomic", "two_enrols_with_one_token", REFUSAL)._replace(
+            codes=("enrolment_token_used",)
+        ),
+    ),
+    "dead_key_stays_dead": (
+        _row("enrolment", "dead_key_stays_dead", "a_replaced_key_offered_again", REFUSAL)._replace(
+            codes=("key_not_acceptable",)
+        ),
+    ),
+    "key_change_ends_link": (
+        _row("enrolment", "key_change_ends_link", "a_replacement_by_enrol", REFUSAL)._replace(codes=("stale",)),
+    ),
     "offloopback_needs_node_key": (
         _row(
             "listener", "offloopback_needs_node_key", "wildcard_and_proxy", REFUSAL

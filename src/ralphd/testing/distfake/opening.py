@@ -5,6 +5,8 @@ a1's scenarios begin a connection with its `hello`. `say_hello` puts before it t
 and, for a node with a `key`, the `proof`. `answer` is the other end, for a test that plays the
 controller of a worker without a key, and `Dialer` a connection handed to the link server itself.
 
+`enrol` is the worker's end of an enrolment.
+
 A refused opening is the connection's close, which is left for the caller to read, and the `hello` is
 then not sent. It imports nothing of the controller or the worker: a `key` is anything that signs as
 the worker's does.
@@ -81,6 +83,23 @@ async def say_hello(connection: Any, message: str | bytes, *, key: Any = None) -
         await connection.send(message, text=isinstance(message, str))
     except ConnectionClosed:
         pass
+
+
+async def enrol(connection: Any, name: str, identity: str, *, key: Any, token: str) -> str:
+    """The worker's end of an enrolment on `connection`: the `join`, and the `enrol` of `key` with
+    `token`. Gives ``enrolled``, or the reason the connection was closed with."""
+    stage1 = connect(name, identity, key=key, frame_type="join")
+    try:
+        await connection.send(stage1, text=True)
+        asked = frames.decode_frame(await connection.recv(), sender=frames.CONTROLLER)
+        signature = key.sign_enrol(
+            version=frames.PROTOCOL_VERSION, catalogue=asked["catalogue"], random=asked["random"], stage1=stage1
+        )
+        sent = frames.encode_frame("enrol", public_key=key.public_key, signature=signature, token=token)
+        await connection.send(sent.decode(), text=True)
+        return frames.decode_frame(await connection.recv(), sender=frames.CONTROLLER).type
+    except ConnectionClosed as closed:
+        return "" if closed.rcvd is None else closed.rcvd.reason
 
 
 async def answer(connection: Any) -> str:

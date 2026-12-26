@@ -176,6 +176,16 @@ NOMINATED_WAVE: dict[tuple[str, str], str] = {
         "refusal: a hello whose connection's opening no longer holds was not refused node_key_not_current",
     ("mismatch_reaches_the_stop", "another_catalogue"):
         "J7: a worker of another catalogue that proved its key did not reach the stop",
+    ("one_open_token", "a_second_token"):
+        "refusal: a token that a newer one replaced was not refused enrolment_token_revoked",
+    ("key_change_closes_tokens", "a_first_key_by_register"):
+        "refusal: a token issued before the node's key changed was not refused enrolment_token_revoked",
+    ("enrol_atomic", "two_enrols_with_one_token"):
+        "refusal: the second of two enrols with one token was not refused enrolment_token_used",
+    ("dead_key_stays_dead", "a_replaced_key_offered_again"):
+        "refusal: a dead key offered again was not refused key_not_acceptable",
+    ("key_change_ends_link", "a_replacement_by_enrol"):
+        "refusal: a frame of the link a key change ended was applied and not refused stale",
     ("offloopback_needs_node_key", "wildcard_and_proxy"):
         "refusal: a worker listener another machine could reach was not refused worker_listener_needs_keys",
     ("no_plaintext_off_loopback", "every_way_off_loopback"):

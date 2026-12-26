@@ -447,8 +447,8 @@ async def test_a_refused_opening_changes_nothing_of_the_catalogue_or_the_links(w
         async with transport.dial(url) as refused:
             await said(refused, stage1("node-b", "inst-b", frame_type="join"))
             assert (await heard(refused)).type == "challenge"
-            await said(refused, _frame("enrol"))
-            assert await heard(refused) == ("closed", "enrolment_token_invalid")
+            await said(refused, _frame("enrol"))  # its key and signature are none
+            assert await heard(refused) == ("closed", "bad_proof")
 
         after = tables()
         assert {table for table in after if after[table] != before[table]} == set()

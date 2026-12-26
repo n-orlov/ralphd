@@ -674,8 +674,9 @@ CALLS: dict[str, str] = {
     "controller.admin_server.Admin._verbs": "Admin._write",
     "controller.admin_server.Admin._write": "Admin._written Admin._effects Admin._bound !authorized_is_performed",
     "controller.admin_server.Admin._effects": "Admin._register Admin._submit Admin._resume Admin._backup",
-    "controller.admin_server.Admin._register": "&Admin._register.register Admin._commit controller.delivery.drop_link",
-    "controller.admin_server.Admin._register.register": "_refuse_under_stop",
+    "controller.admin_server.Admin._register": "&Admin._register.register Admin._commit controller.delivery.key_changed",
+    "controller.admin_server.Admin._register.register": "_refuse_under_stop controller.enrolment.close_open"
+    " !key_change_closes_tokens",
     "controller.admin_server._refuse_under_stop": "!stop_admission",
     "controller.admin_server.Admin._written": "Admin._authorize _request controller.writes.refused",
     "controller.admin_server._request": "protocol.names.too_long*3",
@@ -845,8 +846,18 @@ CALLS: dict[str, str] = {
     "controller.opening.Openings.accepted": "count",
     "controller.opening.count": "controller.refusals.Refusals.tally",
     "controller.opening.hear": "_stages count",
-    "controller.opening._stages": "_staged*3 _judge _proves _send*3 controller.delivery.record_disconnect"
-    " controller.ledger.Ledger.read*2",
+    "controller.opening._stages": "_staged*3 _judge _proves _send*4 controller.delivery.record_disconnect"
+    " controller.ledger.Ledger.read*2 controller.enrolment.enrol",
+    # -- enrolment (PRD C.4, C.5) --
+    "controller.enrolment.enrol": "_offered_key &enrol.decide enrol.decide controller.ledger.Ledger.transition*3"
+    " controller.delivery.key_changed !enrol_atomic",
+    "controller.enrolment.enrol.decide": "_presented controller.enrolment.close_open controller.audit.replay_rows"
+    " controller.audit.acceptance_rows !stop_admission !dead_key_stays_dead !key_change_closes_tokens",
+    "controller.enrolment.issue": "&issue.judge controller.writes.commit",
+    "controller.enrolment.issue.judge": "controller.writes.earlier controller.audit.replay_rows"
+    " controller.enrolment.close_open controller.audit.acceptance_rows !stop_admission !one_open_token",
+    "controller.enrolment.shape": "protocol.names.too_long",
+    "controller.delivery.key_changed": "drop_link !key_change_ends_link",
     "controller.opening._staged": "_version_1_hello protocol.frames.fits_the_opening protocol.frames.decode_frame",
     "controller.opening._judge": "!impostor_refused",
     "protocol.frames.fits_the_opening": "!opening_always_fits",
@@ -861,6 +872,7 @@ ENTRIES: dict[str, str] = {
     "controller.start.main":
         "abort_bars_launch abort_needs_live_link audit_with_write authorized_is_performed causes_before_apply "
         "codec_before_compare command_refused_offline "
+        "dead_key_stays_dead enrol_atomic key_change_closes_tokens key_change_ends_link "
         "command_state_at_send dispose_refused_frames drop_superseded_hello end_link_on_dead_frame "
         "entry_agrees_with_launcher epoch_check every_entry_cause failed_scan_counts_attempt final_not_below_buffered "
         "first_binding_needs_empty_manifest first_tuple_final frame_agrees_with_launcher header_before_withdrawal "
@@ -878,6 +890,7 @@ ENTRIES: dict[str, str] = {
     # a worker's connection
     "controller.links.serve_link":
         "abort_bars_launch causes_before_apply codec_before_compare command_state_at_send dispose_refused_frames "
+        "dead_key_stays_dead enrol_atomic key_change_closes_tokens key_change_ends_link stop_admission "
         "drop_superseded_hello end_link_on_dead_frame entry_agrees_with_launcher epoch_check every_entry_cause "
         "failed_scan_counts_attempt final_not_below_buffered first_binding_needs_empty_manifest first_tuple_final "
         "frame_agrees_with_launcher header_before_withdrawal held_evidence_still_judged hold_admission "
@@ -893,7 +906,7 @@ ENTRIES: dict[str, str] = {
     "controller.admin_server.Admin.handle":
         "abort_bars_launch abort_needs_live_link audit_with_write authorized_is_performed command_refused_offline "
         "command_state_at_send judged_in_one_step "
-        "end_link_on_dead_frame "
+        "end_link_on_dead_frame key_change_closes_tokens key_change_ends_link "
         "epoch_check hold_admission id_bound_once ledger_atomic node_names_are_bounded owner_check record_equality "
         "request_bound_once resend_only_if_assignable retry_same_principal "
         "resume_needs_verdict send_revalidates stop_admission",
@@ -906,6 +919,12 @@ ENTRIES: dict[str, str] = {
         " retry_same_principal",
     "controller.tokens.revoke":
         "audit_with_write judged_in_one_step ledger_atomic request_bound_once retry_same_principal",
+    # the issue of an enrolment token, which the API alone offers, and its shape
+    "controller.enrolment.issue":
+        "audit_with_write judged_in_one_step ledger_atomic one_open_token request_bound_once retry_same_principal"
+        " stop_admission",
+    "controller.enrolment.shape":
+        "node_names_are_bounded",
     # the offline recovery of an admin token
     "controller.first_admin.recover":
         "audit_with_write ledger_atomic",
@@ -976,6 +995,7 @@ HANDED: dict[str, str] = {
     "controller.assignments._assign": "controller.assignments.dispatch",
     "controller.classification.receive.decide": "controller.classification.receive",
     "controller.delivery.record_disconnect.decide": "controller.delivery.record_disconnect",
+    "controller.enrolment.enrol.decide": "controller.enrolment.enrol",
     "controller.first_admin._commit.record": "controller.first_admin._commit",
     "controller.manifest_transition.apply_hello.decide": "controller.manifest_transition.apply_hello",
     "controller.refusals.Refusals._commit.decide": "controller.refusals.Refusals._commit",
@@ -1008,11 +1028,15 @@ CALLERS: dict[str, str] = {
     "controller.audit._row": "acceptance_rows replay_rows refusal_rows backup_started backup_finished",
     "controller.audit.binding_row": "acceptance_rows backup_started",
     "controller.audit.acceptance_rows": "controller.admin_server.Admin._commit.decide controller.commands._bind"
-    " controller.tokens.create.judge controller.tokens.revoke.judge controller.first_admin._commit.record",
+    " controller.tokens.create.judge controller.tokens.revoke.judge controller.first_admin._commit.record"
+    " controller.enrolment.issue.judge controller.enrolment.enrol.decide",
     "controller.audit.replay_rows": "controller.admin_server.Admin._commit.decide"
     " controller.admin_server.Admin._backup.begin controller.commands._bind"
-    " controller.tokens.create.judge controller.tokens.revoke.judge",
+    " controller.tokens.create.judge controller.tokens.revoke.judge"
+    " controller.enrolment.issue.judge controller.enrolment.enrol.decide",
     "controller.tokens.row_of": "create.judge controller.first_admin._commit.record",
+    "controller.enrolment.close_open": "controller.admin_server.Admin._register.register"
+    " controller.enrolment.issue.judge controller.enrolment.enrol.decide",
     "controller.audit.refusal_rows": "controller.writes.commit.decide controller.writes.refused.row"
     " controller.refusals.Refusals._commit.decide",
     "controller.audit.backup_started": "controller.admin_server.Admin._backup.begin",
@@ -1034,6 +1058,7 @@ CALLBACKS: dict[str, tuple[str, str, str]] = {
             ("commands.bind", "decide", "writes.commit", "judge"),
             ("tokens.create", "judge", "writes.commit", "judge"),
             ("tokens.revoke", "judge", "writes.commit", "judge"),
+            ("enrolment.issue", "judge", "writes.commit", "judge"),
             ("admin_server.Admin._register", "register", "admin_server.Admin._commit", "effect"),
             ("admin_server.Admin._submit", "submit", "admin_server.Admin._commit", "effect"),
             ("admin_server.Admin._resume", "resume", "admin_server.Admin._commit", "effect"),

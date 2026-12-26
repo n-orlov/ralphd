@@ -55,6 +55,24 @@ Both writes are one ledger transition each, with their request binding and audit
 judgement](#the-order-of-judgement) from step 5 on, and both commit under the stop. A creation's audit row
 has the name as its target, a revocation's the token id.
 
+### Enrolment tokens
+
+The controller's ledger issues enrolment tokens (`ralphd.dist.controller.enrolment`); no route or verb
+reaches that write. A token is what a worker enrols with
+([enrolment](distributed.md#enrolment)).
+
+- **Shape.** `rdc_n_<controller id>_<token id>_<secret>`, with the id, the secret, the stored digest and
+  the comparison of an API token.
+- **It is for** one node name, of 1 to 255 bytes of UTF-8 that holds nothing shaped like a token. The
+  name need not be registered.
+- **Expiry** is a number of hours, 24 when left out and at most 720 (30 days), else `bad_request`.
+- **A name has at most one open token:** an issue closes the one before.
+- **An issue** answers the token's `id`, `node`, `expires_at` and, once, the `token`. A retry under the
+  same request id answers the first three.
+
+An issue is one ledger transition, with its request binding and audit row, whose target is the node name.
+Under the stop it is refused `stopped`.
+
 ## Roles
 
 An action is one semantic operation: each command kind is its own action, as is each kind of read. One

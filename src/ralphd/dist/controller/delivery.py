@@ -94,6 +94,13 @@ def drop_link(controller: Controller, ledger: Ledger, node: str) -> None:
     record_disconnect(controller, ledger, node, old.link, "closed")
 
 
+def key_changed(controller: Controller, ledger: Ledger, node: str) -> None:
+    """`node`'s key has just changed, by whichever path (C.5): its link ends before anything else is
+    read on it [``key_change_ends_link``]. Call it right after the commit, nothing awaited between."""
+    if seam.enabled("key_change_ends_link"):
+        drop_link(controller, ledger, node)
+
+
 def send(link: NodeLink, frame_type: str, **fields: Any) -> None:
     """Queue one unnumbered frame."""
     message = frames.encode_frame(frame_type, link=link.link, attempt=link.attempt, **fields)
