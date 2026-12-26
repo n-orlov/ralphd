@@ -1,24 +1,44 @@
 """Node keys (PRD C.1) and what they sign (C.2): the key file at the worker, the controller's check
-of a public key, and that a signature covers each part it names.
+of a public key, and that a signature covers each part it names. The private key is looked for in what
+the key shows, in the errors of its file, and in the frames and the output of a worker that holds it.
 """
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import logging
 import os
+import secrets
 import stat
 import traceback
+from collections.abc import Iterator
 
 import pytest
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
+from ralphd.testing.distfake import needs
+
+needs.require_websockets()
+
 from ralphd.dist.controller import node_keys
-from ralphd.dist.protocol import codec, frames, signing
+from ralphd.dist.protocol import codec, frames, signing, transport
 from ralphd.dist.protocol.durable import Filesystem, UnreadableRecord, is_temporary
 from ralphd.dist.worker import keys
+from ralphd.dist.worker.records import WorkerRecords
+from ralphd.testing.distfake.proxy import Data, FrameProxy
+from ralphd.testing.distfake.relay import FrameRelay
+from tests.component.distributed.test_dist_assignment import ask, world  # noqa: F401  (`world` is a fixture)
+from tests.component.distributed.test_dist_resume import (
+    HELD,
+    live_at_epoch,
+    replied,
+    submitted,
+    verdict_of_epoch,
+)
+from tests.event_wait import wait_bound
 
 pytestmark = pytest.mark.component
 
@@ -118,7 +138,7 @@ def test_a_write_that_fails_leaves_the_old_key_and_tells_nothing_of_either(tmp_p
     keys.write(path, old)
     new = keys.generate()
     keys.write(tmp_path / "elsewhere", new)
-    secrets = [_secret(path), _secret(str(tmp_path / "elsewhere"))]
+    both = [_secret(path), _secret(str(tmp_path / "elsewhere"))]
     os.unlink(tmp_path / "elsewhere")
 
     with pytest.raises(OSError) as failed:
@@ -127,7 +147,7 @@ def test_a_write_that_fails_leaves_the_old_key_and_tells_nothing_of_either(tmp_p
     assert keys.read(path).key_id == old.key_id
     assert [name for name in os.listdir(tmp_path) if is_temporary(name)] == []
     shown = "".join(traceback.format_exception(failed.value)) + caplog.text
-    assert [_found(secret, shown) for secret in secrets] == [[], []]
+    assert [_found(secret, shown) for secret in both] == [[], []]
 
 
 # the file of a key, damaged so that each rule of the reader refuses it, the private key still in it
@@ -162,22 +182,149 @@ def test_an_unreadable_key_file_is_reported_without_what_it_holds(tmp_path, dama
     assert _found(secret, shown + caplog.text) == []
 
 
-def test_the_private_key_is_in_no_log_line_frame_or_text_of_the_key(tmp_path, caplog) -> None:
+def test_the_private_key_is_in_no_log_line_or_text_of_the_key(tmp_path, caplog) -> None:
     caplog.set_level(logging.DEBUG)
     path = str(tmp_path / keys.CURRENT_FILE)
     keys.write(path, keys.generate())
     key = keys.read(path)
     secret = _secret(path)
 
-    # everything a frame of the opening takes from a key
-    sent = [key.public_key, key.key_id, key.sign_proof(**PARTS), key.sign_enrol(**PARTS)]
-    shown = " ".join([repr(key), str(key), f"{key}", *sent])
+    # what it shows, and all that it hands out
+    given = [key.public_key, key.key_id, key.sign_proof(**PARTS), key.sign_enrol(**PARTS)]
+    shown = " ".join([repr(key), str(key), f"{key}", *given])
 
     assert _found(secret, shown + caplog.text) == []
     assert not hasattr(key, "__dict__")
     # the search finds the key where it is
     for form in _forms(secret):
         assert _found(secret, f"a line with {form} in it")
+
+
+# ---- frames ------------------------------------------------------------------------------------
+
+
+def _strings(value: object) -> Iterator[str]:
+    """Every string in a decoded frame, the names of its members included."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for name, member in value.items():
+            yield name
+            yield from _strings(member)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _strings(item)
+
+
+def _found_in_frame(secret_hex: str, frame: str) -> list[str]:
+    """`_found` in a frame's text and in each of its strings, which the text may hold escaped."""
+    return _found(secret_hex, "\n".join([frame, *_strings(codec.decode(frame))]))
+
+
+def test_the_search_finds_a_private_key_a_frame_carries() -> None:
+    # characters that `repr` or JSON escapes: quotes, a backslash, a control and a high one
+    secret = (b"'\"\\\n\x00\xff" + bytes(range(26))).hex()
+
+    for form in _forms(secret):
+        leak = frames.encode_frame("evidence", link=1, attempt=1, number=1, id=1, kind="k", body=[{"text": form}])
+        assert _found_in_frame(secret, leak.decode())
+
+
+async def test_the_private_key_is_in_no_frame_or_output_of_a_worker_that_holds_it(
+    world, caplog, capfd  # noqa: F811
+) -> None:
+    """The real worker, both key files in its state directory, over a whole run and a restart in it.
+    Every frame of either direction is read off the wire."""
+    caplog.set_level(logging.DEBUG)
+    node, controller, admin = world
+    held = []
+    for name in (keys.CURRENT_FILE, keys.CANDIDATE_FILE):
+        keys.write(node.state / name, keys.generate())
+        held.append(_secret(str(node.state / name)))
+    carried: list[str] = []
+
+    def keep(data: Data) -> bool:
+        assert isinstance(data, str)
+        carried.append(data)
+        return False  # the frame goes on as it is
+
+    proxy = FrameProxy(seed=16)
+    proxy.set_mode("drop", match=keep)
+    await submitted(admin, HELD)
+    async with node.launching(), controller.listening() as url, FrameRelay(proxy, url, name="node-a") as relay:
+        async with node.running(relay.url):
+            await live_at_epoch(node, controller, 1)
+        node.records = WorkerRecords(node.state)  # the next process: its `hello` has a run to name
+        async with node.running(relay.url):
+            release = asyncio.ensure_future(
+                ask(admin, "command", id="c-release", run="run-1", kind="release", arguments={})
+            )
+            [verdict] = await verdict_of_epoch(node, controller, 1)
+            assert (verdict[1], (await replied(node, release))["answer"]) == ("succeeded", "ok")
+
+    decoded = [codec.decode(frame) for frame in carried]
+    assert {"hello", "accepted", "live", "events", "result", "finished", "link_ack"} <= {f["type"] for f in decoded}
+    hellos = [frame for frame in decoded if frame["type"] == "hello"]
+    assert hellos[0]["entries"] == [] and hellos[-1]["entries"] != []
+    output = capfd.readouterr()
+    said = caplog.text + output.out + output.err
+    assert "installation inst-a checked" in said
+    for secret in held:
+        assert [frame for frame in carried if _found_in_frame(secret, frame)] == []
+        assert _found(secret, said) == []
+
+
+@pytest.mark.parametrize("first", ["connect", "join"])
+async def test_the_private_key_is_in_no_frame_a_key_opens_a_link_with(tmp_path, first, caplog) -> None:
+    """The frames of the opening that are made with a key (PRD C.2), sent over a real connection and
+    judged from the text that arrived: the signature verifies, and the private key is nowhere."""
+    caplog.set_level(logging.DEBUG)
+    path = str(tmp_path / keys.CURRENT_FILE)
+    keys.write(path, keys.generate())
+    key, secret = keys.read(path), _secret(path)
+    arrived: asyncio.Queue[str] = asyncio.Queue()
+    random = secrets.token_hex(32)
+    challenge = {"type": "challenge", "catalogue": PARTS["catalogue"], "random": random}
+
+    async def controller(connection) -> None:
+        arrived.put_nowait(await transport.recv_text(connection))
+        await transport.send_text(connection, codec.canonical_dumps(challenge).decode())
+        arrived.put_nowait(await transport.recv_text(connection))
+
+    async with (
+        transport.listen(controller, "127.0.0.1", 0) as server,
+        transport.dial(f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}") as connection,
+    ):
+        stage1 = codec.canonical_dumps({
+            "type": first, "version": frames.PROTOCOL_VERSION, "name": "node-a", "identity": "inst-a",
+            "key": key.key_id,
+        }).decode()
+        await transport.send_text(connection, stage1)
+        asked = codec.decode(await asyncio.wait_for(transport.recv_text(connection), wait_bound()))
+        signed = {
+            "version": frames.PROTOCOL_VERSION, "catalogue": asked["catalogue"], "random": asked["random"],
+            "stage1": stage1,
+        }
+        if first == "connect":
+            second = {"type": "proof", "signature": key.sign_proof(**signed)}
+        else:
+            second = {
+                "type": "enrol", "public_key": key.public_key, "signature": key.sign_enrol(**signed),
+                "token": secrets.token_hex(32),
+            }
+        await transport.send_text(connection, codec.canonical_dumps(second).decode())
+        texts = [await asyncio.wait_for(arrived.get(), wait_bound()) for _ in range(2)]
+
+    opening, answer = (codec.decode(text) for text in texts)
+    public = node_keys.parse(key.public_key)
+    verify = {"proof": node_keys.verify_proof, "enrol": node_keys.verify_enrol}[answer["type"]]
+    assert opening["key"] == public.key_id
+    assert verify(
+        public, answer["signature"], version=opening["version"], catalogue=PARTS["catalogue"], random=random,
+        stage1=texts[0],
+    )
+    assert [_found_in_frame(secret, text) for text in texts] == [[], []]
+    assert _found(secret, caplog.text) == []
 
 
 # ---- the public key at the controller ----------------------------------------------------------
