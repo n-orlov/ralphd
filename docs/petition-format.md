@@ -219,9 +219,9 @@ A clause is enough: an obligation that opens by naming the task in `task_id`
 (`task <id>:` and the clause) is about that task. One that names another task
 is refused, whatever its text contains, and one that names none is matched by
 its text: the criteria, a part of them, or more than them. Such a petition that
-is about the PRD (it opens with a reference to a part of the PRD, or the words
-it shares with the criteria are the PRD's own) is refused, although the
-criteria cite or quote that part. The type comes from
+is about the PRD (it refers to the PRD, anywhere, as the source of what it says,
+or the words it shares with the criteria are the PRD's own) is refused, although
+the criteria cite or quote that part. The type comes from
 the filed petition. A CONFIRMED entry with replacement text that is not applied
 records `task.criteria_amendment_refused` with its reason:
 
@@ -239,11 +239,13 @@ on (its status is not terminal), the engine asks the judge **once** more before
 the verdict settles, in the final review and in one in the middle of a run. A
 petition is about a task's criteria when its obligation opens with `task
 <id>:`, or names no task and holds the task's whole criteria or quotes at least
-24 characters of them. One that names no task is about the PRD when it opens
-with a reference to a part of the PRD (`requirement A.1`, for example), or when
-the words it shares with the criteria are the PRD's own, such as the title of a
-requirement that the criteria quote. A petition about a task's own criteria
-that quote the PRD therefore opens with `task <id>:`. No question is asked for
+24 characters of them. One that names no task is about the PRD when it refers to
+the PRD as the source of what it says (`Under requirement A.1, ...` or `..., as
+the PRD demands`, for example), or when the words it shares with the criteria
+are the PRD's own, such as the title of a requirement that the criteria quote. A
+clause that only deals with a part of the PRD (`the tests cover requirement A.1
+and ...`) is the task's own. A petition about a task's own criteria that quote
+or cite the PRD therefore opens with `task <id>:`. No question is asked for
 an `environmental`, `temporal` or `external` petition, for one about a PRD
 requirement, or for a task with a terminal status. The question is advice: the
 judge may answer that no replacement is needed, and a missing or unusable

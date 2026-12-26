@@ -2760,13 +2760,18 @@ and is about the own criteria of a task whose status is not in
 `TASK_TERMINAL_STATUSES` (`petitions.replacement_criteria_questions`): the
 obligation opens by naming the task (`task <id>:`), or it names none and holds
 the task's whole criteria or quotes at least 24 characters of them. One that
-names no task is about the PRD, and is not asked about, when it opens with a
-reference to a part of the PRD (`requirement A.1`, `Definition of Done`, or an
-id that opens a line of the PRD) or when the words it shares with the criteria
-are the PRD's own: criteria often quote the requirement they serve. A reference
-that is only the opening of the task's whole criteria does not count. This holds
-for every review that settles adjudications, the final review and the ones in
-the middle of a run alike. One question covers every such entry of the verdict.
+names no task is about the PRD, and is not asked about, when it refers to the
+PRD anywhere as the source of what it says (`Under requirement A.1, ...`,
+`..., as the PRD demands`, `Definition of Done`, or an id that opens a line of
+the PRD), or when the words it shares with the criteria are the PRD's own:
+criteria often quote the requirement they serve. A reference counts unless it
+is one of these: a thing the clause itself deals with (`the tests cover
+requirement A.1 and ...`, `the PRD is not committed`); an id alone in
+parentheses at the end of a text that the criteria do not hold as a quotation;
+or, when the obligation holds the task's whole criteria, one in parentheses
+within them or in criteria of several sentences, and one they are said to
+contradict. This holds for every review that settles adjudications, the final
+review and the ones in the middle of a run alike. One question covers every such entry of the verdict.
 It is a text-only side call on the review hat's model
 (`LoopSupervisor._ask_for_replacement_criteria`; no tools, no iteration slot,
 usage in `usage.byPhase["review"]` and held to the spend caps, bounded by
@@ -2788,9 +2793,9 @@ it), or names no task and its text is the criteria, a part of them or more
 than them. One that names no task and is about the PRD, as told above for the
 further question, does not re-scope a task, although the criteria cite or
 quote that part; it is refused as `a petition that names no task and does not match`.
-Emphasis, code marks and the section sign are no part of a reference to the
-PRD. An obligation that names another task is refused, whatever its text
-contains. "Names a task" means an id of the plan, or a name with a digit in it.
+Emphasis, code marks, quotation marks and the section sign are no part of a
+reference to the PRD. An obligation that names another task is refused, whatever
+its text contains. "Names a task" means an id of the plan, or a name with a digit in it.
 One entry changes one task. No replacement is dropped in silence: each
 CONFIRMED entry with replacement text that is not applied writes
 `task.criteria_amendment_refused` with `target` (the entry's `task_id`),

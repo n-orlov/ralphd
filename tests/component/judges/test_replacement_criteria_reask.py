@@ -229,6 +229,14 @@ TITLED_PRD = (
     "## Definition of Done\n\n1. The report is on file.\n")
 
 
+PARAPHRASE = "the report must recount every unsettled decision"
+
+
+def _quoted(obligation: str) -> str:
+    return (f'Include the product obligation "{obligation}" in the report. '
+            "Check that the archive holds one copy.")
+
+
 QUOTING = [
     (f"requirement A.1: {TITLE}",
      f"The work meets requirement A.1: {TITLE}."),
@@ -253,6 +261,10 @@ QUOTING = [
     (f"PRD \u00a7A.1: {TITLE}", f"The work meets PRD \u00a7A.1: {TITLE}."),
     (f"PRD, section A.1: {TITLE}",
      f"The work meets the PRD, section A.1: {TITLE}."),
+    *((text, _quoted(text)) for text in (
+        f"Under the PRD requirement A.1, {PARAPHRASE}",
+        f"{PARAPHRASE}, as requirement A.1 demands",
+        f"The PRD demands that {PARAPHRASE}")),
 ]
 QUOTING_IDS = [
     "reference-and-title", "id-and-title", "title", "title-and-id",
@@ -260,7 +272,8 @@ QUOTING_IDS = [
     "whole-criteria-and-an-argument", "reference-and-paraphrase",
     "id-and-paraphrase", "letter-and-paraphrase", "body-text",
     "definition-of-done", "bare-reference", "id-in-code-marks",
-    "section-sign", "section-after-a-comma"]
+    "section-sign", "section-after-a-comma", "reference-after-an-introduction",
+    "reference-after-the-paraphrase", "the-prd-as-a-whole"]
 
 
 @pytest.mark.parametrize("obligation, criteria", QUOTING, ids=QUOTING_IDS)
@@ -306,11 +319,19 @@ OWN_CLAUSES = [
      "Holds requirement a report must meet is that it names its own commit id"),
     (f"task 1: requirement A.1, {TITLE}",
      f"The work meets requirement A.1, {TITLE}."),
+    (f"the tests cover requirement A.1 and {CLAUSE}",
+     f"The report is on file, the tests cover requirement A.1 and {CLAUSE}."),
+    (f"the PRD is not committed, and {CLAUSE}",
+     f"The report is on file, the PRD is not committed, and {CLAUSE}."),
+    (f"The report is on file, and {CLAUSE}. This contradicts requirement B.",
+     f"The report is on file, and {CLAUSE}."),
 ]
 OWN_CLAUSE_IDS = [
     "whole-text-that-opens-with-a-reference", "clause-beside-a-reference",
     "clause-that-ends-with-a-reference", "clause-that-opens-on-a-version",
-    "clause-with-the-word-requirement", "clause-naming-the-task"]
+    "clause-with-the-word-requirement", "clause-naming-the-task",
+    "clause-that-deals-with-a-reference", "clause-on-the-prd-as-a-file",
+    "whole-criteria-at-odds-with-a-requirement"]
 
 
 @pytest.mark.parametrize("obligation, criteria", OWN_CLAUSES,
@@ -343,6 +364,80 @@ def test_criteria_that_mention_a_requirement_are_still_the_tasks_own(
 
     assert len(judge.questions) == 1
     assert _task(sup)["successCriteria"] == NEW_CRITERIA
+
+
+REFERENCES_PRD = TITLED_PRD + "\n### 3.5 The exit\n\nIt ends.\n"
+
+
+def _decided(obligation: str, criteria: str) -> tuple[bool, bool, bool]:
+    """What the engine decides for one petition: whether a replacement in the
+    ruling applies, whether it is refused, and whether one is asked for."""
+    tasks = [{"id": "1", "status": "pending", "successCriteria": criteria}]
+    filed = [{"obligation": obligation, "type": "contradictory-clauses"}]
+    ruled = [_confirmed(obligation, task_id="1",
+                        replacement_criteria=NEW_CRITERIA)]
+    return tuple(bool(decide(entries, filed, tasks, REFERENCES_PRD))
+                 for decide, entries in (
+                     (petitions.criteria_amendment_candidates, ruled),
+                     (petitions.criteria_amendment_refusals, ruled),
+                     (petitions.replacement_criteria_questions,
+                      [_confirmed(obligation)])))
+
+
+@pytest.mark.parametrize("form", [
+    "According to A.1, {}", "As requirement A.1 demands, {}",
+    "For requirement A.1, {}", "To meet requirement A.1 in full, {}",
+    "By implementing requirement A.1 in full, {}",
+    "In section A.1 of the PRD, {}", "Section 3.5 of the PRD: {}",
+    "As 3.5 asks, {}", "Under B, {}", "Under \u201cA.1\u201d, {}",
+    "The PRD\u2019s requirement A.1 says that {}", "REQ-A.1: {}",
+    "Req. A.1: {}", "Requirement (A.1): {}", "(A.1) {}", "PRD: {}",
+    "PRD v0.45 A.1, {}", "The Definition of Done says {}",
+    "Under the non-negotiables, {}", "The contract requires that {}",
+    "Per the product requirements document, {}",
+    "It is requirement A.1 that {}", "requirement A.1 is met only when {}",
+    "The work meets requirement A.1: {}", "{}, per A.1", "{} under _A.1_",
+    "{} (PRD requirement A.1)", "{} (as A.1 asks)", "{}, says the PRD",
+    "{}. This is requirement A.1", "{} to satisfy requirement A.1",
+    "{}, meeting requirement A.1", "{}; see A.1",
+    "The decision log section (A.1) says {}",
+])
+def test_a_petition_that_speaks_for_the_prd_changes_no_criteria(form):
+    obligation = form.format(PARAPHRASE)
+    for criteria in (_quoted(obligation), f"It holds: {obligation}",
+                     PARAPHRASE):
+        assert _decided(obligation, criteria) == (False, True, False), criteria
+
+
+def test_an_id_at_the_end_of_a_quotation_is_a_reference():
+    for mark in ("A.1", "3.5"):
+        obligation = f"{PARAPHRASE} ({mark})"
+        assert _decided(obligation, _quoted(obligation)) == (
+            False, True, False)
+
+
+@pytest.mark.parametrize("clause", [
+    CLAUSE, f"the report cites requirements A.1, A.2 and B.3, and {CLAUSE}",
+    "the tests for requirement A.1 quote their own commit id",
+    f"the report is on file, requirement A.1 is met, and {CLAUSE}",
+    f"the work meets requirement A.1 and {CLAUSE}",
+    f"the report links to the PRD and {CLAUSE}",
+    f"the run's prd.md is unchanged and {CLAUSE}",
+    f"the contract tests pass and {CLAUSE}",
+    f"python 3.5 runs the report and {CLAUSE}",
+    f"(a) the report is on file; (b) {CLAUSE}",
+])
+def test_a_clause_that_only_mentions_the_prd_is_the_tasks_own(clause):
+    for criteria in (f"The work is done. It holds: {clause}", clause,
+                     f"{clause}."):
+        assert _decided(clause, criteria) == (True, False, True), criteria
+
+
+def test_whole_criteria_that_cite_a_requirement_are_the_tasks_own():
+    for criteria in (
+            f"The report is on file (requirement A.1), and {CLAUSE}.",
+            f"A.1: the report is on file. Beside it, {CLAUSE}."):
+        assert _decided(criteria, criteria) == (True, False, True), criteria
 
 
 @pytest.mark.parametrize("status", TASK_TERMINAL_STATUSES)
