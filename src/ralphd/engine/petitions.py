@@ -3382,11 +3382,13 @@ def replacement_answers(text: str, questions: list[dict],
     refused)`. `answers` is `{<entry's position>: {"task_id": str,
     "replacement_criteria": str}}`: an item counts when it names a task its
     question was about, carries a non-empty text and E.2 applies it
-    (`criteria_amendment_refusals`); each question and each task takes one.
-    `refused` holds, as that function says it, every item with a text that E.2
-    applies to none of the questions' petitions, one that names another task
-    than its petition's among them. A missing or unreadable answer gives
-    nothing."""
+    (`criteria_amendment_refusals`); each question takes one, and each task
+    takes the first text it is given. `refused` holds one refusal, as that
+    function says it, for every other task the answer has a text for, and for
+    every text without a task (`NO_TASK_ID`). It is
+    `OTHER_TASK` also where E.2 would apply the text to a petition that was
+    not asked about the task, or that has taken the text for another one.
+    A missing or unreadable answer gives nothing."""
     body = (text or "").strip()
     fenced = re.search(r"```(?:json)?\s*\n(.*?)\n\s*```", body, re.DOTALL)
     lines = body.splitlines()
@@ -3409,33 +3411,40 @@ def replacement_answers(text: str, questions: list[dict],
             continue
         task_id = item.get("task_id")
         replacement = item.get("replacement_criteria")
-        if (not isinstance(task_id, str) or task_id in seen
-                or not isinstance(replacement, str) or not replacement.strip()):
+        if not isinstance(replacement, str) or not replacement.strip():
             continue
-        seen.add(task_id)
+        if isinstance(task_id, str) and task_id.strip():
+            if task_id in seen:
+                continue
+            seen.add(task_id)
         answer = {"task_id": task_id,
                   "replacement_criteria": replacement.strip()}
-        refusals = {
-            question["index"]: criteria_amendment_refusals(
-                [{**question["entry"], **answer}], [question["petition"]],
-                tasks)
-            for question in questions}
-        takers = [
-            question["index"] for question in questions
-            if not refusals[question["index"]]
-            and any(t.get("id") == task_id for t in question["tasks"])]
-        free = [index for index in takers if index not in out]
-        if free:
-            out[free[0]] = answer
-        elif not takers and all(refusals.values()):
-            # One event per item: as the petition asked about that task says
-            # it, else as one that names a task does.
-            asked = [refusals[q["index"]][0] for q in questions
-                     if any(t.get("id") == task_id for t in q["tasks"])]
-            said = asked or sorted(
-                (r[0] for r in refusals.values()),
-                key=lambda r: r["reason"] != OTHER_TASK)
-            refused.extend(said[:1])
+        best = None
+        for question in questions:
+            entry = {**question["entry"], **answer}
+            shown = any(t.get("id") == task_id for t in question["tasks"])
+            said = criteria_amendment_refusals(
+                [entry], [question["petition"]], tasks)
+            if shown and not said and question["index"] not in out:
+                out[question["index"]] = answer
+                break
+            if said:
+                refusal = said[0]
+                rank = 0 if refusal["reason"] == OTHER_TASK else 2
+            else:
+                # Its petition was not asked about this task, or it has
+                # re-scoped another one already.
+                refusal = {"target": task_id, "reason": OTHER_TASK,
+                           "obligation": entry.get("obligation"),
+                           "adjudication": entry}
+                rank = 1
+            # One refusal per item: the word of a petition that was asked
+            # about the task goes first, then of one that names another.
+            if best is None or (not shown, rank) < best[0]:
+                best = ((not shown, rank), refusal)
+        else:
+            if best is not None:
+                refused.append(best[1])
     return out, refused
 
 

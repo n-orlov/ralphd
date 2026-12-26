@@ -246,18 +246,20 @@ id is one the plan holds or has a digit in it. Any other opening counts as
 naming no task there, so the judge may be asked about a task whose criteria the
 text matches. The answer is held to the rule above: a replacement for another
 task than the one the petition names is refused, with the same event as one
-written in the ruling. One that names no task is about the PRD when it opens
-with a reference to a part of the PRD (`requirement A.1`, for example), or when
-the words it shares with the criteria are the PRD's own, such as the title of a
-requirement that the criteria quote. This reading is for the question alone; a
-replacement that the judge writes is applied by the rule above. A petition about
-a task's own criteria that quote the PRD opens with `task <id>:`, so that the
-judge is asked. No question is asked for
-an `environmental`, `temporal` or `external` petition, for one about a PRD
-requirement, or for a task with a terminal status. The question is advice: the
-judge may answer that no replacement is needed, and a missing or unusable
-answer leaves the first verdict as it was. It is never a failed contract, a
-retry or a hold.
+written in the ruling. So is one for a task that its petition was not asked
+about, and one for a second task of the same petition: each such task records
+one event with the reason `another task than the petition's`. A petition that
+names no task is about the PRD when it opens with a reference to a part of the
+PRD (`requirement A.1`, for example), or when the words it shares with the
+criteria are the PRD's own, such as the title of a requirement that the criteria
+quote. This reading is for the question alone; a replacement that the judge
+writes is applied by the rule above. A petition about a task's own criteria that
+quote the PRD opens with `task <id>:`, so that the judge is asked. No question
+is asked for an `environmental`, `temporal` or `external` petition, for one
+about a PRD requirement, or for a task with a terminal status. The question is
+advice: the judge may answer that no replacement is needed, and a missing or
+unusable answer leaves the first verdict as it was. It is never a failed
+contract, a retry or a hold.
 
 ## Verify's own awareness of an open filing (task 014, requirement E.7, #212)
 

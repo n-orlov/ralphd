@@ -2776,11 +2776,14 @@ usage in `usage.byPhase["review"]` and held to the spend caps, bounded by
 `brief_timeout_s`, transcript `artifacts/replacement-question/NNNN.jsonl`), and
 it is advice, not a contract check: the judge may answer that no replacement is
 needed. The answer is held to the rule of E.2 below. A usable answer is written
-into the verdict's own entry and applied by its settlement, once; a replacement
-that E.2 applies to no petition of the question, one for another task than the
-petition's among them, records `task.criteria_amendment_refused`. An answer that is missing or unusable leaves the first
-verdict as it was, and that one settles: no contract violation, no re-ask and
-no hold.
+into the verdict's own entry and applied by its settlement, once. A petition
+takes a text only for a task it was asked about, and only one; a task takes the
+first text it is given. For every other task that the answer has a text for, and
+for every text without a `task_id`, the engine records exactly one
+`task.criteria_amendment_refused`, whatever the other petitions of the question
+say. An answer that is missing or unusable leaves the
+first verdict as it was, and that one settles: no contract violation, no re-ask
+and no hold.
 
 **A clause is enough (PRD v0.45 E.2).** A petition about a worker's own
 criteria opens its obligation with `task <id>:`, then the clause
@@ -2801,13 +2804,15 @@ form `task <id>:` names a task whatever the id looks like; without the
 colon only an id of the plan, or a name with a digit in it, does, so a clause
 that opens with "Task runner output ..." names none.
 One entry changes one task. No replacement is dropped in silence: each
-CONFIRMED entry with replacement text that is not applied, and each item of the
-further question's answer that E.2 refuses, writes
+CONFIRMED entry with replacement text that is not applied, and as told above
+the answer to the further question, writes
 `task.criteria_amendment_refused` with `target` (the entry's `task_id`),
 `obligation`, `adjudication` and the first `reason` that holds: ``no
 `task_id` ``, `no such task`, `no such petition`, `another petition type`,
 `another task than the petition's`, or `a petition that names no task and does
-not match`.
+not match`. In the answer to the question, `another task than the petition's`
+also covers a text for a task its petition was not asked about, or for a second
+task of one petition.
 
 **What the verifier receives (PRD v0.45 E.3).** An entry of the settled record
 (`petition-adjudications.json`) holds `obligation`, `adjudication` and, when
