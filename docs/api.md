@@ -684,7 +684,8 @@ run dir written before v0.7) reads as `operator`. `ralphctl status` prints a
 `termination` describes the CURRENT episode only (task 005, #173): a resume
 that opens a fresh episode folds the superseded episode's `termination` (if
 any) into the `previousEndings` entry that already carries its `endedAt`/
-`reason`/`verdict`, archives `operator-termination.json` out of the run dir
+`reason`/`verdict`, archives `operator-termination.json`, when it is still there
+(`ralphctl resume` removes it once the new container runs), out of the run dir
 root into `previous-endings/NN-operator-termination.json`, and REMOVES the
 top-level key (not `termination: null` — presence is how a consumer asks
 "was this run told to stop?") — so a run stopped two episodes ago and since
@@ -2000,7 +2001,7 @@ directly: there is no `ralphctl llm set` wrapper in v0.6 (docs/cli.md). `204`.
 
 ## Versioning
 
-`GET /version` → `{"ralphd": "0.44.0", "api": 1}` — the package version and the
+`GET /version` → `{"ralphd": "0.45.0", "api": 1}` — the package version and the
 API contract version (`ralphd.API_VERSION`), and nothing else: the engine does
 not report pi's version here (`GET /iterations` reports the model each iteration
 actually used, which is the version-shaped question operators ask). Breaking API

@@ -3356,8 +3356,9 @@ exits `5` with "container still exists — `stop` first (or `rm --force`)".
 `--force` (task 029, #19) stops that container first and then deletes, so
 disposing of a finished run is one command instead of `stop` + `rm`. It runs
 exactly `stop`'s teardown (`/shutdown`, `docker rm -f` the job container, reap
-the run's siblings, record the operator-termination marker), so the sibling and
-label discipline is the same one `stop` uses.
+the run's siblings, record the operator-termination marker and the host's
+`operator-stop.json`), so the sibling and label discipline is the same one `stop`
+uses.
 
 `--force` is a shortcut past a **stale** container, not a way to kill live work:
 it deletes only when the run's recorded state is terminal (`succeeded`,

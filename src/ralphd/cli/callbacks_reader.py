@@ -40,7 +40,7 @@ from typing import Any, BinaryIO
 from ..engine.state import list_run_dir, open_in_run_dir, stat_dir_in_run_dir
 from .callbacks_store import Run
 
-# a longer line is skipped; a longer host.json or termination marker is missing
+# a longer line is skipped; a longer host.json is missing
 MAX_BYTES = 1024 * 1024
 _CHUNK = 64 * 1024
 _TASK_ID = re.compile(r"(cure-|retake-)?[0-9]{1,6}(-[0-9]{1,6}){0,3}[a-z]?")
@@ -199,8 +199,8 @@ def _open_regular(directory: Path, name: str) -> Iterator[BinaryIO | None]:
 
 
 def read_document(directory: Path, name: str) -> dict[str, Any] | None:
-    """`host.json` or `operator-termination.json` of the run directory
-    `directory`: the JSON object, or None for one that counts as missing or
+    """A JSON document, `host.json`, of the run directory
+    `directory`: the object, or None for one that counts as missing or
     holds none."""
     with _open_regular(directory, name) as handle:
         if handle is None:

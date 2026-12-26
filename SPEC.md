@@ -576,18 +576,21 @@ docker run -d --name ralphd-<run-id> --init \
   workspace and refuses the resume for a wiring source, whose mount names the
   link. The check assumes that no writable mount of the run reaches ralphd's
   records (§3.3, with the same limit of the callbacks' files).
-- **Host writes into the run directory** (`write_in_run_dir`,
-  `engine/state.py`). The job can write the run directory, so these writes
-  follow no symlink in it: `host.json` from `start` and from `resume`,
+- **Host access to the run directory** (`write_in_run_dir` and the helpers
+  beside it, `engine/state.py`). The job can write the run directory, so what
+  the host reads and writes in it follows no symlink below it (the next bullet
+  has the reads). The writes are `host.json` from `start` and from `resume`,
   `auto-resume.json`, `startup-failure.json`, the `status.json` of `repair
-  --set-state` and the `operator-termination.json` that `stop` and `abort`
-  write (the engine writes its own through the same function). The function
-  opens the run directory and no link below it, writes an exclusively created
-  file of an unpredictable name and renames it over the target, so a planted
-  link is replaced and the file it names is unchanged. `repair` appends its
-  audit entry to `events.jsonl` through no link and only to a regular file or a
-  new one. When `events.jsonl` is anything else, a diagnosis, `--set-state` and
-  `--env` exit `2` before they change the state or the wiring.
+  --set-state`, the `operator-termination.json` that `stop` and `abort` write
+  (the engine writes its own through the same function) and that a successful
+  `resume` removes, the index files of an iteration (§5.5) and `repair`'s audit
+  entry. `write_in_run_dir` opens the run directory and no link below it, writes
+  an exclusively created file of an unpredictable name and renames it over the
+  target, so a planted link is replaced and the file it names is unchanged.
+  `repair` appends its audit entry to `events.jsonl` through no link and only to
+  a regular file or a new one. When `events.jsonl` is anything else, a
+  diagnosis, `--set-state` and `--env` exit `2` before they change the state or
+  the wiring.
   The move of legacy `.api-token`/`.control-token` files out of the
   run directory reads only a regular file of at most 4 KiB, never through a
   symlink; anything else under those names is deleted unread. A file that was
@@ -904,6 +907,20 @@ in its environment — replaying `llm-wiring.json`'s `env`/`mounts` first, then
 `env-wiring.json`'s pairs in their original order, so a later duplicate name still
 wins exactly as the original `-e` flags did.
 
+**The trust boundary** between the host's programs (`ralphctl`, the hub, the run
+callbacks) and a job:
+
+- The host trusts what it wrote in the config and control directories. This holds
+  **only while no writable mount of the job reaches the state directory**. A
+  workspace that contains it gets the warning described below and is outside the
+  protection.
+- The run directory's contents are the job's account. The host shows them, and
+  its decisions that rest on the job's own progress (a run's state, its tasks, the
+  endings its event log reports) stay as they are.
+- An engine request goes to the recorded address (§3.2). Who answers there after
+  the engine has ended is not authenticated.
+- Another process of the host's own user is not defended against.
+
 **The callbacks directory** holds what a client machine knows about run callbacks. It is
 one per user, across all registries: `~/.local/state/ralphd/callbacks/`, or
 `RALPHD_CALLBACKS_DIR`. It has mode `0700` and every file in it `0600`, whatever the
@@ -968,10 +985,10 @@ launch.
   that is not a JSON object, has no positive integer `id` or no string `type`, or is longer
   than 1 MiB is skipped and counted. JSON is meant strictly: `NaN`, `Infinity`, a byte order
   mark and bytes that are not UTF-8 make a line a bad one.
-- `events.jsonl`, `host.json` and `operator-termination.json` are reached through the run
-  directory helpers (§3.2): no symlink below the run directory is followed, in any component
-  of the path, and only a regular file is opened; anything else counts as missing, and so
-  does one of the last two over 1 MiB. The run directory and the state directory above it
+- `events.jsonl` and `host.json` are reached through the run directory helpers (§3.2): no
+  symlink below the run directory is followed, in any component of the path, and only a
+  regular file is opened; anything else counts as missing, and so does a `host.json` over
+  1 MiB. The run directory and the state directory above it
   are opened as given, so either may be reached through a link. The engine never rotates or
   rewrites the record.
 - **Cut or rewritten:** the line before the offset is no longer the one remembered but the
@@ -9119,7 +9136,7 @@ given; declining exits `1`.
 `rm --force` makes disposing of a finished run **one** command instead of `stop`
 then `rm`: it runs exactly `stop`'s teardown first (`/shutdown`, `docker rm -f`
 the job container, reap the run's siblings, record the operator-termination
-marker) and then deletes both directories. It is a shortcut past a *stale*
+marker and the host's `operator-stop.json`) and then deletes both directories. It is a shortcut past a *stale*
 container, not a way to kill live work — it deletes only when the run's recorded
 state is terminal (or `finishing`/`exhausted`, neither of which has an iteration
 in flight, and then only once their container is no longer running), and
