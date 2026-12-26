@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from ralphd.cli import callbacks_process, callbacks_reader
+from ralphd.cli import callbacks_process
 from ralphd.cli.callbacks_caller import make_call
 from ralphd.cli.callbacks_schedule import Scheduler
 from ralphd.cli.callbacks_store import ENV_DIR, Registry, Run, Store
@@ -393,14 +393,14 @@ def test_another_runs_registration_id_is_unknown(desk):
 
 def forbid(monkeypatch, directory: Path) -> None:
     """Make `directory` one that this user may not read, for root too."""
-    listdir = os.listdir
+    real_open = os.open
 
-    def refuse(path="."):
+    def refuse(path, *args, **kwargs):
         if str(path) == os.path.realpath(directory):
             raise PermissionError(13, "Permission denied")
-        return listdir(path)
+        return real_open(path, *args, **kwargs)
 
-    monkeypatch.setattr(callbacks_reader.os, "listdir", refuse)
+    monkeypatch.setattr(os, "open", refuse)
 
 
 @pytest.mark.parametrize("registered", [True, False])

@@ -552,7 +552,8 @@ docker run -d --name ralphd-<run-id> --init \
   file are those of the same file. A name that is absolute or has a `..`
   component is refused. `list_run_dir` and `run_dir_kind` name a link as a
   link. `walk_run_dir` lists a whole tree that way and `stat_dir_in_run_dir`
-  gives the times of a directory. The artifact readers (§12.1) use them, and
+  gives the times of a directory, without a name those of the run directory
+  itself. The artifact readers (§12.1) use them, and
   so do the readers of `engine/state.py` that the CLI and the hub call: the
   state documents, the plan and the archived approaches, an iteration's record
   and prompt, the steering messages, the event log, `status.json`, `host.json`,
@@ -573,8 +574,8 @@ docker run -d --name ralphd-<run-id> --init \
   and each call that lists, tests or sizes a path in a run directory, those
   behind its caches and `ETag`s included. A run id in a hub request that is
   `.`, `..` or holds a separator, as written or percent-encoded, is an unknown
-  run (`404`), refused before a path is opened. Not every read that the
-  callbacks make in a run directory goes through these helpers.
+  run (`404`), refused before a path is opened. The callbacks' readers
+  (§3.3) use them too.
 - **The owner check** (`inspect_job_container` in `cli/main.py`,
   `parse_inspection` and `owner_problem` in `siblings.py`). `stop`, `rm`,
   `resume`, the hub's delete and `repair` run one `docker inspect --type
@@ -916,9 +917,12 @@ launch.
   that is not a JSON object, has no positive integer `id` or no string `type`, or is longer
   than 1 MiB is skipped and counted. JSON is meant strictly: `NaN`, `Infinity`, a byte order
   mark and bytes that are not UTF-8 make a line a bad one.
-- `events.jsonl`, `host.json` and `operator-termination.json` are opened without following
-  a symlink and only as regular files; anything else counts as missing, and so does one of
-  the last two over 1 MiB. The engine never rotates or rewrites the record.
+- `events.jsonl`, `host.json` and `operator-termination.json` are reached through the run
+  directory helpers (§3.2): no symlink below the run directory is followed, in any component
+  of the path, and only a regular file is opened; anything else counts as missing, and so
+  does one of the last two over 1 MiB. The run directory and the state directory above it
+  are opened as given, so either may be reached through a link. The engine never rotates or
+  rewrites the record.
 - **Cut or rewritten:** the line before the offset is no longer the one remembered but the
   first line is. The record is read again from the registration's start position, or from
   the beginning if that is gone, so events can be repeated, with the same ids.

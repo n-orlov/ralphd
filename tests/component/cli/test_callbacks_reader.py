@@ -18,11 +18,16 @@ import pytest
 from ralphd.cli.callbacks_reader import (
     MAX_BYTES,
     Position,
+    check_readable,
     event_object,
     read_document,
     read_run,
+    record_size,
+    run_directory,
+    run_gone,
 )
 from ralphd.cli.callbacks_store import Run
+from tests.linked_log_run import outside_opens
 
 NOW = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
 TS = "2026-01-02T03:03:20Z"
@@ -281,23 +286,91 @@ def test_a_record_that_is_no_regular_file_counts_as_missing(record, make):
 
 def test_a_document_is_read_only_from_a_small_regular_file(tmp_path):
     path = tmp_path / "host.json"
-    assert read_document(path) is None
+
+    def read(name="host.json"):
+        return read_document(tmp_path, name)
+
+    assert read() is None
     path.write_text('{"containerId": "abc"}')
-    assert read_document(path) == {"containerId": "abc"}
+    assert read() == {"containerId": "abc"}
     frame = len('{"p": ""}')
     path.write_text('{"p": "%s"}' % ("x" * (MAX_BYTES - frame)))
-    assert read_document(path) is not None
+    assert read() is not None
     path.write_text('{"p": "%s"}' % ("x" * (MAX_BYTES - frame + 1)))
-    assert read_document(path) is None
+    assert read() is None
     for text in ("[1]", "half {", '{"a": NaN}'):
         path.write_text(text)
-        assert read_document(path) is None
+        assert read() is None
 
     (tmp_path / "real.json").write_text('{"a": 1}')
     (tmp_path / "link.json").symlink_to(tmp_path / "real.json")
-    assert read_document(tmp_path / "link.json") is None
+    assert read("link.json") is None
     os.mkfifo(tmp_path / "fifo.json")
-    assert read_document(tmp_path / "fifo.json") is None
+    assert read("fifo.json") is None
+
+
+# -- links below the run directory, and on the way to it ----------------------
+
+MARKER = '{"containerId": "outside-marker"}'
+
+
+@pytest.fixture
+def outside(tmp_path):
+    directory = tmp_path / "outside"
+    directory.mkdir()
+    (directory / "host.json").write_text(MARKER)
+    (directory / "events.jsonl").write_text(line(9) + "\n")
+    return directory
+
+
+def test_a_link_to_a_directory_below_the_run_directory_is_not_entered(
+        record, outside, monkeypatch):
+    (record.directory / "kept").mkdir()
+    (record.directory / "kept" / "host.json").write_text(MARKER)
+    (record.directory / "below").symlink_to(outside)
+    opened = outside_opens(monkeypatch, outside)
+    assert read_document(record.directory, "below/host.json") is None
+    assert opened == []
+    assert read_document(record.directory, "kept/host.json") == json.loads(MARKER)
+
+
+def test_a_record_that_is_a_link_is_not_opened(record, outside, monkeypatch):
+    record.path.symlink_to(outside / "events.jsonl")
+    opened = outside_opens(monkeypatch, outside)
+    assert record_size(record.directory) == 0
+    assert record.read().events == []
+    check_readable(record.run)  # a record that counts as missing is no error
+    assert opened == []
+
+
+@pytest.mark.parametrize("linked", ["state", "state/runs/my-run"],
+                         ids=["the state directory", "the run directory"])
+def test_the_run_directory_is_opened_as_given(record, tmp_path, linked):
+    record.write(line(1))
+    (record.directory / "host.json").write_text(MARKER)
+    there = tmp_path / linked
+    there.rename(tmp_path / "moved")
+    there.symlink_to(tmp_path / "moved")
+    run = Run(str(tmp_path / "state"), "my-run")  # `Run.at` would resolve the link
+
+    assert not run_gone(run)
+    check_readable(run)
+    assert record_size(run_directory(run)) > 0
+    assert read_document(run_directory(run), "host.json") == json.loads(MARKER)
+    assert tasks(read_run(run, Position(), launches=ONE_LAUNCH, now=NOW)) == ["001"]
+
+
+@pytest.mark.parametrize("make, gone", [
+    (lambda path: None, True),
+    (lambda path: path.write_text(""), True),
+    (os.mkfifo, True),
+    (lambda path: path.symlink_to(path.name), False),  # it cannot be told
+    (os.mkdir, False),
+], ids=["nothing", "a file", "a fifo", "a link to itself", "a directory"])
+def test_only_a_run_directory_that_is_certainly_not_there_is_gone(tmp_path, make, gone):
+    (tmp_path / "runs").mkdir()
+    make(tmp_path / "runs" / "my-run")
+    assert run_gone(Run.at(tmp_path, "my-run")) is gone
 
 
 # -- the latest launch and the endings ----------------------------------------

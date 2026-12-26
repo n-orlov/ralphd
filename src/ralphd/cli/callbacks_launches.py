@@ -95,7 +95,7 @@ def first_launch(run: Run) -> dict[str, Any]:
     `host.json`. Without a usable `recordOffset` the launch begins at the
     record's last `budget_seeded` line, or at 0."""
     directory = run_directory(run)
-    host = read_document(directory / "host.json") or {}
+    host = read_document(directory, "host.json") or {}
     offset = host.get("recordOffset")
     if type(offset) is not int or not 0 <= offset <= record_size(directory):
         offset = last_line_start(run, "budget_seeded") or 0
@@ -118,7 +118,7 @@ def death_reason(run: Run, launch: dict) -> str:
     """Why a launch without an ending in the record is over: `stopped` when an
     operator ended it after it started, else `container_died`, also for a
     termination the job caused itself."""
-    marker = read_document(run_directory(run) / OPERATOR_TERMINATION_FILE)
+    marker = read_document(run_directory(run), OPERATOR_TERMINATION_FILE)
     if not is_operator_termination(marker):
         return "container_died"
     at = _parsed_time(marker.get("at"))
@@ -145,7 +145,7 @@ def add_launch(store: Store, reg: Registry, run: Run, offset: int, *,
     record = store.run_file(run)
     if record is None:
         # a run that was launched before has that launch in host.json
-        host = read_document(run_directory(run) / "host.json")
+        host = read_document(run_directory(run), "host.json")
         record = {"launches": [] if host is None else [first_launch(run)]}
     launches = record["launches"]
     ended = None

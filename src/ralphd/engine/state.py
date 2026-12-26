@@ -886,9 +886,11 @@ def walk_run_dir(run_dir: Path, name: str, *,
                 onerror(path, OSError(errno.ENAMETOOLONG, "its path is too long"))
 
 
-def stat_dir_in_run_dir(run_dir: Path, name: str) -> os.stat_result:
-    """The times of the directory `run_dir/name`."""
-    with _run_dir_fd(run_dir, _run_dir_parts(name)) as at:
+def stat_dir_in_run_dir(run_dir: Path, name: str = "") -> os.stat_result:
+    """The times of the directory `run_dir/name` (of `run_dir` itself without
+    a name)."""
+    parts = _run_dir_parts(name) if name else []
+    with _run_dir_fd(run_dir, parts) as at:
         return os.fstat(at)
 
 
