@@ -503,6 +503,104 @@ def test_an_answer_is_held_to_the_task_the_petition_names(
             _events(sup, "task.criteria_amendment_refused")] == refused
 
 
+PAIR = ("Publish", "publish")
+OTHER = petitions.OTHER_TASK
+
+
+@pytest.mark.parametrize("obligation, ids, target, applied", [
+    (f"task Publish: {ANCHORED}", PAIR, "publish", False),
+    (f"task Publish: {ANCHORED}", PAIR[::-1], "publish", False),
+    (f"task Publish: {ANCHORED}", PAIR, "Publish", True),
+    (f"Task publish: {ANCHORED}", PAIR, "Publish", False),
+    (f"Task publish: {ANCHORED}", PAIR, "publish", True),
+    (f"TASK PUBLISH: {ANCHORED}", PAIR, "publish", False),
+    (f"**Task `Publish`:** {ANCHORED}", PAIR, "publish", False),
+    (f"task Publish, {ANCHORED}", PAIR, "publish", False),
+    (f"task Publish, {ANCHORED}", PAIR, "Publish", True),
+    (f"task Publish: {ANCHORED}", ("publish", "2"), "publish", False),
+    (f"task 1A: {ANCHORED}", ("1A", "1a"), "1a", False),
+    (f"task Old Report: {ANCHORED}", ("Old Report", "old report"),
+     "old report", False),
+    (f"task Old Report: {ANCHORED}", ("old report", "2"), "old report",
+     False),
+    (f"task report:a: {ANCHORED}", ("report:A", "report"), "report", False),
+], ids=["another", "another-in-the-other-order", "its-own", "the-other-way",
+        "the-other-way-its-own", "neither", "marked", "without-a-colon",
+        "without-a-colon-its-own", "not-in-the-plan", "a-digit",
+        "a-space", "a-space-not-in-the-plan", "a-colon"])
+@pytest.mark.parametrize("asked", [False, True],
+                         ids=["in-the-ruling", "in-the-answer"])
+@pytest.mark.parametrize("kind", KINDS)
+def test_ids_that_differ_in_capitals_alone_are_two_tasks(
+        tmp_path, kind, asked, obligation, ids, target, applied):
+    judge = _Judge(
+        [_confirmed(obligation, **({} if asked else _replacement(target)))],
+        answer=_answer(_replacement(target)))
+    sup = _setup(tmp_path, judge, obligation=obligation, criteria=ANCHORED)
+    _plan_ids(sup, *ids)
+    _file_a_shown_petition(sup)
+
+    _review(sup, kind)
+
+    assert len(judge.questions) == asked
+    assert {t["id"]: t["successCriteria"]
+            for t in sup.run.read_tasks()["tasks"]} == {
+        i: NEW_CRITERIA if applied and i == target else ANCHORED for i in ids}
+    assert [e["taskId"] for e in _events(sup, "task.criteria_amended")
+            ] == [target] * applied
+    assert [(e["target"], e["reason"]) for e in
+            _events(sup, "task.criteria_amendment_refused")
+            ] == [(target, OTHER)] * (not applied)
+
+
+@pytest.mark.parametrize("asked", [False, True],
+                         ids=["in-the-ruling", "in-the-answer"])
+@pytest.mark.parametrize("kind", KINDS)
+def test_the_filed_petition_says_which_task_is_named(tmp_path, kind, asked):
+    """The judge's copy of the obligation has other capitals."""
+    judge = _Judge(
+        [_confirmed(f"task publish: {ANCHORED}",
+                    **({} if asked else _replacement("publish")))],
+        answer=_answer(_replacement("publish"), _replacement("Publish")))
+    sup = _setup(tmp_path, judge, obligation=f"task Publish: {ANCHORED}",
+                 criteria=ANCHORED)
+    _plan_ids(sup, *PAIR)
+
+    _review(sup, kind)
+
+    assert {t["id"]: t["successCriteria"]
+            for t in sup.run.read_tasks()["tasks"]} == {
+        "Publish": NEW_CRITERIA if asked else ANCHORED, "publish": ANCHORED}
+    assert [(e["target"], e["reason"]) for e in
+            _events(sup, "task.criteria_amendment_refused")
+            ] == [("publish", OTHER)]
+
+
+@pytest.mark.parametrize("asked", [False, True],
+                         ids=["in-the-ruling", "in-the-answer"])
+@pytest.mark.parametrize("kind", KINDS)
+def test_each_of_two_petitions_with_other_capitals_keeps_its_own_task(
+        tmp_path, kind, asked):
+    judge = _Judge(
+        [_confirmed(f"task {i}: {ANCHORED}",
+                    **({} if asked else _replacement(i))) for i in PAIR],
+        answer=_answer(*map(_replacement, PAIR)))
+    sup = _setup(tmp_path, judge, obligation=f"task Publish: {ANCHORED}",
+                 criteria=ANCHORED)
+    _plan_ids(sup, *PAIR)
+    reports = sup.run.root / "artifacts" / "reports" / "v0.16-petitions.md"
+    reports.write_text(
+        reports.read_text() + "\n## Petition: two\n\n"
+        f"**Obligation**: task publish: {ANCHORED}\n"
+        "**Type**: self-referential\n**Evidence**: it cannot be met\n")
+
+    _review(sup, kind)
+
+    assert [t["successCriteria"] for t in sup.run.read_tasks()["tasks"]] == [
+        NEW_CRITERIA, NEW_CRITERIA]
+    assert _events(sup, "task.criteria_amendment_refused") == []
+
+
 @pytest.mark.parametrize("kind", KINDS)
 def test_two_petitions_each_report_the_refusal_of_their_own_answer(
         tmp_path, kind):

@@ -2761,9 +2761,10 @@ and is about the own criteria of a task whose status is not in
 obligation opens by naming the task (`task <id>:`), or it names none and holds
 the task's whole criteria or quotes at least 24 characters of them. For the
 question, an obligation names a task only when it starts with the word `task`
-and an id the plan holds or a name with a digit in it; any other opening counts
-as naming none there, so the text is matched. One that
-names no task is about the PRD, and is not asked about, when it opens with a
+and an id the plan holds, in whatever capitals (the question is about each task
+whose id differs in nothing else), or a name with a digit in it; any other
+opening counts as naming none there, so the text is matched. One that names no
+task is about the PRD, and is not asked about, when it opens with a
 reference to a part of the PRD (`requirement A.1`, `Definition of Done`, or an
 id that opens a line of the PRD) or when the words it shares with the criteria
 are the PRD's own: criteria often quote the requirement they serve. A reference
@@ -2799,7 +2800,9 @@ the further question alone. The filed petition counts whether or not a review
 was shown it: a review is not shown one whose text refers to no task, no
 requirement and no clause of the run, but a ruling on it is held against the
 petition on file all the same. An obligation that names another task is refused,
-whatever its text contains, also when the plan no longer holds that task. The
+whatever its text contains, also when the plan no longer holds that task. An id
+is compared as it is written: `Publish` and `publish` are two tasks, and the
+name is read from the filed petition, not from the entry's copy of it. The
 form `task <id>:` names a task whatever the id looks like; without the
 colon only an id of the plan, or a name with a digit in it, does, so a clause
 that opens with "Task runner output ..." names none.
@@ -2832,8 +2835,8 @@ task` (`LoopSupervisor._verify_settled_context`):
   ones it filed and the ones whose obligation names it (`task <id>:`), each
   with its obligation, decision and the judge's text or remedy
   (`petitions.settled_petitions_for_task`). An entry without `task` belongs to
-  the task its obligation names, and to none when it names none. A tampered
-  record adds nothing;
+  the task its obligation names, the id compared as it is written, and to none
+  when it names none. A tampered record adds nothing;
 - the operator amendments that bind the task, wave-wide ones included, by the
   one decision the review's rulings section is built from
   (`LoopSupervisor._sort_operator_amendments`): a superseded ruling, one of an

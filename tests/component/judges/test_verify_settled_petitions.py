@@ -313,6 +313,14 @@ def test_a_record_of_0_44_0_belongs_to_the_task_it_names(tmp_path, config):
     assert HEADING not in _prompt(sup, "2")
 
 
+def test_a_ruling_belongs_to_the_task_with_exactly_that_id(tmp_path, config):
+    sup = _sup(tmp_path, config)
+    _rule(sup, f"Task Publish: {CONFIRMED}", "CONFIRMED")
+
+    assert [len(petitions.settled_petitions_for_task(sup.run, i))
+            for i in ("Publish", "publish")] == [1, 0]
+
+
 def test_a_tampered_record_adds_nothing(tmp_path, config):
     sup = _sup(tmp_path, config)
     _file(sup, CONFIRMED, "1")

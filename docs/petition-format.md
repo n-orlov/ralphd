@@ -218,9 +218,10 @@ rewrites the task's criteria, resets its validation attempts and records
 A clause is enough: an obligation that opens by naming the task in `task_id`
 (`task <id>:` and the clause) is about that task. One that names another task
 is refused, whatever its text contains and whether or not the plan still holds
-that task. Any single word between `task` and a colon is read as an id: a clause
-that itself opens that way goes after the `task <id>:` of its own task. One that
-names none is matched by its text: it applies exactly when its normalised
+that task. The id counts as it is written, capitals included: `Publish` and
+`publish` are two tasks. Any single word between `task` and a colon is read as
+an id: a clause that itself opens that way goes after the `task <id>:` of its
+own task. One that names none is matched by its text: it applies exactly when its normalised
 obligation contains the task's whole criteria or is contained in them. A
 reference to the PRD in either text changes nothing. The type comes from the filed petition, which counts whether or
 not review was shown it. A CONFIRMED entry with replacement text that is not
@@ -242,8 +243,8 @@ the question, a petition is about a task's criteria when its obligation opens by
 naming the task (`task <id>:`), or names no task and holds the task's whole
 criteria or quotes at least 24 characters of them. The question reads a name
 more narrowly than the rule above: the text starts with the word `task`, and the
-id is one the plan holds or has a digit in it. Any other opening counts as
-naming no task there, so the judge may be asked about a task whose criteria the
+id is one the plan holds, in whatever capitals, or has a digit in it. Any other
+opening counts as naming no task there, so the judge may be asked about a task whose criteria the
 text matches. The answer is held to the rule above: a replacement for another
 task than the one the petition names is refused, with the same event as one
 written in the ruling. So is one for a task that its petition was not asked

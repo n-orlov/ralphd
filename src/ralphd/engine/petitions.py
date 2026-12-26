@@ -1310,12 +1310,22 @@ def _task_named_by(norm: str) -> "str | None":
     """The task id a normalised obligation opens with -- `task <id>: <title>`,
     the shape `task_petition_obligation` files under -- or `None` for one that
     names no task (a requirement or a clause). Punctuation around the id
-    (`task 1, ...`, `task 1's ...`) is no part of it."""
+    (`task 1, ...`, `task 1's ...`) is no part of it. Given the text as
+    `_as_written` returns it, the id keeps its own capitals."""
     match = _TASK_NAMED_RE.match(norm)
     if match is None:
         return None
-    name = re.sub(r"['\u2019]s$", "", match.group(1).rstrip(".,;)]"))
+    name = re.sub(r"['\u2019]s$", "", match.group(1).rstrip(".,;)]"),
+                  flags=re.IGNORECASE)
     return name.strip("`*\"'()[]") or None
+
+
+def _as_written(text: str) -> str:
+    """`text` with the word `task` at its opening in lower case and the rest
+    as it stands, for reading a task id: two ids of one plan may differ in
+    nothing but their capitals, which `_normalize_obligation` drops."""
+    text = text.strip()
+    return re.sub(r"^task(?=\s)", "task", text, flags=re.IGNORECASE)
 
 
 def _name_different_tasks(a: "str | None", b: "str | None") -> bool:
@@ -1971,9 +1981,10 @@ def settled_petitions_for_task(run, task_id) -> list[dict]:
     """PRD v0.45 E.3: the adjudicated entries that belong to the task
     `task_id`: the ones it filed, and the ones whose obligation names it
     (`_task_named_by`), which is all a record without a filing task can say.
-    A tampered record has none."""
+    The id counts as it is written, capitals included. A tampered record has
+    none."""
     entries, tampered = read_adjudications(run)
-    wanted = str(task_id or "").lower()
+    wanted = str(task_id or "")
     if tampered or not wanted:
         return []
     return [
@@ -1981,8 +1992,8 @@ def settled_petitions_for_task(run, task_id) -> list[dict]:
         if isinstance(e, dict) and isinstance(e.get("obligation"), str)
         and e.get("adjudication") in ("CONFIRMED", "REFUTED")
         and wanted in (
-            str(e.get("task") or "").lower(),
-            _task_named_by(_normalize_obligation(e["obligation"])))]
+            str(e.get("task") or ""),
+            _task_named_by(_as_written(e["obligation"])))]
 
 
 def record_confirmed_adjudications(run, adjudications) -> None:
@@ -3165,43 +3176,78 @@ REPLACEMENT_CRITERIA_RULE = (
 _ID_MARKS = "`*_#\"'()[]<>\u201c\u201d\u2018\u2019"
 
 
-def _plan_task_named_by(norm: str, task_ids: set[str]) -> "str | None":
-    """The task a normalised obligation names at its opening, or `None`. The
-    form `task <id>:` names one whatever the id looks like, also when the plan
-    (`task_ids`, lower-cased) no longer holds it. Without the colon
-    (`_task_named_by`: `task 1, ...`) only an id of the plan or a name with a
-    digit in it does: a clause that opens with the word ("Task runner output
-    ...") names none."""
-    opening = norm.lstrip(_ID_MARKS + " ")
+def _plan_task_named_by(obligation: str,
+                        task_ids: set[str]) -> "set[str] | None":
+    """The task of the plan (`task_ids`) that an obligation names at its
+    opening: its id alone, the empty set for a name that the plan does not
+    hold, or `None` when it names no task. An id is compared as it is written:
+    `Publish` and `publish` are two tasks, and the name of one is never read
+    as the other. The form `task <id>:` names a task whatever the id looks
+    like. Without the colon (`_task_named_by`: `task 1, ...`) only an id of
+    the plan or a name with a digit in it does: a clause that opens with the
+    word ("Task runner output ...") names none."""
     marks = f"[{re.escape(_ID_MARKS)}]*"
-    # The longest first: an id may itself hold a space or a colon.
-    for task_id in sorted(task_ids, key=len, reverse=True):
-        if re.match(rf"task\s+{marks}{re.escape(task_id)}{marks}\s*:", opening):
-            return task_id
+
+    def opens_on(task_id: str, text: str) -> bool:
+        return re.match(rf"task\s+{marks}{re.escape(task_id)}{marks}\s*:",
+                        text) is not None
+
+    opening = _as_written(obligation.strip().lstrip(_ID_MARKS + " "))
+    # An id may itself hold a space or a colon: the longest that the text
+    # opens on is the name, and of the ids that differ from it in capitals or
+    # spaces alone, the one the text spells out (a line break is a space).
+    folded = _normalize_obligation(opening)
+    found = [i for i in task_ids if opens_on(_normalize_obligation(i), folded)]
+    if found:
+        length = max(len(_normalize_obligation(i)) for i in found)
+        alike = [i for i in found if len(_normalize_obligation(i)) == length]
+        return set([i for text in (opening, " ".join(opening.split()))
+                    for i in alike if opens_on(i, text)][:1])
     named = _task_named_by(opening)
-    if named is not None and (named in task_ids
-                              or any(c.isdigit() for c in named)
-                              or re.match(r"task\s+[^\s:]+\s*:", opening)):
-        return named
+    if named is None:
+        return None
+    if named in task_ids:
+        return {named}
+    if (named.lower() in {i.lower() for i in task_ids}
+            or any(c.isdigit() for c in named)
+            or re.match(r"task\s+[^\s:]+\s*:", opening)):
+        return set()
     return None
 
 
-def _task_the_question_reads(norm: str, task_ids: set[str]) -> "str | None":
-    """The task a normalised obligation names for the further question of E.1
-    (`replacement_criteria_questions`): the text starts with `task` and an id
-    of the plan or a name with a digit in it (`_task_named_by`). Any other
-    opening names none there, so the judge is asked about the task whose
-    criteria the text matches. The answer is held to `_plan_task_named_by`,
-    as every replacement is."""
-    named = _task_named_by(norm)
-    if named is not None and (named in task_ids
-                              or any(c.isdigit() for c in named)):
-        return named
-    return None
+def _tasks_the_question_reads(obligation: str,
+                              task_ids: set[str]) -> "set[str] | None":
+    """What an obligation names for the further question of E.1
+    (`replacement_criteria_questions`), as `_plan_task_named_by` says it: the
+    text starts with `task` and an id of the plan, in whatever capitals, or a
+    name with a digit in it (`_task_named_by`). Any other opening names none
+    there, so the judge is asked about the task whose criteria the text
+    matches. The answer is held to `_plan_task_named_by`, as every replacement
+    is."""
+    named = _task_named_by(_normalize_obligation(obligation))
+    if named is None:
+        return None
+    ids = {i for i in task_ids if i.lower() == named}
+    return ids if ids or any(c.isdigit() for c in named) else None
+
+
+def _petition_on_file(open_petitions, obligation) -> "dict | None":
+    """The filed petition that an entry's `obligation` rules on: the first
+    with the same text under `_normalize_obligation`, or, of several such, the
+    first that also has its capitals."""
+    if not isinstance(obligation, str) or not obligation.strip():
+        return None
+    norm = _normalize_obligation(obligation)
+    same = [p for p in open_petitions or []
+            if isinstance(p, dict) and isinstance(p.get("obligation"), str)
+            and _normalize_obligation(p["obligation"]) == norm]
+    return next((p for p in same
+                 if p["obligation"].split() == obligation.split()),
+                same[0] if same else None)
 
 
 def _obligation_is_about(obligation: str, task: dict,
-                         named: "str | None") -> bool:
+                         named: "set[str] | None") -> bool:
     """Whether `obligation` is about `task`'s own `successCriteria`. One
     that names a task (`named`, as the caller reads its opening) is about
     that task and no other, whatever its text contains. One that names none
@@ -3212,7 +3258,7 @@ def _obligation_is_about(obligation: str, task: dict,
         return False
     norm_obligation = _normalize_obligation(obligation)
     if named is not None:
-        return named == str(task.get("id")).lower()
+        return str(task.get("id")) in named
     norm_current = _normalize_obligation(current)
     return (norm_current in norm_obligation
             or norm_obligation in norm_current)
@@ -3285,7 +3331,7 @@ def replacement_criteria_questions(adjudications, open_petitions,
     matches it) is of a `CRITERIA_AMENDMENT_TYPES` type and is about the own
     criteria of a task that can still be worked on (its status is not in
     `state.TASK_TERMINAL_STATUSES`). An obligation that names no task
-    (`_task_the_question_reads`) is about one only when it holds that task's
+    (`_tasks_the_question_reads`) is about one only when it holds that task's
     whole criteria, or quotes at least `_MIN_CRITERION_CLAUSE_ANCHOR`
     characters of them: a bare requirement reference that some criteria
     mention is not a clause of theirs, and neither is a part of the PRD
@@ -3298,12 +3344,8 @@ def replacement_criteria_questions(adjudications, open_petitions,
 
     if not isinstance(adjudications, list):
         return []
-    filed: dict[str, dict] = {}
-    for p in open_petitions or []:
-        if isinstance(p, dict) and isinstance(p.get("obligation"), str):
-            filed.setdefault(_normalize_obligation(p["obligation"]), p)
     tasks = [t for t in tasks or [] if isinstance(t, dict)]
-    task_ids = {str(t.get("id")).lower() for t in tasks}
+    task_ids = {str(t.get("id")) for t in tasks}
     out: list[dict] = []
     for index, item in enumerate(adjudications):
         if not isinstance(item, dict) or item.get("adjudication") != "CONFIRMED":
@@ -3315,14 +3357,14 @@ def replacement_criteria_questions(adjudications, open_petitions,
         if not isinstance(obligation, str) or not obligation.strip():
             continue
         norm = _normalize_obligation(obligation)
-        petition = filed.get(norm)
+        petition = _petition_on_file(open_petitions, obligation)
         if petition is None or petition.get("type") not in CRITERIA_AMENDMENT_TYPES:
             continue
-        named = _task_the_question_reads(norm, task_ids)
+        named = _tasks_the_question_reads(obligation, task_ids)
         about = [
             t for t in tasks
             if _obligation_is_about(obligation, t, named)
-            and (_task_named_by(norm) in task_ids
+            and (named
                  or ((len(norm) >= _MIN_CRITERION_CLAUSE_ANCHOR
                       or _normalize_obligation(t["successCriteria"]) in norm)
                      and not _is_about_the_prd(
@@ -3466,12 +3508,8 @@ def _amendment_decisions(adjudications, open_petitions, tasks: list[dict]):
     `criteria_amendment_refusals`."""
     if not adjudications:
         return
-    filed: dict[str, dict] = {}
-    for p in open_petitions or []:
-        if isinstance(p, dict) and isinstance(p.get("obligation"), str):
-            filed.setdefault(_normalize_obligation(p["obligation"]), p)
     tasks_by_id = {t.get("id"): t for t in tasks or [] if isinstance(t, dict)}
-    task_ids = {str(i).lower() for i in tasks_by_id}
+    task_ids = {str(i) for i in tasks_by_id}
     for item in adjudications:
         if not isinstance(item, dict) or item.get("adjudication") != "CONFIRMED":
             continue
@@ -3480,9 +3518,7 @@ def _amendment_decisions(adjudications, open_petitions, tasks: list[dict]):
             continue
         task_id = item.get("task_id")
         obligation = item.get("obligation")
-        norm = (_normalize_obligation(obligation)
-                if isinstance(obligation, str) else "")
-        petition = filed.get(norm) if norm else None
+        petition = _petition_on_file(open_petitions, obligation)
         task = None
         if not isinstance(task_id, str) or not task_id.strip():
             reason = NO_TASK_ID
@@ -3494,11 +3530,12 @@ def _amendment_decisions(adjudications, open_petitions, tasks: list[dict]):
             reason = OTHER_PETITION_TYPE
         elif _obligation_is_about(
                 obligation, task,
-                named := _plan_task_named_by(norm, task_ids)):
+                # The petition's own word, not the entry's copy of it.
+                named := _plan_task_named_by(petition["obligation"],
+                                             task_ids)):
             reason = None
         else:
-            reason = (NO_TEXT_MATCH
-                      if named is None or named == task_id.lower()
+            reason = (NO_TEXT_MATCH if named is None or task_id in named
                       else OTHER_TASK)
         yield item, task, reason
 
@@ -3545,10 +3582,10 @@ def criteria_amendment_candidates(adjudications, open_petitions,
        `successCriteria` (`_obligation_is_about`, the 'subject is the task's
        own successCriteria' gate the PRD's B.1 draws). One that opens with
        `task <id>:` is eligible for that task only, and for none when the
-       plan does not hold that id. One that names no task is eligible
-       exactly when its normalised text contains the task's whole criteria
-       or is contained in them; a reference to the PRD in either text
-       changes nothing. The caller therefore passes every open
+       plan does not hold that id, capitals included. One that names no
+       task is eligible exactly when its normalised text contains the task's
+       whole criteria or is contained in them; a reference to the PRD in
+       either text changes nothing. The caller therefore passes every open
        filing, also one that `_obligation_is_history` keeps from the
        review's prompt. (`_is_about_the_prd` belongs to the further
        question, `replacement_criteria_questions`, alone.)
