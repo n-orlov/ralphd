@@ -1401,8 +1401,8 @@ reported, until a frame of the controller's gives the authority to start it agai
 It then keeps one outbound websocket to `controller_url` (`ralphd.dist.worker.link`). Each dial takes the
 next attempt number, and each connection begins with [the opening](#the-opening), then a scan and its `hello`. A dial that fails and a
 link that ends are followed by another dial after a backoff that doubles from `backoff_base` to
-`backoff_ceiling` seconds, less a random part of up to half of it, and starts over once a link has
-carried a frame. A failed scan waits the same way. The deadlines of a link are under "Heartbeats and the
+`backoff_ceiling` seconds, less a random part of up to half of it, and starts over once a link
+was welcomed. A failed scan waits the same way. The deadlines of a link are under "Heartbeats and the
 handshake timeout" below.
 
 The controller's frames are handled one at a time (`ralphd.dist.worker.session`). A frame that names
@@ -1763,7 +1763,8 @@ waits; the first copy is handled, and answered, in its turn.
 
 One handshake timeout, `heartbeat_deadline` seconds in length, runs on the worker from the dial until the
 link's own welcome is received, and covers TCP, TLS, the upgrade, the opening, the scan, the `hello` and the
-`welcome`. No frame before the `welcome` restarts it. The controller has one of the same length from the
+`welcome`. No frame before the `welcome` restarts it, and any other frame of the link in the place of the
+`welcome` ends the link, which counts as one that was never welcomed. The controller has one of the same length from the
 accepted connection to the `welcome`, the upgrade included, and then as long for the first frame after it.
 A handshake that misses it is aborted
 and ends `handshake_timeout`; the controller records it in the history once it has admitted the `hello`,

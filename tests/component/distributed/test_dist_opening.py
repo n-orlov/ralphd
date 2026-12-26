@@ -9,6 +9,7 @@ import contextlib
 import functools
 import socket
 import sqlite3
+from types import SimpleNamespace
 
 import pytest
 
@@ -562,7 +563,7 @@ async def _worker_stages(delays: dict[str, float]) -> tuple[str, str | None]:
         await link.open(url)
         await link.authenticate(node="node-a", identity="inst-a", key=CURRENT)
         await link.send("hello")
-        await link.serve(handle)
+        await link.serve(handle, await link.welcome())
 
     reached = "nothing"
     async with websocket_server(controller, "127.0.0.1", 0, process_request=upgrade, open_timeout=None) as server:
@@ -676,34 +677,109 @@ class _Scans:
         return Scanned(None)
 
 
-@pytest.mark.parametrize("held", [(), (CURRENT,), (CURRENT, OTHER)], ids=["no-key", "one", "two"])
-async def test_each_refused_dial_gives_the_other_key_its_turn(held) -> None:
+async def _keys_named(controller, held, dials: int) -> list:
+    """The key ids that the first `dials` dials of a worker with the keys `held` name, `controller`
+    answering each one's connection, given what its `connect` named."""
     named: list = []
 
-    async def controller(connection) -> None:
+    async def answering(connection) -> None:
         named.append(codec.decode(await connection.recv())["key"])
-        await connection.close(1008, "node_key_not_current")
+        with contextlib.suppress(ConnectionClosed):
+            await controller(connection)
+
+    async def handled(message: str) -> None: ...
 
     scanner = _Scans()
-    async with transport.listen(controller, "127.0.0.1", 0) as server:
+    async with transport.listen(answering, "127.0.0.1", 0) as server:
         config = {
             "controller_url": f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}", "heartbeat_deadline": 1000,
             "backoff_base": 1, "backoff_ceiling": 1,
         }
         dialling = asyncio.ensure_future(worker_link.stay_linked(
-            scanner, config, lambda send: pytest.fail("no link"), jitter=lambda: 0.0, keys=lambda: held
+            scanner, config, lambda send: SimpleNamespace(handle=handled, close=lambda: None),
+            jitter=lambda: 0.0, keys=lambda: held,
         ))
         try:
-            for count in range(1, 5):
+            for count in range(1, dials + 1):
                 await wait_for_event_async(lambda count=count: len(named) == count or None, what=f"dial {count}")
-                await wait_for_event_async(scanner.clock.next_deadline, what="the backoff")
+                # the backoff's wait, once the link and its deadline are over
+                await wait_for_event_async(
+                    lambda: scanner.clock.next_deadline() == scanner.clock.monotonic() + 1 or None,
+                    what="the backoff",
+                )
                 scanner.clock.advance(1)
         finally:
             dialling.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await dialling
+    return named[:dials]
+
+
+@pytest.mark.parametrize("held", [(), (CURRENT,), (CURRENT, OTHER)], ids=["no-key", "one", "two"])
+async def test_each_refused_dial_gives_the_other_key_its_turn(held) -> None:
+    async def controller(connection) -> None:
+        await connection.close(1008, "node_key_not_current")
+
     ids = [key.key_id for key in held] or [None]
-    assert named[:4] == [ids[turn % len(ids)] for turn in range(4)]
+    assert await _keys_named(controller, held, 4) == [ids[turn % len(ids)] for turn in range(4)]
+
+
+_PROCEED = frames.encode_frame("proceed").decode()
+
+
+_NUMBERED = frames.encode_frame("evidence_ack", link=1, attempt=1, number=1, id=1, generation=1).decode()
+
+# what a controller sends after the `hello` -> none of them is this link's `welcome`
+NO_WELCOME = {
+    "nothing": (),
+    "a_second_proceed": (_PROCEED,),
+    "a_challenge": (_CHALLENGE,),
+    "a_heartbeat": (frames.encode_frame("heartbeat", link=1, attempt=1).decode(),),
+    "a_numbered_frame": (_NUMBERED,),
+    "a_worker_s_frame": (_frame("proof"),),
+    "no_frame": ("{",),
+    "binary": (b"binary",),
+    "a_welcome_that_does_not_decode": (_WELCOME.replace('"generation":1', '"generation":"1"'),),
+    "a_welcome_behind_another_frame": (_PROCEED, _WELCOME),
+}
+
+
+@pytest.mark.parametrize("case", NO_WELCOME)
+async def test_a_link_that_ends_without_its_welcome_gives_the_other_key_its_turn(case: str) -> None:
+    async def controller(connection) -> None:
+        await connection.send(_PROCEED)
+        await connection.recv()  # the hello
+        for message in NO_WELCOME[case]:
+            attempt = f'"attempt":{len(dials)}'
+            await connection.send(
+                message if isinstance(message, bytes) else message.replace('"attempt":1', attempt),
+                text=isinstance(message, str),
+            )
+        if not NO_WELCOME[case]:
+            await connection.close()
+        await connection.wait_closed()  # the worker ends it
+
+    dials: list = []
+
+    async def counting(connection) -> None:
+        dials.append(connection)
+        await controller(connection)
+
+    assert await _keys_named(counting, (CURRENT, OTHER), 3) == [CURRENT.key_id, OTHER.key_id, CURRENT.key_id]
+
+
+async def test_a_link_lost_after_its_welcome_gives_no_other_key_a_turn() -> None:
+    dials: list = []
+
+    async def controller(connection) -> None:
+        dials.append(connection)
+        if len(dials) == 1:
+            await connection.send(_PROCEED)
+            await connection.recv()
+            await connection.send(_WELCOME)
+        await connection.close()
+
+    assert await _keys_named(controller, (CURRENT, OTHER), 3) == [CURRENT.key_id, CURRENT.key_id, OTHER.key_id]
 
 
 async def test_a_worker_with_two_keys_tries_them_in_turn_and_deletes_neither(

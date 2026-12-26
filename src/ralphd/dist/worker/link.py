@@ -9,7 +9,9 @@ received: TCP, TLS, the upgrade, the opening, the scan, the `hello` and the `wel
 (``handshake_timeout``).
 From then on the controller has the heartbeat deadline to be heard from, by any frame
 (``heartbeat_timeout``). A frame of a superseded link, a `welcome` too, is dropped as it is read: it
-is not this link's welcome, the controller is not heard by it, and it moves neither deadline.
+is not this link's welcome, the controller is not heard by it, and it moves neither deadline. Any
+other frame in the place of the `welcome` ends the link, which was then never welcomed
+(`SocketLink.welcome`).
 
 Frames are read apart from their handling and reading never waits for it, however far it is behind,
 so a handler that is slow is no silence of the controller's and one stuck in a send to a dead peer is
@@ -18,7 +20,7 @@ nothing else.
 
 A link that ends, and a dial that fails, is followed by another after a backoff that doubles from
 `base` to `ceiling` seconds (`backoff`), less a drawn part of up to half of it (`jittered`), and
-starts over once a link has carried a frame.
+starts over once a link was welcomed.
 """
 
 from __future__ import annotations
@@ -94,7 +96,7 @@ class SocketLink:
         self.number: int | None = None  # the link id, of the welcome
         self.welcomed = False
         self.cause: str | None = None  # why this end aborted it for silence
-        self.heard: float | None = None  # when its last frame came, on the clock
+        self.heard: float | None = None  # when its last frame came, from the welcome on, on the clock
         self._dialling: asyncio.Future[Any] | None = None
 
     async def open(self, url: str) -> None:
@@ -117,7 +119,7 @@ class SocketLink:
             raise TimeoutError(transport.HANDSHAKE_TIMEOUT)
 
     def _missed(self) -> None:
-        self.cause = transport.HEARTBEAT_TIMEOUT if self.welcomed else transport.HANDSHAKE_TIMEOUT
+        self.cause = transport.HEARTBEAT_TIMEOUT if self.heard is not None else transport.HANDSHAKE_TIMEOUT
         number = "" if self.number is None else f" {self.number}"
         print(f"worker: link{number} ended: {self.cause}", file=sys.stderr, flush=True)
         if self.connection is not None:
@@ -167,6 +169,36 @@ class SocketLink:
             raise Unacceptable(f"a {frame.type} frame in the opening")
         return frame
 
+    async def welcome(self) -> str:
+        """The `welcome` that answers the `hello` sent on this link: it alone ends the handshake
+        timeout, and a heartbeat's runs from it. Any other frame of the link in its place ends the
+        link."""
+        try:
+            while frames.is_superseded(
+                message := await transport.recv_text(self.connection), link=None, attempt=self.attempt
+            ):
+                pass
+        except transport.LINK_ERRORS:
+            if self.watch.passed:
+                raise TimeoutError(transport.HANDSHAKE_TIMEOUT) from None
+            raise
+        if self.watch.passed:  # read behind the abort
+            raise TimeoutError(transport.HANDSHAKE_TIMEOUT)
+        try:
+            frame = frames.decode_frame(message, sender=frames.CONTROLLER)
+        except (codec.CodecError, frames.FrameRefusal) as exc:
+            raise Unacceptable(str(exc)) from None
+        if frame.type != "welcome":
+            raise Unacceptable(f"a {frame.type} frame before the welcome")
+        self.welcomed = True
+        self.number = frame.link
+        self._heard()
+        return message
+
+    def _heard(self) -> None:
+        self.watch.arm()
+        self.heard = self.clock.monotonic()
+
     async def close(self) -> None:
         self.watch.cancel()
         timer = self.clock.call_later(self.deadline, self.abort)
@@ -180,12 +212,15 @@ class SocketLink:
         if self.connection is not None:
             transport.abort(self.connection)
 
-    async def serve(self, handle: Handle) -> bool:
-        """Hand every frame of this link to `handle` until it ends; whether any came."""
+    async def serve(self, handle: Handle, *first: str) -> bool:
+        """Hand every frame of this link to `handle` until it ends, `first` (its `welcome`) before
+        those still to be read; whether there was any."""
         inbox: asyncio.Queue[str | Exception] = asyncio.Queue()
-        waiting: set[str] = set()  # what is in it
-        reading = asyncio.ensure_future(self._read(inbox, waiting))
+        waiting = set(first)  # what is in it
+        for message in first:
+            inbox.put_nowait(message)
         heard = False
+        reading = asyncio.ensure_future(self._read(inbox, waiting))
         try:
             while True:
                 message = await inbox.get()
@@ -207,18 +242,15 @@ class SocketLink:
             self.watch.cancel()
 
     async def _read(self, inbox: asyncio.Queue[str | Exception], waiting: set[str]) -> None:
-        """Read the link's frames into `inbox`, then what ended it. The deadline runs from each frame
-        to the next, whatever the handler does: the handshake's until the first, a heartbeat's after
-        it. A superseded link's frame is none of them. So nothing here may wait but the reading."""
+        """Read the link's frames into `inbox`, then what ended it. A heartbeat's deadline runs from
+        each frame to the next, whatever the handler does. A superseded link's frame is none of them. So
+        nothing here may wait but the reading."""
         try:
             while True:
                 message = await transport.recv_text(self.connection)
                 if frames.is_superseded(message, link=self.number, attempt=self.attempt):
                     continue
-                self.watch.arm()
-                self.heard = self.clock.monotonic()
-                if not self.welcomed:
-                    self._welcome(message)
+                self._heard()
                 if inbox.qsize() >= INBOX and message in waiting:
                     continue
                 waiting.add(message)
@@ -226,14 +258,6 @@ class SocketLink:
         except Exception as exc:  # the handler raises it, after the frames already read
             self.watch.cancel()  # the connection is over: no silence is left to find
             inbox.put_nowait(exc)
-
-    def _welcome(self, message: str) -> None:
-        """The first frame ends the handshake; one that is no welcome ends the link when handled."""
-        self.welcomed = True
-        try:
-            self.number = frames.peek_envelope(message)[0]
-        except codec.CodecError:
-            pass
 
 
 class Renewal:
@@ -296,7 +320,9 @@ async def stay_linked(
                 link = await greet(scanner, dial, delay=delay)
                 linked = session(link.send)
                 try:
-                    failures = 0 if await link.serve(linked.handle) else failures + 1
+                    welcome = await link.welcome()
+                    failures = 0
+                    await link.serve(linked.handle, welcome)
                 finally:
                     linked.close()
             except _ENDED as exc:
