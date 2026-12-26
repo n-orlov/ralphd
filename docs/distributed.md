@@ -435,12 +435,13 @@ listener, and its worker listener is plain `ws://`.
 A configuration that cannot be used exits 2. A refusal prints `controller: <reason>: <detail>` on standard
 error and exits 1.
 
-Both forms first take the controller lock, a `flock` on `<catalogue>.lock` that the process holds for its
-life; the kernel drops it when the process dies. A second controller, and an `--init` beside a running one,
+Every form of the command, [the offline recovery](#recovering-an-admin-token) included, first takes the
+controller lock, a `flock` on `<catalogue>.lock` that the process holds for its life; the kernel drops it
+when the process dies. A second controller, and an `--init` or a recovery beside a running one,
 is refused `controller_locked` before it looks at the catalogue. The lock file is the one thing a refused
 command leaves behind. When it cannot be opened at all (no such directory), nothing starts and nothing is
-created: an ordinary start gives the file's own reason from the classification below, `--init`
-`catalogue_unreadable`.
+created: an ordinary start gives the file's own reason from the classification below, `--init` and a
+recovery `catalogue_unreadable`.
 
 `--init` is the only path that creates a catalogue. It refuses a path that is not the one allowed form
 (`catalogue_path_unsupported`) and an existing file or `-wal` (`already_initialised`), then creates the file
@@ -460,7 +461,8 @@ first-admin mark in the catalogue makes one admin token with a life of 7 days, w
 `first_admin_file` and then, in one commit, stores its SHA-256, an audit row (principal `bootstrap`,
 action `first_admin`, the token id as its target) and the mark. The token is named `first-admin`; the file
 holds it and a newline, mode `0600`. Keep the file's directory closed to other users. (This build does
-not start with `auth` `token` yet, see [the configuration](#the-controllers-configuration).)
+not start with `auth` `token` yet, see [the configuration](#the-controllers-configuration); the
+[recovery](#recovering-an-admin-token) below does run.)
 
 The file is published so that a crash at any point leaves no half-written one: a temporary file beside it
 (`O_EXCL`, `0600`) is written and synced, given the final name by a rename that replaces nothing; the
@@ -478,6 +480,35 @@ catalogue is migrated when a migration is due. A start that has to write the fil
 Once the mark is committed no start ever makes a token [`no_token_per_restart`], whether the file is
 still there or not, and whether the token is revoked, expired or in use. The file is not read again, so
 its operator may remove it.
+
+### Recovering an admin token
+
+When no admin token is left to use (the file is lost, the token revoked or expired), recovery is explicit
+and offline:
+
+```
+python -m ralphd.dist.controller --new-admin-token <config> --token-file <new path>
+```
+
+Stop the controller first: the command takes [the controller lock](#creating-the-catalogue-and-starting-on-it),
+so beside a running one it is refused `controller_locked`. It reads the same configuration, refuses the
+same forbidden combinations and open directories as `--init`, and does not use `first_admin_file`. It
+makes one more admin token with a life of 7 days, publishes it to `--token-file` by the steps above, and
+then, in one commit, stores its SHA-256 and an audit row (principal `offline`, action `new_admin_token`,
+the token id as its target). The token is named `offline-admin-` and its id. It prints the token id,
+never the token, and exits 0. Earlier tokens stay as they are; revoke those that are not wanted.
+
+It works under a hold and under the stop, which govern runs and not security. Run before the first start
+with `auth` `token`, it sets the first-admin mark too, so that start makes no token.
+
+A catalogue of another schema version is refused and left unchanged (`catalogue_unsupported`, or
+`catalogue_too_new`): the recovery migrates nothing, so an older catalogue has to be migrated by a start
+first. A catalogue is otherwise judged as on a start, by the classification and the consistency check.
+
+The file at `--token-file` is judged as `first_admin_file` is: it has to be new, or what a recovery that
+crashed between publishing and committing left, which is adopted. So after an interrupted recovery, run
+the same command again. It is refused `first_admin_file_unsafe` when the earlier run had committed: the
+token in the file is then usable as it is. A new path always makes another token.
 
 ### The worker listener
 
@@ -2086,6 +2117,7 @@ version and rows are as they were.
 | none | the directory of the catalogue or of the admin socket is open to group or others, or another user's | `directory_not_private` |
 | none | a verb or command kind names no action of the policy (judged before the worker listener) | `unlisted_route` |
 | none | with `auth` `token`, the file at `first_admin_file` is not what [a crash of the first start](#the-first-admins-token) leaves; judged before a migration when one is due | `first_admin_file_unsafe` |
+| none | the file at [`--token-file`](#recovering-an-admin-token) exists and is not what a crash of an earlier recovery leaves | `first_admin_file_unsafe` |
 
 The worker listener's refusal is judged before all of these, and creates not even the lock file:
 

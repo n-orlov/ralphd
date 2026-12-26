@@ -1,4 +1,4 @@
-"""The first admin's token (PRD B.6), minted and published once.
+"""The first admin's token (PRD B.6), minted and published once, and its offline recovery.
 
 With ``auth: token``, a start that finds no first-admin mark in the catalogue writes one admin token,
 with a life of 7 days, to the configured file, and only then commits its hash, its audit row (principal
@@ -15,6 +15,11 @@ Anything else is `FileUnsafe`, with nothing changed; a second link is so under a
 
 A start that also has to migrate asks `check` of the classified copy first, so that it refuses before
 the migration.
+
+**Recovery** (`recover`, run by ``--new-admin-token`` under the controller lock) publishes another admin
+token of the same life by the same rules to a path its caller names, commits it with an audit row of
+principal ``offline``, and sets the mark where it is missing. It asks `check_new` of the classified copy
+first. No hold and no stop bars it: they govern runs, not security (B.7).
 """
 
 from __future__ import annotations
@@ -37,6 +42,8 @@ UNSAFE = "first_admin_file_unsafe"
 KEY = "first_admin_file"
 ACTION = "first_admin"
 NAME = "first-admin"
+RECOVERY = "new_admin_token"
+RECOVERY_NAME = "offline-admin"  # followed by the token id: a name is unique among unrevoked tokens
 DAYS = 7
 _DAY = 24 * 60 * 60
 _LONGEST = 4096  # bytes: no token of ours is near it
@@ -163,22 +170,50 @@ def publish(path: str, catalogue_id: str, known: frozenset[str], fs: Filesystem 
     return adopted
 
 
+def check_new(conn: sqlite3.Connection, catalogue_id: str, path: str, fs: Filesystem = REAL) -> None:
+    """Refuse, changing nothing, what `recover` would refuse of the catalogue `conn` reads."""
+    _look(path, catalogue_id, _known(conn), fs)
+
+
+def _commit(
+    controller: Controller,
+    ledger: Ledger,
+    minted: tokens.Minted,
+    by: audit.Principal,
+    action: str,
+    name: str,
+) -> None:
+    """The one commit of a published token: its row, its audit row and, where it is missing, the mark."""
+    at = now(controller)
+    created = int(controller.clock.time())
+    request = audit.Request(by, "offline", action, minted.token_id)
+
+    def record(view: View) -> Decision:
+        row = tokens.row_of(
+            view, minted, name=name, role="admin", actions=None, creator=by.id,
+            created_at=created, expires_at=created + DAYS * _DAY,
+        )
+        mark = Write(
+            "UPDATE catalogue_meta SET first_admin_generation = ? WHERE id = 1 AND first_admin_generation IS NULL",
+            (view.next_generation,),
+        )
+        return Decision([row, mark, *audit.acceptance_rows(view, request, at=at)])
+
+    ledger.transition(record)
+
+
 def start_step(controller: Controller, ledger: Ledger, path: str | None, fs: Filesystem = REAL) -> None:
     """The step of a start with ``auth: token``, before anything is served."""
     marked, catalogue_id, known = ledger.read(lambda view: (_marked(view), view.catalogue_id, _known(view)))
     if marked and seam.enabled("no_token_per_restart"):
         return
     minted = publish(_needed(path), catalogue_id, known, fs)
-    at = now(controller)
-    created = int(controller.clock.time())
-    request = audit.Request(audit.BOOTSTRAP, "offline", ACTION, minted.token_id)
+    _commit(controller, ledger, minted, audit.BOOTSTRAP, ACTION, NAME)
 
-    def record(view: View) -> Decision:
-        row = tokens.row_of(
-            view, minted, name=NAME, role="admin", actions=None, creator=audit.BOOTSTRAP.id,
-            created_at=created, expires_at=created + DAYS * _DAY,
-        )
-        mark = Write("UPDATE catalogue_meta SET first_admin_generation = ? WHERE id = 1", (view.next_generation,))
-        return Decision([row, mark, *audit.acceptance_rows(view, request, at=at)])
 
-    ledger.transition(record)
+def recover(controller: Controller, ledger: Ledger, path: str, fs: Filesystem = REAL) -> str:
+    """Publish a new admin token to `path` and commit it; its id."""
+    catalogue_id, known = ledger.read(lambda view: (view.catalogue_id, _known(view)))
+    minted = publish(path, catalogue_id, known, fs)
+    _commit(controller, ledger, minted, audit.OFFLINE, RECOVERY, f"{RECOVERY_NAME}-{minted.token_id}")
+    return minted.token_id

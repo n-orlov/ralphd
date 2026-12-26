@@ -536,11 +536,14 @@ def package_sources() -> dict[str, str]:
 # table itself, `_name[1]` the second column of one whose values are tuples
 CALLS: dict[str, str] = {
     # -- the controller: a worker's connection, its hello --
-    "controller.start.main": "&serve_forever _start",
+    "controller.start.main": "&serve_forever _start _recover",
     "controller.start._start": "check_actions check_worker_listener check_directories open_catalogue .serve"
     " controller.first_admin.start_step controller.refusals.Refusals.write_counts",
-    "controller.first_admin.start_step": "&start_step.record controller.ledger.Ledger.transition !no_token_per_restart",
-    "controller.first_admin.start_step.record": "controller.tokens.row_of controller.audit.acceptance_rows",
+    "controller.start._recover": "check_directories open_for_recovery controller.first_admin.recover",
+    "controller.first_admin.start_step": "_commit !no_token_per_restart",
+    "controller.first_admin.recover": "_commit",
+    "controller.first_admin._commit": "&_commit.record controller.ledger.Ledger.transition",
+    "controller.first_admin._commit.record": "controller.tokens.row_of controller.audit.acceptance_rows",
     "controller.start.check_actions": "controller.policy.unlisted !unlisted_route_refused",
     "controller.start.check_worker_listener": "!offloopback_needs_node_key",
     "controller.start.check_directories": "protocol.private.problem",
@@ -884,6 +887,9 @@ ENTRIES: dict[str, str] = {
         " retry_same_principal",
     "controller.tokens.revoke":
         "audit_with_write judged_in_one_step ledger_atomic request_bound_once retry_same_principal",
+    # the offline recovery of an admin token
+    "controller.first_admin.recover":
+        "audit_with_write ledger_atomic",
     # a refusal that is counted: of a read, or of a line by a caller who presents a credential
     "controller.admin_server.Admin._tally":
         "audit_with_write ledger_atomic",
@@ -951,7 +957,7 @@ HANDED: dict[str, str] = {
     "controller.assignments._assign": "controller.assignments.dispatch",
     "controller.classification.receive.decide": "controller.classification.receive",
     "controller.delivery.record_disconnect.decide": "controller.delivery.record_disconnect",
-    "controller.first_admin.start_step.record": "controller.first_admin.start_step",
+    "controller.first_admin._commit.record": "controller.first_admin._commit",
     "controller.manifest_transition.apply_hello.decide": "controller.manifest_transition.apply_hello",
     "controller.refusals.Refusals._commit.decide": "controller.refusals.Refusals._commit",
     "controller.start.recover_backups.record": "controller.start.recover_backups",
@@ -983,11 +989,11 @@ CALLERS: dict[str, str] = {
     "controller.audit._row": "acceptance_rows replay_rows refusal_rows backup_started backup_finished",
     "controller.audit.binding_row": "acceptance_rows backup_started",
     "controller.audit.acceptance_rows": "controller.admin_server.Admin._commit.decide controller.commands._bind"
-    " controller.tokens.create.judge controller.tokens.revoke.judge controller.first_admin.start_step.record",
+    " controller.tokens.create.judge controller.tokens.revoke.judge controller.first_admin._commit.record",
     "controller.audit.replay_rows": "controller.admin_server.Admin._commit.decide"
     " controller.admin_server.Admin._backup.begin controller.commands._bind"
     " controller.tokens.create.judge controller.tokens.revoke.judge",
-    "controller.tokens.row_of": "create.judge controller.first_admin.start_step.record",
+    "controller.tokens.row_of": "create.judge controller.first_admin._commit.record",
     "controller.audit.refusal_rows": "controller.writes.commit.decide controller.writes.refused.row"
     " controller.refusals.Refusals._commit.decide",
     "controller.audit.backup_started": "controller.admin_server.Admin._backup.begin",
@@ -1028,7 +1034,8 @@ ALONE: dict[str, str] = {
     LEDGER_COMMIT: "Ledger.transition",
     "controller.ledger.Ledger._abandon": "Ledger._commit",
     "controller.ledger._anything": "Ledger._commit Ledger._abandon",
-    "controller.ledger.Ledger": "controller.start._start controller.start.<body>",  # the latter in a type
+    "controller.ledger.Ledger": "controller.start._start controller.start._recover"
+    " controller.start.<body>",  # the last in a type
     ".set_authorizer": "controller.ledger.Ledger.__init__ controller.ledger.Ledger._commit"
     " controller.ledger.Ledger._abandon",
     "._conn": "controller.ledger.View.execute controller.ledger.View.catalogue_id controller.ledger.View.generation"
@@ -1040,7 +1047,8 @@ ALONE: dict[str, str] = {
     ".?": "",
     "store.catalogue.create_catalogue": "controller.start.init_catalogue",
     "store.catalogue.migrate": "create_catalogue controller.start.open_catalogue",
-    "store.catalogue.open_connection": "create_catalogue controller.start.open_catalogue store.backup.backup",
+    "store.catalogue.open_connection": "create_catalogue controller.start.open_catalogue"
+    " controller.start.open_for_recovery store.backup.backup",
     "controller.start.init_catalogue": "_init",
     "controller.start.open_catalogue": "_start",
 }

@@ -28,6 +28,8 @@ reaches those writes.
 
 - **The first one.** A controller with `auth: token` writes one admin token, named `first-admin`, to a
   file on its first start ([the first admin's token](distributed.md#the-first-admins-token)).
+- **Recovery.** With the controller stopped, `--new-admin-token` makes another admin token and writes it
+  to a new file ([recovering an admin token](distributed.md#recovering-an-admin-token)).
 - **Shape.** `rdc_t_<controller id>_<token id>_<secret>`: the catalogue's id, a random id of 32
   hexadecimal characters and a secret of 256 random bits in hexadecimal. The catalogue holds the SHA-256
   of the whole token, never the token or its secret. A presented token is looked up by its id, and its

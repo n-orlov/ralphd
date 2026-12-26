@@ -1,6 +1,7 @@
 """How the controller starts (PRD Decision 8, P.14, D.3 rows 1-10).
 
-``python -m ralphd.dist.controller [--init] <config>``.
+``python -m ralphd.dist.controller [--init] <config>``, and
+``python -m ralphd.dist.controller --new-admin-token <config> --token-file <new path>``.
 
 The configuration is one JSON object (``ralphd.dist.controller.config``).
 
@@ -13,7 +14,7 @@ service's user's alone (``ralphd.dist.protocol.private``).
 With ``auth: token`` an ordinary start also mints the first admin's token once
 (``ralphd.dist.controller.first_admin``).
 
-Both forms first take the controller lock, a ``flock`` on ``<catalogue>.lock`` that the process keeps
+Every form first takes the controller lock, a ``flock`` on ``<catalogue>.lock`` that the process keeps
 for its life. ``--init`` then creates the catalogue, and is the only path that ever does. An ordinary
 start classifies a private copy of the catalogue and only then, having passed every row, opens it,
 runs the migrations, whose result passes the consistency check before it commits, gives that
@@ -21,6 +22,9 @@ connection to the ledger and opens its listener and admin socket.
 
 A verb or command kind that names no action of the policy stops an ordinary start before anything else
 [``unlisted_route_refused``].
+
+``--new-admin-token`` is the offline recovery of an admin token (``ralphd.dist.controller.first_admin``).
+It opens only a catalogue of this build's schema version, and migrates, serves and listens to nothing.
 """
 
 from __future__ import annotations
@@ -60,8 +64,8 @@ from ralphd.dist.protocol.clock import SystemClock
 from ralphd.dist.protocol.durable import REAL
 from ralphd.dist.store import catalogue as store
 from ralphd.dist.store import classify as cls
+from ralphd.dist.store import consistency, upgrading
 from ralphd.dist.store.consistency import INCONSISTENT
-from ralphd.dist.store import upgrading
 
 EXIT_REFUSED = 1
 EXIT_BAD_CONFIG = 2
@@ -211,6 +215,31 @@ def open_catalogue(catalogue: str, *, also: upgrading.Also | None = None, **seam
     return conn
 
 
+def open_for_recovery(catalogue: str, token_file: str, **seams: Any) -> sqlite3.Connection:
+    """The offline recovery's open, under the lock: a catalogue that passes the classification and the
+    consistency check, holds this build's schema version, which nothing here changes, and whose token
+    file `first_admin.check_new` takes. A refusal leaves every file as it was."""
+
+    def then(copy: sqlite3.Connection, found: cls.Classification) -> cls.Classification:
+        if found.schema_version != store.latest_version():
+            return cls.Classification(
+                store.UNSUPPORTED,
+                f"schema version {found.schema_version} is not this build's {store.latest_version()},"
+                " and a recovery migrates nothing",
+            )
+        assert found.catalogue_id is not None
+        first_admin.check_new(copy, found.catalogue_id, token_file)
+        return found
+
+    verdict = consistency.inspect(catalogue, then=then, **seams)[0]
+    if verdict.reason is not None:
+        raise StartRefused(verdict.reason, verdict.detail)
+    try:
+        return store.open_connection(catalogue, connect=seams.get("connect", _connect))
+    except store.CatalogueUnsupported as exc:
+        raise StartRefused(store.UNSUPPORTED, str(exc)) from None
+
+
 async def serve_forever(controller: Controller, config: dict[str, Any], ledger: Ledger) -> None:
     """Open the worker listener, then the admin socket (mode ``0600``), and serve until cancelled."""
     deadline = config["heartbeat_deadline"]
@@ -300,19 +329,58 @@ def _init(catalogue: str, seams: dict[str, Any]) -> None:
     print(new_id, flush=True)
 
 
+def _recover(catalogue: str, config: dict[str, Any], token_file: str, seams: dict[str, Any]) -> None:
+    check_directories(config)
+    try:
+        lock = take_lock(catalogue)
+    except OSError as exc:
+        raise StartRefused(cls.UNREADABLE, f"cannot take the controller lock: {exc}") from None
+    with lock:
+        try:
+            conn = open_for_recovery(catalogue, token_file, **seams)
+            try:
+                controller = Controller(clock=SystemClock())
+                token_id = first_admin.recover(controller, Ledger(conn), token_file)
+            finally:
+                conn.close()
+        except first_admin.FileUnsafe as exc:
+            raise StartRefused(first_admin.UNSAFE, str(exc)) from None
+    print(token_id, flush=True)
+
+
+def _arguments(argv: list[str]) -> tuple[str, str, str | None] | None:
+    """The form of the command, its configuration and its token file; ``None`` when it is none."""
+    match argv:
+        case ["--new-admin-token", config, "--token-file", token_file] if token_file:
+            # made absolute without normalising, so that the system resolves what the caller wrote
+            return "recover", config, os.path.join(os.getcwd(), token_file)
+        case ["--init", config]:
+            return "init", config, None
+        case [config] if config not in ("--init", "--new-admin-token"):
+            return "start", config, None
+    return None
+
+
 def main(argv: list[str], *, serve: Serve = serve_forever, **seams: Any) -> int:
     """Run one form of the command; `serve` and the classifier's `seams` are a test's to replace."""
-    init = argv[:1] == ["--init"]
-    rest = argv[1:] if init else argv
-    if len(rest) != 1:
-        print("usage: python -m ralphd.dist.controller [--init] <config>", file=sys.stderr)
+    arguments = _arguments(argv)
+    if arguments is None:
+        print(
+            "usage: python -m ralphd.dist.controller [--init] <config>\n"
+            "       python -m ralphd.dist.controller --new-admin-token <config> --token-file <new path>",
+            file=sys.stderr,
+        )
         return EXIT_BAD_CONFIG
+    form, path, token_file = arguments
     try:
-        config = load_config(rest[0])
-        if init:
+        config = load_config(path)
+        if form == "init":
             check_combinations(config)
             check_directories(config)
             _init(config["catalogue"], seams)
+        elif token_file is not None:
+            check_combinations(config)
+            _recover(config["catalogue"], config, token_file, seams)
         else:
             _start(config["catalogue"], config, serve, seams)
     except BadConfig as exc:

@@ -1,4 +1,5 @@
-"""``python -m ralphd.dist.controller [--init] <config>``."""
+"""``python -m ralphd.dist.controller [--init] <config>``, and the offline recovery of an admin token,
+``python -m ralphd.dist.controller --new-admin-token <config> --token-file <new path>``."""
 
 from __future__ import annotations
 

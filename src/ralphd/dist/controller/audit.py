@@ -44,6 +44,8 @@ class Principal:
 LOCAL = Principal("local", "local", "admin")
 # the start step that mints the first admin's token (B.6)
 BOOTSTRAP = Principal("bootstrap", "bootstrap", "admin")
+# the offline recovery of an admin token (B.6), whoever runs it
+OFFLINE = Principal("offline", "offline", "admin")
 
 
 @dataclass(frozen=True)
