@@ -125,5 +125,7 @@ def test_a_run_id_that_leaves_the_runs_directory_is_an_unknown_run(seeded, ask, 
 
         assert status == 404 and MARKER not in body, (method, route, status, body)
         assert json.loads(body) == {"error": f"run {run_id} not found"}, (method, route)
+    status, body, _etag = ask(f"/{run_id}", "DELETE")
+    assert status == 404 and "not found" in json.loads(body)["error"], (status, body)
 
     assert opened == []
