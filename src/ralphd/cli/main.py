@@ -2056,15 +2056,29 @@ def image_exists(ref: str) -> bool:
     return sh([DOCKER, "image", "inspect", ref]).returncode == 0
 
 
-#: What `docker image inspect` says, in full, of an image the daemon has not.
-#: The reference is not compared: docker names it in its own spelling.
+#: The sentence in which `docker image inspect` says that the daemon has no such
+#: image, docker's or podman's. The reference is not compared: each names it in
+#: its own spelling.
 _MISSING_IMAGE_ANSWER = re.compile(
-    r"(?:Error(?: response from daemon)?: )?No such (?:image|object): \S+",
+    r"(?:(?:Error(?: response from daemon)?: )?No such (?:image|object): \S+"
+    r"|Error: \S+: image not known)",
     re.IGNORECASE)
+
+#: The start of a line that the client itself marks as a warning or a notice.
+_CLIENT_NOTICE_LINE = re.compile(
+    r'WARNING|time=(?:"[^"]*"|\S+) level=warning(?: |$)|Emulate Docker CLI using podman')
 
 #: What `docker image inspect --format '{{.Id}}'` answers: `sha256:` and the
 #: digest's 64 hexadecimal digits. Podman leaves the algorithm out.
 _IMAGE_ID_ANSWER = re.compile(r"(?:sha256:)?[0-9a-f]{64}")
+
+
+def _is_missing_image_answer(stderr: str) -> bool:
+    """True when `stderr` is one sentence saying that there is no such image,
+    beside nothing but the client's own warnings and notices."""
+    said = [line for line in stderr.strip().splitlines()
+            if not _CLIENT_NOTICE_LINE.match(line)]
+    return len(said) == 1 and _MISSING_IMAGE_ANSWER.fullmatch(said[0].strip()) is not None
 
 
 def inspect_image(ref: str, undecided: list[str] | None = None
@@ -2078,15 +2092,15 @@ def inspect_image(ref: str, undecided: list[str] | None = None
     reference; `(True, None)` when the daemon has it but would not say which id
     (never inferred as absence -- unknown is not gone).
 
-    An inspection that fails without docker saying that it has no such image
-    also answers `(False, None)`, and is described in `undecided` when given.
+    An inspection that fails without the client saying that it has no such image
+    (`_is_missing_image_answer`) also answers `(False, None)`, and is described in `undecided` when given.
     One that succeeds with an answer that is not an image id is described there
     too; the image is still present.
     """
     res = sh([DOCKER, "image", "inspect", "--format", "{{.Id}}", ref])
     if res.returncode != 0:
         said = res.stderr.strip()
-        if undecided is not None and not _MISSING_IMAGE_ANSWER.fullmatch(said):
+        if undecided is not None and not _is_missing_image_answer(said):
             undecided.append(f"docker image inspect {ref} failed: "
                              f"{said or f'exit {res.returncode}'}")
         return False, None

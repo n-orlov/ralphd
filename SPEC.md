@@ -11036,8 +11036,14 @@ recorded image or of the derivative whose answer is not an image id (`sha256:`
 and 64 hexadecimal digits, or the digits alone, as Podman answers), a `base_image`
 derivative whose tag cannot be worked out or that this install has no source to
 build, and an inspection of the recorded image or of the derivative that fails
-without docker saying that it has no such image, since then it is not known to be
-gone. A run without a `docker_reap` record resumes as `caller` unless `--docker-reap` is given, and reserved names in the recorded
+without the client saying that it has no such image, since then it is not known to be
+gone. The client says so with docker's sentence, `No such image: <ref>` or
+`No such object: <ref>`, with or without `Error: ` or `Error response from
+daemon: ` before it, or with podman's, `Error: <ref>: image not known`. Further
+lines that the client marks as a warning or a notice are ignored: a line that
+begins with `WARNING`, a `time=… level=warning …` line, and podman-docker's
+"Emulate Docker CLI using podman" notice. Any other line leaves the question
+undecided. A run without a `docker_reap` record resumes as `caller` unless `--docker-reap` is given, and reserved names in the recorded
 settings are dropped. An old container that cannot be removed ends the resume
 with exit `1`: nothing is started, and the docker access record and the launch
 record stay as they were.

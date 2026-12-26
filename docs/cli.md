@@ -4353,10 +4353,16 @@ checked is the one the resume runs; a `base_image` derivative that is not built
 yet counts as one with the proxy and is not pulled. An image that cannot be
 pulled or inspected for this check, or whose labels docker does not answer
 readably, also exits `2`, before anything changes. So does a failed inspection
-of the recorded image, unless docker says that it has no such image, an answer
+of the recorded image, unless the client says that it has no such image, an answer
 for its id that is not an image id (`sha256:` and 64 hexadecimal digits, or the
 digits alone, as Podman answers), and a
-`base_image` derivative that this install has no source to build.
+`base_image` derivative that this install has no source to build. "No such
+image" is docker's sentence (`No such image: <ref>` or `No such object: <ref>`,
+with or without `Error: ` or `Error response from daemon: ` before it) or
+podman's `Error: <ref>: image not known`; lines that begin with `WARNING`,
+`time=… level=warning …` lines and podman-docker's "Emulate Docker CLI using
+podman" notice are ignored beside it, and any other line leaves the question
+open, which is the failed inspection above.
 
 If the old container cannot be removed, `resume` exits `1` and starts nothing;
 the docker access record and the launch record stay as they were.
