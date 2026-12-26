@@ -308,6 +308,11 @@ GUARDS: dict[str, tuple[Witness, ...]] = {
     "one_credential": (
         _row("writes", "one_credential", "an_invalid_token", REFUSAL)._replace(codes=("invalid",)),
     ),
+    "socket_needs_principal": (
+        _row("writes", "socket_needs_principal", "a_line_without_a_token", REFUSAL)._replace(
+            codes=("credential_required",)
+        ),
+    ),
     "authority_at_commit": (
         _row("writes", "authority_at_commit", "a_revocation_before_the_write", REFUSAL)._replace(codes=("revoked",)),
     ),

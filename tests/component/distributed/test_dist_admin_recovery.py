@@ -46,12 +46,6 @@ def catalogue(short):  # noqa: F811
     return Catalogue(short)
 
 
-@pytest.fixture
-def token_mode(monkeypatch):
-    """The start as it will be once it takes `auth` `token`; the recovery itself needs no such thing."""
-    monkeypatch.setattr(start, "check_modes_available", lambda config: None)
-
-
 def _command(directory: Path, database: str, token_file: Path | str) -> list[str]:
     """The recovery's arguments, over a configuration with `auth` `token` and no `first_admin_file`."""
     return ["--new-admin-token", str(_config(directory, database, None)), "--token-file", str(token_file)]
@@ -102,7 +96,7 @@ def _assert_each_audited(catalogue: Catalogue) -> None:
 # -- (1) the recovery ----------------------------------------------------------------------------------
 
 
-def test_the_command_publishes_commits_and_is_audited_as_offline(catalogue, token_mode):
+def test_the_command_publishes_commits_and_is_audited_as_offline(catalogue):
     assert catalogue.start() == (0, True)
     mark, first = catalogue.mark(), catalogue.file.read_bytes()
     file = catalogue.files / "recovered"
@@ -172,7 +166,7 @@ def test_it_works_under_a_hold_and_under_the_stop(served: Served, short, barred_
 # -- (2) what refuses it -------------------------------------------------------------------------------
 
 
-def test_while_a_controller_runs_it_is_refused_controller_locked(catalogue, token_mode, capsys):
+def test_while_a_controller_runs_it_is_refused_controller_locked(catalogue, capsys):
     file = catalogue.files / "recovered"
     seen: list[tuple] = []
 

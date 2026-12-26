@@ -188,8 +188,7 @@ def test_a_line_the_codec_refuses_is_not_local_s_under_auth_token(served) -> Non
     ]
 
 
-def test_a_start_gives_the_interface_the_configured_mode(short, monkeypatch) -> None:
-    monkeypatch.setattr(start, "check_modes_available", lambda config: None)
+def test_a_start_gives_the_interface_the_configured_mode(short) -> None:
     start.init_catalogue(str(short / "catalogue.db"))
     secrets = short / "secrets"
     secrets.mkdir(mode=0o700)
@@ -268,9 +267,18 @@ def test_a_new_write_whose_token_ended_commits_its_refusal_alone(served, monkeyp
     made = token(served)
     stood = between(served, monkeypatch, made, how)
 
-    assert ask(served, made, verb, **arguments_of(served, verb, WRITES)) == refused(how, 401)
+    reply = ask(served, made, verb, **arguments_of(served, verb, WRITES))
 
-    assert_refused_with_its_row_alone(served, stood, made, "note" if verb == "command" else verb, how)
+    if verb in ("command", "abort"):  # offered to nobody under `auth` `token`: refused right after the policy
+        assert reply == refused("command_unavailable", 503)
+        before, rows = stood
+        assert contents(served) == before
+        assert served.rows(
+            f"SELECT principal, outcome, reason FROM audit_log WHERE number > {rows}"
+        ) == [(id_of(made), "refused", "command_unavailable")]
+    else:
+        assert reply == refused(how, 401)
+        assert_refused_with_its_row_alone(served, stood, made, verb, how)
     assert link.outbox.empty() and not (served.directory / "copy.db").exists()
 
 

@@ -52,6 +52,13 @@ class Earlier:
 Decide = Callable[[View, str], Decision]
 
 
+def _principal_needed(request: audit.Request) -> None:
+    """No write of a client reaches the ledger without a principal (D.1): what a caller who is none was
+    refused is only counted (``ralphd.dist.controller.refusals``)."""
+    if request.principal is None:
+        raise ValueError("a client's write needs a principal")
+
+
 def now(controller: Controller) -> str:
     return datetime.fromtimestamp(controller.clock.time(), UTC).isoformat()
 
@@ -59,6 +66,7 @@ def now(controller: Controller) -> str:
 def commit(controller: Controller, ledger: Ledger, request: audit.Request, *, judge: Decide) -> Done:
     """The one transition of a write by `request`: its `Done`, or `admin.Refused` once the refusal's
     row is committed."""
+    _principal_needed(request)
     at = now(controller)
 
     def decide(view: View) -> Decision:
@@ -81,6 +89,7 @@ def commit(controller: Controller, ledger: Ledger, request: audit.Request, *, ju
 
 def refused(controller: Controller, ledger: Ledger, request: audit.Request, reason: str) -> None:
     """The row of a write refused before its own transition."""
+    _principal_needed(request)
     at = now(controller)
 
     def row(view: View) -> Decision:

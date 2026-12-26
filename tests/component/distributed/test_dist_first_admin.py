@@ -31,12 +31,6 @@ UNSAFE = "first_admin_file_unsafe"
 DAY = 24 * 60 * 60
 
 
-@pytest.fixture(autouse=True)
-def token_mode(monkeypatch):
-    """The start as it will be once it takes `auth` `token`."""
-    monkeypatch.setattr(start, "check_modes_available", lambda config: None)
-
-
 def _config(directory: Path, catalogue: str, token_file: Path | None) -> Path:
     config = {
         "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": catalogue,

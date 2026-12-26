@@ -16,10 +16,12 @@ that address.
 
 ## Credentials
 
-No interface issues a token. The controller starts only with `auth` `none`, whose TCP listeners are all on
-loopback: no credential is accepted, and whoever can open the admin socket is the principal `local`, whose
-role is `admin`, and can ask it anything the socket offers. `none` trusts every local process that can
-reach a listener.
+No interface issues a token: an admin token is made by the first start or by the offline recovery
+([below](#api-tokens)). With `auth` `token` the admin socket is closed: each of its lines carries a token in
+its member `token`, and the file's mode `0600` is no authority (`socket_needs_principal`). With `auth`
+`none`, whose TCP listeners are all on loopback, no credential is accepted, and whoever can open the admin
+socket is the principal `local`, whose role is `admin`, and can ask it anything the socket offers. `none`
+trusts every local process that can reach a listener.
 
 ### The judgement of a credential
 
@@ -150,7 +152,12 @@ request binding and the audit row are one ledger transition, a replay included.
 
 A retry of a write, under its own request id, is judged in this order too: a principal that has lost the
 right to the action is refused at step 2 and not told the outcome, and what it had bound is still carried
-out. At step 5 a bound id of another principal is refused before anything else of the request is compared.
+out.
+
+Under `auth` `token` no principal may `abort` or send a command yet: every `abort` and `command`, a retry
+included, is `503` `command_unavailable` right after step 2 and before the shape, on every interface. It
+has its audit row; no id is looked up, and nothing is bound or sent. `local`, under `auth` `none`, sends
+both. At step 5 a bound id of another principal is refused before anything else of the request is compared.
 
 A run exists if a job or a run row of the catalogue names it. A listing filtered by a run that does not
 exist is an empty page, and reads answer under the stop and a hold. `backup` commits under the stop.
@@ -173,4 +180,5 @@ Nothing is streamed.
 
 ## The command line
 
-There is no client of the API. `python -m ralphd.dist.admin` speaks to the admin socket.
+There is no client of the API. `python -m ralphd.dist.admin` speaks to the admin socket. It takes the
+token from the file of `--token-file`, else from `RALPHD_TOKEN`, and has no argument for the token itself.

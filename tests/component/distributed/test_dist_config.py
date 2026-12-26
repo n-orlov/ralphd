@@ -174,7 +174,7 @@ def test_a_worker_listener_the_decisions_allow_is_refused_naming_what_opens_it(c
     command.refused(f"controller: worker_listener_needs_keys: {key} ", start.EXIT_REFUSED)
 
 
-# --- the modes this build cannot serve -------------------------------------------------------------------
+# --- the mode that needs a file of its own ---------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -182,13 +182,21 @@ def test_a_worker_listener_the_decisions_allow_is_refused_naming_what_opens_it(c
     [("auth", "token"), ("auth", None)],
     ids=["auth_token", "auth_left_out"],
 )
-def test_only_the_mode_none_starts(command, capsys, key, value) -> None:  # noqa: F811
+def test_auth_token_needs_its_first_admin_file(command, capsys, key, value) -> None:  # noqa: F811
     """`value` None leaves the key out, as an a1 configuration does."""
     document = codec.decode(command.config.read_bytes())
     del document[key]
     command.config.write_bytes(codec.canonical_dumps(document | ({} if value is None else {key: value})))
 
-    command.refused(f"controller: bad config: {key} ", start.EXIT_BAD_CONFIG)
+    # the start has to read whether the first-admin mark is there, and then serves nothing
+    served: list[object] = []
+
+    async def serve(*args: object) -> None:
+        served.append(args)
+
+    assert start.main([str(command.config)], serve=serve) == start.EXIT_BAD_CONFIG
+    assert served == []
+    assert capsys.readouterr().err.startswith("controller: bad config: first_admin_file ")
     # `--init` takes the file: it gets as far as the catalogue already there
     assert start.main(["--init", str(command.config)]) == start.EXIT_REFUSED
     assert capsys.readouterr().err.startswith("controller: already_initialised: ")

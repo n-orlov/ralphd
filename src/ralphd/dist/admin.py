@@ -5,14 +5,17 @@ The controller serves it on a Unix socket beside the catalogue, mode ``0600``
 ``{"token", "id", "verb", "args"}`` (``ralphd.dist.protocol.line``), and gets one line back: ``{"ok": true, ...}`` with the verb's
 answer, or ``{"ok": false, "status": <code>, "reason": "<word>"}``.
 
-``python -m ralphd.dist.admin <socket> <verb> [json]`` sends one request, `json` being the object of
-the verb's arguments, and prints the reply line. A member ``id`` of `json` is the request id; a write
+``python -m ralphd.dist.admin [--token-file <file>] <socket> <verb> [json]`` sends one request, `json`
+being the object of the verb's arguments, and prints the reply line. The line's ``token`` is what the
+file of ``--token-file`` holds, else ``RALPHD_TOKEN``, else there is none; no argument takes a token
+itself. A member ``id`` of `json` is the request id; a write
 without one is given a new id, which is printed to stderr so that it can be asked again. It exits 0 on an answer, 1 on a refusal and 2 when it
 could not ask (usage, or no reply).
 """
 
 from __future__ import annotations
 
+import os
 import socket as sockets
 import sys
 import uuid
@@ -28,6 +31,11 @@ EXIT_REFUSED = 1
 EXIT_NO_ANSWER = 2
 
 ADMIN_VERBS: tuple[str, ...] = tuple(wire.VERB_ARGS)
+
+TOKEN_ENV = "RALPHD_TOKEN"
+TOKEN_FILE = "--token-file"
+MAX_TOKEN_BYTES = 4096  # no token is near it
+USAGE = "usage: python -m ralphd.dist.admin [--token-file <file>] <socket> <verb> [json]"
 
 # every reason a verb refuses with, and its status. The listing's and the backup's are their modules'
 STATUS: dict[str, int] = {
@@ -65,6 +73,7 @@ STATUS: dict[str, int] = {
     "abort_unavailable_offline": 503,
     "backup_failed": 500,
     "stopped": 503,
+    "command_unavailable": 503,
     # the token writes' and the node revocation's, which only the API offers
     "token_not_found": 404,
     "token_name_taken": 409,
@@ -98,11 +107,38 @@ def _ask(path: str, line: bytes) -> bytes:
     return reply[:-1]
 
 
+def _token(token_file: str | None) -> str | None:
+    """The token the line carries: the file's, else the environment's, else none. What is no token is
+    a `ValueError`, which says where it was found and nothing of what was there."""
+    if token_file is None:
+        source, text = TOKEN_ENV, os.environ.get(TOKEN_ENV, "").strip()
+        if not text:
+            return None
+    else:
+        source = token_file
+        with open(token_file, "rb") as found:
+            text = found.read(MAX_TOKEN_BYTES + 1).decode("ascii", "replace").strip()
+    if not text or len(text) > MAX_TOKEN_BYTES or not all("!" <= one <= "~" for one in text):
+        raise ValueError(f"{source} holds no token")
+    return text
+
+
 def main(argv: list[str]) -> int:
-    if len(argv) not in (2, 3):
-        print("usage: python -m ralphd.dist.admin <socket> <verb> [json]", file=sys.stderr)
+    argv = list(argv)
+    token_file = None
+    if TOKEN_FILE in argv[:-1]:
+        at = argv.index(TOKEN_FILE)
+        token_file = argv[at + 1]
+        del argv[at : at + 2]
+    if len(argv) not in (2, 3) or any(one.startswith("--") for one in argv):
+        print(USAGE, file=sys.stderr)
         return EXIT_NO_ANSWER
     path, verb = argv[0], argv[1]
+    try:
+        token = _token(token_file)
+    except (OSError, ValueError) as exc:
+        print(f"admin: no token: {exc}", file=sys.stderr)
+        return EXIT_NO_ANSWER
     try:
         arguments = codec.decode(argv[2]) if len(argv) == 3 else {}
         if not isinstance(arguments, dict) or "verb" in arguments:
@@ -111,7 +147,7 @@ def main(argv: list[str]) -> int:
         if request_id is None and verb in wire.WRITE_VERBS:
             request_id = uuid.uuid4().hex
             print(f"admin: request id {request_id}", file=sys.stderr, flush=True)
-        line = wire.encode_line(verb, arguments, request_id=request_id)
+        line = wire.encode_line(verb, arguments, token=token, request_id=request_id)
     except codec.CodecError as exc:
         print(f"admin: bad arguments: {exc}", file=sys.stderr)
         return EXIT_NO_ANSWER

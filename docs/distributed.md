@@ -304,10 +304,19 @@ front of it (see [The worker listener](#the-worker-listener)).
 ## The admin interface
 
 The controller serves a Unix socket, `admin_socket` in its configuration (put it beside the catalogue),
-mode `0600`, set before it listens. There is no TCP listener and, with `auth: none`, no authentication:
-whoever can open the socket is the principal `local`, role admin. With `auth: token` the line's token is
-the principal, judged as [a credential is](controller-api.md#the-judgement-of-a-credential) and again at
-the commit. A request is one line holding one JSON
+mode `0600`, set before it listens. There is no TCP listener. The socket is closed: its file mode is no
+authority. With `auth: token` every line carries a token, which gives the principal, judged as [a
+credential is](controller-api.md#the-judgement-of-a-credential) and again at the commit, and a line
+without one is `credential_required` (`socket_needs_principal`). The policy and the audit are those of
+every interface. A line with two `token` members is refused by the codec (`bad_request`). With `auth:
+none` there is no authentication: whoever can open the socket is the principal `local`, role admin.
+
+**Commands under `auth: token`.** Every `abort` and every `command` of a listed kind, a retry included, is
+refused `503` `command_unavailable` right after the policy. It is audited, and no id of it is looked up,
+nothing is bound and nothing is sent. A bad credential, a role without the action and a kind that is none
+are refused first, by the steps before.
+
+A request is one line holding one JSON
 object, `{"token", "id", "verb", "args"}`, decoded by the codec (`ralphd.dist.protocol.line`): `verb` and
 the object `args` of the verb's arguments are always there, `id` is the request id, which every write
 needs, and `token` is the line's one credential. With `auth: none` no credential is accepted: a line with a
@@ -318,8 +327,10 @@ target, the stop and the run's hold, and the verb's own rules; the first refusal
 them. A line with no end is no request. A line longer than SQLite can store in one row (10^9 bytes, less
 1 MiB for the row's other columns) is refused `bad_request` and ends the connection.
 
-`python -m ralphd.dist.admin <socket> <verb> [json]` sends one request, `json` being the object of the
-verb's arguments, and prints the reply line; a member `id` of it is the request id, and a write without
+`python -m ralphd.dist.admin [--token-file <file>] <socket> <verb> [json]` sends one request, `json`
+being the object of the verb's arguments, and prints the reply line. The line's `token` is what the file of
+`--token-file` holds, else what `RALPHD_TOKEN` holds, else none; no argument takes the token itself, and a
+file or a value that holds no token is exit 2 with nothing sent. a member `id` of it is the request id, and a write without
 one is given a new id, printed to stderr so that the request can be asked again. It exits 0 on an answer, 1 on a refusal and 2 when it could
 not ask (bad usage, or no reply). `json` is one argument of a process, which Linux bounds at 128 KiB; a
 longer request is written to the socket.
@@ -441,7 +452,7 @@ under it, and nothing that the stop bars becomes possible through them.
 | 404 | `run_not_found`, `token_not_found`, `node_not_found` |
 | 409 | `node_registered`, `identity_registered`, `key_not_acceptable`, `run_owned`, `held`, `command_id_reused`, `not_assigned`, `abort_not_accepted`, `already_finished`, `not_settled`, `succeeded`, `token_name_taken` |
 | 500 | `backup_failed` |
-| 503 | `stopped`, `node_absent`, `node_unreachable`, `abort_unavailable_offline` |
+| 503 | `stopped`, `command_unavailable`, `node_absent`, `node_unreachable`, `abort_unavailable_offline` |
 
 `token_not_found` and `token_name_taken` are refusals of the writes of [API
 tokens](controller-api.md#api-tokens), and `node_not_found` of a [revocation](#revocation), which no verb
@@ -611,9 +622,9 @@ the worker's configuration exits 2 (at `--init` too), `register` and the `node` 
 `bad_request`, and a worker whose recorded identity is longer is refused `installation_missing`. The
 bound is one check (`ralphd.dist.protocol.names`), for whatever else comes to take a name.
 
-An ordinary start of this build takes `auth` `none` alone: it checks no token. A configuration that sets
-`token`, or leaves `auth` out, is refused with nothing opened; `--init` accepts it. Either `node_auth`
-mode starts. Of the keys in the second table the controller acts on `auth`,
+Either `auth` mode and either `node_auth` mode start. A configuration that leaves `auth` out means `token`,
+whose start needs `first_admin_file` until the catalogue has [the first-admin mark](#the-first-admins-token).
+Of the keys in the second table the controller acts on `auth`,
 `node_auth`, `plaintext_behind_tls_proxy` (see [The worker listener](#the-worker-listener)) and
 `request_timeout`. The others are typed and judged as above and nothing else reads them: it opens no API
 listener, and its worker listener is plain `ws://`.
@@ -649,9 +660,7 @@ With `auth` `token`, the first admin has to get a token from somewhere. A start 
 first-admin mark in the catalogue makes one admin token with a life of 7 days, writes it to
 `first_admin_file` and then, in one commit, stores its SHA-256, an audit row (principal `bootstrap`,
 action `first_admin`, the token id as its target) and the mark. The token is named `first-admin`; the file
-holds it and a newline, mode `0600`. Keep the file's directory closed to other users. (This build does
-not start with `auth` `token` yet, see [the configuration](#the-controllers-configuration); the
-[recovery](#recovering-an-admin-token) below does run.)
+holds it and a newline, mode `0600`. Keep the file's directory closed to other users.
 
 The file is published so that a crash at any point leaves no half-written one: a temporary file beside it
 (`O_EXCL`, `0600`) is written and synced, given the final name by a rename that replaces nothing; the
@@ -2247,6 +2256,7 @@ The guards of the authenticated controller are an inventory of their own beside 
 | [`node_names_are_bounded`] | `bad_request` |
 | [`one_credential`] | `invalid` |
 | [`authority_at_commit`] | `revoked` |
+| [`socket_needs_principal`] | `credential_required` |
 | [`no_wider_delegation`] | `not_allowed` |
 | [`refused_dials_are_bounded`] | `node_unknown` |
 | [`opening_always_fits`] | `opening_too_long` |
@@ -2268,7 +2278,12 @@ A guard whose kill is none of those has a category named for what breaks:
 A structural test reads the package's source and holds two things of it: each required entry point
 (a worker's connection, an admin request, the launcher's and the worker's own work) comes to its
 guards along calls the test names, with every place a guard is asked about among them; and whatever
-writes a catalogue table is called only from a ledger transition. The ledger's own commit, which
+writes a catalogue table is called only from a ledger transition. Every function that commits a
+transition says who writes: a client's write takes its request, whose principal is required, and the
+others are those a worker's frame or the process start drives, a `backup`'s outcome, whose principal is
+that of its `started` row, and the one transition of [counted refusals](#counted-refusals), which writes
+audit rows of refusals and nothing else. A request of a caller who is nobody goes to that transition
+alone. The ledger's own commit, which
 writes the generation, is called only by that transition and only under the ledger's lock; the
 statements that create and migrate the schema run only before there is a ledger. A function that is
 only named, or looked up in a table and not run, is not called. The test plants the removal of each
@@ -2522,7 +2537,8 @@ The limits of the guarantee, one sentence each.
 - An abort needs a connected worker with an accepted assignment.
 - There is no node loss: nothing declares a node lost, so an absent node may leave a run waiting
   indefinitely, and a held or ambiguous execution is never replaced.
-- Workers are trusted: nothing authenticates a worker or a client.
+- Workers are trusted: under `node_auth` `none` nothing authenticates a worker, and under `auth` `none`
+  nothing authenticates a client.
 - The run lock is proven on local filesystems only.
 - The package serves no HTTP API and runs no real engine.
 - An event whose `events` frame would pass the controller's 1 MiB limit cannot be delivered: the controller

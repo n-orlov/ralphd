@@ -6,9 +6,8 @@
 The configuration is one JSON object (``ralphd.dist.controller.config``).
 
 An ordinary start refuses, before it opens anything, a worker listener outside loopback
-(``127.0.0.0/8``, ``::1``) or one declared behind a TLS proxy: nothing authenticates a worker yet. It
-also refuses ``auth`` other than ``none``, since it checks no token. Either `node_auth` mode starts.
-Both it and ``--init`` refuse a directory of the catalogue or of the admin socket that is not the
+(``127.0.0.0/8``, ``::1``) or one declared behind a TLS proxy: nothing authenticates a worker yet.
+Either `auth` mode and either `node_auth` mode start. Both it and ``--init`` refuse a directory of the catalogue or of the admin socket that is not the
 service's user's alone (``ralphd.dist.protocol.private``).
 
 With ``auth: token`` an ordinary start also mints the first admin's token once
@@ -126,12 +125,6 @@ def check_worker_listener(config: dict[str, Any]) -> None:
                 WORKER_LISTENER_NEEDS_KEYS,
                 f"listen_host {config['listen_host']} is not on loopback, and no worker is authenticated",
             )
-
-
-def check_modes_available(config: dict[str, Any]) -> None:
-    """This build checks no token, so an ordinary start takes no `auth` mode."""
-    if config["auth"] != "none":
-        raise BadConfig('auth token, which a configuration without auth means, is not available yet: set auth to "none"')
 
 
 def check_directories(config: dict[str, Any]) -> None:
@@ -275,7 +268,6 @@ def _start(catalogue: str, config: dict[str, Any], serve: Serve, seams: dict[str
     check_actions()
     check_worker_listener(config)  # before the lock file, the catalogue, a listener or a socket
     check_api_combinations(config)
-    check_modes_available(config)
     check_directories(config)
     try:
         lock = take_lock(catalogue)

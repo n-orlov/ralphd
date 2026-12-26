@@ -232,6 +232,8 @@ NOMINATED_WAVE: dict[tuple[str, str], str] = {
         "mint: a start after the first-admin mark made another token",
     ("one_credential", "an_invalid_token"):
         "refusal: an invalid credential was not refused invalid",
+    ("socket_needs_principal", "a_line_without_a_token"):
+        "refusal: a line without a token was not refused credential_required",
     ("authority_at_commit", "a_revocation_before_the_write"):
         "refusal: a write whose token was revoked after it authenticated was not refused revoked",
     ("judged_in_one_step", "a_stop_before_the_write"):

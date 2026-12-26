@@ -663,7 +663,7 @@ CALLS: dict[str, str] = {
     "controller.admin_server.Admin.handle": "Admin._authenticate Admin._verbs",
     "controller.admin_server.Admin._authenticate": "&Admin._authenticate.judged controller.ledger.Ledger.read"
     " Admin._tally",
-    "controller.admin_server.Admin._authenticate.judged": "controller.credentials.judge",
+    "controller.admin_server.Admin._authenticate.judged": "controller.credentials.judge !socket_needs_principal",
     "controller.admin_server.Admin._snapshot": "&Admin._snapshot.judged controller.ledger.Ledger.read",
     "controller.admin_server.Admin._snapshot.judged": "controller.authority.still_holds .look",
     "controller.admin_server.Admin._list": "Admin._asked Admin._snapshot store.listing.list_page",
@@ -690,7 +690,8 @@ CALLS: dict[str, str] = {
     "controller.admin_server.Admin._register.register": "_refuse_under_stop controller.enrolment.close_open"
     " !key_change_closes_tokens",
     "controller.admin_server._refuse_under_stop": "!stop_admission",
-    "controller.admin_server.Admin._written": "Admin._authorize _request controller.writes.refused",
+    "controller.admin_server.Admin._written": "Admin._authorize Admin._offered _request controller.writes.refused",
+    "controller.admin_server.Admin._offered": "controller.policy.action_of controller.policy.unavailable",
     "controller.admin_server._request": "protocol.names.too_long*3",
     "controller.writes.refused": "&refused.row controller.ledger.Ledger.transition",
     "controller.writes.refused.row": "controller.audit.refusal_rows",
@@ -908,7 +909,7 @@ ENTRIES: dict[str, str] = {
         "opening_always_fits other_root_is_copy "
         "owned_by_reporter owner_check private_directories "
         "readopt_pending_live record_equality refused_dials_are_bounded request_bound_once resend_only_if_assignable resume_needs_verdict retry_same_principal send_revalidates "
-        "seq_gap_is_contradiction settled_orphan_record_missing stop_admission stop_records_every_cause stop_terminal "
+        "seq_gap_is_contradiction settled_orphan_record_missing socket_needs_principal stop_admission stop_records_every_cause stop_terminal "
         "tuple_validated unlisted_pair_holds unlisted_route_refused upgrade_needs_drain welcome_names_own_only "
         "withdraw_on_failed_scan",
     # a worker's connection
@@ -929,7 +930,7 @@ ENTRIES: dict[str, str] = {
     # an operator's request
     "controller.admin_server.Admin.handle":
         "abort_bars_launch abort_needs_live_link audit_with_write authority_at_commit authorized_is_performed "
-        "command_refused_offline command_state_at_send judged_in_one_step one_credential "
+        "command_refused_offline command_state_at_send judged_in_one_step one_credential socket_needs_principal "
         "end_link_on_dead_frame key_change_closes_tokens key_change_ends_link "
         "epoch_check hold_admission id_bound_once ledger_atomic node_names_are_bounded owner_check record_equality "
         "request_bound_once resend_only_if_assignable retry_same_principal "
@@ -1575,7 +1576,7 @@ def test_a_verb_looked_up_and_not_run_is_reported(package: Package) -> None:
         copy = package.changed("controller.admin_server", source.replace(ran, left))
         assert call_problems(copy) == [f"{entry} no longer calls controller.admin_server.Admin._verbs"]
         # the judgement of the credential, and the count of its refusal, come before any verb is looked up
-        before = {"audit_with_write", "ledger_atomic", "one_credential"}
+        before = {"audit_with_write", "ledger_atomic", "one_credential", "socket_needs_principal"}
         lost = {f"{entry} no longer reaches {guard}" for guard in set(ENTRIES[entry].split()) - before}
         assert lost <= set(reach_problems(copy))
 

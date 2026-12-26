@@ -98,6 +98,17 @@ def test_guard_one_credential(credential, served):
     )
 
 
+@pytest.mark.parametrize("line", ["a_line_without_a_token"])
+def test_guard_socket_needs_principal(line, served):
+    served.controller.auth = "token"
+    sent = wire.encode_line("submit", {"run": "run-1", "payload": {}}, request_id="r-1")
+    with nominated.transition():
+        reply = served.raw(sent)
+    assert (reply, served.rows("SELECT job_id FROM jobs")) == (refused("credential_required", 401), []), (
+        "refusal: a line without a token was not refused credential_required"
+    )
+
+
 @pytest.mark.parametrize("moment", ["a_revocation_before_the_write"])
 def test_guard_authority_at_commit(moment, served, monkeypatch):
     served.controller.auth = "token"

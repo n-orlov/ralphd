@@ -2,7 +2,9 @@
 
 `Admin.handle` answers one request line. It judges the line in the order of B.2: the credential
 (``ralphd.dist.controller.credentials``), which gives the principal, the policy on the line's action
-(``ralphd.dist.controller.policy``), the shape.
+(``ralphd.dist.controller.policy``), the shape. Under ``auth: token`` a line without its token is nobody's
+[``socket_needs_principal``], and an `abort` or a `command` is refused ``command_unavailable`` right after
+the policy (``policy.unavailable``).
 A write then is one request (principal, action, target, canonical arguments, request id), which the
 ledger's transition takes whole, so what is performed is what was authorized
 [``authorized_is_performed``]. The transition commits the write's effect, its request binding and its
@@ -135,6 +137,10 @@ class Admin:
         presented = credentials.from_line(asked.token)
 
         def judged(view: View) -> audit.Principal:
+            # the socket's file mode is no authority: a line without a token is judged like any other.
+            # Disabled, it is `local`, whatever the mode
+            if not presented.given and not seam.enabled("socket_needs_principal"):
+                return audit.LOCAL
             return credentials.judge(view, presented, auth=self.controller.auth, now=self.controller.clock.time())
 
         try:
@@ -168,11 +174,19 @@ class Admin:
         """A write's request, the policy and then its shape judged; a refusal of either has its row."""
         try:
             self._authorize(asked, principal)
+            self._offered(asked)
             return _request(asked, principal, wire.decode_args(asked, policy.KINDS))
         except (wire.LineRefused, admin.Refused) as refused:
             given = codec.canonical_dumps(asked.args["arguments"]) if "arguments" in asked.args else b""
             writes.refused(self.controller, self.ledger, _refused_request(asked, principal, given), refused.reason)
             raise
+
+    def _offered(self, asked: wire.Line) -> None:
+        """Refuse, right after the policy, an action that is offered to nobody: before its shape, its
+        id or its run is looked at, so that nothing is bound, looked up or sent."""
+        action = policy.action_of(asked)
+        if action is not None and policy.unavailable(action, auth=self.controller.auth):
+            raise admin.Refused("command_unavailable")
 
     async def _write(self, asked: wire.Line, principal: audit.Principal) -> Arguments:
         """Perform the request of a write."""

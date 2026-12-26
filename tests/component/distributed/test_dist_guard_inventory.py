@@ -196,6 +196,7 @@ unlisted_route_refused unlisted_route writes a_verb_without_an_action
 judged_in_one_step J7 writes a_stop_before_the_write
 one_credential invalid writes an_invalid_token
 authority_at_commit revoked writes a_revocation_before_the_write
+socket_needs_principal credential_required writes a_line_without_a_token
 refused_dials_are_bounded node_unknown writes a_name_again_and_one_name_too_many
 no_token_per_restart mint writes a_restart_after_the_mark
 """

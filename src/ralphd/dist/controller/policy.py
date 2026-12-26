@@ -87,6 +87,13 @@ def allowed(principal: audit.Principal, action: str, run: str | None = None) -> 
     return principal.role in schema2.ROLES and schema2.ROLES.index(principal.role) >= schema2.ROLES.index(needed)
 
 
+def unavailable(action: str, *, auth: str) -> bool:
+    """Whether no principal may ask `action` yet, on any interface: under ``auth: token`` an `abort` and
+    a command of any kind, a retry included. An interface refuses it ``command_unavailable`` right after
+    the policy."""
+    return auth == "token" and action in schema2.COMMAND_ACTIONS
+
+
 def grants(role: str | None, actions: Collection[str] | None = None) -> frozenset[str]:
     """The actions a principal of `role` narrowed to `actions` has, those that need no role apart."""
     holder = audit.Principal("", "", role, None if actions is None else frozenset(actions))
