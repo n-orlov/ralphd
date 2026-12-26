@@ -218,7 +218,10 @@ rewrites the task's criteria, resets its validation attempts and records
 A clause is enough: an obligation that opens by naming the task in `task_id`
 (`task <id>:` and the clause) is about that task. One that names another task
 is refused, whatever its text contains, and one that names none is matched by
-its text: the criteria, a part of them, or more than them. The type comes from
+its text: the criteria, a part of them, or more than them. Such a petition that
+is about the PRD (it opens with a reference to a part of the PRD, or the words
+it shares with the criteria are the PRD's own) is refused, although the
+criteria cite or quote that part. The type comes from
 the filed petition. A CONFIRMED entry with replacement text that is not applied
 records `task.criteria_amendment_refused` with its reason:
 

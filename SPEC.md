@@ -2785,7 +2785,11 @@ that task exists, an open filed petition has the entry's obligation, that
 petition has one of the two types, and it is about that task's criteria: the
 obligation opens by naming that task (punctuation around the id is no part of
 it), or names no task and its text is the criteria, a part of them or more
-than them. An obligation that names another task is refused, whatever its text
+than them. One that names no task and is about the PRD, as told above for the
+further question, does not re-scope a task, although the criteria cite or
+quote that part; it is refused as `a petition that names no task and does not match`.
+Emphasis, code marks and the section sign are no part of a reference to the
+PRD. An obligation that names another task is refused, whatever its text
 contains. "Names a task" means an id of the plan, or a name with a digit in it.
 One entry changes one task. No replacement is dropped in silence: each
 CONFIRMED entry with replacement text that is not applied writes

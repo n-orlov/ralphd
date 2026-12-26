@@ -3199,7 +3199,7 @@ def _obligation_is_about(obligation: str, task: dict,
 _PRD_ID = r"[a-z]{0,5}[-_.]?\d+(?:[._-]\w+)*"
 _PRD_REFERENCE_RE = re.compile(
     r"\W*(?:the\s+)?(?:"
-    r"(?:(?:prd(?:['\u2019]s)?\s+)?requirements?|prd(?:['\u2019]s)?(?:\s+section)?)"
+    r"(?:(?:prd(?:['\u2019]s)?\s+)?requirements?|prd(?:['\u2019]s)?(?:,?\s+section)?)"
     # "requirement a report must meet" names no requirement A.
     rf"\s+(?:{_PRD_ID}|[b-z]|a(?=\s*(?:[^\w\s]|$)))"
     r"|(?:prd(?:['\u2019]s)?\s+)?(?:(?:definition\s+of\s+done|dod)"
@@ -3232,7 +3232,11 @@ def _is_about_the_prd(norm: str, norm_criteria: str,
     requirement they serve. It is when it opens with a reference to that part
     (unless the reference is only how the task's whole criteria open, which
     the obligation then opens with), or when the words the two share are the
-    PRD's own, with or without such a reference around them."""
+    PRD's own, with or without such a reference around them. Emphasis, code
+    marks and the section sign are no part of a reference."""
+    norm, norm_criteria = (
+        " ".join(re.sub("[`*\u00a7]+", "", text).split())
+        for text in (norm, norm_criteria))
     if (_opens_on_the_prd(norm, contract_text)
             and not norm.startswith(norm_criteria)):
         return True
@@ -3248,6 +3252,22 @@ def _is_about_the_prd(norm: str, norm_criteria: str,
         return " ".join(["", *re.findall(r"\w+", text.lower()), ""])
 
     return words(shared) in words(contract_text)
+
+
+def _is_about_own_criteria(obligation: str, task: dict, task_ids: set[str],
+                           contract_text: str) -> bool:
+    """Whether a petition about `obligation` may re-scope `task`: it is about
+    that task's criteria (`_obligation_is_about`) and, when it names no task,
+    not about a part of the PRD that those criteria cite or quote
+    (`_is_about_the_prd`). The one rule for the further question and for the
+    replacement itself."""
+    if not _obligation_is_about(obligation, task, task_ids):
+        return False
+    norm = _normalize_obligation(obligation)
+    return (_plan_task_named_by(norm, task_ids) is not None
+            or not _is_about_the_prd(
+                norm, _normalize_obligation(task["successCriteria"]),
+                contract_text))
 
 
 def replacement_criteria_questions(adjudications, open_petitions,
@@ -3293,13 +3313,10 @@ def replacement_criteria_questions(adjudications, open_petitions,
             continue
         about = [
             t for t in tasks
-            if _obligation_is_about(obligation, t, task_ids)
+            if _is_about_own_criteria(obligation, t, task_ids, contract_text)
             and (_task_named_by(norm) in task_ids
-                 or ((len(norm) >= _MIN_CRITERION_CLAUSE_ANCHOR
-                      or _normalize_obligation(t["successCriteria"]) in norm)
-                     and not _is_about_the_prd(
-                         norm, _normalize_obligation(t["successCriteria"]),
-                         contract_text)))]
+                 or len(norm) >= _MIN_CRITERION_CLAUSE_ANCHOR
+                 or _normalize_obligation(t["successCriteria"]) in norm)]
         named_by_entry = [t for t in about
                           if t.get("id") == item.get("task_id")]
         about = [t for t in named_by_entry or about if not task_is_terminal(t)]
@@ -3399,7 +3416,8 @@ OTHER_TASK = "another task than the petition's"
 NO_TEXT_MATCH = "a petition that names no task and does not match"
 
 
-def _amendment_decisions(adjudications, open_petitions, tasks: list[dict]):
+def _amendment_decisions(adjudications, open_petitions, tasks: list[dict],
+                         contract_text: str):
     """`(item, task, reason)` for every CONFIRMED entry of `adjudications`
     that carries replacement text, in order: `reason` is `None` when the
     replacement applies to `task`, and otherwise says why it does not. The one
@@ -3433,7 +3451,8 @@ def _amendment_decisions(adjudications, open_petitions, tasks: list[dict]):
             reason = NO_SUCH_PETITION
         elif petition.get("type") not in CRITERIA_AMENDMENT_TYPES:
             reason = OTHER_PETITION_TYPE
-        elif _obligation_is_about(obligation, task, task_ids):
+        elif _is_about_own_criteria(obligation, task, task_ids,
+                                    contract_text):
             reason = None
         else:
             named = _plan_task_named_by(norm, task_ids)
@@ -3444,7 +3463,8 @@ def _amendment_decisions(adjudications, open_petitions, tasks: list[dict]):
 
 
 def criteria_amendment_candidates(adjudications, open_petitions,
-                                   tasks: list[dict]) -> list[dict]:
+                                   tasks: list[dict],
+                                   contract_text: str = "") -> list[dict]:
     """Every entry in `adjudications` (a review/mid-run-adjudication
     verdict payload's own `petition_adjudications` field) that is a VALID
     judge-authored criteria amendment on a CONFIRMED petition (PRD
@@ -3487,7 +3507,10 @@ def criteria_amendment_candidates(adjudications, open_petitions,
        'subject is the task's own successCriteria' gate the PRD's B.1
        draws: a CONFIRMED, correctly-typed petition about something ELSE (a
        PRD requirement letter, another task's criteria) is never eligible
-       here, however its `task_id`/`replacement_criteria` fields read.
+       here, however its `task_id`/`replacement_criteria` fields read. One
+       that names no task and is about a part of the PRD (`contract_text`)
+       is such a petition even when the criteria cite or quote that part
+       (`_is_about_own_criteria`).
 
     A CONFIRMED entry with replacement text that fails one of these is
     reported by `criteria_amendment_refusals`, from the same decision.
@@ -3503,7 +3526,7 @@ def criteria_amendment_candidates(adjudications, open_petitions,
     """
     out: list[dict] = []
     for item, task, reason in _amendment_decisions(
-            adjudications, open_petitions, tasks):
+            adjudications, open_petitions, tasks, contract_text):
         if reason is not None:
             continue
         out.append({
@@ -3517,7 +3540,8 @@ def criteria_amendment_candidates(adjudications, open_petitions,
 
 
 def criteria_amendment_refusals(adjudications, open_petitions,
-                                tasks: list[dict]) -> list[dict]:
+                                tasks: list[dict],
+                                contract_text: str = "") -> list[dict]:
     """PRD v0.45 E.2: no replacement is dropped in silence. Every CONFIRMED
     entry of `adjudications` that carries replacement text and is not a
     `criteria_amendment_candidates` amendment, with the reason why.
@@ -3532,7 +3556,7 @@ def criteria_amendment_refusals(adjudications, open_petitions,
         {"target": item.get("task_id"), "reason": reason,
          "obligation": item.get("obligation"), "adjudication": dict(item)}
         for item, _task, reason in _amendment_decisions(
-            adjudications, open_petitions, tasks)
+            adjudications, open_petitions, tasks, contract_text)
         if reason is not None]
 
 

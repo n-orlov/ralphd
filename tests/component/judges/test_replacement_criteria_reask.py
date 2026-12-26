@@ -229,7 +229,7 @@ TITLED_PRD = (
     "## Definition of Done\n\n1. The report is on file.\n")
 
 
-@pytest.mark.parametrize("obligation, criteria", [
+QUOTING = [
     (f"requirement A.1: {TITLE}",
      f"The work meets requirement A.1: {TITLE}."),
     (f"A.1 {TITLE}", f"The report is on file (PRD: A.1 {TITLE})."),
@@ -247,10 +247,23 @@ TITLED_PRD = (
      "As A.1 asks: the report names every open point of the plan."),
     ("DoD item 1: the finished report is on file",
      "Serves DoD item 1: the finished report is on file."),
-], ids=["reference-and-title", "id-and-title", "title", "title-and-id",
-        "title-is-the-whole-criteria",
-        "whole-criteria-and-an-argument", "reference-and-paraphrase",
-        "id-and-paraphrase", "letter-and-paraphrase", "body-text", "definition-of-done"])
+    ("requirement A.1", "The report meets requirement A.1 in full."),
+    (f"requirement `A.1`: {TITLE}",
+     f"The work meets requirement `A.1`: {TITLE}."),
+    (f"PRD \u00a7A.1: {TITLE}", f"The work meets PRD \u00a7A.1: {TITLE}."),
+    (f"PRD, section A.1: {TITLE}",
+     f"The work meets the PRD, section A.1: {TITLE}."),
+]
+QUOTING_IDS = [
+    "reference-and-title", "id-and-title", "title", "title-and-id",
+    "title-is-the-whole-criteria",
+    "whole-criteria-and-an-argument", "reference-and-paraphrase",
+    "id-and-paraphrase", "letter-and-paraphrase", "body-text",
+    "definition-of-done", "bare-reference", "id-in-code-marks",
+    "section-sign", "section-after-a-comma"]
+
+
+@pytest.mark.parametrize("obligation, criteria", QUOTING, ids=QUOTING_IDS)
 @pytest.mark.parametrize("kind", KINDS)
 def test_no_question_when_the_criteria_only_quote_the_requirement(
         tmp_path, kind, obligation, criteria):
@@ -263,7 +276,26 @@ def test_no_question_when_the_criteria_only_quote_the_requirement(
     assert _events(sup, "task.criteria_amended") == []
 
 
-@pytest.mark.parametrize("obligation, criteria", [
+@pytest.mark.parametrize("ptype", AMENDABLE)
+@pytest.mark.parametrize("obligation, criteria", QUOTING, ids=QUOTING_IDS)
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_replacement_for_a_petition_about_the_prd_is_refused(
+        tmp_path, kind, obligation, criteria, ptype):
+    judge = _Judge([_confirmed(obligation, task_id="1",
+                               replacement_criteria=NEW_CRITERIA)])
+    sup = _setup(tmp_path, judge, obligation=obligation, criteria=criteria,
+                 ptype=ptype, prd=TITLED_PRD)
+
+    _assert_no_question(sup, judge, kind, obligation)
+    assert _task(sup)["successCriteria"] == criteria
+    assert _task(sup)["validationAttempts"] == 2
+    assert _events(sup, "task.criteria_amended") == []
+    refused = _events(sup, "task.criteria_amendment_refused")
+    assert [(e["target"], e["reason"]) for e in refused] == [
+        ("1", petitions.NO_TEXT_MATCH)]
+
+
+OWN_CLAUSES = [
     (f"Requirement A.1 is met, and {CLAUSE}.",
      f"Requirement A.1 is met, and {CLAUSE}."),
     (CLAUSE, f"Requirement A.1, {TITLE}, is met, and {CLAUSE}."),
@@ -274,9 +306,33 @@ def test_no_question_when_the_criteria_only_quote_the_requirement(
      "Holds requirement a report must meet is that it names its own commit id"),
     (f"task 1: requirement A.1, {TITLE}",
      f"The work meets requirement A.1, {TITLE}."),
-], ids=["whole-text-that-opens-with-a-reference", "clause-beside-a-reference",
-        "clause-that-ends-with-a-reference", "clause-that-opens-on-a-version",
-        "clause-with-the-word-requirement", "clause-naming-the-task"])
+]
+OWN_CLAUSE_IDS = [
+    "whole-text-that-opens-with-a-reference", "clause-beside-a-reference",
+    "clause-that-ends-with-a-reference", "clause-that-opens-on-a-version",
+    "clause-with-the-word-requirement", "clause-naming-the-task"]
+
+
+@pytest.mark.parametrize("obligation, criteria", OWN_CLAUSES,
+                         ids=OWN_CLAUSE_IDS)
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_replacement_for_the_tasks_own_clause_is_applied(
+        tmp_path, kind, obligation, criteria):
+    judge = _Judge([_confirmed(obligation, task_id="1",
+                               replacement_criteria=NEW_CRITERIA)])
+    sup = _setup(tmp_path, judge, obligation=obligation, criteria=criteria,
+                 prd=TITLED_PRD)
+
+    _review(sup, kind)
+
+    assert judge.questions == []
+    assert _task(sup)["successCriteria"] == NEW_CRITERIA
+    assert len(_events(sup, "task.criteria_amended")) == 1
+    assert _events(sup, "task.criteria_amendment_refused") == []
+
+
+@pytest.mark.parametrize("obligation, criteria", OWN_CLAUSES,
+                         ids=OWN_CLAUSE_IDS)
 def test_criteria_that_mention_a_requirement_are_still_the_tasks_own(
         tmp_path, obligation, criteria):
     judge = _Judge([_confirmed(obligation)])
