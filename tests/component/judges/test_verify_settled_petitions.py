@@ -377,6 +377,46 @@ def test_an_orphaned_amendment_is_neither_shown_nor_reported(tmp_path, config):
     assert len(notes) == 1
 
 
+SETTLED_MEANS = (
+    # what settles, and how far
+    "A CONFIRMED petition and a binding amendment settle the clause they "
+    "name, and only that.",
+    "do not reject the task because it is unmet.",
+    "Every other clause stands and is verified as usual.",
+    "A REFUTED petition means that the clause stands.",
+    # the passages that let the criteria count agree
+    "EVERY success criterion is verifiably met, settled clauses aside",
+    "if ANY criterion is not met, settled clauses aside",
+    "A case that falls only on a settled clause is not a failing case",
+    'This channel is separate from the amendments listed under "Settled for '
+    'this task"',
+)
+
+
+@pytest.mark.parametrize("settled", [True, False])
+def test_the_verifier_is_told_what_settled_means(tmp_path, config, settled):
+    sup = _sup(tmp_path, config)
+    sup.run.add_ruling("accept the short index")
+    if settled:
+        _file(sup, CONFIRMED, "1")
+        _rule(sup, CONFIRMED, "CONFIRMED")
+
+    prompt = " ".join(_prompt(sup).split())
+
+    assert [s for s in SETTLED_MEANS if s not in prompt] == []
+
+
+def test_the_verifier_is_not_told_that_no_amendment_counts(tmp_path, config):
+    sup = _sup(tmp_path, config)
+    state.write_amendment(config, "1", "part 1 needs no index", approach=1)
+    sup.run.add_ruling("accept the short index")
+
+    prompt = " ".join(_prompt(sup).split())
+
+    assert "accept the short index" in prompt
+    assert "honours no amendment" not in prompt
+
+
 def test_nothing_settled_adds_no_section(tmp_path, config):
     sup = _sup(tmp_path, config)
     _file(sup, CONFIRMED, "1")

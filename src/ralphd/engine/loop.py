@@ -22835,7 +22835,9 @@ class LoopSupervisor:
         """PRD v0.43 A.4: the verifier's closing cure step -- construct a
         case of the rule in force (`cured_when`, or the `replace` ruling's
         version) and reject if it fails; for a `waive` ruling, construct no
-        case of the waived text and never reject on it."""
+        case of the waived text and never reject on it. PRD v0.45 E.3: what
+        an amendment or a CONFIRMED petition settles comes before that
+        demand."""
         if ruling is not None and ruling["waived"]:
             return (
                 "The operator waived this cure's `cured_when`: do NOT "
@@ -22848,6 +22850,9 @@ class LoopSupervisor:
                 else "the rule the operator ruling states (not the "
                      "historical `cured_when`)")
         return (
+            "A binding amendment or a CONFIRMED petition on the clause comes "
+            "before the demand below: where one settles what a case would "
+            "test, construct no such case and never reject on it.\n"
             "Before you validate: try at least one case of the SAME "
             "rule that is NOT taken from the finding's own evidence and "
             "NOT taken from any test the worker added -- construct it "
@@ -26028,9 +26033,9 @@ class LoopSupervisor:
         when no ruling has ever been recorded for this run -- the common
         case.
 
-        Verify needs this explicitly (A.2's own cure condition): it reads
-        `tasks.json` and honours no amendment today, so a ruling that only
-        reached review would come back as a verify failure. Both `_review_
+        Verify needs this explicitly (A.2's own cure condition): this channel
+        is not the amendment channel of `_verify_settled_context`, so a ruling
+        that only reached review would come back as a verify failure. Both `_review_
         extra_context` (review) and `_verify_task`'s own `extra` assembly
         call this -- `audience` here only ever arrives as `"review"` or
         `"verify"`.
@@ -27625,23 +27630,24 @@ class LoopSupervisor:
         extra += self._worker_final_message_context(tid)
         # PRD v0.43 A.7: the one form re-verification of a REFUTED petition.
         # The remedy is review's advice about how the deliverable is
-        # produced; the task's own criteria stay the only thing judged.
+        # produced, never a criterion. PRD v0.45 E.3: what is settled about
+        # the task counts here as in any other verification.
         if form_remedy is not None:
             extra += (
                 "\n## Form remedy recorded by review\n\n"
                 "Review REFUTED this task's impossibility petition and "
                 "classified its remedy as `form`: it changes no deliverable, "
                 "only how one is produced or described. This is ONE "
-                "independent re-verification of the task against its own "
-                "**successCriteria** above, at the current head of the "
-                "workspace.\n\n"
+                "independent re-verification of the task at the current head "
+                "of the workspace.\n\n"
                 f"- **obligation**: {form_remedy.get('obligation') or ''}\n"
                 f"- **remedy**: {form_remedy.get('remedy') or ''}\n\n"
-                "The remedy is NOT a criterion: do not reject the task "
-                "because the remedy has not been carried out, and do not add "
-                "it to the criteria. Judge only the **successCriteria**; "
-                "report `verified` when they hold and `rejected` with the "
-                "unmet clause when they do not.\n")
+                "The remedy is advice and NOT a criterion: do not reject the "
+                "task because the remedy has not been carried out, and do not "
+                "add it to the criteria. Verify the **successCriteria** above "
+                "as in any verification, with what is settled about this "
+                "task; report `verified` when they hold and `rejected` with "
+                "the unmet clause when they do not.\n")
         # PRD v0.43 A.1: a verify at `validationAttempts > 0` is told why
         # the previous verify rejected the task (the notes the engine wrote
         # at that rejection), so it re-checks that ground first. Absent at

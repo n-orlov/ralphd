@@ -464,13 +464,18 @@ ENUMERATED_ABSENCE_ASSERTIONS: tuple[AbsenceAssertion, ...] = (
         "B.4: loop.py:5052)", ALL),
     AbsenceAssertion(
         "test_verify_settled_petitions.py",
-        (286, 312, 313, 328, 329, 358, 370, 371, 387),
+        (286, 312, 313, 328, 329, 358, 370, 371, 417, 427),
         ("## Settled for this task",
          "the report cannot be rendered without a display", "anything goes",
-         "part 9 is waived"),
+         "part 9 is waived", "honours no amendment"),
         "the rendered verifier prompt of a task with nothing settled for it, "
         "or of another task than a ruling's (PRD v0.45 E.3): the section is "
         "the engine's injected block", ALL),
+    AbsenceAssertion(
+        "test_form_reverify.py", (863, 865),
+        ("Judge only", "against its own **successCriteria**"),
+        "the rendered verifier prompt of a form re-verification (PRD v0.45 "
+        "E.3): it narrows the verifier to the criteria nowhere", ALL),
 )
 
 

@@ -5261,7 +5261,12 @@ the specification in SPEC.md and the operator surface in docs/cli.md.
 - **A.7 a form remedy is re-verified, not failed.** A refuted petition with a `form` remedy leaves the
   task `petitioned` with an engine-only pending re-verification (`formReverify`), which one engine-run
   verify turns into `validated` or `failed` before holds, phase dispatch or success
-  (`transitions.ENGINE_FORM_REVERIFY_EXITS`).
+  (`transitions.ENGINE_FORM_REVERIFY_EXITS`). The remedy is advice to that verify, never a criterion.
+- **E.3 (v0.45) what is settled binds the verifier.** The verify prompt lists the task's CONFIRMED and
+  REFUTED petitions and the operator amendments that bind it. A CONFIRMED petition and a binding
+  amendment settle the clause they name, and only that; a REFUTED one means the clause stands. This
+  holds in the re-check of a `form` remedy too, and after a cure it comes before the demand for a fresh
+  case of the finding's rule.
 - **A.8 the operator can be asked before the last cure round.** `confirm_last_cure_pass` adds the
   `last_cure_pass` park trigger at phase or final review and peer-gate scope when exactly one round of the
   shared allowance is left; an otherwise-curing answer with no number of rounds, or the timeout,

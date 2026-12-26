@@ -163,7 +163,9 @@ marker, for one) settles nothing: the petition stays outstanding:
   the engine runs ONE independent verify of the task against its own
   `successCriteria` at the current head, in either mode and whatever the
   task's earlier validation attempts; the verify's prompt carries the remedy
-  under `## Form remedy recorded by review` and says it is not a criterion. A
+  under `## Form remedy recorded by review` and says it is advice and not a
+  criterion, and what is settled about the task counts there as in any other
+  verification (below). A
   pass moves the task `petitioned -> validated` and records the remedy as one
   residual debt row; a rejection moves it to `failed` with that verify's notes
   and no retry; a verifier that reaches no verdict leaves the record pending
@@ -308,6 +310,14 @@ task`, the CONFIRMED and REFUTED petitions that task filed or that open with
 `task <id>:` naming it, and the operator amendments that bind it. A record
 without a filing task belongs to the task its obligation names; one that names
 none is not listed. An open petition is never listed.
+
+`task-verify.md` says what they mean. A CONFIRMED petition and a binding
+amendment settle the clause they name, and only that: the verifier does not
+reject the task for it, and verifies every other clause as usual. A REFUTED
+petition means that the clause stands, and its remedy is advice. The same holds
+in the one re-check of a `form` remedy. After a cure, an amendment or a
+CONFIRMED petition on a clause comes before the demand for a fresh case of the
+finding's rule.
 
 ## Where duplicate detection lives, and what pins it
 
