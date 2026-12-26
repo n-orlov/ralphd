@@ -252,9 +252,10 @@ While the stop stands a `register`, `submit`, `resume`, `command` or `abort` wit
 
 A refusal of a read, and a failure to authenticate on either listener, is counted and not written one by
 one. On the admin socket that is a refused `runs`, `jobs`, `assignments`, `events`, `nodes` or
-`catalogue`, a line refused whole that names one of them, and every line with a `token`. On the worker listener it is every connection refused before it is a link: a message that
-cannot be read (`unreadable`), a `hello` refused or dropped (its reason, or `dropped`), and a connection
-that said nothing within the heartbeat deadline (`handshake_timeout`).
+`catalogue`, a line refused whole that names one of them, and every line with a `token`. On the worker listener it is every websocket connection refused before it is a link: a message
+that cannot be read (`unreadable`), a `hello` refused or dropped (its reason, or `dropped`), and a
+connection that said nothing within the heartbeat deadline (`handshake_timeout`). A request that never
+becomes a websocket offers no identity: the transport answers it and it is not counted.
 
 The first refusal of a (principal or peer address, action, reason) in a minute of the controller's clock
 (UTC) is written at once, as an audit row with the count 1. The rest of that minute is one row with their
