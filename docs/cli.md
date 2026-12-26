@@ -4148,6 +4148,13 @@ rate-limit waiting from zero again. A run that ended `failed` with the refusal
 (`PUT /config/llm`); one that ended `failed` on a judge fault resumes at the
 point the engine computes for it.
 
+Once the new container runs, `resume` ends an earlier `abort` or `stop`: it
+removes the host's record `operator-stop.json` and the run directory's
+`operator-termination.json` (see
+[`doctor --fix`](#ralphctl-doctor---fix-self-recovery-sweep)). A `resume` that
+fails keeps both. A file that cannot be removed is a warning that names it; while
+a record or an operator's marker stays, automatic resume stays off for this run.
+
 Start a fresh container against an existing run dir (PRD req 16). The engine
 detects pre-existing `tasks.json`/completed iterations on startup and
 continues the job instead of re-planning; `resume` just has to reproduce
@@ -5198,7 +5205,9 @@ whose container *vanished on its own*. Two carve-outs make that true:
 * `ralphctl abort` and `ralphctl stop` also write the host's own record of the
   stop, `operator-stop.json` in the run's control directory
   (`~/.ralphd/control/<run-id>/`), which the job cannot write; so do `rm --force`
-  and the hub's delete, and a successful removal takes it with the run.
+  and the hub's delete, and a successful removal takes it with the run. A run
+  with a valid record of its own is reported under `operatorTerminated` and left
+  alone, whatever became of the marker below.
 * `ralphctl abort` and `ralphctl stop` record the operator's intent in the run
   dir as `operator-termination.json` (`{action, at, reason, source, class}`; the
   engine writes the same file the moment `POST /abort` arrives, so an abort
@@ -5209,6 +5218,22 @@ whose container *vanished on its own*. Two carve-outs make that true:
   is the sharp case it exists for: it removes the container while `status.json`
   may still say `running`, which on disk is otherwise indistinguishable from a
   crash.
+
+Either one is enough, and the stop lasts until a
+[`resume`](#ralphctl-resume-run-id---iterations-n---rate-limit-wait-n) starts a
+new container: that removes both, so a later crash is recovered. While the
+host's record is there, a job that deletes its marker cannot have itself started
+again; one that forges the marker only stays down. Limits:
+
+- An ending that the run's own event log reports is still reported as the log
+  has it.
+- A `POST /abort` sent without `ralphctl` leaves no host record: when that engine
+  dies before it records its ending, the callbacks read `container_died`.
+- So does a run that an older `ralphctl` stopped, when the callbacks look at it
+  only after the upgrade.
+- A run that 0.45.0 stopped and an older `ralphctl` resumed keeps the host's
+  record, so `doctor --fix` leaves it down after a crash until a `resume` by
+  0.45.0 or later.
 
 **But a self-inflicted kill IS resumed** (task 015, #46). A `SIGTERM`/`SIGINT`
 that reaches the engine with no `POST /abort` behind it is recorded with

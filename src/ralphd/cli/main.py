@@ -192,6 +192,7 @@ from ..engine.state import (
     run_dir_kind,
     NOTHING_THERE,
     read_in_run_dir,
+    remove_in_run_dir,
     read_run_json,
     read_run_text,
     stat_in_run_dir,
@@ -236,7 +237,7 @@ from .endpoint import (
     usable_address,
     write_endpoint,
 )
-from .operator_stop import OPERATOR_STOP_FILE, write_operator_stop
+from .operator_stop import OPERATOR_STOP_FILE, read_operator_stop, write_operator_stop
 from .versions import compare_versions
 from .log_render import FULL_BACKLOG_TAIL as _FULL_BACKLOG_TAIL
 from .log_render import _ansi
@@ -5548,6 +5549,7 @@ def _resume_container(args, launches, plan: ResumePlan) -> tuple[str, bool]:
     if res.returncode != 0:
         launches.take_back()
         die(1, f"docker run failed: {res.stderr.strip()}")
+    _end_operator_stop(run_id)
     # H.2 step 4: the callbacks' container and release before the id goes into
     # `namespace.json`; then the prefix before `docker_reap`, as at `start`.
     launches.container(res.stdout.strip())
@@ -9818,6 +9820,35 @@ def _drop_operator_stop(run_id: str) -> None:
               f"{exc.strerror or exc}", file=sys.stderr)
 
 
+def _end_operator_stop(run_id: str) -> None:
+    """A new container of the run is up, so the stop before it is over (PRD C):
+    remove the host's record and the operator-termination marker. One that
+    cannot be removed is told, and keeps its veto on automatic resume."""
+    cdir = control_creds_dir(run_id)
+    path = cdir / OPERATOR_STOP_FILE
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as exc:
+        _warn_of_kept_stop(path, exc, read_operator_stop(cdir, run_id) is not None)
+    try:
+        remove_in_run_dir(run_root(run_id), OPERATOR_TERMINATION_FILE)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        try:
+            vetoes = is_operator_termination(read_operator_termination(run_root(run_id)))
+        except OSError:  # nor can automatic resume read it, so it resumes nothing
+            vetoes = True
+        _warn_of_kept_stop(run_root(run_id) / OPERATOR_TERMINATION_FILE, exc, vetoes)
+
+
+def _warn_of_kept_stop(path: Path, exc: OSError, vetoes: bool) -> None:
+    then = (": automatic resume stays off for this run while the file is there"
+            if vetoes else "")
+    print(f"ralphctl: warning: {path} could not be removed: "
+          f"{exc.strerror or exc}{then}", file=sys.stderr)
+
+
 def _teardown_container(run_id: str, reason: str, job: JobContainer, *,
                         stop_on_failed_removal: bool = False
                         ) -> tuple[str | None, list[siblings_mod.Candidate]]:
@@ -11377,7 +11408,8 @@ def _auto_resume_dangling(args, dangling: list[dict]) -> dict:
 
     Task 029 (#8) adds the two refusals that protect the operator: a run
     whose termination was *operator-initiated* (`abort`/`stop`, recorded in
-    the run dir by `record_operator_termination`) is never resurrected, and
+    the run dir by `record_operator_termination`, or in the host's own
+    `operator-stop.json`, PRD C) is never resurrected, and
     the dangling condition is re-checked immediately before each resume so a
     run that reached a terminal state (or whose container came back) between
     doctor's registry scan and this moment is left alone. Terminal runs never
@@ -11385,8 +11417,8 @@ def _auto_resume_dangling(args, dangling: list[dict]) -> dict:
     matches a non-terminal recorded state -- but the scan-to-resume window is
     real, and "resumed a job that had already succeeded" is unrecoverable.
 
-    Task 015 (#46) narrows the first of those refusals to what it always
-    meant: `is_operator_termination` (not "a marker exists"), so a
+    Task 015 (#46) narrows the marker's half of the first refusal to what it
+    always meant: `is_operator_termination` (not "a marker exists"), so a
     *self-inflicted* termination -- a signal that reached the engine with no
     operator abort behind it, e.g. the agent killing its own supervisor -- is
     resumed like any other crashed container instead of being stranded
@@ -11422,8 +11454,11 @@ def _auto_resume_dangling(args, dangling: list[dict]) -> dict:
     busy: list[str] = []
     for entry in dangling:
         run_id = entry["runId"]
+        # PRD C: the job's marker or the host's own record, either one
         term = read_operator_termination(run_root(run_id))
-        if is_operator_termination(term):
+        if not is_operator_termination(term):
+            term = read_operator_stop(control_creds_dir(run_id), run_id)
+        if term is not None:
             operator_terminated.append(
                 {"runId": run_id, "action": term.get("action"),
                  "at": term.get("at"), "reason": term.get("reason") or ""})

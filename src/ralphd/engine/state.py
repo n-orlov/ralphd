@@ -852,6 +852,14 @@ def stat_in_run_dir(run_dir: Path, name: str) -> os.stat_result:
     return found
 
 
+def remove_in_run_dir(run_dir: Path, name: str) -> None:
+    """Remove `run_dir/name`, following no link below `run_dir`: a link in the
+    file's place is removed itself. A directory there is refused."""
+    *parents, leaf = _run_dir_parts(name)
+    with _run_dir_fd(run_dir, parents) as at:
+        os.unlink(leaf, dir_fd=at)
+
+
 # `walk_run_dir` goes no deeper than a path of this length: each directory is
 # reached from the run directory down, so a tree of unbounded depth would cost
 # the square of its depth.
@@ -2018,7 +2026,10 @@ def archive_operator_termination(run_root: Path, index: int) -> Path | None:
     dest_dir = run_root / PREVIOUS_ENDINGS_DIR
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest = dest_dir / f"{index:02d}-{OPERATOR_TERMINATION_FILE}"
-    shutil.move(str(src), str(dest))
+    try:
+        shutil.move(str(src), str(dest))
+    except FileNotFoundError:  # `ralphctl resume` removes it on the host meanwhile
+        return None
     return dest
 
 

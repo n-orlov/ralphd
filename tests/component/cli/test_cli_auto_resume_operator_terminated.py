@@ -2,7 +2,8 @@
 issue #8, PRD req F).
 
 Self-recovery only ever restarts a run whose container *vanished on its own*.
-Three fixtures make the distinction explicit:
+An operator's stop is told by the run directory's marker or by the host's own
+record of it (PRD C), either one. Three fixtures make the distinction explicit:
 
 * a **terminal** run (succeeded/failed/aborted) with no container -- not
   dangling at all, so `doctor --fix` never even considers it;
@@ -27,6 +28,7 @@ import json
 import pytest
 from tests.component.cli.test_cli_docker import Ctl
 
+from ralphd.cli.operator_stop import write_operator_stop
 from ralphd.engine.state import read_operator_termination
 
 EMPTY_SWEEP = {"resumed": [], "skipped": [], "failed": [], "waiting": [],
@@ -150,6 +152,79 @@ def test_the_same_fixture_without_the_marker_is_resumed(ctl):
     assert doc["autoResume"]["resumed"] == ["tst-noterm"]
     assert doc["autoResume"]["operatorTerminated"] == []
     assert len(_docker_runs(ctl)) == 2
+
+
+# ------------------------------------------------- the host's record (PRD C)
+def _record_path(ctl: Ctl, run_id: str):
+    return ctl.registry / "control" / run_id / "operator-stop.json"
+
+
+def _record_stop(ctl: Ctl, run_id: str, container: str | None) -> None:
+    write_operator_stop(ctl.registry / "control" / run_id, run_id, container, "abort",
+                        "aborted by operator")
+
+
+def _assert_left_alone(ctl: Ctl, run_id: str) -> None:
+    doc = _doctor_fix(ctl, "--fix")
+    assert doc["autoResume"]["resumed"] == []
+    (entry,) = doc["autoResume"]["operatorTerminated"]
+    assert (entry["runId"], entry["action"], entry["reason"]) == (
+        run_id, "abort", "aborted by operator")
+    assert entry["at"]
+    assert len(_docker_runs(ctl)) == 1
+
+
+@pytest.mark.parametrize("container", ["e" * 64, None], ids=["full-id", "no-container"])
+def test_fix_never_resumes_a_run_with_only_the_host_record(ctl, container):
+    """Whichever container the record names: the match is not asked here."""
+    _start(ctl, "tst-record")
+    _write_status(ctl, "tst-record", "running")
+    _record_stop(ctl, "tst-record", container)
+    assert not (ctl.registry / "runs" / "tst-record" / "operator-termination.json").exists()
+
+    _assert_left_alone(ctl, "tst-record")
+
+
+def _self_inflicted(ctl: Ctl, run_id: str) -> None:
+    (ctl.registry / "runs" / run_id / "operator-termination.json").write_text(
+        json.dumps({"action": "abort", "at": "2026-01-01T00:00:00Z", "reason": "signal 15",
+                    "source": "engine", "class": "self-inflicted"}))
+
+
+def test_fix_resumes_a_run_whose_marker_is_not_an_operators(ctl):
+    _start(ctl, "tst-selfkill")
+    _write_status(ctl, "tst-selfkill", "running")
+    _self_inflicted(ctl, "tst-selfkill")
+
+    doc = _doctor_fix(ctl, "--fix")
+    assert doc["autoResume"]["resumed"] == ["tst-selfkill"]
+    assert doc["autoResume"]["operatorTerminated"] == []
+
+
+def test_the_host_record_holds_beside_a_marker_that_is_not_an_operators(ctl):
+    _start(ctl, "tst-both")
+    _write_status(ctl, "tst-both", "running")
+    _self_inflicted(ctl, "tst-both")
+    _record_stop(ctl, "tst-both", None)
+
+    _assert_left_alone(ctl, "tst-both")
+
+
+@pytest.mark.parametrize("change", [{"runId": "tst-other"}, {"schema": 2}, {"schema": True},
+                                    {"container": 7}, None],
+                         ids=["another-run", "another-schema", "boolean-schema",
+                              "container-number", "not-json"])
+def test_a_record_that_is_not_valid_leaves_recovery_on(ctl, change):
+    _start(ctl, "tst-badrec")
+    _write_status(ctl, "tst-badrec", "running")
+    _record_stop(ctl, "tst-badrec", None)
+    path = _record_path(ctl, "tst-badrec")
+    path.write_text("not json" if change is None
+                    else json.dumps({**json.loads(path.read_text()), **change}))
+
+    doc = _doctor_fix(ctl, "--fix")
+    assert doc["autoResume"]["resumed"] == ["tst-badrec"]
+    assert doc["autoResume"]["operatorTerminated"] == []
 
 
 # ------------------------------------------------- stop writes the marker
