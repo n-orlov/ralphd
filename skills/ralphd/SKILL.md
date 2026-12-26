@@ -38,6 +38,7 @@ ralphctl fault <run>                 # current/last fault: class, retry ladder, 
 ralphctl docs <run>                  # notes, review findings, composite PRD, redacted job.yaml
 ralphctl artifacts <run>             # what the job left behind
 ralphctl watch <run>                 # live view
+ralphctl on-event <run>              # who is called back: registrations and failures
 ralphctl ui --port 8420 --bind 127.0.0.1   # web hub over every run
 ```
 
@@ -91,6 +92,8 @@ Read these together, not one at a time:
 
 ## Being called back
 
+The session which owns a run subscribes to it and does not poll.
+
 Instead of polling, register a command that is run on your machine when a run
 needs attention or ends:
 
@@ -130,6 +133,67 @@ What to do for each event type:
 - `review_rejected`: `ralphctl docs <run>` for the findings; the run cures them itself, and `ralphctl rule <run> --file F` records a ruling on a wrong one.
 - `budget_near`: `ralphctl status <run>` and `ralphctl cost <run>`; raise what is running out with `ralphctl budget <run>`.
 - `run_ended`: `ralphctl status <run>`, and `ralphctl fault <run>` when the `reason` is not `succeeded`; continue with `ralphctl resume <run>` (an `exhausted` run needs a top-up, such as `--iterations +N`).
+
+## Ways of operating
+
+The aim: a session spends tokens only when a run needs a decision or an action.
+Every wake-up makes the session read its context again, so ten "all is well"
+checks can cost as much as one real piece of work.
+
+- **Development goes through a run.** A session writes the PRD, launches,
+  reacts and wraps up. It does by hand only what takes very little effort, such
+  as a small spike that answers one question. A spike that grows becomes a run
+  with its own PRD.
+- **One babysitting session per run**, subscribed with `--on-event` at launch.
+  It reacts to problems, and it wraps up when the run ends.
+- **Wake for a need, not by the clock.** Between calls the session is idle: no
+  polling, no hourly look, no wake-up only to renew a lease or to say that
+  nothing changed. If you want a safety look in case something was missed, once
+  or twice a day is enough, for all runs together.
+- **Report upwards only what the reader must act on or decide**, and the final
+  result. Write progress to a log that they can read when they want to. Don't
+  acknowledge a message that needs no answer: the reply wakes the other side.
+
+### The babysitting session
+
+1. **Subscribe at launch** with `start --on-event`, so nothing is missed. To
+   take over a run that is already going: `on-event <run> --exec`, then remove
+   the previous owner's registration by its id.
+2. **Check it once:** `ralphctl on-event <run>` shows the registration `live` and
+   no failure. Then end your turn; the call starts the next one. Check again
+   after a `resume`, and register only after `resume` has returned.
+3. **When woken**, read the record (`status`, then what the list of event types
+   names), act, write down what you did, and end the turn again.
+   An `input_needed` with the reason `declared`, `operator_files` or
+   `long_wait` is not a parked run: a deferred task waits, and `answer` does not
+   settle it.
+4. **Let a script, not the session, watch for what no event tells.** It looks
+   every 5 minutes or so, read-only (`ralphctl --json status`), logs one line per
+   look, and wakes the session only for these, once per cause:
+   - no new iteration and no newly validated task for about 3 hours, unless the
+     run is known to wait for something;
+   - an iteration about 30 minutes past its cap, health that stays bad for 30
+     minutes, or no status at all;
+   - the run ended or waits for input, and no call came within about 20 minutes;
+   - the registration is not `live`, or is `failing`;
+   - at the present pace the iterations or the time will not last.
+
+   The numbers are starting values. Try each alarm on made-up input first, make
+   sure that the end of the script itself is noticed, start it again after a
+   reboot, and stop it when the run is over.
+5. **Not every event needs the session.** The planner answers the first
+   `plan_rejected` or two of a plan by itself, and the run cures an ordinary
+   `review_rejected` by itself. A receiver may drop such events: it exits `0` for
+   them, keeps the `id`s it has seen so that a retried event is not counted
+   twice, and passes on everything else.
+6. **Something outside the run**, such as a CI build: one background wait for
+   that one build, which wakes the session once, at its end.
+7. **An engine without run callbacks** sends no `plan_rejected` and no
+   `budget_near` for iterations or deadline: let the script watch those.
+8. **Wrap up when the run ends:** read the verdict and check the result
+   yourself, land it or resume it, report once, stop the script, remove the
+   registration (`on-event <run> --remove <id>`, or later calls fail and are
+   retried without end), clean up what the run left, and close the session.
 
 ## Writing a PRD
 
