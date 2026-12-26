@@ -966,8 +966,8 @@ waiting:   task 004 (declared) since <time>
 ```
 
 This is not a parked run: `ralphctl answer` has nothing to answer, and a steer, a ruling,
-an amendment or `ralphctl undefer` moves it. The line is left out for a run that has ended
-or whose container is gone.
+an amendment or `ralphctl undefer` moves it. The line is shown while the recorded state is
+`running` or `paused`, and left out when the run's container is gone.
 
 The `phase:` line carries the approach counter against its limit (task 007,
 issue #16): `phase:     worker  approach 2/3`. With no `maxApproaches`
@@ -1119,7 +1119,7 @@ fields (nothing existing is removed or renamed): a top-level `durationSeconds`
 (elapsed-so-far or total, numeric seconds, same rule as the human line above),
 and, when `currentIteration` is present, an `elapsedSeconds` field nested
 inside it for that iteration's own elapsed time. Task 022 adds
-`containerGone` and, for such a run, a `sinceLastUpdateSeconds` field;
+`containerGone` and, for a dangling run (below), a `sinceLastUpdateSeconds` field;
 `durationSeconds` and `currentIteration.elapsedSeconds` are then measured to
 the last `status.json` write instead of to *now*, so they stop growing for a
 run that stopped. Task 021 (issue #31) adds the two fields the widened
@@ -1367,9 +1367,9 @@ Human output also renders (task 003):
   whose post-mortem broke. `reflect: null`, and `ok: null` with no reason
   recorded (a pre-v0.7 run dir), still print nothing.
 - `container:` (task 022, issue #8) -- shown only for an **unreachable** run
-  whose status.json still records a non-terminal state (`starting`/`running`)
-  while **no container is running** for it: the zombie condition
-  `ralphctl doctor`/`repair` report. Printed right under the `state:` line
+  whose status.json still records a non-terminal state (`starting`, `running`,
+  `paused`, `awaiting_input`, `finishing` or `exhausted`) while **no container
+  is running** for it: the zombie condition `ralphctl doctor`/`repair` report. Printed right under the `state:` line
   (bold red on a TTY) so the operator does not have to join `state: running`
   with `(live api: False)` themselves:
 
@@ -3366,7 +3366,8 @@ it deletes only when the run's recorded state is terminal (`succeeded`,
 (v0.36 requirement G — the budget hold has no iteration in flight at all,
 so it is accepted like a stopped run; plain `rm` gives it no refusal of its own
 either, only the generic container-still-exists one). Anything else —
-`starting`/`running` or an unrecognized state — exits `5` with
+`starting`, `running`, `paused`, `awaiting_input` or an unrecognized state —
+exits `5` with
 "job still running (state: …) — `abort` first, then `rm --force`" and touches
 nothing at all: no container is removed and neither directory is deleted.
 Killing a live job stays explicit (`abort`, or `stop --force`).
@@ -3509,9 +3510,9 @@ container: the diagnosis lists the missing record, and `--set-state` and
 `--env` exit `5`.
 
 It also checks the **dangling-container condition** (task 021): a run whose
-`status.json` records a non-terminal state (`starting`/`running`) while no
-container is running for it -- either none exists at all, or one exists and
-has **exited** (issue #31: liveness has three states, and the exited one is
+`status.json` records a non-terminal state (`starting`, `running`, `paused`,
+`awaiting_input`, `finishing` or `exhausted`) while no container is running for
+it -- either none exists at all, or one exists and has **exited** (issue #31: liveness has three states, and the exited one is
 what an engine death leaves behind). This is the same check `doctor` reports
 globally as `danglingRegistryEntries` (one implementation, shared), so the
 two can never disagree; the *remedy* is shared too (task 025, one string in
@@ -3527,9 +3528,9 @@ one place), so both commands tell **one story** for the same run:
 
 `repair` prints that remedy as part of the issue text, plus a `dangling`
 field (`{runId, container, liveness}` or `null`) in `--json`, where
-`liveness` is `"absent"` (no such container) or `"exited"` (it is still
-there, stopped) -- the issue text is worded per shape, since where to look
-for the cause differs even though the remedy does not.
+`liveness` is `"absent"` (no such container), `"exited"` (it is still
+there, stopped) or `"unknown"` (docker could not be asked or did not answer) --
+the issue text is worded per shape, since where to look for the cause differs even though the remedy does not.
 
 - Refuses to touch a run whose container is currently running (a live
   engine already owns that run dir's on-disk state) -- exit `5`, nothing
@@ -5029,11 +5030,12 @@ Two dangling-container checks, in both directions — always **non-fatal**
   are no stray, count as no problem, and no removal is suggested. A container
   is never listed for lacking a label.
 - `danglingRegistryEntries` — the reverse: a run dir whose `status.json`
-  records a non-terminal state (`starting`/`running`) while no container is
+  records a non-terminal state (`starting`, `running`, `paused`,
+  `awaiting_input`, `finishing` or `exhausted`) while no container is
   running for it — either none exists at all (killed or `docker rm`'d outside
   `ralphctl`) or one exists that has **exited** (issue #31).
-  Reported as `{runId, container, liveness}` (`liveness`: `"absent"` or
-  `"exited"`); the human report prints the **shared
+  Reported as `{runId, container, liveness}` (`liveness`: `"absent"`,
+  `"exited"` or `"unknown"`, as for `repair`); the human report prints the **shared
   remedy line** described under `repair` below (task 025) — resume first,
   `repair --set-state aborted` as the alternative — naming the actual run
   id, so `doctor` and `repair` can never recommend different next commands
@@ -5425,20 +5427,23 @@ linked iteration directory, answers as an absent one does.
   by this task): one says which package is running the hub, the other says
   which wire shape it speaks.
 - `GET /api/runs` — run list (PRD req 21): `{"runs": [{runId, state,
-  verdict, phase, approach, maxApproaches, approachDisplay, iterationsUsed,
-  iterationsBudget, startedAt, containerGone, endpointReason, tasksTotal,
-  tasksCompleted,
-  tasksInProgress, tasksValidationFailed, tasksFailed,
-  tasksFailedValidationExhausted, tasksFailedRequirementUnmet, tasksDisplay,
+  verdict, phase, pauseReason, pauseMarker, escalationUndelivered,
+  escalationUndeliveredMarker, exhaustedBudget, stateDisplay, approach,
+  maxApproaches, approachDisplay, iterationsUsed, iterationsBudget, startedAt,
+  costDisplay, costUSD, containerGone, endpointReason, tasksTotal,
+  tasksCompleted, tasksInProgress, tasksValidationFailed, tasksFailed,
+  tasksFailedValidationExhausted, tasksFailedRequirementUnmet, tasksBlocked,
+  tasksValidated, tasksAwaitingValidation, taskEffectiveTier, tasksDisplay,
   tasksSummary, tasksTrouble, tasksColumn, tasksStale, tasksSource, deletable,
   deleteRefusal}, ...]}`, read straight from every
   `runs/*/status.json` (no
   live proxy calls, so listing stays cheap regardless of how many runs are
   dead). `containerGone` (task 024) is `true` only for a run whose recorded
-  state is non-terminal (`starting`/`running`) while the address of its
-  [endpoint record](#the-endpoint-record) does not
-  accept a connection — i.e. the container died without recording a terminal
-  state. Only those runs are probed, with a concurrent TCP connect
+  state is non-terminal (`starting`, `running`, `paused`, `awaiting_input`,
+  `finishing` or `exhausted`) and that has a usable [endpoint
+  record](#the-endpoint-record) whose address does not accept a connection —
+  i.e. the container appears gone and no terminal state is recorded. Only those runs
+  are probed, with a concurrent TCP connect
   (~0.3s worst case for the whole sweep, no docker CLI involved); a terminal
   run is unreachable by design and always reports `false`. `endpointReason` is
   `missing`, `invalid` or `stale` for a non-terminal run without a usable
@@ -5488,9 +5493,9 @@ linked iteration directory, answers as an absent one does.
   invented in the browser. `deleteRefusal` is `null` exactly when `deletable`
   is `true`; a forged `deletable` in somebody's `status.json` is ignored (the
   row is built from the gate, like `approachDisplay`).
-- `GET /api/runs/<id>` — run detail: `{runId, live, containerGone,
-  endpointReason, deletable, deleteRefusal, status, tasks, iterations,
-  parkedQuestion}`. On a run with spend caps `status` also carries `spendCaps` (the entries `GET /status` serves, derived from `job.yaml` and `status.json` when no engine answers) and `spendBars` (one `{hat, kind, level, label, cap, spend, percent, notional, text}` per cap, a capped provider's bars carrying `kind: provider`, which the hub draws as one bar each; notional spend is marked); neither key is present on a run with no caps. `status`/`tasks` are proxied live from the run's
+- `GET /api/runs/<id>` — run detail: `{runId, live, undeferAvailable,
+  containerGone, endpointReason, deletable, deleteRefusal, status,
+  parkedQuestion, tasks, iterations, currentIteration}`. On a run with spend caps `status` also carries `spendCaps` (the entries `GET /status` serves, derived from `job.yaml` and `status.json` when no engine answers) and `spendBars` (one `{hat, kind, level, label, cap, spend, percent, notional, text}` per cap, a capped provider's bars carrying `kind: provider`, which the hub draws as one bar each; notional spend is marked); neither key is present on a run with no caps. `status`/`tasks` are proxied live from the run's
   container API (`GET /status`/`GET /tasks`) when the address of its [endpoint
   record](#the-endpoint-record) answers; otherwise falls back to the on-disk
   `status.json`/`tasks.json` snapshot with `live: false` — a dead run never
@@ -6285,8 +6290,9 @@ The bundle itself (open `http://<bind>:<port>/` in a browser):
   wording `ralphctl status` prints -- since the failure deliberately leaves
   `state`/`verdict`/`reason` untouched; a successful or absent reflection
   adds nothing.
-  A run flagged **`containerGone`** (task 024: recorded `starting`/`running`,
-  API gone) gets the same warning treatment as a degraded card
+  A run flagged **`containerGone`** (task 024: recorded in any
+  non-terminal state, with a usable endpoint record whose API does not answer)
+  gets the same warning treatment as a degraded card
   (`.card.warning`, sharing one CSS rule with `.card.degraded`) plus a
   `.container-gone` block saying the container appears gone and pointing at
   `ralphctl repair <run-id>` for the authoritative docker-side diagnosis —

@@ -3644,10 +3644,10 @@ The event is a wake-up of the run's callbacks (`input_needed`, with the event's
 whose text names the task, the reason, since when and the ways to move the run.
 The message is sent beside the loop, so a slow notifier moves no condition
 check. `ralphctl status` shows a `waiting:` line for each `waits` entry with
-`waiting` true, and for `long_wait` while `idle` names a task, unless the run has
-ended or its container is gone. This is not a parked run: `ralphctl answer` has
-nothing to answer, and a steer, a ruling, an amendment or taking the deferral
-back (`ralphctl undefer`) moves the run.
+`waiting` true, and for `long_wait` while `idle` names a task, as long as the
+run's state is `running` or `paused` and its container is not gone. This is not
+a parked run: `ralphctl answer` has nothing to answer, and a steer, a ruling, an
+amendment or taking the deferral back (`ralphctl undefer`) moves the run.
 
 `long_wait` means idle for 6 hours, not that an operator is needed: nobody
 declared one, and a build that takes so long raises it too. The idle time runs
@@ -4742,6 +4742,7 @@ Everything above is engine-written except `host.json` and `auto-resume.json`,
 which `ralphctl` writes on the host (the API tokens are not here but in
 `control/<run-id>/`, §3.3); `operator-termination.json` is
 written by whichever side recorded the intent (its `source` field says which).
+The host's other writes into this directory are listed in §3.2.
 `steering/`, `iterations/`, `approaches/` and `artifacts/` are created when
 `RunDir` is constructed, so they exist even for a run that never got anywhere.
 
@@ -10130,9 +10131,9 @@ panel's own name/text fields are cleared on a successful answer.
   instead of reporting a generic failure. The badge itself opens a **fault
   dialog**: `ralphctl fault`'s explanation of what went wrong, which signals
   classified it (§8.3) and what the loop did about it.
-- **Container-gone warning** — a run recorded `starting`/`running` whose API
-  has stopped answering gets `.card.warning` (one CSS rule shared with
-  `.card.degraded`) plus a `.container-gone` block pointing at
+- **Container-gone warning** — a run recorded in any non-terminal state,
+  with a usable endpoint record (§3.2), whose API does not answer gets
+  `.card.warning` (one CSS rule shared with `.card.degraded`) plus a `.container-gone` block pointing at
   `ralphctl repair <run-id>` for the authoritative docker-side diagnosis. The
   hub only knows the API stopped answering — it never consults docker — so it
   names the command that can. Without this block the only hint would be the

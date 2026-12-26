@@ -1053,11 +1053,13 @@ wakes for that moment, and `_poll_one_condition` looks once more before the
 poll's result can release the task. `_say_long_wait` asks the scheduler first
 (`_selectable_before`): a task that another check, its own time or the operator
 has released meanwhile keeps the event silent. The
-start of that idle time is kept in the same key and only an iteration ends it.
-The memory that keeps the first two reasons to once per task and condition is `status.json`'s `operatorNeeded`
-key, a list with an entry for each task and condition, so neither another
-condition in between nor a resume repeats it; new operator input, an undefer
-and another task's iteration clear it. The method only reads the plan and
+start of that idle time is kept in `status.json` and only an iteration ends it.
+`operatorNeeded` in `status.json` is an object: `waits` is a list with an entry
+for each task and condition, and `idle`, when present, holds the start of the
+present idle time and, once `long_wait` was raised, its task. The `waits`
+entries keep the first two reasons to once per task and condition, so neither
+another condition in between nor a resume repeats them; new operator input, an
+undefer and another task's iteration clear them. The method only reads the plan and
 writes the event and that key: it touches no poll or budget, and a
 fault in it is logged and leaves the wait as it was (SPEC §4.5).
 
