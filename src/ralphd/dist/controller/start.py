@@ -72,8 +72,16 @@ class StartRefused(Exception):
 
 
 def check_worker_listener(config: dict[str, Any]) -> None:
-    """Refuse a worker endpoint that another machine could reach: no worker proves who it is."""
+    """Refuse a worker endpoint that another machine could reach: no worker proves who it is.
+
+    The refusal names the key that Decisions 6-8 forbid. A listener they allow is refused all the same,
+    naming what takes it off this machine.
+    """
     if seam.enabled("offloopback_needs_node_key"):
+        try:
+            check_worker_combinations(config)
+        except BadConfig as exc:
+            raise StartRefused(WORKER_LISTENER_NEEDS_KEYS, str(exc)) from None
         if config[PROXY_KEY]:
             raise StartRefused(
                 WORKER_LISTENER_NEEDS_KEYS,
@@ -84,7 +92,6 @@ def check_worker_listener(config: dict[str, Any]) -> None:
                 WORKER_LISTENER_NEEDS_KEYS,
                 f"listen_host {config['listen_host']} is not on loopback, and no worker is authenticated",
             )
-        check_worker_combinations(config)  # Decisions 6-8 say the same of this listener, and stay
 
 
 def check_modes_available(config: dict[str, Any]) -> None:

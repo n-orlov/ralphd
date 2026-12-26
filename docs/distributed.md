@@ -331,7 +331,9 @@ No worker proves which node it is: the controller believes the node name and the
 that a `hello` carries. So no other machine may reach the worker listener [`offloopback_needs_node_key`]. An ordinary start is refused
 `worker_listener_needs_keys` when `listen_host` lies outside `127.0.0.0/8` and `::1`, the wildcard
 addresses included, and when `plaintext_behind_tls_proxy` is `true`, at any address, since a proxy would
-let other machines reach a loopback listener. The refusal comes before anything else the start does: no lock file, catalogue, listener or admin
+let other machines reach a loopback listener. The refusal names the key that makes
+[the configuration](#the-controllers-configuration) a forbidden one, and `listen_host` or
+`plaintext_behind_tls_proxy` when none does. It comes before anything else the start does: no lock file, catalogue, listener or admin
 socket is opened. The controller cannot see a forwarder that nobody declared, so none may carry other
 machines' connections to this listener.
 

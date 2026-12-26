@@ -150,14 +150,28 @@ def test_a_forbidden_configuration_is_refused_before_anything_opens(command, cha
     ],
 )
 def test_a_forbidden_worker_listener_is_refused_by_start_and_init(command, capsys, change, key) -> None:  # noqa: F811
-    """An ordinary start refuses this listener already for having no node keys to ask for (A.1), naming
-    the address or the proxy option; ``--init`` names the key of the combination."""
+    """Both name the key of the combination; an ordinary start gives A.1's reason for it."""
     command.configure(**change)
-    named = "plaintext_behind_tls_proxy" if change.get("plaintext_behind_tls_proxy") else "listen_host"
 
-    command.refused(f"controller: worker_listener_needs_keys: {named} ", start.EXIT_REFUSED)
+    command.refused(f"controller: worker_listener_needs_keys: {key} ", start.EXIT_REFUSED)
     assert start.main(["--init", str(command.config)]) == start.EXIT_BAD_CONFIG
     assert capsys.readouterr().err.startswith(f"controller: bad config: {key} ")
+
+
+@pytest.mark.parametrize(
+    "change, key",
+    [
+        (CERT | {"listen_host": AWAY}, "listen_host"),
+        ({"listen_host": AWAY, "plaintext_behind_tls_proxy": True}, "plaintext_behind_tls_proxy"),
+        ({"plaintext_behind_tls_proxy": True}, "plaintext_behind_tls_proxy"),
+    ],
+    ids=["private_with_tls", "private_behind_a_proxy", "loopback_behind_a_proxy"],
+)
+def test_a_worker_listener_the_decisions_allow_is_refused_naming_what_opens_it(command, change, key) -> None:  # noqa: F811
+    """No combination is wrong here: the address or the proxy option is all there is to name (A.1)."""
+    command.configure(**TOKEN | KEY | change)
+
+    command.refused(f"controller: worker_listener_needs_keys: {key} ", start.EXIT_REFUSED)
 
 
 # --- the modes this build cannot serve -------------------------------------------------------------------
