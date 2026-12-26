@@ -1,9 +1,10 @@
 """A.4 on the start path: every relation, broken alone in a whole catalogue file, refuses the start.
 
-The version 2 files are those of ``test_dist_schema2`` and the version 1 files those of
-``test_dist_catalogue_consistency``, which judge them with the check alone. Here the controller's own
-start judges each: it refuses ``catalogue_inconsistent`` for the relation, opens no listener and no
-socket, and leaves the catalogue, its ``-wal`` and its ``-shm`` as they were.
+The version 2 files are those of ``test_dist_schema2``. The version 1 files are those of
+``test_dist_catalogue_consistency`` that break one relation and no other, and files made here for the
+relations that none of those breaks alone. The check must find the named relation only; then the
+controller's own start judges the file: it refuses ``catalogue_inconsistent`` for the relation, opens
+no listener and no socket, and leaves the catalogue, its ``-wal`` and its ``-shm`` as they were.
 """
 
 from __future__ import annotations
@@ -39,11 +40,70 @@ FLAGGED: tuple[tuple[str, str, tuple[str, ...]], ...] = (
 VERSION_2 = (*((*fixture, False) for fixture in version2.FIXTURES), *((*fixture, True) for fixture in FLAGGED))
 
 
-def _first_of_each_relation() -> list[tuple]:
-    first: dict[str, tuple] = {}
-    for fixture in version1.FIXTURES:
-        first.setdefault(fixture[0], fixture)
-    return list(first.values())
+# the version 1 files of ``test_dist_catalogue_consistency`` that break their relation and no other
+ALONE_IN_VERSION_1 = {
+    "schema_tables": "missing_table",
+    "types": "event_content_not_json",
+    "references": "queue_names_missing_job",
+    "generations": "assignment_issued_before_its_run",
+    "catalogue_id": "assignment_of_another_catalogue",
+    "event_cursors": "cursor_ahead",
+    "epoch_after_verdict": "resumed_without_verdict",
+    "payload_digests": "assignment_payload_changed",
+    "completion_pending_tuple": "another_assignment",
+    "verdict_tuple": "another_assignment",
+    "verdict_history_final": "history_short_of_final",
+    "bindings": "binding_of_another_run",
+    "pins": "run_moved_to_another_node",
+    "registrations": "attempt_of_unregistered_installation",
+    "owners": "second_job_names_the_run",
+    "stop_cause": "unknown_cause",
+    "hold_cause": "unknown_cause",
+    "held_run_frozen": "binding_at_the_hold_generation",
+    "stopped_catalogue_frozen": "node_registered_after_the_stop",
+}
+
+
+def _without_keys(*tables: str) -> tuple[str, ...]:
+    """Rebuild the tables with the same rows and columns and without the keys the schema gives them."""
+    return tuple(
+        statement for table in tables for statement in (
+            f"CREATE TABLE loose AS SELECT * FROM {table}", f"DROP TABLE {table}", f"ALTER TABLE loose RENAME TO {table}",
+        )
+    )
+
+
+# the relations that every file there breaks together with another one: here each is broken alone
+MADE_FOR_VERSION_1: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("event_seqs", "a_seq_skipped", ("UPDATE events SET seq = 3 WHERE run_id = 'run-1' AND epoch = 1 AND seq = 2",)),
+    ("event_seqs", "a_seq_twice", (
+        *_without_keys("events"),
+        "UPDATE events SET seq = 1 WHERE run_id = 'run-1' AND epoch = 1 AND seq = 2",
+    )),
+    ("assignment_ids", "one_id_for_two_runs", (
+        *_without_keys("assignments", "command_bindings", "completion_pending", "verdicts"),
+        "INSERT INTO runs VALUES ('run-3', 'job-3', 'node-b', 'inst-b', 4)",
+        ("INSERT INTO assignments SELECT assignment_id, 'run-3', 'job-3', 1, node, installation, catalogue_id, 6,"
+         " payload, payload_sha256, delivery FROM assignments WHERE assignment_id = 'a-2-1'"),
+    )),
+    ("epoch_sequence", "an_epoch_skipped", (
+        "UPDATE assignments SET epoch = 3 WHERE assignment_id = 'a-1-2'",
+        *(f"UPDATE {table} SET epoch = 3 WHERE run_id = 'run-1' AND epoch = 2"
+          for table in ("command_bindings", "events", "event_cursors", "advertised_seqs")),
+        f"UPDATE completion_pending SET epoch = 3, tuple_json = '{version1._tuple('a-1-2', 3, 'succeeded', 'record', 1)}'",
+    )),
+    ("epoch_sequence", "the_first_epoch_is_two", (
+        "UPDATE assignments SET epoch = 2 WHERE assignment_id = 'a-2-1'",
+        "UPDATE event_cursors SET epoch = 2 WHERE run_id = 'run-2'",
+        (f"UPDATE verdicts SET epoch = 2, tuple_json = '{version1._tuple('a-2-1', 2, 'aborted', 'cancelled', 0)}'"
+         " WHERE run_id = 'run-2'"),
+    )),
+)
+VERSION_1 = (
+    *((relation, name, statements) for relation, name, _, statements in version1.FIXTURES
+      if ALONE_IN_VERSION_1.get(relation) == name),
+    *MADE_FOR_VERSION_1,
+)
 
 
 def _files(catalogue: Path) -> dict[str, object]:
@@ -105,20 +165,22 @@ def test_the_start_serves_the_version_2_catalogue_no_relation_of_which_is_broken
 
 
 @pytest.mark.parametrize(
-    ("relation", "relaxed", "statements"),
-    [pytest.param(relation, relaxed, statements, id=f"{relation}-{name}")
-     for relation, name, relaxed, statements in _first_of_each_relation()],
+    ("relation", "statements"),
+    [pytest.param(relation, statements, id=f"{relation}-{name}") for relation, name, statements in VERSION_1],
 )
-def test_the_start_refuses_a_version_1_catalogue_broken_in_one_relation(relation, relaxed, statements, short, capsys):
-    catalogue = version1._catalogue(short, relaxed=relaxed)
+def test_the_start_refuses_a_version_1_catalogue_broken_in_one_relation(relation, statements, short, capsys):
+    catalogue = version1._catalogue(short)
     with contextlib.ExitStack() as stack:
         version1._break(catalogue, statements, stack, keep_wal=False)
+    found, findings = consistency.inspect(catalogue)
+    assert {finding.relation for finding in findings} == {relation}, [str(finding) for finding in findings]
+    assert found.schema_version == 1
     _assert_refused(short, catalogue, relation, capsys)
     assert consistency.classify_with_consistency(catalogue).schema_version == 1
 
 
 def test_every_relation_of_both_versions_is_broken_on_the_start_path():
     assert {relation for relation, *_ in VERSION_2} == set(relations2.RELATIONS)
-    assert {relation for relation, *_ in _first_of_each_relation()} == set(consistency.RELATIONS)
+    assert {relation for relation, *_ in VERSION_1} == set(consistency.RELATIONS)
     named = {name for _, name, _, _ in VERSION_2}
     assert {"pending_with_a_final_answer", "final_with_no_answer_there"} <= named
