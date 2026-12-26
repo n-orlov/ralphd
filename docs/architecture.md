@@ -1045,10 +1045,11 @@ deferred task, and emits `deferred_wait.operator_needed` (`taskId`, `reason`,
 `since`) for a declared wait, or for an `until.cmd` that names one of the
 operator's directories (`deferral_poll.names_operator_files`). The memory that
 keeps it to once per task and condition is `status.json`'s `operatorNeeded`
-key, so a resume does not repeat it; new operator input, an undefer and another
-task's iteration clear it. The method only reads the plan and writes the event
-and that key: it touches no timer, poll or budget, and a fault in it is logged
-and leaves the wait as it was (SPEC §4.5).
+key, a list with an entry for each task and condition, so neither another
+condition in between nor a resume repeats it; new operator input, an undefer
+and another task's iteration clear it. The method only reads the plan and
+writes the event and that key: it touches no timer, poll or budget, and a
+fault in it is logged and leaves the wait as it was (SPEC §4.5).
 
 **Requirement A.3: a backed-off re-poll touches neither the stagnation
 counter nor `tasks.json`'s own `before`/`after` diff -- it `continue`s

@@ -8839,7 +8839,8 @@ class LoopSupervisor:
     # `needsOperator: true`.
     DEFERRED_NEEDS_OPERATOR_FIELD = "deferredNeedsOperator"
     # v0.45 D.2: the optional `status.json` key holding what has been raised,
-    # `{"tasks": {<id>: {reason, since, condition, inputs, waiting}}}`.
+    # `{"waits": [{taskId, reason, since, condition, inputs, waiting}]}`, one
+    # entry per task and condition.
     OPERATOR_NEEDED_STATUS_KEY = "operatorNeeded"
 
     def _record_needs_operator(self, task: dict, payload: dict) -> None:
@@ -9707,23 +9708,23 @@ class LoopSupervisor:
             names.append(sorted(p.name for p in directory.glob(pattern)))
         return hashlib.sha256(json.dumps(names).encode()).hexdigest()
 
-    def _operator_waits(self) -> dict:
+    def _operator_waits(self) -> list[dict]:
         record = self.run.read_status().get(self.OPERATOR_NEEDED_STATUS_KEY)
-        tasks = record.get("tasks") if isinstance(record, dict) else None
-        return ({k: v for k, v in tasks.items() if isinstance(v, dict)}
-                if isinstance(tasks, dict) else {})
+        waits = record.get("waits") if isinstance(record, dict) else None
+        return ([e for e in waits if isinstance(e, dict)]
+                if isinstance(waits, list) else [])
 
-    def _write_operator_waits(self, waits: dict) -> None:
+    def _write_operator_waits(self, waits: list[dict]) -> None:
         self.run.update_status(**{self.OPERATOR_NEEDED_STATUS_KEY: (
-            {"tasks": waits} if waits else state.REMOVE_STATUS_KEY)})
+            {"waits": waits} if waits else state.REMOVE_STATUS_KEY)})
 
     def _forget_operator_waits(self, forget) -> None:
-        """D.2: drop the memory of every task id `forget` accepts, and mark
+        """D.2: drop every entry of a task id `forget` accepts, and mark
         what stays as not waiting. Never changes what the run does."""
         try:
             before = self._operator_waits()
-            after = {tid: {**entry, "waiting": False}
-                     for tid, entry in before.items() if not forget(tid)}
+            after = [{**entry, "waiting": False} for entry in before
+                     if not forget(str(entry.get("taskId")))]
             if after != before:
                 self._write_operator_waits(after)
         except Exception as exc:  # noqa: BLE001 -- a note, never the run
@@ -9748,17 +9749,17 @@ class LoopSupervisor:
                 return  # a release is due: nothing to wait for
             before = self._operator_waits()
             inputs = self._operator_inputs()
-            waits = {tid: {**entry, "waiting": False}
-                     for tid, entry in before.items()
-                     if entry.get("inputs") == inputs}
+            waits = [{**entry, "waiting": False} for entry in before
+                     if entry.get("inputs") == inputs]
+            said = {(e.get("taskId"), e.get("condition")): e for e in waits}
             for task in deferred:
                 tid = str(task.get("id"))
                 reason = self._operator_wait_reason(task)
                 if reason is None:
                     continue
                 condition = self._operator_wait_condition(task)
-                entry = waits.get(tid)
-                if entry is not None and entry.get("condition") == condition:
+                entry = said.get((tid, condition))
+                if entry is not None:
                     entry["waiting"] = True
                     continue
                 since = utc_from_epoch(now)
@@ -9770,9 +9771,9 @@ class LoopSupervisor:
                     log.warning("could not write the operator wait event: %r",
                                 exc)
                     continue
-                waits[tid] = {"reason": reason, "since": since,
-                              "condition": condition, "inputs": inputs,
-                              "waiting": True}
+                waits.append({"taskId": tid, "reason": reason,
+                              "since": since, "condition": condition,
+                              "inputs": inputs, "waiting": True})
             if waits != before:
                 self._write_operator_waits(waits)
         except Exception as exc:  # noqa: BLE001 -- the wait goes on

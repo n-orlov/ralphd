@@ -3499,16 +3499,18 @@ another wait.
 The event comes once per task and condition. The condition is the text of
 `until.cmd`; without one it is the `untilTasks` list or the time the task is
 deferred to. The engine keeps what it raised in the optional `status.json` key
-`operatorNeeded`: `{"tasks": {<task id>: {reason, since, condition, inputs,
-waiting}}}`, where `condition` and `inputs` are digests and `waiting` is false
-from the start of any iteration until the loop waits for that task again. A
-restart or a resume therefore does not repeat the event. A task's entry is
-dropped when a new steer, ruling, waiver or amendment is on record, when the
-operator undefers the task, or when another task's iteration runs. The same task
-deferred again on the same condition, with none of that in between, stays silent.
-The wait itself does not change: no pause, no new state, and the same times for
-condition checks and the same budgets. When the event cannot be written, the wait
-goes on and the next wait tries again.
+`operatorNeeded`: `{"waits": [{taskId, reason, since, condition, inputs,
+waiting}]}`, one entry per task and condition, so a task that waits for a second
+condition and then for the first one again is not reported again. `condition` and
+`inputs` are digests, and `waiting` is false from the start of any iteration
+until the loop waits for that task on that condition again. A restart or a
+resume does not repeat the event. A task's entries are dropped when a new steer,
+ruling, waiver or amendment is on record, when the operator undefers the task,
+or when another task's iteration runs. The same task deferred again on the same
+condition, with none of that in between, stays silent. The wait itself does not
+change: no pause, no new state, and the same times for condition checks and the
+same budgets. When the event cannot be written, the wait goes on and the next
+wait tries again.
 
 ### 4.6 Steering, pause, interrupt, abort
 
@@ -4666,7 +4668,7 @@ The single answer to "what is this run doing". One document, patched field by fi
 | `termination` | object \| null | present only for the CURRENT episode, and only once it was told to stop: `{class, action, at, signal, reason, evidence}`, where `class` is `operator` (someone asked through `POST /abort`) or `self-inflicted` (a signal reached the engine and nobody claimed it — §4.6). `evidence` is the last tool call before the signal (`{iteration, tool, args, transcript}`) or `null`. Task 005 (#173): a resume that opens a fresh episode folds the SUPERSEDED episode's `termination` into the matching `previousEndings` entry (below) and **removes the top-level key outright** (not `null`: a presence test is how consumers ask "was this run told to stop?"), so a run stopped by an operator and then resumed into a clean ending carries no `termination` key at all, and a `--json` consumer/the hub/any future classifier reading a terminal run's `termination` is reading the CURRENT episode's own record, never a stale one two episodes old |
 | `reflect` | object | `{ok, error, endedAt}` — the post-terminal reflect phase's own verdict; `error` is `null` when it produced a report, and a failure also leaves `artifacts/reflection/FAILED.md`. `ok: null` with `{attempted, skipped}` instead means the engine itself withheld or cut the attempt -- a signal was already taking the engine down, a spent cap on `reflect`/`total` refused the dispatch (`attempted: false`), or a live spend interrupt stopped it (`attempted: true`, §4.5) -- so the phase produced no verdict and no tombstone was written (§8.4) |
 | `unconsumedSteering` | array | steering files still pending at the terminal write |
-| `operatorNeeded` | object, optional | v0.45: `{"tasks": {<task id>: {reason, since, condition, inputs, waiting}}}`, what `deferred_wait.operator_needed` has said (§4.5); absent while there is nothing to remember, and in a run of an older engine |
+| `operatorNeeded` | object, optional | v0.45: `{"waits": [{taskId, reason, since, condition, inputs, waiting}]}`, one entry per task and condition: what `deferred_wait.operator_needed` has said (§4.5); absent while there is nothing to remember, and in a run of an older engine |
 | `steerSettled` | object \| null | the most recent `steer` hat iteration's own `settled` claim: `{settled, at, notes}`; `null` until the first `steer` iteration runs. `settled` is a harness-observable fact SEPARATE from `done` (task 013, requirement I, #98) -- it means only "the hat processed this iteration's pending steering message(s) and applied its changes to the plan", never a claim about whether the tasks it inserted or changed will pass. That verdict is read off those tasks' own `status` plus their `origin: "steer"` marker (`tasks[].origin`, §5.3) -- the exit gate (R11 below) waits on THAT, never on this field |
 | `deadlineBeatVerdict` | object \| absent | present only on a `failed`/`unverified` terminal write where every task was done, `COMPLETE` was already honoured, and review never rendered a verdict because the deadline took the last attempt (v0.10 requirement B, #72): `{deadline, completeHonouredAt}`, naming the wall-clock deadline and the `ts` of the honoured `COMPLETE` event -- see §4.2 |
 | `onComplete` | string | `exit` \| `idle` |

@@ -243,15 +243,15 @@ def test_many_waits_on_one_condition_raise_one_event(tmp_path):
     sup = _build(tmp_path / "run", [_defer(_cond()), _complete],
                  codes=(1, 1, 1, 0))
     sup._poll_runner.hooks[3] = lambda: kept.append(
-        sup.run.read_status()["operatorNeeded"]["tasks"][M])
+        sup.run.read_status()["operatorNeeded"]["waits"][0])
     assert _go(sup) == "succeeded", sup.run.read_status()
     assert len(_events(sup, "deferred_wait")) == 4
     assert len(_raised(sup)) == 1
-    assert (kept[0]["reason"], kept[0]["since"], kept[0]["waiting"]) == (
-        "operator_files", _at(0), True)
+    assert (kept[0]["taskId"], kept[0]["reason"], kept[0]["since"],
+            kept[0]["waiting"]) == (M, "operator_files", _at(0), True)
     # its own iteration has run: nothing waits any more
-    assert sup.run.read_status()["operatorNeeded"]["tasks"][M][
-        "waiting"] is False
+    assert [e["waiting"] for e in
+            sup.run.read_status()["operatorNeeded"]["waits"]] == [False]
 
 
 def test_the_same_condition_after_the_tasks_own_iteration_stays_silent(
@@ -270,6 +270,55 @@ def test_another_condition_is_raised_again(tmp_path):
                   _complete])
     assert _go(sup) == "succeeded", sup.run.read_status()
     assert [r[2] for r in _raised(sup)] == [_at(0), _at(30)]
+
+
+OTHER_FILES = "ls /config/amendments"
+
+
+@pytest.mark.parametrize("first, second, extra", [
+    pytest.param(_cond(), _cond(OTHER_FILES), {}, id="commands"),
+    pytest.param(_cond(BUILD), _at(3600), {"needsOperator": True},
+                 id="command-and-time"),
+])
+def test_a_condition_waited_for_before_another_one_stays_silent(
+        tmp_path, first, second, extra):
+    """A, B, then A and B again: one event for each of the two."""
+    kept: list = []
+    sup = _build(tmp_path / "run",
+                 [_defer(first, **extra), _defer(second, **extra),
+                  _defer(first, **extra), _defer(second, **extra), _complete])
+    note = sup._note_operator_needed
+
+    def noted(tasks_doc):
+        note(tasks_doc)
+        kept.append([e["waiting"] for e in
+                     sup.run.read_status()["operatorNeeded"]["waits"]])
+
+    sup._note_operator_needed = noted
+    assert _go(sup) == "succeeded", sup.run.read_status()
+    assert len(_events(sup, "deferred_wait")) == 4
+    assert [r[2] for r in _raised(sup)] == [_at(0), _at(30)]
+    # only the wait that is on now is marked as waiting
+    assert kept == [[True], [False, True], [True, False], [False, True]]
+
+
+def test_a_resume_remembers_every_condition(tmp_path):
+    root = tmp_path / "run"
+    first = _build(root, [_defer(_cond()), _defer(_cond(OTHER_FILES))],
+                   codes=(0, 1))
+    first._poll_runner.hooks[3] = lambda: setattr(
+        first, "_abort_reason", "test: engine stopped")
+    _go(first)
+    assert len(_raised(first)) == 2
+    stopped = first.run.read_tasks()["tasks"]
+
+    second = _build(root, [_defer(_cond()), _complete])
+    atomic_write_json(second.run.tasks_file,
+                      {"version": 1, "tasks": stopped})
+    second._clock.now = NOW + 120
+    assert _go(second) == "succeeded", second.run.read_status()
+    assert len(second._poll_runner.at) == 2
+    assert len(_raised(second)) == 2
 
 
 def test_a_resume_does_not_repeat_the_event(tmp_path):
