@@ -957,6 +957,18 @@ as `pauseMarker` (the pause marker string, `""` when none applies),
 marker string, `""` when it does not apply), on the live and on-disk
 fallback paths alike.
 
+While a run waits for a deferred task that needs the operator, or has [been idle in such a
+wait for 6 hours](#a-wait-that-is-not-a-park), a `waiting:` line names each such task,
+the reason and since when, from the `operatorNeeded` key of `status.json`:
+
+```
+waiting:   task 004 (declared) since <time>
+```
+
+This is not a parked run: `ralphctl answer` has nothing to answer, and a steer, a ruling,
+an amendment or `ralphctl undefer` moves it. The line is left out for a run that has ended
+or whose container is gone.
+
 The `phase:` line carries the approach counter against its limit (task 007,
 issue #16): `phase:     worker  approach 2/3`. With no `maxApproaches`
 recorded (a pre-v0.6 run dir, where `GET /status` publishes an explicit
@@ -6320,6 +6332,7 @@ nothing.
 |---|---|---|---|
 | `input_needed` | from the park, below | `input.parked` | the run waits for an answer. Not when `timeoutAtPark` is true |
 | `input_needed` | `no_selectable_tasks`, `stagnation` | `dead_end.detected`, by `kind` (`no_selectable`, `stagnation`) | each detection, also when the engine goes on by itself |
+| `input_needed` | `declared`, `operator_files`, `long_wait` | `deferred_wait.operator_needed`, by `reason` (`declared`, `operator_files`, `long_wait`) | each such event. The run is not parked, see [below](#a-wait-that-is-not-a-park) |
 | `task_failed` | none; `task` names it | `task` with `newStatus: "failed"` | each such event |
 | `plan_rejected` | `peer_plan_review` | `plan_review.rejected` | each such event |
 | `review_rejected` | `final_review`, `peer_gate` | `approach.verdict_recorded` with `verdict: "rejected"`, by `channel` (`review`, `verdictGate`) | each such event |
@@ -6338,6 +6351,14 @@ nothing.
 - **`other`** is the reason when an event meets its row but its value for the reason is not
   listed. The value itself is never delivered. A `state` or `dead_end.detected` event with a
   value the table does not name meets no row.
+- <a id="a-wait-that-is-not-a-park"></a>**A wait for a deferred task is not a parked run.** The reasons `declared` (the worker
+  said the task waits for a person), `operator_files` (its condition looks for a steer, a
+  ruling or an amendment) and `long_wait` (idle for 6 hours, which need not mean that you
+  are needed) ask no question, so `ralphctl answer` has nothing to answer. What moves the
+  run is a steer (`ralphctl steer`), a ruling (`ralphctl rule`), an amendment
+  (`ralphctl amend`), or taking the deferral back ([`ralphctl undefer`](#ralphctl-undefer-run-id-task-id)).
+  `ralphctl status <run>` shows the task and since when, and a configured `notifier_url`
+  is sent one message for each such event.
 - A **launch** is one job container of a run: `start` makes the first, each `resume`
   another. A launch has one ending. `exhausted` means a budget ran out and the run is held,
   resumable with a top-up; it is an ending because the container ends.

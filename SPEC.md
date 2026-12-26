@@ -3503,6 +3503,16 @@ already released, or when another deferral has ended before the 6 hours were ove
 check. That task is selectable, so the event is not raised. A task whose own
 check is running still waits, also past its bound, until the check returns.
 
+The event is a wake-up of the run's callbacks (`input_needed`, with the event's
+`reason`, `other` for any other text) and has one escalation message (§4.6),
+whose text names the task, the reason, since when and the ways to move the run.
+The message is sent beside the loop, so a slow notifier moves no condition
+check. `ralphctl status` shows a `waiting:` line for each `waits` entry with
+`waiting` true, and for `long_wait` while `idle` names a task, unless the run has
+ended or its container is gone. This is not a parked run: `ralphctl answer` has
+nothing to answer, and a steer, a ruling, an amendment or taking the deferral
+back (`ralphctl undefer`) moves the run.
+
 `long_wait` means idle for 6 hours, not that an operator is needed: nobody
 declared one, and a build that takes so long raises it too. The idle time runs
 from the first wait until any iteration runs, through every condition check in
@@ -4178,6 +4188,7 @@ fields, beside `id` (which identifies the escalation), `ts` and `type`:
 | `_send_input_reminder` | the question's trigger | none |
 | `_take_input_timeout_outcome`, when it notifies | the question's trigger | none |
 | `_carry_out_phase_input_timeout` | the question's trigger | none |
+| `_say_operator_needed`, after each `deferred_wait.operator_needed` | the wait's reason (`declared`, `operator_files`, `long_wait`) | the deferred task |
 
 `stage` is `reminder` for `_send_input_reminder`, `timed_out` for the two
 timeout rows and `raised` for every other one. An escalated dead end with the

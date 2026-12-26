@@ -9783,16 +9783,60 @@ class LoopSupervisor:
                 and (t.get("deferredUntil") or isinstance(
                     t.get(self.DEFERRED_BEHIND_FIELD), list))]
 
+    # v0.45 D.3: what each reason says in the escalation message.
+    _OPERATOR_WAIT_MEANS = {
+        "declared": "the worker said that the task waits for a person",
+        "operator_files": "the task's condition looks for a steer, a ruling "
+                          "or an amendment",
+        "long_wait": "the run has been idle in this wait for 6 hours, which "
+                     "need not mean that you are needed; this task's wait "
+                     "ends first",
+    }
+
     def _say_operator_needed(self, task_id, reason: str, since: str) -> bool:
-        """Write the event; `False` when it could not be written, and a later
-        wait then raises it."""
+        """Write the event and its escalation message; `False` when the event
+        could not be written, and a later wait then raises it."""
         try:
             self.run.emit("deferred_wait.operator_needed", taskId=task_id,
                           reason=reason, since=since)
         except Exception as exc:  # noqa: BLE001 -- the wait goes on
             log.warning("could not write the operator wait event: %r", exc)
             return False
+        try:
+            self._escalate_operator_wait(task_id, reason, since)
+        except Exception as exc:  # noqa: BLE001 -- the wait goes on
+            log.warning("could not escalate an operator wait: %r", exc)
         return True
+
+    def _escalate_operator_wait(self, task_id, reason: str,
+                                since: str) -> None:
+        """D.3: the escalation message of one operator wait event."""
+        run_id = self.cfg.run_id
+        lines = [
+            f"run {run_id}: task {task_id} waits since {since} ({reason})",
+            self._OPERATOR_WAIT_MEANS[reason],
+            "This is not a parked run: `ralphctl answer` has nothing to "
+            "answer.",
+            "What moves the run:",
+            f"  a steer: ralphctl steer {run_id} --file <file>",
+            f"  a ruling: ralphctl rule {run_id} --file <file>",
+            f"  an amendment: ralphctl amend {run_id} {task_id} "
+            "--file <file>",
+            f"  taking the deferral back: ralphctl undefer {run_id} {task_id}",
+        ]
+        self._escalation_message(
+            "\n".join(lines), stage="raised", reason=reason,
+            task_ids=[str(task_id)], send=self._send_beside_the_wait)
+
+    def _send_beside_the_wait(self, text: str) -> None:
+        """Send without holding up the loop: a slow notifier moves no
+        condition check of the wait it reports."""
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            self._notify_input_event(text)
+        else:
+            running.run_in_executor(None, self._notify_input_event, text)
 
     def _selectable_before(self, tasks_doc: dict, moment: float) -> bool:
         """D.1: whether the scheduler has a task to hand out once every

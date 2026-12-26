@@ -1061,6 +1061,12 @@ and another task's iteration clear it. The method only reads the plan and
 writes the event and that key: it touches no poll or budget, and a
 fault in it is logged and leaves the wait as it was (SPEC §4.5).
 
+Who hears it (D.3): `_say_operator_needed` follows each event with one
+escalation message, sent from a thread of the loop's executor
+(`_send_beside_the_wait`) so that a slow notifier moves no condition check;
+`callbacks_reader` maps the event to `input_needed`; and `cmd_status` prints the
+going waits from `operatorNeeded`.
+
 **Requirement A.3: a backed-off re-poll touches neither the stagnation
 counter nor `tasks.json`'s own `before`/`after` diff -- it `continue`s
 before either is ever computed, the same carve-out shape the petition-

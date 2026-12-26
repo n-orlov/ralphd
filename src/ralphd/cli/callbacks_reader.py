@@ -68,6 +68,8 @@ _DEAD_ENDS = {"stagnation": "stagnation",
 _VERDICT_CHANNELS = {"review": "final_review", "verdictGate": "peer_gate"}
 _PHASE_JUDGES = {"review": "phase_review", "verdict_gate": "phase_peer_gate"}
 _BUDGETS = {"iterations": "iterations", "deadline": "deadline"}
+_OPERATOR_WAITS = {reason: reason
+                   for reason in ("declared", "operator_files", "long_wait")}
 
 
 def _listed(reasons: dict[str, str], value: Any) -> str:
@@ -94,6 +96,9 @@ def _wakeup_of(event: dict) -> tuple[str, str | None, str | None] | None:
             kind = event.get("kind")
             if isinstance(kind, str) and kind in _DEAD_ENDS:
                 return "input_needed", _DEAD_ENDS[kind], None
+        case "deferred_wait.operator_needed":
+            return ("input_needed",
+                    _listed(_OPERATOR_WAITS, event.get("reason")), None)
         case "task" if event.get("newStatus") == "failed":
             task = event.get("taskId")
             if not (isinstance(task, str) and _TASK_ID.fullmatch(task)):

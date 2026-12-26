@@ -120,6 +120,11 @@ by the job. Keep secrets out of the command line and in a file the command reads
 What to do for each event type:
 
 - `input_needed`: `ralphctl status <run>` for the question; if the run still waits, `ralphctl answer <run>`.
+  With the reason `declared`, `operator_files` or `long_wait` this is not a parked run:
+  a deferred task waits and `answer` has nothing to answer. `status` shows the task and
+  since when. A steer, a ruling (`ralphctl rule`), an amendment (`ralphctl amend`) or
+  taking the deferral back (`ralphctl undefer <run> <task>`) moves the run. `long_wait`
+  only says that the run was idle for 6 hours; a long build raises it too.
 - `task_failed`: `ralphctl tasks <run>` (`task` names it, when given); redirect with `ralphctl steer <run>` if the run does not recover.
 - `plan_rejected`: `ralphctl docs <run>`; the planner normally revises by itself, else `ralphctl steer <run>`.
 - `review_rejected`: `ralphctl docs <run>` for the findings; the run cures them itself, and `ralphctl rule <run> --file F` records a ruling on a wrong one.

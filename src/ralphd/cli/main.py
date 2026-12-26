@@ -39,6 +39,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import NoReturn, Self
 
@@ -112,6 +113,7 @@ from ..engine.state import (
     TERMINATION_CLASS_SELF,
     names_another_run,
     EXHAUSTED_STATE,
+    PAUSED_STATE,
     LEGACY_TIMED_OUT_STATE,
     amendment_entries,
     outstanding_refused_rulings,
@@ -6577,6 +6579,30 @@ def _status_callbacks_line(said: dict) -> str:
     return "; ".join([line, *map(_failing_text, said["failing"])])
 
 
+def _format_operator_wait_lines(record) -> list[str]:
+    """v0.45 D.3: a `waiting:` line for each wait that `status.json`'s
+    `operatorNeeded` holds as going on now."""
+    if not isinstance(record, dict):
+        return []
+    waits, idle = record.get("waits"), record.get("idle")
+    going = [(w.get("taskId"), w.get("reason"), w.get("since"))
+             for w in (waits if isinstance(waits, list) else [])
+             if isinstance(w, dict) and w.get("waiting") is True]
+    if isinstance(idle, dict) and idle.get("taskId"):
+        going.append((idle["taskId"], "long_wait", idle.get("since")))
+    lines = []
+    for task_id, reason, since in going:
+        try:
+            # `long_wait`'s start can carry a fraction of a second
+            since = datetime.fromisoformat(since).astimezone(UTC).strftime(
+                "%Y-%m-%dT%H:%M:%SZ")
+        except (TypeError, ValueError):
+            pass
+        lines.append(f"waiting:   task {task_id} ({reason}) since "
+                     f"{format_local_time(since)}")
+    return lines
+
+
 def cmd_status(args):
     _say_prefix_problem(args.run_id)
     live = True
@@ -7046,6 +7072,12 @@ def cmd_status(args):
     # ordinary rejection.
     lines.extend(_format_gate_rejection_ending_lines(
         status.get("gateRejectionEnding")))
+    # v0.45 D.3: a run that has ended or whose container is gone waits for
+    # nobody, whatever its record still says.
+    if status.get("state") in ("running", PAUSED_STATE) and (
+            container_gone is None or container_gone["liveness"]
+            not in (CONTAINER_ABSENT, CONTAINER_EXITED)):
+        lines.extend(_format_operator_wait_lines(status.get("operatorNeeded")))
     lines.append(f"tasks:     {_summarize_tasks(status.get('tasks') or {})}")
     # Task 014 (#156, requirement A.4): the per-task progress budget task
     # 013 persists on status.json -- named here so a corroborated
