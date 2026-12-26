@@ -112,7 +112,7 @@ async def test_guard_abort_bars_launch(aborts, variant: str) -> None:
     await aborts.connect()
     await aborts.asking_abort()
     assert aborts.sent() == [("command", "c-1")]
-    aborts.controller = Controller(clock=FakeClock())
+    aborts.controller = Controller(clock=FakeClock(), node_auth="none")
     aborts.admin = admin_server.Admin(aborts.controller, aborts.ledger, catalogue=str(aborts.path))
     unstarted = manifests.assignment_entry(
         1, state="pending", launcher=manifests.launcher("none"), lock={"reading": "free", "holder": None}

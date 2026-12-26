@@ -62,7 +62,7 @@ class Rig:
         (path / "state").mkdir()
         self.state = path / "state"
         self.records = WorkerRecords(self.state)
-        self.controller = Controller(clock=FakeClock())
+        self.controller = Controller(clock=FakeClock(), node_auth="none")
         self.session: Session | None = None
         self.sent: list[tuple[frames.Frame, str]] = []  # with the class the controller gave it
         self.state_override: str | None = None

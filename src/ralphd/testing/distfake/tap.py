@@ -38,6 +38,7 @@ from ralphd.dist.lock import RunLock
 from ralphd.dist.protocol import codec, engine_records
 from ralphd.dist.protocol.clock import Clock
 from ralphd.dist.protocol.durable import REAL, Filesystem
+from ralphd.testing.distfake.proxy import of_opening
 
 EVENTS: tuple[str, ...] = (
     "process_start",
@@ -131,6 +132,8 @@ class Tap:
     def sent(self, actor: str, message: str, *, injected: bool = False) -> None:
         """A frame handed over to be sent. A numbered one sent before on its link, byte for byte, is a
         retransmission; a link ack also writes each disposition it reports."""
+        if of_opening(message):
+            return  # a frame of the opening commits nothing and is none of the schedule's
         frame = _decoded(message) or {}
         link, attempt, number = frame.get("link"), frame.get("attempt"), frame.get("number")
         event = "send"
@@ -153,6 +156,8 @@ class Tap:
     def delivered(self, actor: str, message: str | bytes, *, injected: bool = False) -> None:
         """A message `actor` is about to handle. One that is no frame, a binary one included, is written
         with an empty `frame`: nothing in it is ever read."""
+        if of_opening(message):
+            return
         frame = (_decoded(message) if isinstance(message, str) else None) or {}
         self.write("delivery", actor, type=frame.get("type"), frame=frame, injected=injected)
 

@@ -552,9 +552,8 @@ CALLS: dict[str, str] = {
     "protocol.names.too_long": "!node_names_are_bounded",
     "controller.start.serve_forever": "&controller.links.serve_link controller.admin_server.serve"
     " protocol.transport.listen",
-    "protocol.transport.listen": "&.handler",
-    "controller.links.serve_link": "accept_hello admit receive controller.delivery.end_link _count_opening*3",
-    "controller.links._count_opening": "controller.refusals.Refusals.tally",
+    "protocol.transport.listen": "&.handler &listen.refuse_browser",
+    "controller.links.serve_link": "controller.opening.Openings.accepted _serve controller.opening.Openings.lost",
     "controller.links.accept_hello": "controller.delivery.record_disconnect controller.manifest_transition.apply_hello",
     "controller.manifest_transition.apply_hello": "&apply_hello.decide controller.ledger.Ledger.transition"
     " protocol.frames.decode_frame",
@@ -750,7 +749,7 @@ CALLS: dict[str, str] = {
     " worker.launch.Launches.run",
     "worker.start.serve_forever.session": "worker.session.Session",
     "worker.link.stay_linked": "worker.scan.greet &stay_linked.dial .session SocketLink.serve &worker.session.Session.handle",
-    "worker.link.stay_linked.dial": "SocketLink.open",
+    "worker.link.stay_linked.dial": "SocketLink.open SocketLink.authenticate",
     "worker.link.SocketLink.open": "protocol.transport.dial",
     "worker.link.SocketLink.serve": ".handle",
     "worker.scan.greet": "Scanner.hello",
@@ -839,6 +838,20 @@ CALLS: dict[str, str] = {
     "launcher.launcher.Launcher._start": "Launcher._decide_never_started !starting_before_spawn",
     "launcher.launcher.Launcher._end_before_start": "Launcher._decide_never_started !probe_before_never_started",
     "launcher.launcher.Launcher._decide_never_started": "!lock_held_across_decision",
+    # -- the opening of a link (PRD C.2), at both ends --
+    "controller.links._serve": "controller.opening.hear accept_hello admit receive controller.delivery.end_link"
+    " controller.opening.count*3 controller.opening.Openings.welcomed",
+    "controller.opening.Openings.accepted": "count",
+    "controller.opening.count": "controller.refusals.Refusals.tally",
+    "controller.opening.hear": "_stages count",
+    "controller.opening._stages": "_staged*3 _judge _proves _send*3 controller.delivery.record_disconnect"
+    " controller.ledger.Ledger.read*2",
+    "controller.opening._staged": "_version_1_hello protocol.frames.fits_the_opening protocol.frames.decode_frame",
+    "controller.opening._judge": "!impostor_refused",
+    "protocol.frames.fits_the_opening": "!opening_always_fits",
+    "protocol.transport.listen.refuse_browser": ".browser",
+    "worker.link.SocketLink.authenticate": "SocketLink._opening*2",
+    "worker.link.SocketLink._opening": "protocol.frames.fits_the_opening protocol.frames.decode_frame",
 }
 
 # the required entry points, each with the guards it has to reach: what the outside world drives
@@ -854,7 +867,8 @@ ENTRIES: dict[str, str] = {
         "judged_in_one_step ledger_atomic "
         "link_order live_vs_completion_pending live_vs_never_started lock_read_by_holder manifest_digest_check "
         "manifest_self_consistent missing_check_own_only missing_record_after_tuple missing_record_holds "
-        "no_token_per_restart node_names_are_bounded nothing_above_final observation_beside_any_record offloopback_needs_node_key other_root_is_copy "
+        "no_token_per_restart node_names_are_bounded nothing_above_final observation_beside_any_record offloopback_needs_node_key "
+        "opening_always_fits other_root_is_copy "
         "owned_by_reporter owner_check private_directories "
         "readopt_pending_live record_equality refused_dials_are_bounded request_bound_once resend_only_if_assignable resume_needs_verdict retry_same_principal send_revalidates "
         "seq_gap_is_contradiction settled_orphan_record_missing stop_admission stop_records_every_cause stop_terminal "
@@ -869,6 +883,7 @@ ENTRIES: dict[str, str] = {
         "holds_never_lift impostor_refused ledger_atomic link_order live_vs_completion_pending live_vs_never_started "
         "lock_read_by_holder manifest_digest_check manifest_self_consistent missing_check_own_only "
         "missing_record_after_tuple missing_record_holds nothing_above_final observation_beside_any_record "
+        "opening_always_fits "
         "other_root_is_copy owned_by_reporter owner_check readopt_pending_live record_equality refused_dials_are_bounded "
         "resend_only_if_assignable send_revalidates seq_gap_is_contradiction settled_orphan_record_missing "
         "stop_admission stop_records_every_cause stop_terminal tuple_validated unlisted_pair_holds "
@@ -905,7 +920,7 @@ ENTRIES: dict[str, str] = {
         "codec_before_compare command_admission completion_built_from_evidence durable_negative_answer epoch_check "
         "event_ack_recovery evidence_logged_before_send failed_scan_header_only final_mark_equals_source "
         "finished_record_answer ingest_within_mark link_order log_every_foreign_lock mark_required "
-        "never_started_tuple no_plaintext_off_loopback no_start_without_frame node_names_are_bounded "
+        "never_started_tuple no_plaintext_off_loopback no_start_without_frame node_names_are_bounded opening_always_fits "
         "orphan_command_entries payload_digest_check private_directories "
         "prefix_verified_before_send record_equality reissue_every_start run_root_binding scan_until_stable "
         "unfinished_is_final welcome_binding welcome_catalogue_check worker_locked worker_refuses_live_predecessor",
@@ -1519,7 +1534,9 @@ def test_an_entry_point_cut_off_from_a_guard_is_reported(package: Package) -> No
     copy = without_call(package, "controller.assignments.dispatch", "controller.assignments._assign")
     # `submit` comes to it on its own way, a worker's link only through the dispatch
     assert reach_problems(copy) == ["controller.links.serve_link no longer reaches owner_check"]
-    copy = without_call(package, "controller.links.serve_link", "controller.links.accept_hello")
+    # the identity is judged at the `connect` and at the `hello`, so both ways are cut
+    copy = without_call(package, "controller.links._serve", "controller.links.accept_hello")
+    copy = without_call(copy, "controller.opening._stages", "controller.opening._judge")
     assert "controller.links.serve_link no longer reaches impostor_refused" in reach_problems(copy)
 
 

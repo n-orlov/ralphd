@@ -8,7 +8,8 @@ unregistered name. A connection refused before it is a link is counted
 (``ralphd.dist.controller.refusals``). After the welcome, `receive` takes the worker's frames in link
 order (P.11).
 
-A connection has the heartbeat deadline to say its `hello`, to take its welcome and, from then on,
+A connection has the heartbeat deadline, from its accept, to pass its opening
+(``ralphd.dist.controller.opening``), say its `hello` and take its welcome and, from then on, the same
 for each next frame; a `heartbeat` is queued on the link each heartbeat interval. A connection that
 misses the deadline is aborted, without a close handshake: ``handshake_timeout`` when nothing came
 after the hello, else ``heartbeat_timeout``. A superseded link's frame does not count: the worker is
@@ -24,7 +25,14 @@ from typing import Any
 
 from websockets.exceptions import ConnectionClosed, ConnectionClosedOK
 
-from ralphd.dist.controller import assignments, audit, commands, delivery, manifest_transition
+from ralphd.dist.controller import (
+    assignments,
+    audit,
+    commands,
+    delivery,
+    manifest_transition,
+    opening,
+)
 from ralphd.dist.controller.classification import Classified
 from ralphd.dist.controller.controller import Controller, NodeLink
 from ralphd.dist.controller.delivery import end_link, record_disconnect
@@ -215,17 +223,6 @@ async def _beat(controller: Controller, node: str, link: int, interval: float) -
         delivery.send(current, "heartbeat")
 
 
-def _count_opening(
-    controller: Controller, ledger: Ledger, connection: Any, reason: str, node: str | None = None
-) -> None:
-    """One refused opening of the worker listener: who was refused is not authenticated, and its row
-    holds the peer's address, the reason and at most a node name."""
-    address = getattr(connection, "remote_address", None)  # a transport need not have one
-    peer = address[0] if address else None
-    request = audit.Request(None, "worker", "connect", node if audit.is_node_name(node) else None, peer=peer)
-    controller.refusals.tally(ledger, request, reason)
-
-
 async def serve_link(
     controller: Controller,
     ledger: Ledger,
@@ -234,33 +231,53 @@ async def serve_link(
     *,
     interval: float | None = None,
 ) -> None:
-    """One worker connection, from its `hello` to its end.
+    """One worker connection, from its opening (``ralphd.dist.controller.opening``) to its end.
 
     A refusal closes with its reason, a peer that does not answer the close being cut after
     `deadline` seconds. An admitted hello is answered with its welcome (`admit`), and a heartbeat
-    is queued each `interval` seconds (none without one). A connection silent for `deadline` seconds
-    is aborted. Of the worker's frames ``accepted``, ``live``, ``events``, ``finished``, ``result``, an
-    ``evidence`` report (unavailable history, a refused position, a refused resumed assignment) and
-    the link's own unnumbered ones are handled (``assignments.handles``): any other ends the link.
+    is queued each `interval` seconds (none without one). The connection has `deadline` seconds from
+    its accept to its welcome, and then as long for each next frame, or it is aborted. Of the worker's
+    frames ``accepted``, ``live``, ``events``, ``finished``, ``result``, an ``evidence`` report
+    (unavailable history, a refused position, a refused resumed assignment) and the link's own
+    unnumbered ones are handled (``assignments.handles``): any other ends the link.
     """
-    watch = transport.Deadline(controller.clock, deadline, lambda: transport.abort(connection))
-    watch.arm()
+    openings = opening.Openings(controller, ledger, deadline)
+    watch = openings.accepted(connection)
+    if watch is None:
+        return
     try:
-        message = await connection.recv()
+        await _serve(controller, ledger, openings, watch, connection, interval)
+    finally:
+        watch.cancel()
+        openings.lost(connection)
+
+
+async def _serve(
+    controller: Controller,
+    ledger: Ledger,
+    openings: opening.Openings,
+    watch: transport.Deadline,
+    connection: Any,
+    interval: float | None,
+) -> None:
+    deadline = openings.deadline
+    try:
+        message = await opening.hear(controller, ledger, connection, watch, deadline)
     except ConnectionClosed as closed:
         if watch.passed:
             print(f"controller: a connection ended: {transport.HANDSHAKE_TIMEOUT}", file=sys.stderr, flush=True)
-            _count_opening(controller, ledger, connection, transport.HANDSHAKE_TIMEOUT)
+            opening.count(controller, ledger, connection, transport.HANDSHAKE_TIMEOUT)
         elif closed.sent is not None and closed.sent.code in transport.UNREADABLE_CODES:
-            _count_opening(controller, ledger, connection, "unreadable")
+            opening.count(controller, ledger, connection, opening.UNREADABLE)
         return
-    finally:
-        watch.cancel()
+    if message is None:
+        return
     admission, link = accept_hello(controller, ledger, message, connection)
     if admission.outcome in ("unreadable", "refused", "dropped"):
         name = None if admission.manifest is None else admission.manifest["name"]
-        _count_opening(controller, ledger, connection, admission.reason or admission.outcome, name)
+        opening.count(controller, ledger, connection, admission.reason or admission.outcome, name)
     if admission.outcome in ("refused", "dropped"):
+        watch.cancel()
         reason = admission.reason or admission.outcome
         await transport.refuse(connection, reason, clock=controller.clock, deadline=deadline)
         return
@@ -272,8 +289,8 @@ async def serve_link(
     heard = False
     tasks: list[asyncio.Task[None]] = []
     try:
-        watch.arm()
         outbox = await admit(controller, ledger, admission, link, connection)
+        openings.welcomed(connection)
         if outbox is not None:
             tasks.append(asyncio.ensure_future(_deliver(connection, outbox)))
             if interval is not None:

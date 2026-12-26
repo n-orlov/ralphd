@@ -27,7 +27,7 @@ from websockets.exceptions import ConnectionClosed
 from ralphd.dist.controller import audit, commands, links, policy, refusals, start
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.protocol import codec, transport
-from ralphd.testing.distfake import manifests
+from ralphd.testing.distfake import manifests, opening
 from ralphd.testing.distfake.clock import FakeClock
 from tests.component.distributed.test_dist_admin import refused, served, short  # noqa: F401 - fixtures
 from tests.event_wait import wait_bound, wait_for_event_async
@@ -126,7 +126,7 @@ class Skewed(FakeClock):
 
 
 def test_what_a_minute_counted_is_written_although_its_timer_has_not_run(served):
-    served.controller = Controller(clock=Skewed())
+    served.controller = Controller(clock=Skewed(), node_auth="none")
     _refuse(served, "peer-1")
     _refuse(served, "peer-1")
     served.controller.clock.skew = 60
@@ -135,7 +135,7 @@ def test_what_a_minute_counted_is_written_although_its_timer_has_not_run(served)
 
 
 def test_a_timer_that_runs_before_the_minute_ends_waits_on(served):
-    served.controller = Controller(clock=Skewed())
+    served.controller = Controller(clock=Skewed(), node_auth="none")
     _refuse(served, "peer-1")
     _refuse(served, "peer-1")
     served.controller.clock.skew = -1
@@ -148,7 +148,7 @@ def test_a_timer_that_runs_before_the_minute_ends_waits_on(served):
 def test_a_restart_within_a_minute_writes_a_first_row_again_and_may_lose_a_count(served):
     for _ in range(4):
         _refuse(served, "peer-1")
-    served.controller = Controller(clock=FakeClock())  # as after a crash: the counts were in memory
+    served.controller = Controller(clock=FakeClock(), node_auth="none")  # as after a crash: the counts were in memory
     _refuse(served, "peer-1")
     _refuse(served, "peer-1")
     served.controller.clock.advance(LEFT)
@@ -345,11 +345,11 @@ async def _listening(served):
         yield next(iter(listener.sockets)).getsockname()[1]
 
 
-async def _opening(port: int, message: str | bytes) -> None:
-    """One connection that says `message`, with a query string and a header, to its end."""
+async def _opening(port: int, message: str | bytes, *, announced: bool = True) -> None:
+    """One connection that says `message`, after the opening it calls for unless not `announced`, with a query string and a header, to its end."""
     url = f"ws://127.0.0.1:{port}/?token={QUERY}&key={SECRET}"
     async with connect(url, additional_headers={"Authorization": f"Bearer {HEADER}"}, proxy=None) as worker:
-        await worker.send(message)
+        await (opening.say_hello(worker, message) if announced else worker.send(message))
         with pytest.raises(ConnectionClosed):
             await asyncio.wait_for(worker.recv(), wait_bound())
 

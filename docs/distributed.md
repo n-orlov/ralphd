@@ -24,8 +24,9 @@ replaces an uncertain execution or changes a committed verdict.
 ## Frames and versioning
 
 The worker connects to the controller over a websocket (`ws://` on loopback, `wss://` with a verified
-certificate otherwise). Every frame is one text message holding one canonical JSON object. The
-`hello` frame carries the protocol version; an unsupported version, a binary message and the reserved
+certificate otherwise). Every frame is one text message holding one canonical JSON object. A
+connection begins with [the opening](#the-opening). The
+`connect`, `join` and `hello` frames carry the protocol version; an unsupported version, a binary message and the reserved
 `log` and `service` frame types are refused. Frame types, their schemas and which of them are numbered
 on a link are listed here as the frames module defines them.
 
@@ -46,13 +47,20 @@ refusals apply inside canonical command arguments.
 ### Frame types
 
 `ralphd.dist.protocol.frames` defines every frame type, its schema and whether it is numbered, and
-decodes only through the codec. Every frame carries `type`. A `hello` carries no link id; every other
+decodes only through the codec. Every frame carries `type`. The frames of the opening and a `hello` carry no link id; every other
 frame carries the controller-chosen `link` id and the connection `attempt`, each at least 1. A
 **numbered** frame, one that changes durable state at its receiver, also carries `number`, the link
 number from 1 after `welcome`, in the order of the sender's durable changes.
 
 | Type | Sender | Numbered | Carries |
 |---|---|---|---|
+| `connect` | worker | no | protocol `version`, `name`, `identity`, `key`, the id of the node key it will prove, or `null` |
+| `join` | worker | no | the same fields as `connect` |
+| `challenge` | controller | no | `catalogue` id, 32 `random` bytes as hexadecimal |
+| `proof` | worker | no | `signature` |
+| `proceed` | controller | no | nothing |
+| `enrol` | worker | no | `public_key`, `signature`, `token` |
+| `enrolled` | controller | no | nothing |
 | `hello` | worker | no | protocol `version`, `attempt`, `name`, `identity`, bound `catalogue` id and highest `generation` (both `null` while unbound), `scan` result, `watermarks`, unacked `evidence`, manifest `entries`, `digest` |
 | `welcome` | controller | no | `version`, `catalogue` id, `generation`, committed `positions` |
 | `assignment` | controller | yes | run, assignment id, job, epoch, node, installation, catalogue id, issue generation, payload and its `sha256` |
@@ -88,11 +96,12 @@ which are `null` together or not at all.
 
 ### Versioning and reserved types
 
-`hello` carries the protocol version, 2; a controller speaks no other. One that cannot drive it refuses the hello with
-the reason `unsupported_version`, before judging any other field, and the worker retries at its backoff.
+`connect`, `join` and `hello` carry the protocol version, 2; a controller speaks no other. One that cannot drive it
+refuses the frame with the reason `unsupported_version`, before judging any other field, and the worker retries at
+its backoff. A worker of version 1 begins with its `hello`, which is refused so at any size the transport takes.
 The frame types `log` and `service` are reserved: a frame of either type is refused with the reason
 `reserved_frame_type`, whatever else it carries. Any other type is refused as `unknown_frame_type`, and a
-type sent by the wrong side as `wrong_sender`. A refusal of a connection's first message is the close
+type sent by the wrong side as `wrong_sender`. A refusal of a connection's opening or `hello` is the close
 reason of the websocket.
 
 After the welcome two things are called a refusal, and only the first ends the link:
@@ -104,6 +113,56 @@ After the welcome two things are called a refusal, and only the first ends the l
 - **The disposition `refused`.** A numbered frame that decodes, but that the controller disposes under a
   hold or the stop or that raises either, is acknowledged `refused` in a `link_ack`. The link goes on, and
   the frames behind it are judged in their turn, so another run's still commit ("Links").
+
+### The opening
+
+Authentication comes before the manifest (`ralphd.dist.controller.opening`,
+`ralphd.dist.worker.link`):
+
+| Stage | Worker sends | Controller answers |
+|---|---|---|
+| 1 | `connect` or `join` | `challenge`, `proceed`, or a refusal |
+| 2 | `proof`; after `join`: `enrol` | `proceed` or a refusal; after `enrol`: `enrolled` or a refusal, and the link closes |
+| 3 | `hello` | `welcome` |
+| 4 | the link's frames | the same |
+
+A `connect` is judged by the node's state:
+
+| State of the node | Answer |
+|---|---|
+| no node of that name | `node_unknown` |
+| registered with another identity | `identity_mismatch` |
+| never had a key | `proceed` under `node_auth` `none`; else `node_key_missing` |
+| has a key, and `connect` names it | `challenge`, under either mode |
+| has a key, and `connect` names another or none | `node_key_not_current` |
+| revoked | `node_revoked`, under either mode |
+
+A `join` is always challenged. This build enrols no node by token: every `enrol` is refused
+`enrolment_token_invalid`.
+
+The `proof` is an Ed25519 signature over a domain label, the version, the catalogue id, the random
+bytes and the SHA-256 of the exact text of stage 1 ([node keys](#node-keys)); one that does not verify
+is refused `bad_proof`. The `hello` must name the node and identity of stage 1, else it is refused
+`identity_mismatch`. A refusal is the close of the connection with the reason as close reason. It is
+[counted](#counted-refusals) and changes no registration, key, attempt number, link, eligibility or
+run; only `node_unknown` on a `connect` also leaves
+[a row of the disconnect history](#the-disconnect-history-of-refused-dials). Any other frame at a stage
+ends the link with no reason, counted as `unreadable`.
+
+A frame of stages 1 and 2 is at most 4,096 bytes, white space included, judged on the frame received at
+both ends [`opening_always_fits`]; a longer one ends the link, at the controller with
+`opening_too_long`. Every frame the package makes fits, the longest name and identity with every
+character escaped too.
+
+A worker dials with its current key, or with its candidate if it has no current one. After a dial that
+ends before its `welcome`, refused or lost, the next takes the other key if it has two, and so on in
+turn at its backoff. It deletes no key for a refusal.
+
+An upgrade that carries an `Origin` header is answered `403` and counted as `browser_request_refused`:
+a browser is no worker. One deadline of `heartbeat_deadline` seconds covers the whole opening at each
+end (under "Heartbeats and the handshake timeout"). No more than `max_unwelcomed_connections`
+connections without a `welcome` exist at once; one more is closed at once and counted as
+`too_many_unwelcomed`.
 
 ### The transport
 
@@ -272,8 +331,9 @@ tokens](controller-api.md#api-tokens), which no verb of this socket makes.
 A refusal of a read, and a failure to authenticate on either listener, is counted and not written one by
 one. On the admin socket that is a refused `runs`, `jobs`, `assignments`, `events`, `nodes` or
 `catalogue`, a line refused whole that names one of them, and every line with a `token`. On the worker listener it is every websocket connection refused before it is a link: a message
-that cannot be read (`unreadable`), a `hello` refused or dropped (its reason, or `dropped`), and a
-connection that said nothing within the heartbeat deadline (`handshake_timeout`). A request that never
+that cannot be read (`unreadable`), an [opening](#the-opening) or a `hello` refused or dropped (its reason,
+or `dropped`), a connection that had no `welcome` within the heartbeat deadline and said no `hello`
+(`handshake_timeout`), and an upgrade with `Origin` (`browser_request_refused`). Any other request that never
 becomes a websocket offers no identity: the transport answers it and it is not counted.
 
 The first refusal of a (principal or peer address, action, reason) in a minute of the controller's clock
@@ -285,8 +345,8 @@ The counts are in memory: a crash may lose a count, never a first row, and a res
 writes a key's first row again.
 
 The row of a caller who was not authenticated has no principal. It holds the interface, the peer address
-(a Unix socket has none), the action (on the worker listener `connect`), the reason and, of the worker
-listener, the node name the `hello` said, if that is at most 255 bytes and not shaped like one of our
+(a Unix socket has none), the action (on the worker listener `connect`, or `enrol` for a refused `enrol`), the reason and, of the worker
+listener, the node name the `connect` or the `hello` said, if that is at most 255 bytes and not shaped like one of our
 tokens (`rdc_t_...`, `rdc_n_...`). It holds nothing else the caller claimed. No log holds a request's
 query string or headers. Counted rows commit in a transition of their own, under the stop too, and that
 transition, the one a caller without a principal reaches, writes nothing but audit rows of refusals.
@@ -520,8 +580,9 @@ token in the file is then usable as it is. A new path always makes another token
 
 ### The worker listener
 
-No worker proves which node it is: the controller believes the node name and the installation identity
-that a `hello` carries. So no other machine may reach the worker listener [`offloopback_needs_node_key`]. An ordinary start is refused
+A node that never had a key proves nothing about which node it is: under `node_auth` `none` the
+controller believes the node name and the installation identity it says. This build starts under that mode
+alone, so no other machine may reach the worker listener [`offloopback_needs_node_key`]. An ordinary start is refused
 `worker_listener_needs_keys` when `listen_host` lies outside `127.0.0.0/8` and `::1`, the wildcard
 addresses included, and when `plaintext_behind_tls_proxy` is `true`, at any address, since a proxy would
 let other machines reach a loopback listener. The refusal names the key that makes
@@ -1338,7 +1399,7 @@ stays as it is, and a command log that cannot be listed refuses the start
 reported, until a frame of the controller's gives the authority to start it again.
 
 It then keeps one outbound websocket to `controller_url` (`ralphd.dist.worker.link`). Each dial takes the
-next attempt number, and each connection begins with a scan and its `hello`. A dial that fails and a
+next attempt number, and each connection begins with [the opening](#the-opening), then a scan and its `hello`. A dial that fails and a
 link that ends are followed by another dial after a backoff that doubles from `backoff_base` to
 `backoff_ceiling` seconds, less a random part of up to half of it, and starts over once a link has
 carried a frame. A failed scan waits the same way. The deadlines of a link are under "Heartbeats and the
@@ -1701,9 +1762,10 @@ to a dead peer is cut. Past 16 waiting frames it does not keep a byte-for-byte r
 waits; the first copy is handled, and answered, in its turn.
 
 One handshake timeout, `heartbeat_deadline` seconds in length, runs on the worker from the dial until the
-link's own welcome is received, and covers TCP, TLS, the upgrade, the scan, the `hello` and the `welcome`. The
-controller bounds its side in steps of the same length: its listener the upgrade, then the wait for the
-`hello`, then the welcome's sending and the first frame after it. A handshake that misses it is aborted
+link's own welcome is received, and covers TCP, TLS, the upgrade, the opening, the scan, the `hello` and the
+`welcome`. No frame before the `welcome` restarts it. The controller has one of the same length from the
+accepted connection to the `welcome`, the upgrade included, and then as long for the first frame after it.
+A handshake that misses it is aborted
 and ends `handshake_timeout`; the controller records it in the history once it has admitted the `hello`,
 and has no node to record it for before that. Each end prints the cause with the link's id when it has one.
 A missed deadline ends a link and nothing else: no run is held, and no assignment, epoch or verdict
@@ -2049,6 +2111,7 @@ The guards of the authenticated controller are an inventory of their own beside 
 | [`node_names_are_bounded`] | `bad_request` |
 | [`no_wider_delegation`] | `not_allowed` |
 | [`refused_dials_are_bounded`] | `node_unknown` |
+| [`opening_always_fits`] | `opening_too_long` |
 | [`request_bound_once`] | `command_id_reused` |
 | [`retry_same_principal`] | `command_id_reused` |
 | [`upgrade_needs_drain`] | `upgrade_needs_drain` |
@@ -2133,6 +2196,25 @@ The worker listener's refusal is judged before all of these, and creates not eve
 | Situation | Refusal |
 |---|---|
 | `listen_host` outside loopback, or `plaintext_behind_tls_proxy` set (see [The worker listener](#the-worker-listener)) | `worker_listener_needs_keys` |
+
+### Opening refusals
+
+Each closes the connection before it is a link and changes nothing but the refusal's count (see
+[The opening](#the-opening)).
+
+| Situation | Refusal |
+|---|---|
+| a `connect`, `join` or `hello` of a version the controller does not speak | `unsupported_version` |
+| a `connect` of an unregistered name | `node_unknown` |
+| another identity than the node's, or a `hello` that does not name the node and identity of stage 1 | `identity_mismatch` |
+| a `connect` of a node without a key under `node_auth` `key` | `node_key_missing` |
+| a `connect` of a node with a key that does not name its current one | `node_key_not_current` |
+| a `connect` of a revoked node | `node_revoked` |
+| a `proof` that does not verify | `bad_proof` |
+| an `enrol` | `enrolment_token_invalid` |
+| a frame of stages 1 and 2 above 4,096 bytes | `opening_too_long` |
+| an upgrade that carries `Origin` | `browser_request_refused` |
+| a connection beyond `max_unwelcomed_connections` without a `welcome` | `too_many_unwelcomed` |
 
 ### Provisioning refusals
 

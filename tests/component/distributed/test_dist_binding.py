@@ -28,6 +28,7 @@ needs.require_websockets()
 
 from websockets.exceptions import ConnectionClosed
 
+from ralphd.dist.controller import manifest_transition
 from ralphd.dist.controller.admin_server import Admin
 from ralphd.dist.controller.ledger import Decision, Write
 from ralphd.dist.protocol import codec, frames, seam, transport
@@ -38,7 +39,7 @@ from ralphd.dist.worker.launch import Launches
 from ralphd.dist.worker.records import BINDING_FILE, ENTRY_DIRS, WorkerRecords
 from ralphd.dist.worker.session import Session, Unacceptable
 from ralphd.dist.worker.worker import Worker
-from ralphd.testing.distfake import manifests
+from ralphd.testing.distfake import manifests, opening
 from ralphd.testing.distfake.children import REACHED_FILE, RELEASE_FIFO, Barrier
 from ralphd.testing.distfake.clock import FakeClock
 from ralphd.testing.distfake.proxy import FrameProxy, of_type
@@ -317,6 +318,7 @@ async def test_a_bound_worker_closes_the_link_of_a_welcome_of_another_catalogue(
 
     async def stranger(connection) -> None:
         """A controller of another catalogue that welcomes whoever says hello."""
+        await opening.answer(connection)
         attempt = codec.decode(await transport.recv_text(connection))["attempt"]
         welcome = frames.encode_frame(
             "welcome", link=1, attempt=attempt, version=1, catalogue=OTHER, generation=9, positions=[]
@@ -381,13 +383,13 @@ def genuine_hello(attempt: int = 3) -> str:
 @pytest.mark.parametrize("attempt", [1, 9], ids=["a-lower-attempt", "a-higher-attempt"])
 async def test_an_impostor_is_refused_and_the_live_link_kept(seeded, tmp_path, attempt: int) -> None:
     async with seeded.listening() as url, transport.dial(url) as genuine:
-        await transport.send_text(genuine, genuine_hello())
+        await opening.say_hello(genuine, genuine_hello())
         await seeded.welcomed()
         live = seeded.controller.links["node-a"].link
         before = everything(tmp_path)
 
         async with transport.dial(url) as impostor:
-            await transport.send_text(impostor, manifests.hello(attempt=attempt, identity="inst-z"))
+            await opening.say_hello(impostor, manifests.hello(attempt=attempt, identity="inst-z"))
             with pytest.raises(ConnectionClosed) as ended:
                 await asyncio.wait_for(impostor.recv(), wait_bound())
 
@@ -405,12 +407,13 @@ async def test_reregistered_name_inherits_nothing(seeded, tmp_path) -> None:
         new = Node(tmp_path / "replacement", Path(short), identity=None)
 
         def refusals() -> int:
-            return sum(one.reason == "identity_mismatch" for one in seeded.admissions)
+            # refused at its `connect`, which is where each of them arrives
+            return [(found, reason) for _, found, reason in seeded.connects].count((new.identity, "identity_mismatch"))
 
         try:
             async with new.launching(), seeded.listening() as url:
                 async with transport.dial(url) as old:
-                    await transport.send_text(old, genuine_hello())
+                    await opening.say_hello(old, genuine_hello())
                     await seeded.welcomed()
                     live = seeded.controller.links["node-a"].link
                     before = everything(tmp_path)
@@ -444,10 +447,15 @@ async def test_reregistered_name_inherits_nothing(seeded, tmp_path) -> None:
                         await wait_for_event_async(lambda: refusals() == 2 or None, what="the next refusal")
 
             assert seeded.controller.links == {} and everything(tmp_path) == gone
+            # its `hello`, unbound and of a first attempt, is refused by the admission's own check too
+            said = manifests.hello(attempt=1, identity=new.identity, catalogue=None, generation=None)
+            admission = manifest_transition.apply_hello(seeded.ledger, said)
+            assert (admission.outcome, admission.reason) == ("refused", "identity_mismatch")
+            assert everything(tmp_path) == gone
             # it was welcomed to no catalogue and given no work, record or command
             assert new.records.binding() == {"catalogue": None, "generation": None}
             assert not any(os.path.exists(new.state / name) for name in ENTRY_DIRS)
-            assert new.verbs() == {"root"}
+            assert new.verbs() == set()  # refused before a scan: its launcher was asked nothing
         finally:
             for launcher in new.launchers:
                 launcher.close()

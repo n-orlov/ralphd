@@ -23,6 +23,8 @@ REQUEST_TIMEOUT = 30
 # the days an API token created without a life has, and the longest one it may be given
 TOKEN_DEFAULT_DAYS = 90
 TOKEN_MAX_DAYS = 365
+# worker connections that may be without a `welcome` at once
+MAX_UNWELCOMED = 64
 
 
 @dataclass(frozen=True)
@@ -59,17 +61,25 @@ class Controller:
         request_timeout: float = REQUEST_TIMEOUT,
         token_default_days: int = TOKEN_DEFAULT_DAYS,
         token_max_days: int = TOKEN_MAX_DAYS,
+        node_auth: str = "key",
+        max_unwelcomed: int = MAX_UNWELCOMED,
     ) -> None:
         """`clock` times every deadline and interval of this controller and dates its link history.
         It has no default, so a composition that forgets it fails instead of running on real time.
         `retransmit_interval` is how often an unacknowledged numbered frame is sent again, and
         `request_timeout` how long a command request waits for its answer. `token_default_days` is the
-        life of an API token created without one, `token_max_days` the longest it may be given."""
+        life of an API token created without one, `token_max_days` the longest it may be given. `node_auth`
+        is the worker listener's mode: only under ``none`` does a node without a key open a link.
+        `max_unwelcomed` bounds the worker connections that have no welcome yet."""
         self.clock = clock
         self.retransmit_interval = retransmit_interval
         self.request_timeout = request_timeout
         self.token_default_days = token_default_days
         self.token_max_days = token_max_days
+        self.node_auth = node_auth
+        self.max_unwelcomed = max_unwelcomed
+        # each worker connection that has no welcome yet, with its deadline
+        self.unwelcomed: dict[Any, Any] = {}
         # the requests waiting for a command's answer, by command id
         self.awaited: dict[str, list[asyncio.Future[None]]] = {}
         self.links: dict[str, NodeLink] = {}  # by node name: what is connected now, never durable

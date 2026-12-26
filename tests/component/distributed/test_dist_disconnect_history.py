@@ -14,11 +14,18 @@ needs.require_websockets()
 
 from websockets.exceptions import ConnectionClosed
 
-from ralphd.dist.controller import admin_server, delivery, links, refusals, start
+from ralphd.dist.controller import (
+    admin_server,
+    delivery,
+    links,
+    manifest_transition,
+    refusals,
+    start,
+)
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Ledger
 from ralphd.dist.protocol import codec, frames, transport
-from ralphd.testing.distfake import manifests
+from ralphd.testing.distfake import manifests, opening
 from ralphd.testing.distfake.clock import FakeClock
 from tests.component.distributed.test_dist_admin import refused, served, short  # noqa: F401 - fixtures
 from tests.component.distributed.test_dist_manifest_admission import Connection
@@ -58,7 +65,7 @@ def _restart(served) -> None:
     served.conn.close()
     served.conn = start.open_catalogue(served.path)
     served.ledger = Ledger(served.conn, die=pytest.fail)
-    served.controller = Controller(clock=FakeClock(epoch=at))
+    served.controller = Controller(clock=FakeClock(epoch=at), node_auth="none")
     served.admin = admin_server.Admin(served.controller, served.ledger, catalogue=served.path)
 
 
@@ -108,7 +115,7 @@ def test_the_rows_of_a_migrated_catalogue_are_all_kept_and_count(short):
     class Migrated:
         conn = start.open_catalogue(str(path))
         ledger = Ledger(conn, die=pytest.fail)
-        controller = Controller(clock=FakeClock())
+        controller = Controller(clock=FakeClock(), node_auth="none")
 
         def rows(self, sql):
             return self.ledger.read(lambda view: view.rows(sql))
@@ -201,10 +208,14 @@ def test_a_malformed_opening_is_only_counted(served):
         async with _listening(served) as port:
             for total, message in enumerate(openings, start=1):
                 with contextlib.suppress(ConnectionClosed):
-                    await _opening(port, message)
+                    # as the connection's first frame: a node of no name the catalogue holds passes no opening
+                    await _opening(port, message, announced=False)
                 await wait_for_event_async(
                     lambda total=total: len(tallied) >= total or None, what=f"refusal {total} to be counted"
                 )
+            assert served.rows(ROWS) == []
+            # the variant the admission still judges is judged there as it was
+            assert manifest_transition.apply_hello(served.ledger, openings[2]).outcome == "unreadable"
             assert served.rows(ROWS) == []
             with contextlib.suppress(ConnectionClosed):
                 await _opening(port, good)
@@ -222,17 +233,11 @@ def test_a_malformed_opening_is_only_counted(served):
     assert served.rows(ROWS) == [("node-z", "closed")]  # the well-formed one alone
 
 
-class Dialer:
-    """One connection of the worker listener from `peer`, which says the `hello` of `name`."""
+class Dialer(opening.Dialer):
+    """One connection of the worker listener from `peer`, which says the opening and `hello` of `name`."""
 
     def __init__(self, name: str, peer: str) -> None:
-        self.message, self.remote_address = _hello(name), (peer, 1)
-
-    async def recv(self) -> str:
-        return self.message
-
-    async def close(self, code: int, reason: str) -> None:
-        pass
+        super().__init__(_hello(name), peer=peer)
 
 
 def test_a_restart_after_more_than_a_thousand_keys_writes_no_disconnect_row_again(served):

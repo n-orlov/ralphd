@@ -40,7 +40,7 @@ from ralphd.dist.worker import start as worker_start
 from ralphd.dist.worker.records import ASSIGNMENT_FIELDS, ASSIGNMENTS_DIR, WorkerRecords
 from ralphd.dist.worker.session import Unacceptable
 from ralphd.dist.worker.worker import Worker
-from ralphd.testing.distfake import manifests
+from ralphd.testing.distfake import manifests, opening
 from ralphd.testing.distfake.children import REACHED_FILE, RELEASE_FIFO, Barrier
 from ralphd.testing.distfake.engine import read_counter, read_oracle
 from ralphd.testing.distfake.proxy import FrameProxy, of_type
@@ -306,7 +306,7 @@ async def test_a_future_epoch_over_a_real_link_stops_the_controller(world, kind:
     await ask(admin, "register", node="node-a", identity="inst-a")
     await ask(admin, "submit", run="run-1", payload=SCRIPT)
     async with controller.listening() as url, transport.dial(url) as connection:
-        await transport.send_text(connection, manifests.hello(catalogue=None, generation=None))
+        await opening.say_hello(connection, manifests.hello(catalogue=None, generation=None))
         welcome = codec.decode(await transport.recv_text(connection))
         assigned = codec.decode(await transport.recv_text(connection))
         assert (welcome["type"], assigned["type"], assigned["epoch"]) == ("welcome", "assignment", 1)

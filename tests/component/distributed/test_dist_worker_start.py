@@ -24,7 +24,7 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
-from ralphd.dist.controller import assignments, commands, links
+from ralphd.dist.controller import assignments, commands, links, opening
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Ledger
 from ralphd.dist.launcher.launcher import Launcher, state_path
@@ -201,7 +201,7 @@ class Admitting:
             conn.close()
         self.conn = store.open_connection(database)
         self.ledger = Ledger(self.conn, die=pytest.fail)
-        self.controller = Controller(clock=FakeClock())
+        self.controller = Controller(clock=FakeClock(), node_auth="none")
         self.hellos: list[dict] = []
         self.admissions: list = []
         self.at_receipt = lambda: None
@@ -216,6 +216,15 @@ class Admitting:
             return admission, link
 
         monkeypatch.setattr(links, "accept_hello", accept)
+        self.connects: list[tuple] = []  # the name, identity and refusal of each `connect` that arrived
+        judge = opening._judge
+
+        def judged(view, stage1, node_auth):
+            found = judge(view, stage1, node_auth)
+            self.connects.append((stage1["name"], stage1["identity"], found.reason))
+            return found
+
+        monkeypatch.setattr(opening, "_judge", judged)
 
     @contextlib.asynccontextmanager
     async def listening(self, port: int = 0):

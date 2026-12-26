@@ -42,7 +42,7 @@ class Restarted:
 
     def __init__(self, path, ledger: Ledger) -> None:
         self.ledger = ledger
-        self.controller = Controller(clock=FakeClock())
+        self.controller = Controller(clock=FakeClock(), node_auth="none")
         (path / "state").mkdir()
         self.records = WorkerRecords(path / "state")
         self.asked: list[dict] = []

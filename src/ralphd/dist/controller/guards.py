@@ -233,6 +233,9 @@ GUARDS: dict[str, tuple[Witness, ...]] = {
             "dial", "no_plaintext_off_loopback", "every_way_off_loopback", REFUSAL
         )._replace(codes=("plaintext_off_loopback",)),
     ),
+    "opening_always_fits": (
+        _row("opening", "opening_always_fits", "one_byte_past_the_bound", REFUSAL)._replace(codes=("opening_too_long",)),
+    ),
     "private_directories": tuple(
         _row("closed", "private_directories", variant, REFUSAL)._replace(codes=("directory_not_private",))
         for variant in (

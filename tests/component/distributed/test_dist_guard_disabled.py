@@ -176,6 +176,8 @@ NOMINATED_WAVE: dict[tuple[str, str], str] = {
         "refusal: a worker listener another machine could reach was not refused worker_listener_needs_keys",
     ("no_plaintext_off_loopback", "every_way_off_loopback"):
         "refusal: a plain ws:// dial off loopback sent bytes or was not refused plaintext_off_loopback",
+    ("opening_always_fits", "one_byte_past_the_bound"):
+        "refusal: a frame of the opening above 4,096 bytes was not refused opening_too_long",
     **{
         ("private_directories", variant):
             "refusal: a directory open to others or another user's was not refused directory_not_private"

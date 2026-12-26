@@ -44,6 +44,7 @@ from ralphd.dist.controller import (
     first_admin,
     links,
     node_keys,  # noqa: F401  (loaded at the start: without the `dist` extra it exits first)
+    opening,
     policy,
     writes,
 )
@@ -248,7 +249,8 @@ async def serve_forever(controller: Controller, config: dict[str, Any], ledger: 
     )
     # the listener's own bound ends a connection that never finishes its upgrade
     async with transport.listen(
-        handler, config["listen_host"], config["listen_port"], open_timeout=deadline
+        handler, config["listen_host"], config["listen_port"], open_timeout=deadline,
+        watcher=opening.Openings(controller, ledger, deadline),
     ) as listener:
         served = admin_server.Admin(controller, ledger, catalogue=config["catalogue"])
         async with await admin_server.serve(served, config["admin_socket"]) as admin:
@@ -303,6 +305,8 @@ def _start(catalogue: str, config: dict[str, Any], serve: Serve, seams: dict[str
                 request_timeout=config["request_timeout"],
                 token_default_days=config["token_default_days"],
                 token_max_days=config["token_max_days"],
+                node_auth=config["node_auth"],
+                max_unwelcomed=config["max_unwelcomed_connections"],
             )
             ledger = Ledger(conn)
             recover_backups(controller, ledger)

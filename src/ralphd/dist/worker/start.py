@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import os
 import sys
 import uuid
@@ -59,7 +60,7 @@ from ralphd.dist.protocol.durable import (
     is_temporary,
     read_record,
 )
-from ralphd.dist.worker import keys  # noqa: F401  (loaded at the start: without the `dist` extra it exits first)
+from ralphd.dist.worker import keys  # loaded at the start: without the `dist` extra it exits first
 from ralphd.dist.worker.commands import Commands
 from ralphd.dist.worker.ingest import Ingestor, read_event
 from ralphd.dist.worker.launch import Launches
@@ -421,7 +422,10 @@ async def serve_forever(worker: Worker, config: dict[str, Any], installation: In
             running.create_task(launches.run())
             running.create_task(ingestor.run())
             running.create_task(
-                stay_linked(scanner, config, session, jitter=worker.jitter, context=context, renewal=renewal)
+                stay_linked(
+                    scanner, config, session, jitter=worker.jitter, context=context, renewal=renewal,
+                    keys=functools.partial(keys.held, config["state_dir"]),
+                )
             )
     finally:
         commands.close()

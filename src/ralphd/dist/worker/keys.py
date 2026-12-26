@@ -81,3 +81,9 @@ def read(path: str | os.PathLike[str], fs: Filesystem = REAL) -> NodeKey | None:
     if not _PRIVATE_HEX.match(text):
         raise UnreadableRecord(name, "not_a_private_key")
     return NodeKey(Ed25519PrivateKey.from_private_bytes(bytes.fromhex(text)))
+
+
+def held(state_dir: str, fs: Filesystem = REAL) -> list[NodeKey]:
+    """The node's keys in `state_dir`: the current one, then the candidate, as many as there are."""
+    found = (read(os.path.join(state_dir, name), fs) for name in (CURRENT_FILE, CANDIDATE_FILE))
+    return [key for key in found if key is not None]

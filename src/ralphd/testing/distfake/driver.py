@@ -62,7 +62,7 @@ from ralphd.testing.distfake.oracles import (
     j3_commands_once,
     j8_abort_gate,
 )
-from ralphd.testing.distfake.proxy import FrameProxy, LinkRefused, of_type, peer_of
+from ralphd.testing.distfake.proxy import FrameProxy, LinkRefused, of_opening, of_type, peer_of
 
 CONTROLLER = tapped.CONTROLLER
 
@@ -152,6 +152,7 @@ class Driver:
         self.nodes: dict[str, _Node] = {name: _Node(name, self.directory / name) for name in scheduling.NODES}
         self.retired: list[Path] = []  # the run roots of installations replaced
         self.engines: list[_Engine] = []
+        self.announced: dict[str, dict[str, Any]] = {}  # each node's last `connect` the controller got
         self.wires: list[_Wire] = []
         self.foreign: dict[tuple[str, str], RunLock] = {}  # (run, node) -> an unrelated holder's lock
         self.requests: list[dict[str, Any]] = []  # the commands and aborts asked
@@ -583,7 +584,7 @@ class Driver:
         if not self.synced:
             conn.execute("PRAGMA synchronous=OFF")
         clock = self._clock()
-        controller = parts.controller(clock=clock, retransmit_interval=RETRANSMIT)
+        controller = parts.controller(clock=clock, retransmit_interval=RETRANSMIT, node_auth="none")
         self.tap.links(controller)
         # counted, so that J5 knows of a commit that wrote nothing in a delivery the controller died in
         ledger = parts.ledger(observed.counted(conn), die=self._commit_failed)
@@ -1488,7 +1489,12 @@ class _End:
 
     # the proxy's side
     def frame(self, data: Any) -> None:
-        self.wire.queued[self.side].append(data)
+        if of_opening(data) and not self.wire.queued[self.side] and not self.dead:
+            if self.side == "controller" and of_type("connect")(data):
+                self.driver.announced[self.wire.node] = codec.decode(data)
+            self.inbox.put_nowait(data)  # the opening passes: no schedule has a move for it
+        else:
+            self.wire.queued[self.side].append(data)
 
     def eof(self) -> None:
         self.wire.queued[self.side].append(_CLOSED)
@@ -1506,6 +1512,8 @@ class _End:
             raise ConnectionClosedError(None, None)
         if self.side == "worker":
             self.driver.tap.sent(f"worker:{self.wire.node}", data)
+            if of_type("connect")(data):  # where a refused installation's dial ends
+                self.driver.nodes[self.wire.node].said = self.driver.root_of(self.wire.node)
             if of_type("hello")(data):
                 self.wire.attempt = codec.decode(data)["attempt"]
                 self.driver.nodes[self.wire.node].said = self.driver.root_of(self.wire.node)

@@ -150,7 +150,7 @@ class Controlling:
         store.create_catalogue(database, manifests.CATALOGUE).close()
         self.conn = store.open_connection(database)
         self.ledger = Ledger(self.conn, die=pytest.fail)
-        self.controller = Controller(clock=FakeClock())
+        self.controller = Controller(clock=FakeClock(), node_auth="none")
         self.admin = admin_server.Admin(self.controller, self.ledger, catalogue=str(database))
         for name, identity in manifests.NODES.items():
             self.write("INSERT INTO nodes VALUES (?, ?, 1, NULL)", (name, identity))

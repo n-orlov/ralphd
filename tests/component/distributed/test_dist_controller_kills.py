@@ -34,7 +34,7 @@ from ralphd.dist.controller.ledger import Decision, Write
 from ralphd.dist.protocol import codec, frames, transport
 from ralphd.dist.store import catalogue as store
 from ralphd.testing.distfake import children as fake
-from ralphd.testing.distfake import manifests
+from ralphd.testing.distfake import manifests, opening
 from tests.component.distributed import test_dist_admin as admin_tests
 from tests.component.distributed.test_dist_admin import (
     AFTER_COMMIT,
@@ -150,7 +150,7 @@ async def send_event(port: int, attempt: int):
     """node-a's hello, then run-1's first event on the welcomed link; the connection."""
     connection = await transport.dial(f"ws://127.0.0.1:{port}")
     entries = [manifests.assignment_entry(n) for n in (1, 2, 3)]
-    await transport.send_text(connection, manifests.hello(entries, attempt=attempt))
+    await opening.say_hello(connection, manifests.hello(entries, attempt=attempt))
     welcome = codec.decode(await asyncio.wait_for(transport.recv_text(connection), wait_bound()))
     assert welcome["type"] == "welcome"
     message = frames.encode_frame(

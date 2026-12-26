@@ -161,6 +161,8 @@ class Session:
     async def handle(self, message: str) -> None:
         try:
             frame = frames.decode_frame(message, sender=frames.CONTROLLER)
+            if frame.type in frames.OPENING_TYPES:
+                raise Unacceptable(f"a {frame.type} frame after the opening")
             if self._stale(frame):
                 return
             if frame.type == "welcome":

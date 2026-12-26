@@ -38,7 +38,7 @@ def served(tmp_path):
     conn.close()
     conn = store.open_connection(path)
     ledger = Ledger(conn, die=pytest.fail)
-    controller = Controller(clock=FakeClock())
+    controller = Controller(clock=FakeClock(), node_auth="none")
     yield controller, ledger, admin_server.Admin(controller, ledger, catalogue=str(path))
     conn.close()
 

@@ -76,7 +76,7 @@ class Served:
         self.id = start.init_catalogue(self.path)
         self.conn = start.open_catalogue(self.path)
         self.ledger = Ledger(self.conn, die=_die)
-        self.controller = Controller(clock=FakeClock())
+        self.controller = Controller(clock=FakeClock(), node_auth="none")
         self.admin = admin_server.Admin(self.controller, self.ledger, catalogue=self.path)
 
     def raw(self, line: bytes | str) -> dict:

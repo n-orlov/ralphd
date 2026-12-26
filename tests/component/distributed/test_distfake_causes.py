@@ -43,7 +43,7 @@ class Judged:
         self.observer = Observer(path / "catalogue.db")
         self.causes = Causes(self.observer.catalogue())
         self.tap: list[dict[str, Any]] = []
-        self.controller = Controller(clock=FakeClock())
+        self.controller = Controller(clock=FakeClock(), node_auth="none")
 
     def write(self, event: str, **fields: Any) -> None:
         self.tap.append({"event": event, "actor": CONTROLLER, "injected": False, **fields})
@@ -307,7 +307,7 @@ def test_j5_follows_a_controller_killed_in_a_delivery(judged, monkeypatch, sent,
     judged.write("process_death", admission=judged.observer.admission())
     assert judged.look() == [] and judged.committed() == ([], held if committed else [])
 
-    judged.controller = Controller(clock=FakeClock())  # the next process is sent it again
+    judged.controller = Controller(clock=FakeClock(), node_auth="none")  # the next process is sent it again
     assert deliver(2) == [] and judged.committed() == ([], held)
 
 

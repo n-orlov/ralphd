@@ -1740,7 +1740,7 @@ def restart(world: Commanding) -> None:
     world.conn.close()
     world.conn = controller_start.open_catalogue(str(world.path))
     world.ledger = Ledger(world.conn, die=pytest.fail)
-    world.controller = Controller(clock=FakeClock())
+    world.controller = Controller(clock=FakeClock(), node_auth="none")
     world.admin = admin_server.Admin(world.controller, world.ledger, catalogue=str(world.path))
 
 

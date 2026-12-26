@@ -58,7 +58,7 @@ class Commanding:
         conn.close()
         self.conn = store.open_connection(self.path)
         self.ledger = Ledger(self.conn, die=pytest.fail)
-        self.controller = Controller(clock=FakeClock())
+        self.controller = Controller(clock=FakeClock(), node_auth="none")
         self.admin = admin_server.Admin(self.controller, self.ledger, catalogue=str(self.path))
         self.attempt = 0
         self.numbered: dict[str, int] = {}  # by node: the worker's frames on its link

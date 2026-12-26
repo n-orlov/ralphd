@@ -10,6 +10,13 @@ from ralphd.dist.protocol.frames import FrameRefusal
 
 # the frame types P names, and which of them change durable state at the receiver (are numbered)
 EXPECTED_TYPES = {
+    "connect": False,
+    "join": False,
+    "challenge": False,
+    "proof": False,
+    "proceed": False,
+    "enrol": False,
+    "enrolled": False,
     "hello": False,
     "welcome": False,
     "assignment": True,
@@ -70,7 +77,16 @@ HELLO = {
     "digest": "0" * 64,
 }
 
+OPENING = {"version": 2, "name": "node-a", "identity": "inst-a", "key": "a" * 64}
+
 BODIES = {
+    "connect": OPENING,
+    "join": {**OPENING, "key": None},
+    "challenge": {"catalogue": "cat-1", "random": "b" * 64},
+    "proof": {"signature": "c" * 128},
+    "proceed": {},
+    "enrol": {"public_key": "d" * 64, "signature": "c" * 128, "token": "rdc_n_x"},
+    "enrolled": {},
     "hello": HELLO,
     "welcome": {"version": 2, "catalogue": "cat-1", "generation": 4, "positions": []},
     "assignment": ASSIGNMENT,
@@ -150,8 +166,10 @@ def test_every_missing_field_is_refused(frame_type: str) -> None:
 
 
 def test_only_a_hello_has_no_link_id() -> None:
-    assert not frames.SPECS["hello"].linked
-    assert all(frames.SPECS[t].linked for t in frames.FRAME_TYPES if t != "hello")
+    """And the frames of the opening, which come before it."""
+    unlinked = {"hello", "connect", "join", "challenge", "proof", "proceed", "enrol", "enrolled"}
+    assert set(frames.OPENING_TYPES) == unlinked - {"hello"}
+    assert {t for t in frames.FRAME_TYPES if not frames.SPECS[t].linked} == unlinked
     with pytest.raises(CodecError) as info:
         frames.decode_frame(frame_bytes("hello", link=1))
     assert info.value.reason == "unknown_field"

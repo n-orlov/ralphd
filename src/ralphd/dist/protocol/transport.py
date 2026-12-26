@@ -17,7 +17,8 @@ from __future__ import annotations
 import logging
 import ssl as _ssl
 from collections.abc import Awaitable, Callable
-from typing import Any
+from http import HTTPStatus
+from typing import Any, Protocol
 from urllib.parse import urlsplit
 
 from websockets.asyncio.client import ClientConnection, connect
@@ -181,6 +182,29 @@ def dial(
     )
 
 
+class Watcher(Protocol):
+    def accepted(self, connection: ServerConnection) -> object: ...
+
+    def lost(self, connection: ServerConnection) -> None: ...
+
+    def browser(self, connection: ServerConnection) -> None: ...
+
+
+def _watched(watcher: Watcher) -> Callable[..., ServerConnection]:
+    """The library's connection, telling `watcher` of its accept and its loss."""
+
+    class Watched(ServerConnection):
+        def connection_made(self, transport: Any) -> None:
+            super().connection_made(transport)
+            watcher.accepted(self)
+
+        def connection_lost(self, exc: Exception | None) -> None:
+            super().connection_lost(exc)
+            watcher.lost(self)
+
+    return Watched
+
+
 def listen(
     handler: Callable[[ServerConnection], Awaitable[None]],
     host: str,
@@ -188,11 +212,26 @@ def listen(
     *,
     ssl: _ssl.SSLContext | None = None,
     open_timeout: float | None = None,
+    watcher: Watcher | None = None,
 ) -> serve:
-    """A websocket server with the same settings as `dial`, to be awaited or used as `async with`."""
+    """A websocket server with the same settings as `dial`, to be awaited or used as `async with`.
+
+    An upgrade that carries `Origin` is refused `403`: a browser is no worker (PRD B.3). `watcher` is
+    told of each connection as it is accepted and as it is lost, and of each such upgrade.
+    """
     kwargs: dict[str, Any] = {}
     if ssl is not None:
         kwargs["ssl"] = ssl
+    if watcher is not None:
+        kwargs["create_connection"] = _watched(watcher)
+
+    def refuse_browser(connection: ServerConnection, request: Any) -> Any:
+        if "Origin" not in request.headers:
+            return None
+        if watcher is not None:
+            watcher.browser(connection)
+        return connection.respond(HTTPStatus.FORBIDDEN, "")
+
     return serve(
         handler,
         host,
@@ -204,6 +243,7 @@ def listen(
         open_timeout=open_timeout,
         max_size=MAX_FRAME_BYTES,
         logger=_SERVER_LOG,
+        process_request=refuse_browser,
         **kwargs,
     )
 

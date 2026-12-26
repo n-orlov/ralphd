@@ -24,6 +24,7 @@ from ralphd.testing.distfake import needs
 needs.require_websockets()
 
 from ralphd.dist.controller import node_keys
+from ralphd.dist.controller.ledger import Decision, Write
 from ralphd.dist.protocol import codec, frames, signing, transport
 from ralphd.dist.protocol.durable import Filesystem, UnreadableRecord, is_temporary
 from ralphd.dist.worker import keys
@@ -241,6 +242,8 @@ async def test_the_private_key_is_in_no_frame_or_output_of_a_worker_that_holds_i
     for name in (keys.CURRENT_FILE, keys.CANDIDATE_FILE):
         keys.write(node.state / name, keys.generate())
         held.append(_secret(str(node.state / name)))
+    current = keys.read(node.state / keys.CURRENT_FILE)
+    controller.controller.node_auth = "key"  # node-a has a key, which each link proves
     carried: list[str] = []
 
     def keep(data: Data) -> bool:
@@ -251,6 +254,10 @@ async def test_the_private_key_is_in_no_frame_or_output_of_a_worker_that_holds_i
     proxy = FrameProxy(seed=16)
     proxy.set_mode("drop", match=keep)
     await submitted(admin, HELD)
+    controller.ledger.transition(lambda view: Decision([Write(
+        "INSERT INTO node_keys (key_id, node, public_key, current, created_generation) VALUES (?, ?, ?, 1, ?)",
+        (current.key_id, "node-a", current.public_key, view.next_generation),
+    )]))
     async with node.launching(), controller.listening() as url, FrameRelay(proxy, url, name="node-a") as relay:
         async with node.running(relay.url):
             await live_at_epoch(node, controller, 1)
@@ -263,6 +270,7 @@ async def test_the_private_key_is_in_no_frame_or_output_of_a_worker_that_holds_i
             assert (verdict[1], (await replied(node, release))["answer"]) == ("succeeded", "ok")
 
     decoded = [codec.decode(frame) for frame in carried]
+    assert {"connect", "challenge", "proof", "proceed"} <= {f["type"] for f in decoded}
     assert {"hello", "accepted", "live", "events", "result", "finished", "link_ack"} <= {f["type"] for f in decoded}
     hellos = [frame for frame in decoded if frame["type"] == "hello"]
     assert hellos[0]["entries"] == [] and hellos[-1]["entries"] != []
@@ -295,24 +303,22 @@ async def test_the_private_key_is_in_no_frame_a_key_opens_a_link_with(tmp_path, 
         transport.listen(controller, "127.0.0.1", 0) as server,
         transport.dial(f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}") as connection,
     ):
-        stage1 = codec.canonical_dumps({
-            "type": first, "version": frames.PROTOCOL_VERSION, "name": "node-a", "identity": "inst-a",
-            "key": key.key_id,
-        }).decode()
+        stage1 = frames.encode_frame(
+            first, version=frames.PROTOCOL_VERSION, name="node-a", identity="inst-a", key=key.key_id
+        ).decode()
         await transport.send_text(connection, stage1)
-        asked = codec.decode(await asyncio.wait_for(transport.recv_text(connection), wait_bound()))
+        asked = frames.decode_frame(await asyncio.wait_for(transport.recv_text(connection), wait_bound()))
         signed = {
             "version": frames.PROTOCOL_VERSION, "catalogue": asked["catalogue"], "random": asked["random"],
             "stage1": stage1,
         }
         if first == "connect":
-            second = {"type": "proof", "signature": key.sign_proof(**signed)}
+            second = frames.encode_frame("proof", signature=key.sign_proof(**signed))
         else:
-            second = {
-                "type": "enrol", "public_key": key.public_key, "signature": key.sign_enrol(**signed),
-                "token": secrets.token_hex(32),
-            }
-        await transport.send_text(connection, codec.canonical_dumps(second).decode())
+            second = frames.encode_frame(
+                "enrol", public_key=key.public_key, signature=key.sign_enrol(**signed), token=secrets.token_hex(32)
+            )
+        await transport.send_text(connection, second.decode())
         texts = [await asyncio.wait_for(arrived.get(), wait_bound()) for _ in range(2)]
 
     opening, answer = (codec.decode(text) for text in texts)

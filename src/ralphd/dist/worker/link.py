@@ -1,10 +1,12 @@
 """The worker's link to its controller: one outbound websocket, redialled for as long as it runs.
 
-Each connection begins with a scan and its `hello` (``ralphd.dist.worker.scan``). The controller's
+Each connection begins with the opening (`SocketLink.authenticate`), then a scan and its `hello`
+(``ralphd.dist.worker.scan``). The controller's
 frames are then handled one at a time, in the order received (``ralphd.dist.worker.session``).
 
 One handshake timeout, the heartbeat deadline in length, runs from the dial until the `welcome` is
-received: TCP, TLS, the upgrade, the scan, the `hello` and the `welcome` (``handshake_timeout``).
+received: TCP, TLS, the upgrade, the opening, the scan, the `hello` and the `welcome`
+(``handshake_timeout``).
 From then on the controller has the heartbeat deadline to be heard from, by any frame
 (``heartbeat_timeout``). A frame of a superseded link, a `welcome` too, is dropped as it is read: it
 is not this link's welcome, the controller is not heard by it, and it moves neither deadline.
@@ -24,11 +26,13 @@ from __future__ import annotations
 import asyncio
 import ssl
 import sys
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, Protocol
 
 from ralphd.dist.protocol import codec, frames, transport
 from ralphd.dist.protocol.clock import Clock
+from ralphd.dist.protocol.durable import UnreadableRecord
+from ralphd.dist.worker.keys import NodeKey
 from ralphd.dist.worker.scan import Scanner, greet
 from ralphd.dist.worker.session import Unacceptable
 
@@ -124,6 +128,45 @@ class SocketLink:
     async def send(self, message: str) -> None:
         await transport.send_text(self.connection, message)
 
+    async def authenticate(self, *, node: str, identity: str, key: NodeKey | None) -> None:
+        """The opening (PRD C.2), before the `hello`: `connect`, naming `key`, and the `proof` of it
+        when the controller challenges. All of it is inside the handshake timeout, which no frame here
+        moves. A refusal is the close of the connection (``transport.refusal_reason``)."""
+        try:
+            stage1 = frames.encode_frame(
+                "connect", version=frames.PROTOCOL_VERSION, name=node, identity=identity,
+                key=None if key is None else key.key_id,
+            ).decode()
+            await self.send(stage1)
+            answer = await self._opening("challenge", "proceed")
+            if answer.type == "proceed":
+                return
+            if key is None:
+                raise Unacceptable("challenged, and there is no key")
+            signature = key.sign_proof(
+                version=frames.PROTOCOL_VERSION, catalogue=answer["catalogue"], random=answer["random"],
+                stage1=stage1,
+            )
+            await self.send(frames.encode_frame("proof", signature=signature).decode())
+            await self._opening("proceed")
+        except transport.LINK_ERRORS:
+            if self.watch.passed:
+                raise TimeoutError(transport.HANDSHAKE_TIMEOUT) from None
+            raise
+
+    async def _opening(self, *expected: str) -> frames.Frame:
+        """The controller's next frame of the opening, one of the `expected` types."""
+        message = await transport.recv_text(self.connection)
+        if not frames.fits_the_opening(message):
+            raise Unacceptable("a frame of the opening is too long")
+        try:
+            frame = frames.decode_frame(message, sender=frames.CONTROLLER)
+        except (codec.CodecError, frames.FrameRefusal) as exc:
+            raise Unacceptable(str(exc)) from None
+        if frame.type not in expected:
+            raise Unacceptable(f"a {frame.type} frame in the opening")
+        return frame
+
     async def close(self) -> None:
         self.watch.cancel()
         timer = self.clock.call_later(self.deadline, self.abort)
@@ -213,22 +256,37 @@ async def stay_linked(
     jitter: Callable[[], float],
     context: ssl.SSLContext | None = None,
     renewal: Renewal | None = None,
+    keys: Callable[[], Sequence[NodeKey]] = tuple,
 ) -> None:
-    """Dial the configured controller, say hello and serve the link until cancelled. `jitter` draws
+    """Dial the configured controller, pass the opening as `scanner`'s node and identity, say hello
+    and serve the link until cancelled. `jitter` draws
     from [0, 1) for each backoff, `context` is what a `wss://` controller is verified with and
-    `renewal` is told of each link."""
+    `renewal` is told of each link.
+
+    `keys` gives the node's keys, the current one first, read at each dial. A dial proves the first of
+    them; after each that ends before its welcome the next one takes a turn. None is ever deleted."""
     clock = scanner.clock
     delay = jittered(backoff(config["backoff_base"], config["backoff_ceiling"]), jitter)
     deadline = config["heartbeat_deadline"]
 
     current: SocketLink | None = None
+    turn = 0  # the dials in a row that ended before their welcome
 
     async def dial(attempt: int) -> SocketLink:
-        nonlocal current
+        nonlocal current, turn
+        if current is not None:
+            turn = 0 if current.welcomed else turn + 1
         current = SocketLink(clock=clock, deadline=deadline, attempt=attempt, context=context)
         if renewal is not None:
             renewal.link = current
+        try:
+            held = keys()
+        except (OSError, UnreadableRecord) as exc:
+            raise Unacceptable(f"the node key cannot be read: {exc}") from None
         await current.open(config["controller_url"])
+        await current.authenticate(
+            node=scanner.node, identity=scanner.identity, key=held[turn % len(held)] if held else None
+        )
         return current
 
     failures = 0
@@ -242,7 +300,10 @@ async def stay_linked(
                 finally:
                     linked.close()
             except _ENDED as exc:
-                print(f"worker: link failed: {exc}", file=sys.stderr, flush=True)
+                if (reason := transport.refusal_reason(exc)) is not None:
+                    print(f"worker: link refused: {reason}", file=sys.stderr, flush=True)
+                else:
+                    print(f"worker: link failed: {exc}", file=sys.stderr, flush=True)
                 failures += 1
             if current is not None:
                 current.abort()

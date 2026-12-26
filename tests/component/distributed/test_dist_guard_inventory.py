@@ -164,6 +164,7 @@ OUTSIDE_GUARDS = 31
 WAVE = """
 offloopback_needs_node_key worker_listener_needs_keys listener wildcard_and_proxy
 no_plaintext_off_loopback plaintext_off_loopback dial every_way_off_loopback
+opening_always_fits opening_too_long opening one_byte_past_the_bound
 private_directories directory_not_private closed controller_catalogue
 private_directories directory_not_private closed controller_admin_socket
 private_directories directory_not_private closed worker_state
