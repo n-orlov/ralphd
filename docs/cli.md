@@ -5195,6 +5195,10 @@ whose container *vanished on its own*. Two carve-outs make that true:
   registry scan and the restart is reported as `recovered` and left alone, and
   one whose container came back is left alone as a refused run (exit `5`, it is
   still running);
+* `ralphctl abort` and `ralphctl stop` also write the host's own record of the
+  stop, `operator-stop.json` in the run's control directory
+  (`~/.ralphd/control/<run-id>/`), which the job cannot write; so do `rm --force`
+  and the hub's delete, and a successful removal takes it with the run.
 * `ralphctl abort` and `ralphctl stop` record the operator's intent in the run
   dir as `operator-termination.json` (`{action, at, reason, source, class}`; the
   engine writes the same file the moment `POST /abort` arrives, so an abort

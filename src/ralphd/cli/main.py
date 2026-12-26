@@ -157,6 +157,7 @@ from ..engine.state import (
     format_task_status,
     image_record,
     image_record_from,
+    OPERATOR_TERMINATION_FILE,
     is_operator_termination,
     read_docker_access,
     docker_access_unreadable,
@@ -235,6 +236,7 @@ from .endpoint import (
     usable_address,
     write_endpoint,
 )
+from .operator_stop import OPERATOR_STOP_FILE, write_operator_stop
 from .versions import compare_versions
 from .log_render import FULL_BACKLOG_TAIL as _FULL_BACKLOG_TAIL
 from .log_render import _ansi
@@ -3394,6 +3396,7 @@ def _start(args, held: contextlib.ExitStack):
     # directory it can be the record of a start under way.
     if not rdir.exists():
         _drop_launch_record(cdir)
+        _drop_operator_stop(run_id)
     # Then the callbacks a deleted run of this id left: a start they refuse
     # builds no image. While the id has no directory, nothing can be registered
     # for the new run.
@@ -9753,33 +9756,60 @@ def cmd_budget(args):
 
 
 def cmd_abort(args):
+    endpoint, _ = run_endpoint(registry(), args.run_id)
     result = api(args.run_id, "POST", "/abort", {"reason": args.reason or ""})
     # Task 029 (#8): the engine records the same marker itself (loop.abort);
     # doing it host-side too covers the case where the container dies before
     # it gets that far. Either way `doctor --fix` must never auto-resume a
     # run the operator deliberately terminated.
-    _record_operator_termination(args.run_id, "abort", args.reason or "")
+    _record_operator_stop(args.run_id, "abort", args.reason or "",
+                          endpoint.container if endpoint else None)
     out(args, result, "aborting")
 
 
-def _record_operator_termination(run_id: str, action: str, reason: str) -> None:
-    """Host-side writer for the operator-termination marker (task 029, #8).
-    Thin wrapper over engine/state.py's single implementation so the CLI and
-    the engine can never disagree about the file's name or shape."""
-    record_operator_termination(run_root(run_id), action, reason=reason,
-                               source="cli")
+def _record_operator_stop(run_id: str, action: str, reason: str,
+                          container: str | None) -> None:
+    """Record what the operator did to `container` (PRD C): first the host's
+    record in the control directory, then the operator-termination marker in
+    the run directory. Either write that fails is told and stops neither the
+    other one nor the command."""
+    cdir = control_creds_dir(run_id)
+    try:
+        write_operator_stop(cdir, run_id, container, action, reason)
+    except OSError as exc:
+        _warn_of_unrecorded_stop(cdir / OPERATOR_STOP_FILE, exc)
+    try:
+        record_operator_termination(run_root(run_id), action, reason=reason,
+                                    source="cli")
+    except OSError as exc:
+        _warn_of_unrecorded_stop(run_root(run_id) / OPERATOR_TERMINATION_FILE, exc)
+
+
+def _warn_of_unrecorded_stop(path: Path, exc: OSError) -> None:
+    print(f"ralphctl: warning: the stop is not recorded in {path}: "
+          f"{exc.strerror or exc}", file=sys.stderr)
+
+
+def _drop_operator_stop(run_id: str) -> None:
+    """Remove the host's record of an operator's stop, of a run that is gone."""
+    path = control_creds_dir(run_id) / OPERATOR_STOP_FILE
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as exc:
+        print(f"ralphctl: warning: {path} could not be removed: "
+              f"{exc.strerror or exc}", file=sys.stderr)
 
 
 def _teardown_container(run_id: str, reason: str, job: JobContainer, *,
                         stop_on_failed_removal: bool = False
                         ) -> tuple[str | None, list[siblings_mod.Candidate]]:
     """Take a run's containers down: ask the engine to shut down, remove the
-    job container, reap the run's siblings, record the operator termination.
+    job container, reap the run's siblings, record the operator's stop.
 
     The ONE implementation of that sequence (task 029, #19): `stop` and
     `rm --force` must not be able to drift apart on the order of the steps,
     on the sibling reaping, or on the label discipline `_reap_siblings()`
-    documents. The marker is written last, after the container is gone, so
+    documents. The stop is recorded last, after the container is gone, so
     nothing races the engine's own writes -- `stop` is the sharpest case:
     `--force` removes the container while status.json may still say
     `running`, which is exactly the shape of a crashed run, and without the
@@ -9790,7 +9820,7 @@ def _teardown_container(run_id: str, reason: str, job: JobContainer, *,
     always ignored the first; the removal sequence keeps the run's state then, and passes
     `stop_on_failed_removal` so that a job container docker would not remove
     ends the sequence before the reap (E.2, F.3). A `ReapRefused` goes to the
-    caller, after the marker: the job container is gone by then.
+    caller, after the record: the job container is gone by then.
     """
     try:
         # a run without an endpoint is not asked, and nothing is said: its
@@ -9812,7 +9842,7 @@ def _teardown_container(run_id: str, reason: str, job: JobContainer, *,
     try:
         left, kept = _reap_siblings(run_id, job.prefix)
     finally:
-        _record_operator_termination(run_id, "stop", reason)
+        _record_operator_stop(run_id, "stop", reason, job.id)
     return problem or left, kept
 
 
@@ -9897,8 +9927,8 @@ class RunRemovalRefused(RunRemovalError):
     `job` that is not this run's."""
 
 
-def remove_run_state(run_id: str, *, job: JobContainer, reason: str
-                     ) -> list[dict]:
+def remove_run_state(run_id: str, *, job: JobContainer, reason: str,
+                     forced: bool = True) -> list[dict]:
     """Take a run's containers and both of its directories away.
 
     The ONE removal sequence (task 030, #19), shared by `ralphctl rm` and the
@@ -9915,7 +9945,8 @@ def remove_run_state(run_id: str, *, job: JobContainer, reason: str
     gate in here would force one policy on both.
 
     F.3's order: the teardown or the reap, the proxy's socket directory (A.3),
-    the run and config directories, the run callbacks last. A teardown or reap that fails part way (a job
+    the run and config directories and the host's record of an operator's stop,
+    the run callbacks last. A teardown or reap that fails part way (a job
     container or a sibling docker would not remove, a listing it refused), or a
     socket directory that cannot be removed,
     raises `RunRemovalError` before the run's directories are touched: what was removed
@@ -9929,6 +9960,10 @@ def remove_run_state(run_id: str, *, job: JobContainer, reason: str
 
     Returns `{id, name}` of each container the reap left because of its
     `<prefix>.reap=no`, for the caller to name.
+
+    `forced` says that the removal stops the run (`rm --force`, the hub's
+    delete): without a job container that is recorded here, as the teardown
+    records it with one.
     """
     record_adopted_container(run_id, job)
     try:
@@ -9940,7 +9975,11 @@ def remove_run_state(run_id: str, *, job: JobContainer, reason: str
                                                 stop_on_failed_removal=True)
         else:
             # No container record: nothing to stop, but siblings can outlive it.
-            problem, kept = _reap_siblings(run_id, job.prefix)
+            try:
+                problem, kept = _reap_siblings(run_id, job.prefix)
+            finally:
+                if forced:
+                    _record_operator_stop(run_id, "stop", reason, None)
     except ReapRefused as exc:
         raise RunRemovalRefused(f"{exc} — {run_id} was not deleted") from exc
     if problem:
@@ -9951,6 +9990,7 @@ def remove_run_state(run_id: str, *, job: JobContainer, reason: str
                               "that directory by hand and try again")
     shutil.rmtree(run_root(run_id), ignore_errors=True)
     shutil.rmtree(config_root(run_id), ignore_errors=True)
+    _drop_operator_stop(run_id)
     _forget_callbacks(run_id)
     return [{"id": c.id, "name": c.name} for c in kept]
 
@@ -10105,7 +10145,7 @@ def cmd_rm(args):
         die(5, refusal)
     try:
         kept = remove_run_state(
-            run_id, job=job,
+            run_id, job=job, forced=args.force,
             reason="stopped by operator (`ralphctl rm --force`)")
     except RunRemovalError as exc:
         die(5, str(exc))
