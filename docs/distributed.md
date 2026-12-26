@@ -453,6 +453,31 @@ runs the consistency check on it; only a file that passes both is then opened an
 migration made passes the check of its new version before it commits, and only after that does the controller open its worker listener and its admin socket (above), and print the address it
 listens on. Nothing is sent to a worker before its `hello`.
 
+### The first admin's token
+
+With `auth` `token`, the first admin has to get a token from somewhere. A start that finds no
+first-admin mark in the catalogue makes one admin token with a life of 7 days, writes it to
+`first_admin_file` and then, in one commit, stores its SHA-256, an audit row (principal `bootstrap`,
+action `first_admin`, the token id as its target) and the mark. The token is named `first-admin`; the file
+holds it and a newline, mode `0600`. Keep the file's directory closed to other users. (This build does
+not start with `auth` `token` yet, see [the configuration](#the-controllers-configuration).)
+
+The file is published so that a crash at any point leaves no half-written one: a temporary file beside it
+(`O_EXCL`, `0600`) is written and synced, given the final name by a link, which replaces nothing, and
+removed under its old name; the directory is synced, and only then does the commit happen. A temporary
+file such a crash left is removed by the next attempt.
+
+A file already at the path is used only as what a crash between publishing and committing leaves: a
+regular file, not a symlink, with no second name but such a temporary one, owned by the service's user,
+mode `0600`, holding a token of this catalogue whose id the catalogue does not know. That token is
+adopted. Anything else is refused `first_admin_file_unsafe` with nothing changed, and before the
+catalogue is migrated when a migration is due. A start that has to write the file and has no
+`first_admin_file` is a configuration that cannot be used (exit 2), the message naming the key.
+
+Once the mark is committed no start ever makes a token [`no_token_per_restart`], whether the file is
+still there or not, and whether the token is revoked, expired or in use. The file is not read again, so
+its operator may remove it.
+
 ### The worker listener
 
 No worker proves which node it is: the controller believes the node name and the installation identity
@@ -1993,6 +2018,7 @@ A guard whose kill is none of those has a category named for what breaks:
 | Category of the kill | Guards of the authenticated controller |
 |---|---|
 | audit: a write took effect without its audit row, or under a row that names another action | [`audit_with_write`], [`authorized_is_performed`] |
+| mint: a start made a credential that it must not | [`no_token_per_restart`] |
 | (J7) stop and holds | [`judged_in_one_step`] |
 
 A structural test reads the package's source and holds two things of it: each required entry point
@@ -2058,6 +2084,7 @@ version and rows are as they were.
 | none | a version 1 catalogue that is not drained ([format marks](#format-marks-and-the-refusal-of-an-undrained-a1-directory)) | `upgrade_needs_drain` |
 | none | the directory of the catalogue or of the admin socket is open to group or others, or another user's | `directory_not_private` |
 | none | a verb or command kind names no action of the policy (judged before the worker listener) | `unlisted_route` |
+| none | with `auth` `token`, the file at `first_admin_file` is not what [a crash of the first start](#the-first-admins-token) leaves; judged before a migration when one is due | `first_admin_file_unsafe` |
 
 The worker listener's refusal is judged before all of these, and creates not even the lock file:
 

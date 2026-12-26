@@ -16,6 +16,7 @@ from __future__ import annotations
 import os
 import re
 import sqlite3
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -103,9 +104,22 @@ def judge(conn: sqlite3.Connection, first: cls.Classification) -> cls.Classifica
     return cls.Classification(reason, detail, first.catalogue_id, first.schema_version, first.generation)
 
 
-def inspect_upgrade(path: str | os.PathLike[str], **kwargs: Any) -> cls.Classification:
-    """`consistency.classify_with_consistency`, with the refusals to migrate a version 1 catalogue."""
-    return consistency.inspect(path, then=judge, **kwargs)[0]
+Also = Callable[[sqlite3.Connection, cls.Classification], None]
+
+
+def inspect_upgrade(path: str | os.PathLike[str], *, also: Also | None = None, **kwargs: Any) -> cls.Classification:
+    """`consistency.classify_with_consistency`, with the refusals to migrate a version 1 catalogue.
+
+    `also` reads the same private copy of a catalogue that passed all of them, and refuses by raising.
+    """
+
+    def then(conn: sqlite3.Connection, first: cls.Classification) -> cls.Classification:
+        judged = judge(conn, first)
+        if also is not None and judged.ok:
+            also(conn, judged)
+        return judged
+
+    return consistency.inspect(path, then=then, **kwargs)[0]
 
 
 def check_migrated(conn: sqlite3.Connection) -> None:

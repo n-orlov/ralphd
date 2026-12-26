@@ -34,8 +34,9 @@ from ralphd.dist.store import schema2
 PREFIX = schema2.TOKEN_PREFIXES[0]
 ID_BYTES = 16
 SECRET_BYTES = 32
+# the catalogue's id is 32 hexadecimal characters; a version 1 catalogue's may hold capitals
 _SHAPE = re.compile(
-    rf"{PREFIX}([0-9a-f]{{32}})_([0-9a-f]{{{2 * ID_BYTES}}})_([0-9a-f]{{{2 * SECRET_BYTES}}})\Z"
+    rf"{PREFIX}([0-9a-fA-F]{{32}})_([0-9a-f]{{{2 * ID_BYTES}}})_([0-9a-f]{{{2 * SECRET_BYTES}}})\Z"
 )
 _DAY = 24 * 60 * 60
 CREATE, REVOKE = "token_create", "token_revoke"
@@ -76,12 +77,18 @@ def sha256(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def named(presented: str) -> tuple[str, str] | None:
+    """The controller id and the token id that `presented` names; ``None`` when it has no token's shape."""
+    shaped = _SHAPE.match(presented)
+    return None if shaped is None else (shaped[1], shaped[2])
+
+
 def match(view: View, presented: str) -> Stored | None:
     """The token that `presented` is, by its id and its digest; ``None`` when it is none of ours."""
-    shaped = _SHAPE.match(presented)
-    if shaped is None:
+    found = named(presented)
+    if found is None:
         return None
-    controller_id, token_id = shaped[1], shaped[2]
+    controller_id, token_id = found
     row = view.one(
         "SELECT token_sha256, name, role, actions, expires_at, revoked_at FROM api_tokens WHERE token_id = ?",
         (token_id,),

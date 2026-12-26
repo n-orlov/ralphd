@@ -538,7 +538,9 @@ CALLS: dict[str, str] = {
     # -- the controller: a worker's connection, its hello --
     "controller.start.main": "&serve_forever _start",
     "controller.start._start": "check_actions check_worker_listener check_directories open_catalogue .serve"
-    " controller.refusals.Refusals.write_counts",
+    " controller.first_admin.start_step controller.refusals.Refusals.write_counts",
+    "controller.first_admin.start_step": "&start_step.record controller.ledger.Ledger.transition !no_token_per_restart",
+    "controller.first_admin.start_step.record": "controller.tokens.row_of controller.audit.acceptance_rows",
     "controller.start.check_actions": "controller.policy.unlisted !unlisted_route_refused",
     "controller.start.check_worker_listener": "!offloopback_needs_node_key",
     "controller.start.check_directories": "protocol.private.problem",
@@ -716,7 +718,8 @@ CALLS: dict[str, str] = {
     "controller.start.open_catalogue": "store.upgrading.inspect_upgrade &store.upgrading.check_migrated"
     " store.catalogue.migrate",
     "store.upgrading.check_migrated": "store.consistency.check_consistency",
-    "store.upgrading.inspect_upgrade": "&judge store.consistency.inspect",
+    "store.upgrading.inspect_upgrade": "&inspect_upgrade.then store.consistency.inspect",
+    "store.upgrading.inspect_upgrade.then": "judge",
     "store.upgrading.judge": "!upgrade_needs_drain",
     # -- the protocol's own decisions --
     "protocol.equality.same_assignment": "_same",
@@ -845,7 +848,7 @@ ENTRIES: dict[str, str] = {
         "judged_in_one_step ledger_atomic "
         "link_order live_vs_completion_pending live_vs_never_started lock_read_by_holder manifest_digest_check "
         "manifest_self_consistent missing_check_own_only missing_record_after_tuple missing_record_holds "
-        "node_names_are_bounded nothing_above_final observation_beside_any_record offloopback_needs_node_key other_root_is_copy "
+        "no_token_per_restart node_names_are_bounded nothing_above_final observation_beside_any_record offloopback_needs_node_key other_root_is_copy "
         "owned_by_reporter owner_check private_directories "
         "readopt_pending_live record_equality refused_dials_are_bounded request_bound_once resend_only_if_assignable resume_needs_verdict retry_same_principal send_revalidates "
         "seq_gap_is_contradiction settled_orphan_record_missing stop_admission stop_records_every_cause stop_terminal "
@@ -948,6 +951,7 @@ HANDED: dict[str, str] = {
     "controller.assignments._assign": "controller.assignments.dispatch",
     "controller.classification.receive.decide": "controller.classification.receive",
     "controller.delivery.record_disconnect.decide": "controller.delivery.record_disconnect",
+    "controller.first_admin.start_step.record": "controller.first_admin.start_step",
     "controller.manifest_transition.apply_hello.decide": "controller.manifest_transition.apply_hello",
     "controller.refusals.Refusals._commit.decide": "controller.refusals.Refusals._commit",
     "controller.start.recover_backups.record": "controller.start.recover_backups",
@@ -979,11 +983,11 @@ CALLERS: dict[str, str] = {
     "controller.audit._row": "acceptance_rows replay_rows refusal_rows backup_started backup_finished",
     "controller.audit.binding_row": "acceptance_rows backup_started",
     "controller.audit.acceptance_rows": "controller.admin_server.Admin._commit.decide controller.commands._bind"
-    " controller.tokens.create.judge controller.tokens.revoke.judge",
+    " controller.tokens.create.judge controller.tokens.revoke.judge controller.first_admin.start_step.record",
     "controller.audit.replay_rows": "controller.admin_server.Admin._commit.decide"
     " controller.admin_server.Admin._backup.begin controller.commands._bind"
     " controller.tokens.create.judge controller.tokens.revoke.judge",
-    "controller.tokens.row_of": "create.judge",
+    "controller.tokens.row_of": "create.judge controller.first_admin.start_step.record",
     "controller.audit.refusal_rows": "controller.writes.commit.decide controller.writes.refused.row"
     " controller.refusals.Refusals._commit.decide",
     "controller.audit.backup_started": "controller.admin_server.Admin._backup.begin",

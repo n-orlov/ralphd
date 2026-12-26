@@ -11,7 +11,7 @@ id to one `Witness` per deterministic scenario:
 
 A `category` is what a kill of the guard shows: an invariant ``J1`` to ``J8``, ``drain`` for the
 drain contract, ``audit`` for a write without its audit row or under one that names another
-action, or ``refusal``, whose `codes` are the refusals the guard gives (``codec`` is the
+action, ``mint`` for a start that makes a credential it must not, or ``refusal``, whose `codes` are the refusals the guard gives (``codec`` is the
 classification of a frame the codec refuses).
 
 The guards of the authenticated controller (ids of the v1.0-b1 contract) are an inventory of their
@@ -27,7 +27,8 @@ from typing import NamedTuple
 REFUSAL = "refusal"
 DRAIN = "drain"
 AUDIT = "audit"  # a write took effect without its audit row, or under another action's (PRD B.1, B.7)
-CATEGORIES: tuple[str, ...] = ("J1", "J2", "J3", "J4", "J5", "J6", "J7", "J8", DRAIN, REFUSAL, AUDIT)
+MINT = "mint"  # a start made a credential that it must not (PRD B.6)
+CATEGORIES: tuple[str, ...] = ("J1", "J2", "J3", "J4", "J5", "J6", "J7", "J8", DRAIN, REFUSAL, AUDIT, MINT)
 
 
 class Witness(NamedTuple):
@@ -256,6 +257,7 @@ GUARDS: dict[str, tuple[Witness, ...]] = {
             codes=("unlisted_route",)
         ),
     ),
+    "no_token_per_restart": (_row("writes", "no_token_per_restart", "a_restart_after_the_mark", MINT),),
     "judged_in_one_step": (_row("writes", "judged_in_one_step", "a_stop_before_the_write", "J7"),),
     "refused_dials_are_bounded": (
         _row("writes", "refused_dials_are_bounded", "a_name_again_and_one_name_too_many", REFUSAL)._replace(

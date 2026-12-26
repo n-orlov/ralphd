@@ -42,6 +42,8 @@ class Principal:
 
 
 LOCAL = Principal("local", "local", "admin")
+# the start step that mints the first admin's token (B.6)
+BOOTSTRAP = Principal("bootstrap", "bootstrap", "admin")
 
 
 @dataclass(frozen=True)

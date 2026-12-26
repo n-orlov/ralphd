@@ -15,7 +15,7 @@ from ralphd.testing.distfake import needs
 needs.require_websockets()
 
 from ralphd.dist import admin
-from ralphd.dist.controller import admin_server, audit, delivery, links, policy, start, tokens
+from ralphd.dist.controller import admin_server, audit, delivery, first_admin, links, policy, start, tokens
 from ralphd.dist.controller.controller import NodeLink
 from ralphd.dist.controller.ledger import Decision, Write
 from ralphd.dist.protocol import codec
@@ -69,6 +69,18 @@ def test_guard_retry_same_principal(reuse, served):
             reason = refusal.reason
     assert reason == "command_id_reused", (
         "refusal: another principal's reuse of a bound id was not refused command_id_reused"
+    )
+
+
+@pytest.mark.parametrize("state", ["a_restart_after_the_mark"])
+def test_guard_no_token_per_restart(state, served):
+    path = served.directory / "first-admin"
+    first_admin.start_step(served.controller, served.ledger, str(path))
+    path.unlink()  # its operator took it away, the ordinary end of the file
+    with nominated.transition():
+        first_admin.start_step(served.controller, served.ledger, str(path))
+    assert (path.exists(), len(served.rows("SELECT token_id FROM api_tokens"))) == (False, 1), (
+        "mint: a start after the first-admin mark made another token"
     )
 
 

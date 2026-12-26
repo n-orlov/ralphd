@@ -2,7 +2,7 @@
 
 `RecordingFilesystem` records the order of durable writes (PRD E.5). Every step still happens on the
 real filesystem; `ops` lists each one that returned, in order, with the path it acted on (a rename
-also carries its target).
+or link also carries its target).
 
 `StandInLock` is for a fake engine that runs in the test's process under a stand-in process's pid. It
 makes the stand-in a real holder of the run's lock, as an engine's own process is.
@@ -76,6 +76,10 @@ class RecordingFilesystem(Filesystem):
     def rename(self, source: str, target: str) -> None:
         super().rename(source, target)
         self.ops.append(Op("rename", source, target))
+
+    def link(self, source: str, target: str) -> None:
+        super().link(source, target)
+        self.ops.append(Op("link", source, target))
 
     def fsync_dir(self, directory: str) -> None:
         super().fsync_dir(directory)

@@ -88,6 +88,13 @@ class Filesystem:
     def rename(self, source: str, target: str) -> None:
         os.rename(source, target)
 
+    def link(self, source: str, target: str) -> None:
+        """Give the file at `source` the name `target` too; `FileExistsError` replaces nothing."""
+        os.link(source, target)
+
+    def lstat(self, path: str) -> os.stat_result:
+        return os.lstat(path)
+
     def fsync_dir(self, directory: str) -> None:
         fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         try:

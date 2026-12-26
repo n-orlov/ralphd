@@ -10,6 +10,9 @@ also refuses ``auth`` and ``node_auth`` other than ``none``, since it checks no 
 Both it and ``--init`` refuse a directory of the catalogue or of the admin socket that is not the
 service's user's alone (``ralphd.dist.protocol.private``).
 
+With ``auth: token`` an ordinary start also mints the first admin's token once
+(``ralphd.dist.controller.first_admin``).
+
 Both forms first take the controller lock, a ``flock`` on ``<catalogue>.lock`` that the process keeps
 for its life. ``--init`` then creates the catalogue, and is the only path that ever does. An ordinary
 start classifies a private copy of the catalogue and only then, having passed every row, opens it,
@@ -34,6 +37,7 @@ from typing import Any
 from ralphd.dist.controller import (
     admin_server,
     audit,
+    first_admin,
     links,
     node_keys,  # noqa: F401  (loaded at the start: without the `dist` extra it exits first)
     policy,
@@ -57,7 +61,7 @@ from ralphd.dist.protocol.durable import REAL
 from ralphd.dist.store import catalogue as store
 from ralphd.dist.store import classify as cls
 from ralphd.dist.store.consistency import INCONSISTENT
-from ralphd.dist.store.upgrading import check_migrated, inspect_upgrade
+from ralphd.dist.store import upgrading
 
 EXIT_REFUSED = 1
 EXIT_BAD_CONFIG = 2
@@ -71,6 +75,7 @@ UNLISTED_ROUTE = "unlisted_route"
 # the refusals of this module; the classifier's and the consistency check's are their own
 REFUSAL_REASONS: tuple[str, ...] = (
     CONTROLLER_LOCKED, ALREADY_INITIALISED, WORKER_LISTENER_NEEDS_KEYS, UNLISTED_ROUTE, private.NOT_PRIVATE,
+    first_admin.UNSAFE,
 )
 
 Serve = Callable[[Controller, dict[str, Any], Ledger], Awaitable[None]]
@@ -180,21 +185,22 @@ def init_catalogue(catalogue: str, *, connect: store.Connect = sqlite3.connect) 
     return new_id
 
 
-def open_catalogue(catalogue: str, **seams: Any) -> sqlite3.Connection:
+def open_catalogue(catalogue: str, *, also: upgrading.Also | None = None, **seams: Any) -> sqlite3.Connection:
     """An ordinary start's step under the lock: classify a private copy, then open and migrate.
 
-    `seams` are the classifier's (`connect`, `copier`). A refusal leaves the catalogue, its ``-wal``
+    `seams` are the classifier's (`connect`, `copier`), and `also` judges further the copy it read,
+    refusing by raising. A refusal leaves the catalogue, its ``-wal``
     and its ``-shm`` byte for byte as they were: nothing opens them before every row has passed. A
     migrated catalogue that fails the consistency check is refused before the migration commits, and the
     file stays at its version.
     """
-    verdict = inspect_upgrade(catalogue, **seams)
+    verdict = upgrading.inspect_upgrade(catalogue, also=also, **seams)
     if verdict.reason is not None:
         raise StartRefused(verdict.reason, verdict.detail)
     try:
         conn = store.open_connection(catalogue, connect=seams.get("connect", _connect))
         try:
-            store.migrate(conn, check=check_migrated)
+            store.migrate(conn, check=upgrading.check_migrated)
         except BaseException:
             conn.close()
             raise
@@ -251,7 +257,16 @@ def _start(catalogue: str, config: dict[str, Any], serve: Serve, seams: dict[str
         reason = cls.classify(catalogue).reason or cls.UNREADABLE
         raise StartRefused(reason, f"cannot take the controller lock: {exc}") from None
     with lock:
-        conn = open_catalogue(catalogue, **seams)
+        tokens_on = config["auth"] == "token"
+
+        def first_admin_file(copy: sqlite3.Connection, found: cls.Classification) -> None:
+            assert found.catalogue_id is not None and found.schema_version is not None
+            first_admin.check(copy, found.catalogue_id, found.schema_version, config[first_admin.KEY])
+
+        try:
+            conn = open_catalogue(catalogue, also=first_admin_file if tokens_on else None, **seams)
+        except first_admin.FileUnsafe as exc:
+            raise StartRefused(first_admin.UNSAFE, str(exc)) from None
         try:
             controller = Controller(
                 clock=SystemClock(),
@@ -262,6 +277,11 @@ def _start(catalogue: str, config: dict[str, Any], serve: Serve, seams: dict[str
             )
             ledger = Ledger(conn)
             recover_backups(controller, ledger)
+            if tokens_on:
+                try:
+                    first_admin.start_step(controller, ledger, config[first_admin.KEY])
+                except first_admin.FileUnsafe as exc:
+                    raise StartRefused(first_admin.UNSAFE, str(exc)) from None
             try:
                 asyncio.run(serve(controller, config, ledger))
             finally:
