@@ -3765,6 +3765,14 @@ image:     5adb7924fa1b -> 63644df115a2  (the next `start` builds and runs it)
   position is ambiguous`, a missing file) — exit `1`, and **not one byte** of
   even the hunks that did apply is written. `show` refuses the same way, so the
   check is scriptable with no write path involved.
+- **Every path stays inside the target tree.** A diff in which the path of either
+  header side (`---` or `+++`, after the `a/`/`b/` prefix is stripped) is
+  absolute or has a `..` component is refused as a whole, its other files
+  included: `show` and `apply` exit `1`, the message names the path, and nothing
+  in the target is read or written. `/dev/null` keeps its meaning (the file is
+  created or deleted). As another run's diff it counts as one that does not
+  apply, so it is never a conflict. Links inside the target tree are yours and
+  are followed as before.
 - Re-running `apply --yes` on a diff that already landed is refused as `the
   change is already present in the file` rather than applied twice.
 - **Never mid-flight** (requirement P part 2). An `apply` is refused, exit `1`,
@@ -3840,7 +3848,8 @@ image:     5adb7924fa1b -> 63644df115a2  (the next `start` builds and runs it)
   — including both refusal conditions and any `--only` selection — can be
   inspected programmatically before an operator decides.
 - Exit codes: `0` shown or applied · `1` no `suggestions.diff` in that run, an
-  unreadable diff (the message names the offending line), a diff that does not
+  unreadable diff (the message names the offending line), a diff naming an
+  absolute or `..` path (the message names the path), a diff that does not
   apply, a live run tied to the target tree, or an unresolved conflict with
   another run's diff · `2` `apply` without `--yes`, a `--target` that is not a
   directory, a `--only` path the diff does not touch, or no checkout to default

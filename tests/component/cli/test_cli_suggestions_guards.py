@@ -410,6 +410,75 @@ def test_three_runs_proposing_the_same_file_are_all_named(tmp_path, tree):
     assert "run b" in r.stderr and "run c" in r.stderr
 
 
+# ------------------------------------------------- a path that leads out (B.1)
+def _leading_out(tmp_path: Path, kind: str) -> tuple[Path, str]:
+    """A file beside the tree, and its spelling in a diff header."""
+    outside = tmp_path / "outside.md"
+    outside.write_text("one\n")
+    return outside, str(outside) if kind == "absolute" else "../outside.md"
+
+
+def _edit(named: str) -> str:
+    return f"--- {named}\n+++ {named}\n@@ -1 +1 @@\n-one\n+two\n"
+
+
+@pytest.fixture()
+def touched(monkeypatch) -> list[Path]:
+    """Every path this process asks about, reads or writes through `Path`."""
+    seen: list[Path] = []
+
+    def record(name: str) -> None:
+        real = getattr(Path, name)
+
+        def spy(self, *a, **kw):
+            seen.append(self.resolve())
+            return real(self, *a, **kw)
+        monkeypatch.setattr(Path, name, spy)
+
+    for name in ("is_file", "read_text", "read_bytes", "write_text",
+                 "write_bytes", "unlink", "mkdir"):
+        record(name)
+    return seen
+
+
+@pytest.mark.parametrize("action", [("show",), ("apply", "--yes")])
+@pytest.mark.parametrize("kind", ["absolute", "dot-dot"])
+def test_a_diff_with_a_path_that_leads_out_is_refused_as_a_whole(
+        tmp_path, tree, touched, kind, action):
+    reg = _registry(tmp_path)
+    outside, named = _leading_out(tmp_path, kind)
+    # The first file of the diff is fine on its own; it is not written either.
+    _run(reg, "mine", diff=CLEAN_DIFF + _edit(named))
+    touched.clear()
+    r = _ctl(reg, "suggestions", "mine", *action, "--target", str(tree))
+    seen = set(touched)
+    assert r.returncode == 1, r.stdout
+    assert f"{named}: " in r.stderr
+    assert outside.resolve() not in seen
+    assert (tree / "src/ralphd/prompts/worker.md").resolve() not in seen
+    assert outside.read_text() == "one\n"
+    assert _unchanged(tree)
+
+
+@pytest.mark.parametrize("kind", ["absolute", "dot-dot"])
+def test_a_sibling_diff_with_a_path_that_leads_out_does_not_apply(
+        tmp_path, tree, touched, kind):
+    """Its other file would still apply, and shares a path with this run's diff:
+    refused as a whole, it is no conflict."""
+    reg = _registry(tmp_path)
+    outside, named = _leading_out(tmp_path, kind)
+    _run(reg, "mine", diff=CLEAN_DIFF)
+    _run(reg, "theirs", diff=OTHER_DIFF + _edit(named))
+    touched.clear()
+    r = _ctl(reg, "suggestions", "mine", "apply", "--yes", "--target", str(tree))
+    seen = set(touched)
+    assert r.returncode == 0, r.stderr
+    assert cli_main.SUGGESTIONS_CONFLICT_HEADER not in r.stdout
+    assert outside.resolve() not in seen
+    assert outside.read_text() == "one\n"
+    assert not _unchanged(tree)
+
+
 # ----------------------------------------------------------- the --json surface
 def test_json_carries_both_conditions_before_any_write(tmp_path, tree):
     reg = _registry(tmp_path)
