@@ -12,6 +12,7 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
+from ralphd.testing.distfake import children as fake
 from tests.component.distributed.test_dist_abort_processes import (
     AFTER_ANSWER,
     AFTER_BINDING,
@@ -200,7 +201,13 @@ async def test_the_controller_killed_with_a_pending_record_resends_no_launch(poi
         if point != AFTER_ANSWER:
             await one.has_effect("not_acted")
             assert [record["state"] for record in one.records() if record["run"] == FAULTED] == ["pending"]
-            await one.open_gate()
+            # the other run's engine waits at the same gate, and one opening lets only those already
+            # there go on: open it until the faulted one is through
+            gate = one.directory / fake.GATE_FIFO
+            await wait_for_event_async(
+                lambda: one.oracle(FAULTED, "event") or (fake.open_fifo(gate, b"go") and None),
+                what=f"{FAULTED}'s engine past the gate",
+            )
             await one.at_hold(FAULTED)
             await one.finish(FAULTED)
             assert await one.answers("c-1") == ["already_exited"]
