@@ -16,6 +16,15 @@ The script is one JSON object:
   barrier.
 * ``outcome`` (optional): what its exit record says, ``succeeded`` by default.
 
+These shape the history of an engine that writes one (`ralphd.testing.distfake.history`), all optional:
+
+* ``iterations``: how many it writes, 1 by default;
+* ``log_bytes``: the size of each iteration's log, one line per event without it;
+* ``line_bytes``: with ``log_bytes``, the length of its lines, or a list of lengths taken in turn;
+* ``artifacts``: names under ``artifacts/`` and their sizes;
+* ``documents``: state documents and their sizes;
+* ``seed``: what the bytes of those are drawn from, 0 by default.
+
 Commands come from its epoch's inbox in the run dir (`engine_records.send_command`), whether it runs in
 process or as a child. It takes them until its exit record, waiting ones before its next event and
 before its exit, and replies to each. ``release`` ends the hold. ``note`` adds one to the run dir's
@@ -32,7 +41,7 @@ It takes inbox entries in version 2's form, which hold the binding's principal
 ``amend`` from such entries, each once; the oracle line of any command from one holds its arguments and
 principal. An a1 entry is taken as before, those kinds unknown.
 
-With ``history=True`` it writes its run's history as well (`ralphd.testing.distfake.history`), which a
+With ``history=True`` it writes its run's history as well, which a
 launch argument says for every assignment the worker first recorded in this version.
 
 The response barrier stands between a ``note``'s effect and its reply. The command's line is durable
@@ -71,7 +80,7 @@ from ralphd.dist.protocol.durable import (
     read_record,
     write_record,
 )
-from ralphd.testing.distfake.history import History
+from ralphd.testing.distfake.history import DOCUMENTS, LINE_BYTES, History, Shape
 
 ORACLE_FILE = "oracle.jsonl"
 BARRIER_DIR = "barrier"
@@ -103,6 +112,53 @@ class Script(NamedTuple):
     hold_timeout: int | None = None
     note_barrier: bool = False
     outcome: str = "succeeded"
+    iterations: int = 1
+    log_bytes: int | None = None
+    line_bytes: int | list[int] | None = None
+    artifacts: dict[str, int] | None = None
+    documents: dict[str, int] | None = None
+    seed: int = 0
+
+    def shape(self) -> Shape:
+        lines = self.line_bytes or LINE_BYTES
+        return Shape(
+            self.events, self.iterations, self.log_bytes,
+            (lines,) if isinstance(lines, int) else tuple(lines),
+            self.artifacts, self.documents, self.seed,
+        )
+
+
+def _is_artifact_name(name: str) -> bool:
+    # no part is empty, hidden, ``.`` or ``..``
+    return "\0" not in name and all(part and not part.startswith(".") for part in name.split("/"))
+
+
+def _check_shape(value: dict[str, Any]) -> None:
+    for name in ("iterations", "seed", "log_bytes"):
+        if name in value:
+            (codec.POS if name == "iterations" else codec.UINT).check(value[name])
+    if "line_bytes" in value:
+        lines = value["line_bytes"]
+        if "log_bytes" not in value:
+            raise ScriptError("line_bytes needs log_bytes")
+        if lines == []:
+            raise ScriptError("line_bytes is a length or a list of lengths")
+        for length in lines if isinstance(lines, list) else [lines]:
+            codec.POS.check(length)
+    for name in ("artifacts", "documents"):
+        if name not in value:
+            continue
+        if not isinstance(value[name], dict):
+            raise ScriptError(f"{name} maps names to sizes")
+        for size in value[name].values():
+            codec.UINT.check(size)
+    names = value.get("artifacts", {})
+    if not all(_is_artifact_name(name) for name in names):
+        raise ScriptError("an artifact's name is a relative path with no hidden part")
+    if any(name.startswith(f"{other}/") for name in names for other in names):
+        raise ScriptError("an artifact is not a directory of another")
+    if set(value.get("documents", {})) - set(DOCUMENTS):
+        raise ScriptError(f"a document is one of {', '.join(DOCUMENTS)}")
 
 
 def parse_script(payload: str) -> Script:
@@ -120,6 +176,7 @@ def parse_script(payload: str) -> Script:
                 codec.UINT.check(value[name])
         if not isinstance(value.get("note_barrier", False), bool):
             raise ScriptError("note_barrier is true or false")
+        _check_shape(value)
     except codec.CodecError as exc:
         raise ScriptError(str(exc)) from None
     script = Script(**value)
@@ -244,7 +301,9 @@ class FakeEngine:
         self.clock = clock
         self.fs = fs
         self.history = (
-            History(self.run_dir, assignment=assignment, epoch=epoch, clock=clock, fs=fs) if history else None
+            History(self.run_dir, assignment=assignment, epoch=epoch, clock=clock, fs=fs, shape=self.script.shape())
+            if history
+            else None
         )
         self.pid = os.getpid() if pid is None else pid
         self.start_time = engine_records.proc_start_time(self.pid) if start_time is None else start_time

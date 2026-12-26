@@ -709,6 +709,27 @@ reply included, until the scenario releases it through a file in the run dir. It
 time in process or as a child process, and keeps a separate append-only record for test oracles: each
 event per epoch, each command it applied with its id, and its start, lock, exit and kill times.
 
+An engine that records its run's history writes it beside those records, in 0.x's run-directory layout:
+
+| path | content |
+|---|---|
+| `status.json` | the run's state, latest iteration and epoch |
+| `tasks.json` | its one task |
+| `notes.md`, `review-findings.md`, `composite-prd.md`, `debt.md` | the state documents |
+| `iterations/NNNN/output.jsonl` | the iteration's log |
+| `iterations/NNNN/meta.json` | the iteration's number, epoch, assignment, start and end times and recorded usage |
+| `artifacts/` | the run's artifacts |
+
+The script may also say how many iterations the engine writes (`iterations`), the size of each one's log
+(`log_bytes`) and the length or lengths of its lines (`line_bytes`), the artifacts (`artifacts`) and
+state documents (`documents`) by name and size, and a `seed`. The bytes of sized logs, artifacts and
+documents depend only on the script, the seed and the iteration's number. Without these fields there is
+one iteration with one log line per event, the artifact `summary.txt` and the document `notes.md`. The
+events are shared out over the iterations in order, and a sized log grows as its iteration's events are
+emitted. An engine's iterations are numbered on from the highest already there, so numbers only grow
+across resumes, and a finished iteration's files are not written again. Every log is durable before the
+exit record.
+
 ### The observation tap and the oracles
 
 The test support's `ralphd.testing.distfake.tap` is an append-only record the composition's seams write:

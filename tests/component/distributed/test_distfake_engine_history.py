@@ -14,7 +14,7 @@ import sys
 
 import pytest
 
-from ralphd.dist.protocol import command_records, engine_records
+from ralphd.dist.protocol import command_records, engine_records, seam
 from ralphd.dist.protocol.clock import SystemClock
 from ralphd.dist.protocol.durable import Filesystem, is_temporary
 from ralphd.testing.distfake import history
@@ -191,7 +191,7 @@ def _trace(tmp_path, name, **kwargs):
     return run_dir, fs.trace
 
 
-_HISTORY = ("iterations", "artifacts", "status.json", "tasks.json", "notes.md")
+_HISTORY = ("iterations", "artifacts", "status.json", "tasks.json", *history.DOCUMENTS)
 
 
 def _of_history(step):
@@ -204,6 +204,25 @@ def test_history_is_off_unless_asked_for_and_adds_only_its_own_operations(tmp_pa
     assert not [step for step in plain if _of_history(step)]
     _, written = _trace(tmp_path, "written", history=True)
     # what history adds: its own files', and the sync of the run dir that holds their names
+    added = list(written)
+    for step in plain:
+        added.remove(step)
+    assert added and all(_of_history(step) or step == ("fsync_dir", ".") for step in added), added
+    kept = iter(written)
+    assert all(step in kept for step in plain), "a1's operations keep their order"
+
+
+SHAPED = json.dumps({
+    "events": 2, "iterations": 2, "log_bytes": 100, "artifacts": {"a/b": 10},
+    "documents": {name: 10 for name in history.DOCUMENTS},
+})
+
+
+def test_without_the_guard_a_shaped_history_still_adds_only_its_own_operations(tmp_path):
+    with seam.disabled("source_before_identity"):
+        _, plain = _trace(tmp_path, "plain", script=SHAPED)
+        _, written = _trace(tmp_path, "written", script=SHAPED, history=True)
+    assert not [step for step in plain if _of_history(step)]
     added = list(written)
     for step in plain:
         added.remove(step)
