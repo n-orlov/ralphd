@@ -157,6 +157,7 @@ from ..log_merge import (
     merged_lines,
 )
 from . import llm_profiles
+from .endpoint import no_endpoint_message, open_engine, run_endpoint
 from .versions import compare_versions
 from .log_render import new_render_state, render_tail_lines, render_to_lines
 
@@ -304,15 +305,10 @@ def _read_json(path: Path, default=None):
         return default
 
 
-def host_meta(reg: Path, run_id: str) -> dict:
-    return _read_json(reg / "runs" / run_id / "host.json", {}) or {}
-
-
 # Task 003 (requirement A, #201): the same host-only, never-mounted-into-
 # any-container path `cli.main.control_creds_dir` builds -- kept as a small
-# duplicate rather than an import from `cli.main` (which this module never
-# imports from, mirroring `host_meta`'s own pre-existing duplication of the
-# host-side path convention) so the hub's control sends (#155's flow) read
+# duplicate rather than an import from `cli.main` (which this module does not
+# import at load time) so the hub's control sends (#155's flow) read
 # `.api-token`/`.control-token` from the same place `ralphctl` itself does.
 def _control_creds_dir(reg: Path, run_id: str) -> Path:
     return reg / "control" / run_id
@@ -321,8 +317,8 @@ def _control_creds_dir(reg: Path, run_id: str) -> Path:
 def _api_reachable(reg: Path, run_id: str, timeout: float = API_PROBE_TIMEOUT_S) -> bool:
     """Task 024 (#8): does the run's container API accept a connection?
 
-    A bare TCP connect (no HTTP request, no auth) to the port `host.json`
-    records -- the cheapest possible "is the engine still there" question,
+    A bare TCP connect (no HTTP request, no auth) to the address of the host's
+    endpoint record -- the cheapest possible "is the engine still there" question,
     which is all the run list needs in order to tell a healthy running run
     from one whose container died without recording a terminal state.
 
@@ -331,16 +327,11 @@ def _api_reachable(reg: Path, run_id: str, timeout: float = API_PROBE_TIMEOUT_S)
     tests/test_cli_ui.py), and "the API answers" is exactly the fact the
     run-detail proxy already reports as `live`.
     """
-    api_url = host_meta(reg, run_id).get("apiUrl")
-    if not api_url:
+    endpoint, _ = run_endpoint(reg, run_id)
+    if endpoint is None:
         return False
-    parts = urlsplit(api_url)
-    host = parts.hostname
-    if not host:
-        return False
-    port = parts.port or (443 if parts.scheme == "https" else 80)
     try:
-        with socket.create_connection((host, port), timeout=timeout):
+        with socket.create_connection((endpoint.bind, endpoint.port), timeout=timeout):
             return True
     except OSError:
         return False
@@ -525,17 +516,15 @@ def add_correlation_header(req: urllib.request.Request) -> None:
         req.add_header(CORRELATION_HEADER, value)
 
 
-def _proxy_json(reg: Path, run_id: str, method: str, path: str,
-                 body: bytes | None = None, timeout: float = 5.0):
-    """Forward a request to the run's live container API, expecting a JSON
-    response. Returns (ok, status_code, obj). Never raises -- a dead/gone
-    run degrades to (False, 0, None) so callers can fall back to on-disk
-    state instead of the hub crashing."""
-    meta = host_meta(reg, run_id)
-    api_url = meta.get("apiUrl")
-    if not api_url:
-        return False, 0, None
-    req = urllib.request.Request(api_url + path, method=method, data=body)
+def _engine_request(reg: Path, run_id: str, method: str, path: str,
+                    body: bytes | None = None) -> urllib.request.Request | None:
+    """A request to the run's live API at the address of the host's endpoint
+    record (`SPEC.md` §3.2), with the run's tokens; None for a run without a
+    record, and then no token is read."""
+    endpoint, _ = run_endpoint(reg, run_id)
+    if endpoint is None:
+        return None
+    req = urllib.request.Request(endpoint.url + path, method=method, data=body)
     add_correlation_header(req)
     token_file = _control_creds_dir(reg, run_id) / ".api-token"
     if token_file.exists():
@@ -556,8 +545,21 @@ def _proxy_json(reg: Path, run_id: str, method: str, path: str,
                           control_file.read_text().strip())
     if body is not None:
         req.add_header("Content-Type", "application/json")
+    return req
+
+
+def _proxy_json(reg: Path, run_id: str, method: str, path: str,
+                 body: bytes | None = None, timeout: float = 5.0):
+    """Forward a request to the run's live container API, expecting a JSON
+    response. Returns (ok, status_code, obj). Never raises -- a dead/gone
+    run, or one without an endpoint record, degrades to (False, 0, None) so
+    callers can fall back to on-disk state instead of the hub crashing. No
+    redirect is followed."""
+    req = _engine_request(reg, run_id, method, path, body)
+    if req is None:
+        return False, 0, None
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with open_engine(req, timeout) as resp:
             data = resp.read()
             return True, resp.status, (json.loads(data) if data else {})
     except urllib.error.HTTPError as e:
@@ -570,41 +572,37 @@ def _proxy_json(reg: Path, run_id: str, method: str, path: str,
         return False, 0, None
 
 
+def _unanswered(reg: Path, run_id: str, code: int, message: str) -> str:
+    """The error of a route whose request the engine did not take: `message`,
+    and for a run without an endpoint record why no engine was asked."""
+    if code:
+        return message
+    _, reason = run_endpoint(reg, run_id)
+    return message if reason is None else f"{message} ({no_endpoint_message(run_id, reason)})"
+
+
 def _proxy_text(reg: Path, run_id: str, path: str, timeout: float = 5.0):
     """Same as `_proxy_json` but for the (text/plain NDJSON) `/logs`
     endpoint. Returns (ok, text)."""
-    req = _get_request(reg, run_id, path)
+    req = _engine_request(reg, run_id, "GET", path)
     if req is None:
         return False, ""
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with open_engine(req, timeout) as resp:
             return True, resp.read().decode(errors="replace")
     except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError):
         return False, ""
 
 
-def _get_request(reg: Path, run_id: str, path: str) -> urllib.request.Request | None:
-    """A `GET` of the run's live API, or None for a run with no recorded one."""
-    api_url = host_meta(reg, run_id).get("apiUrl")
-    if not api_url:
-        return None
-    req = urllib.request.Request(api_url + path, method="GET")
-    add_correlation_header(req)
-    token_file = _control_creds_dir(reg, run_id) / ".api-token"
-    if token_file.exists():
-        req.add_header("Authorization", f"Bearer {token_file.read_text().strip()}")
-    return req
-
-
 def _other_run_on_port(reg: Path, run_id: str, timeout: float = 5.0) -> bool:
-    """F.5: whether the engine on the run's recorded port names another run,
+    """F.5: whether the engine at the run's recorded address names another run,
     asked after a read was answered. A probe, not a view: nothing of its
     answer is served. A `/status` that fails says nothing."""
-    req = _get_request(reg, run_id, "/status")
+    req = _engine_request(reg, run_id, "GET", "/status")
     if req is None:
         return False
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with open_engine(req, timeout) as resp:
             status = json.loads(resp.read())
     except (OSError, ValueError, http.client.HTTPException):
         return False
@@ -2631,7 +2629,7 @@ def run_detail(reg: Path, run_id: str) -> dict | None:
     # decide from this SAME on-disk read, never from a live proxied answer
     # (which task 004's cache below shapes separately, into `shaped_status`).
     ok_s, _, live_status = _proxy_json(reg, run_id, "GET", "/status")
-    # F.5: another run's engine on the recorded port is not this run's.
+    # F.5: another run's engine at the recorded address is not this run's.
     other_run = ok_s and names_another_run(live_status, run_id)
     if other_run:
         ok_s, live_status = False, None
@@ -3333,7 +3331,9 @@ class Handler(BaseHTTPRequestHandler):
                                                   body=json.dumps(payload).encode())
                     if not ok and not code:
                         self._send_json(
-                            {"error": "run's API unreachable -- cannot interrupt now"}, 503)
+                            {"error": _unanswered(reg, run_id, code,
+                                                  "run's API unreachable -- cannot interrupt now")},
+                            503)
                         return
                     # The engine ANSWERED -- a 200 or a rejection (409 job
                     # finished, 400 bad body, 401, ...) alike: its status
@@ -3346,7 +3346,8 @@ class Handler(BaseHTTPRequestHandler):
                                                   body=json.dumps(body).encode())
                 if not ok:
                     self._send_json(
-                        {"error": "run's API unreachable or rejected the request",
+                        {"error": _unanswered(reg, run_id, code,
+                                              "run's API unreachable or rejected the request"),
                          "detail": resp}, code or 503)
                     return
                 self._send_json(resp, code)
@@ -3368,7 +3369,8 @@ class Handler(BaseHTTPRequestHandler):
                 ok, code, resp = _proxy_json(reg, run_id, "POST", "/retry", body=b"")
                 if not ok and not code:
                     self._send_json(
-                        {"error": "run's API is unreachable — cannot retry now"}, 503)
+                        {"error": _unanswered(reg, run_id, code,
+                                              "run's API is unreachable — cannot retry now")}, 503)
                     return
                 self._send_json(resp if isinstance(resp, dict) else {"detail": str(resp)},
                                 code)
@@ -3392,7 +3394,8 @@ class Handler(BaseHTTPRequestHandler):
                     f"/tasks/{quote(task_id, safe='')}/undefer", body=b"")
                 if not ok and not code:
                     self._send_json(
-                        {"error": "run's API is unreachable — cannot undefer now"}, 503)
+                        {"error": _unanswered(reg, run_id, code,
+                                              "run's API is unreachable — cannot undefer now")}, 503)
                     return
                 if code == 404 and _is_missing_route_body(resp):
                     # The engine has no such ROUTE (its framework's bare
@@ -3432,7 +3435,8 @@ class Handler(BaseHTTPRequestHandler):
                 ok, code, resp = _proxy_json(reg, run_id, "POST", "/resume", body=b"")
                 if not ok and not code:
                     self._send_json(
-                        {"error": "run's API is unreachable — cannot unpause"}, 503)
+                        {"error": _unanswered(reg, run_id, code,
+                                              "run's API is unreachable — cannot unpause")}, 503)
                     return
                 self._send_json(resp if isinstance(resp, dict) else {"detail": str(resp)},
                                 code)
@@ -3458,7 +3462,8 @@ class Handler(BaseHTTPRequestHandler):
                                               body=json.dumps(body).encode())
                 if not ok:
                     self._send_json(
-                        {"error": "run's API unreachable or rejected the request",
+                        {"error": _unanswered(reg, run_id, code,
+                                              "run's API unreachable or rejected the request"),
                          "detail": resp}, code or 503)
                     return
                 self._send_json(resp, code)
@@ -3482,7 +3487,8 @@ class Handler(BaseHTTPRequestHandler):
                                               body=json.dumps(body).encode())
                 if not ok:
                     self._send_json(
-                        {"error": "run's API unreachable or rejected the request",
+                        {"error": _unanswered(reg, run_id, code,
+                                              "run's API unreachable or rejected the request"),
                          "detail": resp}, code or 503)
                     return
                 self._send_json(resp, code)

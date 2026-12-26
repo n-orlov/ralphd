@@ -69,6 +69,13 @@ def is_full_id(container: object) -> bool:
     return isinstance(container, str) and _FULL_ID.fullmatch(container) is not None
 
 
+def no_endpoint_message(run_id: str, reason: str) -> str:
+    """What `ralphctl` and the hub say for a run without a usable record, with
+    the way out."""
+    return (f"no API endpoint for run {run_id}: its endpoint record is {reason}; "
+            f"to record the address: ralphctl repair {run_id} --record-address")
+
+
 def write_endpoint(cdir: Path, run_id: str, container: str, bind: str, port: int) -> None:
     """Replace the endpoint record in the config directory `cdir`, atomically.
     `container` is the full id of the run's job container."""

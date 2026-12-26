@@ -599,9 +599,6 @@ def _assert_collapse_state_carries_across_a_cut(
         container_run_root, 3, [line.rstrip("\n") for line in iteration3_lines])
 
     (tmp_path / "runs" / f"live-run-restart-{run_suffix}").mkdir(parents=True)
-    monkeypatch.setattr(ui_server, "host_meta",
-                        lambda reg, run_id: {"apiUrl": "http://stub"})
-
     full_blob = "".join(line for _, line in
                         apply_tail(merge_entries_tail(container_run_root, 10**9), 10**9))
     full2 = render_to_lines(full_blob, tty=False, state=new_render_state())

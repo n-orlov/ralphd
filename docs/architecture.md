@@ -4324,7 +4324,13 @@ saying which side answered), while the rest — the run list, one iteration, the
 state documents, the artifacts, the fault explanation and the cost breakdown —
 are on-disk by design (the files they read are the engine's own atomic writes,
 so there is nothing better a live container could say; the run list only ever
-*probes* liveness, with a loopback TCP connect, never an HTTP round trip).
+*probes* liveness, with a TCP connect, never an HTTP round trip).
+The address of a run's container API, for the proxies and for the probe, comes
+from the host's endpoint record `configs/<run-id>/endpoint.json`, read by the
+same function `ralphctl` uses (`SPEC.md` §3.2), and not from the `apiUrl` of the
+run's `host.json`. The hub follows no redirect, and for a run without a usable
+record it sends no request and reads no token: its reads answer as for an
+unreachable API, and the routes that pass a request on to the engine say why.
 Before a live answer is used, the `runId` of the container's `GET /status` is
 compared with the run asked for, so that another run's engine on a dead run's
 recorded port counts as no answer (`SPEC.md`).

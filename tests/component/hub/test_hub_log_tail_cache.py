@@ -80,7 +80,7 @@ def _get(base: str, path: str, headers: dict | None = None):
 
 def _write_dead_run_iteration(run_root: Path, n: int, lines: list[str]) -> None:
     """A finished iteration's `meta.json` + `output.jsonl`, written directly
-    to disk -- no `host.json`, so `ui_server._proxy_text` finds no `apiUrl`
+    to disk -- no endpoint record, so `ui_server._proxy_text` has no address
     and the route falls back to the on-disk merge with no network attempt
     at all (the same "dead run" shape
     `tests/test_log_render_bounded_tail.py::_write_dead_run_iteration`

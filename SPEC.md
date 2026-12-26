@@ -9179,6 +9179,17 @@ and falls back to disk when that does not answer. No state is written, there is
 no database, and a dead run never produces an error — only stale-but-valid data
 marked as such.
 
+The hub takes the address of a run's container API from the run's endpoint
+record (§3.2), through the same reader as `ralphctl`, and not from the `apiUrl`
+of `host.json`; it follows no redirect, so a `3xx` answer is an error answer.
+The run list's probe takes its address from the record too and sends no token.
+For a run without a usable record the hub sends no request and reads no token:
+a reading route answers as for an unreachable API, from disk where it has
+something to read there, and a route that passes a request on to the engine
+(`steer`, `retry`, `undefer`, `unpause`, `rule`, `answer`) gives its answer for
+an unreachable API, with the reason and `ralphctl repair <run-id>
+--record-address` in the message.
+
 **`GET /api/runs/<id>` carries an `ETag` (task 003, requirement A.1).** The
 server derives it from the run's own on-disk timestamps — the max `mtime`
 across `status.json`, `tasks.json`, `events.jsonl` and the newest iteration's
@@ -9276,8 +9287,8 @@ hardened `tasks.json` read per row (§5.3, `persist=False`: a viewer writes
 nothing into somebody else's run dir), so listing stays cheap however many dead
 runs the registry holds and **makes no live API call at all** while rendering.
 Only rows that *could* be zombies — recorded state non-terminal — are probed,
-concurrently, with a bare loopback TCP connect on a 0.3s timeout and a thread
-pool capped at 8; no `docker` CLI is involved, deliberately, since the hub has to
+concurrently, with a bare TCP connect to the address of the run's endpoint
+record (§3.2) on a 0.3s timeout and a thread pool capped at 8; no `docker` CLI is involved, deliberately, since the hub has to
 work where the docker socket is not. A terminal run is unreachable by design and
 always reports `containerGone: false`.
 

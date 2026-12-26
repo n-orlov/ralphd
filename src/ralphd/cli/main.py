@@ -212,6 +212,7 @@ from .endpoint import (
     ENDPOINT_FILE,
     Endpoint,
     is_full_id,
+    no_endpoint_message,
     open_engine,
     run_endpoint,
     usable_address,
@@ -736,9 +737,7 @@ class _NoEndpoint(Exception):
     is read."""
 
     def __init__(self, run_id: str, reason: str) -> None:
-        super().__init__(
-            f"no API endpoint for run {run_id}: its endpoint record is {reason}; "
-            f"to record the address: ralphctl repair {run_id} --record-address")
+        super().__init__(no_endpoint_message(run_id, reason))
 
 
 class _NoEndpointExit(SystemExit):

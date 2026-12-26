@@ -120,6 +120,13 @@ read, and each command does what its kind does:
 [`ralphctl repair <run-id> --record-address`](#record-address) writes the record
 of a running job.
 
+[`ralphctl ui`](#ralphctl-ui---port-n---bind-addr) takes the address from the
+same record and follows no redirect either. For a run without a usable record it
+sends no request and reads no token: its reads answer as for an unreachable API,
+and a route that passes a request on to the engine (`steer`, `retry`, `undefer`,
+`unpause`, `rule`, `answer`) gives its answer for an unreachable API, with the
+reason and the `repair` command in the message.
+
 ## Installations and the label prefix
 
 Two settings make an installation:
@@ -5326,9 +5333,10 @@ JSON endpoints served under `/api/`:
   `runs/*/status.json` (no
   live proxy calls, so listing stays cheap regardless of how many runs are
   dead). `containerGone` (task 024) is `true` only for a run whose recorded
-  state is non-terminal (`starting`/`running`) while its API port does not
+  state is non-terminal (`starting`/`running`) while the address of its
+  [endpoint record](#the-endpoint-record) does not
   accept a connection — i.e. the container died without recording a terminal
-  state. Only those runs are probed, with a concurrent loopback TCP connect
+  state. Only those runs are probed, with a concurrent TCP connect
   (~0.3s worst case for the whole sweep, no docker CLI involved); a terminal
   run is unreachable by design and always reports `false`. Task 008 (issue
   #16) adds `approachDisplay` — the counter rendered as `2/3` by the one shared
@@ -5377,8 +5385,8 @@ JSON endpoints served under `/api/`:
   row is built from the gate, like `approachDisplay`).
 - `GET /api/runs/<id>` — run detail: `{runId, live, containerGone, deletable,
   deleteRefusal, status, tasks, iterations, parkedQuestion}`. On a run with spend caps `status` also carries `spendCaps` (the entries `GET /status` serves, derived from `job.yaml` and `status.json` when no engine answers) and `spendBars` (one `{hat, kind, level, label, cap, spend, percent, notional, text}` per cap, a capped provider's bars carrying `kind: provider`, which the hub draws as one bar each; notional spend is marked); neither key is present on a run with no caps. `status`/`tasks` are proxied live from the run's
-  container API (`GET /status`/`GET /tasks`) when its `apiUrl` (recorded in
-  `host.json`) answers; otherwise falls back to the on-disk
+  container API (`GET /status`/`GET /tasks`) when the address of its [endpoint
+  record](#the-endpoint-record) answers; otherwise falls back to the on-disk
   `status.json`/`tasks.json` snapshot with `live: false` — a dead run never
   produces an error, just stale-but-valid data. `containerGone` is the same
   condition as in the run list, decided here by the real proxy call rather

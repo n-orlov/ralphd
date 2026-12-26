@@ -29,6 +29,7 @@ from pathlib import Path
 
 import pytest
 
+from ralphd.cli import ui_server
 from ralphd.engine.api import create_app
 from ralphd.engine.config import JobConfig
 from ralphd.engine.loop import LoopSupervisor
@@ -159,17 +160,17 @@ def test_an_in_process_hub_waits_for_a_runs_engine_as_long_as_a_test_waits_for_a
     engine = StubEngineApi()
     engine.prd_body = "the PRD"
     bounds: dict[str, float] = {}
-    urlopen = urllib.request.urlopen
+    open_engine = ui_server.open_engine
 
-    def recorded(req, *args, timeout=None, **kw):
-        if isinstance(req, urllib.request.Request) and f":{engine.port}/" in req.full_url:
+    def recorded(req, timeout):
+        if f":{engine.port}/" in req.full_url:
             bounds[f"{req.get_method()} {req.selector}"] = timeout
-        return urlopen(req, *args, timeout=timeout, **kw)
+        return open_engine(req, timeout)
 
     try:
         _write_run_with_api(registry, "run-slow", engine, state="paused")
         server = request.getfixturevalue(hub)(registry)
-        monkeypatch.setattr(urllib.request, "urlopen", recorded)
+        monkeypatch.setattr(ui_server, "open_engine", recorded)
         assert server.post("/api/runs/run-slow/unpause", {}) == (200, {"resumed": True})
         code, _body = server.get("/api/runs/run-slow/prd")
         assert code == 200
