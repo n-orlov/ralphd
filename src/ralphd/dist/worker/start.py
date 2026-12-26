@@ -12,6 +12,11 @@ An installation is one random identity held twice: in the state directory and in
 ``--init`` creates both, and is the only path that ever does. An ordinary start only reads them, and
 refuses before it has created or sent anything.
 
+The state directory and the run root each hold a format mark (``ralphd.dist.protocol.upgrade``). A
+start over a state directory without one, which is a1's, refuses ``upgrade_needs_drain`` while a
+record is neither ``finished`` nor ``never_started``, and else marks it, before anything is
+reconciled.
+
 The state directory holds the identity (``installation.json``), the binding to a catalogue
 (``binding.json``: ``catalogue``, ``null`` until the first welcome, and the highest ``generation``
 seen) and, in `ENTRY_DIRS`, everything the worker records about work: assignment records, the command
@@ -40,7 +45,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from ralphd.dist.lock import try_lock_directory
-from ralphd.dist.protocol import codec, engine_records, seam, transport
+from ralphd.dist.protocol import codec, engine_records, seam, transport, upgrade
 from ralphd.dist.protocol.clock import SystemClock
 from ralphd.dist.protocol.durable import (
     REAL,
@@ -75,7 +80,7 @@ MISSING = "installation_missing"
 MISMATCH = "installation_mismatch"
 INCONSISTENT = "installation_inconsistent"
 LOCKED = "worker_locked"
-REFUSAL_REASONS: tuple[str, ...] = (ALREADY_INITIALISED, MISSING, MISMATCH, INCONSISTENT, LOCKED)
+REFUSAL_REASONS: tuple[str, ...] = (ALREADY_INITIALISED, MISSING, MISMATCH, INCONSISTENT, LOCKED, upgrade.UNDRAINED)
 
 IDENTITY_FILE = "installation.json"
 IDENTITY_FIELDS = engine_records.RUN_ROOT_MARKER_FIELDS  # the marker is the identity, written twice
@@ -166,7 +171,8 @@ def init_installation(state_dir: str, run_root: str, *, fs: Filesystem = REAL) -
     """``--init``: create the state directory and the run-root marker and return their fresh identity.
 
     Either one already there is ``already_initialised`` and nothing is created. Each is created
-    exclusively. A creation cut short leaves what it wrote: a start refuses it
+    exclusively. Both directories get their format marks; a run root a launcher has already kept
+    records in is left for that launcher to check and mark. A creation cut short leaves what it wrote: a start refuses it
     (``installation_missing``) and so does ``--init``.
     """
     state_dir = os.path.normpath(state_dir)
@@ -201,6 +207,9 @@ def init_installation(state_dir: str, run_root: str, *, fs: Filesystem = REAL) -
             fs.unlink(held)
             os.rmdir(state_dir)
         raise StartRefused(ALREADY_INITIALISED, "the run-root marker exists") from None
+    upgrade.write_mark(os.path.join(state_dir, upgrade.STATE_MARK), fs)
+    if not _exists(os.path.join(root, ".launcher")):
+        upgrade.write_mark(os.path.join(root, upgrade.RUN_ROOT_MARK), fs)
     return identity
 
 
@@ -271,13 +280,16 @@ def sole_worker(state_dir: str) -> Iterator[None]:
 async def serve_forever(worker: Worker, config: dict[str, Any], installation: Installation) -> None:
     """Run the checked installation until cancelled (P.14).
 
-    ``installation_inconsistent`` when the command log cannot be listed, and `BadConfig`, before
-    anything is written, when the CA file cannot be loaded.
+    ``installation_inconsistent`` when the command log cannot be listed, ``upgrade_needs_drain`` when
+    the state directory is a1's and not drained, and `BadConfig`, before anything is written, when the
+    CA file cannot be loaded.
     """
     try:
         context = transport.tls_context(config["controller_url"], config["ca_file"])
     except OSError as exc:  # an ssl.SSLError is one
         raise BadConfig(f"ca_file cannot be loaded: {exc}") from None
+    if causes := await worker.store.require_format():
+        raise StartRefused(upgrade.UNDRAINED, upgrade.refusal(causes))
     print(f"worker: installation {installation.identity} checked", flush=True)
     try:
         marked = await worker.store.unfinish_begun()

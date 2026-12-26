@@ -13,6 +13,11 @@ An engine is never the worker's child. The launcher keeps, under its run root:
 
 The run dir of a run is ``<run root>/<run id>``.
 
+The run root holds a format mark (``ralphd.dist.protocol.upgrade``). A run root without one is a1's:
+`open` refuses ``upgrade_needs_drain`` while a recorded state is ``starting``, ``live`` or
+``ambiguous``, changing nothing, and else marks it, before the generation goes up. An effect without
+its end is no cause.
+
 A launcher starts before it answers anything (`open`): the generation goes up by one, its queue of
 requests and children is empty, and it reconciles what the launchers before it left
 [`launcher_start_reconcile`], under its own run root alone [`launcher_scoped`]. A ``starting`` or ``live`` assignment is ``live`` when the process of its
@@ -95,7 +100,7 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any, NamedTuple
 
 from ralphd.dist.lock import LockState, RunLock, process_holds_lock, read_lock, try_lock_file
-from ralphd.dist.protocol import codec, engine_records, launcher_wire, seam
+from ralphd.dist.protocol import codec, engine_records, launcher_wire, seam, upgrade
 from ralphd.dist.protocol.clock import Clock
 from ralphd.dist.protocol.durable import (
     REAL,
@@ -133,6 +138,9 @@ ACTING: tuple[str, ...] = ("begin", "cancelled", "signalled", "uncertain")
 # what a `cancel` or `stop` sends a live engine
 END_SIGNAL = signal.SIGTERM
 
+# the states that keep an a1 run root from being upgraded
+_UNDRAINED: tuple[str, ...] = ("starting", "live", "ambiguous")
+
 # the states that say no engine of the assignment will ever start
 NEVER_STARTED: tuple[str, ...] = ("cancelled", "refused")
 
@@ -149,6 +157,7 @@ REFUSAL_REASONS: tuple[str, ...] = (
     "generation_unreadable",
     "io_error",
     "launcher_mismatch",
+    upgrade.UNDRAINED,
 )
 
 
@@ -281,6 +290,7 @@ class Launcher:
         if lock is None:
             raise LauncherRefused("launcher_locked", self.run_root)
         try:
+            self._require_format()
             states = os.path.join(self.run_root, STATE_DIR)
             effects = os.path.join(self.run_root, EFFECTS_DIR)
             self.fs.make_dir(states)
@@ -417,6 +427,31 @@ class Launcher:
         return identity if engine_records.proc_running(identity["pid"], identity["start_time"]) else None
 
     # ---- launcher start ------------------------------------------------------------------------
+
+    def _require_format(self) -> None:
+        """Mark an a1 run root that is drained; refuse one that is not, changing nothing (C.8)."""
+        path = os.path.join(self.run_root, upgrade.RUN_ROOT_MARK)
+        if upgrade.is_marked(path):
+            return
+        states = os.path.join(self.run_root, STATE_DIR)
+        try:
+            found = _records_of(states)
+        except FileNotFoundError:
+            if os.path.islink(states):
+                raise
+            found = []
+        causes = []
+        for one in found:
+            try:
+                row = read_record(one, RECORD_FIELDS, self.fs)
+            except UnreadableRecord as exc:
+                causes.append(f"a state record cannot be read: {exc}")
+                continue
+            if row is not None and row["state"] in _UNDRAINED:
+                causes.append(upgrade.cause(row["assignment"], row["run"], row["state"]))
+        if causes:
+            raise LauncherRefused(upgrade.UNDRAINED, upgrade.refusal(causes))
+        upgrade.write_mark(path, self.fs)
 
     def _bump_generation(self) -> None:
         path = os.path.join(self.run_root, GENERATION_FILE)

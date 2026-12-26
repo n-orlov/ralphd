@@ -753,7 +753,8 @@ is refused `already_initialised` and creates nothing. Otherwise it creates the s
 `0700`, then the identity file and the marker, mode `0600`, each exclusively and synced with the
 directory that names it, making the run root when it is absent, and prints the identity. A creation cut
 short leaves what it wrote: a start refuses it `installation_missing` and `--init`
-`already_initialised`.
+`already_initialised`. It also makes the format marks of the two directories
+(see [Format marks and the refusal of an undrained a1 directory](#format-marks-and-the-refusal-of-an-undrained-a1-directory)).
 
 An ordinary start only reads them. It refuses `installation_missing` when either identity is absent or
 cannot be read, `installation_mismatch` when the two differ, and `installation_inconsistent` when no
@@ -791,6 +792,32 @@ and the node's live link stays (`impostor_refused`). So a replacement provisione
 old name is refused both at `register` (`node_registered`) and at its hello, and takes over none of the
 old installation's assignments, positions, bindings or evidence.
 
+### Format marks and the refusal of an undrained a1 directory
+
+The state directory and the run root each hold a format mark of their own, the record `{"format":2}`:
+`format.json` in the state directory and `.format.json` in the run root, where no run id starts with a
+dot. A fresh `--init` makes both with the directories. A run root that a launcher already keeps records
+in (`<run root>/.launcher`) gets no mark from `--init`: that is left to the launcher's own check.
+
+A directory without its mark is a1's. The process that keeps it checks it before it reconciles anything,
+each on the evidence it can reach:
+
+| Process | Checks | Refuses while |
+|---|---|---|
+| worker | the assignment records of its state directory | one is neither `finished` nor `never_started` |
+| launcher | the states of its run root, before it raises its generation | one is `starting`, `live` or `ambiguous` |
+
+A record that cannot be read, or assignment records that cannot be listed, refuse the start too. A command
+log without its answer (`unfinished`) and a launcher effect without its end (`uncertain`) can remain
+beside a settled run and are no reason to refuse. The refusal is `upgrade_needs_drain` in both processes:
+it exits 1, names each cause (`assignment <id> of run <run> is <state>`) and says to start the old version
+again, let each run finish or abort it, then upgrade, and that a held run can never be drained. A refused
+start changes nothing in the directory, so the old version starts again over the same files.
+
+A directory that passes the check is marked at once. From then on every start over it, over live engines
+too, follows the ordinary rules of this page and does not repeat the check. An a1 directory with
+nothing recorded passes.
+
 ### The worker's records
 
 `ralphd.dist.worker.records.WorkerRecords` is the only writer of what a worker records about work. A
@@ -799,6 +826,7 @@ before it says so. A restarted worker syncs what it finds before it relies on it
 
 | Under the state directory | Holds |
 |---|---|
+| `format.json` | the directory's format mark |
 | `binding.json` | the bound catalogue id and the highest generation seen; a binding never changes to another catalogue, and the generation a frame carries is kept with the write the frame causes |
 | `attempt.json` | the connection attempt number, incremented durably before each dial |
 | `assignments/<h>.json` | one assignment record (`<h>`: SHA-256 of the assignment id): the frame's tuple and payload, the state, its completion tuple and the reason of a never-started one |
@@ -863,7 +891,9 @@ that runs on after it gave the lock up is not its holder.
 The lock is read inside the same one-at-a-time order as every decision, so a reading never shows the
 launcher's own lock of a decision. This is how the worker reads locks.
 
-Before it answers anything, a starting launcher raises its generation by one
+Before it answers anything, a starting launcher checks a run root that has no format mark
+([Format marks and the refusal of an undrained a1 directory](#format-marks-and-the-refusal-of-an-undrained-a1-directory)),
+raises its generation by one
 (`<run root>/.launcher/generation.json`), begins with an empty request queue (the queue is in memory
 only) and reconciles what the launchers before it left:
 
@@ -966,7 +996,8 @@ lock was held.
 ### The worker's start and its link
 
 An ordinary start of `python -m ralphd.dist.worker <config>` takes the state directory's lock
-(`worker_locked`), checks the identity, the run-root marker and the binding, and then, before it dials,
+(`worker_locked`), checks the identity, the run-root marker and the binding, refuses an undrained a1
+state directory (`upgrade_needs_drain`) or marks a drained one, and then, before it dials,
 writes every command log at `begin` as `unfinished` (`unfinished_is_final`) and sends the launcher each
 unfinished abort on an open record again ("Commands at the worker" below). A log that cannot be read
 stays as it is, and a command log that cannot be listed refuses the start
@@ -1740,6 +1771,7 @@ Nothing is created or sent.
 | 39 | worker start with either identity missing or unreadable | `installation_missing` |
 | 39 | worker start with the two identities differing | `installation_mismatch` |
 | 39 | worker start with no catalogue bound but records, or an unreadable binding | `installation_inconsistent` |
+| none | worker start over an unmarked state directory that is not drained | `upgrade_needs_drain` |
 | 39 | `register` of a name that has an identity | `node_registered` |
 | 39 | `register` of an identity another name holds | `identity_registered` |
 | none | a second worker start on one state directory | `worker_locked` |
@@ -1751,6 +1783,7 @@ A refused start serves nothing. A refused request changes no state.
 | Situation | Refusal |
 |---|---|
 | a second launcher of one run root | `launcher_locked` |
+| a start over an unmarked run root that is not drained | `upgrade_needs_drain` |
 | a start over a launcher generation record that cannot be read | `generation_unreadable` |
 | a request that is not one of the launcher's wire | `bad_request` |
 | a run id that is not one directory name, or starts with a dot | `bad_run` |

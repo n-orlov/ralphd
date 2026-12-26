@@ -7,6 +7,7 @@ before it says so. No record is deleted.
 
 | Under the state directory | Holds |
 |---|---|
+| ``format.json`` | the directory's format mark (``ralphd.dist.protocol.upgrade``) |
 | ``binding.json`` | the bound catalogue id and the highest generation seen |
 | ``attempt.json`` | the connection attempt number |
 | ``assignments/<h>.json`` | one assignment record; `<h>` is the SHA-256 of the assignment id |
@@ -33,7 +34,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterat
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
-from ralphd.dist.protocol import codec, equality, frames, manifest, seam
+from ralphd.dist.protocol import codec, equality, frames, manifest, seam, upgrade
 from ralphd.dist.protocol.durable import (
     REAL,
     Filesystem,
@@ -290,6 +291,42 @@ class WorkerRecords:
                 raise ScanFailed(f"{os.path.join(directory, entry)} is no record")
             found.append(match)
         return found
+
+    # ---- the format mark ------------------------------------------------------------------------
+
+    def _undrained(self) -> list[str]:
+        """What keeps an a1 state directory from being upgraded: each assignment record that is
+        neither ``finished`` nor ``never_started``, or cannot be shown to be one of them. A command log
+        without its answer is no cause."""
+        try:
+            matches = self._listing(ASSIGNMENTS_DIR, _HASHED)
+        except ScanFailed as exc:
+            return [str(exc)]
+        causes = []
+        for match in matches:
+            try:
+                record = self._assignment_at(self._path(ASSIGNMENTS_DIR, match.string))
+            except UnreadableRecord as exc:
+                causes.append(f"an assignment record cannot be read: {exc}")
+                continue
+            if record is not None and record["state"] not in manifest.COMPLETE_STATES:
+                causes.append(upgrade.cause(record["assignment"], record["run"], record["state"]))
+        return causes
+
+    def _require_format(self) -> list[str]:
+        path = self._path(upgrade.STATE_MARK)
+        if upgrade.is_marked(path):
+            return []
+        causes = self._undrained()
+        if not causes:
+            upgrade.write_mark(path, self.fs)
+        return causes
+
+    async def require_format(self) -> list[str]:
+        """Before anything else is made of the directory (C.8): mark an a1 one that is drained, and
+        return what keeps one that is not from being marked, changing nothing. A marked directory is
+        not looked into."""
+        return await self.serializer.write(self._require_format)
 
     # ---- the binding and the attempt number -----------------------------------------------------
 

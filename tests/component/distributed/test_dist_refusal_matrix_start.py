@@ -36,7 +36,7 @@ needs.require_websockets()
 from ralphd.dist.controller import start
 from ralphd.dist.controller.ledger import Ledger
 from ralphd.dist.lock import try_lock_file
-from ralphd.dist.protocol import codec, engine_records
+from ralphd.dist.protocol import codec, engine_records, upgrade
 from ralphd.dist.store import catalogue as store
 from ralphd.dist.store import classify as cls
 from ralphd.dist.store import consistency as cons
@@ -560,6 +560,7 @@ def _refuses_init_over_what_is_there(tmp_path, capsys) -> None:
             node.marker.unlink()
         if name == "marker-only":
             node.held.unlink()
+            (node.state / upgrade.STATE_MARK).unlink()
             node.state.rmdir()
         if name == "empty-state":
             node.state.mkdir()
@@ -581,6 +582,7 @@ def _refuses_a_missing_identity(tmp_path, capsys) -> None:
 
     def no_run_root(node):
         node.marker.unlink()
+        (node.run_root / upgrade.RUN_ROOT_MARK).unlink()
         node.run_root.rmdir()
 
     def torn_identity(node):

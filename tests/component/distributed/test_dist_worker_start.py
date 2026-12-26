@@ -30,7 +30,7 @@ from ralphd.dist.controller.ledger import Ledger
 from ralphd.dist.launcher.launcher import Launcher, state_path
 from ralphd.dist.launcher.server import serve
 from ralphd.dist.lock import try_lock_directory
-from ralphd.dist.protocol import codec, engine_records, seam, transport
+from ralphd.dist.protocol import codec, engine_records, seam, transport, upgrade
 from ralphd.dist.protocol.durable import write_record
 from ralphd.dist.store import catalogue as store
 from ralphd.dist.worker import start as worker_start
@@ -82,6 +82,8 @@ class Node:
             self.run_root.mkdir()
             write_record(self.state / worker_start.IDENTITY_FILE, {"identity": identity})
             write_record(engine_records.run_root_marker_path(self.run_root), {"identity": identity})
+            upgrade.write_mark(str(self.state / upgrade.STATE_MARK))
+            upgrade.write_mark(str(self.run_root / upgrade.RUN_ROOT_MARK))
         self.identity = identity
         self.records = WorkerRecords(self.state)
         self.clock = FakeClock()

@@ -193,7 +193,8 @@ def test_a_request_that_is_no_request_changes_nothing(root, request_, reason: st
     assert launcher.handle(request_) == refused(reason)
     assert reason in REFUSAL_REASONS
     assert list((root / ".launcher" / "state").iterdir()) == []
-    assert sorted(p.name for p in root.iterdir()) == [".installation", ".launcher", ".launcher.lock"]
+    assert sorted(p.name for p in root.iterdir()) == [".format.json", ".installation", ".launcher", ".launcher.lock"]
+    assert (root / ".format.json").read_bytes() == b'{"format":2}'
 
 
 @pytest.mark.parametrize(
