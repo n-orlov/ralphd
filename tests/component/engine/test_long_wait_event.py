@@ -602,6 +602,43 @@ def test_the_only_deferred_task_released_at_six_hours_raises_it(
     assert _raised(sup) == [(M, "long_wait", _at(0))]
 
 
+def test_the_only_deferred_task_still_notifies_at_six_hours(tmp_path, run):
+    sup = _waiting(tmp_path / "run", [_defer(_check_cmd()), _complete],
+                   codes=_green_after(5))
+    assert run(sup) == "succeeded", sup.run.read_status()
+    assert sup._poll_runner.at[-1] == 6 * H
+    trace = [(e["type"], e["taskId"], e.get("reason"))
+             for e in _events(sup, EVENT, "task.deferral_poll")
+             if e["type"] == EVENT or e.get("at") == _at(6 * H)]
+    assert len(trace) == 2
+    assert (EVENT, M, "long_wait") in trace
+
+
+def test_the_only_deferred_tasks_check_that_fails_at_six_hours(tmp_path, run):
+    """The event is raised then; the release waits for a later check."""
+    sup = _waiting(tmp_path / "run", [_defer(_check_cmd()), _complete],
+                   codes=_green_after(6))
+    seen = _note_times(sup)
+    assert run(sup) == "succeeded", sup.run.read_status()
+    assert seen == [6 * H]
+    assert sup._poll_runner.at == [H * n for n in range(1, 8)]
+
+
+@TICKING
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_the_only_deferred_tasks_check_that_returns_at_six_hours(
+        tmp_path, run, ticking, exit_code):
+    """The check is running when the six hours end with its return."""
+    sup = _waiting(tmp_path / "run", [_defer(ELSEWHERE), _complete])
+    sup._poll_runner = checks = EndsAt(sup._clock, 6 * H, exit_code, ticking)
+    if exit_code:
+        checks.codes = (1,) * 7 + (0,)
+    assert run(sup) == "succeeded", sup.run.read_status()
+    assert checks.over
+    assert len(checks.at) == (8 if exit_code else 7)
+    assert _raised(sup) == [(M, "long_wait", _at(0))]
+
+
 @pytest.mark.parametrize("first", [
     pytest.param(_at(9 * H), id="times"),
     pytest.param(_check_cmd("1h"), id="the-other-is-checked-first"),

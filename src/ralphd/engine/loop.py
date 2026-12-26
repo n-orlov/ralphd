@@ -9862,8 +9862,9 @@ class LoopSupervisor:
         when another task is deferred beside it; the only deferred task has
         waited until then, and its own release there does not silence
         `long_wait`. A task whose own check is running is released by that
-        check's return, never earlier (E.2), so it counts as waiting; a
-        check that returns at `moment` is written down before this is asked."""
+        check's return, never earlier (E.2), so it counts as waiting; when
+        another task is deferred beside it, a check that returns at `moment`
+        is written down before this is asked."""
         status_by_id = {str(t.get("id")): t.get("status", "pending")
                         for t in tasks_doc.get("tasks", [])
                         if isinstance(t, dict)}

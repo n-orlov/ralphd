@@ -1053,9 +1053,11 @@ wakes for that moment, and `_poll_one_condition` looks once more before the
 poll's result can release the task. `_say_long_wait` asks the scheduler first
 (`_selectable_by`): a task that another check, its own time or the operator
 releases by the 6 hours keeps the event silent, also at that very moment when
-another task is deferred beside it. A poll that returns at that moment is
-recorded before the question is asked, and one that is due then
-(`_check_due_by`) is started before it. The
+another task is deferred beside it. Only in such a wait, with other deferred
+work, do the checks go first: a poll that returns at that moment is recorded
+before the question is asked, and one that is due then (`_check_due_by`) is
+started before it. For the only deferred task the event need not come after its
+own check. The
 start of that idle time is kept in `status.json` and only an iteration ends it.
 `operatorNeeded` in `status.json` is an object: `waits` is a list with an entry
 for each task and condition, and `idle`, when present, holds the start of the
