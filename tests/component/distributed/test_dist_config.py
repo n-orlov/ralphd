@@ -20,6 +20,7 @@ from ralphd.dist.controller import config as configuration
 from ralphd.dist.controller import start
 from ralphd.dist.protocol import codec
 from tests.component.distributed.test_dist_admin import short  # noqa: F401 - fixtures
+from tests.component.distributed.test_dist_tls import certificates  # noqa: F401 - fixtures
 from tests.component.distributed.test_dist_worker_listener import Command, command  # noqa: F401 - fixtures
 
 pytestmark = pytest.mark.component
@@ -224,7 +225,7 @@ def test_a_configuration_without_an_api_address_has_no_api_listener(command) -> 
     assert sorted(line.startswith("bind (") for line in bound) == [False, True], bound  # the socket and one TCP
 
 
-def test_every_key_is_taken_and_the_request_timeout_reaches_the_controller(command) -> None:  # noqa: F811
+def test_every_key_is_taken_and_the_request_timeout_reaches_the_controller(command, certificates) -> None:  # noqa: F811
     seen: list[tuple[float, dict]] = []
 
     async def serve(controller, config, ledger) -> None:
@@ -233,6 +234,8 @@ def test_every_key_is_taken_and_the_request_timeout_reaches_the_controller(comma
     every = API | CERT | API_CERT | {name: 7 for name in configuration.LIMITS}
     every |= {"plaintext_behind_tls_proxy": False, "api_plaintext_behind_tls_proxy": False}
     every |= {"call_limit": 40, "first_admin_file": "/var/lib/dist/admin.token"}
+    # the start loads the API listener's files
+    every |= {"api_tls_cert_file": str(certificates / "loopback.pem"), "api_tls_key_file": str(certificates / "loopback.key")}
     command.configure(**every)
 
     assert start.main([str(command.config)], serve=serve) == 0

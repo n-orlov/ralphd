@@ -1,0 +1,89 @@
+"""The API listener (PRD Decisions 4 and 8): ``uvicorn``, embedded in the controller's event loop.
+
+Its signal handlers are off: a signal does to the controller what it does without an API. It writes no
+access log, so that no request's query string or headers are logged (B.7), takes nothing from a
+proxy's forwarding headers, serves no websocket and names no server software. The socket is bound here,
+so that a listener that cannot open raises its `OSError` to the start.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import socket
+import ssl as _ssl
+from collections.abc import Iterator
+from typing import Any
+
+import uvicorn
+
+
+class _Server(uvicorn.Server):
+    """uvicorn's server, which takes no signal and says when it listens."""
+
+    def __init__(self, config: uvicorn.Config) -> None:
+        super().__init__(config)
+        self.listening = asyncio.Event()
+
+    @contextlib.contextmanager
+    def capture_signals(self) -> Iterator[None]:
+        yield
+
+    async def startup(self, sockets: list[socket.socket] | None = None) -> None:
+        await super().startup(sockets=sockets)
+        self.listening.set()
+
+
+class ApiListener:
+    def __init__(self, server: _Server, task: asyncio.Task[None], url: str) -> None:
+        self.url = url
+        self._server = server
+        self._task = task
+
+    def serving(self) -> bool:
+        return not self._task.done() and all(one.is_serving() for one in self._server.servers)
+
+    async def close(self) -> None:
+        """Stop at once: no client, however slow it reads or writes, is waited for."""
+        for one in self._server.servers:
+            one.close()
+        for connection in list(self._server.server_state.connections):
+            connection.transport.abort()
+        self._task.cancel()
+        await asyncio.wait({self._task})
+        if not self._task.cancelled():
+            self._task.exception()  # read, so that the loop does not log it again
+
+
+async def open_listener(app: Any, host: str, port: int, *, ssl: _ssl.SSLContext | None) -> ApiListener:
+    """Serve `app` at the address literal `host`, over TLS when `ssl` is given; `OSError` when it cannot."""
+    ipv6 = ":" in host
+    sock = socket.create_server((host, port), family=socket.AF_INET6 if ipv6 else socket.AF_INET)
+    try:
+        config = uvicorn.Config(
+            app,
+            access_log=False,
+            http="h11",
+            lifespan="off",
+            log_config=None,
+            log_level="warning",
+            proxy_headers=False,
+            server_header=False,
+            ws="none",
+        )
+        config.load()
+        config.ssl = ssl  # the context the start checked, not one the library makes of two paths
+        server = _Server(config)
+        bound = sock.getsockname()[1]
+        task = asyncio.create_task(server.serve(sockets=[sock]))
+        listening = asyncio.create_task(server.listening.wait())
+        await asyncio.wait({task, listening}, return_when=asyncio.FIRST_COMPLETED)
+        if not server.listening.is_set():
+            listening.cancel()
+            await task  # raises what ended it
+            raise OSError("the API listener ended as it started")
+    except BaseException:
+        sock.close()
+        raise
+    scheme = "http" if ssl is None else "https"
+    return ApiListener(server, task, f"{scheme}://{f'[{host}]' if ipv6 else host}:{bound}")

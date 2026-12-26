@@ -4,15 +4,34 @@ This page specifies how clients reach the controller of the distributed package 
 specified in [distributed.md](distributed.md)): routes, credentials, roles, refusals, streaming and the
 command line. It is written in the present tense and describes what the code does.
 
-The controller serves no HTTP API. It opens no API listener, whatever its configuration says, and its one
-client interface is [the admin socket](distributed.md#the-admin-interface).
+A configuration that names an API address gives the controller an HTTP listener for the API, which has no
+route yet. [The admin socket](distributed.md#the-admin-interface) is the other client interface, and the
+only one without an API address.
 
 ## The listener
 
-The configuration takes the API listener's address and port, its certificate and key and its proxy option,
-and refuses the combinations that
-[the controller's configuration](distributed.md#the-controllers-configuration) lists. Nothing listens on
-that address.
+The API listener is at `api_host` (an IP literal) and `api_port`; without them there is none. It runs in
+the controller's process and event loop, apart from the worker listener, and takes no signal: a signal does
+to the controller what it does without an API. A controller whose API listener cannot open, or whose open
+one stops serving, ends with status 1. Once it listens, the controller prints
+`controller: API listening on <url>`.
+
+- **TLS.** With `api_tls_cert_file` and `api_tls_key_file` the listener serves TLS, at any address, and
+  answers nothing in clear. The files are read at the start, and ones that cannot be used (a key that asks
+  for a passphrase among them) are a configuration the controller refuses with status 2, before it opens
+  anything. An address off loopback needs them, or the proxy option.
+- **A proxy.** `api_plaintext_behind_tls_proxy` is for a proxy that terminates TLS and forwards everything
+  else. It allows an address off loopback without a certificate and key, and is refused with `auth` `none`.
+  Every start with it logs a warning that names the listener. The path from the proxy to the listener must
+  be one that no untrusted process can read, change or inject into. Such a proxy asserts no identity: a
+  process that reaches the listener directly still needs a credential. Nothing may forward the listener of
+  a controller with `auth` `none` to other machines.
+- **What it does not do.** It sets no cookie and no CORS header, serves none of the framework's generated
+  documentation routes (each is `404`, as every path is), redirects nowhere, serves no websocket, ignores a
+  proxy's forwarding headers and writes no access log, so no request's query string or headers are logged.
+
+The configuration refuses, besides, the combinations that
+[the controller's configuration](distributed.md#the-controllers-configuration) lists.
 
 ## Credentials
 
@@ -164,11 +183,11 @@ exist is an empty page, and reads answer under the stop and a hold. `backup` com
 
 ## Routes
 
-There are none.
+There are none: every request is answered `404`.
 
 ## Refusals
 
-The API refuses nothing, having no request to judge. The admin socket's refusals are in
+The API judges no request yet. The admin socket's refusals are in
 [distributed.md](distributed.md#the-admin-interface).
 
 A refused read, and a failure to authenticate, is recorded in the audit log at a bounded rate

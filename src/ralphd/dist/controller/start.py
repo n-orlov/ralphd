@@ -10,6 +10,10 @@ An ordinary start refuses, before it opens anything, a worker listener outside l
 Either `auth` mode and either `node_auth` mode start. Both it and ``--init`` refuse a directory of the catalogue or of the admin socket that is not the
 service's user's alone (``ralphd.dist.protocol.private``).
 
+A configuration that names an API address also opens the API listener, over TLS when it names the
+listener's certificate and key, which are loaded before anything is opened. A listener that cannot open,
+or that stops serving later, ends the controller with a status other than zero.
+
 With ``auth: token`` an ordinary start also mints the first admin's token once
 (``ralphd.dist.controller.first_admin``).
 
@@ -30,6 +34,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import logging
 import os
 import sqlite3
 import sys
@@ -42,9 +47,11 @@ from ralphd.dist.controller import (
     audit,
     first_admin,
     links,
+    listeners,
     node_keys,  # noqa: F401  (loaded at the start: without the `dist` extra it exits first)
     opening,
     policy,
+    tls,
     writes,
 )
 from ralphd.dist.controller.config import (
@@ -71,6 +78,10 @@ EXIT_REFUSED = 1
 EXIT_BAD_CONFIG = 2
 
 LOCK_SUFFIX = ".lock"
+
+API_TLS = ("api_tls_cert_file", "api_tls_key_file")
+API_PROXY_KEY = "api_plaintext_behind_tls_proxy"
+_LOG = logging.getLogger("ralphd.dist.controller")
 
 CONTROLLER_LOCKED = "controller_locked"
 ALREADY_INITIALISED = "already_initialised"
@@ -231,7 +242,8 @@ def open_for_recovery(catalogue: str, token_file: str, **seams: Any) -> sqlite3.
 
 
 async def serve_forever(controller: Controller, config: dict[str, Any], ledger: Ledger) -> None:
-    """Open the worker listener, then the admin socket (mode ``0600``), and serve until cancelled."""
+    """Open the worker listener, the API listener if the configuration has one and the admin socket
+    (mode ``0600``), and serve until cancelled, or until one of them stops serving (`ListenerDied`)."""
     deadline = config["heartbeat_deadline"]
     handler = functools.partial(
         links.serve_link, controller, ledger, deadline, interval=config["heartbeat_interval"]
@@ -241,11 +253,44 @@ async def serve_forever(controller: Controller, config: dict[str, Any], ledger: 
         handler, config["listen_host"], config["listen_port"], open_timeout=deadline,
         watcher=opening.Openings(controller, ledger, deadline),
     ) as listener:
-        served = admin_server.Admin(controller, ledger, catalogue=config["catalogue"])
-        async with await admin_server.serve(served, config["admin_socket"]) as admin:
+        api = admin = None
+        try:
+            if config.get("api_host") is not None:  # a composition of its own may name none
+                api = await _open_api(config)
+            served = admin_server.Admin(controller, ledger, catalogue=config["catalogue"])
+            admin = await admin_server.serve(served, config["admin_socket"])
             host, port = next(iter(listener.sockets)).getsockname()[:2]
             print(f"controller: listening on {host}:{port}", flush=True)
-            await admin.serve_forever()
+            serving = {"worker listener": listener.is_serving, "admin socket": admin.is_serving}
+            if api is not None:
+                print(f"controller: API listening on {api.url}", flush=True)
+                serving["API listener"] = api.serving
+            # real sockets are looked at in real time, whatever times the protocol
+            await listeners.until_one_dies(serving, SystemClock())
+        except listeners.ListenerDied:
+            for connection in list(listener.connections):
+                transport.abort(connection)  # a worker that answers no close is not waited for
+            raise
+        finally:
+            if admin is not None:
+                admin.close()  # its clients are not waited for
+            if api is not None:
+                await api.close()
+
+
+async def _open_api(config: dict[str, Any]) -> Any:
+    # imported here: a controller without an API listener needs neither library
+    from ralphd.dist.controller import api, api_listener
+
+    context = tls.server_context(config, *API_TLS)
+    opened = await api_listener.open_listener(api.create_app(), config["api_host"], config["api_port"], ssl=context)
+    if config[API_PROXY_KEY]:
+        _LOG.warning(
+            "controller: warning: %s is set for the API listener at %s: a proxy is declared to terminate TLS"
+            " in front of it, and no untrusted process may read, change or inject into the path from it",
+            API_PROXY_KEY, opened.url,
+        )
+    return opened
 
 
 def recover_backups(controller: Controller, ledger: Ledger) -> None:
@@ -268,6 +313,8 @@ def _start(catalogue: str, config: dict[str, Any], serve: Serve, seams: dict[str
     check_actions()
     check_worker_listener(config)  # before the lock file, the catalogue, a listener or a socket
     check_api_combinations(config)
+    if config["api_host"] is not None:
+        tls.server_context(config, *API_TLS)  # files that cannot be loaded are refused before anything opens
     check_directories(config)
     try:
         lock = take_lock(catalogue)
@@ -382,7 +429,7 @@ def main(argv: list[str], *, serve: Serve = serve_forever, **seams: Any) -> int:
     except StartRefused as exc:
         print(f"controller: {exc}", file=sys.stderr)
         return EXIT_REFUSED
-    except OSError as exc:  # the listener or the admin socket
+    except OSError as exc:  # a listener or the admin socket, at its opening or later
         print(f"controller: {exc}", file=sys.stderr)
         return EXIT_REFUSED
     return 0

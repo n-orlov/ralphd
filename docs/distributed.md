@@ -7,7 +7,8 @@ support lives in `src/ralphd/testing/distfake/`. Nothing in 0.x imports the pack
 imports the 0.x engine, CLI or harness. Its third-party dependencies are `websockets` and `cryptography`,
 the second imported under `controller/` and `worker/` alone. The `dist` extra brings both
 (`pip install 'ralphd[dist]'`) and the core install carries neither; a controller or worker process that
-cannot import one of them exits 1, naming the missing module and the `dist` extra.
+cannot import one of them exits 1, naming the missing module and the `dist` extra. The API listener uses
+`fastapi` and `uvicorn`, which the core install carries, under `controller/` alone.
 
 The page is written in the present tense and describes what the code defines. A docs test
 (`tests/component/docs/test_dist_docs.py`) reads the code's registries and fails when a name the code
@@ -627,9 +628,10 @@ bound is one check (`ralphd.dist.protocol.names`), for whatever else comes to ta
 Either `auth` mode and either `node_auth` mode start. A configuration that leaves `auth` out means `token`,
 whose start needs `first_admin_file` until the catalogue has [the first-admin mark](#the-first-admins-token).
 Of the keys in the second table the controller acts on `auth`,
-`node_auth`, `plaintext_behind_tls_proxy` (see [The worker listener](#the-worker-listener)) and
-`request_timeout`. The others are typed and judged as above and nothing else reads them: it opens no API
-listener, and its worker listener is plain `ws://`.
+`node_auth`, `plaintext_behind_tls_proxy` (see [The worker listener](#the-worker-listener)),
+`request_timeout` and the API listener's `api_host`, `api_port`, `api_tls_cert_file`, `api_tls_key_file` and
+`api_plaintext_behind_tls_proxy` (see [the API's page](controller-api.md#the-listener)). The others are
+typed and judged as above and nothing else reads them: its worker listener is plain `ws://`.
 
 ### Creating the catalogue and starting on it
 
@@ -653,8 +655,13 @@ it) and a further `--init` is `already_initialised`.
 
 An ordinary start never creates, recreates or repairs a catalogue. It classifies a private copy (below) and
 runs the consistency check on it; only a file that passes both is then opened and migrated. What a
-migration made passes the check of its new version before it commits, and only after that does the controller open its worker listener and its admin socket (above), and print the address it
-listens on. Nothing is sent to a worker before its `hello`.
+migration made passes the check of its new version before it commits, and only after that does the controller open its worker listener, its API listener when the configuration names one and its admin
+socket (above), and print the address the worker listener is on, then the API listener's. Nothing is sent
+to a worker before its `hello`.
+
+A listener that cannot open, or an open one that stops serving (the admin socket too), ends the controller
+with status 1, naming it on standard error. It does not wait then for a client or a worker to close its
+connection.
 
 ### The first admin's token
 
@@ -2542,7 +2549,7 @@ The limits of the guarantee, one sentence each.
 - Workers are trusted: under `node_auth` `none` nothing authenticates a worker, and under `auth` `none`
   nothing authenticates a client.
 - The run lock is proven on local filesystems only.
-- The package serves no HTTP API and runs no real engine.
+- The API listener has no route, and the package runs no real engine.
 - An event whose `events` frame would pass the controller's 1 MiB limit cannot be delivered: the controller
   ends the node's link each time it is sent, so its run gets no verdict.
 
