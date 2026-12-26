@@ -1945,7 +1945,9 @@ class LoopSupervisor:
                           reason=reason, by="operator")
             self.run.emit("task.deferral_released", taskId=tid,
                           releasedBy="operator")
-        return [str(r[0]) for r in released]
+        ids = [str(r[0]) for r in released]
+        self._forget_operator_waits(lambda tid: tid in ids)
+        return ids
 
     def _clear_deferral_record(self, task: dict, *,
                                drop_behind_edges: bool) -> None:
@@ -1956,7 +1958,8 @@ class LoopSupervisor:
         it no longer waits for."""
         for f in ("deferredUntil", "deferredReason",
                   self.DEFERRED_CONDITION_FIELD, self.DEFERRED_BEHIND_FIELD,
-                  self.DEFERRED_BEHIND_SATISFIED_FIELD):
+                  self.DEFERRED_BEHIND_SATISFIED_FIELD,
+                  self.DEFERRED_NEEDS_OPERATOR_FIELD):
             task.pop(f, None)
         added = task.pop(self.DEFERRED_BEHIND_ADDED_FIELD, None)
         if drop_behind_edges and added:
@@ -4400,6 +4403,9 @@ class LoopSupervisor:
         # ends the whole run, stays recorded in _abort_reason).
         self._operator_interrupted = False
         self.iterations_used = n
+        # v0.45 D.2: a task's iteration clears what was raised for the others.
+        self._forget_operator_waits(
+            lambda tid: task_id is not None and tid != str(task_id))
         # Task 019 (#44): NOT `iteration_dir(n)` -- a resumed engine reuses the
         # number of a slot whose engine was killed mid-iteration, so anything
         # that attempt left there is archived to `attempts/NN/` before this one
@@ -8719,6 +8725,7 @@ class LoopSupervisor:
         current["status"] = "pending"
         current["deferredUntil"] = until
         current["deferredReason"] = reason
+        self._record_needs_operator(current, payload)
         current.pop(self.DEFERRAL_TIMED_OUT_FIELD, None)
         self.run.write_tasks(tasks_data)
         self._emit_task_status(assigned_task_id, old_status, "pending",
@@ -8815,6 +8822,7 @@ class LoopSupervisor:
         current["deferredUntil"] = release_at
         current["deferredReason"] = reason
         current[self.DEFERRED_CONDITION_FIELD] = condition
+        self._record_needs_operator(current, payload)
         current.pop(self.DEFERRAL_TIMED_OUT_FIELD, None)
         self.run.write_tasks(tasks_data)
         self._emit_task_status(assigned_task_id, old_status, "pending",
@@ -8826,6 +8834,19 @@ class LoopSupervisor:
                      f"condition (until {release_at}): {reason} (E.1, "
                      "#329); moved behind every runnable task"))
         return []
+
+    # v0.45 D.1: set on the task while it is deferred when the report said
+    # `needsOperator: true`.
+    DEFERRED_NEEDS_OPERATOR_FIELD = "deferredNeedsOperator"
+    # v0.45 D.2: the optional `status.json` key holding what has been raised,
+    # `{"tasks": {<id>: {reason, since, condition, inputs, waiting}}}`.
+    OPERATOR_NEEDED_STATUS_KEY = "operatorNeeded"
+
+    def _record_needs_operator(self, task: dict, payload: dict) -> None:
+        if payload.get("needsOperator") is True:
+            task[self.DEFERRED_NEEDS_OPERATOR_FIELD] = True
+        else:
+            task.pop(self.DEFERRED_NEEDS_OPERATOR_FIELD, None)
 
     # #335: the per-task deferral-behind-tasks record. `deferredBehind` is the
     # list of ids the task currently waits behind (present only while the
@@ -8953,6 +8974,7 @@ class LoopSupervisor:
         current[self.DEFERRED_BEHIND_ADDED_FIELD] = added
         current[self.DEFERRAL_ROUNDS_FIELD] = rounds
         current["deferredReason"] = reason
+        self._record_needs_operator(current, payload)
         current.pop(self.DEFERRAL_TIMED_OUT_FIELD, None)
         if condition_built is not None:
             release, condition = condition_built
@@ -9598,6 +9620,7 @@ class LoopSupervisor:
         current["status"] = "pending"
         current["deferredUntil"] = until
         current["deferredReason"] = reason
+        current.pop(self.DEFERRED_NEEDS_OPERATOR_FIELD, None)
         self.run.write_tasks(tasks_data)
         self._emit_task_status(task_id, old_status, "pending",
                                deferredUntil=until, deferredReason=reason)
@@ -9646,6 +9669,114 @@ class LoopSupervisor:
                 if isinstance(t, dict)
                 and t.get("status", "pending") == "pending"
                 and t.get("deferredUntil")]
+
+    def _operator_wait_reason(self, task: dict) -> str | None:
+        """D.1: why the wait for deferred `task` needs an operator, or
+        `None`. The first row that holds gives the reason."""
+        if task.get(self.DEFERRED_NEEDS_OPERATOR_FIELD) is True:
+            return "declared"
+        cond = task.get(self.DEFERRED_CONDITION_FIELD)
+        if (isinstance(cond, dict)
+                and deferral_poll.names_operator_files(cond.get("cmd"))):
+            return "operator_files"
+        return None
+
+    def _operator_wait_condition(self, task: dict) -> str:
+        """D.2: a digest of what `task` waits for: the text of `until.cmd`,
+        without one the `untilTasks` list or the time it is deferred to."""
+        cond = task.get(self.DEFERRED_CONDITION_FIELD)
+        behind = task.get(self.DEFERRED_BEHIND_FIELD)
+        if isinstance(cond, dict):
+            waits_for = ["cmd", cond.get("cmd")]
+        elif isinstance(behind, list):
+            waits_for = ["untilTasks", sorted(str(i) for i in behind)]
+        else:
+            waits_for = ["time", task.get("deferredUntil")]
+        return hashlib.sha256(json.dumps(waits_for).encode()).hexdigest()
+
+    def _operator_inputs(self) -> str:
+        """D.2: a digest of the names of every steer, ruling, waiver and
+        amendment on record. A new one changes it, also one that was
+        recorded while no engine ran."""
+        names = []
+        for directory, pattern in (
+                (self.run.steering_dir, state.STEERING_GLOB),
+                (state.rulings_dir(self.run.root), state.RULING_GLOB),
+                (state.waivers_dir(self.run.root), state.WAIVER_GLOB),
+                (state.amendments_dir(CONFIG_DIR), state.AMENDMENT_GLOB)):
+            names.append(sorted(p.name for p in directory.glob(pattern)))
+        return hashlib.sha256(json.dumps(names).encode()).hexdigest()
+
+    def _operator_waits(self) -> dict:
+        record = self.run.read_status().get(self.OPERATOR_NEEDED_STATUS_KEY)
+        tasks = record.get("tasks") if isinstance(record, dict) else None
+        return ({k: v for k, v in tasks.items() if isinstance(v, dict)}
+                if isinstance(tasks, dict) else {})
+
+    def _write_operator_waits(self, waits: dict) -> None:
+        self.run.update_status(**{self.OPERATOR_NEEDED_STATUS_KEY: (
+            {"tasks": waits} if waits else state.REMOVE_STATUS_KEY)})
+
+    def _forget_operator_waits(self, forget) -> None:
+        """D.2: drop the memory of every task id `forget` accepts, and mark
+        what stays as not waiting. Never changes what the run does."""
+        try:
+            before = self._operator_waits()
+            after = {tid: {**entry, "waiting": False}
+                     for tid, entry in before.items() if not forget(tid)}
+            if after != before:
+                self._write_operator_waits(after)
+        except Exception as exc:  # noqa: BLE001 -- a note, never the run
+            log.warning("could not update the operator wait record: %r", exc)
+
+    def _note_operator_needed(self, tasks_doc: dict) -> None:
+        """D.1/D.2: the loop is about to wait for a deferred task with
+        nothing else selectable. Emit `deferred_wait.operator_needed` once
+        per task and condition for a wait that needs an operator. The wait
+        itself is not touched, also when this fails."""
+        try:
+            deferred = [
+                t for t in tasks_doc.get("tasks", [])
+                if isinstance(t, dict)
+                and t.get("status", "pending") == "pending"
+                and (t.get("deferredUntil") or isinstance(
+                    t.get(self.DEFERRED_BEHIND_FIELD), list))]
+            now = self._now_epoch()
+            if any(t.get("deferredUntil")
+                   and self._parse_iso_epoch(t["deferredUntil"]) <= now
+                   for t in deferred):
+                return  # a release is due: nothing to wait for
+            before = self._operator_waits()
+            inputs = self._operator_inputs()
+            waits = {tid: {**entry, "waiting": False}
+                     for tid, entry in before.items()
+                     if entry.get("inputs") == inputs}
+            for task in deferred:
+                tid = str(task.get("id"))
+                reason = self._operator_wait_reason(task)
+                if reason is None:
+                    continue
+                condition = self._operator_wait_condition(task)
+                entry = waits.get(tid)
+                if entry is not None and entry.get("condition") == condition:
+                    entry["waiting"] = True
+                    continue
+                since = utc_from_epoch(now)
+                try:
+                    self.run.emit("deferred_wait.operator_needed",
+                                  taskId=task.get("id"), reason=reason,
+                                  since=since)
+                except Exception as exc:  # noqa: BLE001 -- raised again later
+                    log.warning("could not write the operator wait event: %r",
+                                exc)
+                    continue
+                waits[tid] = {"reason": reason, "since": since,
+                              "condition": condition, "inputs": inputs,
+                              "waiting": True}
+            if waits != before:
+                self._write_operator_waits(waits)
+        except Exception as exc:  # noqa: BLE001 -- the wait goes on
+            log.warning("could not note a wait for the operator: %r", exc)
 
     async def _sleep_until_earliest_deferred(self, tasks_doc: dict) -> bool:
         """v0.20 task 022 (PRD requirement C.1, #156), reworked by v0.25
@@ -9710,6 +9841,7 @@ class LoopSupervisor:
         exhaustion exactly as any other "nothing selectable" pass
         already does.
         """
+        self._note_operator_needed(tasks_doc)
         if self._poll_futures:
             # E.2: a task's poll is still running (started beside the last
             # hat, or while an earlier call waited). Its slot is not a wake

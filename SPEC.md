@@ -848,7 +848,8 @@ callbacks keep their own per-user directory outside it (below).
 ├── templates/<name>/            # job templates: job.yaml + optional prd/skills/creds
 ├── runs/<run-id>/               # bind-mounted at /run/ralphd — the source of truth
 │   ├── status.json              # engine-maintained: state, phase, approach, verdict,
-│   │                            #   health, infraWait, schemaVersion, usage, reflect
+│   │                            #   health, infraWait, schemaVersion, usage, reflect,
+│   │                            #   operatorNeeded (optional, §4.5)
 │   ├── tasks.json               # agent-readable VIEW of the plan, refreshed on every
 │   │                            #   authoritative write (task 004, requirement B, #202);
 │   │                            #   never itself the engine's own source of truth
@@ -3475,6 +3476,40 @@ and so is a task whose own (ordinary) `dependsOn` holds a dead task. A time-only
 time elapses: the record is cleared, a log line names it, and no
 `task.deferral_released` is emitted, so an 0.40-shaped run emits the same events.
 
+**A wait for the operator says so.** Every `deferred` report may carry the
+optional boolean `needsOperator`: the task waits for a person. It is stored on
+the task as `deferredNeedsOperator` and cleared with the deferral. Where the loop
+waits for a deferred task with nothing selectable, it emits
+`deferred_wait.operator_needed` with `taskId`, `reason` and `since` (the time of
+that first wait) for each pending deferred task that needs an operator. The first
+row that holds gives the `reason`:
+
+| `reason` | Condition |
+|---|---|
+| `declared` | the report said `needsOperator: true`, a wait with only a time or only `untilTasks` included |
+| `operator_files` | `until.cmd` names `/run/ralphd/steering`, `/run/ralphd/rulings` or `/config/amendments` |
+
+The match is on those three spellings, as text in the command: at its start or
+after white space, a quote, `=` or one of `;|&(`, and followed by the end, a `/`,
+white space, a quote or one of `;|&)`. A relative name, a longer path that ends
+the same way and any other path under `/config` do not count. Nothing is emitted
+while anything is selectable, when a deferral's time has already passed, or for
+another wait.
+
+The event comes once per task and condition. The condition is the text of
+`until.cmd`; without one it is the `untilTasks` list or the time the task is
+deferred to. The engine keeps what it raised in the optional `status.json` key
+`operatorNeeded`: `{"tasks": {<task id>: {reason, since, condition, inputs,
+waiting}}}`, where `condition` and `inputs` are digests and `waiting` is false
+from the start of any iteration until the loop waits for that task again. A
+restart or a resume therefore does not repeat the event. A task's entry is
+dropped when a new steer, ruling, waiver or amendment is on record, when the
+operator undefers the task, or when another task's iteration runs. The same task
+deferred again on the same condition, with none of that in between, stays silent.
+The wait itself does not change: no pause, no new state, and the same times for
+condition checks and the same budgets. When the event cannot be written, the wait
+goes on and the next wait tries again.
+
 ### 4.6 Steering, pause, interrupt, abort
 
 Steering is a file, not a message queue. Each message lands in
@@ -4631,6 +4666,7 @@ The single answer to "what is this run doing". One document, patched field by fi
 | `termination` | object \| null | present only for the CURRENT episode, and only once it was told to stop: `{class, action, at, signal, reason, evidence}`, where `class` is `operator` (someone asked through `POST /abort`) or `self-inflicted` (a signal reached the engine and nobody claimed it — §4.6). `evidence` is the last tool call before the signal (`{iteration, tool, args, transcript}`) or `null`. Task 005 (#173): a resume that opens a fresh episode folds the SUPERSEDED episode's `termination` into the matching `previousEndings` entry (below) and **removes the top-level key outright** (not `null`: a presence test is how consumers ask "was this run told to stop?"), so a run stopped by an operator and then resumed into a clean ending carries no `termination` key at all, and a `--json` consumer/the hub/any future classifier reading a terminal run's `termination` is reading the CURRENT episode's own record, never a stale one two episodes old |
 | `reflect` | object | `{ok, error, endedAt}` — the post-terminal reflect phase's own verdict; `error` is `null` when it produced a report, and a failure also leaves `artifacts/reflection/FAILED.md`. `ok: null` with `{attempted, skipped}` instead means the engine itself withheld or cut the attempt -- a signal was already taking the engine down, a spent cap on `reflect`/`total` refused the dispatch (`attempted: false`), or a live spend interrupt stopped it (`attempted: true`, §4.5) -- so the phase produced no verdict and no tombstone was written (§8.4) |
 | `unconsumedSteering` | array | steering files still pending at the terminal write |
+| `operatorNeeded` | object, optional | v0.45: `{"tasks": {<task id>: {reason, since, condition, inputs, waiting}}}`, what `deferred_wait.operator_needed` has said (§4.5); absent while there is nothing to remember, and in a run of an older engine |
 | `steerSettled` | object \| null | the most recent `steer` hat iteration's own `settled` claim: `{settled, at, notes}`; `null` until the first `steer` iteration runs. `settled` is a harness-observable fact SEPARATE from `done` (task 013, requirement I, #98) -- it means only "the hat processed this iteration's pending steering message(s) and applied its changes to the plan", never a claim about whether the tasks it inserted or changed will pass. That verdict is read off those tasks' own `status` plus their `origin: "steer"` marker (`tasks[].origin`, §5.3) -- the exit gate (R11 below) waits on THAT, never on this field |
 | `deadlineBeatVerdict` | object \| absent | present only on a `failed`/`unverified` terminal write where every task was done, `COMPLETE` was already honoured, and review never rendered a verdict because the deadline took the last attempt (v0.10 requirement B, #72): `{deadline, completeHonouredAt}`, naming the wall-clock deadline and the `ts` of the honoured `COMPLETE` event -- see §4.2 |
 | `onComplete` | string | `exit` \| `idle` |
@@ -5522,6 +5558,7 @@ The three `phase_gate.*` events (PRD v0.37 requirement F.1, #313) each carry `pl
 | `task.repoll_backoff` | `taskId`, `consecutiveCount`, `backoffSeconds`, `deferredUntil` | the SECOND or later consecutive re-poll on this task (PRD v0.29 requirement A.1-A.4, #279, task 001; §4.5's re-poll definition) -- `LoopSupervisor._apply_engine_repoll_backoff` deferred the task back to `pending` instead of letting the ordinary no-progress witness formula see this pass; `consecutiveCount` is the ladder position (`2`, `3`, `4`, ...), `backoffSeconds` is `min(600 * 2 ** (consecutiveCount - 2), 1800)` |
 | `deferred_wait` | `taskId`, `until`, `deadlineAt`, `boundedBy` (`"until"` \| `"poll"` \| `"deadlineAt"` \| `"steering"` \| `"abort"` \| `"undefer"`), `sleptUntil`, `waitedS` | nothing is runnable and at least one `pending` task carries `deferredUntil` (§4.5's `"deferred"` verdict, task 021) -- the engine sleeps until the earliest `deferredUntil` (or, for a condition deferral, its next poll, `"poll"`), bounded by the job's own `deadlineAt`; `boundedBy` names what actually ended the sleep (`"undefer"` when an operator's `POST /tasks/{task_id}/undefer` release cut it short) (v0.20 requirement C.1, #156, task 022) |
 | `task.deferred_until_tasks` | `task`, `ids`, `round`, `proposed`, `reason` | a worker's `verdict: "deferred"` carrying `untilTasks` (#335) was applied in one `tasks.json` write: the report's `proposed_tasks` were inserted (`proposed` lists their ids), `ids` were added to the task's `dependsOn`, and the task went back to `pending` with `deferredReason`, `deferredBehind` (the ids), `deferralRounds` (`round`, the task's own count) and, once every id satisfies a dependency, `deferredBehindSatisfiedAt` (when they first did). It spends no progress budget, raises no tier, runs no verify and adds no strike; the approach's no-progress count is left exactly where it stood (neither raised nor reset). A task whose progress budget is spent owes a forced split, so the forced split gate refuses its deferral behind tasks through the contract ladder and nothing is written |
+| `deferred_wait.operator_needed` | `taskId`, `reason` (`"declared"` \| `"operator_files"`), `since` | the loop waits, with nothing selectable, for a deferred task that needs an operator; once per task and condition (§4.5) |
 | `task.deferral_released` | `taskId`, `releasedBy` (`"tasks"` \| `"condition"` \| `"timeout"` \| `"operator"`), `ids` (with `"tasks"`) | a deferral ended and the loop cleared its record before the next selection. `"tasks"`: every id an `untilTasks` deferral waits behind satisfies a dependency (`completed`/`validated`/`superseded`/a settled petition; `deferralRounds` stays, it is the cap's counter). `"condition"`: an `until.cmd` poll exited 0 (#329). `"timeout"`: `max` or `deferredUntil` passed first. `"operator"`: `POST /tasks/{task_id}/undefer`. When a deferral has several ways out the first one actually met wins (§4.5): each counts from the moment it became true, so only one release is committed and recorded, whichever order the loop observes them in. A time-only deferral (a plain `deferredUntil`) is released as on 0.40, with a log line and no `task.deferral_released`. When a deferral was behind tasks too, an early release also drops the `dependsOn` edges it added |
 | `task.deferral_poll` | `taskId`, `pollCount`, `at`, `exitCode` (`null` when killed), `timedOut`, `outputTail` | one `until.cmd` poll ran (#329); `at` is its slot on the `pollStartedAt + k * pollEvery` grid and `outputTail` is the last 2 KB of its output with known secrets redacted |
 | `task.deferral_condition_met` | `taskId`, `exitCode` (`0`), `outputTail`, `pollCount` | the poll exited 0 and released the task; `outputTail` is at most 2 KB, redacted |

@@ -1038,6 +1038,18 @@ backoff itself doubles each additional consecutive re-poll, capped at
 30 minutes: count `2` -> 600s, `3` -> 1200s, `4` and every later one ->
 1800s (`min(600 * 2 ** (count - 2), 1800)`).
 
+**Waits that need the operator (v0.45 D.1, D.2).** A `deferred` report may
+carry `needsOperator: true`. `LoopSupervisor._note_operator_needed` runs at the
+top of `_sleep_until_earliest_deferred`, the one place the loop waits for a
+deferred task, and emits `deferred_wait.operator_needed` (`taskId`, `reason`,
+`since`) for a declared wait, or for an `until.cmd` that names one of the
+operator's directories (`deferral_poll.names_operator_files`). The memory that
+keeps it to once per task and condition is `status.json`'s `operatorNeeded`
+key, so a resume does not repeat it; new operator input, an undefer and another
+task's iteration clear it. The method only reads the plan and writes the event
+and that key: it touches no timer, poll or budget, and a fault in it is logged
+and leaves the wait as it was (SPEC §4.5).
+
 **Requirement A.3: a backed-off re-poll touches neither the stagnation
 counter nor `tasks.json`'s own `before`/`after` diff -- it `continue`s
 before either is ever computed, the same carve-out shape the petition-
