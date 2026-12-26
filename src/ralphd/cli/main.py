@@ -7878,17 +7878,22 @@ def _die_if_cut(run_id: str) -> None:
         die(4, "output is incomplete: the connection to the run's API ended")
 
 
-def _read_backlog(run_id: str, resp) -> bytes:
-    """`resp.read()` for the backlog of a follow, under the follow's rule for
-    a response that is not whole."""
+def _read_backlog(run_id: str, resp) -> tuple[list[bytes], bool]:
+    """The lines of the backlog of a follow, and whether all of it arrived.
+
+    A response that is not whole exits 4 while the run is not over. Of one for
+    a run that is over, every complete line is returned and an unfinished last
+    one is not. Not `resp.read()`, which keeps no line of a chunk that never
+    ends.
+    """
+    lines: list[bytes] = []
     try:
-        data = resp.read()
-    except (OSError, http.client.HTTPException):
+        for line in _follow_lines(resp):
+            lines.append(line)
+    except _StreamCut:
         _die_if_cut(run_id)
-        raise
-    if not _body_is_whole(resp):
-        _die_if_cut(run_id)
-    return data
+        return lines, False
+    return lines, True
 
 
 def _follow_lines(resp):
@@ -8006,6 +8011,7 @@ def _stream_logs_pretty_tailed(args, base_path: str, tty: bool, tail: int | None
     SAME render state and continue live from a fresh follow=true
     connection, skipping the raw lines already consumed by the backlog
     fetch so nothing is double-rendered or dropped (see `_stream_logs`).
+    A backlog that was cut, of a run that is over, is shown and not followed.
 
     The follow connection is opened with an explicit huge `tail=` value
     (`_FULL_BACKLOG_TAIL`) rather than no `tail` param at all: `GET /logs`
@@ -8016,9 +8022,9 @@ def _stream_logs_pretty_tailed(args, base_path: str, tty: bool, tail: int | None
     `skip_lines` accounting above would eat genuinely-new content. A tail
     value far larger than any real transcript forces both endpoints to
     replay their full current backlog uniformly before continuing live."""
-    full_text = api(args.run_id, "GET", base_path, raw=True, timeout=30,
-                    read=functools.partial(_read_backlog, args.run_id))
-    already_raw_lines = len(full_text.splitlines()) if full_text else 0
+    lines, whole = api(args.run_id, "GET", base_path, binary=True, timeout=30,
+                       read=functools.partial(_read_backlog, args.run_id))
+    full_text = b"".join(line + b"\n" for line in lines).decode()
     state = _new_render_state()
     backlog = _render_to_lines(full_text, tty, state)
     if tail:
@@ -8034,8 +8040,10 @@ def _stream_logs_pretty_tailed(args, base_path: str, tty: bool, tail: int | None
     # live stream resumes.
     _render_pending_tool_invocations(state, tty)
     sys.stdout.flush()
+    if not whole:
+        return  # the run is over, and its engine may be gone: nothing to follow
     _stream_logs(args, f"{base_path}?follow=true&tail={_FULL_BACKLOG_TAIL}", tty,
-                 state=state, skip_lines=already_raw_lines)
+                 state=state, skip_lines=len(lines))
 
 
 def cmd_watch(args):
@@ -12842,8 +12850,11 @@ def build_parser() -> argparse.ArgumentParser:
                    default=None,
                    help="opt this run in to self-recovery: `ralphctl doctor "
                         "--fix` resumes it if its container vanishes while "
-                        "the run is still non-terminal (default: off, or the "
-                        "template's / `ralphctl config set auto_resume` value)")
+                        "the run is still non-terminal. Automatic resume is "
+                        f"{'on' if AUTO_RESUME_DEFAULT else 'off'} by "
+                        "default; a template's auto_resume value, or else "
+                        "`ralphctl config set auto_resume true|false`, "
+                        "changes that")
     s.add_argument("--no-auto-resume", dest="auto_resume", action="store_false",
                    default=None,
                    help="opt this run out of self-recovery even when a "

@@ -1521,6 +1521,12 @@ first. A connection that breaks after the `0` of the last chunk, inside the line
 breaks that follow it, counts as a normal end, because every byte of the output
 has arrived by then.
 
+A cut answer for a run that is over exits `0`, in every mode. Every complete
+line that arrived is processed once: `--raw` prints it, and pretty mode renders
+it by its usual rules, `-N`/`--tail` included, and leaves out an unfinished last
+line. When the cut answer is the backlog a pretty follow fetches first, the
+command shows it and does not follow further.
+
 Interactive exit from `-f`/`--follow` (task 002):
 - On a TTY, press **`q`** to stop following and return — no error, no
   extra output, exit code `0`. This never touches stdin on a non-TTY

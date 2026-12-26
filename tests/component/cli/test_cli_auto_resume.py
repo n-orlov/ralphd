@@ -234,3 +234,15 @@ def test_opted_out_run_stays_opted_out_across_resume(ctl):
     })
     assert res.returncode == 0, res.stderr
     assert _setting(ctl, "tst-ar-resume-off") is False
+
+
+# ------------------------------------------------------------------ help
+def test_start_help_states_the_default_and_how_to_change_it(ctl):
+    res = ctl.run("start", "--help")
+
+    assert res.returncode == 0, res.stderr
+    text = " ".join(res.stdout.split())
+    word = "on" if AUTO_RESUME_DEFAULT else "off"
+    assert f"Automatic resume is {word} by default" in text
+    assert "a template's auto_resume value" in text
+    assert "ralphctl config set auto_resume true|false" in text

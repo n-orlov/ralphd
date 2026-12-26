@@ -8882,7 +8882,10 @@ it is whole only when the last chunk of a chunked body arrived (its `0` is
 enough, the line breaks after it carry no output), or all the bytes its
 `Content-Length` declares; one with neither framing cannot show that and counts
 as cut. The same holds for the backlog a pretty follow fetches
-first. `--iteration n` reads from disk the same way. A run id with no
+first. A cut answer for a run that is over exits `0`: every complete line that
+arrived is processed once, pretty mode applies `--tail` to it and drops an
+unfinished last line, and a cut backlog is shown and not followed further.
+`--iteration n` reads from disk the same way. A run id with no
 run dir at all is still exit `3`.
 
 A run whose `iterations/` dir is empty — it just started, or died before its
