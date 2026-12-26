@@ -353,15 +353,14 @@ def endpoint_platform(d: Docker) -> str:
 
 
 def manifest_platforms(d: Docker, ref: str) -> set[str] | None:
-    """The platforms the registry's manifest list for ``ref`` serves, or None when the tag is
-    absent."""
+    """The platforms the registry serves for ``ref``, or None when the tag is absent."""
     found = platform_digests(d, ref)
     return None if found is None else set(found)
 
 
 def platform_digests(d: Docker, ref: str) -> dict[str, str] | None:
-    """platform -> manifest digest of the registry's manifest list for ``ref``, or None when the
-    tag is absent."""
+    """platform -> manifest digest of what the registry serves for ``ref``, a manifest list or one
+    image manifest, or None when the tag is absent."""
     r = d.run("buildx", "imagetools", "inspect", "--raw", ref, check=False)
     if r.returncode != 0 and "not found" in (r.stderr or "").lower():
         return None                     # the registry answered: no such tag (no second round trip)
@@ -373,9 +372,24 @@ def platform_digests(d: Docker, ref: str) -> dict[str, str] | None:
         doc = json.loads(r.stdout)
     except ValueError:
         return None
+    if "manifests" not in doc and "config" in doc:
+        return _image_platform(d, ref)
     return {f"{m['platform']['os']}/{m['platform']['architecture']}": m.get("digest", "")
             for m in doc.get("manifests", []) if m.get("platform", {}).get("os") not in (None,
                                                                                          "unknown")}
+
+
+def _image_platform(d: Docker, ref: str) -> dict[str, str]:
+    """The platform of a tag that is one image manifest and no list: a single-platform push without
+    provenance makes one, and only the image's config names its platform. Empty when unreadable."""
+    r = d.run("buildx", "imagetools", "inspect", "--format", "{{json .}}", ref, check=False)
+    if r.returncode != 0:
+        return {}
+    try:
+        doc = json.loads(r.stdout)
+        return {f"{doc['image']['os']}/{doc['image']['architecture']}": doc["manifest"]["digest"]}
+    except (ValueError, KeyError, TypeError):
+        return {}
 
 
 def publish_platforms(value: str | None) -> frozenset[str]:
