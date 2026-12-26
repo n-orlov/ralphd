@@ -2732,8 +2732,12 @@ class LoopSupervisor:
         # only block (review.md's REFUTED-remedy shape rule) survives only
         # into a prompt built for a petition adjudication -- one whose
         # `extra` carries `petitions.REMEDY_SHAPE_RULE`.
-        parts = [petitions.render_adjudication_only_blocks(
-            self.prompt_text(prompt_name or phase), extra)]
+        # PRD v0.45 F: a template's non-negotiables block (task-verify.md's
+        # exception) survives only when the PRD has that section.
+        parts = [findings.render_non_negotiables_blocks(
+            petitions.render_adjudication_only_blocks(
+                self.prompt_text(prompt_name or phase), extra),
+            self._contract_text())]
         # v0.40.2: the PRD brief, for the worker, task-verify and steer hats
         # only, just before the job context that names the full PRD's path.
         # Read from the cache `_ensure_prd_brief` filled before the dispatch;
@@ -19210,6 +19214,49 @@ class LoopSupervisor:
         "- Report through the normal `review` contract and findings "
         "(`severity`, `curable`, `clause`, `cured_when`).\n")
 
+    # PRD v0.45 F: added to the rules above, for the phase review only, when
+    # the PRD has a `Non-negotiables` section.
+    PHASE_REVIEW_NON_NEGOTIABLES_RULES = (
+        "- One exception to judging only what this phase claims, and to "
+        "leaving standing rules aside: **reject when the change under review "
+        "itself breaks a non-negotiable** of the PRD, quoted below. Report it "
+        "as a blocking finding that names the non-negotiable and the changed "
+        "line.\n"
+        "- The change under review is the diff range above. An older breach "
+        "that this change did not make is not a ground, and neither is a "
+        "breach that cannot be laid to this change: mention either as a note "
+        "and decide without it.\n"
+        "- What comes first, in this order: an operator's binding amendment, "
+        "then a CONFIRMED petition, then the criteria in force, then this "
+        "exception. What an amendment or a CONFIRMED petition allows is not a "
+        "breach.\n"
+        "- How to look. When a diff changes a number, a factor or a wrapper "
+        "that decides how long something waits, how many run or where a limit "
+        "lies, also by moving a value into a helper, compare the effect "
+        "before and after with the non-negotiables.\n")
+
+    def _non_negotiables_context(self, level: str = "##") -> str:
+        """PRD v0.45 F: the PRD's `Non-negotiables` section, word for word,
+        under an engine heading; `''` when the PRD has none."""
+        section = findings.extract_non_negotiables(self._contract_text())
+        if section is None:
+            return ""
+        return (f"\n{level} The PRD's non-negotiables\n\n"
+                "Quoted word for word from the PRD file.\n\n"
+                f"{section}\n\n")
+
+    def _phase_non_negotiables_context(self) -> str:
+        """PRD v0.45 F: what the phase review's rules gain when the PRD has a
+        `Non-negotiables` section -- the exception, then the section. `''`
+        outside a phase review. It follows `_phase_review_context` in the
+        review's prompt only; the peer gate of a phase does not take it."""
+        if self._phase_review_scope is None:
+            return ""
+        section = self._non_negotiables_context("###")
+        if not section:
+            return ""
+        return self.PHASE_REVIEW_NON_NEGOTIABLES_RULES + section
+
     def _phase_review_context(self) -> str:
         """PRD v0.37 requirement C.1: the `## Phase review` section of a
         phase-scoped review prompt -- the phase's `id`, `title` and
@@ -27396,6 +27443,7 @@ class LoopSupervisor:
                 self._confirmation_review_context() +
                 self._pre_review_gate_failed_context() +
                 self._phase_review_context() +
+                self._phase_non_negotiables_context() +
                 self._earlier_phase_reviews_context())
 
     @staticmethod
@@ -27617,8 +27665,12 @@ class LoopSupervisor:
         # condition names this explicitly: verify reads `tasks.json` and
         # honours no amendment today, so a ruling that only reached review
         # would come back as a verify failure.
+        # PRD v0.45 F: the verifier also sees the PRD's non-negotiables; the
+        # exception they make is `task-verify.md`'s own conditional block.
+        non_negotiables = self._non_negotiables_context()
         extra = (self._review_materiality_rubric_context() +
-                self._operator_ruling_review_context(audience="verify") + (
+                self._operator_ruling_review_context(audience="verify") +
+                non_negotiables + (
             f"## Task under verification\n\n"
             f"- **id**: {tid}\n"
             f"- **title**: {title}\n"
@@ -27648,6 +27700,10 @@ class LoopSupervisor:
                 "as in any verification, with what is settled about this "
                 "task; report `verified` when they hold and `rejected` with "
                 "the unmet clause when they do not.\n")
+            if non_negotiables:
+                extra += (
+                    "The exception for a broken non-negotiable counts here "
+                    "too: reject when the change under review breaks one.\n")
         # PRD v0.43 A.1: a verify at `validationAttempts > 0` is told why
         # the previous verify rejected the task (the notes the engine wrote
         # at that rejection), so it re-checks that ground first. Absent at

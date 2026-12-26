@@ -331,6 +331,22 @@ ENUMERATED_ABSENCE_ASSERTIONS: tuple[AbsenceAssertion, ...] = (
         "`format_cost`'s CLI render", None,
         "not a template-fed artifact; no shipped template contains it either"),
     AbsenceAssertion(
+        "test_non_negotiables_prompts.py", (143,),
+        ("following-section-marker",),
+        "the verifier and phase-review prompts of a PRD whose section is "
+        "followed by another: the next section is not quoted", ALL),
+    AbsenceAssertion(
+        "test_non_negotiables_prompts.py", (153,), ("non-negotiable",),
+        "the verifier and phase-review prompts of a PRD without the section "
+        "(PRD v0.45 F)",
+        ("judge_retry.md", "plan_review.md", "planning.md", "prd_brief.md",
+         "reflect.md", "resolver.md", "review.md", "steer.md",
+         "verdict_gate.md", "worker.md"), lowercased=True),
+    AbsenceAssertion(
+        "test_non_negotiables_prompts.py", (200,),
+        ("The exception for a broken non-negotiable counts here too",),
+        "the `form` re-check prompt of a PRD without the section", ALL),
+    AbsenceAssertion(
         "test_prd_brief_prompts.py", (114,), ("\n### Requirement map\n",),
         "the worker / verify / steer prompt with the PRD brief injected: "
         "the brief's own `###` headings are demoted one level under the "

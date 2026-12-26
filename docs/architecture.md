@@ -5267,6 +5267,12 @@ the specification in SPEC.md and the operator surface in docs/cli.md.
   amendment settle the clause they name, and only that; a REFUTED one means the clause stands. This
   holds in the re-check of a `form` remedy too, and after a cure it comes before the demand for a fresh
   case of the finding's rule.
+- **F (v0.45) the non-negotiables reach two judges.** When the PRD has a `Non-negotiables` heading
+  (found like the materiality rubric), the task verifier and the phase review get the section word for
+  word and one exception to their narrower rules: reject when the change under review itself breaks a
+  non-negotiable, naming it and the changed line; an older or unattributable breach is only a note. A
+  binding amendment, then a CONFIRMED petition, then the criteria in force come before it. The engine
+  only quotes; the judge decides. The final review and both peer gates are unchanged.
 - **A.8 the operator can be asked before the last cure round.** `confirm_last_cure_pass` adds the
   `last_cure_pass` park trigger at phase or final review and peer-gate scope when exactly one round of the
   shared allowance is left; an otherwise-curing answer with no number of rounds, or the timeout,

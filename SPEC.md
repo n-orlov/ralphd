@@ -1851,8 +1851,10 @@ each of its tasks with `status`, `successCriteria`, `verifyNotes` and
 only the PRD requirements this phase's tasks claim, check them against the live
 workspace and anything the phase produced that still exists, do not judge later
 phases' work, and report through the normal `review` contract and findings
-(`severity`, `curable`, `clause`, `cured_when`). A final review, and every
-review on a plan without phases, carries no such section.
+(`severity`, `curable`, `clause`, `cured_when`). A PRD with a
+`Non-negotiables` heading adds that section and its exception to these rules
+(PRD v0.45 F, described with what the task verifier receives). A final review,
+and every review on a plan without phases, carries no such section.
 
 **Records and the pass.** Each verdict is written to `artifacts/phase-reviews/
 <phase>-r<round>-<judge>.json` (verdict, findings, reason, iteration number,
@@ -1874,7 +1876,8 @@ scheduled. The last phase has no gate and no record (§4.1).
 `peer_verdict_gate` on, a phase review that passes is followed by the peer
 verdict gate over the same phase (`_run_phase_peer_gate`): the `verdict_gate`
 hat is dispatched inside the phase review's scope, so its prompt carries the
-same `## Phase review` section (a final peer gate's prompt carries none), and it
+same `## Phase review` section (a final peer gate's prompt carries none; the
+non-negotiables of PRD v0.45 F are the phase review's alone), and it
 stays as blind as ever -- the section holds the phase's tasks and diff range,
 never review's verdict or reason. Its verdict is recorded as
 `artifacts/phase-reviews/<phase>-r<round>-verdict_gate.json` / `.md` (same
@@ -2801,6 +2804,37 @@ task` (`LoopSupervisor._verify_settled_context`):
   reports no orphan and sends no notification.
 
 With neither, the prompt has no such section.
+
+**The non-negotiables (PRD v0.45 F).** When the PRD has a `Non-negotiables`
+heading, found by the rules that find its materiality rubric
+(`findings.extract_non_negotiables`: any heading level, the section running to
+the next heading of the same or a higher level), the task verifier's prompt and
+the phase review's quote that section word for word and make one exception to
+their other rules. For the verifier it is an exception to "standing rules are
+not per-task criteria" and to judging by the `successCriteria` (the block in
+`prompts/task-verify.md` between `<!-- non-negotiables-only -->` markers); for
+the phase review, to judging only what the phase claims
+(`LoopSupervisor.PHASE_REVIEW_NON_NEGOTIABLES_RULES`):
+
+- reject when the change under review itself breaks a non-negotiable, naming it
+  and the changed line. The change is the phase's diff range for the phase
+  review, and for the verifier the task's own commits and uncommitted changes,
+  as far as the history and the worker's report show which they are. An older
+  breach, or one that cannot be laid to that change, is no ground and is only
+  mentioned as a note;
+- an operator's binding amendment comes first, then a CONFIRMED petition, then
+  the criteria in force, then this exception; what one of the first two allows
+  is not a breach;
+- when a diff changes a number, a factor or a wrapper that decides how long
+  something waits, how many run or where a limit lies, also by moving a value
+  into a helper, the judge compares the effect before and after with the
+  non-negotiables.
+
+The engine checks nothing itself and adds no field: the judge reads and
+decides. The same holds in the verification after a cure and in the re-check of
+a `form` remedy. Without such a heading neither prompt gets any addition. The
+final review and both peer gates, that of a phase included, are the same with
+and without it.
 
 `prompts/task-verify.md`, the same for every task, says what they mean. A
 CONFIRMED petition and a binding amendment settle the clause they name, and only

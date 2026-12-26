@@ -978,7 +978,15 @@ def extract_materiality_rubric(contract_text: str) -> str | None:
     to mention the phrase, so only a line that IS a markdown heading titled
     (near enough) "materiality rubric" opens the section.
     """
-    match = _RUBRIC_HEADING_RE.search(contract_text or "")
+    return _section_under(contract_text, _RUBRIC_HEADING_RE)
+
+
+def _section_under(contract_text: str,
+                   heading_re: re.Pattern[str]) -> str | None:
+    """The section of `contract_text` that the first heading `heading_re`
+    finds opens (group 1: its `#`s), up to the next heading of equal or
+    higher level, or `None`."""
+    match = heading_re.search(contract_text or "")
     if match is None:
         return None
     level = len(match.group(1))
@@ -991,6 +999,36 @@ def extract_materiality_rubric(contract_text: str) -> str | None:
     tail = next_heading.search(contract_text, match.end())
     end = tail.start() if tail else len(contract_text)
     return contract_text[start:end].strip()
+
+
+# PRD v0.45 F: the PRD's `Non-negotiables` section, which the task verifier and
+# the phase reviewer see. It is found the way the materiality rubric is.
+_NON_NEGOTIABLES_HEADING_RE = re.compile(
+    r"^(#{1,6})[ \t]+non-negotiables\b.*$", re.IGNORECASE | re.MULTILINE)
+
+# The delimiters of a shipped template's non-negotiables block. Text between
+# them reaches a rendered prompt only when the PRD has the section.
+NON_NEGOTIABLES_ONLY_BEGIN = "<!-- non-negotiables-only -->"
+NON_NEGOTIABLES_ONLY_END = "<!-- /non-negotiables-only -->"
+_NON_NEGOTIABLES_ONLY_RE = re.compile(
+    re.escape(NON_NEGOTIABLES_ONLY_BEGIN) + r"\n?(.*?)"
+    + re.escape(NON_NEGOTIABLES_ONLY_END) + r"\n?\n?", re.S)
+
+
+def extract_non_negotiables(contract_text: str) -> str | None:
+    """The PRD's `Non-negotiables` section, word for word, heading included,
+    by the heading rules of `extract_materiality_rubric`; `None` without
+    such a heading."""
+    return _section_under(contract_text, _NON_NEGOTIABLES_HEADING_RE)
+
+
+def render_non_negotiables_blocks(template: str, contract_text: str) -> str:
+    """Keep the body of every non-negotiables block in `template` (delimiters
+    stripped) when the contract has the section; drop the block whole
+    otherwise. A template with no block is returned unchanged."""
+    present = extract_non_negotiables(contract_text) is not None
+    return _NON_NEGOTIABLES_ONLY_RE.sub(
+        (lambda m: m.group(1) + "\n") if present else "", template)
 
 
 def materiality_rubric_context(contract_text: str) -> str:

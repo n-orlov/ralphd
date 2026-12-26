@@ -68,6 +68,29 @@ amendments that bind it. Judge the task's `successCriteria` together with it:
 A case that falls only on a settled clause is not a failing case, also where
 the rules below speak of what the criteria reject.
 
+<!-- non-negotiables-only -->
+## The one exception: a non-negotiable this change breaks
+
+The section "The PRD's non-negotiables" below quotes the PRD. It makes one
+exception to "Standing rules are not per-task criteria" and to judging the task
+by its `successCriteria`: **reject when the change under review itself breaks a
+non-negotiable**, also when every success criterion holds. The `reason` names
+the non-negotiable and the changed line.
+
+- **What counts as the change.** The task's own commits and uncommitted
+  changes, as far as the history and the worker's report show which they are.
+  An older breach that this change did not make is not a ground, and neither is
+  a breach that cannot be laid to this change: mention either as a note in
+  `reason` and decide without it.
+- **What comes first**, in this order: an operator's binding amendment, then a
+  CONFIRMED petition, then the criteria in force, then this exception. What an
+  amendment or a CONFIRMED petition allows is not a breach.
+- **How to look.** When a diff changes a number, a factor or a wrapper that
+  decides how long something waits, how many run or where a limit lies, also by
+  moving a value into a helper, compare the effect before and after with the
+  non-negotiables.
+<!-- /non-negotiables-only -->
+
 ## Rules
 
 - You verify exactly the one task described below. Do not attempt to fix anything,
