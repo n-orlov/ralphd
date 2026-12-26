@@ -60,9 +60,10 @@ def test_the_order_of_judgement_has_b2_s_steps_and_the_code_s_refusals():
     assert [step for step, _, _ in steps] == [str(number) for number in range(1, 9)]
     told = [re.findall(r"`(\d{3})` `([a-z_]+)`", refusals) for _, _, refusals in steps]
     assert [[reason for _, reason in step] for step in told] == [
-        ["bad_credential_shape", "credential_required", "invalid", "expired", "revoked", "wrong_controller"],
+        ["browser_request_refused", "bad_credential_shape", "credential_required", "invalid", "expired", "revoked",
+         "wrong_controller"],
         ["not_allowed", "unknown_verb", "unknown_command_kind", "bad_request"],
-        ["bad_request", "request_id_required", "bad_run"],
+        ["body_too_large", "content_type_not_json", "bad_request", "request_id_required", "bad_run"],
         ["expired", "revoked"],
         ["command_id_reused"],
         ["run_not_found"],

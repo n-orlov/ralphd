@@ -79,6 +79,10 @@ STATUS: dict[str, int] = {
     "token_not_found": 404,
     "token_name_taken": 409,
     "node_not_found": 404,
+    # the API's judgement of a request, which no line of the socket meets
+    "browser_request_refused": 403,
+    "body_too_large": 413,
+    "content_type_not_json": 415,
 }
 
 REFUSAL_REASONS: tuple[str, ...] = tuple(STATUS)

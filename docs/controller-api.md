@@ -4,8 +4,8 @@ This page specifies how clients reach the controller of the distributed package 
 specified in [distributed.md](distributed.md)): routes, credentials, roles, refusals, streaming and the
 command line. It is written in the present tense and describes what the code does.
 
-A configuration that names an API address gives the controller an HTTP listener for the API, which has no
-route yet. [The admin socket](distributed.md#the-admin-interface) is the other client interface, and the
+A configuration that names an API address gives the controller an HTTP listener for the API, which serves
+[three reads](#routes). [The admin socket](distributed.md#the-admin-interface) is the other client interface, and the
 only one without an API address.
 
 ## The listener
@@ -27,7 +27,7 @@ one stops serving, ends with status 1. Once it listens, the controller prints
   process that reaches the listener directly still needs a credential. Nothing may forward the listener of
   a controller with `auth` `none` to other machines.
 - **What it does not do.** It sets no cookie and no CORS header, serves none of the framework's generated
-  documentation routes (each is `404`, as every path is), redirects nowhere, serves no websocket, ignores a
+  documentation routes (each is `404`, as every path without a route is), redirects nowhere, serves no websocket, ignores a
   proxy's forwarding headers and writes no access log, so no request's query string or headers are logged.
 
 The configuration refuses, besides, the combinations that
@@ -58,6 +58,8 @@ One function judges what a request presented, for both interfaces
 | an expired token | `401` `expired` | `400` `bad_credential_shape` |
 | a token that holds | the principal of its id, with its role and actions | `400` `bad_credential_shape` |
 
+A credential in a query string of the API is never read: such a request has none.
+
 `wrong_controller`, `revoked` and `expired` are told only once the secret matched. A refused credential
 never falls back to another principal (`one_credential`), and the refusal is counted for nobody.
 
@@ -66,6 +68,21 @@ again in the ledger transition that commits a write or answers its replay, and i
 of a read (`authority_at_commit`): a write falls wholly before or wholly after a revocation. A write
 refused there commits its refusal row and nothing else. A command bound before a revocation is still
 delivered.
+
+### Browsers
+
+A browser is not a client of the API, in either mode of `auth`: otherwise a web page could drive a
+controller with `auth` `none` on its visitor's machine. A request is `403` `browser_request_refused`, before
+its credential is judged and whatever its path and method, when it has
+
+- an `Origin` header;
+- a `Sec-Fetch-Site` header other than `none`; or
+- not exactly one `Host` header that names the listener: its `api_host` literal, one of `api_host_names`,
+  or `localhost` when `api_host` is on loopback. A name is compared without regard to case and an address by
+  its value; the port is not compared. A listener on a wildcard address is named by `api_host_names`.
+
+A write whose content type is not `application/json` is `415` besides. The worker listener refuses an
+upgrade that carries an `Origin` for the same reason.
 
 ### API tokens
 
@@ -149,9 +166,9 @@ table, and a narrowed token those of them it names.
 
 The admin socket offers `register`, `submit`, `resume`, `abort`, `runs`, `jobs`, `assignments`, `events`,
 `nodes`, `catalogue` and `backup`, each the action its verb names, and `command`, whose action is its kind.
-The kinds a client may send are `note` and `release`; `abort` is an action of its own and no kind. The other
-actions of the table have no interface yet. A verb or kind that names no action stops the controller at its
-start.
+The kinds a client may send are `note` and `release`; `abort` is an action of its own and no kind. The API
+offers `healthz`, `meta` and `whoami`. The other actions of the table have no interface yet. A verb, kind or
+route that names no action stops the controller at its start (`unlisted_route_refused`).
 
 ### The order of judgement
 
@@ -160,9 +177,9 @@ request binding and the audit row are one ledger transition, a replay included.
 
 | Step | What is judged | Refusals |
 |---|---|---|
-| 1 | the credential, the line's `token`, before anything but the line's members is read | `400` `bad_credential_shape`, `401` `credential_required`, `401` `invalid`, `401` `expired`, `401` `revoked`, `401` `wrong_controller` |
+| 1 | a browser's request of the API; then the credential, the line's `token` or the request's `Authorization`, before anything else is read | `403` `browser_request_refused`, `400` `bad_credential_shape`, `401` `credential_required`, `401` `invalid`, `401` `expired`, `401` `revoked`, `401` `wrong_controller` |
 | 2 | the policy on the action; a verb or a command kind with no action | `403` `not_allowed`, `400` `unknown_verb`, `400` `unknown_command_kind`, `400` `bad_request` (an empty kind, or `abort` as a kind) |
-| 3 | the shape: the arguments, a command's size, the request id's presence, the run id | `400` `bad_request`, `400` `request_id_required`, `400` `bad_run` |
+| 3 | the shape: the size of the API's body, a write's content type, the arguments, a command's size, the request id's presence, the run id | `413` `body_too_large`, `415` `content_type_not_json`, `400` `bad_request`, `400` `request_id_required`, `400` `bad_run` |
 | 4 | a token's expiry and revocation again (`local` has no token) | `401` `expired`, `401` `revoked` |
 | 5 | the request id of a write: a bound one answers its outcome or is refused, a new one goes on | `409` `command_id_reused` |
 | 6 | the target of an action on one run | `404` `run_not_found` |
@@ -183,15 +200,39 @@ exist is an empty page, and reads answer under the stop and a hold. `backup` com
 
 ## Routes
 
-There are none: every request is answered `404`.
+| Route | Role | Answer |
+|---|---|---|
+| `GET /healthz` | none needed | `{}`: the process is alive |
+| `GET /api/v1/meta` | none needed | `controller_id` (the catalogue's id), `api_version` (`1`) and `auth` (`token` or `none`) |
+| `GET /api/v1/whoami` | `viewer` | the principal's `id`, `name` and `role`: a token's, or `local` under `auth` `none` |
+
+An answer is `200` with one JSON object. A route that needs no role needs no credential; one that is
+presented there is judged all the same, so an invalid one is refused and none is taken under `auth` `none`.
+Every other path, and every other method of these, is answered `404` or `405`, to a browser `403`.
+
+A read takes no query string and no body: either is `400` `bad_request`, and a body over
+`max_body_bytes` (524288) `413` `body_too_large`.
 
 ## Refusals
 
-The API judges no request yet. The admin socket's refusals are in
-[distributed.md](distributed.md#the-admin-interface).
+A refusal of a route is `{"ok": false, "status": <code>, "reason": "<word>"}`, the shape and, where the
+socket has them, the words of [the admin interface](distributed.md#the-admin-interface). The first refusal
+wins, in [the order of judgement](#the-order-of-judgement).
+
+| Status | Reason | When |
+|---|---|---|
+| 400 | `bad_credential_shape` | two `Authorization` headers, another scheme or no token; any credential under `auth` `none` |
+| 400 | `bad_request` | a query string or a body on a read; a write's body that is not one JSON object the codec takes |
+| 401 | `credential_required` | no credential under `auth` `token`, on a route that needs a role |
+| 401 | `invalid`, `expired`, `revoked`, `wrong_controller` | a token that does not hold ([the judgement of a credential](#the-judgement-of-a-credential)), at the request or in the read's snapshot |
+| 403 | `browser_request_refused` | [a browser's request](#browsers) |
+| 403 | `not_allowed` | the principal's role or token lacks the route's action |
+| 413 | `body_too_large` | a body over `max_body_bytes`; the connection is closed after it |
+| 415 | `content_type_not_json` | a write whose content type is not `application/json` |
 
 A refused read, and a failure to authenticate, is recorded in the audit log at a bounded rate
-([counted refusals](distributed.md#counted-refusals)).
+([counted refusals](distributed.md#counted-refusals)); an authenticated principal's refused write has its
+own row. A path without a route asks neither and is not recorded.
 
 ## Streaming
 

@@ -433,8 +433,8 @@ anything else `command_id_reused`. The reply waits for the answer up to the cont
 assignment has a verdict, `abort_not_accepted` when its worker has not accepted it or the run has no
 assignment, and `abort_unavailable_offline` when its node has no welcomed link; nothing is bound.
 
-Every verb and command kind names one action of the policy, and an ordinary start with one that names none
-is refused `unlisted_route` (`unlisted_route_refused`).
+Every verb, command kind and route of the API names one action of the policy, and an ordinary start with one
+that names none is refused `unlisted_route` (`unlisted_route_refused`).
 
 A run exists if a job or a run row of the catalogue names it: a submitted run has only its job until it is
 assigned, and a run known only from a hold has only its row. A `resume`, `command` or `abort` with a new id
@@ -451,15 +451,18 @@ under it, and nothing that the stop bars becomes possible through them.
 |---|---|
 | 400 | `bad_request`, `unknown_verb`, `request_id_required`, `unknown_command_kind`, `bad_credential_shape`, `bad_run`, `bad_cursor`, `bad_limit`, `run_required`, `backup_target`, `node_key_missing` |
 | 401 | `credential_required`, `invalid`, `expired`, `revoked`, `wrong_controller` |
-| 403 | `not_allowed` |
+| 403 | `not_allowed`, `browser_request_refused` |
 | 404 | `run_not_found`, `token_not_found`, `node_not_found` |
 | 409 | `node_registered`, `identity_registered`, `key_not_acceptable`, `run_owned`, `held`, `command_id_reused`, `not_assigned`, `abort_not_accepted`, `already_finished`, `not_settled`, `succeeded`, `token_name_taken` |
+| 413 | `body_too_large` |
+| 415 | `content_type_not_json` |
 | 500 | `backup_failed` |
 | 503 | `stopped`, `command_unavailable`, `node_absent`, `node_unreachable`, `abort_unavailable_offline` |
 
 `token_not_found` and `token_name_taken` are refusals of the writes of [API
 tokens](controller-api.md#api-tokens), and `node_not_found` of a [revocation](#revocation), which no verb
-of this socket makes.
+of this socket makes. `browser_request_refused`, `body_too_large` and `content_type_not_json` are refusals
+of [the API's judgement](controller-api.md#refusals), which no line of this socket meets.
 
 ### Counted refusals
 
@@ -570,6 +573,7 @@ otherwise, and a key left out takes its default.
 | Key | Value | Default |
 |---|---|---|
 | `api_host`, `api_port` | the API listener's address and port, both or neither | no API listener |
+| `api_host_names` | a list of further host names and address literals, none with a port, that a request of the API may name the listener by ([browsers](controller-api.md#browsers)) | empty |
 | `tls_cert_file`, `tls_key_file` | the worker listener's certificate and key, both or neither | none |
 | `api_tls_cert_file`, `api_tls_key_file` | the API listener's certificate and key, both or neither | none |
 | `plaintext_behind_tls_proxy` | `true` or `false`: a proxy terminates TLS before the worker listener | `false` |
@@ -629,8 +633,9 @@ Either `auth` mode and either `node_auth` mode start. A configuration that leave
 whose start needs `first_admin_file` until the catalogue has [the first-admin mark](#the-first-admins-token).
 Of the keys in the second table the controller acts on `auth`,
 `node_auth`, `plaintext_behind_tls_proxy` (see [The worker listener](#the-worker-listener)),
-`request_timeout` and the API listener's `api_host`, `api_port`, `api_tls_cert_file`, `api_tls_key_file` and
-`api_plaintext_behind_tls_proxy` (see [the API's page](controller-api.md#the-listener)). The others are
+`request_timeout` and the API's `api_host`, `api_port`, `api_host_names`, `api_tls_cert_file`,
+`api_tls_key_file`, `api_plaintext_behind_tls_proxy` and `max_body_bytes` (see
+[the API's page](controller-api.md#the-listener)). The others are
 typed and judged as above and nothing else reads them: its worker listener is plain `ws://`.
 
 ### Creating the catalogue and starting on it
@@ -2549,7 +2554,7 @@ The limits of the guarantee, one sentence each.
 - Workers are trusted: under `node_auth` `none` nothing authenticates a worker, and under `auth` `none`
   nothing authenticates a client.
 - The run lock is proven on local filesystems only.
-- The API listener has no route, and the package runs no real engine.
+- No route of the API reads or changes a run, and the package runs no real engine.
 - An event whose `events` frame would pass the controller's 1 MiB limit cannot be delivered: the controller
   ends the node's link each time it is sent, so its run gets no verdict.
 

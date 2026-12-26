@@ -23,8 +23,8 @@ start classifies a private copy of the catalogue and only then, having passed ev
 runs the migrations, whose result passes the consistency check before it commits, gives that
 connection to the ledger and opens its listener and admin socket.
 
-A verb or command kind that names no action of the policy stops an ordinary start before anything else
-[``unlisted_route_refused``].
+A verb, command kind or API route that names no action of the policy stops an ordinary start before
+anything else [``unlisted_route_refused``].
 
 ``--new-admin-token`` is the offline recovery of an admin token (``ralphd.dist.controller.first_admin``).
 It opens only a catalogue of this build's schema version, and migrates, serves and listens to nothing.
@@ -44,6 +44,7 @@ from typing import Any
 
 from ralphd.dist.controller import (
     admin_server,
+    api,
     audit,
     first_admin,
     links,
@@ -109,8 +110,9 @@ class StartRefused(Exception):
 
 
 def check_actions() -> None:
-    """Refuse to serve a verb the admin socket dispatches, or a command kind, that names no action of the policy."""
-    found = policy.unlisted(admin_server.dispatched(), policy.KINDS)
+    """Refuse to serve a verb the admin socket dispatches, a command kind or a route of the API that names no
+    action of the policy."""
+    found = policy.unlisted(admin_server.dispatched(), policy.KINDS, api.dispatched())
     if found and seam.enabled("unlisted_route_refused"):
         raise StartRefused(UNLISTED_ROUTE, f"no action of the policy: {', '.join(found)}")
 
@@ -253,18 +255,18 @@ async def serve_forever(controller: Controller, config: dict[str, Any], ledger: 
         handler, config["listen_host"], config["listen_port"], open_timeout=deadline,
         watcher=opening.Openings(controller, ledger, deadline),
     ) as listener:
-        api = admin = None
+        opened = admin = None
         try:
             if config.get("api_host") is not None:  # a composition of its own may name none
-                api = await _open_api(config)
+                opened = await _open_api(controller, ledger, config)
             served = admin_server.Admin(controller, ledger, catalogue=config["catalogue"])
             admin = await admin_server.serve(served, config["admin_socket"])
             host, port = next(iter(listener.sockets)).getsockname()[:2]
             print(f"controller: listening on {host}:{port}", flush=True)
             serving = {"worker listener": listener.is_serving, "admin socket": admin.is_serving}
-            if api is not None:
-                print(f"controller: API listening on {api.url}", flush=True)
-                serving["API listener"] = api.serving
+            if opened is not None:
+                print(f"controller: API listening on {opened.url}", flush=True)
+                serving["API listener"] = opened.serving
             # real sockets are looked at in real time, whatever times the protocol
             await listeners.until_one_dies(serving, SystemClock())
         except listeners.ListenerDied:
@@ -274,16 +276,19 @@ async def serve_forever(controller: Controller, config: dict[str, Any], ledger: 
         finally:
             if admin is not None:
                 admin.close()  # its clients are not waited for
-            if api is not None:
-                await api.close()
+            if opened is not None:
+                await opened.close()
 
 
-async def _open_api(config: dict[str, Any]) -> Any:
+async def _open_api(controller: Controller, ledger: Ledger, config: dict[str, Any]) -> Any:
     # imported here: a controller without an API listener needs neither library
-    from ralphd.dist.controller import api, api_listener
+    from ralphd.dist.controller import api_listener
 
     context = tls.server_context(config, *API_TLS)
-    opened = await api_listener.open_listener(api.create_app(), config["api_host"], config["api_port"], ssl=context)
+    gate = api.Gate(
+        controller, ledger, host=config["api_host"], names=config["api_host_names"], max_body=config["max_body_bytes"]
+    )
+    opened = await api_listener.open_listener(api.create_app(gate), config["api_host"], config["api_port"], ssl=context)
     if config[API_PROXY_KEY]:
         _LOG.warning(
             "controller: warning: %s is set for the API listener at %s: a proxy is declared to terminate TLS"

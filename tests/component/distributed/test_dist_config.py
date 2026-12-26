@@ -42,6 +42,7 @@ WRONG: dict[str, list[Any]] = {
     "heartbeat_deadline": [None, -15, 2**53],
     "api_host": [1, None, ""],
     "api_port": ["0", 65536],
+    "api_host_names": ["controller.example", [1], [""], ["controller.example:80"], ["[::1]"], ["a b"], None],
     "tls_cert_file": [1, "relative.crt", None],
     "tls_key_file": [False, "relative.key"],
     "api_tls_cert_file": [1, ""],
@@ -234,6 +235,7 @@ def test_every_key_is_taken_and_the_request_timeout_reaches_the_controller(comma
     every = API | CERT | API_CERT | {name: 7 for name in configuration.LIMITS}
     every |= {"plaintext_behind_tls_proxy": False, "api_plaintext_behind_tls_proxy": False}
     every |= {"call_limit": 40, "first_admin_file": "/var/lib/dist/admin.token"}
+    every |= {"api_host_names": ["controller.example", "::1", "10.0.0.1"]}
     # the start loads the API listener's files
     every |= {"api_tls_cert_file": str(certificates / "loopback.pem"), "api_tls_key_file": str(certificates / "loopback.key")}
     command.configure(**every)
@@ -264,6 +266,7 @@ def test_what_a_configuration_leaves_out_takes_its_default(tmp_path) -> None:
     assert {name: value for name, value in loaded.items() if name not in a1} == {
         "api_host": None,
         "api_port": None,
+        "api_host_names": (),
         "tls_cert_file": None,
         "tls_key_file": None,
         "api_tls_cert_file": None,

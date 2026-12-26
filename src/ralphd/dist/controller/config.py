@@ -7,7 +7,8 @@ the key and open nothing but the configuration file.
 
 The listeners are the worker's (``listen_host``, ``listen_port``) and the API's (``api_host``,
 ``api_port``, both left out when there is none). A listener's address is an IP literal, and loopback
-(``127.0.0.0/8``, ``::1``) is decided from the literal alone.
+(``127.0.0.0/8``, ``::1``) is decided from the literal alone. ``api_host_names`` are the further names
+and addresses a client of the API may name it by in its ``Host``.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -57,7 +59,28 @@ def _path(value: Any) -> str:
     return value
 
 
+# a host name or an address literal, without a port
+_HOST_NAME = re.compile(r"[A-Za-z0-9._-]+\Z")
+
+
+def _is_host(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        return _HOST_NAME.match(value) is not None
+    return True
+
+
+def _hosts(value: Any) -> list[str]:
+    if not isinstance(value, list) or not all(_is_host(one) for one in value):
+        raise codec.CodecError("not_hosts", "a list of host names and address literals, none with a port")
+    return value
+
+
 BOOL = codec.Field("bool", _bool)
+HOSTS = codec.Field("hosts", _hosts)
 PATH = codec.Field("path", _path)
 
 # the limits, each a number of at least 1; a key left out takes the number here
@@ -88,6 +111,7 @@ class Optional:
 OPTIONAL: dict[str, Optional] = {
     "api_host": Optional(codec.STR),
     "api_port": Optional(codec.UINT),
+    "api_host_names": Optional(HOSTS, ()),
     "tls_cert_file": Optional(PATH),
     "tls_key_file": Optional(PATH),
     "api_tls_cert_file": Optional(PATH),

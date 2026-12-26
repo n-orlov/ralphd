@@ -13,7 +13,7 @@ from ralphd.testing.distfake import needs
 needs.require_websockets()
 
 from ralphd.dist import admin
-from ralphd.dist.controller import audit, policy
+from ralphd.dist.controller import api, audit, policy
 from ralphd.dist.controller.controller import NodeLink
 from ralphd.dist.controller.ledger import Decision, Write
 from ralphd.dist.protocol import codec
@@ -54,11 +54,13 @@ def test_a_role_has_its_own_actions_and_the_lower_roles(role):
     assert not policy.allowed(who, "no-such-action")
 
 
-def differences(verbs, kinds) -> list[str]:
+def differences(verbs, kinds, routes=None) -> list[str]:
     """What the live tables offer and the policy table does not, and the other way round."""
+    routes = api.dispatched() if routes is None else routes
     live = {policy.VERB_ACTIONS.get(verb, verb) for verb in verbs if verb != "command"} | set(kinds)
+    live |= set(routes.values())
     offered = set(policy.ACTIONS) - policy.RESERVED - policy.UNOFFERED
-    return sorted(live ^ offered) + policy.unlisted(verbs, kinds)
+    return sorted(live ^ offered, key=str) + policy.unlisted(verbs, kinds, routes)
 
 
 def test_the_live_tables_and_the_policy_table_agree_in_both_directions(served):
@@ -80,7 +82,14 @@ def test_a_planted_entry_without_an_action_is_reported(served, verbs, kinds, fou
     assert found in policy.unlisted(verbs, kinds)
 
 
+@pytest.mark.parametrize("action", [None, "purge", "delete"], ids=["none", "unknown", "reserved"])
+def test_a_planted_route_without_an_action_is_reported(served, action):
+    routes = {**api.dispatched(), "GET /planted": action}
+    assert "GET /planted" in differences(served.admin._verbs, policy.KINDS, routes)
+
+
 def test_an_action_no_live_table_offers_is_reported(served):
+    assert differences(served.admin._verbs, policy.KINDS, {}) == ["healthz", "meta", "whoami"]
     verbs = [verb for verb in served.admin._verbs if verb != "backup"]
     assert differences(verbs, policy.KINDS) == ["backup"]
     assert differences(served.admin._verbs, ("note",)) == ["release"]

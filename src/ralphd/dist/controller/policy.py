@@ -2,8 +2,8 @@
 
 An action is one semantic operation: each command kind is its own action, as is each kind of read.
 `ACTIONS` maps every action to the lowest role that has it, ``None`` where none is needed, and
-`allowed` is the one function that decides. A verb or kind without an action stops the start
-(`unlisted`).
+`allowed` is the one function that decides. A verb, kind or API route without an action stops the
+start (`unlisted`).
 
 `RESERVED` actions have no route, verb or frame. `UNOFFERED` actions have a role and no interface
 yet: the interface that offers one takes it out of the set, so that the live tables and this one can
@@ -38,7 +38,7 @@ ACTIONS: Mapping[str, str | None] = {
 }
 RESERVED: frozenset[str] = frozenset({"delete"})
 UNOFFERED: frozenset[str] = frozenset({
-    "healthz", "meta", "commands", "history", "logs", "whoami", *FURTHER_KINDS,
+    "commands", "history", "logs", *FURTHER_KINDS,
     "token_create", "token_list", "token_revoke", "enrolment_token", "node_revoke", "audit",
 })
 
@@ -100,11 +100,14 @@ def grants(role: str | None, actions: Collection[str] | None = None) -> frozense
     return frozenset(name for name, needed in ACTIONS.items() if needed is not None and allowed(holder, name))
 
 
-def unlisted(verbs: Iterable[str], kinds: Iterable[str]) -> list[str]:
-    """The verbs and kinds that name no action that can be done."""
+def unlisted(
+    verbs: Iterable[str], kinds: Iterable[str], routes: Mapping[str, str | None] | None = None
+) -> list[str]:
+    """The verbs, kinds and API routes that name no action that can be done."""
 
     def done(action: str | None) -> bool:
         return action in ACTIONS and action not in RESERVED
 
     found = [verb for verb in verbs if verb != "command" and not done(VERB_ACTIONS.get(verb))]
-    return found + [kind for kind in kinds if kind == ABORT_KIND or not done(kind)]
+    found += [kind for kind in kinds if kind == ABORT_KIND or not done(kind)]
+    return found + [route for route, action in (routes or {}).items() if not done(action)]

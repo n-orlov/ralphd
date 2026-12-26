@@ -295,7 +295,7 @@ def test_no_generated_route_no_cookie_no_cors_and_nothing_of_a_request_in_the_ou
         printed = one.printed + one.child.stdout.read()
 
     for each, (status, headers) in zip(asked, answers, strict=True):
-        assert status == 404, each
+        assert status == (403 if b"\r\nOrigin: " in each else 404), each
         assert not [name for name in headers if name.startswith("access-control-")], each
         assert not {"set-cookie", "server", "location"} & headers.keys(), each
     assert said.encode() not in printed + command.errors.read_bytes()
@@ -317,7 +317,8 @@ def token_auth(command: Command) -> dict[str, str]:
 
 @pytest.mark.parametrize("host", ["127.0.0.1", "0.0.0.0"], ids=["loopback", "off_loopback"])
 def test_the_api_serves_tls_from_its_own_certificate(command, certificates, host) -> None:  # noqa: F811
-    command.configure(**API | {"api_host": host} | tls(certificates) | token_auth(command))
+    named = {"api_host": host, "api_host_names": ["127.0.0.1"]}  # what this client calls the listener
+    command.configure(**API | named | tls(certificates) | token_auth(command))
     trusting = ssl.create_default_context(cafile=certificates / "ca.pem")
 
     with running(command) as one:
@@ -340,7 +341,7 @@ def test_an_api_off_loopback_without_a_certificate_is_refused(command) -> None:
 
 
 def test_the_proxy_option_opens_an_api_off_loopback_and_warns_at_each_start(command) -> None:
-    proxy = {"api_host": "0.0.0.0", "api_plaintext_behind_tls_proxy": True}
+    proxy = {"api_host": "0.0.0.0", "api_host_names": ["127.0.0.1"], "api_plaintext_behind_tls_proxy": True}
     command.configure(**API | proxy | token_auth(command))
 
     for _ in range(2):
