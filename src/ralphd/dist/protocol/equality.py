@@ -47,6 +47,11 @@ def same_binding(one: Mapping[str, Any], other: Mapping[str, Any]) -> bool:
     return _same(one, other, BINDING_FIELDS, ())
 
 
+def same_principal_binding(one: Mapping[str, Any], other: Mapping[str, Any]) -> bool:
+    """`same_binding` of records that hold their principal (``protocol.command_records``)."""
+    return _same(one, other, (*BINDING_FIELDS, "principal"), ())
+
+
 def same_target(one: Mapping[str, Any], other: Mapping[str, Any]) -> bool:
     """The run, epoch and assignment two readings of one command id name."""
     return _same(one, other, TARGET_FIELDS, ())

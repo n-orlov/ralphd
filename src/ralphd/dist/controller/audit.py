@@ -1,0 +1,220 @@
+"""The audit log, the request bindings written beside it and `backup`'s journal (PRD B.7, D.3).
+
+Nothing calls these yet: the catalogue has their tables only from migration 2 on. Each returns the
+`Write`s of rows for the transition that commits them, so a write's effect, its binding and its audit
+row are one commit.
+
+An audit row never holds a credential, an argument's text or free text a caller supplied. An id or a
+target longer than `schema2.MAX_FIELD_BYTES` is held as its digest. A row for a caller who was not
+authenticated has no principal, and nothing that caller claimed but a node name on the worker listener.
+
+`backup` commits its binding, pending, and a row ``started`` before the file is made
+(`backup_started`); its outcome and a second row after it (`backup_finished`). A start that finds one
+unfinished records ``indeterminate`` (`backups_unfinished`).
+"""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass
+
+from ralphd.dist.controller.ledger import View, Write
+from ralphd.dist.protocol import codec
+from ralphd.dist.protocol.names import MAX_NAME_BYTES
+from ralphd.dist.store import schema2
+
+INDETERMINATE = "indeterminate"
+BACKUP_OUTCOMES: tuple[str, ...] = ("succeeded", "failed", INDETERMINATE)
+
+
+@dataclass(frozen=True)
+class Principal:
+    """Who a request is by: a token's id, or one of B.7's fixed names."""
+
+    id: str
+    name: str
+    role: str | None
+
+
+LOCAL = Principal("local", "local", "admin")
+
+
+@dataclass(frozen=True)
+class Request:
+    """What a write asks: by whom, over what, which action on which target.
+
+    `arguments` are the canonical bytes, of which only the digest and length are recorded.
+    `principal` is ``None`` for a caller who was not authenticated.
+    """
+
+    principal: Principal | None
+    interface: str
+    action: str | None = None
+    target: str | None = None
+    arguments: bytes = b"{}"
+    request_id: str | None = None
+    peer: str | None = None
+
+
+def digest(arguments: bytes) -> str:
+    return hashlib.sha256(arguments).hexdigest()
+
+
+def _is_node_name(name: str | None) -> bool:
+    return bool(name) and len(name.encode("utf-8")) <= MAX_NAME_BYTES
+
+
+_AUDIT_COLUMNS = (
+    "at", "principal", "name", "role", "interface", "peer", "action", "target", "request_id", "outcome",
+    "reason", "state", "kind", "arguments_sha256", "arguments_length", "count",
+)
+# the number is taken as the row is written, so the rows of one transition follow one another
+_AUDIT_ROW = (
+    f"INSERT INTO audit_log (number, {', '.join(_AUDIT_COLUMNS)})"
+    f" VALUES ((SELECT COALESCE(MAX(number), 0) + 1 FROM audit_log), {', '.join('?' for _ in _AUDIT_COLUMNS)})"
+)
+
+
+def audit_row(
+    request: Request, *, at: str, outcome: str, reason: str | None = None, state: str | None = None, count: int = 1
+) -> Write:
+    """One audit row of `request`."""
+    who = request.principal
+    command = who is not None and request.action in schema2.COMMAND_ACTIONS
+    target = request.target
+    # of such a caller's claims only a node name is kept, which the worker listener alone takes
+    if who is None and not (request.interface == "worker" and _is_node_name(target)):
+        target = None
+    return Write(_AUDIT_ROW, (
+        at,
+        None if who is None else who.id,
+        None if who is None else schema2.capped(who.name),
+        None if who is None else who.role,
+        request.interface,
+        request.peer,
+        request.action,
+        schema2.capped(target),
+        None if who is None else schema2.capped(request.request_id),
+        outcome,
+        reason,
+        None if who is None else state,
+        request.action if command else None,
+        digest(request.arguments) if command else None,
+        len(request.arguments) if command else None,
+        count,
+    ))
+
+
+def binding_row(request: Request, *, state: str, outcome: object, generation: int) -> Write:
+    """The request binding of an accepted write; `outcome` is what its retry is answered with, ``None``
+    while pending and for a command, whose answer its command binding holds."""
+    if request.principal is None or request.request_id is None or request.action is None:
+        raise ValueError("a request binding needs a principal, an id and an action")
+    return Write(
+        "INSERT INTO request_bindings"
+        " (request_id, principal, action, target, digest, state, outcome, bound_generation)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            request.request_id,
+            request.principal.id,
+            request.action,
+            request.target,
+            digest(request.arguments),
+            state,
+            None if outcome is None else codec.canonical_dumps(outcome).decode("utf-8"),
+            generation,
+        ),
+    )
+
+
+def acceptance_rows(view: View, request: Request, *, at: str, outcome: object = None) -> list[Write]:
+    """The binding and the acceptance row of a write, to commit with its effect.
+
+    A command is pending until its command binding has its answer; any other write ends in this
+    commit, with `outcome`, and has one. A write without a request id (D.3) has the row alone.
+    """
+    if request.action == schema2.BACKUP_ACTION:
+        raise ValueError("backup is journalled")
+    command = request.action in schema2.COMMAND_ACTIONS
+    state = "pending" if command else "final"
+    writes = [audit_row(request, at=at, outcome="accepted", state=state)]
+    if request.action not in schema2.NO_REQUEST_ID_ACTIONS:
+        if command != (outcome is None):
+            raise ValueError("a command's binding holds no outcome, and every other write's does")
+        writes.append(binding_row(request, state=state, outcome=outcome, generation=view.next_generation))
+    return writes
+
+
+def replay_rows(request: Request, *, at: str, state: str) -> list[Write]:
+    """The row of a retry that collects the recorded outcome, with the state it found (D.3, D.4)."""
+    return [audit_row(request, at=at, outcome="replayed", state=state)]
+
+
+def refusal_rows(request: Request, *, at: str, reason: str, count: int = 1) -> list[Write]:
+    """The row of a refused write, which binds nothing; `count` of them for counted refusals."""
+    return [audit_row(request, at=at, outcome="refused", reason=reason, count=count)]
+
+
+# ---- backup's journal ---------------------------------------------------------------------------
+
+
+def backup_started(view: View, request: Request, *, at: str) -> list[Write]:
+    """The pending binding and the row ``started``, to commit before the file is made."""
+    if request.action != schema2.BACKUP_ACTION or request.target is not None:
+        raise ValueError("a backup's path is the caller's text: it is in its arguments, and has no target")
+    return [
+        audit_row(request, at=at, outcome="started", state="pending"),
+        binding_row(request, state="pending", outcome=None, generation=view.next_generation),
+    ]
+
+
+def backup_record(view: View, request_id: str) -> dict[str, object] | None:
+    """What a retry of a backup's id is answered with: ``pending``, or its recorded outcome; ``None``
+    when no backup is bound to it."""
+    row = view.one(
+        "SELECT state, outcome FROM request_bindings WHERE request_id = ? AND action = ?",
+        (request_id, schema2.BACKUP_ACTION),
+    )
+    if row is None:
+        return None
+    return {"outcome": "pending", "reason": None} if row[0] == "pending" else codec.decode(row[1])
+
+
+def backup_finished(view: View, request_id: str, *, at: str, outcome: str, reason: str | None = None) -> list[Write]:
+    """The outcome of a pending backup and its second row; nothing when none is pending under the id.
+
+    It asks nothing of the stop or of the token (B.7): what was started is recorded.
+    """
+    if outcome not in BACKUP_OUTCOMES:
+        raise ValueError(f"not a backup's outcome: {outcome!r}")
+    row = view.one(
+        "SELECT a.principal, a.name, a.role, a.interface, a.peer FROM request_bindings r"
+        " JOIN audit_log a ON a.request_id = ? AND a.outcome = 'started'"
+        " WHERE r.request_id = ? AND r.action = ? AND r.state = 'pending'",
+        (schema2.capped(request_id), request_id, schema2.BACKUP_ACTION),
+    )
+    if row is None:
+        return []
+    principal, name, role, interface, peer = row
+    request = Request(
+        Principal(principal, name, role), interface, schema2.BACKUP_ACTION, request_id=request_id, peer=peer
+    )
+    record = codec.canonical_dumps({"outcome": outcome, "reason": reason}).decode("utf-8")
+    return [
+        audit_row(request, at=at, outcome=outcome, reason=reason, state="final"),
+        Write(
+            "UPDATE request_bindings SET state = 'final', outcome = ? WHERE request_id = ? AND state = 'pending'",
+            (record, request_id),
+        ),
+    ]
+
+
+def backups_unfinished(view: View, *, at: str) -> list[Write]:
+    """A start's recovery: every backup still pending is ``indeterminate``, and no file is made."""
+    writes: list[Write] = []
+    for (request_id,) in view.rows(
+        "SELECT request_id FROM request_bindings WHERE action = ? AND state = 'pending' ORDER BY rowid",
+        (schema2.BACKUP_ACTION,),
+    ):
+        writes += backup_finished(view, request_id, at=at, outcome=INDETERMINATE)
+    return writes

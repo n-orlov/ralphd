@@ -898,6 +898,15 @@ CALLERS: dict[str, str] = {
     "controller.events.commit_writes": "controller.assignments.receive_frame.ordinary",
     "controller.assignments._finished_writes": "receive_frame.ordinary",
     "controller.assignments._result_writes": "receive_frame.ordinary",
+    # the audit log's rows and backup's journal: what nothing calls yet has no callers
+    "controller.audit.audit_row": "acceptance_rows replay_rows refusal_rows backup_started backup_finished",
+    "controller.audit.binding_row": "acceptance_rows backup_started",
+    "controller.audit.acceptance_rows": "",
+    "controller.audit.replay_rows": "",
+    "controller.audit.refusal_rows": "",
+    "controller.audit.backup_started": "",
+    "controller.audit.backup_finished": "backups_unfinished",
+    "controller.audit.backups_unfinished": "",
 }
 # handed by the first function to the second as that keyword, which only writers there call
 CALLBACKS: dict[str, tuple[str, str, str]] = {

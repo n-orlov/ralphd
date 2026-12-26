@@ -67,6 +67,9 @@ Relations (:data:`RELATIONS`):
     are evidence and may still be raised, each with the ownerless, unpinned run row that a hold of an
     unknown run commits beside itself: such a run without a hold of its own generation is no evidence.
 
+A catalogue is checked by the schema version it stores: a version 2 file against version 2's tables
+and types, a1's relations and those :mod:`ralphd.dist.store.relations2` adds.
+
 ``classify_with_consistency`` runs :func:`classify_copy` and then this check on one private copy, in
 that order, so ``catalogue_inconsistent`` is only ever the answer for a file every earlier row passed.
 """
@@ -85,6 +88,7 @@ from ralphd.dist.protocol import codec
 from ralphd.dist.protocol.causes import HOLD_CAUSES, STOP_CAUSES
 from ralphd.dist.protocol.frames import TUPLE_FIELDS, tuple_form_cause
 from ralphd.dist.store import classify as cls
+from ralphd.dist.store import relations2, schema2
 from ralphd.dist.store.catalogue import CATALOGUE_TABLES, MIGRATIONS, Migration
 
 INCONSISTENT = "catalogue_inconsistent"
@@ -221,6 +225,10 @@ _TYPES: Mapping[str, Mapping[str, tuple[type, bool, int]]] = {
     },
 }
 assert set(_TYPES) == set(CATALOGUE_TABLES)
+_TYPES_2: Mapping[str, Mapping[str, tuple[type, bool, int]]] = {
+    **{table: {**columns, **schema2.ADDED_TYPES.get(table, {})} for table, columns in _TYPES.items()},
+    **schema2.TYPES,
+}
 
 # the tables whose rows carry a generation (column name), checked against the catalogue's own
 _GENERATIONS: Mapping[str, str] = {
@@ -241,7 +249,7 @@ class _Findings:
         self.dropped = 0
 
     def add(self, relation: str, detail: str) -> None:
-        assert relation in RELATIONS, relation
+        assert relation in RELATIONS or relation in relations2.RELATIONS, relation
         if len(self.items) >= MAX_FINDINGS:
             self.dropped += 1
             return
@@ -265,8 +273,10 @@ def _rows(conn: sqlite3.Connection, table: str) -> list[dict[str, Any]]:
     return [dict(zip(names, row, strict=True)) for row in cursor.fetchall()]
 
 
-def _check_types(table: str, rows: Sequence[Mapping[str, Any]], out: _Findings) -> None:
-    for column, (kind, nullable, minimum) in _TYPES[table].items():
+def _check_types(
+    table: str, rows: Sequence[Mapping[str, Any]], out: _Findings, types: Mapping[str, tuple[type, bool, int]]
+) -> None:
+    for column, (kind, nullable, minimum) in types.items():
         for row in rows:
             value = row[column]
             if isinstance(value, _BadText):
@@ -358,28 +368,42 @@ def check_consistency(conn: sqlite3.Connection) -> list[Finding]:
         conn.text_factory = previous
 
 
+def _stored_version(conn: sqlite3.Connection) -> int:
+    """The version whose tables the file is checked against: 2 when it says so, else 1."""
+    try:
+        row = conn.execute("SELECT schema_version FROM catalogue_meta WHERE id = 1").fetchone()
+    except sqlite3.OperationalError:  # no such table or column: version 1's check names what is missing
+        return 1
+    return 2 if row is not None and row[0] == 2 else 1
+
+
 def _check(conn: sqlite3.Connection) -> list[Finding]:
     out = _Findings()
+    version = _stored_version(conn)
+    tables, types = CATALOGUE_TABLES, _TYPES
+    if version == 2:
+        tables, types = (*CATALOGUE_TABLES, *schema2.TABLES), _TYPES_2
     existing = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    missing = [t for t in CATALOGUE_TABLES if t not in existing]
+    missing = [t for t in tables if t not in existing]
     if missing:
         out.add("schema_tables", f"missing tables {missing}")
         return out.items
-    data = {table: _rows(conn, table) for table in CATALOGUE_TABLES}
+    data = {table: _rows(conn, table) for table in tables}
     for table, rows in data.items():
         columns = [r[1] for r in conn.execute(f"PRAGMA table_info({table})")]  # noqa: S608 - this module's constants
-        absent = [c for c in _TYPES[table] if c not in columns]
+        absent = [c for c in types[table] if c not in columns]
         if absent:
             out.add("types", f"{table} has no column {', '.join(absent)}")
             continue
-        _check_types(table, rows, out)
+        _check_types(table, rows, out, types[table])
     meta_rows = data["catalogue_meta"]
     if out.items or len(meta_rows) != 1:
         return out.items  # the later relations compare values; a mistyped one cannot be compared
     cid, top = meta_rows[0]["catalogue_id"], meta_rows[0]["generation"]
 
     _check_references(conn, data, out)
-    _check_generations(data, top, out)
+    generations = {**_GENERATIONS, **schema2.GENERATIONS} if version == 2 else _GENERATIONS
+    _check_generations(data, top, out, generations)
     nodes = {r["name"]: r for r in data["nodes"]}
     _check_registrations(data, nodes, out)
     jobs = {r["job_id"]: r for r in data["jobs"]}
@@ -397,6 +421,9 @@ def _check(conn: sqlite3.Connection) -> list[Finding]:
     _check_bindings(data, by_id, out)
     _check_causes(data, out)
     _check_frozen(data, runs, out)
+    if version == 2:
+        for relation, detail in relations2.check(data):
+            out.add(relation, detail)
     return out.items
 
 
@@ -419,8 +446,10 @@ def _check_references(conn: sqlite3.Connection, data: Mapping[str, list[dict[str
                 out.add("references", f"{_ident(table, r)} names a missing assignment {r['assignment_id']}")
 
 
-def _check_generations(data: Mapping[str, list[dict[str, Any]]], top: int, out: _Findings) -> None:
-    for table, column in _GENERATIONS.items():
+def _check_generations(
+    data: Mapping[str, list[dict[str, Any]]], top: int, out: _Findings, generations: Mapping[str, str]
+) -> None:
+    for table, column in generations.items():
         for r in data[table]:
             if r[column] > top:
                 out.add("generations", f"{_ident(table, r)} {column} {r[column]} is above the catalogue's {top}")
@@ -693,11 +722,13 @@ def inspect(
     connect: Callable[..., sqlite3.Connection] = sqlite3.connect,
     copier: cls.Copier = cls._copy_file,
     scratch_dir: str | os.PathLike[str] | None = None,
+    then: Callable[[sqlite3.Connection, cls.Classification], cls.Classification] | None = None,
 ) -> tuple[cls.Classification, list[Finding]]:
     """Classify the catalogue at ``path`` (rows 2-5, 7-9), then check its relations (row 6), on one private copy.
 
     The original, its ``-wal`` and its ``-shm`` are only ever read. Returns the classification (reason
-    ``catalogue_inconsistent`` when a relation fails) and every finding.
+    ``catalogue_inconsistent`` when a relation fails) and every finding. `then` judges further a file
+    that passed both, reading the same copy.
     """
     try:
         with cls.private_copy(path, copier=copier, scratch_dir=scratch_dir) as copy:
@@ -710,6 +741,8 @@ def inspect(
                     conn.execute("PRAGMA query_only=ON")
                     conn.execute("BEGIN")
                     findings = check_consistency(conn)
+                    if then is not None and not findings:
+                        first = then(conn, first)
                 finally:
                     conn.close()
             except sqlite3.Error as exc:

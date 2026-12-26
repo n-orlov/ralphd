@@ -1,0 +1,200 @@
+"""Migration 2 (PRD A.4): API tokens, enrolment tokens, node keys, request bindings and the audit log.
+
+:data:`MIGRATION` is not in ``catalogue.MIGRATIONS``: no start applies it yet, and only tests pass
+:data:`MIGRATIONS` to the migration mechanism.
+
+Command bindings gain ``principal``, ``principal_name`` and ``legacy``, which the migration sets on
+every row it finds; a row has a principal exactly when it is not legacy. A node gains
+``revoked_generation`` and the catalogue's one row ``first_admin_generation`` (B.6's mark). An audit
+row is never updated or deleted: triggers abort both, and a ``REPLACE`` of a number that is there.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Mapping
+
+from ralphd.dist.protocol.command_records import COMMAND_KINDS
+from ralphd.dist.protocol.frames import ABORT_KIND
+from ralphd.dist.store.catalogue import MIGRATIONS as V1_MIGRATIONS
+from ralphd.dist.store.catalogue import Migration
+
+TABLES: tuple[str, ...] = ("api_tokens", "enrolment_tokens", "node_keys", "request_bindings", "audit_log")
+
+ROLES: tuple[str, ...] = ("viewer", "operator", "admin")
+ENROLMENT_STATES: tuple[str, ...] = ("open", "used", "closed")
+BINDING_STATES: tuple[str, ...] = ("pending", "final")
+INTERFACES: tuple[str, ...] = ("api", "socket", "worker", "offline")
+# what an audit row records. `ACCEPTANCES` are the rows of an accepted write: `started` is backup's,
+# whose other rows say what became of it
+OUTCOMES: tuple[str, ...] = ("accepted", "replayed", "refused", "started", "succeeded", "failed", "indeterminate")
+ACCEPTANCES: tuple[str, ...] = ("accepted", "started")
+
+# the actions whose request binding is matched by a command binding
+COMMAND_ACTIONS: tuple[str, ...] = (*COMMAND_KINDS, ABORT_KIND)
+BACKUP_ACTION = "backup"
+# the writes that have no request id (D.3): an enrolment by a worker and B.6's two paths
+NO_REQUEST_ID_ACTIONS: tuple[str, ...] = ("enrol", "first_admin", "new_admin_token")
+# B.7's fixed principals; beside them `node:<name>`, and a token's id
+FIXED_PRINCIPALS: tuple[str, ...] = ("local", "bootstrap", "offline")
+NODE_PRINCIPAL = "node:"
+
+MAX_FIELD_BYTES = 255
+
+
+def capped(text: str | None) -> str | None:
+    """A caller's id or name as an audit row holds it: itself up to `MAX_FIELD_BYTES`, else its digest."""
+    if text is None or len(data := text.encode("utf-8")) <= MAX_FIELD_BYTES:
+        return text
+    return f"sha256:{hashlib.sha256(data).hexdigest()}"
+
+
+def _words(words: tuple[str, ...]) -> str:
+    return ", ".join(f"'{word}'" for word in words)
+
+
+_BINDING_COLUMNS = "command_id, run_id, epoch, assignment_id, kind, arguments, bound_generation, answer"
+
+STATEMENTS: tuple[str, ...] = (
+    "ALTER TABLE catalogue_meta ADD COLUMN first_admin_generation INTEGER",
+    "ALTER TABLE nodes ADD COLUMN revoked_generation INTEGER",
+    # rebuilt, not altered: the two checks are across columns. The rowids, which order deliveries, stay
+    """CREATE TABLE command_bindings_2 (
+        command_id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL REFERENCES runs (run_id),
+        epoch INTEGER NOT NULL CHECK (epoch >= 1),
+        assignment_id TEXT NOT NULL REFERENCES assignments (assignment_id),
+        kind TEXT NOT NULL,
+        arguments TEXT NOT NULL,
+        bound_generation INTEGER NOT NULL CHECK (bound_generation >= 1),
+        answer TEXT,
+        principal TEXT,
+        principal_name TEXT,
+        legacy INTEGER NOT NULL CHECK (legacy IN (0, 1)),
+        CHECK ((principal IS NULL) = (legacy = 1)),
+        CHECK ((principal_name IS NULL) = (legacy = 1))
+    ) STRICT""",
+    (
+        f"INSERT INTO command_bindings_2 (rowid, {_BINDING_COLUMNS}, legacy)"
+        f" SELECT rowid, {_BINDING_COLUMNS}, 1 FROM command_bindings"
+    ),
+    "DROP TABLE command_bindings",
+    "ALTER TABLE command_bindings_2 RENAME TO command_bindings",
+    f"""CREATE TABLE api_tokens (
+        token_id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        role TEXT NOT NULL CHECK (role IN ({_words(ROLES)})),
+        actions TEXT,
+        token_sha256 TEXT NOT NULL,
+        creator TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        revoked_at INTEGER,
+        created_generation INTEGER NOT NULL CHECK (created_generation >= 1)
+    ) STRICT""",
+    f"""CREATE TABLE enrolment_tokens (
+        token_id TEXT PRIMARY KEY,
+        node TEXT NOT NULL,
+        token_sha256 TEXT NOT NULL,
+        creator TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ({_words(ENROLMENT_STATES)})),
+        key_id TEXT,
+        created_generation INTEGER NOT NULL CHECK (created_generation >= 1)
+    ) STRICT""",
+    # no key of `nodes`: a key of a node that is not there is the consistency check's to name
+    """CREATE TABLE node_keys (
+        key_id TEXT PRIMARY KEY,
+        node TEXT NOT NULL,
+        public_key TEXT NOT NULL,
+        current INTEGER NOT NULL CHECK (current IN (0, 1)),
+        created_generation INTEGER NOT NULL CHECK (created_generation >= 1)
+    ) STRICT""",
+    f"""CREATE TABLE request_bindings (
+        request_id TEXT PRIMARY KEY,
+        principal TEXT NOT NULL,
+        action TEXT NOT NULL,
+        target TEXT,
+        digest TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ({_words(BINDING_STATES)})),
+        outcome TEXT,
+        bound_generation INTEGER NOT NULL CHECK (bound_generation >= 1)
+    ) STRICT""",
+    f"""CREATE TABLE audit_log (
+        number INTEGER PRIMARY KEY CHECK (number >= 1),
+        at TEXT NOT NULL,
+        principal TEXT,
+        name TEXT,
+        role TEXT,
+        interface TEXT NOT NULL CHECK (interface IN ({_words(INTERFACES)})),
+        peer TEXT,
+        action TEXT,
+        target TEXT,
+        request_id TEXT,
+        outcome TEXT NOT NULL CHECK (outcome IN ({_words(OUTCOMES)})),
+        reason TEXT,
+        state TEXT CHECK (state IN ({_words(BINDING_STATES)})),
+        kind TEXT,
+        arguments_sha256 TEXT,
+        arguments_length INTEGER,
+        count INTEGER NOT NULL CHECK (count >= 1)
+    ) STRICT""",
+    """CREATE TRIGGER audit_log_no_update BEFORE UPDATE ON audit_log
+    BEGIN SELECT RAISE(ABORT, 'audit rows are never updated'); END""",
+    """CREATE TRIGGER audit_log_no_delete BEFORE DELETE ON audit_log
+    BEGIN SELECT RAISE(ABORT, 'audit rows are never deleted'); END""",
+    # REPLACE deletes without the delete trigger
+    """CREATE TRIGGER audit_log_no_replace BEFORE INSERT ON audit_log
+    WHEN EXISTS (SELECT 1 FROM audit_log WHERE number = NEW.number)
+    BEGIN SELECT RAISE(ABORT, 'audit rows are never replaced'); END""",
+)
+
+MIGRATION = Migration(2, STATEMENTS)
+MIGRATIONS: tuple[Migration, ...] = (*V1_MIGRATIONS, MIGRATION)
+
+# for the consistency check: column -> (python type, nullable, minimum for an integer)
+_S, _I = str, int
+_TEXT, _MAYBE_TEXT = (_S, False, 0), (_S, True, 0)
+_GENERATION, _MAYBE_GENERATION = (_I, False, 1), (_I, True, 1)
+_TIME, _MAYBE_TIME = (_I, False, 0), (_I, True, 0)
+
+# the columns the migration adds to version 1's tables
+ADDED_TYPES: Mapping[str, Mapping[str, tuple[type, bool, int]]] = {
+    "catalogue_meta": {"first_admin_generation": _MAYBE_GENERATION},
+    "nodes": {"revoked_generation": _MAYBE_GENERATION},
+    "command_bindings": {"principal": _MAYBE_TEXT, "principal_name": _MAYBE_TEXT, "legacy": (_I, False, 0)},
+}
+TYPES: Mapping[str, Mapping[str, tuple[type, bool, int]]] = {
+    "api_tokens": {
+        "token_id": _TEXT, "name": _TEXT, "role": _TEXT, "actions": _MAYBE_TEXT, "token_sha256": _TEXT,
+        "creator": _TEXT, "created_at": _TIME, "expires_at": _TIME, "revoked_at": _MAYBE_TIME,
+        "created_generation": _GENERATION,
+    },
+    "enrolment_tokens": {
+        "token_id": _TEXT, "node": _TEXT, "token_sha256": _TEXT, "creator": _TEXT, "created_at": _TIME,
+        "expires_at": _TIME, "state": _TEXT, "key_id": _MAYBE_TEXT, "created_generation": _GENERATION,
+    },
+    "node_keys": {
+        "key_id": _TEXT, "node": _TEXT, "public_key": _TEXT, "current": (_I, False, 0),
+        "created_generation": _GENERATION,
+    },
+    "request_bindings": {
+        "request_id": _TEXT, "principal": _TEXT, "action": _TEXT, "target": _MAYBE_TEXT, "digest": _TEXT,
+        "state": _TEXT, "outcome": _MAYBE_TEXT, "bound_generation": _GENERATION,
+    },
+    "audit_log": {
+        "number": _GENERATION, "at": _TEXT, "principal": _MAYBE_TEXT, "name": _MAYBE_TEXT, "role": _MAYBE_TEXT,
+        "interface": _TEXT, "peer": _MAYBE_TEXT, "action": _MAYBE_TEXT, "target": _MAYBE_TEXT,
+        "request_id": _MAYBE_TEXT, "outcome": _TEXT, "reason": _MAYBE_TEXT, "state": _MAYBE_TEXT,
+        "kind": _MAYBE_TEXT, "arguments_sha256": _MAYBE_TEXT, "arguments_length": _MAYBE_TIME,
+        "count": _GENERATION,
+    },
+}
+# the new tables whose rows carry a generation; none of them is frozen by the stop or a hold (B.7)
+GENERATIONS: Mapping[str, str] = {
+    "api_tokens": "created_generation",
+    "enrolment_tokens": "created_generation",
+    "node_keys": "created_generation",
+    "request_bindings": "bound_generation",
+}

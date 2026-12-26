@@ -27,6 +27,13 @@ An applied command is one line of the oracle file, durable before anything else 
 ``note``'s line holds its id and the count it made, and the counter is read from those lines: there is
 no other record of it, so a kill at any point leaves a note counted with its id or not applied at all.
 
+An inbox entry in version 2's form holds the binding's principal
+(`ralphd.dist.protocol.command_records`). The engine also applies ``steer``, ``budget``, ``answer``,
+``rule`` and ``amend`` from such entries, each once; the oracle line of any command from one holds its
+arguments and principal. An a1 entry is taken as before, those kinds unknown.
+
+With ``history=True`` it writes its run's history as well (`ralphd.testing.distfake.history`).
+
 The response barrier stands between a ``note``'s effect and its reply. The command's line is durable
 first, then the reached marker (`barrier_reached`), and until the scenario calls
 `release_barrier` (or puts any file at `barrier_release_path`) the engine does nothing: no reply, no
@@ -53,7 +60,7 @@ import sys
 from typing import Any, NamedTuple
 
 from ralphd.dist.lock import RunLock
-from ralphd.dist.protocol import codec, engine_records, seam
+from ralphd.dist.protocol import codec, command_records, engine_records, seam
 from ralphd.dist.protocol.clock import Clock, SystemClock, Timer
 from ralphd.dist.protocol.durable import (
     REAL,
@@ -63,6 +70,7 @@ from ralphd.dist.protocol.durable import (
     read_record,
     write_record,
 )
+from ralphd.testing.distfake.history import History
 
 ORACLE_FILE = "oracle.jsonl"
 BARRIER_DIR = "barrier"
@@ -225,6 +233,7 @@ class FakeEngine:
         pid: int | None = None,
         start_time: int | None = None,
         argv: list[str] | None = None,
+        history: bool = False,
     ) -> None:
         self.script = parse_script(payload)
         self.run_dir = os.fspath(run_dir)
@@ -233,6 +242,9 @@ class FakeEngine:
         self.marker = marker
         self.clock = clock
         self.fs = fs
+        self.history = (
+            History(self.run_dir, assignment=assignment, epoch=epoch, clock=clock, fs=fs) if history else None
+        )
         self.pid = os.getpid() if pid is None else pid
         self.start_time = engine_records.proc_start_time(self.pid) if start_time is None else start_time
         self.argv = list(sys.orig_argv) if argv is None else list(argv)
@@ -284,6 +296,8 @@ class FakeEngine:
             self._record("source_exists")
             self.fs.unlock(self._lock)
             return False
+        if self.history is not None:
+            self.history.start()
         self._enter_hold()
         return True
 
@@ -326,6 +340,8 @@ class FakeEngine:
         if self._source is not None:
             os.close(self._source)
             self._source = None
+        if self.history is not None:
+            self.history.close()
         if self._lock is not None:
             self._lock.release()
         if self._wake is not None:
@@ -397,6 +413,8 @@ class FakeEngine:
         self.fs.write(self._source, line)
         self.fs.fsync(self._source)
         self._record("event", seq=seq, content=content)
+        if self.history is not None:
+            self.history.event(seq)
         self.count = seq
         self._length += len(line)
         self._chain = engine_records.chain_hash(self._chain, line)
@@ -412,7 +430,7 @@ class FakeEngine:
             if is_temporary(name):
                 continue
             try:
-                command = read_record(os.path.join(inbox, name), engine_records.COMMAND_FIELDS, self.fs)
+                command = command_records.read_inbox(os.path.join(inbox, name), self.fs)
             except UnreadableRecord:
                 command = None
             if command is None:  # not a command: it gets no reply
@@ -433,6 +451,12 @@ class FakeEngine:
         if command["epoch"] != self.epoch and seam.enabled("epoch_check"):
             return "refused", "other_epoch"
         applied = {"command": command["command"], "kind": command["kind"]}
+        if "principal" in command:  # version 2's form
+            applied |= {"arguments": command["arguments"], "principal": command["principal"]}
+            if command["kind"] in command_records.FURTHER_KINDS:
+                if not self._applied(command["command"]):
+                    self._record("command", **applied)  # this line is the effect
+                return "ok", None
         if command["kind"] == "release":
             self._record("command", **applied)
             self.release()
@@ -442,6 +466,9 @@ class FakeEngine:
             self._record("command", **applied, count=count)  # this line is the counter
             return "ok", count
         return "refused", "unknown_kind"
+
+    def _applied(self, command: str) -> bool:
+        return any(r["record"] == "command" and r["command"] == command for r in read_oracle(self.run_dir))
 
     def _reach_barrier(self, command: str, count: int) -> None:
         engine_records.make_epoch_dir(_barrier_dir(self.run_dir, self.epoch), self.fs)
@@ -486,6 +513,8 @@ class FakeEngine:
         self._cancel_timer()
         self.fs.close(self._source)
         self._source = None
+        if self.history is not None:
+            self.history.finish(self.script.outcome)  # durable before the exit record
         self._write_identity(
             {"assignment": self.assignment, "outcome": self.script.outcome, "mark": self._mark()}
         )

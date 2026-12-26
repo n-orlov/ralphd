@@ -31,10 +31,14 @@ def cause(assignment: str, run: str, state: str) -> str:
     return f"assignment {assignment} of run {run} is {state}"
 
 
+# the words all three processes refuse with: what is not drained, and what to do about unsettled work
+NOT_DRAINED = "is a1's and is not drained"
+UPGRADE_STEPS = "Start the old version again, let each run finish or abort it, then upgrade"
+
+
 def refusal(causes: Iterable[str]) -> str:
     """The words the worker and the launcher refuse with, each cause named."""
     return (
-        f"this directory is a1's and is not drained: {'; '.join(causes)}. Start the old version again, let "
-        "each run finish or abort it, then upgrade. A held run can never be drained: such an installation "
-        "stays on the old version"
+        f"this directory {NOT_DRAINED}: {'; '.join(causes)}. {UPGRADE_STEPS}. A held run can never be "
+        "drained: such an installation stays on the old version"
     )
