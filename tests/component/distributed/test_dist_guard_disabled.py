@@ -30,6 +30,7 @@ from tests.component.distributed.test_dist_guard_inventory import (
     outside_rows,
     run_witness,
     table_rows,
+    wave_rows,
 )
 
 pytestmark = pytest.mark.component
@@ -168,6 +169,14 @@ NOMINATED_OUTSIDE: dict[tuple[str, str], str] = {
 }
 
 
+# this wave's guards, an inventory of their own: (guard, variant of its witness) -> the assertion the
+# disabled guard fails
+NOMINATED_WAVE: dict[tuple[str, str], str] = {
+    ("offloopback_needs_node_key", "wildcard_and_proxy"):
+        "refusal: a worker listener another machine could reach was not refused worker_listener_needs_keys",
+}
+
+
 def kill_problems(
     category: str, guards: list[str], nominated: str, failed: list[AssertionError], bypassed: dict[str, int]
 ) -> list[str]:
@@ -258,6 +267,45 @@ def test_every_guard_outside_the_table_has_its_nomination_in_its_category() -> N
     assert set(rows_of) == set(NOMINATED_OUTSIDE)
     assert [key for key, category in rows_of.items() if not NOMINATED_OUTSIDE[key].startswith(f"{category}: ")] == []
     assert len({guard for guard, _ in rows_of}) == 31
+
+
+def wave() -> list:
+    found = []
+    for guard, category, codes, node in wave_rows():
+        variant = node.rpartition("[")[2].rstrip("]")
+        found.append(
+            pytest.param(guard, category, codes, node, NOMINATED_WAVE[guard, variant], id=f"{guard}-{variant}")
+        )
+    return found
+
+
+@pytest.mark.parametrize("guard, category, codes, node, expected", wave())
+def test_disabled_guard_of_this_wave_is_killed(
+    guard: str, category: str, codes: tuple[str, ...], node: str, expected: str, request: pytest.FixtureRequest
+) -> None:
+    nominated.reset()
+    failed = disabled_run([guard], node, request)
+
+    assert kill_problems(category, [guard], expected, failed, seam.bypassed()) == []
+    assert guard in nominated.asked(), f"{guard} was not reached at the nominated transition"
+
+
+@pytest.mark.parametrize("guard, category, codes, node, expected", wave())
+def test_the_witness_of_this_wave_passes_with_its_guard(
+    guard: str, category: str, codes: tuple[str, ...], node: str, expected: str, request: pytest.FixtureRequest
+) -> None:
+    seam.reset_hits()
+    nominated.reset()
+    run_witness(node, request)
+
+    assert guard in nominated.asked() and not seam.bypassed()
+    assert [code for code in codes if code not in expected] == []
+
+
+def test_every_guard_of_this_wave_has_its_nomination_in_its_category() -> None:
+    rows_of = {(guard, node.rpartition("[")[2].rstrip("]")): category for guard, category, _, node in wave_rows()}
+    assert set(rows_of) == set(NOMINATED_WAVE)
+    assert [key for key, category in rows_of.items() if not NOMINATED_WAVE[key].startswith(f"{category}: ")] == []
 
 
 def test_every_row_from_1_to_76_has_its_nomination_in_its_category() -> None:

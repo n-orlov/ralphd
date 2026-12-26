@@ -158,6 +158,12 @@ welcome_catalogue_check catalogue_mismatch refusals other_catalogue
 worker_locked worker_locked refusals second_worker
 """
 TABLE_WITNESSES = 77  # 76 rows, row 72 with a command variant beside its event one
+OUTSIDE_GUARDS = 31
+
+# the guards of the authenticated controller, an inventory of their own beside F.2's, in OUTSIDE's columns
+WAVE = """
+offloopback_needs_node_key worker_listener_needs_keys listener wildcard_and_proxy
+"""
 
 
 def table_rows() -> list[tuple[list[str], str, str]]:
@@ -171,14 +177,19 @@ def table_rows() -> list[tuple[list[str], str, str]]:
     return found
 
 
-def outside_rows() -> list[tuple[str, str, tuple[str, ...], str]]:
-    """The witnesses of the guards outside the table: guard, category, refusal codes and node."""
+def outside_rows(listed: str = OUTSIDE) -> list[tuple[str, str, tuple[str, ...], str]]:
+    """The witnesses of the guards outside the table (or of another list in its columns): guard,
+    category, refusal codes and node."""
     found = []
-    for line in OUTSIDE.strip().splitlines():
+    for line in listed.strip().splitlines():
         guard, shown, module, variant = line.split()
         category, codes = (shown, ()) if shown in CATEGORIES else (REFUSAL, tuple(shown.split(",")))
         found.append((guard, category, codes, f"test_dist_guards_{module}.py::test_guard_{guard}[{variant}]"))
     return found
+
+
+def wave_rows() -> list[tuple[str, str, tuple[str, ...], str]]:
+    return outside_rows(WAVE)
 
 
 def expected_map() -> dict[str, list[tuple]]:
@@ -187,10 +198,10 @@ def expected_map() -> dict[str, list[tuple]]:
     for ids, category, node in table_rows():
         for guard in ids:
             found.setdefault(guard, []).append((node, category, ()))
-    outside = outside_rows()
-    assert found.keys().isdisjoint(guard for guard, *_ in outside), "a guard of the table is listed again"
-    for guard, category, codes, node in outside:
-        found.setdefault(guard, []).append((node, category, codes))
+    for listed in (outside_rows(), wave_rows()):
+        assert found.keys().isdisjoint(guard for guard, *_ in listed), "a guard is listed again"
+        for guard, category, codes, node in listed:
+            found.setdefault(guard, []).append((node, category, codes))
     return found
 
 
@@ -220,6 +231,16 @@ def test_the_registry_and_the_expected_map_agree() -> None:
     assert {category for shown in expected.values() for _, category, _ in shown} == set(CATEGORIES)
     assert [guard for guard, shown in expected.items() if len(set(shown)) != len(shown)] == []
     assert differences(declared_map(GUARDS), expected) == []
+
+
+def test_this_wave_s_guards_are_an_inventory_beside_f2_s() -> None:
+    table = {guard for ids, _, _ in table_rows() for guard in ids}
+    outside = {guard for guard, *_ in outside_rows()}
+    wave = {guard for guard, *_ in wave_rows()}
+
+    assert (len(table_rows()), len(outside)) == (TABLE_WITNESSES, OUTSIDE_GUARDS)
+    assert wave and wave.isdisjoint(table | outside)
+    assert set(GUARDS) == table | outside | wave
 
 
 def altered(guard: str, index: int, **fields) -> tuple[Witness, ...]:

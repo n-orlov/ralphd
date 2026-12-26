@@ -119,7 +119,8 @@ the certificates in that file are the only ones trusted; without it the system s
 turns verification off: the configuration refuses any key it does not name, and the adapter accepts a TLS
 context only for `wss://` and only if it verifies both, refusing any other as `unverified_tls`. A link
 that fails verification, like any failed dial, is printed and redialled after the backoff; nothing is sent
-on it. The controller's own listener is `ws://`: TLS in front of it is a terminating proxy's.
+on it. The controller's own listener is `ws://`, on loopback only, and no TLS proxy may be declared in
+front of it (see [The worker listener](#the-worker-listener)).
 
 ## The admin interface
 
@@ -253,7 +254,8 @@ the earlier migrations stay applied. A file at a version newer than the build kn
 `python -m ralphd.dist.controller [--init] <config>` reads one JSON object: `listen_host` and `listen_port`
 (where workers connect), `catalogue` (the catalogue file), `admin_socket` (an absolute path) and
 `heartbeat_interval` and `heartbeat_deadline` (whole seconds, the deadline longer than the interval, here
-and in the worker's). A configuration that cannot be used exits 2.
+and in the worker's), and may hold `plaintext_behind_tls_proxy` (`true` or `false`, `false` when left
+out). `listen_host` is an IP literal; a host name is refused. A configuration that cannot be used exits 2.
 A refusal prints `controller: <reason>: <detail>` on standard error and exits 1.
 
 Both forms first take the controller lock, a `flock` on `<catalogue>.lock` that the process holds for its
@@ -273,6 +275,17 @@ An ordinary start never creates, recreates or repairs a catalogue. It classifies
 runs the consistency check on it; only a file that passes both is then opened and migrated, and only after
 that does the controller open its worker listener and its admin socket (above), and print the address it
 listens on. Nothing is sent to a worker before its `hello`.
+
+### The worker listener
+
+No worker proves which node it is: the controller believes the node name and the installation identity
+that a `hello` carries. So no other machine may reach the worker listener [`offloopback_needs_node_key`]. An ordinary start is refused
+`worker_listener_needs_keys` when `listen_host` lies outside `127.0.0.0/8` and `::1`, the wildcard
+addresses included, and when `plaintext_behind_tls_proxy` is `true`, at any address, since a proxy would
+let other machines reach a loopback listener. Loopback is decided from the literal, never by resolving a
+name. The refusal comes before anything else the start does: no lock file, catalogue, listener or admin
+socket is opened. The controller cannot see a forwarder that nobody declared, so none may carry other
+machines' connections to this listener.
 
 ### Classifying a supplied file
 
@@ -1646,6 +1659,12 @@ categories stands in both.
 | [`welcome_catalogue_check`] | `catalogue_mismatch` |
 | [`worker_locked`] | `worker_locked` |
 
+The guards of the authenticated controller are an inventory of their own beside P's:
+
+| Guard of the authenticated controller | Refusals |
+|---|---|
+| [`offloopback_needs_node_key`] | `worker_listener_needs_keys` |
+
 A structural test reads the package's source and holds two things of it: each required entry point
 (a worker's connection, an admin request, the launcher's and the worker's own work) comes to its
 guards along calls the test names, with every place a guard is asked about among them; and whatever
@@ -1660,7 +1679,7 @@ A frame the codec refuses is judged as plain JSON with [`codec_before_compare`] 
 `test_dist_guard_inventory.py` holds a map written apart from the registry. It fails when the two
 differ in a guard, a category, a refusal or the exact test named as a witness, and when this page or
 the code names a guard one of them lacks. It then runs each listed scenario to see that it reaches its
-guard. The start refusals are not switchable.
+guard. Of the start refusals, only the worker listener's is switchable.
 
 `test_dist_guard_disabled.py` runs the scenario of each of F.2's rows 1 to 76 again, both of row 72's,
 with only the row's guard, or its two guards, switched off. A row is killed only when the scenario
@@ -1671,7 +1690,8 @@ Each other guard has its own such scenario, `test_guard_<guard>[<variant>]`, and
 [`record_equality`] one for each record kind its equality functions compare: an assignment, a command
 binding, the target a result names, an event and a completion tuple. The same test module runs each
 one clean and then with its guard switched off, and a kill also needs the guard to have been asked at
-the transition the scenario nominates.
+the transition the scenario nominates. The authenticated controller's guards have such scenarios too, in
+the registry, the test's map and the disabled runs, and are counted apart from P's.
 
 ## The refusal and hold matrix (D.3)
 
@@ -1703,6 +1723,12 @@ controller's lock file, and opens no listener or socket.
 | 8 | journal mode not WAL, or a schema older than the oldest migration | `catalogue_unsupported` |
 | 9 | a relative, symlinked, hard-linked or non-`realpath` path | `catalogue_path_unsupported` |
 | 10 | the controller lock is held | `controller_locked` |
+
+The worker listener's refusal is judged before all of these, and creates not even the lock file:
+
+| Situation | Refusal |
+|---|---|
+| `listen_host` outside loopback, or `plaintext_behind_tls_proxy` set (see [The worker listener](#the-worker-listener)) | `worker_listener_needs_keys` |
 
 ### Provisioning refusals
 

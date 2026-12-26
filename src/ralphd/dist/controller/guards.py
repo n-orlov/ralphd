@@ -13,6 +13,9 @@ A `category` is what a kill of the guard shows: an invariant ``J1`` to ``J8``, `
 drain contract, or ``refusal``, whose `codes` are the refusals the guard gives (``codec`` is the
 classification of a frame the codec refuses).
 
+The guards of the authenticated controller (ids of the v1.0-b1 contract) are an inventory of their
+own, after those of P: each has witnesses of the same form and the same categories.
+
 This module is data. Nothing in the package reads it, and it names tests without importing them.
 """
 
@@ -216,4 +219,10 @@ GUARDS: dict[str, tuple[Witness, ...]] = {
         _refusal("welcome_catalogue_check", "other_catalogue", "catalogue_mismatch"),
     ),
     "worker_locked": (_refusal("worker_locked", "second_worker", "worker_locked"),),
+    # ---- the authenticated controller's guards -------------------------------------------------
+    "offloopback_needs_node_key": (
+        _row(
+            "listener", "offloopback_needs_node_key", "wildcard_and_proxy", REFUSAL
+        )._replace(codes=("worker_listener_needs_keys",)),
+    ),
 }

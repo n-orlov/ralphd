@@ -537,7 +537,8 @@ def package_sources() -> dict[str, str]:
 CALLS: dict[str, str] = {
     # -- the controller: a worker's connection, its hello --
     "controller.start.main": "&serve_forever _start",
-    "controller.start._start": ".serve",
+    "controller.start._start": "check_worker_listener .serve",
+    "controller.start.check_worker_listener": "!offloopback_needs_node_key",
     "controller.start.serve_forever": "&controller.links.serve_link controller.admin_server.serve"
     " protocol.transport.listen",
     "protocol.transport.listen": "&.handler",
@@ -782,7 +783,8 @@ ENTRIES: dict[str, str] = {
         "held_evidence_still_judged hold_admission holds_never_lift id_bound_once impostor_refused ledger_atomic "
         "link_order live_vs_completion_pending live_vs_never_started lock_read_by_holder manifest_digest_check "
         "manifest_self_consistent missing_check_own_only missing_record_after_tuple missing_record_holds "
-        "nothing_above_final observation_beside_any_record other_root_is_copy owned_by_reporter owner_check "
+        "nothing_above_final observation_beside_any_record offloopback_needs_node_key other_root_is_copy "
+        "owned_by_reporter owner_check "
         "readopt_pending_live record_equality resend_only_if_assignable resume_needs_verdict send_revalidates "
         "seq_gap_is_contradiction settled_orphan_record_missing stop_admission stop_records_every_cause stop_terminal "
         "tuple_validated unlisted_pair_holds welcome_names_own_only withdraw_on_failed_scan",
