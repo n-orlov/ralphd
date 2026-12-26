@@ -3873,10 +3873,10 @@ ralphctl skills <run-id> rm <name>
 `add` validates locally that `<dir>/SKILL.md` exists before tarring/uploading
 (exit `2` otherwise, naming the dir); the skill's name is `<dir>`'s basename.
 `get` adds to a `<dest>` that exists and keeps its other files. It refuses the
-whole archive (exit `1`, naming the member, nothing written) when a member, or
-what a link member leads to, would not stay inside `<dest>`: an absolute path, a
-`..` that leads out, a link out of it, also one already in `<dest>`. The engine
-applies the same check to an upload.
+whole archive (exit `1`, naming the member, nothing written) when a member's name
+is absolute or has a `..` component, wherever it leads, or when a member, or what
+a link member leads to, would not stay inside `<dest>`, also through a link that
+is already there. The engine applies the same check to an upload.
 `--json` on `ls` emits the raw `GET /config/skills` list. Exit `3` if `<run-id>`
 has no run dir at all; exit `4` if the run exists but its container/API is
 unreachable.

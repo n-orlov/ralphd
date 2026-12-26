@@ -195,11 +195,16 @@ GOOD = ("SKILL.md", "# from the archive\n")
 
 
 def _refused_members(outside: Path) -> dict[str, list[tuple]]:
-    """Case -> the members that follow the good one; the last is the refused one."""
+    """Case -> the members that follow the good one; the last is the refused one.
+    The target is the directory `dest` beside `outside`."""
+    dest = outside.with_name("dest")
     return {
         "parent": [("../outside/marker", "new\n")],
         "parent-inside-a-path": [("sub/../../outside/new", "new\n")],
+        "parent-that-stays-inside": [("sub/../new", "new\n")],
         "absolute": [(str(outside / "marker"), "new\n")],
+        "absolute-inside-the-target": [(str(dest / "new"), "new\n")],
+        "absolute-directory-inside-the-target": [(str(dest / "new"), tarfile.DIRTYPE, "")],
         "link-out": [("way", tarfile.SYMTYPE, "../outside")],
         "absolute-link": [("way", tarfile.SYMTYPE, str(outside))],
         "hard-link-out": [("way", tarfile.LNKTYPE, "../outside/marker")],
@@ -247,6 +252,20 @@ def test_skills_get_refuses_a_member_that_a_link_in_the_target_takes_out(tmp_pat
     res = _get(tmp_path, capsys, _archive(GOOD, ("sub/marker", "new\n")), dest)
     assert res.returncode == 1, res.stderr
     assert "sub/marker" in res.stderr
+    assert (_tree(dest), _tree(outside)) == before
+
+
+def test_skills_get_refuses_a_member_that_two_links_together_take_out(tmp_path, capsys, places):
+    """The archive's own link leads to a directory whose link is in the target."""
+    dest, outside = places
+    (dest / "sub").mkdir()
+    (dest / "sub" / "out").symlink_to(outside)
+    before = _tree(dest), _tree(outside)
+    body = _archive(GOOD, ("sub", tarfile.DIRTYPE, ""), ("here", tarfile.SYMTYPE, "sub"),
+                    ("here/out/marker", "new\n"))
+    res = _get(tmp_path, capsys, body, dest)
+    assert res.returncode == 1, res.stderr
+    assert "here/out/marker" in res.stderr
     assert (_tree(dest), _tree(outside)) == before
 
 

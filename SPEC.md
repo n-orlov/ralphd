@@ -6033,12 +6033,13 @@ ls | get <name> <dest> | add <dir> | rm <name>` (tar bodies over the API) is liv
 for the very next iteration.
 
 A tar body is unpacked by one check on both sides, `engine/skills.py:check_skill_members`,
-before anything is written: every member, and what a link member leads to, stays
-inside the target (also as the links already there resolve), and extraction passes
-`filter="data"`. An archive that fails is refused as a whole and names the member:
-`PUT /config/skills/{name}` leaves the installed skill as it was, and `ralphctl
-skills get` exits `1` with nothing written. `get` adds to a `<dest>` that exists and
-keeps its other files; the engine's `PUT` replaces the skill.
+before anything is written: no member's name is absolute or has a `..` component,
+every member, and what a link member leads to, stays inside the target (also as the
+links already there resolve), and extraction passes `filter="data"`. An archive that
+fails is refused as a whole and names the member: `PUT /config/skills/{name}` leaves
+the installed skill as it was, and `ralphctl skills get` exits `1` with nothing
+written. `get` adds to a `<dest>` that exists and keeps its other files; the engine's
+`PUT` replaces the skill.
 
 Skills are advertised to the agent by pi's own discovery of `~/.pi/agent/skills/`,
 not by the job-context block — which is why a skill's `SKILL.md` front matter

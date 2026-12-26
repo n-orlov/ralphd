@@ -24,7 +24,7 @@ import os
 import shutil
 import tarfile
 import tempfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from . import privsep
 from .config import CONFIG_DIR, OVERLAY_DIR
@@ -105,20 +105,28 @@ def tar_dir(src: Path) -> bytes:
 def check_skill_members(tf: tarfile.TarFile, target: Path) -> None:
     """The check `extract_skill_tar` and `ralphctl skills get` share: raise
     `InvalidSkillTar`, naming the member, unless every member of `tf` and what a
-    link member leads to stay inside `target`. Call it before writing anything
-    there, then extract with `filter="data"`.
+    link member leads to stay inside `target`. A name that is absolute or has a
+    `..` component is refused wherever it leads. Call it before writing anything
+    in `target`, then extract with `filter="data"`.
 
     Each member is checked against `target` as it stands, links included, and is
     unpacked into a scratch directory, where the archive's own earlier links
-    exist too."""
+    exist too. The place it has there, those links followed, is then checked in
+    `target`: a link of each may lead out only together."""
     root = target.resolve()
-    with tempfile.TemporaryDirectory() as scratch:
+    with tempfile.TemporaryDirectory() as tmp:
+        scratch = Path(tmp).resolve()
         for member in tf.getmembers():
+            name = PurePosixPath(member.name)
+            inside = not name.is_absolute() and ".." not in name.parts
             try:
-                inside = (root / member.name).resolve().is_relative_to(root)
-                if inside:
+                if inside and (root / name).resolve().is_relative_to(root):
                     tarfile.data_filter(member, str(root))
                     tf.extract(member, scratch, filter="data")
+                    placed = (scratch / name).resolve().relative_to(scratch)
+                    inside = (root / placed).resolve().is_relative_to(root)
+                else:
+                    inside = False
             except (tarfile.TarError, OSError, RuntimeError, ValueError) as exc:
                 raise InvalidSkillTar(
                     f"tar member {member.name!r} cannot be unpacked inside the target "
