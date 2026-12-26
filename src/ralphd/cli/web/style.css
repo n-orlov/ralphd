@@ -147,8 +147,8 @@ h2 {
 .infra-countdown { font-weight: 600; }
 .retry-now-status { font-weight: 400; }
 /* task 024 (#8): a run recorded non-terminal whose API is gone. */
-.container-gone { color: var(--warn); font-weight: 600; margin-top: 0.4rem; }
-.container-gone-marker { color: var(--warn); font-weight: 600; }
+.container-gone, .endpoint-reason { color: var(--warn); font-weight: 600; margin-top: 0.4rem; }
+.container-gone-marker, .endpoint-reason-marker { color: var(--warn); font-weight: 600; }
 /* task 017 (PRD requirement A.7, #224): a run parked with `pauseReason:
    "operator_input_needed"` -- the one pause reason an operator cannot
    resolve without reading a ruling in first. */

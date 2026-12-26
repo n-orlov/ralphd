@@ -9193,10 +9193,13 @@ an unreachable API, with the reason and `ralphctl repair <run-id>
 **`GET /api/runs/<id>` carries an `ETag` (task 003, requirement A.1).** The
 server derives it from the run's own on-disk timestamps — the max `mtime`
 across `status.json`, `tasks.json`, `events.jsonl` and the newest iteration's
-`meta.json` — so it changes exactly when the payload it would compute *would*
-change, never more, never less. A request that sends that same tag back as
-`If-None-Match` gets a bare `304` with the `ETag` repeated and no body; there
-is nothing to recompute or resend, since nothing in the run dir has moved
+`meta.json` — so it changes when something was written there. A run with an
+`endpoint.json` or a `namespace.json` has a tag of the two appended, so that a
+change of either shows although no run file has moved. The tag of `GET
+/api/runs/<id>/logs` and the hub's cache of rendered log lines move with the
+same two records. A request that sends that same tag back as `If-None-Match`
+gets a bare `304` with the `ETag` repeated and no body; there is nothing to
+recompute or resend, since none of those files has moved
 since the `200` that produced it. Two small in-memory derivation caches (task
 004, requirement A.2) save the recomputation on a miss too: an
 iteration-row cache keyed per run id and iteration number on `(meta.json
@@ -9282,12 +9285,19 @@ A run flagged `containerGone` gets a highlighted row (`tr.row-warning`) and a
 `⚠ container gone` marker next to its state pill, so a zombie does not look
 like a healthy `running` run in the list either.
 
+A run recorded non-terminal without a usable endpoint record (§3.2) is not
+called gone, as nothing is asked of it: `containerGone` is `false` and the field
+`endpointReason` says `missing`, `invalid` or `stale`; it is `null` for every
+other run. The page highlights such a row and shows `⚠ endpoint record
+<reason>` where the gone marker would be; the run-detail card (§11.3) adds the
+way out, `ralphctl repair <run> --record-address`.
+
 The list endpoint reads `status.json` and nothing else per run, plus exactly one
 hardened `tasks.json` read per row (§5.3, `persist=False`: a viewer writes
 nothing into somebody else's run dir), so listing stays cheap however many dead
 runs the registry holds and **makes no live API call at all** while rendering.
 Only rows that *could* be zombies — recorded state non-terminal — are probed,
-concurrently, with a bare TCP connect to the address of the run's endpoint
+concurrently, with a bare TCP connect to the address of the run's usable endpoint
 record (§3.2) on a 0.3s timeout and a thread pool capped at 8; no `docker` CLI is involved, deliberately, since the hub has to
 work where the docker socket is not. A terminal run is unreachable by design and
 always reports `containerGone: false`.
@@ -9295,8 +9305,9 @@ always reports `containerGone: false`.
 ### 11.3 Run detail
 
 `#/run/<id>` renders one run from a single payload —
-`{runId, live, containerGone, deletable, deleteRefusal, status, tasks,
-iterations, parkedQuestion, currentIteration, undeferAvailable}` — where
+`{runId, live, containerGone, endpointReason, deletable, deleteRefusal,
+status, tasks, iterations, parkedQuestion, currentIteration,
+undeferAvailable}` — where
 `status` and `tasks` are proxied from the container when its API answers and read
 from disk otherwise, `iterations` is always read from
 `iterations/*/meta.json`, and `currentIteration` is the Current iteration

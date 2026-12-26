@@ -216,10 +216,16 @@ function stateMarkerSpans(pauseMarker, escalationUndeliveredMarker, runId) {
 // both markers next to the gone marker.
 // Task 008 (v0.26, #269): `r.runId` rides along too, so the parked-for-
 // input marker on THIS row can link straight to that run's own panel.
+// A run without an endpoint record carries `r.endpointReason` where the gone
+// marker would be: nothing was asked, so it is not called gone.
 function runRowStateChildren(r) {
   const children = [pill(r.state, r.stateDisplay)];
   if (r.containerGone === true) {
     children.push(h("span", { class: "container-gone-marker" }, [" \u26A0 container gone"]));
+  }
+  if (r.endpointReason) {
+    children.push(h("span", { class: "endpoint-reason-marker" },
+      [" \u26A0 endpoint record " + r.endpointReason]));
   }
   children.push(...stateMarkerSpans(r.pauseMarker, r.escalationUndeliveredMarker, r.runId));
   return children;
@@ -2403,8 +2409,8 @@ async function renderRunList(myGen) {
       // Task 024 (#8): a run recorded non-terminal whose API no longer
       // answers (`containerGone`, ui_server.py) must not look exactly like a
       // healthy running one -- it is over, it just never got to say so.
-      const gone = r.containerGone === true;
-      tbody.appendChild(h("tr", { class: gone ? "row-warning" : "" }, [
+      const flagged = r.containerGone === true || !!r.endpointReason;
+      tbody.appendChild(h("tr", { class: flagged ? "row-warning" : "" }, [
         h("td", {}, [h("a", { href: "#/run/" + encodeURIComponent(r.runId) }, [r.runId])]),
         h("td", {}, runRowStateChildren(r)),
         h("td", {}, [pill(r.verdict)]),
@@ -3491,6 +3497,10 @@ function renderSummary(el, detail) {
 // `ralphctl repair` for the authoritative docker-side diagnosis -- the hub
 // only knows the API stopped answering. textContent only (via `h()`).
 function renderContainerGone(el, detail) {
+  if (detail.endpointReason) {
+    renderEndpointReason(el, detail);
+    return;
+  }
   if (detail.containerGone !== true) return;
   const s = detail.status || {};
   el.classList.add("warning");
@@ -3502,6 +3512,22 @@ function renderContainerGone(el, detail) {
     h("div", {}, [
       "this run stopped without recording a terminal state \u2014 diagnose " +
       "with `ralphctl repair " + String(detail.runId || "") + "`",
+    ]),
+  ]));
+}
+
+// The run-detail card's words for a run without an endpoint record
+// (`detail.endpointReason`), in place of the gone block, with the way out. textContent only (via `h()`).
+function renderEndpointReason(el, detail) {
+  el.classList.add("warning");
+  el.appendChild(h("div", { class: "endpoint-reason" }, [
+    h("div", {}, [
+      "\u26A0 the run's engine is not asked: its endpoint record is " +
+      detail.endpointReason,
+    ]),
+    h("div", {}, [
+      "to record the address: `ralphctl repair " + String(detail.runId || "") +
+      " --record-address`",
     ]),
   ]));
 }

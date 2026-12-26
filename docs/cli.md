@@ -5325,7 +5325,8 @@ JSON endpoints served under `/api/`:
   which wire shape it speaks.
 - `GET /api/runs` — run list (PRD req 21): `{"runs": [{runId, state,
   verdict, phase, approach, maxApproaches, approachDisplay, iterationsUsed,
-  iterationsBudget, startedAt, containerGone, tasksTotal, tasksCompleted,
+  iterationsBudget, startedAt, containerGone, endpointReason, tasksTotal,
+  tasksCompleted,
   tasksInProgress, tasksValidationFailed, tasksFailed,
   tasksFailedValidationExhausted, tasksFailedRequirementUnmet, tasksDisplay,
   tasksSummary, tasksTrouble, tasksColumn, tasksStale, tasksSource, deletable,
@@ -5338,7 +5339,10 @@ JSON endpoints served under `/api/`:
   accept a connection — i.e. the container died without recording a terminal
   state. Only those runs are probed, with a concurrent TCP connect
   (~0.3s worst case for the whole sweep, no docker CLI involved); a terminal
-  run is unreachable by design and always reports `false`. Task 008 (issue
+  run is unreachable by design and always reports `false`. `endpointReason` is
+  `missing`, `invalid` or `stale` for a non-terminal run without a usable
+  [endpoint record](#the-endpoint-record), else `null`. Such a run is not
+  probed and its `containerGone` is `false`. Task 008 (issue
   #16) adds `approachDisplay` — the counter rendered as `2/3` by the one shared
   formatter `ralphctl runs`/`status` print through
   (`ralphd.engine.state.format_approach`) — next to (never replacing) the raw
@@ -5383,14 +5387,15 @@ JSON endpoints served under `/api/`:
   invented in the browser. `deleteRefusal` is `null` exactly when `deletable`
   is `true`; a forged `deletable` in somebody's `status.json` is ignored (the
   row is built from the gate, like `approachDisplay`).
-- `GET /api/runs/<id>` — run detail: `{runId, live, containerGone, deletable,
-  deleteRefusal, status, tasks, iterations, parkedQuestion}`. On a run with spend caps `status` also carries `spendCaps` (the entries `GET /status` serves, derived from `job.yaml` and `status.json` when no engine answers) and `spendBars` (one `{hat, kind, level, label, cap, spend, percent, notional, text}` per cap, a capped provider's bars carrying `kind: provider`, which the hub draws as one bar each; notional spend is marked); neither key is present on a run with no caps. `status`/`tasks` are proxied live from the run's
+- `GET /api/runs/<id>` — run detail: `{runId, live, containerGone,
+  endpointReason, deletable, deleteRefusal, status, tasks, iterations,
+  parkedQuestion}`. On a run with spend caps `status` also carries `spendCaps` (the entries `GET /status` serves, derived from `job.yaml` and `status.json` when no engine answers) and `spendBars` (one `{hat, kind, level, label, cap, spend, percent, notional, text}` per cap, a capped provider's bars carrying `kind: provider`, which the hub draws as one bar each; notional spend is marked); neither key is present on a run with no caps. `status`/`tasks` are proxied live from the run's
   container API (`GET /status`/`GET /tasks`) when the address of its [endpoint
   record](#the-endpoint-record) answers; otherwise falls back to the on-disk
   `status.json`/`tasks.json` snapshot with `live: false` — a dead run never
   produces an error, just stale-but-valid data. `containerGone` is the same
   condition as in the run list, decided here by the real proxy call rather
-  than a port probe. `iterations` is always read from disk
+  than a port probe, and `endpointReason` is the run list's. `iterations` is always read from disk
   (`iterations/*/meta.json`). `404` for an unknown run id. Task 007 (v0.26,
   #269) adds `parkedQuestion` — `null`/absent unless the run's `state` is `awaiting_input` (a ruling never answers a park; `ralphctl answer` does); built entirely on disk (`ralphd.engine.state.parked_question`, off
   the most recent matching `operator_escalation` event NOT YET ANSWERED by a
@@ -6181,6 +6186,10 @@ The bundle itself (open `http://<bind>:<port>/` in a browser):
   the hub only knows the API stopped answering. Without it the only hint was
   the `live: no (on-disk snapshot)` row, which reads identically for a
   finished run that is unreachable by design.
+  A run with an **`endpointReason`** is not called gone: its row is
+  highlighted and reads `⚠ endpoint record <reason>` where the gone marker
+  would be, and its card says the same and names `ralphctl repair <run-id>
+  --record-address`.
   A **delete** control (task 031, issue #19) sits in the run-detail action bar
   next to **view PRD**, and in every run-list row: a `<button
   class="delete-run" data-delete-run="<id>">` that opens a confirmation naming

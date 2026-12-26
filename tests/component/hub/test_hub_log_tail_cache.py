@@ -41,6 +41,8 @@ from pathlib import Path
 import pytest
 
 from ralphd.cli import ui_server
+from tests.endpoint_seed import seed_endpoint
+from tests.engine_listener import listening
 from tests.event_wait import scaled
 
 
@@ -297,3 +299,32 @@ def test_appending_to_an_in_flight_transcript_revalidates_and_the_new_validator_
     # Revalidated, not re-rendered: the `304` branch never reaches the cache
     # or `rendered_log_lines` at all.
     assert len(calls) == 0
+
+
+@pytest.mark.parametrize("record", ["endpoint.json", "namespace.json"])
+def test_a_change_of_an_endpoint_record_renders_the_log_view_again(hub, record):
+    """The records say which engine a live render asks: without one the view is the transcript on disk."""
+    base, reg = hub
+    run_dir = _seed_dead_run(reg)
+    path = "/api/runs/log-tail-run/logs?tail=10"
+    with listening("log-tail-run") as engine:
+        seed_endpoint(reg, "log-tail-run", engine.port)
+        kept = reg / "configs" / "log-tail-run" / record
+        content = kept.read_text()
+        kept.unlink()
+        status, headers, body = _get(base, path)
+        assert status == 200 and json.loads(body)["live"] is False
+        etag = headers["ETag"]
+        before = sorted((p.name, p.stat().st_mtime_ns) for p in run_dir.rglob("*"))
+
+        kept.write_text(content)
+        status, headers, body = _get(base, path, {"If-None-Match": etag})
+
+        assert status == 200 and headers["ETag"] != etag
+        assert json.loads(body)["live"] is True
+        assert ("GET", "/logs") in [heard[:2] for heard in engine.heard]
+
+        kept.unlink()
+        # without the old tag: the rendered lines are cached on the server side as well
+        assert json.loads(_get(base, path)[2])["live"] is False
+        assert sorted((p.name, p.stat().st_mtime_ns) for p in run_dir.rglob("*")) == before

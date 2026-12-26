@@ -4331,6 +4331,13 @@ same function `ralphctl` uses (`SPEC.md` §3.2), and not from the `apiUrl` of th
 run's `host.json`. The hub follows no redirect, and for a run without a usable
 record it sends no request and reads no token: its reads answer as for an
 unreachable API, and the routes that pass a request on to the engine say why.
+The run list and the run view carry two fields about this. `containerGone` is
+true for a run whose recorded state is non-terminal, that has a usable endpoint
+record and whose engine there does not answer (the list tries a TCP connect,
+the view its `GET /status`). `endpointReason` is `missing`, `invalid` or
+`stale` for a non-terminal run without a usable record, else null; nothing was
+asked of such a run, so its `containerGone` is false, and the web page shows the
+reason where the container-gone marker would be.
 Before a live answer is used, the `runId` of the container's `GET /status` is
 compared with the run asked for, so that another run's engine on a dead run's
 recorded port counts as no answer (`SPEC.md`).
@@ -4342,7 +4349,8 @@ wheel, no build step) landed in v0.3 task 034.
 (v0.19.1 tasks 003-005, requirement A).** `GET /api/runs/<id>` answers with
 an `ETag` derived from the run's own on-disk timestamps -- the max `mtime`
 across `status.json`, `tasks.json`, `events.jsonl` and the newest iteration's
-`meta.json` (`run_detail_etag` in `ui_server.py`) -- so the tag changes
+`meta.json`, and a tag of the run's `endpoint.json` and `namespace.json`
+when it has either (`run_detail_etag` in `ui_server.py`) -- so the tag changes
 exactly when the payload it would compute would change. A request that
 sends that tag back as `If-None-Match` gets a `304` with the same `ETag` and
 no body, rather than the server recomputing and resending a payload the
@@ -4400,7 +4408,7 @@ backwards from the newest `ralphd.iteration` boundary in growing chunks
 slicing, byte-identical to the old output across a many-delta thinking
 flood (task 044/H.2, `tests/component/cli/test_log_render_bounded_tail.py`); the route
 itself is `ETag`-conditional and cache-keyed on the newest iteration's
-number and transcript size (task 045/H.3); a LIVE run's fetch from the
+number and transcript size and on the endpoint records (task 045/H.3); a LIVE run's fetch from the
 container asks `GET /logs?tail=N` for a bound derived from the requested
 rendered-line count and re-asks with a doubled bound when the render comes
 up short (task 046/H.4, `ui_server.rendered_log_lines`'s nested

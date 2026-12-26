@@ -28,6 +28,7 @@ import pytest
 from ralphd.cli import ui_server
 from tests.event_wait import scaled
 from tests.covers import covers
+from tests.endpoint_seed import seed_endpoint
 
 
 @pytest.fixture
@@ -228,6 +229,42 @@ def test_moving_an_input_backwards_leaves_the_max_derived_tag_alone(hub, moved):
         assert headers.get("ETag") == _expected_tag(
             run_dir, "etag-run", DERIVED_FROM)
         assert headers.get("ETag") != before
+
+
+def _rewrite_endpoint(cdir: Path) -> None:
+    record = json.loads((cdir / "endpoint.json").read_text())
+    (cdir / "endpoint.json").write_text(json.dumps({**record, "port": record["port"] + 1}))
+
+
+def _rewrite_namespace(cdir: Path) -> None:
+    (cdir / "namespace.json").write_text(json.dumps({"labelPrefix": "ralphd", "containerId": "d" * 64}))
+
+
+@covers("SPEC §11.1")
+@pytest.mark.parametrize("change", [
+    _rewrite_endpoint,
+    _rewrite_namespace,
+    lambda cdir: (cdir / "endpoint.json").unlink(),
+    lambda cdir: (cdir / "namespace.json").unlink(),
+], ids=["endpoint rewritten", "namespace rewritten", "endpoint removed", "namespace removed"])
+def test_a_change_of_an_endpoint_record_yields_a_new_etag(hub, change):
+    """No run file moves, and the records are older than all of them, so the max mtime says nothing."""
+    base, reg = hub
+    run_dir = _seed_all_four(reg)
+    seed_endpoint(reg, "etag-run", 4321)
+    cdir = reg / "configs" / "etag-run"
+    for name in ("endpoint.json", "namespace.json"):
+        os.utime(cdir / name, (1, 1))
+    etag = _get(base, "/api/runs/etag-run")[1]["ETag"]
+    assert _get(base, "/api/runs/etag-run", {"If-None-Match": etag})[0] == 304
+    mtimes = {rel: (run_dir / rel).stat().st_mtime for rel in DERIVED_FROM}
+
+    change(cdir)
+
+    status, headers, _ = _get(base, "/api/runs/etag-run", {"If-None-Match": etag})
+    assert status == 200
+    assert headers["ETag"] != etag
+    assert {rel: (run_dir / rel).stat().st_mtime for rel in DERIVED_FROM} == mtimes
 
 
 def test_unknown_run_gets_404_not_304_regardless_of_if_none_match(hub):

@@ -39,6 +39,7 @@ from tests.component.hub.test_cli_ui import (
     _write_dead_run,
     _write_run_with_api,
 )
+from tests.endpoint_seed import refusing_port, seed_endpoint
 from tests.event_wait import scaled
 
 PLAYWRIGHT_CLI = shutil.which("playwright-cli")
@@ -287,6 +288,12 @@ def test_dead_nonterminal_run_gets_the_warning_treatment(tmp_path, pw):
     _write_dead_run(registry, "run-zombie", state="running", verdict=None)
     _write_run_with_api(registry, "run-alive", engine, state="running", verdict=None)
 
+    with refusing_port() as port:  # held shut: the zombie's recorded engine never answers
+        seed_endpoint(registry, "run-zombie", port)
+        _check_the_warning_treatment(registry, engine, pw)
+
+
+def _check_the_warning_treatment(registry: Path, engine: StubEngineApi, pw) -> None:
     server = UiServer(registry)
     server.wait_ready()
     try:

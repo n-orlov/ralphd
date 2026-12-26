@@ -9,10 +9,21 @@ from __future__ import annotations
 
 import json
 import re
+import socket
+from contextlib import contextmanager
 from pathlib import Path
 
 #: the invented job container id of a run whose namespace record names no full one
 CONTAINER_ID = "c" * 64
+
+
+@contextmanager
+def refusing_port():
+    """A loopback port that refuses every connect for the length of the body: for a run whose
+    record is good and whose engine does not answer."""
+    with socket.socket() as held:
+        held.bind(("127.0.0.1", 0))  # bound and not listening
+        yield held.getsockname()[1]
 
 
 def seed_endpoint(registry: Path, run_id: str, port: int, *, bind: str = "127.0.0.1",

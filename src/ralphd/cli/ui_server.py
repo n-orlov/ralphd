@@ -56,6 +56,7 @@ from __future__ import annotations
 
 import contextvars
 import dataclasses
+import hashlib
 import http.client
 import json
 import mimetypes
@@ -74,6 +75,7 @@ from .. import __version__, collapse_index, render_index
 from ..engine.config import MUTATING_METHODS, JobConfig
 from ..engine import spend_caps as spend_caps_mod
 from ..engine.state import (
+    NAMESPACE_FILE,
     CORRELATION_HEADER,
     valid_correlation_id,
     names_another_run,
@@ -157,7 +159,7 @@ from ..log_merge import (
     merged_lines,
 )
 from . import llm_profiles
-from .endpoint import no_endpoint_message, open_engine, run_endpoint
+from .endpoint import ENDPOINT_FILE, no_endpoint_message, open_engine, run_endpoint
 from .versions import compare_versions
 from .log_render import new_render_state, render_tail_lines, render_to_lines
 
@@ -352,6 +354,33 @@ def container_gone(status: dict, api_reachable: bool) -> bool:
     return not api_reachable and status.get("state") in LOADABLE_NONTERMINAL_STATES
 
 
+def _endpoint_reason(reg: Path, run_id: str, recorded_status: dict) -> str | None:
+    """PRD A.3: why a run recorded non-terminal has no endpoint; None for one
+    that has, and for a finished run, which has no engine to reach. With a
+    reason, the run list and the run view do not say the container is gone:
+    nothing was asked."""
+    if recorded_status.get("state") not in LOADABLE_NONTERMINAL_STATES:
+        return None
+    return run_endpoint(reg, run_id)[1]
+
+
+def _endpoint_records_tag(reg: Path, run_id: str) -> str:
+    """A tag of the two records `run_endpoint` reads, for what the hub caches
+    about a run: either can change while no run file does. Empty for a run
+    that has neither."""
+    seen = []
+    for name in (ENDPOINT_FILE, NAMESPACE_FILE):
+        try:
+            st = (_config_dir(reg, run_id) / name).lstat()
+        except OSError:
+            seen.append("")
+            continue
+        seen.append(f"{st.st_ino}.{st.st_size}.{st.st_mtime_ns}.{st.st_ctime_ns}")
+    if not any(seen):
+        return ""
+    return hashlib.sha256("/".join(seen).encode()).hexdigest()[:12]
+
+
 def _row_tasks(run_dir: Path) -> dict:
     """Task 013 (#21): the run-list row's task-progress fields, from ONE local
     read of that run's `tasks.json`.
@@ -388,7 +417,8 @@ def run_list(reg: Path) -> list[dict]:
     (would make listing N runs take N round trips).
 
     Task 024 (#8) adds `containerGone` per row, which does need to know
-    whether the API answers. That stays within the spirit of the rule above:
+    whether the API answers. A run without an endpoint record gets
+    `endpointReason` instead (`_endpoint_reason`) and is not probed. That stays within the spirit of the rule above:
     only runs whose *recorded* state is non-terminal are probed (a finished
     run cannot be a zombie), the probe is a loopback TCP connect rather than
     an HTTP round trip, and the probes run concurrently -- so the sweep costs
@@ -448,6 +478,7 @@ def run_list(reg: Path) -> list[dict]:
                 # from this row's status.json alone.
                 **run_cost_fields(status),
                 "containerGone": False,
+                "endpointReason": _endpoint_reason(reg, d.name, status),
                 # Task 031 (#19): what this row's delete control may promise,
                 # decided by the delete endpoint's OWN gate over the same
                 # on-disk status doc -- see `deletion_fields`.
@@ -456,7 +487,8 @@ def run_list(reg: Path) -> list[dict]:
                 # read each -- see `_row_tasks`.
                 **_row_tasks(d),
             })
-    maybe_zombies = [r for r in rows if r["state"] in LOADABLE_NONTERMINAL_STATES]
+    maybe_zombies = [r for r in rows if r["state"] in LOADABLE_NONTERMINAL_STATES
+                     and r["endpointReason"] is None]
     if maybe_zombies:
         with ThreadPoolExecutor(max_workers=min(8, len(maybe_zombies))) as pool:
             for row, reachable in zip(
@@ -2295,13 +2327,15 @@ def _cached_disk_tasks_block(run_dir: Path, run_id: str) -> dict:
     return tasks
 
 
-def _log_tail_cache_key(run_dir: Path, tail: int | None) -> tuple:
+def _log_tail_cache_key(reg: Path, run_dir: Path, run_id: str, tail: int | None) -> tuple:
     """Task 045 (H.3): the key `_cached_rendered_log_lines` stores its result
     under -- the newest iteration's own number and its own on-disk transcript
     size, plus the `tail` this particular request asked for (a `tail=200`
     request and a `tail=0` full-render request over the identical transcript
-    render different output and must never collide in the same slot).
-    `(None, 0, tail)` for a run with no iterations yet, rather than raising."""
+    render different output and must never collide in the same slot), and the
+    endpoint records (`_endpoint_records_tag`): they say which engine a live
+    render asks. A run with no iterations yet has `(None, 0)` for the first
+    two, rather than raising."""
     numbers = iteration_numbers(run_dir)
     newest = max(numbers) if numbers else None
     try:
@@ -2309,14 +2343,14 @@ def _log_tail_cache_key(run_dir: Path, tail: int | None) -> tuple:
                 if newest is not None else 0)
     except OSError:
         size = 0
-    return (newest, size, tail)
+    return (newest, size, tail, _endpoint_records_tag(reg, run_id))
 
 
 def _cached_rendered_log_lines(reg: Path, run_dir: Path, run_id: str,
                                tail: int | None) -> tuple[bool, list[str]]:
     """Task 045 (H.3): the route-level cache in front of `rendered_log_lines`
     -- a repeated `GET /api/runs/<id>/logs` for the SAME tail, while the
-    newest iteration's number and transcript size have not moved, is
+    newest iteration's number and transcript size and the endpoint records have not moved, is
     answered from this cache instead of paying for another live-container
     fetch (or on-disk merge) and another render pass.
 
@@ -2330,7 +2364,7 @@ def _cached_rendered_log_lines(reg: Path, run_dir: Path, run_id: str,
     bound module-level name (never a private alias) keeps it monkeypatchable
     by those same tests and by a caller that wants to count real renders.
     """
-    key = _log_tail_cache_key(run_dir, tail)
+    key = _log_tail_cache_key(reg, run_dir, run_id, tail)
     cached = _LOG_TAIL_CACHE.get(run_id)
     if cached is not None and cached[0] == key:
         return cached[1]
@@ -2538,6 +2572,10 @@ def run_detail_etag(reg: Path, run_id: str) -> str:
     Missing files (a run dir before its first iteration writes anything, or
     an events.jsonl not yet created) contribute nothing rather than raising
     -- the tag is simply built from whichever of the four exist.
+
+    A run with an endpoint or namespace record has their tag appended
+    (`_endpoint_records_tag`): they change which engine answers, and
+    `endpointReason`, without any run file changing.
     """
     run_dir = reg / "runs" / run_id
     candidates = [run_dir / "status.json", run_dir / "tasks.json",
@@ -2551,7 +2589,8 @@ def run_detail_etag(reg: Path, run_id: str) -> str:
             mtime = max(mtime, path.stat().st_mtime)
         except OSError:
             continue
-    return f'"{run_id}-{mtime:.6f}"'
+    records = _endpoint_records_tag(reg, run_id)
+    return f'"{run_id}-{mtime:.6f}{"-" + records if records else ""}"'
 
 
 def log_tail_etag(reg: Path, run_id: str) -> str:
@@ -2583,7 +2622,7 @@ def log_tail_etag(reg: Path, run_id: str) -> str:
             size = iteration_output_path(run_dir, max(numbers)).stat().st_size
         except OSError:
             size = 0
-    # `base` is `'"{run_id}-{mtime:.6f}"'` -- splice the size in before the
+    # `base` is `run_detail_etag`'s quoted tag -- splice the size in before the
     # closing quote rather than re-deriving the mtime here, so this tag and
     # `run_detail_etag`'s own never drift apart on the shared half.
     return f'{base[:-1]}-{size}"'
@@ -2628,6 +2667,7 @@ def run_detail(reg: Path, run_id: str) -> dict | None:
     # run dir RECORDS, so the affordance -- and `container_gone` below --
     # decide from this SAME on-disk read, never from a live proxied answer
     # (which task 004's cache below shapes separately, into `shaped_status`).
+    endpoint_reason = _endpoint_reason(reg, run_id, recorded_status)
     ok_s, _, live_status = _proxy_json(reg, run_id, "GET", "/status")
     # F.5: another run's engine at the recorded address is not this run's.
     other_run = ok_s and names_another_run(live_status, run_id)
@@ -2735,7 +2775,8 @@ def run_detail(reg: Path, run_id: str) -> dict | None:
         # run is unreachable by design. Paired with a non-terminal recorded
         # state it means the container died without recording a terminal
         # state, which the card renders with the warning treatment.
-        "containerGone": container_gone(recorded_status, ok_s),
+        "containerGone": endpoint_reason is None and container_gone(recorded_status, ok_s),
+        "endpointReason": endpoint_reason,
         # Task 031 (#19): `deletable` + `deleteRefusal` (the server's own
         # wording) for the detail page's delete control. Top level, not inside
         # `status`: it is a fact about this run's removability, not a rendering
