@@ -7,8 +7,9 @@ the `connect` names its current key, in either mode, and is else refused ``node_
 revoked one is refused ``node_revoked``. A `join` is always challenged.
 
 Stage 2 is the `proof` of the challenge, verified with the key the catalogue holds (``bad_proof``), and
-answered with `proceed`; after a `join` it is the `enrol`, which this build refuses
-(``enrolment_token_invalid``). Then comes the `hello`, which names the node and identity of stage 1.
+answered with `proceed`, which names the catalogue as the `challenge` does; after a `join` it is the
+`enrol`, which this build refuses (``enrolment_token_invalid``). Then comes the `hello`, which names the
+node and identity of stage 1.
 
 Nothing here writes but what a refusal leaves: its count (B.7) and, for ``node_unknown`` on a `connect`,
 the row of the disconnect history. A refused opening is closed with its reason. Any other frame at a
@@ -214,7 +215,7 @@ async def _stages(controller: Controller, ledger: Ledger, connection: Any) -> Pr
         _, proof = await _staged(connection, "proof")
         if not _proves(node.public_key, proof, catalogue=node.catalogue, random=random, stage1=text):
             raise _Refused(BAD_PROOF, name)
-    await _send(connection, "proceed")
+    await _send(connection, "proceed", catalogue=node.catalogue)
     return Proceeded(name, identity, node.key_id)
 
 

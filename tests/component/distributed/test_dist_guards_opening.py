@@ -159,5 +159,5 @@ async def test_guard_mismatch_reaches_the_stop(variant: str, node, tmp_path, mon
         stop = controller.ledger.read(lambda view: view.rows("SELECT cause FROM stop"))
 
     assert stop == [("catalogue_mismatch",)], "J7: a worker of another catalogue that proved its key did not reach the stop"
-    logged = f"challenged by catalogue '{manifests.CATALOGUE}', bound to catalogue '{ANOTHER_CATALOGUE}'"
+    logged = f"has catalogue '{manifests.CATALOGUE}', this worker is bound to catalogue '{ANOTHER_CATALOGUE}'"
     assert logged in capsys.readouterr().err

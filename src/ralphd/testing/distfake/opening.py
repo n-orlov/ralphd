@@ -17,6 +17,7 @@ from typing import Any
 from websockets.exceptions import ConnectionClosed
 
 from ralphd.dist.protocol import codec, frames
+from ralphd.testing.distfake.manifests import CATALOGUE
 
 
 def _fields(message: object) -> dict[str, Any]:
@@ -88,7 +89,7 @@ async def answer(connection: Any) -> str:
     message = await connection.recv()
     frames.decode_frame(message, sender=frames.WORKER)
     assert _fields(message)["type"] == "connect", message
-    await connection.send(frames.encode_frame("proceed").decode(), text=True)
+    await connection.send(frames.encode_frame("proceed", catalogue=CATALOGUE).decode(), text=True)
     return message
 
 

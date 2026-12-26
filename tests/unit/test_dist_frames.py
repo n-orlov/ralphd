@@ -84,7 +84,7 @@ BODIES = {
     "join": {**OPENING, "key": None},
     "challenge": {"catalogue": "cat-1", "random": "b" * 64},
     "proof": {"signature": "c" * 128},
-    "proceed": {},
+    "proceed": {"catalogue": "cat-1"},
     "enrol": {"public_key": "d" * 64, "signature": "c" * 128, "token": "rdc_n_x"},
     "enrolled": {},
     "hello": HELLO,

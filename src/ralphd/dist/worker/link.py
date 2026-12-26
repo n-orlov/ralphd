@@ -134,11 +134,12 @@ class SocketLink:
         self, *, node: str, identity: str, key: NodeKey | None, bound: str | None = None
     ) -> None:
         """The opening (PRD C.2), before the `hello`: `connect`, naming `key`, and the `proof` of it
-        when the controller challenges. A challenge of another catalogue than the one the worker is
-        `bound` to is proven all the same, for the catalogue it names, and both ids are logged: the
-        `hello` then brings the controller to its stop ``catalogue_mismatch``
-        [``mismatch_reaches_the_stop``]. All of it is inside the handshake timeout, which no frame here
-        moves. A refusal is the close of the connection (``transport.refusal_reason``)."""
+        when the controller challenges. Its answer names its catalogue. When that is another than the
+        one the worker is `bound` to, both ids are logged and the opening goes on, a challenge proven
+        for the catalogue it names: the `hello` then brings the controller to its stop
+        ``catalogue_mismatch`` [``mismatch_reaches_the_stop``]. All of it is inside the handshake
+        timeout, which no frame here moves. A refusal is the close of the connection
+        (``transport.refusal_reason``)."""
         try:
             stage1 = frames.encode_frame(
                 "connect", version=frames.PROTOCOL_VERSION, name=node, identity=identity,
@@ -146,17 +147,18 @@ class SocketLink:
             ).decode()
             await self.send(stage1)
             answer = await self._opening("challenge", "proceed")
+            if bound is not None and answer["catalogue"] != bound:
+                print(
+                    f"worker: the controller has catalogue {answer['catalogue']!r},"
+                    f" this worker is bound to catalogue {bound!r}",
+                    file=sys.stderr, flush=True,
+                )
+                if not seam.enabled("mismatch_reaches_the_stop"):
+                    raise Unacceptable("a controller of another catalogue")
             if answer.type == "proceed":
                 return
             if key is None:
                 raise Unacceptable("challenged, and there is no key")
-            if bound is not None and answer["catalogue"] != bound:
-                print(
-                    f"worker: challenged by catalogue {answer['catalogue']!r}, bound to catalogue {bound!r}",
-                    file=sys.stderr, flush=True,
-                )
-                if not seam.enabled("mismatch_reaches_the_stop"):
-                    raise Unacceptable("challenged by another catalogue")
             signature = key.sign_proof(
                 version=frames.PROTOCOL_VERSION, catalogue=answer["catalogue"], random=answer["random"],
                 stage1=stage1,

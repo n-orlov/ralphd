@@ -213,7 +213,7 @@ async def test_a_join_is_always_challenged_and_its_enrol_refused(tmp_path, mode:
 def _frame(frame_type: str) -> str:
     fields = {
         "proof": {"signature": "0" * 128},
-        "proceed": {},
+        "proceed": {"catalogue": "f" * 32},
         "enrol": {"public_key": "0" * 64, "signature": "0" * 128, "token": "t"},
         "enrolled": {},
         "heartbeat": {"link": 1, "attempt": 1},
@@ -350,7 +350,7 @@ LARGEST = {
     "join": _OPENING,
     "challenge": {"catalogue": "f" * 32, "random": "f" * 64},
     "proof": {"signature": "f" * 128},
-    "proceed": {},
+    "proceed": {"catalogue": "f" * 32},
     "enrol": {"public_key": "f" * 64, "signature": "f" * 128, "token": f"rdc_n_{'f' * 32}_{'f' * 32}_{'f' * 64}"},
     "enrolled": {},
 }
@@ -390,7 +390,7 @@ async def test_the_bound_of_the_opening_is_of_the_frame_received_at_the_controll
 async def test_the_bound_of_the_opening_is_of_the_frame_received_at_the_worker(past: int) -> None:
     async def controller(connection) -> None:
         await connection.recv()
-        message = frames.encode_frame("proceed").decode()
+        message = frames.encode_frame("proceed", catalogue="f" * 32).decode()
         await connection.send(message + " " * (frames.OPENING_MAX_BYTES - len(message) + past))
         await connection.wait_closed()
 
@@ -545,7 +545,7 @@ async def _worker_stages(delays: dict[str, float]) -> tuple[str, str | None]:
             await connection.send(frames.encode_frame("challenge", catalogue="f" * 32, random="f" * 64).decode())
             await connection.recv()
             await stage("proceed")
-            await connection.send(frames.encode_frame("proceed").decode())
+            await connection.send(frames.encode_frame("proceed", catalogue="f" * 32).decode())
             await connection.recv()
             await stage("welcome")
             await connection.send(frames.encode_frame(
@@ -724,7 +724,7 @@ async def test_each_refused_dial_gives_the_other_key_its_turn(held) -> None:
     assert await _keys_named(controller, held, 4) == [ids[turn % len(ids)] for turn in range(4)]
 
 
-_PROCEED = frames.encode_frame("proceed").decode()
+_PROCEED = frames.encode_frame("proceed", catalogue="f" * 32).decode()
 
 
 _NUMBERED = frames.encode_frame("evidence_ack", link=1, attempt=1, number=1, id=1, generation=1).decode()
@@ -817,56 +817,105 @@ async def test_a_worker_with_two_keys_tries_them_in_turn_and_deletes_neither(
 # ---- a worker bound to another catalogue (C.2) --------------------------------------------------------
 
 ANOTHER_CATALOGUE = "f" * 32
-_CHANGEABLE = ("stop", "holds", "nodes", "node_keys", "connection_attempts", "node_disconnects")
 
 
-def _everything(admitting: Admitting) -> dict[str, list]:
-    return {
-        table: admitting.ledger.read(lambda view, table=table: view.rows(f"SELECT * FROM {table}"))
-        for table in _CHANGEABLE
-    }
+def _everything(ledger) -> dict[str, list]:
+    """Every row of the catalogue but what a refusal's count takes: its audit row and that commit's
+    generation."""
+
+    def read(view) -> dict[str, list]:
+        tables = [name for (name,) in view.rows("SELECT name FROM sqlite_master WHERE type = 'table'")]
+        rows = {table: view.rows(f"SELECT * FROM {table}") for table in tables if table != "audit_log"}
+        return rows | {"catalogue_meta": view.rows("SELECT id, catalogue_id FROM catalogue_meta")}
+
+    found = ledger.read(read)
+    assert {"stop", "holds", "runs", "nodes", "node_keys", "connection_attempts", "node_disconnects"} <= set(found)
+    return found
 
 
-@pytest.mark.parametrize("mode", MODES)
-async def test_a_worker_of_another_catalogue_reaches_the_stop_only_with_the_node_s_key(
-    node, tmp_path, monkeypatch, mode: str  # noqa: F811
-) -> None:
-    """The real worker. The node has a key or, under ``none``, never had one; the worker without it
-    changes nothing."""
+def _stop(admitting: Admitting) -> list:
+    return admitting.ledger.read(lambda view: view.rows("SELECT cause FROM stop"))
+
+
+async def _elsewhere(node, tmp_path, monkeypatch, mode: str, key) -> Admitting:  # noqa: F811
+    """The controller of node-a, which has `key` or never had one; its worker is bound to another catalogue."""
     (tmp_path / "admitting").mkdir()
     controller = Admitting(tmp_path / "admitting", monkeypatch)
     controller.controller = Controller(clock=FakeClock(), node_auth=mode)
-    current = keys.generate()
-    if mode == "key":
+    if key is not None:
         controller.ledger.transition(lambda view: Decision([Write(
             "INSERT INTO node_keys (key_id, node, public_key, current, created_generation)"
             " VALUES (?, 'node-a', ?, 1, 5)",
-            (current.key_id, current.public_key),
+            (key.key_id, key.public_key),
         )]))
-        keys.write(node.state / keys.CURRENT_FILE, keys.generate())  # not the node's
     await node.records.bind(ANOTHER_CATALOGUE, 5)
+    return controller
+
+
+BOTH_IDS = (
+    f"worker: the controller has catalogue '{manifests.CATALOGUE}',"
+    f" this worker is bound to catalogue '{ANOTHER_CATALOGUE}'"
+)
+
+# the node's mode and key, and the worker's -> why it is refused
+WITHOUT_THE_NODE_S_KEY = {
+    "no_key-none": ("none", CURRENT, None, "node_key_not_current"),
+    "no_key-key": ("key", CURRENT, None, "node_key_not_current"),
+    "another_key-none": ("none", CURRENT, OTHER, "node_key_not_current"),
+    "another_key-key": ("key", CURRENT, OTHER, "node_key_not_current"),
+    "a_node_without_one-no_key": ("key", None, None, "node_key_missing"),
+    "a_node_without_one-a_key": ("key", None, OTHER, "node_key_missing"),
+}
+
+
+@pytest.mark.parametrize("case", WITHOUT_THE_NODE_S_KEY)
+async def test_a_worker_of_another_catalogue_without_the_node_s_key_changes_nothing(
+    node, tmp_path, monkeypatch, case: str  # noqa: F811
+) -> None:
+    """The real worker, over two dials: neither reaches the `hello`, so neither the stop."""
+    mode, current, held, refusal = WITHOUT_THE_NODE_S_KEY[case]
+    controller = await _elsewhere(node, tmp_path, monkeypatch, mode, current)
+    if held is not None:
+        keys.write(node.state / keys.CURRENT_FILE, held)
 
     with contextlib.closing(controller.conn):
-        before = _everything(controller)
+        before = _everything(controller.ledger)
+        async with node.launching(), controller.listening() as url, node.running(url):
+            node.clock.advance(await node.backoff())
+            await node.backoff()
+        assert controller.connects == [("node-a", "inst-a", refusal)] * 2
+        assert controller.hellos == [] and controller.controller.links == {}
+        assert _everything(controller.ledger) == before and _stop(controller) == []
+
+
+@pytest.mark.parametrize("mode", MODES)
+async def test_the_current_key_s_id_without_the_key_reaches_no_stop(tmp_path, mode: str) -> None:
+    forged = SimpleNamespace(key_id=CURRENT.key_id, sign_proof=OTHER.sign_proof)
+    with a_world(tmp_path, mode) as world:
+        before = _everything(world.ledger)
+        async with listening(world) as url:
+            link = worker_link.SocketLink(clock=FakeClock(), deadline=DEADLINE, attempt=1)
+            await link.open(url)
+            with pytest.raises(ConnectionClosed) as closed:
+                await link.authenticate(node="node-a", identity="inst-a", key=forged, bound=ANOTHER_CATALOGUE)
+            link.abort()
+        assert closed.value.rcvd.reason == "bad_proof"
+        assert _everything(world.ledger) == before and world.controller.links == {}
+
+
+@pytest.mark.parametrize("mode, keyed", [("none", True), ("key", True), ("none", False)])
+async def test_a_worker_of_another_catalogue_reaches_the_stop_and_logs_both_ids(
+    node, tmp_path, monkeypatch, capsys, mode: str, keyed: bool  # noqa: F811
+) -> None:
+    """The real worker, which proves the node's key, or whose node never had one under ``none``: there
+    its registered identity is all that is asked of it, as of any keyless link."""
+    controller = await _elsewhere(node, tmp_path, monkeypatch, mode, CURRENT if keyed else None)
+    if keyed:
+        keys.write(node.state / keys.CURRENT_FILE, CURRENT)
+
+    with contextlib.closing(controller.conn):
+        assert _stop(controller) == []
         async with node.launching(), controller.listening() as url, node.running(url):
             await node.backoff()
-            if mode == "key":
-                assert [reason for _, _, reason in controller.connects] == ["node_key_not_current"]
-                assert _everything(controller) == before and controller.hellos == []
-                keys.write(node.state / keys.CANDIDATE_FILE, current)  # now it holds it
-                node.clock.advance(1)
-                await node.backoff()
-        assert controller.ledger.read(lambda view: view.rows("SELECT cause FROM stop")) == [("catalogue_mismatch",)]
-
-
-async def test_the_current_key_s_id_without_the_key_reaches_no_stop(world) -> None:
-    forged = SimpleNamespace(key_id=CURRENT.key_id, sign_proof=OTHER.sign_proof)
-    async with listening(world) as url:
-        link = worker_link.SocketLink(clock=FakeClock(), deadline=DEADLINE, attempt=1)
-        await link.open(url)
-        with pytest.raises(ConnectionClosed) as closed:
-            await link.authenticate(node="node-a", identity="inst-a", key=forged, bound=ANOTHER_CATALOGUE)
-        link.abort()
-    assert closed.value.rcvd.reason == "bad_proof"
-    assert world.rows("SELECT * FROM stop") == [] and world.rows("SELECT * FROM connection_attempts") == []
-    assert counted(world) == [("connect", "node-a", "bad_proof")]
+        assert _stop(controller) == [("catalogue_mismatch",)]
+    assert capsys.readouterr().err.count(BOTH_IDS) == 1

@@ -58,7 +58,7 @@ number from 1 after `welcome`, in the order of the sender's durable changes.
 | `join` | worker | no | the same fields as `connect` |
 | `challenge` | controller | no | `catalogue` id, 32 `random` bytes as hexadecimal |
 | `proof` | worker | no | `signature` |
-| `proceed` | controller | no | nothing |
+| `proceed` | controller | no | `catalogue` id |
 | `enrol` | worker | no | `public_key`, `signature`, `token` |
 | `enrolled` | controller | no | nothing |
 | `hello` | worker | no | protocol `version`, `attempt`, `name`, `identity`, bound `catalogue` id and highest `generation` (both `null` while unbound), `scan` result, `watermarks`, unacked `evidence`, manifest `entries`, `digest` |
@@ -160,12 +160,15 @@ a link without a key, that the node still never had one and the mode is still `n
 replaced or revoked in between refuses the `hello` `node_key_not_current`: nothing is superseded and no
 attempt is counted.
 
-**A worker bound to another catalogue still reaches the stop** [`mismatch_reaches_the_stop`]. Challenged
-by another catalogue id than it is bound to, a worker proves its key all the same, for the id it was
-challenged with, logs both ids and sends its `hello`, on which the controller commits
-`catalogue_mismatch`. Without the node's key it gets no further than a refusal and changes nothing. A
-link without a key has no challenge: its `hello` names the bound catalogue, and the worker does not
-learn the controller's.
+**A worker bound to another catalogue still reaches the stop** [`mismatch_reaches_the_stop`]. `challenge`
+and `proceed` name the controller's catalogue. When it is another than the worker is bound to, the
+worker logs both ids and goes on: challenged, it proves its key all the same, for the id it was
+challenged with. It sends its `hello`, on which the controller commits `catalogue_mismatch`.
+
+Who can cause that stop is who gets past stage 2. For a node with a key, under either mode, that is an
+installation that proves this key; one with no key, with another key or with only the key's id is
+refused and changes nothing. A node that never had a key is refused under `node_auth` `key`. Under
+`none`, which asks a keyless node for no proof, its registered name and identity are enough.
 
 A worker dials with its current key, or with its candidate if it has no current one. After a dial that
 ends before its `welcome`, refused or lost, the next takes the other key if it has two, and so on in
