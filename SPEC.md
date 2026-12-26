@@ -581,7 +581,8 @@ docker run -d --name ralphd-<run-id> --init \
   the host reads and writes in it follows no symlink below it (the next bullet
   has the reads). The writes are `host.json` from `start` and from `resume`,
   `auto-resume.json`, `startup-failure.json`, the `status.json` of `repair
-  --set-state`, the `operator-termination.json` that `stop` and `abort` write
+  --set-state`, the `operator-termination.json` that `abort`, `stop`, `rm
+  --force` and the hub's delete write
   (the engine writes its own through the same function) and that a successful
   `resume` removes, the index files of an iteration (§5.5) and `repair`'s audit
   entry. `write_in_run_dir` opens the run directory and no link below it, writes
@@ -8017,7 +8018,7 @@ deliberate operator act — deleting the run dir's `auto-resume.json`.
 
 **A terminal run is never resurrected, and neither is one the operator
 stopped.** Self-recovery only ever acts on the dangling condition: a
-non-terminal recorded state with no container. Operator intent is recorded
+non-terminal recorded state with no running container. Operator intent is recorded
 *before* the loop unwinds, in `operator-termination.json`
 (`OPERATOR_TERMINATION_FILE`), written by `abort()` at the moment the abort is
 requested, and by the host also in `operator-stop.json` (§3.2), which the job
@@ -8696,8 +8697,9 @@ is the answer also while a container of the run is running), then the read of th
 launch record and, without an intact one, the launch choice (§3.2), all before
 its first write. A record it could not read back exits `2` before `docker run`. `launch.json` changes only once
 the container is up, so a failed `docker run` leaves it as it was. After `docker
-run` the writes are, in order: the callbacks' container and release, the
-container id in `namespace.json` (and the `docker_reap` record), the docker
+run` the old operator's stop is ended (§3.2), and then the writes are, in order:
+the callbacks' container and release, the
+container id in `namespace.json`, `endpoint.json`, the `docker_reap` record, the docker
 access record when a flag was given, `launch.json`, `host.json`; then the
 callbacks' process starts and the launch lock is released. Legacy token
 files are moved only for a run without an intact record, under the explicit
@@ -9533,12 +9535,17 @@ server derives it from the run's own on-disk timestamps — the max `mtime`
 across `status.json`, `tasks.json`, `events.jsonl` and the newest iteration's
 `meta.json` — so it changes when something was written there. A run with an
 `endpoint.json` or a `namespace.json` has a tag of the two appended, so that a
-change of either shows although no run file has moved. The tag of `GET
+change of either shows although no run file has moved. The tag stands for these
+files, not for the payload: replacing a record by the same bytes moves it, and
+what the payload takes from elsewhere does not, above all whether the engine
+answers just now (`live`, `containerGone`, an answer proxied from the engine).
+An open page shows such a change with the next write to one of these files or
+when it is loaded again; the run list has no tag. The tag of `GET
 /api/runs/<id>/logs` and the hub's cache of rendered log lines move with the
 same two records. A request that sends that same tag back as `If-None-Match`
-gets a bare `304` with the `ETag` repeated and no body; there is nothing to
-recompute or resend, since none of those files has moved
-since the `200` that produced it. Two small in-memory derivation caches (task
+gets a bare `304` with the `ETag` repeated and no body: none of those files has
+moved since the `200` that produced it, so nothing is recomputed or resent and
+no engine is asked. Two small in-memory derivation caches (task
 004, requirement A.2) save the recomputation on a miss too: an
 iteration-row cache keyed per run id and iteration number on `(meta.json
 mtime, transcript size)`, and a `tasks.json`-shaping cache and a
@@ -9555,7 +9562,7 @@ back as `If-None-Match` on every tick; two consecutive `304`s, or the run
 leaving `state: "running"`, widen that view's own polling interval from the
 normal 4 seconds (`REFRESH_MS`) to a fixed 20 seconds (`BACKOFF_POLL_MS` —
 inside the PRD's 15-30s band), snapping back to 4 seconds the instant a
-poll's payload actually differs again. Every view arms its refresh timer
+poll of a running run is answered `200` again. Every view arms its refresh timer
 through one shared `scheduleRefresh()`, which refuses to arm one at all while
 `document.hidden`; a single page-level `visibilitychange` listener stops
 whichever timer is currently running the moment the tab is hidden and
@@ -9630,11 +9637,14 @@ other run. The page highlights such a row and shows `⚠ endpoint record
 <reason>` where the gone marker would be; the run-detail card (§11.3) adds the
 way out, `ralphctl repair <run> --record-address`.
 
-The list endpoint reads `status.json` and nothing else per run, plus exactly one
+The list endpoint reads files only: per run its `status.json`, its `events.jsonl`
+for the pause markers (unless the recorded state rules a pause out), the two
+records behind its endpoint (§3.2) when that state is non-terminal, and exactly one
 hardened `tasks.json` read per row (§5.3, `persist=False`: a viewer writes
 nothing into somebody else's run dir), so listing stays cheap however many dead
 runs the registry holds and **makes no live API call at all** while rendering.
-Only rows that *could* be zombies — recorded state non-terminal — are probed,
+Only rows that *could* be zombies — recorded state non-terminal, the `timed_out`
+of a 0.35 run directory (§5.2) included, with a usable endpoint record — are probed,
 concurrently, with a bare TCP connect to the address of the run's usable endpoint
 record (§3.2) on a 0.3s timeout and a thread pool capped at 8; no `docker` CLI is involved, deliberately, since the hub has to
 work where the docker socket is not. A terminal run is unreachable by design and

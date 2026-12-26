@@ -1879,7 +1879,7 @@ container and lets the CLI read state even when the container is dead.
 ├── vigilant-verified.json # task ids that have passed a verify iteration
 ├── debt.json           # per-run debt ledger: verify/petition notes recorded in form but not substance (task 006, requirement A.3, #155)
 ├── debt.md             # debt.json rendered for a human, served by `ralphctl docs`/the hub document panel via state.RUN_DOCUMENTS
-├── operator-termination.json # what the operator asked for (abort/interrupt)
+├── operator-termination.json # who told the run to stop: an operator (abort/stop) or a signal
 ├── .lock               # the engine's exclusive flock (self-protection, below)
 ├── steering/           # steering inbox: 001-*.md, 002-*.md …
 │   └── .consumed.json  # which of them an iteration has already been given
@@ -4342,9 +4342,11 @@ TUI: the host side ships no curses/TUI framework at all.
 `ralphctl ui [--port N]` (PRD reqs 21-22) serves the same registry over a
 stdlib-only HTTP server (`http.server`; no `fastapi`/`uvicorn` on this path).
 Its JSON surface is a family of `GET /api/runs[/<id>[/…]]` reads — run list,
-run detail, log tail, PRD, steering history, state documents, artifacts, one
-iteration, the fault explanation, the cost breakdown — plus two proxies
-(`POST .../steer`, `POST .../retry`) and one mutation (`DELETE /api/runs/<id>`,
+run detail, log tail, PRD, steering history, state documents, artifacts, router
+calls, approaches, one iteration, the fault explanation, the cost breakdown —
+plus the proxies that pass a request on to the engine (`POST .../steer`,
+`.../retry`, `.../tasks/<task>/undefer`, `.../unpause`, `.../rule` and
+`.../answer`) and one mutation (`DELETE /api/runs/<id>`,
 terminal runs only). Every endpoint is enumerated with its exact payload in
 [cli.md](cli.md#ralphctl-ui---port-n---bind-addr); the rule they share is that
 the four live-answer reads (run detail, log tail, PRD, steering history) proxy
@@ -4363,7 +4365,8 @@ run's `host.json`. The hub follows no redirect, and for a run without a usable
 record it sends no request and reads no token: its reads answer as for an
 unreachable API, and the routes that pass a request on to the engine say why.
 The run list and the run view carry two fields about this. `containerGone` is
-true for a run whose recorded state is non-terminal, that has a usable endpoint
+true for a run whose recorded state is non-terminal (the `timed_out` of a 0.35
+run directory included), that has a usable endpoint
 record and whose engine there does not answer (the list tries a TCP connect,
 the view its `GET /status`). `endpointReason` is `missing`, `invalid` or
 `stale` for a non-terminal run without a usable record, else null; nothing was
@@ -4381,11 +4384,16 @@ wheel, no build step) landed in v0.3 task 034.
 an `ETag` derived from the run's own on-disk timestamps -- the max `mtime`
 across `status.json`, `tasks.json`, `events.jsonl` and the newest iteration's
 `meta.json`, and a tag of the run's `endpoint.json` and `namespace.json`
-when it has either (`run_detail_etag` in `ui_server.py`) -- so the tag changes
-exactly when the payload it would compute would change. A request that
-sends that tag back as `If-None-Match` gets a `304` with the same `ETag` and
-no body, rather than the server recomputing and resending a payload the
-client already has. Two per-run, in-memory caches sit behind that route so a
+when it has either (`run_detail_etag` in `ui_server.py`). The tag stands for
+those files and not for the payload. A write to one of them can move it while
+the payload stays the same (a record replaced by the same bytes, for example).
+What the payload takes from anywhere else moves no tag: above all whether the
+engine answers just now, and so `live`, `containerGone` and an answer proxied
+from the engine. A request that
+sends the current tag back as `If-None-Match` gets a `304` with the same `ETag`
+and no body, and no engine is asked, so an open page shows such a change with
+the next write to one of these files or when it is loaded again; the run list
+has no tag and probes on every request. Two per-run, in-memory caches sit behind that route so a
 miss is cheap too: an iteration-row cache keyed on `(meta.json mtime,
 transcript size)` per iteration number, and a `tasks.json`-shaping cache and
 a `status.json`-shaping cache each keyed on their own file's `mtime`
@@ -4395,8 +4403,8 @@ never answers for any run but the one it was keyed on. `app.js`'s run-detail
 poll sends the last `ETag` back as `If-None-Match` on every tick; two
 consecutive `304`s, or the run leaving `state: "running"`, widen its polling
 interval from 4 s (`REFRESH_MS`) to a fixed 20 s (`BACKOFF_POLL_MS`, inside
-the PRD's 15-30s band), snapping back to 4 s the moment a poll's payload
-actually differs again. Every view arms its refresh timer through one
+the PRD's 15-30s band), snapping back to 4 s the moment a poll of a running
+run is answered `200` again. Every view arms its refresh timer through one
 shared `scheduleRefresh()`, which will not arm one at all while
 `document.hidden`; a single page-level `visibilitychange` listener stops
 whichever timer is running the moment the tab is hidden and restarts it, at

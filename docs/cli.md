@@ -385,7 +385,7 @@ ralphctl start --prd <file|-> [options]
 | `--timeout <dur>` | 8h | job wall-clock limit (`45m`, `8h`, `2d`) for `planning`/`worker`/`review`/`verify` -- the post-terminal `reflect` iteration (`--reflect`) is exempt from being squeezed down once this limit is already behind the run; see the `--reflect` row |
 | `--iteration-timeout <dur>` | 45m | per-iteration limit |
 | `--infra-outage-budget <seconds>` | 14400 (4h) | wall-clock budget for riding out one LLM-endpoint outage: infra-classified faults (connection errors, 429/529, overloaded, throttling — see [architecture.md](architecture.md)) keep being retried while one episode's accumulated backoff wait stays under this budget. Waiting costs no iterations and no approaches. Written to the run's `job.yaml` as `infra_outage_budget_s` and visible in `GET /config` (`budgets.infraOutageBudgetS`) |
-| `--auto-resume` / `--no-auto-resume` | on | opt this run in to (or explicitly out of) self-recovery: `ralphctl doctor --fix` resumes a run recorded non-terminal whose container has vanished (the dangling-container condition `doctor`/`repair`/`status` report). Host-side setting — recorded with the run's other start-time wiring in `<registry>/configs/<run-id>/auto-resume.json`, never passed into the container, so it survives every later `resume` (the container is replaced, the config dir is not). Falls back to the registry's `auto_resume` (`ralphctl config`) if set; `--no-auto-resume` overrides a template/registry opt-in. The default is **on** since v0.7 — a dangling unattended run is worth more resumed than left until someone notices, and the crash-loop guard bounds the cost of a run that cannot start (see `doctor --fix` below). To keep a run out of the sweep, start it with `--no-auto-resume`; to opt the whole registry out, `ralphctl config set auto_resume false`. The default lives in exactly one place in the source (`AUTO_RESUME_DEFAULT` in `src/ralphd/cli/main.py`) |
+| `--auto-resume` / `--no-auto-resume` | on | opt this run in to (or explicitly out of) self-recovery: `ralphctl doctor --fix` resumes a run recorded non-terminal whose container has vanished or exited (the dangling-container condition `doctor`/`repair`/`status` report). Host-side setting — recorded with the run's other start-time wiring in `<registry>/configs/<run-id>/auto-resume.json`, never passed into the container, so it survives every later `resume` (the container is replaced, the config dir is not). Falls back to the registry's `auto_resume` (`ralphctl config`) if set; `--no-auto-resume` overrides a template/registry opt-in. The default is **on** since v0.7 — a dangling unattended run is worth more resumed than left until someone notices, and the crash-loop guard bounds the cost of a run that cannot start (see `doctor --fix` below). To keep a run out of the sweep, start it with `--no-auto-resume`; to opt the whole registry out, `ralphctl config set auto_resume false`. The default lives in exactly one place in the source (`AUTO_RESUME_DEFAULT` in `src/ralphd/cli/main.py`) |
 | `--port <n>` | auto | host port for the API. When ralphctl picks the port and docker reports it already allocated (another container took it between the probe and the publish), `start`/`resume` retry on a fresh port, up to five tries; an explicit `--port` is never replaced. |
 | `--api-bind <addr>` | 127.0.0.1 | host interface to publish on |
 | `--network <net>` | docker default (bridge) | docker network for the job container. `host` shares the host network namespace so the job can reach host-only / VPN / tailnet services; with `host` there is no port publishing — the engine itself listens on `--port` bound to `--api-bind` (via `RALPHD_PORT`/`RALPHD_BIND`). Any other value is passed to `docker run --network` with normal `-p` publishing. Recorded in `host.json` and the [launch record](#the-launch-record); `resume` reuses the latter's. Falls back to the registry's `network` (`ralphctl config`) if set. |
@@ -1368,7 +1368,8 @@ Human output also renders (task 003):
   recorded (a pre-v0.7 run dir), still print nothing.
 - `container:` (task 022, issue #8) -- shown only for an **unreachable** run
   whose status.json still records a non-terminal state (`starting`, `running`,
-  `paused`, `awaiting_input`, `finishing` or `exhausted`) while **no container
+  `paused`, `awaiting_input`, `finishing`, `exhausted`, or the state in which
+  0.35 left a run held at its deadline) while **no container
   is running** for it: the zombie condition `ralphctl doctor`/`repair` report. Printed right under the `state:` line
   (bold red on a TTY) so the operator does not have to join `state: running`
   with `(live api: False)` themselves:
@@ -3511,7 +3512,8 @@ container: the diagnosis lists the missing record, and `--set-state` and
 
 It also checks the **dangling-container condition** (task 021): a run whose
 `status.json` records a non-terminal state (`starting`, `running`, `paused`,
-`awaiting_input`, `finishing` or `exhausted`) while no container is running for
+`awaiting_input`, `finishing`, `exhausted`, or the state in which
+0.35 left a run held at its deadline) while no container is running for
 it -- either none exists at all, or one exists and has **exited** (issue #31: liveness has three states, and the exited one is
 what an engine death leaves behind). This is the same check `doctor` reports
 globally as `danglingRegistryEntries` (one implementation, shared), so the
@@ -3562,8 +3564,8 @@ change the state or the wiring. `--record-address` has
 whose container died without the engine ever writing a terminal state to
 `status.json`. It skips diagnosis and directly overwrites `status.json`'s
 `state` field, after validating the requested value against the same
-recognized-state list diagnosis checks (`starting`, `running`, `succeeded`,
-`failed`, `aborted`) and after the same refuse-while-running check. Every
+recognized-state list diagnosis checks (`starting`, `running`, `paused`,
+`awaiting_input`, `finishing`, `exhausted`, `succeeded`, `failed`, `aborted`) and after the same refuse-while-running check. Every
 other field in `status.json` is left untouched -- except that when the run
 was in fact a zombie (the dangling-container condition above), a `reason`
 is written alongside the new state naming the container and what happened to
@@ -5031,7 +5033,8 @@ Two dangling-container checks, in both directions — always **non-fatal**
   is never listed for lacking a label.
 - `danglingRegistryEntries` — the reverse: a run dir whose `status.json`
   records a non-terminal state (`starting`, `running`, `paused`,
-  `awaiting_input`, `finishing` or `exhausted`) while no container is
+  `awaiting_input`, `finishing`, `exhausted`, or the state in which
+  0.35 left a run held at its deadline) while no container is
   running for it — either none exists at all (killed or `docker rm`'d outside
   `ralphctl`) or one exists that has **exited** (issue #31).
   Reported as `{runId, container, liveness}` (`liveness`: `"absent"`,
@@ -5175,7 +5178,7 @@ operator who never wanted notifications configured is not broken.
 #### `ralphctl doctor --fix` (self-recovery sweep)
 
 `--fix` turns the `danglingRegistryEntries` report into an action: every run
-recorded non-terminal whose container has vanished **and** which is opted in
+recorded non-terminal whose container has vanished or exited **and** which is opted in
 to `auto_resume` (the **default since v0.7**, or explicitly via `start
 --auto-resume`, a template's `auto_resume: true`, or `ralphctl config set
 auto_resume true`) is resumed through
@@ -5440,7 +5443,8 @@ linked iteration directory, answers as an absent one does.
   live proxy calls, so listing stays cheap regardless of how many runs are
   dead). `containerGone` (task 024) is `true` only for a run whose recorded
   state is non-terminal (`starting`, `running`, `paused`, `awaiting_input`,
-  `finishing` or `exhausted`) and that has a usable [endpoint
+  `finishing`, `exhausted`, or the state in which 0.35 left a run held at its
+  deadline, `SPEC.md` §5.2) and that has a usable [endpoint
   record](#the-endpoint-record) whose address does not accept a connection —
   i.e. the container appears gone and no terminal state is recorded. Only those runs
   are probed, with a concurrent TCP connect
@@ -5500,7 +5504,8 @@ linked iteration directory, answers as an absent one does.
   record](#the-endpoint-record) answers; otherwise falls back to the on-disk
   `status.json`/`tasks.json` snapshot with `live: false` — a dead run never
   produces an error, just stale-but-valid data. `containerGone` is the same
-  condition as in the run list, decided here by the real proxy call rather
+  condition as in the run list, decided here by the real proxy call (`GET
+  /status`, where an answer that names another run counts as none) rather
   than a port probe, and `endpointReason` is the run list's. `iterations` is always read from disk
   (`iterations/*/meta.json`). `404` for an unknown run id. Task 007 (v0.26,
   #269) adds `parkedQuestion` — `null`/absent unless the run's `state` is `awaiting_input` (a ruling never answers a park; `ralphctl answer` does); built entirely on disk (`ralphd.engine.state.parked_question`, off
