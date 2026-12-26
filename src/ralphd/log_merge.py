@@ -79,11 +79,16 @@ def run_state():
 def beneath_run_dir(path: Path) -> tuple[Path, str]:
     """`(run directory, name below it)` of an iteration's directory or of a file
     in one, so that every component from the run directory down is checked. A
-    path with no `iterations` above it is checked from its parent."""
+    path with no `iterations` above it is checked from its parent.
+
+    Split as text: the live index asks twice for every line of a transcript."""
     path = Path(path)
-    for above in path.parents:
-        if above.name == ITERATIONS_DIR:
-            return above.parent, path.relative_to(above.parent).as_posix()
+    text = str(path)
+    if not text.startswith("/"):
+        text = f"./{text}"
+    root, above, below = text.rpartition(f"/{ITERATIONS_DIR}/")
+    if above:
+        return Path(root or "/"), f"{ITERATIONS_DIR}/{below}"
     return path.parent, path.name
 
 

@@ -255,13 +255,21 @@ def _stamp(path: Path) -> os.stat_result | None:
     never a wrong answer."""
     try:
         with _open_run_path(path) as f:
-            st = os.fstat(f.fileno())
-            now = time.time_ns()
-            target = now - (now % _STAMP_MODULUS) + _stamp_residue(st.st_ino, st.st_size)
-            if target > now:
-                target -= _STAMP_MODULUS
-            os.utime(f.fileno(), ns=(st.st_atime_ns, target))
-            return os.fstat(f.fileno())
+            return _stamp_open(f.fileno())
+    except OSError:
+        return None
+
+
+def _stamp_open(fd: int) -> os.stat_result | None:
+    """`_stamp` of the file that is open as `fd`."""
+    try:
+        st = os.fstat(fd)
+        now = time.time_ns()
+        target = now - (now % _STAMP_MODULUS) + _stamp_residue(st.st_ino, st.st_size)
+        if target > now:
+            target -= _STAMP_MODULUS
+        os.utime(fd, ns=(st.st_atime_ns, target))
+        return os.fstat(fd)
     except OSError:
         return None
 
@@ -896,7 +904,8 @@ class LiveRenderIndex:
         `pump()`): check custody, write `data` (one raw transcript line)
         to the already-open append handle `out` and flush it, `feed` it,
         then stamp the transcript's mtime with the provenance marker for
-        its new (inode, size) (`_stamp`) and take custody of that state.
+        its new (inode, size) (`_stamp_open`, through `out` itself) and
+        take custody of that state.
 
         Custody is checked BEFORE the write, because the write itself
         moves the mtime and would erase the evidence: the moment it finds
@@ -915,7 +924,7 @@ class LiveRenderIndex:
         self.feed(data.encode() if isinstance(data, str) else data)
         if self._poisoned:
             return
-        st = _stamp(output_path)
+        st = _stamp_open(out.fileno())
         self._custody = _stat_key(st) if st is not None else None
         if st is None or st.st_size != self._offset:
             # Either unstatable, or the file does not hold exactly what
