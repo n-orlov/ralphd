@@ -339,6 +339,13 @@ class Admin:
         return {"outcome": outcome, "reason": reason}
 
 
+def dispatched() -> tuple[str, ...]:
+    """Every verb an interface dispatches, read from its own table, for the start to judge. Making an
+    interface opens and reads nothing, so this one is given no controller and no ledger."""
+    nothing: Any = None
+    return tuple(Admin(nothing, nothing, catalogue="")._verbs)
+
+
 def _refused_request(asked: wire.Line) -> audit.Request:
     """What the row of a write refused for its shape says of it: nothing of its arguments."""
     action: str | None = asked.verb or None

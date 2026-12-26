@@ -13,11 +13,10 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
-from ralphd.dist.controller import policy, start
+from ralphd.dist.controller import admin_server, policy, start
 from ralphd.dist.controller.controller import NodeLink
 from ralphd.dist.controller.ledger import Decision, Write
 from ralphd.dist.protocol import codec
-from ralphd.dist.protocol import line as wire
 from ralphd.testing.distfake import nominated
 from tests.component.distributed.test_dist_admin import Served, refused, short  # noqa: F401 - fixtures
 from tests.component.distributed.test_dist_upgrade_check import STATES, _catalogue
@@ -84,7 +83,14 @@ def _config(short, path) -> str:
 @pytest.mark.parametrize("planted", ["a_verb_without_an_action"])
 def test_guard_unlisted_route_refused(planted, short, monkeypatch):
     start.init_catalogue(str(short / "catalogue.db"))
-    monkeypatch.setitem(wire.VERB_ARGS, "purge", ({}, {}))
+    made = admin_server.Admin.__init__
+
+    def with_one_more(self, *given, **named):
+        made(self, *given, **named)
+        self._verbs["purge"] = self._write
+
+    # in the table that dispatches, and in no other
+    monkeypatch.setattr(admin_server.Admin, "__init__", with_one_more)
     served: list[str] = []
 
     async def serve(controller, config, ledger) -> None:
@@ -95,6 +101,15 @@ def test_guard_unlisted_route_refused(planted, short, monkeypatch):
     assert (code, served) == (start.EXIT_REFUSED, []), (
         "refusal: a start with a verb that names no action was not refused unlisted_route"
     )
+
+
+@pytest.mark.parametrize("kind", ["shout", "abort"])
+def test_a_command_kind_without_an_action_stops_the_start(kind, short, monkeypatch, capsys):
+    monkeypatch.setattr(policy, "KINDS", (*policy.KINDS, kind))
+    # not even the lock file is made
+    assert start.main([_config(short, short / "catalogue.db")]) == start.EXIT_REFUSED
+    assert f"unlisted_route: no action of the policy: {kind}" in capsys.readouterr().err
+    assert [entry.name for entry in short.iterdir()] == ["controller.json"]
 
 
 @pytest.mark.parametrize("plant", ["a_verb_of_another_action"])

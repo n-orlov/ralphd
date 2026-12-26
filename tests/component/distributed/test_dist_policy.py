@@ -156,6 +156,8 @@ ORDER = {
     "run-2-3-no-id": ((), {**NOTE, "kind": "shout", "id": None}, "unknown_command_kind", 400),
     "run-3-5-command": ((), {**NOTE, "id": "used", "arguments": [1]}, "bad_request", 400),
     "run-3-5-resume": ((), {**RESUME, "id": "used", "run": "../x"}, "bad_run", 400),
+    "run-3-5-submit": ((), {**SUBMIT, "id": "used", "payload": 1}, "bad_request", 400),
+    "run-3-5-abort": ((), {**ABORT, "id": "used", "run": "../x"}, "bad_run", 400),
     "run-5-6-resume": ((), {**RESUME, **UNKNOWN, "id": "used"}, "command_id_reused", 409),
     "run-5-6-abort": ((), {**ABORT, **UNKNOWN, "id": "used"}, "command_id_reused", 409),
     "run-5-6-command": ((), {**NOTE, **UNKNOWN, "id": "used"}, "command_id_reused", 409),
@@ -173,10 +175,12 @@ ORDER = {
     "run-7-8-held-unassigned": (("held",), {**NOTE, "run": "run-q"}, "held", 409),
     "run-7-8-stopped-owned": (("stopped",), SUBMIT, "stopped", 503),
     "run-7-8-stopped-unsettled": (("stopped",), RESUME, "stopped", 503),
+    "run-7-8-stopped-unaccepted": (("stopped",), {**ABORT, "run": "run-q"}, "stopped", 503),
     "run-7-8-stopped-unassigned": (("stopped",), {**NOTE, "run": "run-q"}, "stopped", 503),
     # admin writes
     "admin-1-3": ((), {**REGISTER, "node": "", "token": "t"}, "bad_credential_shape", 400),
-    "admin-3-5": ((), {**REGISTER, "id": "used", "node": ""}, "bad_request", 400),
+    "admin-3-5-register": ((), {**REGISTER, "id": "used", "node": ""}, "bad_request", 400),
+    "admin-3-5-backup": ((), {"verb": "backup", "id": "used", "path": 1}, "bad_request", 400),
     "admin-5-7": (("stopped",), {**REGISTER, "id": "used", "node": "node-b"}, "command_id_reused", 409),
     "admin-5-8-register": ((), {**REGISTER, "id": "used"}, "command_id_reused", 409),
     "admin-5-8-backup": ((), {"verb": "backup", "id": "used", "path": "relative"}, "command_id_reused", 409),
@@ -185,6 +189,16 @@ ORDER = {
     "read-1-2": ((), {"verb": "no-such-verb", "token": "t"}, "bad_credential_shape", 400),
     "read-1-3": ((), {**RUNS, "limit": "many", "token": "t"}, "bad_credential_shape", 400),
     "read-2-3": ((), {"verb": "no-such-verb", "limit": "many"}, "unknown_verb", 400),
+    "read-3-8-limit": ((), {**RUNS, "run": "run-1", "limit": 0}, "bad_request", 400),
+    "read-3-8-cursor": ((), {"verb": "jobs", "run": 1, "cursor": "x"}, "bad_request", 400),
+    "read-3-8-run-required": ((), {"verb": "events", "node": "node-a"}, "bad_request", 400),
+}
+
+# the later refusal of each `read-3-8` pair, met alone
+LISTING = {
+    "bad_limit": {**RUNS, "limit": 0},
+    "bad_cursor": {"verb": "jobs", "cursor": "x"},
+    "run_required": {"verb": "events"},
 }
 
 
@@ -195,6 +209,17 @@ def test_the_earlier_refusal_wins(served, pair):
     line = dict(line)
     token = line.pop("token", None)
     assert ask(served, line, token=token) == refused(reason, status)
+
+
+@pytest.mark.parametrize("reason", LISTING)
+def test_a_listing_s_own_rule_refuses_a_well_shaped_line(served, reason):
+    assert ask(served, dict(LISTING[reason])) == refused(reason, 400)
+
+
+@pytest.mark.parametrize("line", [REGISTER, SUBMIT, RUNS], ids=["admin-1-2", "run-1-2", "read-1-2"])
+def test_the_credential_is_judged_before_the_policy(served, monkeypatch, line):
+    monkeypatch.setitem(policy.VERB_ACTIONS, line["verb"], "delete")
+    assert ask(served, dict(line), token="t") == refused("bad_credential_shape", 400)
 
 
 @pytest.mark.parametrize(("line", "reason"), [

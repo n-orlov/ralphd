@@ -44,7 +44,6 @@ from ralphd.dist.controller.config import (
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Decision, Ledger, View
 from ralphd.dist.lock import RunLock, try_lock_file
-from ralphd.dist.protocol import line as wire
 from ralphd.dist.protocol import private, seam, transport
 from ralphd.dist.protocol.clock import SystemClock
 from ralphd.dist.protocol.durable import REAL
@@ -83,8 +82,8 @@ class StartRefused(Exception):
 
 
 def check_actions() -> None:
-    """Refuse to serve a verb or command kind that the policy has no action for."""
-    found = policy.unlisted(wire.VERB_ARGS, policy.KINDS)
+    """Refuse to serve a verb the admin socket dispatches, or a command kind, that names no action of the policy."""
+    found = policy.unlisted(admin_server.dispatched(), policy.KINDS)
     if found and seam.enabled("unlisted_route_refused"):
         raise StartRefused(UNLISTED_ROUTE, f"no action of the policy: {', '.join(found)}")
 
