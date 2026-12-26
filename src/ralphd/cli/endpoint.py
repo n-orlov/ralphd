@@ -71,9 +71,8 @@ def run_endpoint(root: Path, run_id: str) -> tuple[Endpoint | None, str | None]:
     except (OSError, ValueError, RecursionError):
         return None, INVALID
     container = namespace.get("containerId")
-    if not (isinstance(container, str) and _FULL_ID.fullmatch(container)):
-        return None, INVALID
-    if record["container"] != container:
+    if not (isinstance(container, str) and _FULL_ID.fullmatch(container)
+            and record["container"] == container):
         return None, STALE
     return Endpoint(run_id, container, record["bind"], record["port"]), None
 

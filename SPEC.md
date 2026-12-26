@@ -387,8 +387,9 @@ docker run -d --name ralphd-<run-id> --init \
   zone id), and `port` is from 1 to 65535; and `container` equals the
   `containerId` of `namespace.json`, which must be a full id (64 hex digits).
   Otherwise it returns one of three reasons: **missing** (no `endpoint.json`),
-  **invalid** (any check but the last, or no readable `namespace.json` with a
-  full id) or **stale** (the two records name different containers).
+  **invalid** (any check but the last, or `namespace.json` is missing or
+  unreadable) or **stale** (the last check: `namespace.json` is readable, and its
+  `containerId` is absent, is not a full id or is another container's).
 - **The launch record.** `<config-dir>/launch.json` holds what a launch put on
   the host: `{schema: 1, runId, workspace, workspaces, image, network,
   mountSources}`. `workspace` is an absolute path or `null`, `workspaces` an

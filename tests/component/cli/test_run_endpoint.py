@@ -199,11 +199,16 @@ def test_a_run_without_a_config_directory_is_missing(root, run_id):
     pytest.param("sha256:" + "a" * 64, id="prefixed"),
     pytest.param("A" * 64, id="upper case"),
 ])
-def test_a_namespace_record_without_a_full_container_id_is_invalid(root, container_id):
-    # both records agree, so only the id's form is wrong
+def test_a_namespace_record_without_a_full_container_id_is_stale(root, container_id):
+    # where the id is a string both records agree, so only its form is wrong
     _rewrite(root, container=container_id or CID)
     _namespace(root / "configs" / RUN, container_id)
-    assert run_endpoint(root, RUN) == (None, INVALID)
+    assert run_endpoint(root, RUN) == (None, STALE)
+
+
+def test_a_namespace_record_with_no_container_id_is_stale(root):
+    (root / "configs" / RUN / "namespace.json").write_text('{"labelPrefix": "ralphd"}')
+    assert run_endpoint(root, RUN) == (None, STALE)
 
 
 def _gone(path: Path) -> None:
