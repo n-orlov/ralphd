@@ -20,6 +20,8 @@ steps, stop between two of them or make one fail.
 from __future__ import annotations
 
 import contextlib
+import ctypes
+import errno
 import os
 import stat
 import tempfile
@@ -32,6 +34,8 @@ from ralphd.dist.protocol import codec
 MAX_NESTING = 100  # arrays and objects inside one another in a record, the record itself included
 
 _TEMP_SUFFIX = ".tmp"
+_AT_FDCWD = -100  # Linux: a relative path is resolved from the working directory
+_RENAME_NOREPLACE = 1  # Linux
 _READ_SIZE = 1 << 20  # the most bytes `read_range` asks for at once
 
 
@@ -88,9 +92,21 @@ class Filesystem:
     def rename(self, source: str, target: str) -> None:
         os.rename(source, target)
 
-    def link(self, source: str, target: str) -> None:
-        """Give the file at `source` the name `target` too; `FileExistsError` replaces nothing."""
-        os.link(source, target)
+    def rename_new(self, source: str, target: str) -> None:
+        """Rename `source` to `target` in one step; `FileExistsError` when anything is at `target`.
+
+        The file never has both names, as it would between a link and an unlink. `OSError` where the
+        C library or the filesystem cannot do it.
+        """
+        libc = ctypes.CDLL(None, use_errno=True)
+        if not hasattr(libc, "renameat2"):
+            raise OSError(errno.ENOSYS, "the C library has no renameat2", target)
+        done = libc.renameat2(
+            _AT_FDCWD, os.fsencode(source), _AT_FDCWD, os.fsencode(target), ctypes.c_uint(_RENAME_NOREPLACE)
+        )
+        if done != 0:
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code), source, None, target)
 
     def lstat(self, path: str) -> os.stat_result:
         return os.lstat(path)

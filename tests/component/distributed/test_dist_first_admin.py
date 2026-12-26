@@ -156,12 +156,12 @@ def test_the_file_is_published_step_by_step_and_only_then_committed(catalogue):
     finally:
         conn.close()
 
-    steps = ["create_temp", "write", "fsync", "close", "link", "unlink", "fsync_dir"]
+    steps = ["create_temp", "write", "fsync", "close", "rename_new", "fsync_dir"]
     assert [op.op for op in files.ops] == steps and seen == [steps]
     temporary = Path(files.ops[0].path)
     assert temporary.parent == catalogue.files and durable.is_temporary(temporary.name)
-    assert files.ops[4] == ("link", str(temporary), str(catalogue.file))
-    assert files.ops[6].path == str(catalogue.files)
+    assert files.ops[4] == ("rename_new", str(temporary), str(catalogue.file))
+    assert files.ops[5].path == str(catalogue.files)
 
 
 def test_the_mode_is_0600_whatever_the_umask(catalogue):
@@ -205,8 +205,8 @@ class Dying(durable.Filesystem):
     def fsync(self, fd):
         return self.around("fsync", lambda: super(Dying, self).fsync(fd))
 
-    def link(self, source, target):
-        return self.around("link", lambda: super(Dying, self).link(source, target))
+    def rename_new(self, source, target):
+        return self.around("rename_new", lambda: super(Dying, self).rename_new(source, target))
 
     def unlink(self, path):
         return self.around("unlink", lambda: super(Dying, self).unlink(path))
@@ -230,7 +230,7 @@ def _killed_start(catalogue: Catalogue, step: str, moment: str) -> None:
     assert fs.died
 
 
-STEPS = ("create_temp", "write", "fsync", "link", "unlink", "fsync_dir", "commit")
+STEPS = ("create_temp", "write", "fsync", "rename_new", "fsync_dir", "commit")
 MOMENTS = ("before", "after")
 
 
@@ -239,6 +239,7 @@ MOMENTS = ("before", "after")
 def test_a_kill_at_any_step_leaves_a_next_start_with_exactly_one_usable_token(catalogue, step, moment):
     _killed_start(catalogue, step, moment)
     published = catalogue.file.read_bytes() if catalogue.file.exists() else None
+    assert all(p.lstat().st_nlink == 1 for p in catalogue.files.iterdir()), "a crash left a second link"
 
     assert catalogue.start() == (0, True)
 
@@ -247,21 +248,46 @@ def test_a_kill_at_any_step_leaves_a_next_start_with_exactly_one_usable_token(ca
         assert f"{token}\n".encode() == published
 
 
-# the steps of a start that adopts what a crash between the link and the removal left
-ADOPTING = ("unlink", "fsync_dir", "commit")
+# the steps of a start that adopts what a crash between the rename and the commit left
+ADOPTING = ("fsync_dir", "commit")
 
 
 @pytest.mark.parametrize("moment", MOMENTS)
 @pytest.mark.parametrize("step", ADOPTING)
 def test_a_kill_while_a_token_is_adopted_loses_nothing(catalogue, step, moment):
-    _killed_start(catalogue, "link", "after")
-    assert catalogue.file.lstat().st_nlink == 2
+    _killed_start(catalogue, "rename_new", "after")
     published = catalogue.file.read_bytes()
     _killed_start(catalogue, step, moment)
 
     assert catalogue.start() == (0, True)
 
     assert f"{catalogue.assert_one_usable_token()}\n".encode() == published
+
+
+@pytest.mark.parametrize("moment", MOMENTS)
+def test_a_kill_while_a_leftover_is_removed_loses_nothing(catalogue, moment):
+    _killed_start(catalogue, "fsync", "after")
+    [leftover] = catalogue.files.iterdir()
+    assert durable.is_temporary(leftover.name)
+    _killed_start(catalogue, "unlink", moment)
+    assert leftover.exists() is (moment == "before") and not catalogue.file.exists()
+
+    assert catalogue.start() == (0, True)
+
+    catalogue.assert_one_usable_token()
+
+
+def test_a_file_that_appears_meanwhile_is_not_replaced(catalogue):
+    class Late(durable.Filesystem):
+        def rename_new(self, source, target):
+            _put(catalogue.file, "somebody else's")
+            super().rename_new(source, target)
+
+    with pytest.raises(first_admin.FileUnsafe, match="appeared"):
+        first_admin.publish(str(catalogue.file), catalogue.id, frozenset(), Late())
+
+    assert catalogue.file.read_text() == "somebody else's"
+    assert list(catalogue.files.iterdir()) == [catalogue.file]
 
 
 def test_a_file_of_another_name_is_left(catalogue):
@@ -358,6 +384,12 @@ def _second_link(path: Path, cid: str) -> None:
     os.link(path, path.with_name("second"))
 
 
+def _second_link_named_as_a_temporary(path: Path, cid: str) -> None:
+    """The name alone does not make it a link that a crash of ours left: none leaves one."""
+    _put(path, _well_formed(cid))
+    os.link(path, path.with_name(f".{path.name}.abcdefgh.tmp"))
+
+
 def _dangling(path: Path, cid: str) -> None:
     path.symlink_to(path.with_name("nowhere"))
 
@@ -371,6 +403,7 @@ UNSAFE_FILES = {
     "symlink": _symlink,
     "dangling_symlink": _dangling,
     "second_hard_link": _second_link,
+    "second_hard_link_named_as_a_temporary": _second_link_named_as_a_temporary,
     "directory": lambda path, cid: path.mkdir(mode=0o600),
     "fifo": _fifo,
     "mode_0644": lambda path, cid: _put(path, _well_formed(cid), 0o644),

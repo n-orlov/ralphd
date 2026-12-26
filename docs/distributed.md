@@ -463,14 +463,15 @@ holds it and a newline, mode `0600`. Keep the file's directory closed to other u
 not start with `auth` `token` yet, see [the configuration](#the-controllers-configuration).)
 
 The file is published so that a crash at any point leaves no half-written one: a temporary file beside it
-(`O_EXCL`, `0600`) is written and synced, given the final name by a link, which replaces nothing, and
-removed under its old name; the directory is synced, and only then does the commit happen. A temporary
-file such a crash left is removed by the next attempt.
+(`O_EXCL`, `0600`) is written and synced, given the final name by a rename that replaces nothing; the
+directory is synced, and only then does the commit happen. The file never has two names. A temporary file
+such a crash left is removed by the next attempt. The filesystem has to support such a rename
+(`renameat2` with `RENAME_NOREPLACE`); on one that does not, the start fails and commits nothing.
 
 A file already at the path is used only as what a crash between publishing and committing leaves: a
-regular file, not a symlink, with no second name but such a temporary one, owned by the service's user,
-mode `0600`, holding a token of this catalogue whose id the catalogue does not know. That token is
-adopted. Anything else is refused `first_admin_file_unsafe` with nothing changed, and before the
+regular file, not a symlink, with one link (a second hard link is refused under any name), owned by the
+service's user, mode `0600`, holding a token of this catalogue whose id the catalogue does not know. That
+token is adopted. Anything else is refused `first_admin_file_unsafe` with nothing changed, and before the
 catalogue is migrated when a migration is due. A start that has to write the file and has no
 `first_admin_file` is a configuration that cannot be used (exit 2), the message naming the key.
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import os
 import stat
@@ -270,6 +271,43 @@ def test_a_relative_path_is_replaced_in_the_current_directory(tmp_path, monkeypa
     replace("r", b"{}", fs)
     assert fs.ops[-1] == Op("fsync_dir", ".")
     assert (tmp_path / "r").read_bytes() == b"{}"
+
+
+def test_a_new_name_is_given_by_a_rename(tmp_path) -> None:
+    (tmp_path / "a").write_text("a")
+
+    durable.REAL.rename_new(str(tmp_path / "a"), str(tmp_path / "b"))
+
+    assert os.listdir(tmp_path) == ["b"]
+    assert (tmp_path / "b").read_text() == "a" and (tmp_path / "b").lstat().st_nlink == 1
+
+
+@pytest.mark.parametrize("there", ["file", "empty_file", "directory", "dangling"])
+def test_a_new_name_replaces_nothing(tmp_path, there: str) -> None:
+    source, target = tmp_path / "a", tmp_path / "b"
+    source.write_text("a")
+    {
+        "file": lambda: target.write_text("b"),
+        "empty_file": target.touch,
+        "directory": target.mkdir,
+        "dangling": lambda: target.symlink_to(tmp_path / "nothing"),
+    }[there]()
+    held = target.lstat()
+
+    with pytest.raises(FileExistsError):
+        durable.REAL.rename_new(str(source), str(target))
+
+    assert source.read_text() == "a" and target.lstat() == held
+
+
+def test_a_new_name_that_cannot_be_given_in_one_step_is_an_error(tmp_path, monkeypatch) -> None:
+    (tmp_path / "a").write_text("a")
+    monkeypatch.setattr(durable.ctypes, "CDLL", lambda name, use_errno: object())
+
+    with pytest.raises(OSError) as refused:
+        durable.REAL.rename_new(str(tmp_path / "a"), str(tmp_path / "b"))
+
+    assert refused.value.errno == errno.ENOSYS and os.listdir(tmp_path) == ["a"]
 
 
 def test_a_value_the_codec_refuses_touches_no_file(tmp_path) -> None:

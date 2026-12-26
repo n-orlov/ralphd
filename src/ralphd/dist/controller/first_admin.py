@@ -6,12 +6,12 @@ with a life of 7 days, to the configured file, and only then commits its hash, i
 of the token or its file, and the file is not read [``no_token_per_restart``].
 
 **Publishing** is a temporary file in the same directory (``O_EXCL``, ``0600``), fsynced, given its
-final name by a link, which replaces nothing, then removed under its old name, and the directory
-fsynced; only then the commit. A temporary file of ours that a crash left is removed by the next
-attempt. A file already at the final name is taken only as what a crash between publishing and
-committing leaves: a regular file of this user's, mode ``0600``, under no second name but such a
-temporary one, holding a token of this catalogue whose id the catalogue does not know. That token is
-adopted. Anything else is `FileUnsafe`, with nothing changed.
+final name by a rename that replaces nothing, and the directory fsynced; only then the commit. The file
+has one name at every moment, so no crash of ours leaves a second link. A temporary file of ours that a
+crash left is removed by the next attempt. A file already at the final name is taken only as what a
+crash between publishing and committing leaves: a regular file of this user's, mode ``0600``, with one
+link, holding a token of this catalogue whose id the catalogue does not know. That token is adopted.
+Anything else is `FileUnsafe`, with nothing changed; a second link is so under any name.
 
 A start that also has to migrate asks `check` of the classified copy first, so that it refuses before
 the migration.
@@ -54,7 +54,7 @@ def _known(look: Any) -> frozenset[str]:
     return frozenset(row[0] for row in look.execute("SELECT token_id FROM api_tokens").fetchall())
 
 
-def _leftovers(path: str, fs: Filesystem) -> list[tuple[str, os.stat_result]]:
+def _leftovers(path: str, fs: Filesystem) -> list[str]:
     """The temporary files of ours that publishing `path` left behind."""
     directory, name = os.path.split(path)
     ours = re.compile(rf"\.{re.escape(name)}\.[a-z0-9_]{{8}}\.tmp\Z")
@@ -67,19 +67,18 @@ def _leftovers(path: str, fs: Filesystem) -> list[tuple[str, os.stat_result]]:
         there = os.path.join(directory, entry)
         status = fs.lstat(there)
         if stat.S_ISREG(status.st_mode) and status.st_uid == os.geteuid():
-            found.append((there, status))
+            found.append(there)
     return found
 
 
-def _problem(found: os.stat_result, leftovers: list[tuple[str, os.stat_result]]) -> str | None:
+def _problem(found: os.stat_result) -> str | None:
     """Why the status of the file at the path rules it out."""
     if stat.S_ISLNK(found.st_mode):
         return "is a symlink"
     if not stat.S_ISREG(found.st_mode):
         return "is not a regular file"
-    links = found.st_nlink - sum((one.st_dev, one.st_ino) == (found.st_dev, found.st_ino) for _, one in leftovers)
-    if links != 1:
-        return f"has {links} hard links"
+    if found.st_nlink != 1:
+        return f"has {found.st_nlink} hard links"
     if found.st_uid != os.geteuid():
         return f"belongs to uid {found.st_uid}, not to the service's uid {os.geteuid()}"
     if stat.S_IMODE(found.st_mode) != 0o600:
@@ -95,15 +94,13 @@ def _content(path: str) -> bytes:
         os.close(fd)
 
 
-def _examine(
-    path: str, catalogue_id: str, known: frozenset[str], fs: Filesystem, leftovers: list[tuple[str, os.stat_result]]
-) -> tokens.Minted | None:
+def _examine(path: str, catalogue_id: str, known: frozenset[str], fs: Filesystem) -> tokens.Minted | None:
     """The token to adopt from the file at `path`; ``None`` when there is none; else `FileUnsafe`."""
     try:
         found = fs.lstat(path)
     except FileNotFoundError:
         return None
-    why = _problem(found, leftovers)
+    why = _problem(found)
     if why is None:
         data = _content(path)
         token = data[:-1].decode("ascii", "replace")
@@ -122,11 +119,9 @@ def _examine(
 def _look(path: str, catalogue_id: str, known: frozenset[str], fs: Filesystem) -> tuple[list[str], tokens.Minted | None]:
     """The leftovers to remove and the token to adopt; changes nothing."""
     try:
-        leftovers = _leftovers(path, fs)
-        adopted = _examine(path, catalogue_id, known, fs, leftovers)
+        return _leftovers(path, fs), _examine(path, catalogue_id, known, fs)
     except OSError as exc:
         raise FileUnsafe(f"{path} cannot be examined: {exc}") from None
-    return [there for there, _ in leftovers], adopted
 
 
 def _needed(path: str | None) -> str:
@@ -160,10 +155,10 @@ def publish(path: str, catalogue_id: str, known: frozenset[str], fs: Filesystem 
         finally:
             fs.close(fd)
         try:
-            fs.link(temporary, path)
+            fs.rename_new(temporary, path)
         except FileExistsError:
+            fs.unlink(temporary)
             raise FileUnsafe(f"{path} appeared while it was being written") from None
-        fs.unlink(temporary)
     fs.fsync_dir(directory)
     return adopted
 
