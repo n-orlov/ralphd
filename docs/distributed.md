@@ -212,6 +212,9 @@ takes a new key. It is judged in this order, the first refusal winning:
 | open | the node's current key | `enrolled`; the token is used |
 | open | new | `enrolled`; the token is used; the name and identity are registered if new; a revoked node is revoked no more; the key becomes current and the one before is dead |
 
+A token's expiry is judged by the clock as it stands within the transition, not as it stood when the
+`enrol` came.
+
 **A dead key**, one that stopped being current, opens no link and is never enrolled again
 [`dead_key_stays_dead`]. **A change of a node's key ends the node's link in the same step**
 [`key_change_ends_link`]: a replacement, and a first key for a node that had none. Every frame of that

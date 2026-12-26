@@ -297,6 +297,42 @@ def test_a_refused_row_of_the_table_writes_its_count_alone(served, row: str) -> 
     assert audit_after(served, mark) == [(None, "worker", "enrol", "node-a", "refused", answer)]
 
 
+@pytest.mark.parametrize(
+    "late, answer, state", [(0.5, "enrolment_token_expired", "open"), (0.25, "enrolled", "used")],
+    ids=["at_the_expiry", "just_before_it"],
+)
+def test_the_expiry_is_judged_by_the_clock_within_the_transition(
+    served, monkeypatch, late: float, answer: str, state: str
+) -> None:
+    """The offer comes half a second before the token's expiry, and `late` passes before the judgement."""
+    register(served, key=FIRST)
+    token = issue(served, expires_hours=1)["token"]
+    clock, transition, waited = served.controller.clock, served.ledger.transition, []
+    clock.advance(served.rows("SELECT expires_at FROM enrolment_tokens")[0][0] - 0.5 - clock.time())
+
+    def held_up(decide):
+        def judged(view):
+            if decide.__qualname__.startswith("enrol.") and not waited:
+                waited.append(late)
+                clock.advance(late)
+            return decide(view)
+
+        return transition(judged)
+
+    monkeypatch.setattr(served.ledger, "transition", held_up)
+    before, mark = (nodes_of(served), keys_of(served)), last_number(served)
+    assert enrol(served, SECOND, token) == answer
+    assert waited == [late]
+    assert [row[1] for row in tokens_of(served)] == [state]
+    if answer == "enrolled":
+        assert keys_of(served) == [(FIRST.key_id, 0), (SECOND.key_id, 1)]
+        row = ("node:node-a", "worker", "enrol", token_id(token), "accepted", None)
+    else:
+        assert (nodes_of(served), keys_of(served)) == before
+        row = (None, "worker", "enrol", "node-a", "refused", answer)
+    assert audit_after(served, mark) == [row]
+
+
 def test_a_lost_answer_is_repeated_and_changes_nothing(served) -> None:
     token = _used(served)
     before = (tokens_of(served), nodes_of(served), served.rows("SELECT * FROM node_keys ORDER BY key_id"))

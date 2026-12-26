@@ -13,10 +13,11 @@ retry has no secret.
 [``enrol_atomic``]. It judges, in order: that the key offered is a valid one, the one the `join` named,
 and that the signature is its (``bad_proof``); the token's digest and node name
 (``enrolment_token_invalid``); the stop (``stopped``); the name's and the identity's registration
-(``node_registered``, ``identity_registered``); then the token's state and the key. A key that stopped
-being current is never taken again [``dead_key_stays_dead``]. An acceptance has its audit row, of the
-principal ``node:<name>``, whose target is the token's id. A refusal writes nothing here: its caller
-counts it (B.7). A key that changes ends the node's link (``delivery.key_changed``).
+(``node_registered``, ``identity_registered``); then the token's state, its expiry by the
+clock as it stands within the transition, and the key. A key that stopped being current is never taken
+again [``dead_key_stays_dead``]. An acceptance has its audit row, of the principal ``node:<name>``, whose
+target is the token's id. A refusal writes nothing here: its caller counts it (B.7). A key that changes
+ends the node's link (``delivery.key_changed``).
 """
 
 from __future__ import annotations
@@ -92,7 +93,7 @@ def shape(arguments: Mapping[str, Any]) -> dict[str, Any]:
     return dict(arguments)
 
 
-def _iso(seconds: int) -> str:
+def _iso(seconds: float) -> str:
     return datetime.fromtimestamp(seconds, UTC).isoformat()
 
 
@@ -170,7 +171,6 @@ def enrol(controller: Controller, ledger: Ledger, offer: Offer) -> str | None:
     if key is None:
         return BAD_PROOF
     name, identity = offer.name, offer.identity
-    at, now = writes.now(controller), controller.clock.time()
 
     def decide(view: View) -> Decision:
         def refused(reason: str) -> Decision:
@@ -192,6 +192,9 @@ def enrol(controller: Controller, ledger: Ledger, offer: Offer) -> str | None:
         request = audit.Request(
             audit.Principal(schema2.NODE_PRINCIPAL + name, name, None), "worker", ENROL, token_id, peer=offer.peer
         )
+        # read in here, after the last read of the ledger: a token may expire while a transition waits
+        now = controller.clock.time()
+        at = _iso(now)
         if state == "used":
             if used_by != key.key_id or not current:
                 return refused(TOKEN_USED)
