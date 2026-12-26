@@ -74,6 +74,8 @@ LIMITS: dict[str, int] = {
 }
 CALL_LIMIT = "call_limit"  # seconds; left out, the longer of CALL_LIMIT_FLOOR and heartbeat_deadline
 CALL_LIMIT_FLOOR = 10
+# the most a token's life may be configured to, so that every expiry is a date
+TOKEN_DAYS_BOUND = 36500
 
 
 @dataclass(frozen=True)
@@ -146,6 +148,13 @@ def _typed(document: dict[str, Any]) -> dict[str, Any]:
             raise BadConfig(f"{name} has a wrong value: {exc}") from None
     if config[CALL_LIMIT] is None:
         config[CALL_LIMIT] = max(CALL_LIMIT_FLOOR, config["heartbeat_deadline"])
+    if config["token_max_days"] > TOKEN_DAYS_BOUND:
+        raise BadConfig(f"token_max_days is at most {TOKEN_DAYS_BOUND}")
+    # a default left out is never longer than the longest life
+    if "token_default_days" not in document:
+        config["token_default_days"] = min(config["token_default_days"], config["token_max_days"])
+    elif config["token_default_days"] > config["token_max_days"]:
+        raise BadConfig("token_default_days is at most token_max_days")
     return config
 
 

@@ -257,6 +257,8 @@ def _start(catalogue: str, config: dict[str, Any], serve: Serve, seams: dict[str
                 clock=SystemClock(),
                 retransmit_interval=config["heartbeat_interval"],
                 request_timeout=config["request_timeout"],
+                token_default_days=config["token_default_days"],
+                token_max_days=config["token_max_days"],
             )
             ledger = Ledger(conn)
             recover_backups(controller, ledger)

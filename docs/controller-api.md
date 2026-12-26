@@ -16,16 +16,47 @@ that address.
 
 ## Credentials
 
-The controller issues no token and reads no credential: whoever can open the admin socket is the principal
-`local`, whose role is `admin`, and can ask it anything the socket offers. It starts only with `auth` `none`, whose TCP listeners are all on loopback.
-`none` trusts every local process that can reach a listener.
+No interface reads a credential or issues a token: whoever can open the admin socket is the principal
+`local`, whose role is `admin`, and can ask it anything the socket offers. The controller starts only with
+`auth` `none`, whose TCP listeners are all on loopback. `none` trusts every local process that can reach a
+listener.
+
+### API tokens
+
+The controller's ledger creates and revokes API tokens (`ralphd.dist.controller.tokens`); no route or verb
+reaches those writes.
+
+- **Shape.** `rdc_t_<controller id>_<token id>_<secret>`: the catalogue's id, a random id of 32
+  hexadecimal characters and a secret of 256 random bits in hexadecimal. The catalogue holds the SHA-256
+  of the whole token, never the token or its secret. A presented token is looked up by its id, and its
+  digest compared in constant time.
+- **A token has** a name, a role (`viewer`, `operator` or `admin`), optionally a list of actions that
+  narrows the role, an expiry and the principal that created it. Its principal is its token id; the name
+  is for display. A narrowed token may do, of its role's actions, those its list names; `healthz` and
+  `meta` need no role.
+- **A name** is 1 to 255 bytes of UTF-8, holds nothing shaped like a token, and is unique among unrevoked
+  tokens, expired ones included (`token_name_taken`).
+- **Narrowing** takes only actions the role has, or the creation is `bad_request`. `delete` is nobody's.
+- **Delegation.** A creator grants only actions it has itself, its own narrowing counted, or the creation
+  is `not_allowed` (`no_wider_delegation`).
+- **Expiry** is a number of days, `token_default_days` (90) when left out and at most `token_max_days`
+  (365), else `bad_request`.
+- **A creation** answers the token's `id`, `name`, `expires_at` and, once, the `token`. A retry under the
+  same request id answers the first three.
+- **Revocation** is immediate and final; it answers the `id` and `revoked_at`. Revoking a revoked token
+  answers the first revocation's time, and an unknown id is `token_not_found`. The last admin token can be
+  revoked too. A token's row is never deleted, so its id is never used again.
+
+Both writes are one ledger transition each, with their request binding and audit row, under [the order of
+judgement](#the-order-of-judgement) from step 5 on, and both commit under the stop. A creation's audit row
+has the name as its target, a revocation's the token id.
 
 ## Roles
 
 An action is one semantic operation: each command kind is its own action, as is each kind of read. One
 closed table (`ralphd.dist.controller.policy`) names the lowest role that has each, and one function decides
 from the principal, the action and the run, if any. A role has the actions of the roles above it in this
-table.
+table, and a narrowed token those of them it names.
 
 | Role | Actions |
 |---|---|

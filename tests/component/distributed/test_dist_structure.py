@@ -705,6 +705,13 @@ CALLS: dict[str, str] = {
     " controller.assignments.require_run !stop_admission !hold_admission !abort_needs_live_link"
     " !command_refused_offline"
     " controller.audit.replay_rows controller.audit.acceptance_rows",
+    # -- the controller: the token writes --
+    "controller.tokens.create": "&create.judge controller.writes.commit",
+    "controller.tokens.create.judge": "controller.writes.earlier controller.audit.replay_rows"
+    " controller.policy.grants*3 !no_wider_delegation mint row_of controller.audit.acceptance_rows",
+    "controller.tokens.revoke": "&revoke.judge controller.writes.commit",
+    "controller.tokens.revoke.judge": "controller.writes.earlier controller.audit.replay_rows"
+    " controller.audit.acceptance_rows",
     # -- the controller's start over a version 1 catalogue --
     "controller.start.open_catalogue": "store.upgrading.inspect_upgrade &store.upgrading.check_migrated"
     " store.catalogue.migrate",
@@ -868,6 +875,12 @@ ENTRIES: dict[str, str] = {
     # an operator's line that is refused before it is a request; `handle` declares what a request comes to
     "controller.admin_server.Admin._read":
         "audit_with_write ledger_atomic",
+    # the token writes, which the API alone offers
+    "controller.tokens.create":
+        "audit_with_write judged_in_one_step ledger_atomic no_wider_delegation request_bound_once"
+        " retry_same_principal",
+    "controller.tokens.revoke":
+        "audit_with_write judged_in_one_step ledger_atomic request_bound_once retry_same_principal",
     # a refusal that is counted: of a read, or of a line by a caller who presents a credential
     "controller.admin_server.Admin._tally":
         "audit_with_write ledger_atomic",
@@ -965,9 +978,12 @@ CALLERS: dict[str, str] = {
     "controller.audit.audit_row": "_row",
     "controller.audit._row": "acceptance_rows replay_rows refusal_rows backup_started backup_finished",
     "controller.audit.binding_row": "acceptance_rows backup_started",
-    "controller.audit.acceptance_rows": "controller.admin_server.Admin._commit.decide controller.commands._bind",
+    "controller.audit.acceptance_rows": "controller.admin_server.Admin._commit.decide controller.commands._bind"
+    " controller.tokens.create.judge controller.tokens.revoke.judge",
     "controller.audit.replay_rows": "controller.admin_server.Admin._commit.decide"
-    " controller.admin_server.Admin._backup.begin controller.commands._bind",
+    " controller.admin_server.Admin._backup.begin controller.commands._bind"
+    " controller.tokens.create.judge controller.tokens.revoke.judge",
+    "controller.tokens.row_of": "create.judge",
     "controller.audit.refusal_rows": "controller.writes.commit.decide controller.writes.refused.row"
     " controller.refusals.Refusals._commit.decide",
     "controller.audit.backup_started": "controller.admin_server.Admin._backup.begin",
@@ -987,6 +1003,8 @@ CALLBACKS: dict[str, tuple[str, str, str]] = {
             ("admin_server.Admin._commit", "decide", "writes.commit", "judge"),
             ("admin_server.Admin._backup", "begin", "writes.commit", "judge"),
             ("commands.bind", "decide", "writes.commit", "judge"),
+            ("tokens.create", "judge", "writes.commit", "judge"),
+            ("tokens.revoke", "judge", "writes.commit", "judge"),
             ("admin_server.Admin._register", "register", "admin_server.Admin._commit", "effect"),
             ("admin_server.Admin._submit", "submit", "admin_server.Admin._commit", "effect"),
             ("admin_server.Admin._resume", "resume", "admin_server.Admin._commit", "effect"),

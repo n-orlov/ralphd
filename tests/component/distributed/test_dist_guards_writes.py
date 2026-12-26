@@ -15,7 +15,7 @@ from ralphd.testing.distfake import needs
 needs.require_websockets()
 
 from ralphd.dist import admin
-from ralphd.dist.controller import admin_server, audit, delivery, links, policy, start
+from ralphd.dist.controller import admin_server, audit, delivery, links, policy, start, tokens
 from ralphd.dist.controller.controller import NodeLink
 from ralphd.dist.controller.ledger import Decision, Write
 from ralphd.dist.protocol import codec
@@ -69,6 +69,25 @@ def test_guard_retry_same_principal(reuse, served):
             reason = refusal.reason
     assert reason == "command_id_reused", (
         "refusal: another principal's reuse of a bound id was not refused command_id_reused"
+    )
+
+
+@pytest.mark.parametrize("creator", ["a_narrowed_creator"])
+def test_guard_no_wider_delegation(creator, served):
+    # an admin narrowed to the creation of tokens asks for one that may do all an admin does
+    narrowed = audit.Principal("bootstrap", "bootstrap", "admin", frozenset({"token_create"}))
+    given = tokens.shape({"name": "wider", "role": "admin"})
+    request = audit.Request(
+        narrowed, "api", "token_create", "wider", codec.canonical_dumps(given), "t-1", given=given,
+    )
+    reason = None
+    with nominated.transition():
+        try:
+            tokens.create(served.controller, served.ledger, request)
+        except admin.Refused as refusal:
+            reason = refusal.reason
+    assert (reason, served.rows("SELECT name FROM api_tokens")) == ("not_allowed", []), (
+        "refusal: a creator granting actions it lacks was not refused not_allowed"
     )
 
 

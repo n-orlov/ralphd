@@ -175,6 +175,7 @@ audit_with_write audit writes a_row_that_cannot_be_written
 request_bound_once command_id_reused writes another_run
 retry_same_principal command_id_reused writes another_principal
 upgrade_needs_drain upgrade_needs_drain writes queued_run
+no_wider_delegation not_allowed writes a_narrowed_creator
 authorized_is_performed audit writes a_verb_of_another_action
 unlisted_route_refused unlisted_route writes a_verb_without_an_action
 judged_in_one_step J7 writes a_stop_before_the_write

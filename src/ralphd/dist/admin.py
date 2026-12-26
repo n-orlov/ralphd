@@ -58,6 +58,9 @@ STATUS: dict[str, int] = {
     "abort_unavailable_offline": 503,
     "backup_failed": 500,
     "stopped": 503,
+    # the token writes', which only the API offers
+    "token_not_found": 404,
+    "token_name_taken": 409,
 }
 
 REFUSAL_REASONS: tuple[str, ...] = tuple(STATUS)

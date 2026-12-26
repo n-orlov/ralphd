@@ -12,7 +12,7 @@ be compared in both directions.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 
 from ralphd.dist.controller import audit
 from ralphd.dist.protocol import line as wire
@@ -73,13 +73,24 @@ def action_of(asked: wire.Line) -> str | None:
 
 
 def allowed(principal: audit.Principal, action: str, run: str | None = None) -> bool:
-    """Whether `principal` may do `action`, on `run` or on none. No rule looks at the run yet."""
+    """Whether `principal` may do `action`, on `run` or on none. No rule looks at the run yet.
+
+    A narrowed principal has of its role's actions those it names alone; what needs no role, everyone
+    may do."""
     if action not in ACTIONS or action in RESERVED:
         return False
     needed = ACTIONS[action]
     if needed is None:
         return True
+    if principal.actions is not None and action not in principal.actions:
+        return False
     return principal.role in schema2.ROLES and schema2.ROLES.index(principal.role) >= schema2.ROLES.index(needed)
+
+
+def grants(role: str | None, actions: Collection[str] | None = None) -> frozenset[str]:
+    """The actions a principal of `role` narrowed to `actions` has, those that need no role apart."""
+    holder = audit.Principal("", "", role, None if actions is None else frozenset(actions))
+    return frozenset(name for name, needed in ACTIONS.items() if needed is not None and allowed(holder, name))
 
 
 def unlisted(verbs: Iterable[str], kinds: Iterable[str]) -> list[str]:

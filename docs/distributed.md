@@ -251,10 +251,13 @@ under it, and nothing that the stop bars becomes possible through them.
 |---|---|
 | 400 | `bad_request`, `unknown_verb`, `request_id_required`, `unknown_command_kind`, `bad_credential_shape`, `bad_run`, `bad_cursor`, `bad_limit`, `run_required`, `backup_target` |
 | 403 | `not_allowed` |
-| 404 | `run_not_found` |
-| 409 | `node_registered`, `identity_registered`, `run_owned`, `held`, `command_id_reused`, `not_assigned`, `abort_not_accepted`, `already_finished`, `not_settled`, `succeeded` |
+| 404 | `run_not_found`, `token_not_found` |
+| 409 | `node_registered`, `identity_registered`, `run_owned`, `held`, `command_id_reused`, `not_assigned`, `abort_not_accepted`, `already_finished`, `not_settled`, `succeeded`, `token_name_taken` |
 | 500 | `backup_failed` |
 | 503 | `stopped`, `node_absent`, `node_unreachable`, `abort_unavailable_offline` |
+
+`token_not_found` and `token_name_taken` are refusals of the writes of [API
+tokens](controller-api.md#api-tokens), which no verb of this socket makes.
 
 ### Counted refusals
 
@@ -372,7 +375,7 @@ otherwise, and a key left out takes its default.
 | `node_auth` | `key` or `none`: how a worker proves which node it is | `key` |
 | `first_admin_file` | where the first admin's token is written | none |
 | `max_body_bytes` | the largest body of an API request | 524288 |
-| `token_default_days`, `token_max_days` | the life of an API token, and the longest one it may be given | 90, 365 |
+| `token_default_days`, `token_max_days` | the days an API token created without a life has, and the longest one it may be given, at most 36500 | 90 (`token_max_days` when that is less), 365 |
 | `max_unwelcomed_connections` | worker connections without a `welcome` | 64 |
 | `request_timeout` | seconds a `command` or `abort` waits for its answer | 30 |
 | `call_limit` | seconds a call of the run service may take to be answered | the longer of 10 and `heartbeat_deadline` |
@@ -390,6 +393,8 @@ refused, the message naming the key:
 - a proxy option with `none` on the same listener (`auth` for the API's, `node_auth` for the worker's),
   since a proxy would make a loopback listener public;
 - a listener off loopback without its certificate and key, unless its proxy option is set.
+
+A `token_default_days` over `token_max_days`, and a `token_max_days` over 36500, are refused the same way.
 
 #### Closed directories and bounded names
 
@@ -558,10 +563,12 @@ limits).
 ### Listings
 
 `ralphd.dist.store.listing` pages the read listings behind the admin verbs `runs`, `jobs`, `assignments`
-and `events`. A page holds at most 100 rows (the default too); a limit that is not an integer from 1 to
+and `events`, and the listing of [API tokens](controller-api.md#api-tokens), which holds every column of
+a token but its digest. A page holds at most 100 rows (the default too); a limit that is not an integer from 1 to
 100 is refused `bad_limit`. Each listing is ordered by a unique key that only grows as the ledger inserts:
 runs by creation generation and run id, jobs by submission generation and job id, assignments by issue
-generation and assignment id, and the events of one run by epoch and seq. `jobs` and `assignments` may be
+generation and assignment id, tokens by creation generation and token id, and the events of one run by
+epoch and seq. `jobs` and `assignments` may be
 narrowed to one run. `events` is always one run's history and is refused `run_required` without one:
 across runs no key only grows, since an earlier run gains events after a later one.
 
@@ -1974,6 +1981,7 @@ The guards of the authenticated controller are an inventory of their own beside 
 | [`offloopback_needs_node_key`] | `worker_listener_needs_keys` |
 | [`private_directories`] | `directory_not_private` |
 | [`node_names_are_bounded`] | `bad_request` |
+| [`no_wider_delegation`] | `not_allowed` |
 | [`refused_dials_are_bounded`] | `node_unknown` |
 | [`request_bound_once`] | `command_id_reused` |
 | [`retry_same_principal`] | `command_id_reused` |

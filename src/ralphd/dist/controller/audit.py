@@ -32,11 +32,13 @@ INDETERMINATE = "indeterminate"
 
 @dataclass(frozen=True)
 class Principal:
-    """Who a request is by: a token's id, or one of B.7's fixed names."""
+    """Who a request is by: a token's id, or one of B.7's fixed names. `actions`, when a token is
+    narrowed, is all it may do of its role's."""
 
     id: str
     name: str
     role: str | None
+    actions: frozenset[str] | None = None
 
 
 LOCAL = Principal("local", "local", "admin")

@@ -1,9 +1,10 @@
 """Bounded, cursor-paged read listings of the catalogue (Decision 9, D.4).
 
-The admin verbs ``runs``, ``jobs``, ``assignments`` and ``events`` return one page at a time. A page
-holds at most :data:`MAX_PAGE` rows. Each listing is ordered by a unique key that only grows as the
-ledger inserts: runs by creation generation then id, jobs by submission generation then id,
-assignments by issue generation then id, and the events of one run by epoch and seq. The cursor is
+The admin verbs ``runs``, ``jobs``, ``assignments`` and ``events`` return one page at a time, and the
+listing of API tokens is paged the same way. A page holds at most :data:`MAX_PAGE` rows. Each listing
+is ordered by a unique key that only grows as the ledger inserts: runs by creation generation then id,
+jobs by submission generation then id, assignments by issue generation then id, tokens by creation
+generation then id, and the events of one run by epoch and seq. The cursor is
 the last key returned, so a row inserted after it never moves a row already listed or skips one, and
 the same cursor always names the same position, across a restart too. ``events`` is always the
 history of one run (``run_id`` is required): across runs no such key exists, since an earlier run
@@ -76,6 +77,13 @@ LISTINGS: dict[str, Listing] = {
     "events": Listing(
         "events", ("run_id", "epoch", "seq", "content"),
         (("epoch", codec.POS), ("seq", codec.POS)), "run_id", run_required=True,
+    ),
+    # never a token's digest
+    "tokens": Listing(
+        "api_tokens",
+        ("token_id", "name", "role", "actions", "creator", "created_at", "expires_at", "revoked_at",
+         "created_generation"),
+        (("created_generation", codec.POS), ("token_id", codec.STR)), None,
     ),
 }
 
