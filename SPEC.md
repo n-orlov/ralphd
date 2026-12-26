@@ -559,8 +559,10 @@ docker run -d --name ralphd-<run-id> --init \
   the waivers and the router decisions. To these a link is not there: a
   document reads as not written, and a linked iteration directory or archived
   approach does not exist. `tasks.json` behind a link reads as `unreadable`
-  (§5.3). Not every read that the CLI, the hub and the callbacks make in a run
-  directory goes through these helpers.
+  (§5.3). An archived approach is one whose two-digit directory holds a
+  `tasks.json` that is a regular file; a directory with another spelling of the
+  number is not listed. Not every read that the CLI, the hub and the callbacks
+  make in a run directory goes through these helpers.
 - **The owner check** (`inspect_job_container` in `cli/main.py`,
   `parse_inspection` and `owner_problem` in `siblings.py`). `stop`, `rm`,
   `resume`, the hub's delete and `repair` run one `docker inspect --type

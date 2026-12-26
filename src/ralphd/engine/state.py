@@ -10203,14 +10203,17 @@ def archived_approach_dir(run_root: Path, approach: int) -> Path:
 
 def archived_approach_numbers(run_root: Path) -> list[int]:
     """Every archived approach for a run, sorted numerically -- a directory
-    name that is not a plain integer (nothing `_archive_approach` ever
-    writes) is skipped rather than raising. So is a link."""
+    whose name is not the one `archived_approach_dir` gives its number (nothing
+    `_archive_approach` ever writes) is skipped rather than raising. So is a
+    link."""
     numbers = []
     for name in _run_dir_names(run_root, APPROACHES_DIR_NAME, RUN_DIR_DIR):
         try:
-            numbers.append(int(name))
+            number = int(name)
         except ValueError:
             continue
+        if name == archived_approach_dir(run_root, number).name:
+            numbers.append(number)
     return sorted(numbers)
 
 

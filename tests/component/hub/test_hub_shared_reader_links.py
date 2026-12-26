@@ -100,6 +100,15 @@ def test_a_linked_archived_approach_is_absent(tmp_path, seeded, ask, name):
     assert status == 404 and MARKER not in body, body
 
 
+def test_another_spelling_of_an_approach_number_is_no_archive(tmp_path, seeded, ask):
+    (seeded[1] / "approaches" / "1").mkdir()
+    listed = fetched(ask, f"/{RUN}/approaches")["approaches"]
+    assert [row["approach"] for row in listed] == [1]
+    link_outside(tmp_path, seeded[1], "approaches/01")
+
+    assert fetched(ask, f"/{RUN}/approaches")["approaches"] == []
+
+
 @pytest.mark.parametrize("name", ["iterations/0001", "iterations"])
 def test_a_linked_iteration_directory_is_absent(tmp_path, seeded, ask, name):
     link_outside(tmp_path, seeded[1], name)

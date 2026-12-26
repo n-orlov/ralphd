@@ -116,6 +116,27 @@ def test_a_linked_archived_approach_was_never_archived(tmp_path, ctl, name):
     assert MARKER not in output(one) + output(every)
 
 
+@pytest.mark.parametrize("other", ["1", "001"])
+def test_another_spelling_of_an_approach_number_is_no_archive(tmp_path, ctl, other):
+    (ctl.run_dir / "approaches" / other).mkdir()
+    (every,) = json.loads(ctl("--json", "tasks", RUN, "--all").stdout)["approaches"]
+    assert every["approach"] == 1 and every["counts"]["completed"] == 1
+    link_outside(tmp_path, ctl.run_dir, "approaches/01")
+
+    answer = ctl("--json", "tasks", RUN, "--all")
+
+    assert json.loads(answer.stdout) == {"approaches": []}, "the archive is a link"
+
+
+def test_an_archived_approach_with_a_linked_plan_is_not_listed(tmp_path, ctl):
+    link_outside(tmp_path, ctl.run_dir, "approaches/01/tasks.json")
+
+    answer = ctl("--json", "tasks", RUN, "--all")
+
+    assert ctl("tasks", RUN, "--approach", "1").returncode == 1
+    assert json.loads(answer.stdout) == {"approaches": []}
+
+
 @pytest.mark.parametrize("name", ["iterations/0001", "iterations"])
 def test_a_linked_iteration_directory_is_no_iteration(tmp_path, ctl, name):
     link_outside(tmp_path, ctl.run_dir, name)

@@ -118,8 +118,8 @@ from ..engine.state import (
     refused_amendment_rulings,
     task_status_change_refusal,
     archived_approach_dir,
-    archived_approach_numbers,
     archived_approaches_dir,
+    archived_approaches_list,
     artifact,
     artifact_entries,
     artifact_names,
@@ -7210,14 +7210,6 @@ def _archived_approach_dir(run_id: str, approach: int) -> Path:
     return archived_approach_dir(run_root(run_id), approach)
 
 
-def _archived_approach_numbers(run_id: str) -> list[int]:
-    """Every archived approach for a run, sorted numerically -- delegates to
-    `engine.state.archived_approach_numbers` (moved there by task 020, #24)
-    so the CLI and the hub skip the same not-a-plain-integer directory names
-    the same way, through the same resolver."""
-    return archived_approach_numbers(run_root(run_id))
-
-
 def _print_task_lines(tasks: list, blocked_by: dict | None = None,
                       progress_budget: dict | None = None) -> None:
     """Task 021 (#60 pillar 3): `blocked_by` is the harness-derived
@@ -7276,17 +7268,9 @@ def _cmd_tasks_all(args) -> None:
     """`ralphctl tasks <run> --all` (task 019, #24): every archived approach
     with its OWN completed/total counts, each taken from that approach's own
     archived `tasks.json` -- never the live plan's counts repeated under a
-    different label."""
+    different label. The rows are the hub's (`archived_approaches_list`)."""
     _require_run(args.run_id)
-    numbers = _archived_approach_numbers(args.run_id)
-    rows = []
-    for n in numbers:
-        res = read_tasks_doc(_archived_approach_dir(args.run_id, n),
-                              persist=False)
-        counts = res.counts
-        rows.append({"approach": n, "counts": counts,
-                     "summary": format_task_counts(counts),
-                     **res.contract})
+    rows = archived_approaches_list(run_root(args.run_id))["approaches"]
     if args.json:
         print(json.dumps({"approaches": rows}, indent=2))
         return

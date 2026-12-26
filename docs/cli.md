@@ -2282,7 +2282,8 @@ plain command above only ever shows the CURRENT approach.
   traceback.
 - `ralphctl tasks <run-id> --all` lists every archived approach with its own
   `completed/total` summary, each counted from THAT approach's own archived
-  file (never the live plan's counts repeated under a different label).
+  file (never the live plan's counts repeated under a different label). An
+  approach is listed exactly when `--approach N` can open it.
   `--json` carries one entry per approach with its raw `counts` dict plus
   the same `tasksStale`/`tasksSource` contract as any other read. A run with
   no archived approaches yet (including one still on its first attempt)
