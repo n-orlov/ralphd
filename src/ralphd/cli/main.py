@@ -207,6 +207,7 @@ from ..log_merge import NO_TRANSCRIPT, iteration_numbers
 from ..log_merge import iteration_lines as _iteration_lines
 from ..log_merge import merged_lines as _merged_lines
 from . import callbacks_reader, callbacks_store, image, llm_profiles, patch, ui_server
+from .endpoint import ENDPOINT_FILE, is_full_id, write_endpoint
 from .versions import compare_versions
 from .log_render import FULL_BACKLOG_TAIL as _FULL_BACKLOG_TAIL
 from .log_render import _ansi
@@ -670,6 +671,34 @@ def _network_args(network: str | None, api_bind: str, port: int,
     if network:
         docker_args += ["--network", network]
     return ["-p", f"{api_bind}:{port}:7777"]
+
+
+def _record_endpoint(cdir: Path, run_id: str, cid: str | None, bind: str,
+                     port: int) -> bool:
+    """PRD A.1: write the endpoint record of the container just launched, after
+    `namespace.json`. A launch does not fail for it: when the record cannot be
+    written, one warning says why and names the way out, and the answer is
+    False."""
+    why = "the container's full id is not known"
+    if is_full_id(cid):
+        try:
+            # the record holds an IPv6 address without the brackets `--api-bind` may have
+            write_endpoint(cdir, run_id, cid,
+                           bind.removeprefix("[").removesuffix("]"), port)
+            return True
+        except OSError as exc:
+            why = str(exc)
+    print(f"ralphctl: warning: the endpoint record of run {run_id} was not written "
+          f"({why}), so ralphctl cannot reach its API; to record the address: "
+          f"ralphctl repair {run_id} --record-address", file=sys.stderr)
+    return False
+
+
+def _cannot_follow(run_id: str) -> NoReturn:
+    """PRD A.1: `--no-detach` of a launch that has no endpoint record. No verdict
+    is read: one on disk may be an earlier launch's."""
+    die(1, f"run {run_id}: cannot follow the run, which has no endpoint record; "
+           "it is left running")
 
 
 def host_meta(run_id: str) -> dict:
@@ -3783,6 +3812,7 @@ def _start(args, held: contextlib.ExitStack):
                 die(1, f"docker run failed: {res.stderr.strip()}")
             container = res.stdout.strip()
             write_run_namespace(cdir, prefix, cid)
+            recorded = _record_endpoint(cdir, run_id, cid, args.api_bind, port)
             launches.container(container)
             launches.release()
             meta = {"runId": run_id, "container": container, "port": port,
@@ -3830,6 +3860,8 @@ def _start(args, held: contextlib.ExitStack):
                **({"callbacks": callbacks} if callbacks else {})},
         f"{run_id}\n  container: {container[:12]}\n  api: {meta['apiUrl']}")
     if not args.detach:
+        if not recorded:
+            _cannot_follow(run_id)
         # fatal=False: if the container/API dies right at job completion
         # (on_complete=exit tears the server down immediately after emitting
         # the final event), a request racing that shutdown can see the
@@ -3971,7 +4003,8 @@ def _drop_launch_record(cdir: Path) -> None:
 
 # What a launch leaves in the config directory, one of them at least, whatever
 # the job does to its run directory.
-_RUN_RECORDS = (NAMESPACE_FILE, DOCKER_REAP_FILE, "job.yaml", LAUNCH_FILE)
+_RUN_RECORDS = (NAMESPACE_FILE, DOCKER_REAP_FILE, "job.yaml", LAUNCH_FILE,
+                ENDPOINT_FILE)
 
 
 def _drop_deleted_runs_records(run_id: str) -> None:
@@ -5013,8 +5046,10 @@ def cmd_resume(args):
     had_config = cdir.is_dir()
     with _take_launch_lock(run_id) as launch_lock, _launches(run_id) as launches:
         plan = _check_resume(args, launches, launch_lock.held, had_config)
-        container = _resume_container(args, launches, plan)
+        container, recorded = _resume_container(args, launches, plan)
     if not args.detach:
+        if not recorded:
+            _cannot_follow(run_id)
         _follow_to_the_end(args, run_id)
         sys.exit(_no_detach_exit_code(run_id, rdir, container))
 
@@ -5234,9 +5269,9 @@ def _check_resume(args, launches, locked: bool, had_config: bool) -> ResumePlan:
         docker_reap=docker_reap, proxied=proxied)
 
 
-def _resume_container(args, launches, plan: ResumePlan) -> str:
+def _resume_container(args, launches, plan: ResumePlan) -> tuple[str, bool]:
     """H.2's steps 2 to 4 of a resume that step 1 let through, to its output:
-    the new container's id."""
+    the new container's id, and whether its endpoint record was written."""
     run_id = args.run_id
     rdir = run_root(run_id)
     cdir = config_root(run_id)
@@ -5279,6 +5314,13 @@ def _resume_container(args, launches, plan: ResumePlan) -> str:
         run_id, _read_json(rdir / "status.json", {}) or {}, args)
     if refusal:
         die(2, f"resume refused -- {refusal}")
+    # PRD A.1: the old endpoint record goes before the old container does, and
+    # before the next `docker run`: it must not outlive what it names.
+    try:
+        (cdir / ENDPOINT_FILE).unlink(missing_ok=True)
+    except OSError as exc:
+        die(2, f"ralphctl resume: the old endpoint record cannot be removed: {exc} "
+               "-- no container was started")
     record_adopted_container(run_id, job_container)
     if job_container.id is not None:
         # exited/stopped container occupying the name -- `docker run --name`
@@ -5452,6 +5494,7 @@ def _resume_container(args, launches, plan: ResumePlan) -> str:
     launches.container(res.stdout.strip())
     launches.release()
     write_run_namespace(cdir, prefix, cid)
+    recorded = _record_endpoint(cdir, run_id, cid, args.api_bind, port)
     write_docker_reap(cdir, docker_reap, "resume")
     # Only an explicit flag re-records (and only once the container is up,
     # so a failed resume never flips it); a bare resume leaves the record --
@@ -5479,7 +5522,7 @@ def _resume_container(args, launches, plan: ResumePlan) -> str:
     _say_callbacks_down(launches.ensure_process())
     out(args, meta,
         f"{run_id} resumed\n  container: {container[:12]}\n  api: {meta['apiUrl']}")
-    return container
+    return container, recorded
 
 
 # ---------------------------------------------------------------- observation

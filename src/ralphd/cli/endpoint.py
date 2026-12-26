@@ -45,6 +45,11 @@ class Endpoint:
         return f"http://{host}:{self.port}"
 
 
+def is_full_id(container: object) -> bool:
+    """A full container id: 64 hex digits."""
+    return isinstance(container, str) and _FULL_ID.fullmatch(container) is not None
+
+
 def write_endpoint(cdir: Path, run_id: str, container: str, bind: str, port: int) -> None:
     """Replace the endpoint record in the config directory `cdir`, atomically.
     `container` is the full id of the run's job container."""
@@ -71,8 +76,7 @@ def run_endpoint(root: Path, run_id: str) -> tuple[Endpoint | None, str | None]:
     except (OSError, ValueError, RecursionError):
         return None, INVALID
     container = namespace.get("containerId")
-    if not (isinstance(container, str) and _FULL_ID.fullmatch(container)
-            and record["container"] == container):
+    if not (is_full_id(container) and record["container"] == container):
         return None, STALE
     return Endpoint(run_id, container, record["bind"], record["port"]), None
 

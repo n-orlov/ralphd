@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 from tests.component.cli.test_cli_docker import Ctl  # reuse the recording-stub-docker harness
+from tests.docker_boundary import InProcessCtl, fake_docker_installed
 from tests.endpoint_seed import seed_endpoint
 
 from tests.event_wait import wait_for_event
@@ -638,3 +639,32 @@ def test_no_detach_exits_nonzero_naming_the_run_dir_when_status_json_is_undecoda
     assert res.returncode not in (0, None), (res.returncode, res.stdout, res.stderr)
     assert str(run_dir) in res.stderr, res.stderr
     assert "Traceback" not in res.stderr, res.stderr
+
+
+# -- no endpoint record, no following (PRD A.1) -------------------------------
+
+def test_no_detach_after_a_failed_endpoint_write_cannot_follow_the_run(
+        tmp_path, monkeypatch, capsys):
+    """The run is left running and no verdict is reported: the one on disk may be
+    an earlier launch's."""
+    from ralphd.cli import main as cli
+
+    run_id = "nodetach-no-endpoint"
+
+    def refuse(cdir, run, container, bind, port):
+        (tmp_path / "registry" / "runs" / run / "status.json").write_text(
+            json.dumps({"state": "succeeded", "verdict": "verified"}))
+        raise OSError("no space left")
+
+    monkeypatch.setattr(cli, "write_endpoint", refuse)
+    monkeypatch.setattr(cli, "_follow_to_the_end", lambda *a: pytest.fail("followed"))
+    monkeypatch.setattr(cli, "api", lambda *a, **kw: pytest.fail("asked the API"))
+    with fake_docker_installed(monkeypatch, tmp_path) as fake:
+        runner = InProcessCtl(tmp_path, capsys, fake)
+        runner.keep_containers = True
+        res = runner.start(run_id, "--no-detach")
+
+        assert res.returncode == 1, (res.returncode, res.stdout, res.stderr)
+        assert "cannot follow the run" in res.stderr and "left running" in res.stderr
+        assert fake.named(f"ralphd-{run_id}").state == "running"
+        assert runner.of("rm") == [] and runner.of("stop") == []

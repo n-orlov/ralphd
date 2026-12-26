@@ -390,6 +390,16 @@ docker run -d --name ralphd-<run-id> --init \
   **invalid** (any check but the last, or `namespace.json` is missing or
   unreadable) or **stale** (the last check: `namespace.json` is readable, and its
   `containerId` is absent, is not a full id or is another container's).
+  `start` and `resume` write it after `namespace.json`, with the full id that
+  file gets and the `--api-bind` address and port of the launch. `start` drops
+  the record a deleted run of the id left; `resume` removes the old one before it
+  removes the old container and before `docker run`, and one it cannot remove
+  exits `2` with no container started. A write that fails, or a launch whose full
+  container id is not known, does not fail the launch: the container keeps
+  running without an endpoint record, and one warning names `ralphctl repair
+  <run> --record-address`. With `--no-detach` the command then says that it
+  cannot follow the run, leaves it running and exits `1`, without reading a
+  verdict: one on disk may be an earlier launch's.
 - **The launch record.** `<config-dir>/launch.json` holds what a launch put on
   the host: `{schema: 1, runId, workspace, workspaces, image, network,
   mountSources}`. `workspace` is an absolute path or `null`, `workspaces` an
@@ -458,16 +468,16 @@ docker run -d --name ralphd-<run-id> --init \
   that is in. Without one, a `resume` between the moment `start` makes its
   directories and the moment it has the lock finds no intact record and exits
   `2`, under any label prefix: the run directory is empty and the config
-  directory holds none of `namespace.json`, `docker-reap.json`, `job.yaml` and
-  `launch.json`. Such a run has no prefix record to miss. What a deleted run of
+  directory holds none of `namespace.json`, `docker-reap.json`, `job.yaml`,
+  `launch.json` and `endpoint.json`. Such a run has no prefix record to miss. What a deleted run of
   the id left in the config directory does not change that: `start` removes
-  those four files, holding the lock for it, before it makes the run directory.
+  those five files, holding the lock for it, before it makes the run directory.
   A container that run left running does: `resume` looks for it, for such a run,
   under the installation's prefix and under the literal name `ralphd-<run-id>`, and exits `5` when
   it passes the owner check of §3.2. It searches no other prefix: a container
   under one that the installation no longer has and no record names is not found,
   and the exit is `2`. With one of
-  the four files the run is established, also when its run directory was emptied
+  the five files the run is established, also when its run directory was emptied
   or its launch record was lost, and the prefix record and the owner check
   refuse it with exit `5` before the launch record is read (the message of a
   refusing prefix record then reads it, to name both). Past them, a config

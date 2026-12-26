@@ -332,7 +332,7 @@ def test_a_start_does_not_clear_the_records_of_one_that_came_first(desk, monkeyp
 def docker_answers(desk: Desk, prefix: str, answer: str) -> None:
     """From now on docker finds a container of another installation under every name, running or
     exited, or fails without saying whether there is one."""
-    reply = (json.dumps([{"Id": "f" * 64, "State": {"Running": answer != "another-exited"},
+    reply = (json.dumps([{"Id": "e" * 64, "State": {"Running": answer != "another-exited"},
                           "Config": {"Labels": {f"{prefix}.run": "my-run"}},
                           "HostConfig": {"Binds": ["/elsewhere/runs/my-run:/run/ralphd"]}}])
              if answer != "none" else "")
