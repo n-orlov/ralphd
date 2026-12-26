@@ -3,7 +3,7 @@
 * ``status.json``: the run's state, latest iteration and epoch;
 * ``tasks.json``: its one task;
 * ``notes.md``: a state document;
-* ``iterations/NNNN/output.jsonl``: an iteration's log, one line per event;
+* ``iterations/NNNN/``: its log, under 0.x's name, one line per event;
 * ``iterations/NNNN/meta.json``: the iteration's number, epoch, times and recorded usage;
 * ``artifacts/``: the run's artifacts, one here.
 
@@ -24,12 +24,13 @@ from typing import Any
 from ralphd.dist.protocol.clock import Clock
 from ralphd.dist.protocol.durable import Filesystem, replace
 
-ITERATIONS_DIR = "iterations"
+# the layout's own names, as 0.x's one reader of it has them
+from ralphd.log_merge import ITERATIONS_DIR, OUTPUT_FILENAME
+
 ARTIFACTS_DIR = "artifacts"
 STATUS_FILE = "status.json"
 TASKS_FILE = "tasks.json"
 NOTES_FILE = "notes.md"
-OUTPUT_FILE = "output.jsonl"
 META_FILE = "meta.json"
 ARTIFACT_FILE = "summary.txt"
 
@@ -77,7 +78,7 @@ class History:
             self.fs.make_dir(made)
         self.fs.fsync_dir(os.path.dirname(directory))
         self.fs.fsync_dir(self.run_dir)
-        self._output = self.fs.create(os.path.join(directory, OUTPUT_FILE))
+        self._output = self.fs.create(os.path.join(directory, OUTPUT_FILENAME))
         self.fs.fsync(self._output)
         self._meta(None)  # its directory sync makes the log's name durable too
         self._status("running")
