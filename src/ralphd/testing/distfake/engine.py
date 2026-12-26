@@ -288,17 +288,19 @@ class FakeEngine:
         try:
             if seam.enabled("source_before_identity"):
                 self._create_source()
+                # before the identity: once the engine reads as live its first event follows at once,
+                # and whoever acts on it live finds no history still being started
+                self._start_history()
                 self._write_identity()
             else:
                 self._write_identity()
                 self._create_source()
+                self._start_history()
         except FileExistsError:  # an engine is never restarted
             self.done = True
             self._record("source_exists")
             self.fs.unlock(self._lock)
             return False
-        if self.history is not None:
-            self.history.start()
         self._enter_hold()
         return True
 
@@ -394,6 +396,10 @@ class FakeEngine:
         }
         write_record(engine_records.identity_path(self.run_dir), identity, self.fs)
 
+    def _start_history(self) -> None:
+        if self.history is not None:
+            self.history.start()
+
     def _create_source(self) -> None:
         events = engine_records.events_dir(self.run_dir)
         self.fs.make_dir(events)
@@ -414,12 +420,13 @@ class FakeEngine:
         self.fs.write(self._source, line)
         self.fs.fsync(self._source)
         self._record("event", seq=seq, content=content)
-        if self.history is not None:
-            self.history.event(seq)
         self.count = seq
         self._length += len(line)
         self._chain = engine_records.chain_hash(self._chain, line)
         self._write_mark()
+        # after the mark: an engine killed while it writes its history has lost no event's mark
+        if self.history is not None:
+            self.history.event(seq)
 
     def _take_command(self) -> bool:
         inbox = engine_records.inbox_dir(self.run_dir, self.epoch)
