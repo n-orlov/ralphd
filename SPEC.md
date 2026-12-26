@@ -400,6 +400,24 @@ docker run -d --name ralphd-<run-id> --init \
   <run> --record-address`. With `--no-detach` the command then says that it
   cannot follow the run, leaves it running and exits `1`, without reading a
   verdict: one on disk may be an earlier launch's.
+- **Recording the address of a running job.** `ralphctl repair <run>
+  --record-address` writes the record for a run that lacks it: one launched
+  before the record existed, or one whose write failed. It takes the launch lock
+  without waiting and runs the owner check, which must pass on a running
+  container. The address comes from that same `docker inspect` answer, so the
+  container checked is the container recorded: the one published binding of the
+  engine's port 7777, or, on the host network, `RALPHD_BIND` and `RALPHD_PORT`
+  of the container's configured environment. After every check it makes
+  `namespace.json` hold the run's prefix and the full id, whether that record
+  is missing, holds no id or holds another one, and then writes the endpoint
+  record. It neither reads nor writes the run directory (no audit event, and no
+  `events.jsonl` is needed), and it cannot be combined with `--set-state` or
+  `--env`. Exit codes: `3` unknown run; `5` a held launch lock or an owner check
+  that refuses; `2` a combination with those options, a container that is not
+  running (`resume` writes the record) or an answer without a single usable
+  address, all of which write nothing; `2` also a write that fails (or a launch
+  lock file that cannot be opened), with the file named, after which the
+  command can be run again.
 - **The launch record.** `<config-dir>/launch.json` holds what a launch put on
   the host: `{schema: 1, runId, workspace, workspaces, image, network,
   mountSources}`. `workspace` is an absolute path or `null`, `workspaces` an
@@ -457,7 +475,8 @@ docker run -d --name ralphd-<run-id> --init \
   `resume` takes it before its first check, `start` as soon as it has created
   the config directory, and both before the callbacks' launch lock. They hold
   it until `launch.json` and `host.json` are written, or until they exit, and
-  never while they follow the run; a release removes the file. Another launch waits, then makes every
+  never while they follow the run; a release removes the file. `repair
+  --record-address` holds it too, taken without waiting. Another launch waits, then makes every
   check afresh; a lock still held after ten minutes (`LAUNCH_LOCK_LIMIT_S`)
   exits `5`. Whether the run exists is one of these checks. A `resume` that waited for a `start` that failed finds the config
   directory gone and exits `2`; that `start` renames the directory before it
@@ -536,7 +555,8 @@ docker run -d --name ralphd-<run-id> --init \
   writes its record; otherwise the refusal names the record and its content.
   An id the registry does not hold is looked for under the installation's
   prefix, and `stop` of one with no container exits `3`. `repair` refuses a
-  present container that fails, or a running one.
+  present container that fails, or a running one; `repair --record-address`
+  instead requires one that runs and passes.
 - **Looking at a run** (`run_container_name`). `status` (its dangling check,
   startup report and `liveSiblings`), `doctor`, `repair`, the follower of
   `watch`, `_suggestions_midflight` and `budget`'s look for a live engine ask
@@ -5437,7 +5457,7 @@ The three `phase_gate.*` events (PRD v0.37 requirement F.1, #313) each carry `pl
 | `review.retry` | `hat`, `attempt`, `cap`, `reason` (`"output_truncated"` \| `"empty_reply"`, review's also its two contract-fault reasons (spelled in §5.2's identifier table), and in a phase review's scope `"judge_crashed"` \| `"judge_timed_out"`, §4.2) | the review hat's reply was cut off by the provider (`stopReason: length`, no text), was empty after the whole contract ladder, was non-empty but left unreadable by the ladder (the two contract-fault reasons), or -- in a phase review's scope -- the engine cut the iteration short by a crash (an abnormal exit, a death by signal included) or its own timeout (`judge_crashed` / `judge_timed_out`, no ladder run: there is no reply to repair); the engine re-dispatches review as a fresh, uncharged iteration through the same retry helper as `verdict_gate.retry`; `attempt` counts from 1, `cap` is `judge_retry_max` (§8.2), so the retries stay bounded and a crash or timeout that outlives them is `review.no_verdict` (an infra fault, never a rejection) |
 | `verdict_gate.retry` | `hat`, `attempt`, `cap`, `reason` (`"output_truncated"` \| `"empty_reply"`, and for a phase-scoped peer gate `"judge_crashed"` \| `"judge_timed_out"`, §4.2) | the peer verdict gate's reply was cut off by the provider or empty after the contract ladder, or -- for a phase-scoped peer gate -- the engine cut the iteration short by a crash (an abnormal exit, a death by signal included) or its own timeout; the engine re-dispatches the same hat as a fresh, uncharged iteration; `attempt` counts from 1, `cap` is `judge_retry_max` (§8.2), so the retries stay bounded and a crash or timeout that outlives them is `verdict_gate.no_verdict` (an infra fault, never a rejection) |
 | `operator_ruling_honoured` | `approach`, `signature`, `rulingSeq`, `rulingFile`, `verdict` (review's own raw `verdict` string for this pass) | v0.23 requirement A.4 (#224, task 015): once review's `awaiting_input` park (above) has held a rejection and review is re-asked over the SAME approach, a LEGIBLE fresh verdict (never on a pass whose review contract faulted, which never rendered one) that lands over a signature a recorded operator ruling (task 013's `ralphctl rule`/`POST /rule`/hub textarea, `LoopSupervisor._ruling_honoured_for_approach`) answers is named here — the auditable trace of which ruling review actually honoured, whatever the fresh verdict turned out to be. Plain equality on the same content-derived signature `_repeated_rejection_signature` already compares; the ruling's own TEXT is never read, parsed or classified to decide this |
-| `repair` | `action`, plus the names/ids involved | appended host-side by `ralphctl repair`, which records only names, never values |
+| `repair` | `action`, plus the names/ids involved | appended host-side by `ralphctl repair` (not by `--record-address`), which records only names, never values |
 | `workspace_version_mismatch` | `workspaceVersion`, `engineVersion` | v0.20.1 requirement E.3 (#190/#191, task 017): emitted once per process start, from `LoopSupervisor.__init__`, when the workspace's own recorded `__version__` (`src/ralphd/__init__.py` under the workspace, read as text, never imported) differs from the running engine's -- alerted through the same `self.notifier` path an `operator_escalation` pause already uses (D.1/E.5), never a second channel. Silent (no event, no alert) when the workspace's version literal is unreadable/absent or matches exactly |
 | `notification.escalation_undelivered` | `reason` (the escalating pause's own `reason` string, same vocabulary as `operator_escalation` above) | v0.26 requirement A.4 (task 004, #269): an operator-escalation notification (never a `petition_hold` or `verified_unchanged` park's single best-effort one) never reached the notifier after `LoopSupervisor._ESCALATION_DELIVERY_MAX_ATTEMPTS` (3) delivery attempts with bounded backoff between them (§4.6). Each attempt still emits its own honest `notification.sent`/`notification.failed` event (task 009, requirement B.1, #197, unchanged); this is the ADDITIONAL, distinct signal that the escalation itself was never delivered at all, so a reader watching only `notification.failed` cannot mistake a transient blip for a pause nobody was ever told about |
 | `diff_range.unknown` | `workspace`, `message` | PRD v0.42 A.3 (warning level): a confirmation review or phase review was built over a workspace in which no git checkout resolved a head, so its `### Diff range` says the range is unknown rather than printing `None..None`. `workspace` names the workspace |
@@ -7583,7 +7603,9 @@ no `checks` key, when none does. `ralphctl llm test --harness codex` pings the
 profile's model on the codex harness through `CodexRunner`
 (`ralphd-engine --llm-ping --harness codex`).
 
-`repair` is the guarded editor for the run dir. It refuses to touch a run
+`repair` is the guarded editor for the run dir. Apart from `--record-address`
+(§3.2), which writes only the run's config directory and is for a running job,
+it refuses to touch a run
 whose container is actually running, exiting `5`, because editing state under
 a live engine produces a run dir that contradicts itself. `--set-state`
 validates the target state, writes a `reason` recording that this was an
@@ -8818,9 +8840,12 @@ guarded flags do write: `--set-state <state>` overwrites `status.json`'s
 present but exited) when the run really
 was a zombie; `--env KEY=VAL` (repeatable) updates `env-wiring.json` in place,
 preserving key order and mode `0600` and recording only the key name — never
-the value, in stdout, stderr, or the `type: repair` audit line every invocation
-appends to `events.jsonl`. Like `resume`, it refuses a live container (exit
-`5`), because a live engine owns that run dir's state. Its dangling-container
+the value, in stdout, stderr, or the `type: repair` audit line each of these
+invocations appends to `events.jsonl`. Like `resume`, it refuses a live
+container (exit `5`), because a live engine owns that run dir's state. A third
+option is for a live one: `--record-address` records where the job's API is
+(§3.2), touches nothing in the run dir, and cannot be combined with the other
+two. Its dangling-container
 check, and the remedy text it prints, are one implementation shared with
 `doctor`'s `danglingRegistryEntries` report and `status`' own warning, so the
 three surfaces can never disagree about whether a run is a zombie or recommend
@@ -9094,10 +9119,10 @@ These are `ralphctl`'s; the engine's own are in §3.2, the engine's exit codes.
 |------|---------|----------|
 | `0` | success | including a fallback that served on-disk data |
 | `1` | generic error | `docker run` failed; malformed `status.json`; a `doctor`/`repair` run that found issues; `--no-detach` finishing with neither the API nor a readable `status.json` in the run dir reporting a verdict; a declined `rm` confirmation; an `iteration <n>` or `docs <name>` that was never written |
-| `2` | usage error | argparse rejection; missing `--prd`; a run id that already exists; a `--workspace`/`--creds`/`--skills` path that is not a directory; an unnamed second `--workspace`; a malformed `--iterations`/`budget` spec; an invalid `--set-state` value or `--env KEY=VAL`; an invalid `prompts set` phase; a `creds add` file that is neither `.env` nor `.vars`, or a `--kind` that contradicts it; a `skills add` dir with no `SKILL.md`; an unknown `config` key or invalid value; an unknown `docs` name; `steer --list` combined with a message to send; two of `--image`/`--base-image`/`--dockerfile` set at one level; a `--dockerfile` path that is not a file with a `FROM` |
+| `2` | usage error | argparse rejection; missing `--prd`; a run id that already exists; a `--workspace`/`--creds`/`--skills` path that is not a directory; an unnamed second `--workspace`; a malformed `--iterations`/`budget` spec; an invalid `--set-state` value or `--env KEY=VAL`; `repair --record-address` with either of those, on a container that is not running, without a single usable address in docker's answer, or with a write that failed; an invalid `prompts set` phase; a `creds add` file that is neither `.env` nor `.vars`, or a `--kind` that contradicts it; a `skills add` dir with no `SKILL.md`; an unknown `config` key or invalid value; an unknown `docs` name; `steer --list` combined with a message to send; two of `--image`/`--base-image`/`--dockerfile` set at one level; a `--dockerfile` path that is not a file with a `FROM` |
 | `3` | run or profile not found | no such run dir; an unknown `--template`; an unknown LLM profile name |
 | `4` | container or API unreachable | `API unreachable: …`; no `apiUrl` recorded; `could not connect to event stream`; a followed log stream cut while the run is not over |
-| `5` | operation invalid in the current job state | HTTP `409` from the engine; `resume`/`repair` against a running container; `stop` on a live job without `--force`; `rm` while the container exists; `rm --force` on a run whose recorded state is not terminal, whose container is running or unknown, or whose `status.json` is unreadable; `budget` below `iterationsUsed`; `steer` on a finished job; `retry` on a run that is not waiting; `undefer` on a finished job or a task that is not deferred |
+| `5` | operation invalid in the current job state | HTTP `409` from the engine; `resume`/`repair` against a running container (`repair --record-address` needs one, and exits `5` while another launch holds the launch lock); `stop` on a live job without `--force`; `rm` while the container exists; `rm --force` on a run whose recorded state is not terminal, whose container is running or unknown, or whose `status.json` is unreadable; `budget` below `iterationsUsed`; `steer` on a finished job; `retry` on a run that is not waiting; `undefer` on a finished job or a task that is not deferred |
 | `130` | a follow was interrupted with Ctrl+C | `logs -f`, `logsf` |
 
 Code `5` is the one worth designing against: the command was well-formed and

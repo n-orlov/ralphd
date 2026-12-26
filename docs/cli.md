@@ -3451,8 +3451,9 @@ for the cause differs even though the remedy does not.
 
 - Refuses to touch a run whose container is currently running (a live
   engine already owns that run dir's on-disk state) -- exit `5`, nothing
-  written, same as `resume`'s refusal.
-- Every invocation appends a `type: repair` audit line to the run's
+  written, same as `resume`'s refusal. `--record-address` (below) is the
+  exception: it is for a running job and does not touch the run dir.
+- Every invocation but `--record-address` appends a `type: repair` audit line to the run's
   `events.jsonl` (`action`, what was `checked`, the issue count/
   list) -- never a secret value, since diagnosis only ever names files,
   fields, and task ids.
@@ -3463,7 +3464,8 @@ for the cause differs even though the remedy does not.
   code).
 
 Exit codes: `3` unknown run, `5` container still running, or another
-installation's container under the run's name.
+installation's container under the run's name. `--record-address` has
+[its own](#record-address).
 
 **`--set-state <state>`** (task 009) is a guarded escape hatch for a run
 whose container died without the engine ever writing a terminal state to
@@ -3499,6 +3501,28 @@ other recorded env wiring. `--json` prints `{"runId", "action": "env",
 (`type: repair`, `action: "env"`) records the same `keys` list. Exit `2`
 for a malformed `KEY=VAL` argument (no `=`; no write, no audit event),
 `5` if the container is running.
+
+<a id="record-address"></a>**`--record-address`** records where a running
+job's API is, in the run's [endpoint record](#the-endpoint-record). Use it for a
+job that has none: every job that was running when `ralphctl` was upgraded from a
+version without the record, and a launch that warned that it could not write it.
+It takes the run's launch lock without waiting and requires a running container
+that passes the [owner check](#owner-check). The address is taken from that same
+`docker inspect` answer: the published binding of the engine's port 7777, or, on
+the host network, `RALPHD_BIND` and `RALPHD_PORT` of the container's configured
+environment. It first makes `namespace.json` in the config directory hold the
+container's full id, then writes `endpoint.json`. It neither reads nor writes the
+run directory: it appends no audit line and needs no `events.jsonl`. It cannot be
+combined with `--set-state` or `--env`. `--json` prints `{"runId", "action":
+"record-address", "container", "apiUrl"}`.
+
+| exit | when |
+|------|------|
+| `0` | the address is recorded |
+| `2` | combined with `--set-state` or `--env`; the container is not running (`ralphctl resume <run-id>` writes the record); docker's answer holds no single usable address. Nothing is written |
+| `2` | a write failed: the message names the file, and running the command again is safe |
+| `3` | unknown run |
+| `5` | another launch holds the run's launch lock, or the owner check refuses (also when docker does not answer). Nothing is written |
 
 ### `ralphctl artifacts <run-id> [ls|show <artifact>|pull <dest>]`
 
@@ -4302,7 +4326,8 @@ new one once the new container is up; when the old one cannot be removed it exit
 `2` and starts no container. A record that cannot be written (or a container
 whose full id docker did not give) does not fail the launch: the container keeps
 running, there is no record, the exit code is that of the launch, and one warning
-on stderr names the `ralphctl repair` call that records the address. With `--no-detach` the
+on stderr names the `ralphctl repair <run-id>
+--record-address` call that [records the address](#record-address). With `--no-detach` the
 command then says that it cannot follow the run, leaves it running and exits
 `1`; it reports no verdict, since the one on disk may be an earlier launch's. A
 run from before the record has one after its next `resume`.

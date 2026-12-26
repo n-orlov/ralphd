@@ -162,6 +162,7 @@ from ..engine.state import (
     DEFAULT_DOCKER_REAP,
     DOCKER_REAP_FILE,
     DOCKER_REAP_VALUES,
+    LAUNCH_LOCK_FILE,
     NAMESPACE_FILE,
     LAUNCH_FILE,
     LaunchRecordError,
@@ -207,7 +208,13 @@ from ..log_merge import NO_TRANSCRIPT, iteration_numbers
 from ..log_merge import iteration_lines as _iteration_lines
 from ..log_merge import merged_lines as _merged_lines
 from . import callbacks_reader, callbacks_store, image, llm_profiles, patch, ui_server
-from .endpoint import ENDPOINT_FILE, is_full_id, write_endpoint
+from .endpoint import (
+    ENDPOINT_FILE,
+    Endpoint,
+    is_full_id,
+    usable_address,
+    write_endpoint,
+)
 from .versions import compare_versions
 from .log_render import FULL_BACKLOG_TAIL as _FULL_BACKLOG_TAIL
 from .log_render import _ansi
@@ -1358,6 +1365,7 @@ class JobContainer:
     refusal: str | None = None  # why nothing may be stopped, removed or replaced
     adopt: bool = False         # the run's record is missing and this container settles it
     unanswered: bool = False    # refused only because docker did not answer
+    found: siblings_mod.Inspection | None = None  # the answer all of this is from
 
     @property
     def running(self) -> bool:
@@ -1425,7 +1433,8 @@ def inspect_job_container(run_id: str, *, half_made: bool = False) -> JobContain
             "changed. If it is this run's, from before the state directory "
             f"was moved, remove it by hand: docker rm -f {found.id[:12]}")
     return JobContainer(name, prefix, state, found.id, refusal,
-                        adopt=unknown_prefix is not None and not problem)
+                        adopt=unknown_prefix is not None and not problem,
+                        found=found)
 
 
 def record_adopted_container(run_id: str, job: JobContainer) -> None:
@@ -3265,10 +3274,10 @@ def _launches(run_id: str):
         lambda message: print(f"ralphctl: {message}", file=sys.stderr))
 
 
-def _take_launch_lock(run_id: str) -> LaunchLock:
+def _take_launch_lock(run_id: str, *, wait: bool = True) -> LaunchLock:
     """The run's launch lock (H.2), taken before the callbacks' one."""
     try:
-        return take_launch_lock(config_root(run_id))
+        return take_launch_lock(config_root(run_id), wait=wait)
     except LaunchLockHeld:
         die(5, f"another launch of run {run_id} holds its launch lock -- try "
                "again when that ends")
@@ -10259,6 +10268,59 @@ def _diagnose_dangling_container(run_id: str) -> list[str]:
     return [issue]
 
 
+def _published_address(found: siblings_mod.Inspection) -> tuple[str, int] | None:
+    """PRD A.4: where the host reaches the engine of the inspected container:
+    on the host network what its environment tells the engine to listen on,
+    else the one published binding of the engine's port."""
+    if found.network_mode == "host":
+        env = dict(entry.partition("=")[::2] for entry in found.env)
+        return usable_address(env.get("RALPHD_BIND"), env.get("RALPHD_PORT"))
+    bindings = found.ports.get("7777/tcp")
+    if not (isinstance(bindings, list) and len(bindings) == 1
+            and isinstance(bindings[0], dict)):
+        return None
+    return usable_address(bindings[0].get("HostIp"), bindings[0].get("HostPort"))
+
+
+def _record_address(args) -> None:
+    """PRD A.4: `repair --record-address`, the endpoint record of a run whose
+    container is at work. It takes docker's word only: nothing of the run
+    directory is read or written. Every check comes before the first write."""
+    run_id = args.run_id
+    cdir = config_root(run_id)
+    try:
+        lock = _take_launch_lock(run_id, wait=False)
+    except OSError as exc:
+        die(2, f"{cdir / LAUNCH_LOCK_FILE} cannot be opened: {exc}")
+    with lock:
+        job = inspect_job_container(run_id)
+        if job.refusal:
+            die(5, job.refusal)
+        if not job.running:
+            die(2, f"container {job.name} is not running, so it has no address "
+                   f"to record; `ralphctl resume {run_id}` writes the record")
+        address = _published_address(job.found)
+        if address is None or not is_full_id(job.id):
+            die(2, f"docker's answer for container {job.name} holds no single "
+                   "usable address of the engine with a full container id; "
+                   "nothing was recorded")
+        bind, port = address
+        # the namespace record first: the endpoint record is only good beside it
+        try:
+            cdir.mkdir(parents=True, exist_ok=True)
+            write_run_namespace(cdir, job.prefix, job.id)
+        except OSError as exc:
+            die(2, f"{cdir / NAMESPACE_FILE} was not written: {exc}")
+        try:
+            write_endpoint(cdir, run_id, job.id, bind, port)
+        except OSError as exc:
+            die(2, f"{cdir / ENDPOINT_FILE} was not written: {exc}")
+    url = Endpoint(run_id, job.id, bind, port).url
+    out(args, {"runId": run_id, "action": "record-address", "container": job.id,
+               "apiUrl": url},
+        f"{run_id}: recorded the API address {url} (container {job.id[:12]})")
+
+
 def cmd_repair(args):
     """PRD requirement E: non-interactive diagnosis (and, guarded, fixes)
     for a run dir left in an inconsistent shape by a crash outside the
@@ -10278,6 +10340,9 @@ def cmd_repair(args):
     so the terminal state on disk is self-explaining rather than a bare
     state flip.
 
+    `--record-address` is the exception to both (`_record_address`): it is for
+    a running job, and writes only the run's config directory.
+
     `--env KEY=VAL` (task 010) adds/updates a recorded value in the
     persisted env wiring (`env-wiring.json`, task 001's
     `_write_extra_env_wiring`/`_read_extra_env_wiring`) -- the exact
@@ -10290,6 +10355,11 @@ def cmd_repair(args):
     rdir = run_root(run_id)
     set_state = getattr(args, "set_state", None)
     env_updates = getattr(args, "env", None)
+    if getattr(args, "record_address", False):
+        if set_state is not None or env_updates:
+            die(2, "--record-address cannot be combined with --set-state or --env")
+        _record_address(args)
+        sys.exit(0)
     unknown_prefix = _prefix_problem(run_id)
     if unknown_prefix:
         # docker is not asked about such a run, so whether it is live is not
@@ -13035,6 +13105,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="add/update a recorded value in the persisted env "
                         "wiring (repeatable); never echoed, audit event "
                         "records the KEY only")
+    s.add_argument("--record-address", action="store_true",
+                   help="record where a running job's API is, from docker's "
+                        "answer about its container; cannot be combined with "
+                        "--set-state or --env")
     s.set_defaults(func=cmd_repair)
 
     s = sub.add_parser("artifacts", help="what the job left in artifacts/: "

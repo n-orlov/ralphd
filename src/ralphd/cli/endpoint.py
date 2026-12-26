@@ -28,6 +28,7 @@ STALE = "stale"
 
 _KEYS = frozenset(("schema", "runId", "container", "bind", "port"))
 _FULL_ID = re.compile(r"[0-9a-f]{64}")
+_PORT = re.compile(r"[0-9]{1,5}")
 _HOST_LABEL = r"[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?"
 _HOST_NAME = re.compile(rf"(?:{_HOST_LABEL}\.)*{_HOST_LABEL}\.?")
 
@@ -56,6 +57,18 @@ def write_endpoint(cdir: Path, run_id: str, container: str, bind: str, port: int
     atomic_write_json(Path(cdir) / ENDPOINT_FILE,
                       {"schema": ENDPOINT_SCHEMA, "runId": run_id, "container": container,
                        "bind": bind, "port": port})
+
+
+def usable_address(bind: object, port: object) -> tuple[str, int] | None:
+    """`(bind, port)` as the record holds them, from the texts docker gives for
+    a published binding or a configured environment; None unless both are
+    usable. An IPv6 address may have brackets, as `--api-bind` may."""
+    if not (isinstance(bind, str) and isinstance(port, str)):
+        return None
+    bind = bind.removeprefix("[").removesuffix("]")
+    if not (_is_host(bind) and _PORT.fullmatch(port) and 1 <= int(port) <= 65535):
+        return None
+    return bind, int(port)
 
 
 def run_endpoint(root: Path, run_id: str) -> tuple[Endpoint | None, str | None]:

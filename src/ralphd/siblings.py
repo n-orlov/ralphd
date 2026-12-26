@@ -91,11 +91,15 @@ RUN_MOUNT = "/run/ralphd"
 
 @dataclass(frozen=True)
 class Inspection:
-    """What the owner check reads of one `docker inspect` of a container."""
+    """What one `docker inspect` of a container says: what the owner check
+    reads, and where the container listens (`repair --record-address`)."""
     id: str
     running: bool
     labels: dict
     binds: list
+    network_mode: str = ""
+    ports: dict = field(default_factory=dict)  # the published bindings
+    env: tuple = ()                            # the configured environment
 
 
 def parse_inspection(stdout: str) -> Inspection | None:
@@ -107,13 +111,23 @@ def parse_inspection(stdout: str) -> Inspection | None:
         running = doc["State"]["Running"]
         labels = doc["Config"]["Labels"] or {}
         binds = doc["HostConfig"]["Binds"] or []
+        network_mode = doc["HostConfig"].get("NetworkMode")
+        network = doc.get("NetworkSettings")
+        ports = network.get("Ports") if isinstance(network, dict) else None
+        env = doc["Config"].get("Env")
     except (ValueError, TypeError, KeyError, RecursionError):
         return None
     if not (isinstance(cid, str) and cid and isinstance(running, bool)
             and isinstance(labels, dict) and isinstance(binds, list)
             and all(isinstance(bind, str) for bind in binds)):
         return None
-    return Inspection(cid, running, labels, binds)
+    # an answer that says nothing usable of the network has no address in it,
+    # which is no reason to refuse the owner check
+    return Inspection(
+        cid, running, labels, binds,
+        network_mode if isinstance(network_mode, str) else "",
+        ports if isinstance(ports, dict) else {},
+        tuple(e for e in env if isinstance(e, str)) if isinstance(env, list) else ())
 
 
 def _same_directory(source: str, directory: str) -> bool:
