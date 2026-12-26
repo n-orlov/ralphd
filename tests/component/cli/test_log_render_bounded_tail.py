@@ -33,6 +33,7 @@ import re
 from ralphd.cli import log_render as log_render_mod
 from ralphd.cli.log_render import new_render_state, render_tail_lines, render_to_lines
 from ralphd.log_merge import OUTPUT_FILENAME, boundary_line
+from tests.open_probe import observe_opens
 
 
 def _iteration_meta(n: int) -> dict:
@@ -814,26 +815,24 @@ def _count_transcript_bytes(monkeypatch) -> list[int]:
     the transcript behind it -- a cost neither of those two narrower
     counters could ever see, since both filter to `OUTPUT_FILENAME` by
     name. Every byte read off ANY file the call opens is counted here,
-    wrapping `pathlib.Path.open`'s returned file object's own `.read`,
+    wrapping each opened file object's (`tests.open_probe`) own `.read`,
     `.readline`, `.readlines` and (binary) `.readinto`, in either text or
     binary mode, by BYTES actually returned -- not the number of times a
-    file was opened. `Path.read_text`/`read_bytes` go through
-    `Path.open`, so `load_index`'s whole-document read of
+    file was opened. `Path.read_text` and the run directory readers go
+    through such an open, so `load_index`'s whole-document read of
     `render_index.json` is counted in full: that file's own size is part
     of the 1,000,000-byte whole-call bound
     (`tests/test_tail_whole_call_read_bound.py`), which is why its
     on-disk encoding is the compact one (`render_index.encode_index`).
     """
     counts = [0]
-    real_open = pathlib.Path.open
 
     def _size(data) -> int:
         if isinstance(data, list):
             return sum(_size(item) for item in data)
         return len(data) if isinstance(data, bytes) else len(data.encode())
 
-    def counted(self, mode="r", *args, **kwargs):
-        f = real_open(self, mode, *args, **kwargs)
+    def counted(path, f):
         for name in ("read", "readline", "readlines"):
             real = getattr(f, name)
 
@@ -852,9 +851,8 @@ def _count_transcript_bytes(monkeypatch) -> list[int]:
                 return got
 
             f.readinto = readinto
-        return f
 
-    monkeypatch.setattr(pathlib.Path, "open", counted)
+    observe_opens(monkeypatch, counted)
     return counts
 
 
@@ -867,11 +865,9 @@ def _count_output_bytes(monkeypatch) -> list[int]:
     import so this module's own regression stays self-contained the same
     way `_write_interleaved_ignored_suffix_iteration` above does."""
     counts = [0]
-    real_open = pathlib.Path.open
 
-    def counted(self, mode="r", *args, **kwargs):
-        f = real_open(self, mode, *args, **kwargs)
-        if self.name == OUTPUT_FILENAME:
+    def counted(path, f):
+        if path.name == OUTPUT_FILENAME:
             real_read = f.read
 
             def read(*a, **k):
@@ -880,9 +876,8 @@ def _count_output_bytes(monkeypatch) -> list[int]:
                 return data
 
             f.read = read
-        return f
 
-    monkeypatch.setattr(pathlib.Path, "open", counted)
+    observe_opens(monkeypatch, counted)
     return counts
 
 

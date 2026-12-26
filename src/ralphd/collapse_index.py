@@ -61,7 +61,11 @@ import bisect
 import json
 from pathlib import Path
 
+from .engine import state as _state
 from .log_merge import OUTPUT_FILENAME as _OUTPUT_FILENAME
+from .log_merge import beneath_run_dir as _beneath_run_dir
+from .log_merge import open_run_path as _open_run_path
+from .log_merge import stat_run_path as _stat_run_path
 
 INDEX_FILENAME = "collapse_index.json"
 
@@ -179,8 +183,11 @@ def compute_collapse_index(output_path: Path) -> dict:
     matching a freshly-`begin_iteration_dir`-ed, not-yet-run iteration.
     """
     try:
-        raw = output_path.read_bytes()
-    except FileNotFoundError:
+        with _open_run_path(output_path) as f:
+            raw = f.read()
+    except OSError as exc:
+        if exc.errno not in _state.NOTHING_THERE:
+            raise
         raw = b""
     segments = new_segments()
     for offset, action in _transitions(raw):
@@ -245,9 +252,8 @@ def write_index(itdir: Path, output_filename: str = _OUTPUT_FILENAME) -> None:
     """
     try:
         index = compute_collapse_index(itdir / output_filename)
-        tmp = itdir / (INDEX_FILENAME + ".tmp")
-        tmp.write_text(json.dumps(index))
-        tmp.replace(itdir / INDEX_FILENAME)
+        _state.write_in_run_dir(*_beneath_run_dir(itdir / INDEX_FILENAME),
+                                json.dumps(index))
     except OSError:
         pass
 
@@ -273,10 +279,9 @@ def load_index(itdir: Path, output_filename: str = _OUTPUT_FILENAME) -> dict | N
     ever legitimately disagree -- an index left over from before some
     later truncation/rewrite of the transcript -- without re-reading the
     very bytes this index exists so a bounded reader does not have to."""
-    path = itdir / INDEX_FILENAME
     try:
-        raw = path.read_text()
-    except OSError:
+        raw = _state.read_run_text(*_beneath_run_dir(itdir / INDEX_FILENAME))
+    except (OSError, UnicodeDecodeError):
         return None
     try:
         index = json.loads(raw)
@@ -304,7 +309,7 @@ def load_index(itdir: Path, output_filename: str = _OUTPUT_FILENAME) -> dict | N
     if segments[0].get("startByte") != 0:
         return None
     try:
-        actual_size = (itdir / output_filename).stat().st_size
+        actual_size = _stat_run_path(itdir / output_filename).st_size
     except OSError:
         actual_size = 0
     if index.get("transcriptBytes") != actual_size:
@@ -356,7 +361,7 @@ def resolve_flags_at_offset(itdir: Path, cut_offset: int,
                                   and seg[_FLAG_KEY[flag]] < cut_offset)
                 for flag in _FLAG_OUT}
     try:
-        with (itdir / output_filename).open("rb") as f:
+        with _open_run_path(itdir / output_filename) as f:
             raw = f.read(max(cut_offset, 0))
     except OSError:
         raw = b""

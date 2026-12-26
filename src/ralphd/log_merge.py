@@ -21,13 +21,20 @@ Scrubbing is injected, not assumed: the engine passes
 set currently is (defense-in-depth on top of the write-time scrub in
 `runner.py`). Host-side callers pass nothing and get the bytes as written --
 see docs/architecture.md's redaction section for that decision.
+
+The host reads a run directory that the job can write, so this module and the
+two index modules open, list, test and size it only through the run directory
+helpers of `engine.state`: no link below the run directory is followed, and
+what is not a regular file or a directory reads as not there.
 """
 
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import BinaryIO
 
 # Type of a rendered entry: (is_boundary, line-with-trailing-newline).
 Entry = tuple[bool, str]
@@ -62,22 +69,63 @@ ITERATIONS_DIR = "iterations"
 ITERATION_ATTEMPTS_DIR = "attempts"
 
 
+def run_state():
+    """`engine.state`, home of the run directory helpers. Imported on use: it
+    imports this module."""
+    from .engine import state
+    return state
+
+
+def beneath_run_dir(path: Path) -> tuple[Path, str]:
+    """`(run directory, name below it)` of an iteration's directory or of a file
+    in one, so that every component from the run directory down is checked. A
+    path with no `iterations` above it is checked from its parent."""
+    path = Path(path)
+    for above in path.parents:
+        if above.name == ITERATIONS_DIR:
+            return above.parent, path.relative_to(above.parent).as_posix()
+    return path.parent, path.name
+
+
+def open_run_path(path: Path, *, append: bool = False) -> BinaryIO:
+    """`open_in_run_dir` of an iteration's directory or a file in one."""
+    return run_state().open_in_run_dir(*beneath_run_dir(path), append=append)
+
+
+def stat_run_path(path: Path) -> os.stat_result:
+    """`stat_in_run_dir` of a file in an iteration's directory."""
+    return run_state().stat_in_run_dir(*beneath_run_dir(path))
+
+
+def _text_in_run_dir(run_root: Path, name: str) -> str | None:
+    """The text of `run_root/name`; None when no regular file is there."""
+    state = run_state()
+    try:
+        return state.read_run_text(run_root, name)
+    except OSError as exc:
+        if exc.errno not in state.NOTHING_THERE:
+            raise
+        return None
+
+
 def iteration_attempt_dirs(run_root: Path, number: int) -> list[Path]:
     """Archived earlier attempts at iteration `number`, oldest first (`[]` when
     the slot was only ever attempted once). A name that is not a number is
     ignored, like `iteration_numbers`: a stray file cannot break a reader."""
     root = iteration_dir(run_root, number) / ITERATION_ATTEMPTS_DIR
-    if not root.is_dir():
-        return []
-    return sorted(d for d in root.iterdir() if d.is_dir() and d.name.isdigit())
+    state = run_state()
+    names = state.run_dir_names(
+        Path(run_root), f"{ITERATIONS_DIR}/{number:04d}/{ITERATION_ATTEMPTS_DIR}",
+        state.RUN_DIR_DIR)
+    return [root / name for name in names if name.isdigit()]
 
 
 def iteration_dirs(run_root: Path) -> list[Path]:
-    """Iteration directories in execution order (`0001`, `0002`, ...)."""
-    itroot = Path(run_root) / ITERATIONS_DIR
-    if not itroot.exists():
-        return []
-    return sorted(itroot.iterdir())
+    """Iteration directories in execution order (`0001`, `0002`, ...). A link
+    is not one."""
+    state = run_state()
+    names = state.run_dir_names(Path(run_root), ITERATIONS_DIR, state.RUN_DIR_DIR)
+    return [Path(run_root) / ITERATIONS_DIR / name for name in names]
 
 
 def iteration_dir(run_root: Path, number: int) -> Path:
@@ -148,6 +196,13 @@ def boundary_line(meta: dict, event: str, collapse_seed: dict | None = None) -> 
     return json.dumps(line) + "\n"
 
 
+def _iteration_meta(run_root: Path, itdir: Path) -> dict | None:
+    """One iteration's `meta.json`; None when there is none that reads."""
+    meta = run_state().read_run_json(Path(run_root),
+                                     f"{ITERATIONS_DIR}/{itdir.name}/meta.json")
+    return meta if isinstance(meta, dict) else None
+
+
 def merge_entries(run_root: Path,
                   scrub: Callable[[str], str] | None = None) -> Iterator[Entry]:
     """Yield `(is_boundary, line)` for every iteration transcript in order.
@@ -159,17 +214,13 @@ def merge_entries(run_root: Path,
     """
     scrub = scrub or (lambda text: text)
     for d in iteration_dirs(run_root):
-        meta_path = d / "meta.json"
-        if not meta_path.exists():
-            continue
-        try:
-            meta = json.loads(meta_path.read_text())
-        except json.JSONDecodeError:
+        meta = _iteration_meta(run_root, d)
+        if meta is None:
             continue
         yield True, scrub(boundary_line(meta, "start"))
-        out = d / "output.jsonl"
-        if out.exists():
-            for line in out.read_text().splitlines(keepends=True):
+        out = _text_in_run_dir(run_root, f"{ITERATIONS_DIR}/{d.name}/{OUTPUT_FILENAME}")
+        if out is not None:
+            for line in out.splitlines(keepends=True):
                 line = line if line.endswith("\n") else line + "\n"
                 yield False, scrub(line)
         if meta.get("endedAt"):
@@ -988,7 +1039,16 @@ def _whole_lines(raw: bytes) -> list[str]:
 
 def _tail_lines_of_file(path: Path, needed: int, *,
                         skip_seed_lookback: bool = False) -> tuple[list[str], bool, list[str]]:
-    """The last `needed` newline-terminated lines of `path`, read from the
+    """`_tail_lines_of_open_file` of the file at `path`."""
+    with open_run_path(path) as f:
+        return _tail_lines_of_open_file(f, needed,
+                                        skip_seed_lookback=skip_seed_lookback)
+
+
+def _tail_lines_of_open_file(f: BinaryIO, needed: int, *,
+                             skip_seed_lookback: bool = False
+                             ) -> tuple[list[str], bool, list[str]]:
+    """The last `needed` newline-terminated lines of `f`, read from the
     END of the file in growing chunks -- never the whole file -- so bytes
     read are bounded by `needed`, not by how much unrelated OLDER content
     happens to sit earlier in the same file (task 005, PRD E: two on-disk
@@ -1052,113 +1112,112 @@ def _tail_lines_of_file(path: Path, needed: int, *,
     """
     if needed <= 0:
         return [], True, []
-    with path.open("rb") as f:
-        f.seek(0, 2)
-        pos = f.tell()
-        chunk = _TAIL_READ_CHUNK
-        data = b""
-        while pos > 0 and data.count(b"\n") < needed:
-            read_size = min(chunk, pos)
+    f.seek(0, 2)
+    pos = f.tell()
+    chunk = _TAIL_READ_CHUNK
+    data = b""
+    while pos > 0 and data.count(b"\n") < needed:
+        read_size = min(chunk, pos)
+        pos -= read_size
+        f.seek(pos)
+        data = f.read(read_size) + data
+        chunk *= 2
+
+    def _split(raw: bytes) -> tuple[list[str], list[str], list[str]]:
+        ls = raw.decode("utf-8", errors="replace").splitlines(keepends=True)
+        if len(ls) > needed:
+            return ls, ls[-needed:], ls[:-needed]
+        return ls, ls, []
+
+    reached_start = pos <= 0
+    _, tail_lines, prefix_lines = _split(data)
+
+    # Task cure-01-02 (#195): bounded extra look-back purely to widen
+    # `prefix_lines` for the collapse-state seed -- `tail_lines` never
+    # changes from here on (it stays exactly what `needed` selected
+    # above; every extra chunk only PREPENDS strictly older bytes, so
+    # the last `needed` lines of the growing decoded line list are
+    # the same lines every time `_split` recomputes them).
+    #
+    # The loop's exit conditions are exactly two, both of them REAL
+    # (cure-01-01-2, second attempt): `reached_start` -- byte 0, no
+    # unread history left at all -- or `_seed_lookback_extension_kind`
+    # finding nothing further back that could still resolve what the
+    # retained tail actually reads. `_SEED_LOOKBACK_EXTRA_GROWTHS` is
+    # NOT a third exit: it only caps how large a single NEEDLE-
+    # grounded chunk may grow, after which the read continues in
+    # steady-sized chunks (see that constant's own comment for the
+    # `bash ✓ ok` counterexample its old stop-condition shape
+    # produced).
+    #
+    # A PURELY SPECULATIVE step (task cure-01-02-2, PRD P.1/P.5's own
+    # materiality rule) does not extend the BACKWARD read at all: it
+    # reads the file's HEAD instead, forward from byte 0, one fixed
+    # `_TAIL_READ_CHUNK` at a time, and never touches `chunk` (so a
+    # later needle-grounded step in the SAME call still doubles from
+    # wherever it last legitimately grew). The reason is where the
+    # answer lives, not merely how big a step is: every flag
+    # `_prior_collapse_state` carries is set by its FIRST occurrence
+    # in the iteration, so "did this iteration stream text/thinking or
+    # open a tool call before the retained tail?" is answered at the
+    # iteration's beginning -- while a BACKWARD speculative walk pays
+    # for every byte of unrelated middle history on the way there, an
+    # amount padding alone can multiply at will (review's
+    # `test_P_older_padding_cannot_buy_speculative_reads`: 393,216
+    # bytes unpadded, 2,752,512 at 500 bytes of padding per older
+    # event, one and the same walk). Head bytes are counted against
+    # `_SEED_LOOKBACK_SPECULATIVE_BYTE_FLOOR`-or-retained-tail budget
+    # by the very same
+    # `prefix_lines` measurement trigger 3 already stops on, so the
+    # loop's stop conditions stay exactly the two REAL ones
+    # (`reached_start`, or `_seed_lookback_extension_kind` finding
+    # nothing left to resolve) -- the head probe adds no third exit.
+    #
+    # `head_lines` are genuinely OLDER lines of this same iteration,
+    # so every flag they set is one a full render would also have set
+    # before `tail_lines` (never the reverse: an unread middle can
+    # only cost this seed a flag, never invent one). They are NOT
+    # contiguous with `prefix_lines` when the middle stays unread --
+    # which is exactly why `reached_start` stays False in that case,
+    # so no caller may read the cut point as a genuine iteration
+    # start (E.3). When the head probe MEETS the backward read, the
+    # two halves join into one contiguous buffer and `reached_start`
+    # becomes true on its own byte-0 terms.
+    head_buf = b""
+    head_lines: list[str] = []
+    head_pos = 0
+    extra_growths = 0
+    while not reached_start and not skip_seed_lookback:
+        kind = _seed_lookback_extension_kind(tail_lines,
+                                             head_lines + prefix_lines)
+        if kind is None:
+            break
+        if kind == "speculative":
+            read_size = max(1, min(_TAIL_READ_CHUNK, pos - head_pos))
+            f.seek(head_pos)
+            head_buf += f.read(read_size)
+            head_pos += read_size
+            if head_pos >= pos:
+                # The head probe read every byte the backward read had
+                # not: one contiguous buffer, and a real byte-0 stop.
+                data = head_buf + data
+                pos = 0
+                head_buf = b""
+                head_lines = []
+                reached_start = True
+            else:
+                head_lines = _head_seed_lines(_whole_lines(head_buf))
+                continue
+        else:
+            read_size = max(1, min(chunk, pos))
             pos -= read_size
             f.seek(pos)
             data = f.read(read_size) + data
-            chunk *= 2
-
-        def _split(raw: bytes) -> tuple[list[str], list[str], list[str]]:
-            ls = raw.decode("utf-8", errors="replace").splitlines(keepends=True)
-            if len(ls) > needed:
-                return ls, ls[-needed:], ls[:-needed]
-            return ls, ls, []
-
-        reached_start = pos <= 0
+            if extra_growths < _SEED_LOOKBACK_EXTRA_GROWTHS:
+                chunk *= 2
+                extra_growths += 1
+            reached_start = pos <= 0
         _, tail_lines, prefix_lines = _split(data)
-
-        # Task cure-01-02 (#195): bounded extra look-back purely to widen
-        # `prefix_lines` for the collapse-state seed -- `tail_lines` never
-        # changes from here on (it stays exactly what `needed` selected
-        # above; every extra chunk only PREPENDS strictly older bytes, so
-        # the last `needed` lines of the growing decoded line list are
-        # the same lines every time `_split` recomputes them).
-        #
-        # The loop's exit conditions are exactly two, both of them REAL
-        # (cure-01-01-2, second attempt): `reached_start` -- byte 0, no
-        # unread history left at all -- or `_seed_lookback_extension_kind`
-        # finding nothing further back that could still resolve what the
-        # retained tail actually reads. `_SEED_LOOKBACK_EXTRA_GROWTHS` is
-        # NOT a third exit: it only caps how large a single NEEDLE-
-        # grounded chunk may grow, after which the read continues in
-        # steady-sized chunks (see that constant's own comment for the
-        # `bash ✓ ok` counterexample its old stop-condition shape
-        # produced).
-        #
-        # A PURELY SPECULATIVE step (task cure-01-02-2, PRD P.1/P.5's own
-        # materiality rule) does not extend the BACKWARD read at all: it
-        # reads the file's HEAD instead, forward from byte 0, one fixed
-        # `_TAIL_READ_CHUNK` at a time, and never touches `chunk` (so a
-        # later needle-grounded step in the SAME call still doubles from
-        # wherever it last legitimately grew). The reason is where the
-        # answer lives, not merely how big a step is: every flag
-        # `_prior_collapse_state` carries is set by its FIRST occurrence
-        # in the iteration, so "did this iteration stream text/thinking or
-        # open a tool call before the retained tail?" is answered at the
-        # iteration's beginning -- while a BACKWARD speculative walk pays
-        # for every byte of unrelated middle history on the way there, an
-        # amount padding alone can multiply at will (review's
-        # `test_P_older_padding_cannot_buy_speculative_reads`: 393,216
-        # bytes unpadded, 2,752,512 at 500 bytes of padding per older
-        # event, one and the same walk). Head bytes are counted against
-        # `_SEED_LOOKBACK_SPECULATIVE_BYTE_FLOOR`-or-retained-tail budget
-        # by the very same
-        # `prefix_lines` measurement trigger 3 already stops on, so the
-        # loop's stop conditions stay exactly the two REAL ones
-        # (`reached_start`, or `_seed_lookback_extension_kind` finding
-        # nothing left to resolve) -- the head probe adds no third exit.
-        #
-        # `head_lines` are genuinely OLDER lines of this same iteration,
-        # so every flag they set is one a full render would also have set
-        # before `tail_lines` (never the reverse: an unread middle can
-        # only cost this seed a flag, never invent one). They are NOT
-        # contiguous with `prefix_lines` when the middle stays unread --
-        # which is exactly why `reached_start` stays False in that case,
-        # so no caller may read the cut point as a genuine iteration
-        # start (E.3). When the head probe MEETS the backward read, the
-        # two halves join into one contiguous buffer and `reached_start`
-        # becomes true on its own byte-0 terms.
-        head_buf = b""
-        head_lines: list[str] = []
-        head_pos = 0
-        extra_growths = 0
-        while not reached_start and not skip_seed_lookback:
-            kind = _seed_lookback_extension_kind(tail_lines,
-                                                 head_lines + prefix_lines)
-            if kind is None:
-                break
-            if kind == "speculative":
-                read_size = max(1, min(_TAIL_READ_CHUNK, pos - head_pos))
-                f.seek(head_pos)
-                head_buf += f.read(read_size)
-                head_pos += read_size
-                if head_pos >= pos:
-                    # The head probe read every byte the backward read had
-                    # not: one contiguous buffer, and a real byte-0 stop.
-                    data = head_buf + data
-                    pos = 0
-                    head_buf = b""
-                    head_lines = []
-                    reached_start = True
-                else:
-                    head_lines = _head_seed_lines(_whole_lines(head_buf))
-                    continue
-            else:
-                read_size = max(1, min(chunk, pos))
-                pos -= read_size
-                f.seek(pos)
-                data = f.read(read_size) + data
-                if extra_growths < _SEED_LOOKBACK_EXTRA_GROWTHS:
-                    chunk *= 2
-                    extra_growths += 1
-                reached_start = pos <= 0
-            _, tail_lines, prefix_lines = _split(data)
 
     return tail_lines, reached_start, head_lines + prefix_lines
 
@@ -1254,19 +1313,21 @@ def merge_entries_tail(run_root: Path, tail: int,
     newest_first_chunks: list[list[Entry]] = []
     content_count = 0
     for d in reversed(iteration_dirs(run_root)):
-        meta_path = d / "meta.json"
-        if not meta_path.exists():
-            continue
-        try:
-            meta = json.loads(meta_path.read_text())
-        except json.JSONDecodeError:
+        meta = _iteration_meta(run_root, d)
+        if meta is None:
             continue
         chunk: list[Entry] = []
         if meta.get("endedAt"):
             chunk.append((True, scrub(boundary_line(meta, "end"))))
         out = d / OUTPUT_FILENAME
         collapse_seed = None
-        if out.exists():
+        try:
+            transcript = open_run_path(out)
+        except OSError as exc:
+            if exc.errno not in run_state().NOTHING_THERE:
+                raise
+            transcript = None
+        if transcript is not None:
             remaining = max(tail - content_count, 1)
             # Task 021 (PRD G.3/G.6): a validated side index (task 020,
             # PRD G.1) resolves the collapse-state seed by an O(1) lookup
@@ -1313,10 +1374,13 @@ def merge_entries_tail(run_root: Path, tail: int,
             # validate": never a wrong render, only ever slower -- instead
             # of the older growth-based look-back's bounded, sometimes-
             # wrong guess.
-            index_file_present = (d / _INDEX_FILENAME).exists()
-            tail_lines, reached_start, prefix_lines = _tail_lines_of_file(
-                out, remaining,
-                skip_seed_lookback=index is not None or index_file_present)
+            index_file_present = run_state().run_dir_kind(
+                *beneath_run_dir(d / _INDEX_FILENAME)) == run_state().RUN_DIR_FILE
+            with transcript:
+                tail_lines, reached_start, prefix_lines = _tail_lines_of_open_file(
+                    transcript, remaining,
+                    skip_seed_lookback=index is not None or index_file_present)
+                file_size = os.fstat(transcript.fileno()).st_size
             if index is not None or index_file_present:
                 # The cut point is wherever `tail_lines` -- exactly the
                 # tail this call retains, whether or not the growth
@@ -1326,10 +1390,6 @@ def merge_entries_tail(run_root: Path, tail: int,
                 # bytes (task 005's own contract), so this needs no
                 # further disk read -- one `stat()` plus arithmetic on
                 # lines already in hand.
-                try:
-                    file_size = out.stat().st_size
-                except OSError:
-                    file_size = 0
                 tail_bytes = len("".join(tail_lines).encode("utf-8"))
                 cut_offset = max(file_size - tail_bytes, 0)
                 if cut_offset > 0:
@@ -1471,8 +1531,9 @@ def iteration_lines(run_root: Path, number: int, tail: int = 0,
     """
     scrub = scrub or (lambda text: text)
     path = iteration_output_path(run_root, number)
-    if not path.exists():
+    text = _text_in_run_dir(Path(run_root), path.relative_to(run_root).as_posix())
+    if text is None:
         return []
     lines = [scrub(line if line.endswith("\n") else line + "\n")
-             for line in path.read_text().splitlines(keepends=True)]
+             for line in text.splitlines(keepends=True)]
     return lines[-tail:] if tail else lines

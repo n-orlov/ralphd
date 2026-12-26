@@ -25,6 +25,7 @@ from pathlib import Path
 
 import pytest
 from tests.conftest import supervisor_with_runner
+from tests.open_probe import observe_opens
 
 from ralphd import collapse_index
 from ralphd.cli.log_render import new_render_state, render_to_lines
@@ -483,13 +484,8 @@ class TestFlagsResetAtEveryMessageStart:
         transcript = _multi_message_transcript()
         itdir = _run_one_iteration(tmp_path, transcript)
         opened: list[str] = []
-        real_open = Path.open
-
-        def _watch(self, *a, **kw):
-            opened.append(self.name)
-            return real_open(self, *a, **kw)
-
-        monkeypatch.setattr(Path, "open", _watch)
+        observe_opens(monkeypatch, lambda path, f: opened.append(path.name))
         collapse_index.resolve_flags_at_offset(
             itdir, len(transcript.encode("utf-8")))
+        assert "collapse_index.json" in opened
         assert "output.jsonl" not in opened

@@ -129,6 +129,7 @@ must agree) and never writes anything.
 from __future__ import annotations
 
 import bisect
+import contextlib
 import copy
 import json
 import os
@@ -136,6 +137,7 @@ import time
 import zlib
 from collections.abc import Callable
 from pathlib import Path
+from typing import BinaryIO
 
 from . import collapse_index as _collapse_index
 from .cli.log_render import (
@@ -144,7 +146,11 @@ from .cli.log_render import (
     render_to_text,
     split_rendered_text,
 )
+from .engine import state as _state
 from .log_merge import OUTPUT_FILENAME as _OUTPUT_FILENAME
+from .log_merge import beneath_run_dir as _beneath_run_dir
+from .log_merge import open_run_path as _open_run_path
+from .log_merge import stat_run_path as _stat_run_path
 from .log_merge import boundary_line as _boundary_line
 from .log_merge import iteration_dir as _iteration_dir
 from .log_merge import iteration_numbers as _iteration_numbers
@@ -248,13 +254,14 @@ def _stamp(path: Path) -> os.stat_result | None:
     readers then refuse growth past the witness, which costs a fallback,
     never a wrong answer."""
     try:
-        st = path.stat()
-        now = time.time_ns()
-        target = now - (now % _STAMP_MODULUS) + _stamp_residue(st.st_ino, st.st_size)
-        if target > now:
-            target -= _STAMP_MODULUS
-        os.utime(path, ns=(st.st_atime_ns, target))
-        return path.stat()
+        with _open_run_path(path) as f:
+            st = os.fstat(f.fileno())
+            now = time.time_ns()
+            target = now - (now % _STAMP_MODULUS) + _stamp_residue(st.st_ino, st.st_size)
+            if target > now:
+                target -= _STAMP_MODULUS
+            os.utime(f.fileno(), ns=(st.st_atime_ns, target))
+            return os.fstat(f.fileno())
     except OSError:
         return None
 
@@ -413,7 +420,7 @@ def _covered_prefix_matches(output_path: Path, checkpoints: list[dict],
                                key=lambda cp: cp["byteOffset"])
         first = i + 1
     try:
-        with output_path.open("rb") as f:
+        with _open_run_path(output_path) as f:
             if first > 0:
                 lead = checkpoints[0]
                 raw = f.read(lead["byteOffset"])
@@ -878,7 +885,7 @@ class LiveRenderIndex:
         if self._poisoned or self._custody is None:
             return
         try:
-            key = _stat_key(output_path.stat())
+            key = _stat_key(_stat_run_path(output_path))
         except OSError:
             key = None
         if key != self._custody:
@@ -982,9 +989,9 @@ class LiveRenderIndex:
             # covered on disk.
             self._flush_tail(itdir, total, every)
         try:
-            tmp = itdir / (INDEX_FILENAME + ".tmp")
-            tmp.write_text(json.dumps(encode_index(self.snapshot(self._custody))))
-            tmp.replace(itdir / INDEX_FILENAME)
+            _state.write_in_run_dir(
+                *_beneath_run_dir(itdir / INDEX_FILENAME),
+                json.dumps(encode_index(self.snapshot(self._custody))))
         except OSError:
             return False
         self._witness_checkpoints = list(self._checkpoints)
@@ -1020,8 +1027,8 @@ class LiveRenderIndex:
             new, base_offset, base_lines, base_state)
         line = json.dumps({"states": states, "checkpoints": columns})
         try:
-            with open(itdir / TAIL_FILENAME, "a") as f:
-                f.write(line + "\n")
+            with _open_run_path(itdir / TAIL_FILENAME, append=True) as f:
+                f.write((line + "\n").encode())
         except OSError:
             return False
         self._tail_synced_count = total
@@ -1053,18 +1060,16 @@ def compute_render_index(output_path: Path) -> dict:
     real transcript matches, so the result is never trusted by a reader.
     Pure: it never writes anything, the transcript's own metadata
     included (`cli/ui_server`'s hub cache builds with it)."""
+    before = after = None
+    raw = b""
     try:
-        before = output_path.stat()
-    except OSError:
-        before = None
-    try:
-        raw = output_path.read_bytes()
-    except FileNotFoundError:
-        raw = b""
-    try:
-        after = output_path.stat()
-    except OSError:
-        after = None
+        with _open_run_path(output_path) as f:
+            before = os.fstat(f.fileno())
+            raw = f.read()
+            after = os.fstat(f.fileno())
+    except OSError as exc:
+        if exc.errno not in _state.NOTHING_THERE:
+            raise
     live = LiveRenderIndex()
     for raw_line in raw.splitlines(keepends=True):
         live.feed(raw_line)
@@ -1091,7 +1096,7 @@ def write_index(itdir: Path, output_filename: str = _OUTPUT_FILENAME) -> None:
                index["transcriptMtimeNs"], index["transcriptCtimeNs"])
         if index["transcriptInode"]:
             try:
-                current = _stat_key(output_path.stat())
+                current = _stat_key(_stat_run_path(output_path))
             except OSError:
                 current = None
             if current == key:
@@ -1099,9 +1104,8 @@ def write_index(itdir: Path, output_filename: str = _OUTPUT_FILENAME) -> None:
                 if st is not None and (st.st_ino, st.st_size) == key[:2]:
                     index["transcriptMtimeNs"] = st.st_mtime_ns
                     index["transcriptCtimeNs"] = st.st_ctime_ns
-        tmp = itdir / (INDEX_FILENAME + ".tmp")
-        tmp.write_text(json.dumps(encode_index(index)))
-        tmp.replace(itdir / INDEX_FILENAME)
+        _state.write_in_run_dir(*_beneath_run_dir(itdir / INDEX_FILENAME),
+                                json.dumps(encode_index(index)))
         # Task cure-01-01-4 (PRD D.1/D.2 together): this full rebuild
         # already covers everything any TAIL shard described -- drop it,
         # the same way a live MAIN publish does, so nothing stale is
@@ -1156,12 +1160,11 @@ def _read_tail_extension(itdir: Path, base_offset: int, base_lines: int,
     that never does) simply extends by nothing (`[]`, not `None` --
     `None` is reserved for a tail file that EXISTS but cannot be
     trusted)."""
-    path = itdir / TAIL_FILENAME
     try:
-        text = path.read_text()
+        text = _state.read_run_text(*_beneath_run_dir(itdir / TAIL_FILENAME))
     except FileNotFoundError:
         return []
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return None
     return _decode_tail_shards(text, base_offset, base_lines, base_state)
 
@@ -1245,10 +1248,9 @@ def load_index(itdir: Path, output_filename: str = _OUTPUT_FILENAME, *,
     nothing from the index but three collapse flags, which the legacy
     `collapse_index.json` it stands in for is trusted with on a size check
     alone."""
-    path = itdir / INDEX_FILENAME
     try:
-        raw = path.read_text()
-    except OSError:
+        raw = _state.read_run_text(*_beneath_run_dir(itdir / INDEX_FILENAME))
+    except (OSError, UnicodeDecodeError):
         return None
     try:
         doc = json.loads(raw)
@@ -1326,7 +1328,7 @@ def load_index(itdir: Path, output_filename: str = _OUTPUT_FILENAME, *,
     if index["transcriptWitnessBytes"] < transcript_bytes:
         return None
     try:
-        actual_stat = (itdir / output_filename).stat()
+        actual_stat = _stat_run_path(itdir / output_filename)
         actual_size = actual_stat.st_size
     except OSError:
         actual_stat = None
@@ -1397,7 +1399,7 @@ def _keep_tail(text: str, n: int) -> str:
     return text[cut + 1:]
 
 
-def _render_unindexed_suffix(output_path: Path, start: int, size: int,
+def _render_unindexed_suffix(f: BinaryIO | None, start: int, size: int,
                              state: dict, n: int) -> str | None:
     """Render `[start, size)` of the transcript -- the part a lagging live
     index does not cover yet -- continuing `state` in place, and return
@@ -1409,21 +1411,20 @@ def _render_unindexed_suffix(output_path: Path, start: int, size: int,
     out = ""
     pending = b""
     try:
-        with output_path.open("rb") as f:
-            f.seek(start)
-            remaining = size - start
-            while remaining > 0:
-                data = f.read(min(_SUFFIX_READ_CHUNK, remaining))
-                if not data:
-                    break
-                remaining -= len(data)
-                pending += data
-                cut = pending.rfind(b"\n") + 1
-                if cut:
-                    out += render_to_text(pending[:cut].decode("utf-8", errors="replace"),
-                                          tty=False, state=state)
-                    pending = pending[cut:]
-                    out = _keep_tail(out, n)
+        f.seek(start)
+        remaining = size - start
+        while remaining > 0:
+            data = f.read(min(_SUFFIX_READ_CHUNK, remaining))
+            if not data:
+                break
+            remaining -= len(data)
+            pending += data
+            cut = pending.rfind(b"\n") + 1
+            if cut:
+                out += render_to_text(pending[:cut].decode("utf-8", errors="replace"),
+                                      tty=False, state=state)
+                pending = pending[cut:]
+                out = _keep_tail(out, n)
     except OSError:
         return None
     if pending:
@@ -1432,7 +1433,7 @@ def _render_unindexed_suffix(output_path: Path, start: int, size: int,
     return _keep_tail(out, n)
 
 
-def _prepend_covered(output_path: Path, checkpoints: list[dict], acc: str,
+def _prepend_covered(f: BinaryIO | None, checkpoints: list[dict], acc: str,
                      n: int) -> tuple[str, bool] | None:
     """Walk the index's covered prefix backward over its PRINTING raw lines
     only (binary search on `renderedLines`), re-rendering each from its
@@ -1447,26 +1448,25 @@ def _prepend_covered(output_path: Path, checkpoints: list[dict], acc: str,
         return acc, True
     k = checkpoints[-1]["renderedLines"]
     try:
-        with output_path.open("rb") as f:
-            while not _enough(acc, n):
-                if k <= 0:
-                    return acc, True
-                j = bisect.bisect_left(checkpoints, k,
-                                       key=lambda cp: cp["renderedLines"])
-                prev = checkpoints[j - 1] if j > 0 else None
-                start = prev["byteOffset"] if prev else 0
-                prev_lines = prev["renderedLines"] if prev else 0
-                state = (_state_from_json(copy.deepcopy(prev["state"])) if prev
-                         else new_render_state())
-                f.seek(start)
-                raw = f.read(checkpoints[j]["byteOffset"] - start)
-                if len(raw) != checkpoints[j]["byteOffset"] - start:
-                    return None
-                text = _render_segment(raw, checkpoints[j], state, prev_lines)
-                if text is None:
-                    return None
-                acc = text + acc
-                k = prev_lines
+        while not _enough(acc, n):
+            if k <= 0:
+                return acc, True
+            j = bisect.bisect_left(checkpoints, k,
+                                   key=lambda cp: cp["renderedLines"])
+            prev = checkpoints[j - 1] if j > 0 else None
+            start = prev["byteOffset"] if prev else 0
+            prev_lines = prev["renderedLines"] if prev else 0
+            state = (_state_from_json(copy.deepcopy(prev["state"])) if prev
+                     else new_render_state())
+            f.seek(start)
+            raw = f.read(checkpoints[j]["byteOffset"] - start)
+            if len(raw) != checkpoints[j]["byteOffset"] - start:
+                return None
+            text = _render_segment(raw, checkpoints[j], state, prev_lines)
+            if text is None:
+                return None
+            acc = text + acc
+            k = prev_lines
     except OSError:
         return None
     return acc, False
@@ -1498,8 +1498,8 @@ def _one_iteration_tail_text(run_root: Path, number: int, n: int,
         if index is None:
             return None
     try:
-        meta = json.loads((itdir / "meta.json").read_text())
-    except (OSError, json.JSONDecodeError):
+        meta = json.loads(_state.read_run_text(*_beneath_run_dir(itdir / "meta.json")))
+    except (OSError, ValueError):
         return None
     if not isinstance(meta, dict):
         return None
@@ -1516,34 +1516,36 @@ def _one_iteration_tail_text(run_root: Path, number: int, n: int,
     # stamped appends in the meantime (bytes past `size`, never read here)
     # are not.
     try:
-        before = out_path.stat()
+        transcript = _open_run_path(out_path)
     except OSError:
-        before = None
-    if checkpoints and not _witness_holds(index, before):
-        return None
-    size = before.st_size if before is not None else 0
-    # Defence in depth behind `load_index`'s own shape check: a stored
-    # checkpoint state that still makes hydration or rendering raise (a
-    # passed-in `index` that never went through `load_index`, or a shape
-    # this module's validator does not anticipate) makes the index
-    # unusable -- `None`, so the caller falls back to the full render --
-    # never an exception escaping to `ui_server.rendered_log_lines`.
-    try:
-        state = (_state_from_json(copy.deepcopy(checkpoints[-1]["state"]))
-                 if checkpoints else new_render_state())
-        acc = _render_unindexed_suffix(out_path, covered, size, state, n)
-        if acc is None:
+        transcript = None
+    with transcript or contextlib.nullcontext():
+        before = os.fstat(transcript.fileno()) if transcript is not None else None
+        if checkpoints and not _witness_holds(index, before):
             return None
-        if meta.get("endedAt"):
-            acc += render_to_text(_boundary_line(meta, "end"), tty=False, state=state)
-        walked = _prepend_covered(out_path, checkpoints, acc, n)
-    except (TypeError, KeyError, ValueError, AttributeError, IndexError):
-        return None
+        size = before.st_size if before is not None else 0
+        # Defence in depth behind `load_index`'s own shape check: a stored
+        # checkpoint state that still makes hydration or rendering raise (a
+        # passed-in `index` that never went through `load_index`, or a shape
+        # this module's validator does not anticipate) makes the index
+        # unusable -- `None`, so the caller falls back to the full render --
+        # never an exception escaping to `ui_server.rendered_log_lines`.
+        try:
+            state = (_state_from_json(copy.deepcopy(checkpoints[-1]["state"]))
+                     if checkpoints else new_render_state())
+            acc = _render_unindexed_suffix(transcript, covered, size, state, n)
+            if acc is None:
+                return None
+            if meta.get("endedAt"):
+                acc += render_to_text(_boundary_line(meta, "end"), tty=False, state=state)
+            walked = _prepend_covered(transcript, checkpoints, acc, n)
+        except (TypeError, KeyError, ValueError, AttributeError, IndexError):
+            return None
     if walked is None:
         return None
     if checkpoints:
         try:
-            after = out_path.stat()
+            after = _stat_run_path(out_path)
         except OSError:
             return None
         if (after.st_ino != before.st_ino or after.st_size < before.st_size
@@ -1675,7 +1677,7 @@ def latest_iteration_cache_key(run_root: Path) -> tuple[int, int] | None:
         return None
     last = numbers[-1]
     try:
-        size = _iteration_output_path(run_root, last).stat().st_size
+        size = _stat_run_path(_iteration_output_path(run_root, last)).st_size
     except OSError:
         return None
     return last, size
@@ -1725,7 +1727,7 @@ def resolve_flags_at_offset(itdir: Path, cut_offset: int,
                 "toolcall": bool(state["toolcall_seen"])}
     if start < cut_offset:
         try:
-            with (itdir / output_filename).open("rb") as f:
+            with _open_run_path(itdir / output_filename) as f:
                 f.seek(start)
                 raw = f.read(cut_offset - start)
         except OSError:

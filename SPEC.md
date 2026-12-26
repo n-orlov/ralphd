@@ -561,8 +561,10 @@ docker run -d --name ralphd-<run-id> --init \
   approach does not exist. `tasks.json` behind a link reads as `unreadable`
   (§5.3). An archived approach is one whose two-digit directory holds a
   `tasks.json` that is a regular file; a directory with another spelling of the
-  number is not listed. Not every read that the CLI, the hub and the callbacks
-  make in a run directory goes through these helpers.
+  number is not listed. `log_merge`, `render_index` and `collapse_index`
+  (§5.5) use them too, from the run directory down to each file of an
+  iteration. Not every read that the CLI, the hub and the callbacks make in a
+  run directory goes through these helpers.
 - **The owner check** (`inspect_job_container` in `cli/main.py`,
   `parse_inspection` and `owner_problem` in `siblings.py`). `stop`, `rm`,
   `resume`, the hub's delete and `repair` run one `docker inspect --type
@@ -5672,7 +5674,11 @@ transcript is not one file, so `merge_entries()` concatenates every iteration's
 around each one. That boundary is derived from `meta.json` and never stored; the
 end boundary appears only once `endedAt` exists, so a live iteration renders
 open-ended, and an iteration with an unreadable `meta.json` is skipped rather
-than half-rendered. Both the engine's log route and the host-side CLI and hub
+than half-rendered. It and the two index modules, `render_index` and
+`collapse_index`, open, list, test and size a run directory only through the run
+directory helpers (§3.2): a linked `iterations/` or iteration directory is not
+there, a linked transcript or `meta.json` reads as not written, and a linked
+index file as no index. Both the engine's log route and the host-side CLI and hub
 call this one module, which is why they emit byte-identical lines for the same
 run dir. Scrubbing is injected rather than assumed: the engine re-scrubs on
 serve, a host-side reader gets the bytes as written.

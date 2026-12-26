@@ -1047,7 +1047,7 @@ def read_json(path: Path, default: Any = None) -> Any:
 # What the helpers above answer where a reader finds nothing of its kind to
 # read: nothing there, a link, or something else than the file or directory
 # asked for. Any other error is the caller's, as from a plain read.
-_NOTHING_THERE = frozenset({errno.ENOENT, errno.ENOTDIR, errno.ELOOP,
+NOTHING_THERE = frozenset({errno.ENOENT, errno.ENOTDIR, errno.ELOOP,
                             errno.EINVAL, errno.ENXIO})
 
 
@@ -1064,20 +1064,20 @@ def read_run_json(run_root: Path, name: str, default: Any = None) -> Any:
     try:
         return json.loads(read_run_text(run_root, name))
     except OSError as exc:
-        if exc.errno not in _NOTHING_THERE:
+        if exc.errno not in NOTHING_THERE:
             raise
     except ValueError:
         pass
     return default
 
 
-def _run_dir_names(run_root: Path, name: str, kind: str) -> list[str]:
+def run_dir_names(run_root: Path, name: str, kind: str) -> list[str]:
     """The names of the entries of one `kind` in the directory `run_root/name`,
     sorted; none when that is no directory reached without a link."""
     try:
         entries = list_run_dir(run_root, name)
     except OSError as exc:
-        if exc.errno not in _NOTHING_THERE:
+        if exc.errno not in NOTHING_THERE:
             raise
         return []
     return [entry.name for entry in entries if entry.kind == kind]
@@ -3125,7 +3125,7 @@ def steering_entries(run_root: Path, *, bodies: bool = True) -> list[dict]:
     an operator who never steered, which is not an error.
     """
     try:
-        files = [name for name in _run_dir_names(run_root, "steering", RUN_DIR_FILE)
+        files = [name for name in run_dir_names(run_root, "steering", RUN_DIR_FILE)
                  if fnmatch.fnmatchcase(name, STEERING_GLOB)]
     except OSError:
         return []
@@ -4427,7 +4427,7 @@ def waiver_entries(run_root: Path) -> list[dict]:
     finding is skipped rather than raised over, so one damaged file never
     hides the others from a judge."""
     try:
-        names = _run_dir_names(run_root, WAIVER_DIRNAME, RUN_DIR_FILE)
+        names = run_dir_names(run_root, WAIVER_DIRNAME, RUN_DIR_FILE)
     except OSError:
         return []
     out: list[dict] = []
@@ -5701,7 +5701,7 @@ def iteration_detail(run_root: Path, number: int) -> dict | None:
     detail["hasPrompt"] = psize > 0
     attempts = f"{below}/{ITERATION_ATTEMPTS_DIR}"
     detail["archivedAttempts"] = sum(
-        name.isdigit() for name in _run_dir_names(run_root, attempts, RUN_DIR_DIR))
+        name.isdigit() for name in run_dir_names(run_root, attempts, RUN_DIR_DIR))
     # v0.13 task 012 (#92): the contract violation(s) this iteration itself
     # recorded, if any -- joined from events.jsonl, never a new persisted
     # field (see `contract_fault_for_iteration`'s own module note).
@@ -10207,7 +10207,7 @@ def archived_approach_numbers(run_root: Path) -> list[int]:
     `_archive_approach` ever writes) is skipped rather than raising. So is a
     link."""
     numbers = []
-    for name in _run_dir_names(run_root, APPROACHES_DIR_NAME, RUN_DIR_DIR):
+    for name in run_dir_names(run_root, APPROACHES_DIR_NAME, RUN_DIR_DIR):
         try:
             number = int(name)
         except ValueError:
@@ -11733,7 +11733,7 @@ def _last_fault_iteration(run_root: Path) -> dict | None:
     fault" is the one an operator is asking about, and a finished run's
     earlier faults are still readable through `ralphctl iteration`.
     """
-    numbers = [int(name) for name in _run_dir_names(run_root, ITERATIONS_DIR, RUN_DIR_DIR)
+    numbers = [int(name) for name in run_dir_names(run_root, ITERATIONS_DIR, RUN_DIR_DIR)
                if name.isdecimal()]
     for number in sorted(numbers, reverse=True):
         detail = iteration_detail(Path(run_root), number)
@@ -13225,7 +13225,7 @@ def rebuild_spend(run_root: Path, *, exclude: int | None = None) -> dict:
     nothing. `exclude` leaves one iteration number out: the iteration
     `record_spend` is about to add, whose record is already on disk."""
     doc: dict = {"overall": {}, "byApproach": {}}
-    for name in _run_dir_names(run_root, ITERATIONS_DIR, RUN_DIR_DIR):
+    for name in run_dir_names(run_root, ITERATIONS_DIR, RUN_DIR_DIR):
         if not name.isdigit() or int(name) == exclude:
             continue
         meta = read_run_json(run_root, f"{ITERATIONS_DIR}/{name}/meta.json", {})

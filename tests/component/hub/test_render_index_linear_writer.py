@@ -66,13 +66,13 @@ touches nothing else.
 from __future__ import annotations
 
 import asyncio
-import builtins
 import json
 import stat
 from pathlib import Path
 
 from ralphd import render_index
 from ralphd.cli.log_render import new_render_state, render_to_lines
+from ralphd.engine import state
 from ralphd.engine.runner import PiRunner
 from ralphd.log_merge import OUTPUT_FILENAME, merged_lines
 
@@ -166,42 +166,41 @@ def _run_and_measure(tmp_path: Path, n: int, label: str, sequence: str):
 
     total_bytes = 0
     total_records = 0
-    tmp_name = render_index.INDEX_FILENAME + ".tmp"
     tail_name = render_index.TAIL_FILENAME
-    original_write_text = Path.write_text
-    original_open = builtins.open
+    original_write = state.write_in_run_dir
+    original_open = state.open_in_run_dir
 
-    def spy_write_text(self, data, *a, **kw):
+    def spy_write(run_dir, name, data, **kw):
         nonlocal total_bytes, total_records
-        if self.name == tmp_name:
+        if Path(name).name == render_index.INDEX_FILENAME:
             total_bytes += len(data.encode("utf-8"))
             total_records += len(json.loads(data)["checkpoints"]["lineCrc32"])
-        return original_write_text(self, data, *a, **kw)
+        return original_write(run_dir, name, data, **kw)
 
-    def spy_open(path, mode="r", *a, **kw):
-        f = original_open(path, mode, *a, **kw)
-        if "a" in mode and Path(path).name == tail_name:
-            original_write = f.write
+    def spy_open(run_dir, name, *, append=False):
+        f = original_open(run_dir, name, append=append)
+        if append and Path(name).name == tail_name:
+            original_tail_write = f.write
 
             def write(data):
                 nonlocal total_bytes, total_records
-                total_bytes += len(data.encode("utf-8"))
+                total_bytes += len(data)
                 for shard_line in data.splitlines():
                     if shard_line.strip():
                         total_records += len(
                             json.loads(shard_line)["checkpoints"]["lineCrc32"])
-                return original_write(data)
+                return original_tail_write(data)
 
             f.write = write
         return f
 
-    Path.write_text = spy_write_text
-    builtins.open = spy_open
+    state.write_in_run_dir = spy_write
+    state.open_in_run_dir = spy_open
     try:
         asyncio.run(runner.run("prompt", transcript, timeout_s=60))
     finally:
-        Path.write_text = original_write_text
-        builtins.open = original_open
+        state.write_in_run_dir = original_write
+        state.open_in_run_dir = original_open
     return total_bytes, total_records, run_root, itdir, lines
 
 
@@ -312,18 +311,17 @@ class TestTailKeepsItsOwnCadenceOnPublishDueCalls:
         itdir = tmp_path / "it"
         itdir.mkdir()
         transcript = itdir / OUTPUT_FILENAME
-        tmp_name = render_index.INDEX_FILENAME + ".tmp"
-        original_write_text = Path.write_text
+        original_write = state.write_in_run_dir
         fail_main = {"on": False}
 
-        def failing_write_text(self, data, *a, **kw):
-            if fail_main["on"] and self.name == tmp_name:
+        def failing_write(run_dir, name, data, **kw):
+            if fail_main["on"] and Path(name).name == render_index.INDEX_FILENAME:
                 raise OSError("simulated MAIN publish failure")
-            return original_write_text(self, data, *a, **kw)
+            return original_write(run_dir, name, data, **kw)
 
         live = render_index.LiveRenderIndex()
         lines = _text_delta_lines(every * 2)
-        Path.write_text = failing_write_text
+        state.write_in_run_dir = failing_write
         try:
             with open(transcript, "a") as out:
                 for i, line in enumerate(lines):
@@ -333,7 +331,7 @@ class TestTailKeepsItsOwnCadenceOnPublishDueCalls:
                     live.append(out, line + "\n", transcript)
                     live.flush(itdir)
         finally:
-            Path.write_text = original_write_text
+            state.write_in_run_dir = original_write
         loaded = render_index.load_index(itdir)
         assert loaded is not None
         assert loaded["transcriptBytes"] == transcript.stat().st_size
