@@ -23,12 +23,12 @@ from typing import Any
 from urllib.parse import parse_qsl
 
 from ralphd.dist import admin
-from ralphd.dist.controller import audit, authority, credentials, policy, tokens, writes
+from ralphd.dist.controller import audit, authority, credentials, policy, reads, tokens, writes
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Ledger, View
 from ralphd.dist.protocol import codec
 from ralphd.dist.protocol.loopback import NAME, is_loopback
-from ralphd.dist.store import listing
+from ralphd.dist.store import listing, schema2
 
 API_VERSION = 1
 INTERFACE = "api"
@@ -46,7 +46,7 @@ class Call:
     view: View | None = None  # a read's snapshot
     query: Mapping[str, str] = field(default_factory=dict)  # a read's query parameters
     arguments: Mapping[str, Any] = field(default_factory=dict)  # what a write's body holds
-    gate: Gate | None = None  # a write's: the controller and the ledger its transition runs on
+    gate: Gate | None = None  # what judged it: the controller, and a write's ledger
 
 
 @dataclass(frozen=True)
@@ -93,6 +93,39 @@ def _list_tokens(call: Call) -> dict[str, Any]:
     return tokens.page(call.view, limit=_limit(call.query.get("limit")), cursor=call.query.get("cursor"))
 
 
+def _list(call: Call) -> dict[str, Any]:
+    """The listing that the route's action is named for, filtered and ordered as the query says."""
+    assert call.view is not None
+    where = {name: call.query[name] for name in ("node", "principal", "action", "target") if name in call.query}
+    if "target" in where:  # as a row holds it
+        where["target"] = str(schema2.capped(where["target"]))
+    order = call.query.get("order", "oldest")
+    if order not in ("oldest", "newest"):
+        raise admin.Refused("bad_request")
+    return reads.page(
+        call.view, str(call.asked.action), limit=_limit(call.query.get("limit")), cursor=call.query.get("cursor"),
+        run=call.query.get("run"), where=where, newest=order == "newest",
+    )
+
+
+def _run(call: Call) -> dict[str, Any]:
+    assert call.view is not None and call.asked.target is not None
+    return reads.run(call.view, call.asked.target)
+
+
+def _nodes(call: Call) -> dict[str, Any]:
+    assert call.view is not None and call.gate is not None
+    return reads.nodes(call.view, call.gate.controller.links)
+
+
+def _catalogue(call: Call) -> dict[str, Any]:
+    assert call.view is not None
+    return reads.catalogue(call.view)
+
+
+BY_RUN = PAGED | {"run"}
+
+
 def _token_asked(asked: audit.Request, arguments: Mapping[str, Any]) -> audit.Request:
     given = tokens.shape(arguments)
     return replace(asked, target=given["name"], arguments=codec.canonical_dumps(given), given=given)
@@ -119,6 +152,15 @@ ROUTES: tuple[Route, ...] = (
     Route(READ, "/healthz", "healthz", _healthz),
     Route(READ, "/api/v1/meta", "meta", _meta),
     Route(READ, "/api/v1/whoami", "whoami", _whoami),
+    Route(READ, "/api/v1/runs", "runs", _list, query=PAGED | {"node"}),
+    Route(READ, "/api/v1/runs/{id}", "runs", _run),
+    Route(READ, "/api/v1/jobs", "jobs", _list, query=BY_RUN),
+    Route(READ, "/api/v1/assignments", "assignments", _list, query=BY_RUN),
+    Route(READ, "/api/v1/events", "events", _list, query=BY_RUN),
+    Route(READ, "/api/v1/commands", "commands", _list, query=BY_RUN),
+    Route(READ, "/api/v1/nodes", "nodes", _nodes),
+    Route(READ, "/api/v1/catalogue", "catalogue", _catalogue),
+    Route(READ, "/api/v1/audit", "audit", _list, query=PAGED | {"order", "principal", "action", "target"}),
     Route(READ, "/api/v1/tokens", "token_list", _list_tokens, query=PAGED),
     Route("POST", "/api/v1/tokens", "token_create", _create_token, shape=_token_asked),
     Route("DELETE", "/api/v1/tokens/{id}", "token_revoke", _revoke_token, shape=_nothing_asked),
@@ -245,7 +287,7 @@ class Gate:
 
             def look(view: View) -> Any:
                 authority.still_holds(view, principal, now=self.controller.clock.time())
-                return route.answer(Call(asked, auth, view=view, query=query))
+                return route.answer(Call(asked, auth, view=view, query=query, gate=self))
 
             return 200, self.ledger.read(look)
         except (admin.Refused, listing.ListingRefused) as refused:

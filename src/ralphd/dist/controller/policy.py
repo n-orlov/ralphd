@@ -38,8 +38,8 @@ ACTIONS: Mapping[str, str | None] = {
 }
 RESERVED: frozenset[str] = frozenset({"delete"})
 UNOFFERED: frozenset[str] = frozenset({
-    "commands", "history", "logs", *FURTHER_KINDS,
-    "enrolment_token", "node_revoke", "audit",
+    "history", "logs", *FURTHER_KINDS,
+    "enrolment_token", "node_revoke",
 })
 
 # the command kinds a client may send
@@ -54,6 +54,7 @@ VERB_ACTIONS: dict[str, str] = {
     "jobs": "jobs",
     "assignments": "assignments",
     "events": "events",
+    "commands": "commands",
     "nodes": "nodes",
     "catalogue": "catalogue",
     "backup": "backup",

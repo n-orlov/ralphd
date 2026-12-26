@@ -374,6 +374,7 @@ READING = (
     {"verb": "jobs"},
     {"verb": "assignments"},
     {"verb": "events", "run": "run-failed"},
+    {"verb": "commands", "run": "run-live"},
     {"verb": "nodes"},
     {"verb": "catalogue"},
     {"verb": "backup"},

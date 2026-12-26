@@ -165,9 +165,10 @@ table, and a narrowed token those of them it names.
 `delete` is reserved: nobody can do it, and no route, verb or frame has it.
 
 The admin socket offers `register`, `submit`, `resume`, `abort`, `runs`, `jobs`, `assignments`, `events`,
-`nodes`, `catalogue` and `backup`, each the action its verb names, and `command`, whose action is its kind.
+`commands`, `nodes`, `catalogue` and `backup`, each the action its verb names, and `command`, whose action is its kind.
 The kinds a client may send are `note` and `release`; `abort` is an action of its own and no kind. The API
-offers `healthz`, `meta`, `whoami`, `token_list`, `token_create` and `token_revoke`. The other actions of
+offers `healthz`, `meta`, `whoami`, `runs`, `jobs`, `assignments`, `events`, `commands`, `nodes`,
+`catalogue`, `audit`, `token_list`, `token_create` and `token_revoke`. The other actions of
 the table have no interface yet. A verb, kind or route that names no action stops the controller at its
 start (`unlisted_route_refused`).
 
@@ -206,6 +207,15 @@ exist is an empty page, and reads answer under the stop and a hold. `backup` com
 | `GET /healthz` | none needed | `{}`: the process is alive |
 | `GET /api/v1/meta` | none needed | `controller_id` (the catalogue's id), `api_version` (`1`) and `auth` (`token` or `none`) |
 | `GET /api/v1/whoami` | `viewer` | the principal's `id`, `name` and `role`: a token's, or `local` under `auth` `none` |
+| `GET /api/v1/runs` | `viewer` | a [page](#pages) of the runs: each one's `run_id`, `owner_job`, `node`, `installation` and `created_generation`. `node` narrows it to the runs of one node |
+| `GET /api/v1/runs/{id}` | `viewer` | [one run](#catalogue-reads), as `runs` lists it |
+| `GET /api/v1/jobs` | `viewer` | a page of the jobs; `run` narrows it to one run's |
+| `GET /api/v1/assignments` | `viewer` | a page of the assignments; `run` narrows it to one run's |
+| `GET /api/v1/events` | `viewer` | a page of one run's events; `run` names it (else `run_required`) |
+| `GET /api/v1/commands` | `viewer` | a page of one run's [command bindings](#catalogue-reads); `run` names it (else `run_required`) |
+| `GET /api/v1/nodes` | `viewer` | [the nodes](distributed.md#the-admin-interface), whole |
+| `GET /api/v1/catalogue` | `viewer` | [the catalogue](distributed.md#the-admin-interface), whole |
+| `GET /api/v1/audit` | `admin` | a page of [the audit log](#catalogue-reads) |
 | `GET /api/v1/tokens` | `admin` | a [page](#pages) of the tokens, oldest first: each one's `id`, `name`, `role`, `actions` (`null` when not narrowed), `creator`, `created_at`, `expires_at` and `revoked_at` (`null` while it is not revoked); never a secret or a digest |
 | `POST /api/v1/tokens` | `admin` | [a creation](#api-tokens): `id`, `name`, `expires_at` and, the first time only, `token`. The body is `name`, `role` and, optionally, `actions` and `expires_days` |
 | `DELETE /api/v1/tokens/{id}` | `admin` | [a revocation](#api-tokens): `id` and `revoked_at`. The body is empty or `{}` |
@@ -214,15 +224,38 @@ An answer is `200` with one JSON object. A route that needs no role needs no cre
 presented there is judged all the same, so an invalid one is refused and none is taken under `auth` `none`.
 Every other path, and every other method of these, is answered `404` or `405`, to a browser `403`.
 
-A read takes no body and no query parameter but those of its pages: another one, one given twice or a body
-is `400` `bad_request`, and a body over `max_body_bytes` (524288) `413` `body_too_large`.
+A read takes no body and no query parameter but those of its pages and the filters and order named for it:
+another one, one given twice or a body is `400` `bad_request`, and a body over `max_body_bytes` (524288)
+`413` `body_too_large`.
+
+### Catalogue reads
+
+The reads of the catalogue answer what [the admin socket's verbs](distributed.md#the-admin-interface) of the
+same names answer: the same functions make both (`ralphd.dist.controller.reads`), each from one catalogue
+snapshot in which the token is judged again. They answer under the stop and a hold.
+
+- **One run.** `GET /api/v1/runs/{id}` answers the run's row as `runs` lists it. A run that only a job
+  names has no row until its first assignment: all but its `run_id` is `null`. A run that neither a job nor
+  a run row names is `404` `run_not_found`. A filtered listing of such a run, or of a node with no run, is
+  an empty page.
+- **Commands.** `commands` lists the bindings of one run, oldest first: `command_id`, `run_id`, `epoch`,
+  `assignment_id`, `kind`, `principal` (the `id` and `name` of who bound it), `legacy`, `state` (`pending`
+  or `answered`) and, when answered, `answer` and `result` (else `null`). A binding made before the upgrade
+  is `legacy` `true` and its `principal` is `unknown`, never a name. No arguments are shown.
+- **The audit log.** `audit` answers each row's `number`, `at`, `principal`, `name`, `role`, `interface`,
+  `peer`, `action`, `target`, `request_id`, `outcome`, `reason`, `state`, `kind`, `arguments_sha256`,
+  `arguments_length` and `count`, oldest first, or newest first with `order=newest` (the other value is
+  `oldest`). `principal` (a row's principal id), `action` and `target` each narrow it to the
+  rows that hold the value; a target that a row holds as its digest is found by its own text.
 
 ### Pages
 
 A listing answers `{"items": [...], "cursor": ...}` and takes the query parameters `limit`, 1 to 100 rows
 (100 when left out, else `bad_limit`), and `cursor`, the value that the page before answered; `null` is the
 last page. The cursors are [a1's](distributed.md#the-admin-interface): a row added after one never moves a
-row already listed or skips one.
+row already listed or skips one. A cursor belongs to its listing, its filters and its order, and with any
+other it is `bad_cursor`. A listing walked newest first goes down from its cursor: what is added meanwhile
+is not in it.
 
 ### Writes
 
@@ -245,10 +278,12 @@ wins, in [the order of judgement](#the-order-of-judgement).
 | 400 | `bad_request` | a query parameter the route does not take, or one given twice; a body on a read; a write's body that is not one JSON object the codec takes, or not the arguments its route takes; an empty or repeated `Idempotency-Key`, or one that is not UTF-8 |
 | 400 | `request_id_required` | a write without `Idempotency-Key` |
 | 400 | `bad_cursor`, `bad_limit` | [a page](#pages) that names none |
+| 400 | `run_required` | `events` or `commands` without a `run` |
 | 401 | `credential_required` | no credential under `auth` `token`, on a route that needs a role |
 | 401 | `invalid`, `expired`, `revoked`, `wrong_controller` | a token that does not hold ([the judgement of a credential](#the-judgement-of-a-credential)), at the request or in the read's snapshot |
 | 403 | `browser_request_refused` | [a browser's request](#browsers) |
 | 403 | `not_allowed` | the principal's role or token lacks the route's action, or a creation grants an action its creator lacks |
+| 404 | `run_not_found` | a single run's read of an id that nothing names |
 | 404 | `token_not_found` | a revocation of an id no token has |
 | 409 | `command_id_reused` | the request id is bound to another request or to another principal's |
 | 409 | `token_name_taken` | a creation under the name of an unrevoked token |

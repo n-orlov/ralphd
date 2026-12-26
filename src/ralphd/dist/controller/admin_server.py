@@ -38,6 +38,7 @@ from ralphd.dist.controller import (
     enrolment,
     node_keys,
     policy,
+    reads,
     writes,
 )
 from ralphd.dist.controller.controller import Controller
@@ -51,7 +52,6 @@ from ralphd.dist.store.catalogue import CatalogueUnsupported
 # what SQLite can store in one row (10^9 bytes), less room for the row's other columns: a payload
 # filling a longer line could not be committed. It is no judgement of a payload, which is the launcher's to make
 MAX_REQUEST_BYTES = 10**9 - (1 << 20)
-MAX_DISCONNECTS = 64
 
 Arguments = dict[str, Any]
 
@@ -77,6 +77,7 @@ class Admin:
             "jobs": functools.partial(self._list, "jobs"),
             "assignments": functools.partial(self._list, "assignments"),
             "events": functools.partial(self._list, "events"),
+            "commands": functools.partial(self._list, "commands"),
             "nodes": self._nodes,
             "catalogue": self._catalogue,
             "backup": self._write,
@@ -318,74 +319,20 @@ class Admin:
 
     async def _list(self, kind: str, asked: wire.Line, principal: audit.Principal) -> Arguments:
         arguments = self._asked(asked, principal)
-        page = self._snapshot(
+        return self._snapshot(
             principal,
-            lambda view: listing.list_page(
-                view, kind, limit=arguments.get("limit"), cursor=arguments.get("cursor"), run_id=arguments.get("run")
+            lambda view: reads.page(
+                view, kind, limit=arguments.get("limit"), cursor=arguments.get("cursor"), run=arguments.get("run")
             )
         )
-        return {"items": list(page.items), "cursor": page.next_cursor}
 
     async def _nodes(self, asked: wire.Line, principal: audit.Principal) -> Arguments:
         self._asked(asked, principal)
-        def look(view: View) -> list[dict[str, Any]]:
-            registered = dict(view.rows("SELECT name, installation FROM nodes"))
-            revoked = {name for (name,) in view.rows("SELECT name FROM nodes WHERE revoked_generation IS NOT NULL")}
-            # an unregistered name is known only by its disconnect history
-            names = set(registered).union(name for (name,) in view.rows("SELECT DISTINCT node FROM node_disconnects"))
-            found = []
-            for name in sorted(names):
-                last = view.rows(
-                    "SELECT link, cause, at FROM node_disconnects WHERE node = ? ORDER BY id DESC LIMIT ?",
-                    (name, MAX_DISCONNECTS),
-                )
-                current = self.controller.links.get(name)
-                found.append({
-                    "node": name,
-                    "identity": registered.get(name),
-                    "revoked": name in revoked,
-                    "eligible": current is not None and current.eligible,
-                    "link": None if current is None else current.link,
-                    "disconnects": [{"link": link, "cause": cause, "at": at} for link, cause, at in reversed(last)],
-                })
-            return found
-
-        return {"items": self._snapshot(principal, look)}
+        return self._snapshot(principal, lambda view: reads.nodes(view, self.controller.links))
 
     async def _catalogue(self, asked: wire.Line, principal: audit.Principal) -> Arguments:
         self._asked(asked, principal)
-        def look(view: View) -> Arguments:
-            stop = view.one("SELECT cause, evidence, generation FROM stop WHERE id = 1")
-            return {
-                "id": view.catalogue_id,
-                "generation": view.generation,
-                "stop": None if stop is None else {
-                    "causes": stop[0].split(","), "evidence": codec.decode(stop[1]), "generation": stop[2],
-                },
-                "holds": [
-                    {"run": run, "cause": cause, "installation": installation,
-                     "evidence": codec.decode(evidence), "generation": generation}
-                    for run, cause, installation, evidence, generation in view.rows(
-                        "SELECT run_id, cause, installation, evidence, generation FROM holds ORDER BY run_id, cause"
-                    )
-                ],
-                "assignments": [
-                    {"assignment": assignment, "run": run, "epoch": epoch, "node": node, "delivery": delivery}
-                    for assignment, run, epoch, node, delivery in view.rows(
-                        "SELECT assignment_id, run_id, epoch, node, delivery FROM assignments"
-                        " ORDER BY issue_generation, assignment_id"
-                    )
-                ],
-                "completion_pending": [
-                    {"assignment": assignment, "run": run, "epoch": epoch, "tuple": codec.decode(found)}
-                    for assignment, run, epoch, found in view.rows(
-                        "SELECT assignment_id, run_id, epoch, tuple_json FROM completion_pending"
-                        " ORDER BY run_id, epoch"
-                    )
-                ],
-            }
-
-        return self._snapshot(principal, look)
+        return self._snapshot(principal, reads.catalogue)
 
     async def _backup(self, request: audit.Request) -> Arguments:
         """The journalled write: ``started`` commits before the file is made, and its outcome after."""

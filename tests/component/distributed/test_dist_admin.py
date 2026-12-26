@@ -319,8 +319,8 @@ def test_a_request_too_long_to_store_is_refused_and_the_connection_ends(served, 
 
 def test_the_verbs_are_exactly_those_of_this_interface(served):
     assert set(admin.ADMIN_VERBS) == {
-        "register", "submit", "resume", "command", "abort", "runs", "jobs", "assignments", "events", "nodes", "catalogue",
-        "backup",
+        "register", "submit", "resume", "command", "abort", "runs", "jobs", "assignments", "events", "commands", "nodes",
+        "catalogue", "backup",
     }
     assert set(served.admin._verbs) == set(admin.ADMIN_VERBS)
 
@@ -610,6 +610,7 @@ _EVERY_VERB = {
     "jobs": {},
     "assignments": {},
     "events": {"run": "run-1"},
+    "commands": {"run": "run-1"},
     "nodes": {},
     "catalogue": {},
 }

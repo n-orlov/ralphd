@@ -90,7 +90,7 @@ def test_a_planted_route_without_an_action_is_reported(served, action):
 
 def test_an_action_no_live_table_offers_is_reported(served):
     assert differences(served.admin._verbs, policy.KINDS, {}) == [
-        "healthz", "meta", "token_create", "token_list", "token_revoke", "whoami",
+        "audit", "healthz", "meta", "token_create", "token_list", "token_revoke", "whoami",
     ]
     verbs = [verb for verb in served.admin._verbs if verb != "backup"]
     assert differences(verbs, policy.KINDS) == ["backup"]

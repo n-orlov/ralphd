@@ -387,6 +387,10 @@ def test_the_application_serves_the_table_s_routes_and_no_other(world) -> None:
         ("GET", HEALTHZ, "healthz"), ("GET", META, "meta"), ("GET", WHOAMI, "whoami"),
         ("GET", "/api/v1/tokens", "token_list"), ("POST", "/api/v1/tokens", "token_create"),
         ("DELETE", "/api/v1/tokens/{id}", "token_revoke"),
+        *(("GET", f"/api/v1/{name}", name) for name in (
+            "runs", "jobs", "assignments", "events", "commands", "nodes", "catalogue", "audit",
+        )),
+        ("GET", "/api/v1/runs/{id}", "runs"),
     }
 
 

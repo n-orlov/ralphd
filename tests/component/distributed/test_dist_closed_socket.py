@@ -82,7 +82,8 @@ ARGUMENTS = {
     "resume": {"run": "run-1"},
     "command": {"run": "run-1", "kind": "note", "arguments": {}},
     "abort": {"run": "run-1"},
-    "runs": {}, "jobs": {}, "assignments": {}, "events": {"run": "run-1"}, "nodes": {}, "catalogue": {},
+    "runs": {}, "jobs": {}, "assignments": {}, "events": {"run": "run-1"}, "commands": {"run": "run-1"},
+    "nodes": {}, "catalogue": {},
     "backup": {},
 }
 
@@ -110,9 +111,9 @@ def test_a_duplicate_token_member_is_a_codec_refusal(served, verb: str) -> None:
 
 
 ROLES = {
-    "viewer": {"runs", "jobs", "assignments", "events", "nodes", "catalogue"},
-    "operator": {"runs", "jobs", "assignments", "events", "nodes", "catalogue", "submit", "resume"},
-    "admin": {"runs", "jobs", "assignments", "events", "nodes", "catalogue", "submit", "resume", "register", "backup"},
+    "viewer": {"runs", "jobs", "assignments", "events", "commands", "nodes", "catalogue"},
+    "operator": {"runs", "jobs", "assignments", "events", "commands", "nodes", "catalogue", "submit", "resume"},
+    "admin": {"runs", "jobs", "assignments", "events", "commands", "nodes", "catalogue", "submit", "resume", "register", "backup"},
 }
 
 

@@ -370,6 +370,7 @@ not recorded, nor is one over the length above, which is not read.
 | `jobs` | `run?`, `limit?`, `cursor?` | `items`, `cursor` |
 | `assignments` | `run?`, `limit?`, `cursor?` | `items`, `cursor` |
 | `events` | `run`, `limit?`, `cursor?` | `items`, `cursor` |
+| `commands` | `run`, `limit?`, `cursor?` | `items`, `cursor` |
 | `nodes` | none | `items` |
 | `catalogue` | none | `id`, `generation`, `stop`, `holds`, `assignments`, `completion_pending` |
 | `backup` | `path` | `path`, or for a retry `state` (`pending` or `indeterminate`) |
@@ -395,9 +396,10 @@ names, is refused `run_owned` (`owner_check`). A held run takes no submission (`
 `resume` assigns a run its next epoch, on the node and installation that have had it, to the job that owns
 it ("Resume" below). `payload` replaces the current epoch's; without it the same one is given again.
 
-`runs`, `jobs`, `assignments` and `events` are the paged listings below, `items` being rows by column name
-and `cursor` the next page's token, `null` on the last page. An event's `content` is its canonical JSON
-text. A submitted job has no run row until its first assignment.
+`runs`, `jobs`, `assignments`, `events` and `commands` are the paged listings below, `items` being rows by
+column name (a command binding as [the API shows it](controller-api.md#catalogue-reads)) and `cursor` the
+next page's token, `null` on the last page. An event's `content` is its canonical JSON text. A submitted job
+has no run row until its first assignment.
 
 `nodes` lists each registered name, by name, with its `identity`, whether it is `revoked`
 ([revocation](#revocation)), `eligible`, its current `link` (`null`
@@ -467,7 +469,7 @@ of [the API's judgement](controller-api.md#refusals), which no line of this sock
 ### Counted refusals
 
 A refusal of a read, and a failure to authenticate on either listener, is counted and not written one by
-one. On the admin socket that is a refused `runs`, `jobs`, `assignments`, `events`, `nodes` or
+one. On the admin socket that is a refused `runs`, `jobs`, `assignments`, `events`, `commands`, `nodes` or
 `catalogue`, a line refused whole that names one of them, and every line with a `token`. On the worker listener it is every websocket connection refused before it is a link: a message
 that cannot be read (`unreadable`), an [opening](#the-opening) or a `hello` refused or dropped (its reason,
 or `dropped`), a connection that had no `welcome` within the heartbeat deadline and said no `hello`
@@ -831,21 +833,24 @@ limits).
 
 ### Listings
 
-`ralphd.dist.store.listing` pages the read listings behind the admin verbs `runs`, `jobs`, `assignments`
-and `events`, and the listing of [API tokens](controller-api.md#api-tokens), which holds every column of
-a token but its digest. A page holds at most 100 rows (the default too); a limit that is not an integer from 1 to
-100 is refused `bad_limit`. Each listing is ordered by a unique key that only grows as the ledger inserts:
-runs by creation generation and run id, jobs by submission generation and job id, assignments by issue
-generation and assignment id, tokens by creation generation and token id, and the events of one run by
-epoch and seq. `jobs` and `assignments` may be
-narrowed to one run. `events` is always one run's history and is refused `run_required` without one:
-across runs no key only grows, since an earlier run gains events after a later one.
+`ralphd.dist.store.listing` pages the read listings behind the admin verbs `runs`, `jobs`, `assignments`,
+`events` and `commands`, which [the API](controller-api.md#routes) answers too, and the API's listings of
+[API tokens](controller-api.md#api-tokens), which holds every column of a token but its digest, and of the
+audit log. A page holds at most 100 rows (the default too); a limit that is not an integer from 1 to 100 is
+refused `bad_limit`. Each listing is ordered by a unique key that only grows as the ledger inserts: runs by
+creation generation and run id, jobs by submission generation and job id, assignments by issue generation
+and assignment id, tokens by creation generation and token id, commands by the generation that bound them
+and command id, the audit log by row number, and the events of one run by epoch and seq. `jobs` and
+`assignments` may be narrowed to one run; the API also narrows `runs` to one node and the audit log by
+principal, action and target, and walks that log newest first. `events` and `commands` are always one run's
+and are refused `run_required` without one: across runs no key of events only grows, since an earlier run
+gains events after a later one.
 
-The cursor is an opaque token holding the last key returned, the listing it belongs to and its run. A row
-inserted after it never moves or hides a row already listed, and the same cursor names the same position
-however many rows arrive later, across a controller restart too. A token that does not decode, or that was
-made for another listing or run, is refused `bad_cursor`. The last page carries no cursor. A page is one
-read snapshot, and listing never writes.
+The cursor is an opaque token holding the last key returned, the listing it belongs to, and its filters and
+order. A row inserted after it never moves or hides a row already listed, and the same cursor names the same
+position however many rows arrive later, across a controller restart too. A token that does not decode, or
+that was made for another listing, filter or order, is refused `bad_cursor`. The last page carries no
+cursor. A page is one read snapshot, and listing never writes.
 
 ## The protocol P
 

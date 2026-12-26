@@ -18,7 +18,7 @@ from ralphd.dist.protocol import codec
 from ralphd.dist.protocol.frames import ABORT_KIND
 
 WRITE_VERBS: tuple[str, ...] = ("register", "submit", "resume", "command", "abort", "backup")
-READ_VERBS: tuple[str, ...] = ("runs", "jobs", "assignments", "events", "nodes", "catalogue")
+READ_VERBS: tuple[str, ...] = ("runs", "jobs", "assignments", "events", "commands", "nodes", "catalogue")
 
 # each verb's `args`: (required, optional). ANY is judged by the verb itself
 _PAGE: dict[str, codec.Field] = {"run": codec.STR, "limit": codec.ANY, "cursor": codec.ANY}
@@ -32,6 +32,7 @@ VERB_ARGS: dict[str, tuple[dict[str, codec.Field], dict[str, codec.Field]]] = {
     "jobs": ({}, _PAGE),
     "assignments": ({}, _PAGE),
     "events": ({}, _PAGE),
+    "commands": ({}, _PAGE),
     "nodes": ({}, {}),
     "catalogue": ({}, {}),
     "backup": ({"path": codec.STR}, {}),
