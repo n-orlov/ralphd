@@ -357,6 +357,53 @@ def test_a_replacement_for_a_petition_about_something_else_is_refused(
     assert [(e["target"], e["reason"]) for e in refused] == [("1", reason)]
 
 
+SHOWN = "requirement A.1: the report must be printed on paper"
+
+
+@pytest.mark.parametrize("obligation, ptype, reason", [
+    (f"{CRITERIA} The id is not known then.", "self-referential", None),
+    (f"{CRITERIA} See requirement A.1.", "self-referential", None),
+    (f"Nobody can do this: {CRITERIA}", "contradictory-clauses", None),
+    ("commit id", "self-referential", None),
+    ("The report must be bound", "self-referential", petitions.NO_TEXT_MATCH),
+    (f"task 99: {CRITERIA}", "self-referential", petitions.OTHER_TASK),
+    (f"{CRITERIA} The disk is full.", "environmental",
+     petitions.OTHER_PETITION_TYPE),
+], ids=["more-than-the-criteria", "the-same-with-a-reference",
+        "words-before-the-criteria", "two-words-of-the-criteria",
+        "no-match", "a-task-the-plan-does-not-hold", "another-type"])
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_filed_petition_counts_without_a_reference_in_its_text(
+        tmp_path, kind, obligation, ptype, reason):
+    """The review is not shown a petition whose text refers to nothing in this
+    run. A ruling on one is still held against the petition that is on file."""
+    judge = _Judge([_confirmed(obligation, task_id="1",
+                               replacement_criteria=NEW_CRITERIA)])
+    sup = _setup(tmp_path, judge, obligation=obligation, ptype=ptype)
+    # A second petition, one that is shown, starts the review in the middle
+    # of a run.
+    reports = sup.run.root / "artifacts" / "reports" / "v0.16-petitions.md"
+    reports.write_text(
+        reports.read_text() + "\n## Petition: two\n\n"
+        f"**Obligation**: {SHOWN}\n**Type**: external\n"
+        "**Evidence**: there is no printer\n")
+
+    _review(sup, kind)
+
+    assert len(judge.prompts) == 1
+    amended = _events(sup, "task.criteria_amended")
+    refused = _events(sup, "task.criteria_amendment_refused")
+    if reason is None:
+        assert _task(sup)["successCriteria"] == NEW_CRITERIA
+        assert [e["taskId"] for e in amended] == ["1"]
+        assert refused == []
+    else:
+        assert _task(sup)["successCriteria"] == CRITERIA
+        assert amended == []
+        assert [(e["target"], e["reason"]) for e in refused] == [
+            ("1", reason)]
+
+
 @pytest.mark.parametrize("status", TASK_TERMINAL_STATUSES)
 @pytest.mark.parametrize("kind", KINDS)
 def test_no_question_for_a_task_with_a_terminal_status(tmp_path, kind, status):

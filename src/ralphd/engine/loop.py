@@ -25259,7 +25259,11 @@ class LoopSupervisor:
         whose type this needs to read, for no reason but call order. The
         unfiltered, on-disk view is exactly the fact this decision needs:
         the filed `Type` field never changes once written, regardless of
-        run-scope adjudication state.
+        run-scope adjudication state. It is read without the plan's `tasks`
+        for the same reason: with them the reader leaves out a petition whose
+        text refers to nothing in this run (`petitions._obligation_is_
+        history`), which decides what a judge is shown. Here the judge has
+        ruled, and which task the petition is about is E.2's rule alone.
 
         For each candidate `engine.petitions.criteria_amendment_
         candidates` returns, mutates the CURRENT `tasks.json`'s matching
@@ -25296,8 +25300,7 @@ class LoopSupervisor:
         tasks_doc = self.run.read_tasks()
         all_tasks = tasks_doc.get("tasks") or []
         open_filed = petitions.open_petitions_in_workspace(
-            self.workspace, contract_text=self._contract_text(),
-            tasks=all_tasks, run=self.run)
+            self.workspace, contract_text=self._contract_text(), run=self.run)
         candidates = petitions.criteria_amendment_candidates(
             adjudications, open_filed, all_tasks)
         for r in petitions.criteria_amendment_refusals(

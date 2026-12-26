@@ -2787,7 +2787,10 @@ obligation opens by naming that task (punctuation around the id is no part of
 it), or names no task and its normalised text contains the task's whole
 criteria or is contained in them. A reference to the PRD in either text changes
 nothing: the reading of an obligation as about the PRD, told above, belongs to
-the further question alone. An obligation that names another task is refused,
+the further question alone. The filed petition counts whether or not a review
+was shown it: a review is not shown one whose text refers to no task, no
+requirement and no clause of the run, but a ruling on it is held against the
+petition on file all the same. An obligation that names another task is refused,
 whatever its text contains. "Names a task" means an id of the plan, or a name
 with a digit in it.
 One entry changes one task. No replacement is dropped in silence: each

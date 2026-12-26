@@ -220,9 +220,9 @@ A clause is enough: an obligation that opens by naming the task in `task_id`
 is refused, whatever its text contains, and one that names none is matched by
 its text: it applies exactly when its normalised obligation contains the task's
 whole criteria or is contained in them. A reference to the PRD in either text
-changes nothing. The type comes from the filed petition. A CONFIRMED entry with
-replacement text that is not applied records
-`task.criteria_amendment_refused` with its reason:
+changes nothing. The type comes from the filed petition, which counts whether or
+not review was shown it. A CONFIRMED entry with replacement text that is not
+applied records `task.criteria_amendment_refused` with its reason:
 
 | reason | the entry |
 |---|---|

@@ -3487,7 +3487,9 @@ def criteria_amendment_candidates(adjudications, open_petitions,
        `task <id>:` is eligible for that task only. One that names no task is
        eligible exactly when its normalised text contains the task's whole
        criteria or is contained in them; a reference to the PRD in either
-       text changes nothing. (`_is_about_the_prd` belongs to the further
+       text changes nothing. The caller therefore passes every open
+       filing, also one that `_obligation_is_history` keeps from the
+       review's prompt. (`_is_about_the_prd` belongs to the further
        question, `replacement_criteria_questions`, alone.)
 
     A CONFIRMED entry with replacement text that fails one of these is
