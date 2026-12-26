@@ -997,10 +997,16 @@ without a callback, writes the size of `events.jsonl` just before its `docker ru
   used only if it is 12 to 64 hexadecimal characters. A new launch is added in one write,
   which also ends the one before it, and is taken back after a failed `docker run`: the
   launch and the ending that write added go, an ending that was there before stays.
-- **An existing run** with no run file gets one with a single launch from `host.json`: the
-  container id, `startedAt` and `recordOffset`. Where `recordOffset` is missing, or is not
+- **An existing run** with no run file gets one with a single, inferred launch: the
+  container id from `namespace.json` in its config directory, `startedAt` and
+  `recordOffset` from `host.json`. Where `recordOffset` is missing, or is not
   an integer between 0 and the record's size, the offset is the start of the record's last
   `budget_seeded` line, or 0 if there is none.
+- **The container of an inferred launch** (one without `take`) is not taken from the run
+  file. While the launch is open it is read from `namespace.json`, before docker is asked
+  and before a death is attributed, so a container that an older version stored there does
+  not count. A launch that `start` or `resume` added keeps its own, and an ending that is
+  already stored stays.
 - **A launch has one ending, the first of these to be seen;** later ones are ignored, and
   its event id is made from the launch's id. `status.json` is not consulted.
   1. The first `state` event with an ending's value in what the launch covers.
@@ -1010,9 +1016,10 @@ without a callback, writes the size of `events.jsonl` just before its `docker ru
      below). The death is written into the run file, with its reason and the time, before
      it is offered, so a restart, an unanswering docker or a later `stop` leaves it as it
      is.
-- The reason is `stopped` when the run directory holds an `operator-termination.json` of an
-  operator (not one the job caused itself) that is newer than the launch's `startedAt`, else
-  `container_died`. An ending's time is its line's, or the time it was written into the run
+- The reason is `stopped` when the host's record of an operator's stop (`operator-stop.json`,
+  §3.2) names the launch's container, else `container_died`, also for a launch whose
+  container is not known. Nothing in the run directory counts: a marker the job left there
+  does not make an ending `stopped`. An ending's time is its line's, or the time it was written into the run
   file.
 
 | docker says about the container | result |

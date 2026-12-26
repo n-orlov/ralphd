@@ -6341,9 +6341,15 @@ nothing.
 - A **launch** is one job container of a run: `start` makes the first, each `resume`
   another. A launch has one ending. `exhausted` means a budget ran out and the run is held,
   resumable with a top-up; it is an ending because the container ends.
-- **A container that is gone without an ending in the record** is `stopped` when an operator
-  stopped or aborted the run after that launch began, else `container_died`. A `resume`
-  notes it for the launch it replaces. Otherwise docker is asked: it takes two answers of
+- **A container that is gone without an ending in the record** is `stopped` when the host's
+  record of an operator's stop, `operator-stop.json` in the run's control directory, names
+  the launch's container. `ralphctl abort`, `stop`, `rm --force` and the hub's delete write
+  it. Otherwise it is `container_died`, also for a launch whose container is not known:
+  nothing the job writes makes an ending `stopped`. The limits of an operator's stop under
+  [`doctor --fix`](#ralphctl-doctor---fix-self-recovery-sweep) apply. For a run that was
+  there before its subscription, the container of the first launch is the one that the
+  run's `namespace.json` records, never one named in `host.json`. A `resume`
+  notes the ending for the launch it replaces. Otherwise docker is asked: it takes two answers of
   exited or absent, at least 60 seconds apart, with nothing added to the record in between.
   A docker that does not answer decides nothing.
   It is asked about the launch's container id, and while that is not known about the job

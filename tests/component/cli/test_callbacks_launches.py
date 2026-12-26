@@ -28,9 +28,9 @@ from ralphd.cli.callbacks_launches import (
 )
 from ralphd.cli.callbacks_reader import Position, read_run, record_size
 from ralphd.cli.callbacks_store import Run, Store
+from ralphd.cli.operator_stop import write_operator_stop
 from ralphd.engine.state import (
     NAMESPACE_FILE,
-    record_operator_termination,
     write_docker_reap,
     write_run_namespace,
 )
@@ -38,6 +38,7 @@ from tests.component.cli.test_cli_docker import STUB_DOCKER, ctl  # noqa: F401  
 from tests.docker_boundary import InProcessCtl, fake_docker_installed
 
 CONTAINER = "0123456789abcdef" * 4
+OTHER = "fedcba9876543210" * 4  # another container of the same run
 STARTED = datetime(2026, 1, 2, 3, 0, 0, tzinfo=UTC)
 
 # every answer docker can give, and the ways it can give none
@@ -139,9 +140,15 @@ class Case:
         (self.directory / "host.json").write_text(json.dumps(
             {key: value for key, value in document.items() if value is not None}))
 
-    def marker(self, at: datetime, action: str = "stop", class_: str = "operator") -> None:
-        (self.directory / "operator-termination.json").write_text(json.dumps(
-            {"action": action, "at": stamp(at), "class": class_}))
+    def names(self, container: str | None) -> None:
+        """The container that `namespace.json` records, under the default prefix."""
+        self.configs.mkdir(parents=True, exist_ok=True)
+        write_run_namespace(self.configs, "ralphd", container)
+
+    def stopped(self, container: str | None = CONTAINER, action: str = "stop") -> None:
+        """What `ralphctl` records of an operator's stop."""
+        control = self.directory.parent.parent / "control" / "my-run"
+        write_operator_stop(control, "my-run", container, action, "by hand")
 
     # -- the callbacks side -------------------------------------------------
 
@@ -187,6 +194,7 @@ class Case:
 @pytest.fixture
 def case(tmp_path):
     case = Case(tmp_path)
+    case.names(CONTAINER)
     case.host()
     case.record("budget_seeded")
     case.register()
@@ -503,28 +511,109 @@ def test_a_run_that_lost_its_record_is_not_asked_about_and_its_ending_still_wake
     assert case.reasons() == ["succeeded"]
 
 
-def test_a_launch_with_an_id_is_asked_about_by_it_without_the_record(tmp_path):
+def test_a_recorded_launch_is_asked_about_by_its_id_without_the_record(tmp_path):
     case = Case(tmp_path)
     case.recorded("alpha")
     (case.configs / NAMESPACE_FILE).unlink()
-    case.host()
-    case.register()
+    added = case.resume()
+    with case.store.registry() as reg:
+        set_container(case.store, reg, case.run, added, CONTAINER)
     case.look(case.watch())
     assert asked_names(case) == [CONTAINER]
 
 
-@pytest.mark.parametrize("marker, reason", [
-    ({"at": STARTED + timedelta(seconds=1)}, "stopped"),
-    ({"at": STARTED + timedelta(seconds=1), "action": "abort"}, "stopped"),
-    ({"at": STARTED + timedelta(seconds=1), "class_": "self-inflicted"}, "container_died"),
-    ({"at": STARTED - timedelta(seconds=1)}, "container_died"),  # of an earlier launch
-    (None, "container_died"),
-])
-def test_an_operators_termination_after_the_start_reads_as_stopped(case, marker, reason):
-    if marker is not None:
-        case.marker(**marker)
+# -- the container of an inferred launch ----------------------------------------
+
+def registered_before_the_upgrade(case: Case) -> None:
+    """A run file as 0.44.0 left it: an inferred launch, holding what `host.json` named."""
+    with case.store.registry() as reg:
+        reg.write_run(case.run, {"launches": [
+            {"id": "0" * 16, "offset": 0, "container": OTHER, "startedAt": stamp(STARTED)}]})
+
+
+@pytest.fixture(params=["registered now", "registered before the upgrade"])
+def inferred(tmp_path, request):
+    case = Case(tmp_path)
+    case.names(CONTAINER)
+    case.host(container=OTHER)
+    case.record("budget_seeded")
+    if request.param == "registered now":
+        case.register()
+        assert case.launches()[0]["container"] == CONTAINER
+    else:
+        registered_before_the_upgrade(case)
+    assert "take" not in case.launches()[0]
+    return case
+
+
+def test_an_inferred_launch_is_watched_by_the_container_namespace_json_names(inferred):
+    inferred.find_death()
+    assert asked_names(inferred) == [CONTAINER, CONTAINER]
+
+
+def test_the_container_of_an_open_inferred_launch_follows_namespace_json(inferred):
+    watch = inferred.watch()
+    inferred.look(watch)
+    inferred.names("a" * 64)  # a resume that adds no launch
+    inferred.look(watch, after=60)
+    assert asked_names(inferred) == [CONTAINER, "a" * 64]
+
+
+def test_an_inferred_launch_that_namespace_json_names_no_container_for_is_asked_by_name(inferred):
+    inferred.names(None)
+    inferred.stopped(OTHER)
+    inferred.find_death()
+    assert asked_names(inferred) == ["ralphd-my-run", "ralphd-my-run"]
+    assert inferred.reasons() == ["container_died"]
+
+
+@pytest.mark.parametrize("named, reason", [(CONTAINER, "stopped"), (OTHER, "container_died")])
+@pytest.mark.parametrize("seen_by", ["docker", "resume"])
+def test_an_inferred_launchs_death_goes_to_the_container_namespace_json_names(
+        inferred, named, reason, seen_by):
+    inferred.stopped(named)
+    if seen_by == "docker":
+        inferred.find_death()
+    else:
+        inferred.resume()
+    assert inferred.reasons() == [reason]
+
+
+# -- what stays as it is --------------------------------------------------------
+
+def test_a_launch_that_ralphctl_recorded_keeps_its_own_container(case):
+    added = case.resume()
+    with case.store.registry() as reg:
+        set_container(case.store, reg, case.run, added, OTHER)
+    case.names("a" * 64)
+    case.stopped(OTHER)
     case.find_death()
-    assert case.reasons() == [reason]
+    assert asked_names(case) == [OTHER, OTHER]
+    assert case.launches()[-1]["container"] == OTHER
+    assert case.reasons()[-1] == "stopped"
+
+
+@pytest.mark.parametrize("reason", ["stopped", "container_died"])
+def test_an_ending_already_stored_stays_as_it_is(case, reason):
+    with case.store.registry() as reg:
+        record = case.store.run_file(case.run)
+        record["launches"][0]["ending"] = {"reason": reason, "time": stamp(STARTED)}
+        record["launches"][0]["container"] = OTHER
+        reg.write_run(case.run, record)
+    stored = case.launches()
+    case.stopped(CONTAINER if reason == "container_died" else OTHER)
+    watch = case.watch()
+    assert not case.look(watch)
+    assert case.resume().ended is None
+    assert case.launches()[0] == stored[0]
+    assert case.reasons()[0] == reason
+
+
+@pytest.mark.parametrize("action", ["stop", "abort"])
+def test_an_operators_recorded_stop_of_the_container_reads_as_stopped(case, action):
+    case.stopped(action=action)
+    case.find_death()
+    assert case.reasons() == ["stopped"]
 
 
 def test_a_found_death_is_stored_before_it_is_offered(case):
@@ -561,7 +650,7 @@ def test_a_resume_writes_no_ending_over_one_the_record_holds(case):
 @pytest.mark.parametrize("stopped, reason", [(False, "container_died"), (True, "stopped")])
 def test_a_resume_before_the_first_look_ends_the_launch_it_follows(case, stopped, reason):
     if stopped:
-        record_operator_termination(case.directory, "stop", source="cli")
+        case.stopped()
     added = case.resume()
     assert added.ended == case.launches()[0]["id"]
     assert case.launches()[0]["ending"] == {"reason": reason, "time": stamp(case.clock.now())}
@@ -607,7 +696,7 @@ def test_a_found_death_keeps_its_id_and_reason_without_docker_and_after_a_stop(c
     case.find_death()
     (found,) = case.endings()
     case.docker.path.unlink()
-    record_operator_termination(case.directory, "stop", source="cli")
+    case.stopped()
     again = case.watch()  # as after a restart
     assert not case.look(again)
     assert not case.look(again, after=60)
@@ -618,7 +707,7 @@ def test_a_found_death_keeps_its_id_and_reason_without_docker_and_after_a_stop(c
 def test_a_launch_with_a_found_death_is_not_asked_about_again(case):
     case.find_death()
     stored = case.launches()
-    case.marker(at=STARTED + timedelta(seconds=1))  # a `stop` afterwards
+    case.stopped()  # a `stop` afterwards
     watch = case.watch()
     asked = len(case.docker.asked())
     assert not case.look(watch)
@@ -689,6 +778,7 @@ def test_the_first_launch_of_a_new_run_is_the_only_one_and_can_be_taken_back(tmp
 
 def test_a_resume_of_a_run_without_a_run_file_adds_its_earlier_launch(tmp_path):
     case = Case(tmp_path)
+    case.names(CONTAINER)
     case.host()
     case.record()
     added = case.resume()
@@ -699,19 +789,21 @@ def test_a_resume_of_a_run_without_a_run_file_adds_its_earlier_launch(tmp_path):
 
 def test_a_run_file_that_exists_is_left_as_it_is(case):
     before = case.launches()
-    case.host(container="fedcba987654")
+    case.host(container="fedcba987654", recordOffset=1)
     case.register()
     assert case.launches() == before
 
 
 # -- the first run file of an existing run ------------------------------------
 
-def test_the_first_run_file_is_the_launch_host_json_names(tmp_path):
+def test_the_first_run_file_takes_its_start_from_host_json_and_its_container_from_the_record(
+        tmp_path):
     case = Case(tmp_path)
+    case.names("ABCDEF012345")
     case.record("budget_seeded")
     offset = case.size()
     case.record()
-    case.host(recordOffset=offset, container="ABCDEF012345")
+    case.host(recordOffset=offset, container=OTHER)
     case.register()
     (launch,) = case.launches()
     assert launch == {"id": launch["id"], "offset": offset, "container": "ABCDEF012345",

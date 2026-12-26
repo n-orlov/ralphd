@@ -7,7 +7,9 @@ another. While a run has a registration, its run file lists them in order:
                    "ending"?}, ...]}
 
 `take` is the number of the take of the launch lock under which the launch was
-added.
+added. A launch without it was inferred for a run that was there before
+(`first_launch`), and its container is the one `namespace.json` records
+(`launch_container`).
 
 `offset` is the size of `events.jsonl` just before the launch's `docker run`,
 so a launch covers the record from there to the next one's. `ending`
@@ -42,11 +44,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import siblings
-from ..engine.state import (
-    OPERATOR_TERMINATION_FILE,
-    is_operator_termination,
-    read_run_namespace,
-)
+from ..engine.state import RunNamespace, read_run_namespace
 from .callbacks_reader import (
     last_line_start,
     read_document,
@@ -56,6 +54,7 @@ from .callbacks_reader import (
     run_gone,
 )
 from .callbacks_store import Registry, Run, Store
+from .operator_stop import read_operator_stop
 
 DOCKER_LIMIT_S = 10.0
 LOOK_GAP_S = 60.0  # between the two looks that show a death
@@ -90,9 +89,24 @@ def _new_launch(offset: int, container: str | None, started_at: str | None) -> d
             "startedAt": started_at}
 
 
+def _namespace(run: Run) -> RunNamespace:
+    return read_run_namespace(Path(run.state_dir) / "configs" / run.run_id,
+                              siblings.DEFAULT_LABEL_PREFIX)
+
+
+def launch_container(run: Run, launch: dict) -> str | None:
+    """The id of the container of `launch`, None when it is not known. A launch
+    that `start` or `resume` added holds its own. For an inferred one, which has
+    no `take`, it is read from `namespace.json` each time: what an older version
+    stored in the launch does not count."""
+    if "take" in launch:
+        return container_id(launch.get("container"))
+    return container_id(_namespace(run).container_id)
+
+
 def first_launch(run: Run) -> dict[str, Any]:
-    """The one launch of an existing run that has no run file, from its
-    `host.json`. Without a usable `recordOffset` the launch begins at the
+    """The one launch of an existing run that has no run file: its container
+    from `namespace.json`, its beginning from `host.json`. Without a usable `recordOffset` the launch begins at the
     record's last `budget_seeded` line, or at 0."""
     directory = run_directory(run)
     host = read_document(directory, "host.json") or {}
@@ -102,7 +116,7 @@ def first_launch(run: Run) -> dict[str, Any]:
     started_at = host.get("startedAt")
     if _parsed_time(started_at) is None:
         started_at = None
-    return _new_launch(offset, container_id(host.get("container")), started_at)
+    return _new_launch(offset, container_id(_namespace(run).container_id), started_at)
 
 
 def ensure_run_file(store: Store, reg: Registry, run: Run) -> dict[str, Any]:
@@ -115,15 +129,15 @@ def ensure_run_file(store: Store, reg: Registry, run: Run) -> dict[str, Any]:
 
 
 def death_reason(run: Run, launch: dict) -> str:
-    """Why a launch without an ending in the record is over: `stopped` when an
-    operator ended it after it started, else `container_died`, also for a
-    termination the job caused itself."""
-    marker = read_document(run_directory(run), OPERATOR_TERMINATION_FILE)
-    if not is_operator_termination(marker):
+    """Why a launch without an ending in the record is over: `stopped` when the
+    host's record of an operator's stop names the launch's container, else
+    `container_died`, also for a launch whose container is not known. Nothing in
+    the run directory counts."""
+    container = launch_container(run, launch)
+    if container is None:
         return "container_died"
-    at = _parsed_time(marker.get("at"))
-    started = _parsed_time(launch.get("startedAt"))
-    if at is None or (started is not None and at <= started):
+    stop = read_operator_stop(Path(run.state_dir) / "control" / run.run_id, run.run_id)
+    if stop is None or stop.get("container") != container:
         return "container_died"
     return "stopped"
 
@@ -193,8 +207,7 @@ def _name_of(run: Run) -> str | None:
     records, or the default one for a run that records none. None when the
     record is lost or unusable. No setting of this process or of a
     registration counts."""
-    namespace = read_run_namespace(Path(run.state_dir) / "configs" / run.run_id,
-                                   siblings.DEFAULT_LABEL_PREFIX)
+    namespace = _namespace(run)
     if namespace.prefix is None:
         return None
     return siblings.container_name(run.run_id, namespace.prefix)
@@ -209,7 +222,7 @@ def ask_docker(run: Run, launch: dict, env: Mapping[str, str], limit: float,
     runs."""
     from . import main as cli  # which imports this module
 
-    name = container_id(launch.get("container")) or _name_of(run)
+    name = launch_container(run, launch) or _name_of(run)
     if name is None:
         return cli.CONTAINER_LIVENESS_UNKNOWN
     try:
