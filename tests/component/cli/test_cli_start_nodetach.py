@@ -266,8 +266,6 @@ def _follow_late(monkeypatch, tmp_path, liveness: str):
     port, start_api, started = _events_server()
     monkeypatch.setenv("RALPHD_REGISTRY", str(tmp_path))
     seed_endpoint(tmp_path, "late-bind", port, container="c" * 64)
-    monkeypatch.setattr(cli, "host_meta", lambda run_id: {
-        "apiUrl": f"http://127.0.0.1:{port}", "container": "c" * 64})
     monkeypatch.setattr(cli, "control_creds_dir", lambda run_id: tmp_path)
     monkeypatch.setattr(cli, "_terminal_event_ends_stream", lambda run_id, ev: True)
     slept = []
@@ -313,7 +311,7 @@ def test_no_detach_follower_still_falls_through_when_the_container_is_gone(
 _ATTEMPT_BUDGET = 30
 
 
-def _follow_never_bound(monkeypatch, tmp_path, liveness_answers, *, container="c" * 64):
+def _follow_never_bound(monkeypatch, tmp_path, liveness_answers, *, prefix_known=True):
     """Drive the non-fatal follower against an API that never binds. Each
     liveness question gets the next of `liveness_answers` (the last repeats).
     Returns (sleeps, liveness questions asked, whether it raised SystemExit)."""
@@ -325,12 +323,11 @@ def _follow_never_bound(monkeypatch, tmp_path, liveness_answers, *, container="c
     with socket.socket() as s:  # a port nothing ever listens on
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
-    meta = {"apiUrl": f"http://127.0.0.1:{port}"}
     monkeypatch.setenv("RALPHD_REGISTRY", str(tmp_path))
-    if container:  # an endpoint record needs a job container
-        meta["container"] = container
-        seed_endpoint(tmp_path, "never-bound", port, container=container)
-    monkeypatch.setattr(cli, "host_meta", lambda run_id: meta)
+    seed_endpoint(tmp_path, "never-bound", port, container="c" * 64)
+    if not prefix_known:  # then the run's container cannot be named
+        (tmp_path / "configs" / "never-bound" / "namespace.json").write_text(
+            json.dumps({"labelPrefix": "", "containerId": "c" * 64}))
     monkeypatch.setattr(cli, "control_creds_dir", lambda run_id: tmp_path)
     slept = []
     monkeypatch.setattr(cli.time, "sleep", slept.append)
@@ -383,10 +380,10 @@ def test_no_detach_follower_falls_through_when_the_container_is_not_known_to_run
     assert len(slept) == _SHORT_TRIES - 1, slept
 
 
-def test_no_detach_follower_with_no_recorded_container_keeps_only_the_short_window(
+def test_no_detach_follower_with_an_unknown_label_prefix_keeps_only_the_short_window(
         monkeypatch, tmp_path, capsys):
     slept, asked, exited = _follow_never_bound(monkeypatch, tmp_path, ["running"],
-                                               container=None)
+                                               prefix_known=False)
     assert not exited
     assert asked == [], asked  # nothing to ask about
     assert len(slept) == _SHORT_TRIES - 1, slept

@@ -212,6 +212,8 @@ from .endpoint import (
     ENDPOINT_FILE,
     Endpoint,
     is_full_id,
+    open_engine,
+    run_endpoint,
     usable_address,
     write_endpoint,
 )
@@ -708,10 +710,6 @@ def _cannot_follow(run_id: str) -> NoReturn:
            "it is left running")
 
 
-def host_meta(run_id: str) -> dict:
-    return _read_json(run_root(run_id) / "host.json", {})
-
-
 def _read_json(path: Path, default=None):
     """Read one small JSON document off disk, defaulting when absent or
     mid-write.
@@ -733,12 +731,53 @@ def _read_json(path: Path, default=None):
         return default
 
 
-def _engine_request(url: str, method: str | None = None) -> urllib.request.Request:
-    """A request to a run's engine, with the correlation id (PRD v0.44 E)
-    when there is one. Every request this module sends an engine starts here."""
-    req = urllib.request.Request(url, method=method)
+class _NoEndpoint(Exception):
+    """The run has no usable endpoint record: no request is made and no token
+    is read."""
+
+    def __init__(self, run_id: str, reason: str) -> None:
+        super().__init__(
+            f"no API endpoint for run {run_id}: its endpoint record is {reason}; "
+            f"to record the address: ralphctl repair {run_id} --record-address")
+
+
+class _NoEndpointExit(SystemExit):
+    """`api()`'s exit 4 for a run without an endpoint. A reader that falls back
+    to the run's files shows the line that says why."""
+
+
+def _open_engine(run_id: str, path: str, *, timeout: float, method: str = "GET",
+                 data: bytes | None = None, content_type: str | None = None):
+    """Send one request to the run's engine and return the response. Every
+    request this module sends an engine goes through here: the address is the
+    one of the host's endpoint record (`SPEC.md` §3.2), no redirect is
+    followed, and a run without a record raises `_NoEndpoint` before any token
+    is read."""
+    endpoint, reason = run_endpoint(registry(), run_id)
+    if endpoint is None:
+        raise _NoEndpoint(run_id, reason)
+    req = urllib.request.Request(endpoint.url + path, method=method, data=data)
     ui_server.add_correlation_header(req)
-    return req
+    token_file = control_creds_dir(run_id) / ".api-token"
+    if token_file.exists():
+        req.add_header("Authorization", f"Bearer {token_file.read_text().strip()}")
+    # Task 004 (#62 candidate 1, requirement A): the mutating-only gate.
+    # `.control-token` is provisioned unconditionally by `start`/`resume`
+    # (unlike `.api-token`, which only exists when the operator opted into
+    # `--api-token`), so every mutating command (abort/pause/resume/retry/
+    # shutdown/budget/the config CRUD) works over the moved surface. Read
+    # fresh per call, not cached, so a `resume` that rotates the file
+    # mid-process is picked up.
+    if method in MUTATING_METHODS:
+        control_file = control_creds_dir(run_id) / ".control-token"
+        if control_file.exists():
+            req.add_header("X-Ralphd-Control-Token",
+                          control_file.read_text().strip())
+        if (principal := _principal()) is not None:
+            req.add_header(PRINCIPAL_HEADER, principal)
+    if content_type is not None:
+        req.add_header("Content-Type", content_type)
+    return open_engine(req, timeout)
 
 
 def _check_correlation_env() -> None:
@@ -768,40 +807,22 @@ def api(run_id: str, method: str, path: str, body: dict | None = None,
         data: bytes | None = None, content_type: str | None = None,
         raw: bool = False, binary: bool = False, timeout: int = 30,
         read=None):
-    meta = host_meta(run_id)
-    if not meta.get("apiUrl"):
-        die(4, f"no API endpoint recorded for run {run_id}")
-    req = _engine_request(meta["apiUrl"] + path, method=method)
-    token_file = control_creds_dir(run_id) / ".api-token"
-    if token_file.exists():
-        req.add_header("Authorization", f"Bearer {token_file.read_text().strip()}")
-    # Task 004 (#62 candidate 1, requirement A): the mutating-only gate.
-    # `.control-token` is provisioned unconditionally by `start`/`resume`
-    # (unlike `.api-token`, which only exists when the operator opted into
-    # `--api-token`), so this is the one place ralphctl needs to change for
-    # every mutating command (abort/pause/resume/retry/shutdown/budget/the
-    # config CRUD) to keep working over the moved surface -- they all share
-    # this one `api()` helper. Read fresh per call, not cached, so a
-    # `resume` that rotates the file mid-process is picked up.
-    if method in MUTATING_METHODS:
-        control_file = control_creds_dir(run_id) / ".control-token"
-        if control_file.exists():
-            req.add_header("X-Ralphd-Control-Token",
-                          control_file.read_text().strip())
-        if (principal := _principal()) is not None:
-            req.add_header(PRINCIPAL_HEADER, principal)
     if data is not None:
-        req.add_header("Content-Type", content_type or "application/octet-stream")
-        req.data = data
+        content_type = content_type or "application/octet-stream"
     elif body is not None:
-        req.add_header("Content-Type", "application/json")
-        req.data = json.dumps(body).encode()
+        data, content_type = json.dumps(body).encode(), "application/json"
+    else:
+        content_type = None
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _open_engine(run_id, path, method=method, data=data,
+                          content_type=content_type, timeout=timeout) as resp:
             resp_data = read(resp) if read else resp.read()
             if binary:
                 return resp_data
             return resp_data.decode() if raw else (json.loads(resp_data) if resp_data else {})
+    except _NoEndpoint as e:
+        print(f"ralphctl: {e}", file=sys.stderr)
+        raise _NoEndpointExit(4) from None
     except urllib.error.HTTPError as e:
         detail = e.read().decode(errors="replace")[:500]
         die(5 if e.code == 409 else 1, f"API {e.code}: {detail}")
@@ -4154,17 +4175,10 @@ def _engine_is_live(run_id: str) -> bool:
     not live. Deliberately does not go through api(): a failed probe here is
     an expected outcome, not a fatal CLI error, and must not print to stderr
     in the middle of a --json event stream."""
-    url = host_meta(run_id).get("apiUrl")
-    if not url:
-        return False
-    req = _engine_request(url + "/status")
-    token_file = control_creds_dir(run_id) / ".api-token"
-    if token_file.exists():
-        req.add_header("Authorization", f"Bearer {token_file.read_text().strip()}")
     try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with _open_engine(run_id, "/status", timeout=5) as resp:
             status = json.loads(resp.read() or b"{}")
-    except (urllib.error.URLError, TimeoutError, ConnectionError, OSError,
+    except (_NoEndpoint, urllib.error.URLError, TimeoutError, ConnectionError, OSError,
             json.JSONDecodeError):
         return False
     return isinstance(status, dict) and status.get("state") in LOADABLE_NONTERMINAL_STATES
@@ -4198,12 +4212,7 @@ def _terminal_event_ends_stream(run_id: str, ev: dict) -> bool:
 
 
 def _follow_events(args, run_id: str, fatal: bool = True):
-    meta = host_meta(run_id)
-    url = meta["apiUrl"] + "/events?since=0"
-    req = _engine_request(url)
-    token_file = control_creds_dir(run_id) / ".api-token"
-    if token_file.exists():
-        req.add_header("Authorization", f"Bearer {token_file.read_text().strip()}")
+    why = None
     connected = False
     post_connect_failures = 0
     # fatal=False callers (the --no-detach post-completion fall-through in
@@ -4229,7 +4238,7 @@ def _follow_events(args, run_id: str, fatal: bool = True):
     short_attempts = 12
     for attempt in range(30):
         try:
-            with urllib.request.urlopen(req, timeout=3600) as resp:
+            with _open_engine(run_id, "/events?since=0", timeout=3600) as resp:
                 connected = True
                 for line in resp:
                     line = line.decode().strip()
@@ -4248,6 +4257,9 @@ def _follow_events(args, run_id: str, fatal: bool = True):
                             and _terminal_event_ends_stream(run_id, ev)):
                         return
             return
+        except _NoEndpoint as e:
+            why = str(e)  # nothing to wait for
+            break
         except (urllib.error.URLError, TimeoutError, ConnectionError,
                 http.client.HTTPException):
             if connected:
@@ -4264,13 +4276,14 @@ def _follow_events(args, run_id: str, fatal: bool = True):
                 time.sleep(1 + attempt * 0.5)
             elif attempt + 1 < short_attempts:
                 time.sleep(0.3)
-            elif (meta.get("container") and run_container_name(run_id)
-                  and _container_liveness(meta["container"]) == CONTAINER_RUNNING):
+            elif (run_container_name(run_id)
+                  and (cid := _run_namespace(run_id).container_id)
+                  and _container_liveness(cid) == CONTAINER_RUNNING):
                 time.sleep(1 + (attempt + 1 - short_attempts) * 0.5)
             else:
                 break
     if fatal:
-        die(4, "could not connect to event stream")
+        die(4, "could not connect to event stream" + (f": {why}" if why else ""))
 
 
 def _read_job_yaml(path: Path) -> dict:
@@ -7125,6 +7138,8 @@ def _tasks_doc(run_id: str) -> tuple[bool, dict]:
         if e.code != 4:
             sys.stderr.write(err.getvalue())
             raise
+        if isinstance(e, _NoEndpointExit):
+            sys.stderr.write(err.getvalue())
     res = read_tasks_doc(run_root(run_id), persist=False)
     # Task 025 (#33): `TasksRead.payload`, the same shaping `GET /tasks` serves
     # -- so the on-disk answer carries the derived `taskFailureKinds` too and
@@ -7364,6 +7379,8 @@ def _logs_text(args, path: str, tail: int) -> tuple[bool, str]:
         if e.code != 4:
             sys.stderr.write(err.getvalue())
             raise
+        if isinstance(e, _NoEndpointExit):
+            sys.stderr.write(err.getvalue())
         return False, _snapshot_raw_text(args.run_id, args.iteration, tail)
 
 
@@ -7388,19 +7405,16 @@ def _api_reachable(run_id: str, timeout: int = 5) -> bool:
     so the real follow should run and report that error itself.
 
     The snapshot ends the command with exit 0, so it is chosen only when
-    nothing listens (no address recorded, connection refused) or the run is
-    over: the slow engine of a run that goes on is followed.
+    nothing listens (connection refused), there is no endpoint to ask (which
+    is said on stderr) or the run is over: the slow engine of a run that goes
+    on is followed.
     """
-    meta = host_meta(run_id)
-    if not meta.get("apiUrl"):
-        return False
-    req = _engine_request(meta["apiUrl"] + "/status")
-    token_file = control_creds_dir(run_id) / ".api-token"
-    if token_file.exists():
-        req.add_header("Authorization", f"Bearer {token_file.read_text().strip()}")
     try:
-        with urllib.request.urlopen(req, timeout=timeout):
+        with _open_engine(run_id, "/status", timeout=timeout):
             return True
+    except _NoEndpoint as e:
+        print(f"ralphctl: {e}", file=sys.stderr)
+        return False
     except urllib.error.HTTPError:
         return True
     except (OSError, http.client.HTTPException) as e:
@@ -7878,19 +7892,12 @@ def _stream_logs(args, path: str, tty: bool, state: dict | None = None,
     touch stdin. Ctrl+C (KeyboardInterrupt) is deliberately NOT caught
     here -- it propagates to `cmd_logs`, which turns it into a clean,
     traceback-free exit at the documented `_SIGINT_EXIT_CODE`."""
-    meta = host_meta(args.run_id)
-    if not meta.get("apiUrl"):
-        die(4, f"no API endpoint recorded for run {args.run_id}")
-    req = _engine_request(meta["apiUrl"] + path)
-    token_file = control_creds_dir(args.run_id) / ".api-token"
-    if token_file.exists():
-        req.add_header("Authorization", f"Bearer {token_file.read_text().strip()}")
     if state is None:
         state = _new_render_state()
     skipped = 0
     watcher: _QuitWatcher | None = None
     try:
-        with urllib.request.urlopen(req, timeout=3600) as resp:
+        with _open_engine(args.run_id, path, timeout=3600) as resp:
             if sys.stdin.isatty():
                 watcher = _QuitWatcher(resp)
                 watcher.start()
@@ -7910,6 +7917,8 @@ def _stream_logs(args, path: str, tty: bool, state: dict | None = None,
             finally:
                 if watcher is not None:
                     watcher.stop()
+    except _NoEndpoint as e:
+        die(4, str(e))
     except _StreamCut:
         if watcher is not None and watcher.quit:
             return  # our own close, see below
@@ -8705,6 +8714,21 @@ def _steer_preview(body: object, width: int = _STEER_PREVIEW_WIDTH) -> str:
     return text[:width - 1] + "\u2026"
 
 
+def _steering_answer(run_id: str):
+    """`GET /steering` of the run's engine for `steer --list`, or None when
+    there is no answer to show. A run without an endpoint says so."""
+    err = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(err):
+            return api(run_id, "GET", "/steering", timeout=5)
+    except SystemExit as e:
+        if isinstance(e, _NoEndpointExit):
+            sys.stderr.write(err.getvalue())
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def cmd_steer_list(args) -> None:
     """`ralphctl steer <run> --list` (task 018, #17): what has been steered.
 
@@ -8726,7 +8750,9 @@ def cmd_steer_list(args) -> None:
     """
     _require_run(args.run_id)
     # F.5 compares the run id in `status` and the hub's reads only.
-    live, entries = ui_server.steering_list(registry(), args.run_id, check_run=False)
+    live, entries = ui_server.steering_list(
+        registry(), args.run_id, check_run=False,
+        ask=functools.partial(_steering_answer, args.run_id))
     if not live:
         print(_STEER_SNAPSHOT_NOTICE, file=sys.stderr)
     if args.json:

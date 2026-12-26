@@ -8085,8 +8085,22 @@ inside the job image.
 Everything `ralphctl` knows lives in two places: the **registry** on disk
 (`~/.ralphd`, or `$RALPHD_REGISTRY`), holding `runs/<run-id>/`,
 `configs/<run-id>/` and `control/<run-id>/`; and the **run's container API**, at
-the `apiUrl` recorded in `runs/<run-id>/host.json`, authenticated with
-`control/<run-id>/.api-token` when one exists. Commands that report history read
+the address of the host's endpoint record `configs/<run-id>/endpoint.json`
+(§3.2), authenticated with
+`control/<run-id>/.api-token` when one exists. `ralphctl` does not take the
+address from the `apiUrl` of `runs/<run-id>/host.json`, and it follows no
+redirect: a `3xx` answer is an error answer. The user's proxy settings apply.
+Without a usable record (**missing**, **invalid** or **stale**, §3.2) no request
+is made and no token is read: a command that changes the run exits `4` with the
+reason and `ralphctl repair <run-id> --record-address`; a command that reads and
+has an on-disk fallback (`status`, `tasks`, `logs`, `steer --list`) uses it and
+gives the reason in one line on stderr; a command that reads and has none exits
+`4` with the same message; `logs -f` and `watch` do what they do when nothing
+answers, and give the reason; `stop` and `rm --force` keep their checks, send
+neither the abort nor the shutdown request and remove the container; an
+amendment is recorded on disk as ever and only the call is left out.
+`_follow_events` asks docker about the container of `namespace.json`.
+Commands that report history read
 the run dir; commands that change a live job's behaviour call the API; several do both in that order of
 preference — ask the engine, fall back to disk when the container is gone
 (§10.3, §10.5).
@@ -8540,8 +8554,9 @@ ralphctl: on-disk snapshot: the run's API is not reachable, showing the transcri
 stderr, not stdout, so `--raw` keeps its byte-for-byte wire contract and a pipe
 into `jq` or `tee` behaves identically for a live and a dead run. A `--follow`
 is narrower: it prints that snapshot and returns cleanly with `… (nothing to follow)` appended
-only when nothing listens at the run's API (connection refused, or no API
-address recorded) or the run is over (its `status.json` has a terminal state):
+only when nothing listens at the run's API (connection refused), the run has no
+usable endpoint record (§3.2) or the run is over (its `status.json` has a
+terminal state):
 a `GET /status` that times out while the run is not over does not end the
 follow, which goes on to follow the run. A followed stream that the engine ends
 exits `0`. One that is cut while the run is not over exits `4` with one line on
@@ -9121,7 +9136,7 @@ These are `ralphctl`'s; the engine's own are in §3.2, the engine's exit codes.
 | `1` | generic error | `docker run` failed; malformed `status.json`; a `doctor`/`repair` run that found issues; `--no-detach` finishing with neither the API nor a readable `status.json` in the run dir reporting a verdict; a declined `rm` confirmation; an `iteration <n>` or `docs <name>` that was never written |
 | `2` | usage error | argparse rejection; missing `--prd`; a run id that already exists; a `--workspace`/`--creds`/`--skills` path that is not a directory; an unnamed second `--workspace`; a malformed `--iterations`/`budget` spec; an invalid `--set-state` value or `--env KEY=VAL`; `repair --record-address` with either of those, on a container that is not running, without a single usable address in docker's answer, or with a write that failed; an invalid `prompts set` phase; a `creds add` file that is neither `.env` nor `.vars`, or a `--kind` that contradicts it; a `skills add` dir with no `SKILL.md`; an unknown `config` key or invalid value; an unknown `docs` name; `steer --list` combined with a message to send; two of `--image`/`--base-image`/`--dockerfile` set at one level; a `--dockerfile` path that is not a file with a `FROM` |
 | `3` | run or profile not found | no such run dir; an unknown `--template`; an unknown LLM profile name |
-| `4` | container or API unreachable | `API unreachable: …`; no `apiUrl` recorded; `could not connect to event stream`; a followed log stream cut while the run is not over |
+| `4` | container or API unreachable | `API unreachable: …`; no usable endpoint record (`no API endpoint for run …`); `could not connect to event stream`; a followed log stream cut while the run is not over |
 | `5` | operation invalid in the current job state | HTTP `409` from the engine; `resume`/`repair` against a running container (`repair --record-address` needs one, and exits `5` while another launch holds the launch lock); `stop` on a live job without `--force`; `rm` while the container exists; `rm --force` on a run whose recorded state is not terminal, whose container is running or unknown, or whose `status.json` is unreadable; `budget` below `iterationsUsed`; `steer` on a finished job; `retry` on a run that is not waiting; `undefer` on a finished job or a task that is not deferred |
 | `130` | a follow was interrupted with Ctrl+C | `logs -f`, `logsf` |
 

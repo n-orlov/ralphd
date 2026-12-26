@@ -64,6 +64,7 @@ import socket
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -1327,7 +1328,8 @@ def prd_text(reg: Path, run_id: str) -> tuple[bool, str]:
 
 
 def steering_list(reg: Path, run_id: str, *, bodies: bool = True,
-                  check_run: bool = True) -> tuple[bool, list[dict]]:
+                  check_run: bool = True,
+                  ask: Callable[[], object] | None = None) -> tuple[bool, list[dict]]:
     """A run's steering messages for the hub (task 016, #17).
 
     The shape the log tail (tasks 038/039) and the PRD dialog (task 056)
@@ -1347,7 +1349,9 @@ def steering_list(reg: Path, run_id: str, *, bodies: bool = True,
     body of a file the live answer already named.
 
     Returns `(live, entries)`; `entries` is `[]` for a run nobody ever
-    steered (the caller pairs that with `NO_STEERING`).
+    steered (the caller pairs that with `NO_STEERING`). `ask`, when given,
+    makes the request in the hub's place and returns the engine's answer, or
+    None when there is none (`ralphctl`'s own road to an engine).
 
     Task 017 (#17): every entry also carries `tsLocal`, its arrival time
     rendered by the ONE shared absolute-timestamp formatter
@@ -1356,7 +1360,11 @@ def steering_list(reg: Path, run_id: str, *, bodies: bool = True,
     """
     run_dir = reg / "runs" / run_id
     disk = {e["file"]: e for e in steering_entries(run_dir, bodies=bodies)}
-    ok, _, resp = _proxy_json(reg, run_id, "GET", "/steering")
+    if ask is None:
+        ok, _, resp = _proxy_json(reg, run_id, "GET", "/steering")
+    else:
+        resp = ask()
+        ok = resp is not None
     if ok and check_run and _other_run_on_port(reg, run_id):
         ok = False
     if not (ok and isinstance(resp, list)):

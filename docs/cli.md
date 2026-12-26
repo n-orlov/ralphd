@@ -93,6 +93,33 @@ anything new:
   records (a replacement, `--waive`, `--status`, `--wave`, `--reopen`) has a
   `principal:` header line, which `--repoint` keeps.
 
+## Reaching a run's engine
+
+`ralphctl` takes the address of a run's engine from the run's
+[endpoint record](#the-endpoint-record), which the host writes and the job
+cannot. It does not use the `apiUrl` of the run's `host.json`, which is there
+for people and for older tools. It follows no redirect: a `3xx` answer is an
+error answer. Your proxy settings apply as usual.
+
+A run can be without a usable record. The reason is **missing** (there is none:
+a run from before the record that was not resumed since, or a launch that could
+not write it), **invalid** (the record or the run's `namespace.json` cannot be
+used) or **stale** (`namespace.json` does not name the record's container, as
+after a `resume` by an older `ralphctl`). Then no request is made and no token is
+read, and each command does what its kind does:
+
+| command | without a usable endpoint record |
+|---|---|
+| changes the run (`abort`, `pause`, `budget`, `steer`, `answer`, ...) | exits `4`. The message gives the reason and `ralphctl repair <run-id> --record-address` |
+| reads and can fall back to the run's files (`status`, `tasks`, `logs`, `steer --list`) | shows what the files say, and gives the reason in one line on stderr |
+| reads and cannot (`skills ls`, `creds ls`, `prompts ls`, ...) | exits `4` with the same message |
+| follows (`logs -f`, `watch`) | as when nothing answers, with the reason: `logs -f` prints the [on-disk snapshot](#ralphctl-logs-run-id--nf--ralphctl-logsf-run-id) and `watch` exits `4` |
+| `stop`, `rm --force` | keep their checks, send neither the abort nor the shutdown request, and remove the container |
+| records on disk and then tells the engine (`amend`) | records the ruling as ever; only the call is left out |
+
+[`ralphctl repair <run-id> --record-address`](#record-address) writes the record
+of a running job.
+
 ## Installations and the label prefix
 
 Two settings make an installation:
@@ -1623,7 +1650,8 @@ ralphctl: on-disk snapshot: the run's API is not reachable, showing the transcri
 - `-f`/`--follow` (and `logsf`) print that snapshot and return cleanly with
   `… (nothing to follow)` appended to the notice, instead of dying on
   connection-refused. They do so only when nothing listens at the run's API
-  (connection refused, or no API address recorded) or the run is over (its
+  (connection refused), the run has no
+  [usable endpoint record](#reaching-a-runs-engine) or the run is over (its
   `status.json` has a terminal state). An API that is only slow to answer
   `GET /status`, or that fails it in another way, while the run is not over is
   followed, so a follow never exits `0` with a snapshot of a run that goes on
@@ -2773,7 +2801,7 @@ status to check against, so it asks the live engine
 (`GET /tasks/<id>/status-ruling`, read-only): the engine reads its own record,
 applies the same legality check, and an illegal ruling exits `2` with the
 engine's reason and no ruling file, exactly as when the host reads the record.
-If the engine cannot supply that decision (no API recorded, unreachable, an
+If the engine cannot supply that decision (no usable endpoint record, unreachable, an
 older engine without the route, an engine that cannot read its own record
 current and answers `503`, or an answer not marked `authoritative`) `amend` fails with a
 non-zero exit (`4` unreachable) and records **nothing**. A task the record holds

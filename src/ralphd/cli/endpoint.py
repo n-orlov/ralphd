@@ -2,7 +2,8 @@
 
 `endpoint.json` lives in the run's config directory, which only the host writes.
 `write_endpoint` is its writer and `run_endpoint` its one reader, for the CLI,
-the hub and the callbacks alike. Neither needs a docker client."""
+the hub and the callbacks alike. Neither needs a docker client. `open_engine`
+sends a request to the address a record gives."""
 
 from __future__ import annotations
 
@@ -11,6 +12,7 @@ import json
 import os
 import re
 import stat
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -44,6 +46,22 @@ class Endpoint:
     def url(self) -> str:
         host = f"[{self.bind}]" if ":" in self.bind else self.bind
         return f"http://{host}:{self.port}"
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Leaves a 3xx answer as it is, so that it reaches the caller as an
+    `HTTPError`; its `Location` is not looked at."""
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        return None
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+def open_engine(request: urllib.request.Request, timeout: float):
+    """`urlopen` for a request to a run's engine: no redirect is followed. The
+    user's proxy settings apply as they do to `urlopen`."""
+    return urllib.request.build_opener(_NoRedirect).open(request, timeout=timeout)
 
 
 def is_full_id(container: object) -> bool:
