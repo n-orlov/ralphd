@@ -228,6 +228,11 @@ GUARDS: dict[str, tuple[Witness, ...]] = {
             "listener", "offloopback_needs_node_key", "wildcard_and_proxy", REFUSAL
         )._replace(codes=("worker_listener_needs_keys",)),
     ),
+    "no_plaintext_off_loopback": (
+        _row(
+            "dial", "no_plaintext_off_loopback", "every_way_off_loopback", REFUSAL
+        )._replace(codes=("plaintext_off_loopback",)),
+    ),
     "private_directories": tuple(
         _row("closed", "private_directories", variant, REFUSAL)._replace(codes=("directory_not_private",))
         for variant in (

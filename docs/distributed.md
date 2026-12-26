@@ -111,10 +111,18 @@ The adapter `ralphd.dist.protocol.transport` is the only module that names the `
 the wire. A worker dials one outbound `ws://` or `wss://` websocket (any other URL is refused as
 `bad_url`) and every frame is a JSON text frame. Compression is off on both sides, so the extension is
 never offered or accepted. The library's keepalive pings and close timeouts are off: liveness is the
-application heartbeat, and a transport that must end is aborted without a close handshake. Environment
-proxies are not consulted. A binary frame aborts the transport and is refused as `binary_frame`. The
+application heartbeat, and a transport that must end is aborted without a close handshake. A binary frame aborts the transport and is refused as `binary_frame`. The
 controller receives frames of at most 1 MiB, and a longer one ends the link; a worker receives frames of
 any size, since an assignment carries its payload whole.
+
+A worker sends nothing in clear off loopback ([`no_plaintext_off_loopback`]). A `ws://` URL is dialled
+only if its host is a loopback address literal (inside `127.0.0.0/8`, or `::1`) or the name `localhost`;
+any other host, one that resolves to loopback too, is refused before a connection is made, as
+`plaintext_off_loopback`. The address the connection was made to must be a loopback one as well, so a
+`localhost` that leads elsewhere gets a connection that is ended before its first byte. This holds for
+the first dial and for every one after it. No redirect is followed: an answer 301, 302, 307, 308 or any
+other that names another place is a failed dial, and nothing connects to that place. Proxies set in the
+environment are ignored.
 
 A `wss://` link always verifies the certificate chain and the hostname. With the worker's `ca_file` set,
 the certificates in that file are the only ones trusted; without it the system store is used. No setting
@@ -2036,6 +2044,7 @@ The guards of the authenticated controller are an inventory of their own beside 
 | Guard of the authenticated controller | Refusals |
 |---|---|
 | [`offloopback_needs_node_key`] | `worker_listener_needs_keys` |
+| [`no_plaintext_off_loopback`] | `plaintext_off_loopback` |
 | [`private_directories`] | `directory_not_private` |
 | [`node_names_are_bounded`] | `bad_request` |
 | [`no_wider_delegation`] | `not_allowed` |
@@ -2172,6 +2181,7 @@ protocol error ("Versioning and reserved types"); a numbered frame disposed `ref
 | a binary message; the transport is aborted | `binary_frame` |
 | a worker's `controller_url` that is not `ws://` or `wss://` | `bad_url` |
 | a TLS context for `ws://`, or one that does not verify chain and hostname | `unverified_tls` |
+| a worker's `ws://` dial of a host that is neither a loopback literal nor `localhost`, or one connected off loopback | `plaintext_off_loopback` |
 
 ### Hello refusals
 

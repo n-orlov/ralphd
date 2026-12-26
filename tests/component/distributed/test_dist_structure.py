@@ -546,6 +546,7 @@ CALLS: dict[str, str] = {
     "controller.first_admin._commit.record": "controller.tokens.row_of controller.audit.acceptance_rows",
     "controller.start.check_actions": "controller.policy.unlisted !unlisted_route_refused",
     "controller.start.check_worker_listener": "!offloopback_needs_node_key",
+    "protocol.transport.dial": "!no_plaintext_off_loopback",
     "controller.start.check_directories": "protocol.private.problem",
     "protocol.private.problem": "!private_directories",
     "protocol.names.too_long": "!node_names_are_bounded",
@@ -748,7 +749,9 @@ CALLS: dict[str, str] = {
     " &worker.launcher_client.LauncherClient.bind worker.commands.Commands.reissue worker.ingest.Ingestor.run"
     " worker.launch.Launches.run",
     "worker.start.serve_forever.session": "worker.session.Session",
-    "worker.link.stay_linked": "worker.scan.greet .session SocketLink.serve &worker.session.Session.handle",
+    "worker.link.stay_linked": "worker.scan.greet &stay_linked.dial .session SocketLink.serve &worker.session.Session.handle",
+    "worker.link.stay_linked.dial": "SocketLink.open",
+    "worker.link.SocketLink.open": "protocol.transport.dial",
     "worker.link.SocketLink.serve": ".handle",
     "worker.scan.greet": "Scanner.hello",
     "worker.scan.Scanner.hello": "Scanner._scan",
@@ -902,8 +905,8 @@ ENTRIES: dict[str, str] = {
         "codec_before_compare command_admission completion_built_from_evidence durable_negative_answer epoch_check "
         "event_ack_recovery evidence_logged_before_send failed_scan_header_only final_mark_equals_source "
         "finished_record_answer ingest_within_mark link_order log_every_foreign_lock mark_required "
-        "never_started_tuple no_start_without_frame node_names_are_bounded orphan_command_entries payload_digest_check "
-        "private_directories "
+        "never_started_tuple no_plaintext_off_loopback no_start_without_frame node_names_are_bounded "
+        "orphan_command_entries payload_digest_check private_directories "
         "prefix_verified_before_send record_equality reissue_every_start run_root_binding scan_until_stable "
         "unfinished_is_final welcome_binding welcome_catalogue_check worker_locked worker_refuses_live_predecessor",
     # a dial

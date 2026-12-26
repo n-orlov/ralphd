@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ralphd.dist.protocol import codec
+from ralphd.dist.protocol.loopback import is_loopback
 
 # the keys every configuration holds
 CONFIG_FIELDS: dict[str, codec.Field] = {
@@ -100,18 +101,9 @@ OPTIONAL: dict[str, Optional] = {
     **{name: Optional(codec.POS, default) for name, default in LIMITS.items()},
 }
 
-_LOOPBACK_V4 = ipaddress.ip_network("127.0.0.0/8")
-_LOOPBACK_V6 = ipaddress.ip_address("::1")
-
 
 class BadConfig(Exception):
     """The configuration cannot be used."""
-
-
-def is_loopback(literal: str) -> bool:
-    """Inside ``127.0.0.0/8`` or ``::1``, decided from the literal alone."""
-    address = ipaddress.ip_address(literal)
-    return address in _LOOPBACK_V4 if address.version == 4 else address == _LOOPBACK_V6
 
 
 def _key_of_a_refused_value(data: bytes) -> str:

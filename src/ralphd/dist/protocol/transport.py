@@ -7,7 +7,8 @@ and `recv_text`. `websockets`' own keepalive pings and close timeouts are off (`
 deadline and a missed one aborts the transport, so nothing here may wait on a close handshake.
 `Deadline` is that deadline, and the handshake timeout's, on the composition's clock.
 Environment proxies are not consulted. `wss://` is always dialled with a context that verifies
-certificate and hostname (`tls_context`).
+certificate and hostname (`tls_context`). A `ws://` dial sends nothing off loopback, and no redirect
+is followed (Decision 8, `_Dial`).
 A binary frame is refused: the transport is aborted and `TransportRefusal("binary_frame")` raised.
 """
 
@@ -23,7 +24,10 @@ from websockets.asyncio.client import ClientConnection, connect
 from websockets.asyncio.server import Server, ServerConnection, serve
 from websockets.exceptions import ConnectionClosed, WebSocketException
 
+from ralphd.dist.protocol import seam
 from ralphd.dist.protocol.clock import Clock, Timer
+from ralphd.dist.protocol.loopback import NAME as LOOPBACK_NAME
+from ralphd.dist.protocol.loopback import is_loopback_literal
 
 SCHEMES: tuple[str, ...] = ("ws", "wss")
 # the bound on a frame the controller receives; one above it ends the link. A worker bounds none: an
@@ -43,7 +47,7 @@ HEARTBEAT_TIMEOUT = "heartbeat_timeout"
 LINK_ERRORS: tuple[type[Exception], ...] = (OSError, EOFError, WebSocketException)
 
 # why the adapter refuses a URL, a TLS context or a message
-REFUSAL_REASONS: tuple[str, ...] = ("binary_frame", "bad_url", "unverified_tls")
+REFUSAL_REASONS: tuple[str, ...] = ("binary_frame", "bad_url", "unverified_tls", "plaintext_off_loopback")
 
 
 class TransportRefusal(Exception):
@@ -119,13 +123,39 @@ def check_context(url: str, context: _ssl.SSLContext | None) -> _ssl.SSLContext 
     return context
 
 
+class _Dial(connect):
+    """The library's client, less what Decision 8 forbids it. It follows no redirect. With
+    `loopback_only` it dials `localhost` or a loopback literal alone, and ends a connection made to
+    any other address before the first byte."""
+
+    def __init__(self, uri: str, *, loopback_only: bool, **kwargs: Any) -> None:
+        self.loopback_only = loopback_only
+        super().__init__(uri, **kwargs)
+
+    async def open_tcp_connection(self) -> ClientConnection:
+        host = self.ws_uri.host
+        if self.loopback_only and not (host == LOOPBACK_NAME or is_loopback_literal(host)):
+            raise TransportRefusal("plaintext_off_loopback", f"a ws:// URL for {host}")
+        connection = await super().open_tcp_connection()  # connected, and nothing written yet
+        if self.loopback_only:
+            peer = connection.transport.get_extra_info("peername")
+            if peer is None or not is_loopback_literal(peer[0]):
+                abort(connection)
+                raise TransportRefusal("plaintext_off_loopback", f"{host} is not connected on loopback")
+        return connection
+
+    def process_redirect(self, exc: Exception) -> Exception:
+        return exc  # the answer that names another place is a failed dial
+
+
 def dial(
     url: str,
     *,
     ssl: _ssl.SSLContext | None = None,
     open_timeout: float | None = None,
 ) -> connect:
-    """One outbound websocket to `url`, to be awaited or used as `async with`.
+    """One outbound websocket to `url`, to be awaited or used as `async with`. A `ws://` URL off
+    loopback raises `TransportRefusal("plaintext_off_loopback")` there, having sent nothing.
 
     Compression, keepalive, close timeout and environment proxies are all off. `open_timeout` bounds
     TCP, TLS and the upgrade on the loop's clock; a caller with a handshake timeout of its own passes
@@ -136,8 +166,10 @@ def dial(
     context = check_context(url, ssl)
     if context is not None:
         kwargs["ssl"] = context
-    return connect(
+    plaintext = urlsplit(url).scheme == "ws"
+    return _Dial(
         url,
+        loopback_only=plaintext and seam.enabled("no_plaintext_off_loopback"),
         compression=None,
         ping_interval=None,
         ping_timeout=None,
