@@ -93,7 +93,7 @@ class Installed:
 
 @pytest.fixture
 def installed(tmp_path):
-    (tmp_path / "worker").mkdir()  # beside the launcher tests' run root
+    (tmp_path / "worker").mkdir(mode=0o700)  # beside the launcher tests' run root
     return Installed(tmp_path / "worker")
 
 
@@ -180,7 +180,8 @@ def test_a_fresh_init_marks_both_directories(installed) -> None:
 
 
 def test_init_over_a_run_root_a_launcher_has_records_in_leaves_its_mark_to_the_launcher(tmp_path) -> None:
-    (tmp_path / "runs" / ".launcher").mkdir(parents=True)
+    (tmp_path / "runs").mkdir(mode=0o700)
+    (tmp_path / "runs" / ".launcher").mkdir()
 
     installed = Installed(tmp_path)
 

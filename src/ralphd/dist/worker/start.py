@@ -8,6 +8,11 @@ The configuration is one JSON object: ``node`` (the node name), ``controller_url
 seconds) and, optionally, ``ca_file``. A ``wss://`` controller is verified, certificate and hostname,
 against ``ca_file`` alone when it is set and else against the system store; no key turns that off.
 
+The state directory, the run root and the directory of the launcher's socket are this user's alone:
+both forms refuse one that is open to group or others, or another user's, before they open anything
+(``ralphd.dist.protocol.private``). ``--init`` creates what it creates closed. ``node`` is bounded
+(``ralphd.dist.protocol.names``), and so is the identity.
+
 An installation is one random identity held twice: in the state directory and in the run-root marker.
 ``--init`` creates both, and is the only path that ever does. An ordinary start only reads them, and
 refuses before it has created or sent anything.
@@ -45,7 +50,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from ralphd.dist.lock import try_lock_directory
-from ralphd.dist.protocol import codec, engine_records, seam, transport, upgrade
+from ralphd.dist.protocol import codec, engine_records, names, private, seam, transport, upgrade
 from ralphd.dist.protocol.clock import SystemClock
 from ralphd.dist.protocol.durable import (
     REAL,
@@ -80,7 +85,9 @@ MISSING = "installation_missing"
 MISMATCH = "installation_mismatch"
 INCONSISTENT = "installation_inconsistent"
 LOCKED = "worker_locked"
-REFUSAL_REASONS: tuple[str, ...] = (ALREADY_INITIALISED, MISSING, MISMATCH, INCONSISTENT, LOCKED, upgrade.UNDRAINED)
+REFUSAL_REASONS: tuple[str, ...] = (
+    ALREADY_INITIALISED, MISSING, MISMATCH, INCONSISTENT, LOCKED, upgrade.UNDRAINED, private.NOT_PRIVATE,
+)
 
 IDENTITY_FILE = "installation.json"
 IDENTITY_FIELDS = engine_records.RUN_ROOT_MARKER_FIELDS  # the marker is the identity, written twice
@@ -138,6 +145,8 @@ def load_config(path: str) -> dict[str, Any]:
         raise BadConfig(str(exc)) from None
     if not config["node"]:
         raise BadConfig("node is a non-empty string")
+    if names.too_long(config["node"]):
+        raise BadConfig(f"node is {names.BOUND}")
     for name in _PATHS:
         if not os.path.isabs(config[name]) or "\0" in config[name]:
             raise BadConfig(f"{name} is an absolute path")
@@ -180,6 +189,12 @@ def init_installation(state_dir: str, run_root: str, *, fs: Filesystem = REAL) -
     if _exists(state_dir) or _exists(marker):
         raise StartRefused(ALREADY_INITIALISED, "the state directory or the run-root marker exists")
     identity = uuid.uuid4().hex
+    with private.creating_closed():
+        _create_installation(state_dir, marker, identity, fs)
+    return identity
+
+
+def _create_installation(state_dir: str, marker: str, identity: str, fs: Filesystem) -> None:
     record = codec.canonical_dumps({"identity": identity})
     parent, root = os.path.dirname(state_dir), os.path.dirname(marker)
     fs.make_dir(parent)
@@ -210,7 +225,6 @@ def init_installation(state_dir: str, run_root: str, *, fs: Filesystem = REAL) -
     upgrade.write_mark(os.path.join(state_dir, upgrade.STATE_MARK), fs)
     if not _exists(os.path.join(root, ".launcher")):
         upgrade.write_mark(os.path.join(root, upgrade.RUN_ROOT_MARK), fs)
-    return identity
 
 
 def _identity(path: str, fs: Filesystem) -> str:
@@ -220,6 +234,8 @@ def _identity(path: str, fs: Filesystem) -> str:
         raise StartRefused(MISSING, f"no identity can be read: {exc}") from None
     if record is None or not record["identity"]:
         raise StartRefused(MISSING, f"no identity at {path}")
+    if names.too_long(record["identity"]):
+        raise StartRefused(MISSING, f"the identity at {path} is not {names.BOUND}")
     return record["identity"]
 
 
@@ -255,6 +271,14 @@ def check_installation(state_dir: str, run_root: str, *, fs: Filesystem = REAL) 
     if found:
         raise StartRefused(INCONSISTENT, f"no catalogue is bound, yet there are entries in {', '.join(found)}")
     return Installation(identity, None, None if binding is None else binding["generation"])
+
+
+def check_directories(config: dict[str, Any]) -> None:
+    """Refuse a state directory, run root or directory of the launcher's socket not this user's alone."""
+    socket_dir = os.path.dirname(config["launcher_socket"])
+    why = private.problem((config["state_dir"], config["run_root"], socket_dir))
+    if why is not None:
+        raise StartRefused(private.NOT_PRIVATE, why)
 
 
 @contextlib.contextmanager
@@ -416,6 +440,7 @@ def main(argv: list[str], *, serve: Serve = serve_forever) -> int:
         print(f"worker: bad config: {exc}", file=sys.stderr)
         return EXIT_BAD_CONFIG
     try:
+        check_directories(config)  # before anything is opened or created
         if init:
             print(init_installation(config["state_dir"], config["run_root"]), flush=True)
         else:

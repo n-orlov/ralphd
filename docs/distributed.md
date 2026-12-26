@@ -158,7 +158,8 @@ lost reply leaves it done or not done, never part done: ask `nodes` or `jobs` to
 
 `register` commits a node name's installation identity. A name that has one is refused
 `node_registered`, and an identity another name holds is `identity_registered`: one name per identity,
-and a registration is never replaced.
+and a registration is never replaced. A `node` or `identity` over the bound of
+[names](#closed-directories-and-bounded-names) is `bad_request`, and so is such a `node` of a `submit`.
 
 `submit` commits a job and queues it, for any node or for the named one; a node that is not connected, or
 not yet registered, leaves it queued. The run id is one directory name under a run root (else `bad_run`).
@@ -293,6 +294,32 @@ refused, the message naming the key:
 - a proxy option with `none` on the same listener (`auth` for the API's, `node_auth` for the worker's),
   since a proxy would make a loopback listener public;
 - a listener off loopback without its certificate and key, unless its proxy option is set.
+
+#### Closed directories and bounded names
+
+The directories a service keeps its data and its sockets in are its own user's and closed to group and
+others [`private_directories`]:
+
+| Process | Directories |
+|---|---|
+| controller | the one of `catalogue`, the one of `admin_socket` |
+| worker | `state_dir` itself, `run_root` itself, the one of `launcher_socket` |
+| launcher | the one of `socket`, `run_root` itself |
+
+A start that finds one of them open to group or others (any of the mode bits `077`), or owned by another
+user, is refused `directory_not_private`, naming it, before it opens anything: no lock file, catalogue,
+listener or socket. `--init` of the controller and of the worker checks the same directories first. A
+directory that is not there is left to whatever needs it, which refuses or creates it: the worker's
+`--init` creates the state directory, the run root and every missing parent of either mode `0700`
+whatever the umask, and so does a launcher that has to make its run root. The files the controller's
+`--init` creates, and the admin and launcher sockets, are mode `0600`. To close a directory:
+`chmod 700 <directory>`.
+
+A node name and an installation identity are at most 255 bytes each as UTF-8
+[`node_names_are_bounded`]; a1 bounds neither. A longer one is refused wherever one is taken: a `node` in
+the worker's configuration exits 2 (at `--init` too), `register` and the `node` of a `submit` are `400`
+`bad_request`, and a worker whose recorded identity is longer is refused `installation_missing`. The
+bound is one check (`ralphd.dist.protocol.names`), for whatever else comes to take a name.
 
 An ordinary start of this build takes `auth` `none` and `node_auth` `none` alone: it has no token and no
 node key to check. A configuration that sets another mode, or leaves either key out, is refused with
@@ -800,7 +827,7 @@ loaded at an ordinary start, exits 2. A refusal prints `worker: <reason>: <detai
 
 `--init` is the only path that creates an installation. If the state directory or the marker exists it
 is refused `already_initialised` and creates nothing. Otherwise it creates the state directory, mode
-`0700`, then the identity file and the marker, mode `0600`, each exclusively and synced with the
+`0700` (and every directory it has to make, the run root among them), then the identity file and the marker, mode `0600`, each exclusively and synced with the
 directory that names it, making the run root when it is absent, and prints the identity. A creation cut
 short leaves what it wrote: a start refuses it `installation_missing` and `--init`
 `already_initialised`. It also makes the format marks of the two directories
@@ -863,6 +890,11 @@ beside a settled run and are no reason to refuse. The refusal is `upgrade_needs_
 it exits 1, names each cause (`assignment <id> of run <run> is <state>`) and says to start the old version
 again, let each run finish or abort it, then upgrade, and that a held run can never be drained. A refused
 start changes nothing in the directory, so the old version starts again over the same files.
+
+The upgrade's steps are: drain; stop the workers, launchers and controller; close the directories of the
+catalogue and the sockets, the state directories and the run roots to others
+([closed directories](#closed-directories-and-bounded-names)); upgrade all; start. An a1 `--init` made the
+state directory `0700` but the run root with whatever the umask gave.
 
 A directory that passes the check is marked at once. From then on every start over it, over live engines
 too, follows the ordinary rules of this page and does not repeat the check. An a1 directory with
@@ -1745,6 +1777,8 @@ The guards of the authenticated controller are an inventory of their own beside 
 | Guard of the authenticated controller | Refusals |
 |---|---|
 | [`offloopback_needs_node_key`] | `worker_listener_needs_keys` |
+| [`private_directories`] | `directory_not_private` |
+| [`node_names_are_bounded`] | `bad_request` |
 
 A structural test reads the package's source and holds two things of it: each required entry point
 (a worker's connection, an admin request, the launcher's and the worker's own work) comes to its
@@ -1804,6 +1838,7 @@ controller's lock file, and opens no listener or socket.
 | 8 | journal mode not WAL, or a schema older than the oldest migration | `catalogue_unsupported` |
 | 9 | a relative, symlinked, hard-linked or non-`realpath` path | `catalogue_path_unsupported` |
 | 10 | the controller lock is held | `controller_locked` |
+| none | the directory of the catalogue or of the admin socket is open to group or others, or another user's | `directory_not_private` |
 
 The worker listener's refusal is judged before all of these, and creates not even the lock file:
 
@@ -1825,6 +1860,7 @@ Nothing is created or sent.
 | 39 | `register` of a name that has an identity | `node_registered` |
 | 39 | `register` of an identity another name holds | `identity_registered` |
 | none | a second worker start on one state directory | `worker_locked` |
+| none | worker start or `--init` with its state directory, run root or launcher socket's directory open to group or others, or another user's | `directory_not_private` |
 
 ### Launcher refusals
 
@@ -1833,6 +1869,7 @@ A refused start serves nothing. A refused request changes no state.
 | Situation | Refusal |
 |---|---|
 | a second launcher of one run root | `launcher_locked` |
+| a start with the socket's directory or the run root open to group or others, or another user's | `directory_not_private` |
 | a start over an unmarked run root that is not drained | `upgrade_needs_drain` |
 | a start over a launcher generation record that cannot be read | `generation_unreadable` |
 | a request that is not one of the launcher's wire | `bad_request` |

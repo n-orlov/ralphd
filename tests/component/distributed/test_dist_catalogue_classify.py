@@ -44,7 +44,7 @@ def _snapshot(path: Path) -> dict[str, object]:
 @pytest.fixture
 def work(tmp_path):
     root = tmp_path / "cat"
-    root.mkdir()
+    root.mkdir(mode=0o700)
     return root
 
 
@@ -89,7 +89,7 @@ def _with_live_wal(directory: Path, opened, statement: str) -> Path:
     conn.execute(statement)
     assert Path(f"{path}-wal").stat().st_size > 0
     live = directory.parent / f"live-{directory.name}"
-    live.mkdir()
+    live.mkdir(mode=0o700)
     for suffix in ("", "-wal", "-shm"):
         shutil.copy2(f"{path}{suffix}", live / f"catalogue.db{suffix}")
     assert (live / "catalogue.db-shm").is_file()
@@ -316,7 +316,7 @@ def _hard_linked(work, opened):
 
 def _symlinked_directory(work, opened):
     real_dir = work / "real"
-    real_dir.mkdir()
+    real_dir.mkdir(mode=0o700)
     _catalogue(real_dir)
     alias = work / "alias"
     alias.symlink_to(real_dir, target_is_directory=True)
@@ -325,7 +325,7 @@ def _symlinked_directory(work, opened):
 
 def _dotdot_component(work, opened):
     sub = work / "sub"
-    sub.mkdir()
+    sub.mkdir(mode=0o700)
     _catalogue(work)
     return Path(f"{sub}/../catalogue.db")
 
@@ -337,7 +337,7 @@ def _doubled_separator_before_the_name(work, opened):
 
 def _doubled_separator_inside_the_directory(work, opened):
     sub = work / "sub"
-    sub.mkdir()
+    sub.mkdir(mode=0o700)
     _catalogue(sub)
     return f"{work}//sub/catalogue.db"
 

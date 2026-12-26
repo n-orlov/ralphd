@@ -7,6 +7,8 @@ The configuration is one JSON object (``ralphd.dist.controller.config``).
 An ordinary start refuses, before it opens anything, a worker listener outside loopback
 (``127.0.0.0/8``, ``::1``) or one declared behind a TLS proxy: nothing authenticates a worker yet. It
 also refuses ``auth`` and ``node_auth`` other than ``none``, since it checks no token and no node key.
+Both it and ``--init`` refuse a directory of the catalogue or of the admin socket that is not the
+service's user's alone (``ralphd.dist.protocol.private``).
 
 Both forms first take the controller lock, a ``flock`` on ``<catalogue>.lock`` that the process keeps
 for its life. ``--init`` then creates the catalogue, and is the only path that ever does. An ordinary
@@ -38,7 +40,7 @@ from ralphd.dist.controller.config import (
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Ledger
 from ralphd.dist.lock import RunLock, try_lock_file
-from ralphd.dist.protocol import seam, transport
+from ralphd.dist.protocol import private, seam, transport
 from ralphd.dist.protocol.clock import SystemClock
 from ralphd.dist.protocol.durable import REAL
 from ralphd.dist.store import catalogue as store
@@ -54,7 +56,9 @@ CONTROLLER_LOCKED = "controller_locked"
 ALREADY_INITIALISED = "already_initialised"
 WORKER_LISTENER_NEEDS_KEYS = "worker_listener_needs_keys"
 # the refusals of this module; the classifier's and the consistency check's are their own
-REFUSAL_REASONS: tuple[str, ...] = (CONTROLLER_LOCKED, ALREADY_INITIALISED, WORKER_LISTENER_NEEDS_KEYS)
+REFUSAL_REASONS: tuple[str, ...] = (
+    CONTROLLER_LOCKED, ALREADY_INITIALISED, WORKER_LISTENER_NEEDS_KEYS, private.NOT_PRIVATE,
+)
 
 Serve = Callable[[Controller, dict[str, Any], Ledger], Awaitable[None]]
 
@@ -102,6 +106,14 @@ def check_modes_available(config: dict[str, Any]) -> None:
         raise BadConfig(
             'node_auth key, which a configuration without node_auth means, is not available yet: set node_auth to "none"'
         )
+
+
+def check_directories(config: dict[str, Any]) -> None:
+    """Refuse a directory of the catalogue or of the admin socket that is not this user's alone."""
+    catalogue = config["catalogue"].rstrip(os.sep) or config["catalogue"]
+    why = private.problem((os.path.dirname(catalogue), os.path.dirname(config["admin_socket"])))
+    if why is not None:
+        raise StartRefused(private.NOT_PRIVATE, why)
 
 
 def lock_file(catalogue: str) -> str:
@@ -190,6 +202,7 @@ def _start(catalogue: str, config: dict[str, Any], serve: Serve, seams: dict[str
     check_worker_listener(config)  # before the lock file, the catalogue, a listener or a socket
     check_api_combinations(config)
     check_modes_available(config)
+    check_directories(config)
     try:
         lock = take_lock(catalogue)
     except OSError as exc:
@@ -230,6 +243,7 @@ def main(argv: list[str], *, serve: Serve = serve_forever, **seams: Any) -> int:
         config = load_config(rest[0])
         if init:
             check_combinations(config)
+            check_directories(config)
             _init(config["catalogue"], seams)
         else:
             _start(config["catalogue"], config, serve, seams)

@@ -537,8 +537,11 @@ def package_sources() -> dict[str, str]:
 CALLS: dict[str, str] = {
     # -- the controller: a worker's connection, its hello --
     "controller.start.main": "&serve_forever _start",
-    "controller.start._start": "check_worker_listener .serve",
+    "controller.start._start": "check_worker_listener check_directories .serve",
     "controller.start.check_worker_listener": "!offloopback_needs_node_key",
+    "controller.start.check_directories": "protocol.private.problem",
+    "protocol.private.problem": "!private_directories",
+    "protocol.names.too_long": "!node_names_are_bounded",
     "controller.start.serve_forever": "&controller.links.serve_link controller.admin_server.serve"
     " protocol.transport.listen",
     "protocol.transport.listen": "&.handler",
@@ -648,11 +651,12 @@ CALLS: dict[str, str] = {
     "controller.admin_server._connection": "Admin.handle",
     "controller.admin_server.Admin.handle": "Admin._verbs",
     "controller.admin_server.Admin._verbs": "Admin._register Admin._submit Admin._resume Admin._command Admin._abort",
-    "controller.admin_server.Admin._register": "&Admin._register.decide controller.ledger.Ledger.transition",
+    "controller.admin_server.Admin._register": "&Admin._register.decide controller.ledger.Ledger.transition"
+    " protocol.names.too_long*2",
     "controller.admin_server.Admin._register.decide": "_refuse_under_stop",
     "controller.admin_server._refuse_under_stop": "!stop_admission",
     "controller.admin_server.Admin._submit": "&Admin._submit.decide controller.ledger.Ledger.transition"
-    " controller.assignments.dispatch",
+    " controller.assignments.dispatch protocol.names.too_long",
     "controller.admin_server.Admin._submit.decide": "_refuse_under_stop !hold_admission !owner_check",
     "controller.admin_server.Admin._resume": "controller.assignments.resume",
     "controller.assignments.resume": "_resume hand_out controller.ledger.Ledger.transition",
@@ -676,7 +680,11 @@ CALLS: dict[str, str] = {
     "protocol.ordering.Inbound.offer": "!link_order",
     "protocol.ordering.Inbound.next": "!link_order",
     # -- the worker: start, link and scan --
-    "worker.start.main": "sole_worker serve_forever",
+    "worker.start.main": "load_config check_directories sole_worker check_installation serve_forever",
+    "worker.start.load_config": "protocol.names.too_long",
+    "worker.start.check_directories": "protocol.private.problem",
+    "worker.start.check_installation": "_identity*2",
+    "worker.start._identity": "protocol.names.too_long",
     "worker.start.sole_worker": "!worker_locked",
     "worker.start.serve_forever": "&serve_forever.session worker.link.stay_linked"
     " worker.records.WorkerRecords.unfinish_begun"
@@ -746,7 +754,8 @@ CALLS: dict[str, str] = {
     "worker.launch.Launches.run": "Launches.start_pending",
     "worker.launch.Launches.start_pending": "worker.records.superseded !no_start_without_frame",
     # -- the launcher --
-    "launcher.server.main": "serve_forever launcher.launcher.Launcher.open",
+    "launcher.server.main": "check_directories serve_forever launcher.launcher.Launcher.open",
+    "launcher.server.check_directories": "protocol.private.problem",
     "launcher.server.serve_forever": "serve _poll_forever",
     "launcher.server.serve": "&_connection",
     "launcher.server._connection": "launcher.launcher.Launcher.handle",
@@ -783,8 +792,8 @@ ENTRIES: dict[str, str] = {
         "held_evidence_still_judged hold_admission holds_never_lift id_bound_once impostor_refused ledger_atomic "
         "link_order live_vs_completion_pending live_vs_never_started lock_read_by_holder manifest_digest_check "
         "manifest_self_consistent missing_check_own_only missing_record_after_tuple missing_record_holds "
-        "nothing_above_final observation_beside_any_record offloopback_needs_node_key other_root_is_copy "
-        "owned_by_reporter owner_check "
+        "node_names_are_bounded nothing_above_final observation_beside_any_record offloopback_needs_node_key other_root_is_copy "
+        "owned_by_reporter owner_check private_directories "
         "readopt_pending_live record_equality resend_only_if_assignable resume_needs_verdict send_revalidates "
         "seq_gap_is_contradiction settled_orphan_record_missing stop_admission stop_records_every_cause stop_terminal "
         "tuple_validated unlisted_pair_holds welcome_names_own_only withdraw_on_failed_scan",
@@ -804,7 +813,8 @@ ENTRIES: dict[str, str] = {
     # an operator's request
     "controller.admin_server.Admin.handle":
         "abort_bars_launch abort_needs_live_link command_refused_offline command_state_at_send end_link_on_dead_frame "
-        "epoch_check hold_admission id_bound_once ledger_atomic owner_check record_equality resend_only_if_assignable "
+        "epoch_check hold_admission id_bound_once ledger_atomic node_names_are_bounded owner_check record_equality "
+        "resend_only_if_assignable "
         "resume_needs_verdict send_revalidates stop_admission",
     # the retransmission timer
     "controller.delivery._interval":
@@ -815,7 +825,8 @@ ENTRIES: dict[str, str] = {
         "codec_before_compare command_admission completion_built_from_evidence durable_negative_answer epoch_check "
         "event_ack_recovery evidence_logged_before_send failed_scan_header_only final_mark_equals_source "
         "finished_record_answer ingest_within_mark link_order log_every_foreign_lock mark_required "
-        "never_started_tuple no_start_without_frame orphan_command_entries payload_digest_check "
+        "never_started_tuple no_start_without_frame node_names_are_bounded orphan_command_entries payload_digest_check "
+        "private_directories "
         "prefix_verified_before_send record_equality reissue_every_start run_root_binding scan_until_stable "
         "unfinished_is_final welcome_binding welcome_catalogue_check worker_locked worker_refuses_live_predecessor",
     # a dial
@@ -841,7 +852,7 @@ ENTRIES: dict[str, str] = {
     # the launcher process
     "launcher.server.main":
         "abort_effect_per_id launcher_probe_serialized launcher_scoped launcher_start_reconcile "
-        "lock_held_across_decision pidfd_signal probe_before_never_started retry_keeps_command_id run_root_binding "
+        "lock_held_across_decision pidfd_signal private_directories probe_before_never_started retry_keeps_command_id run_root_binding "
         "signal_proves_abort starting_before_spawn unmatched_exit_ambiguous",
     # a launcher start
     "launcher.launcher.Launcher.open":

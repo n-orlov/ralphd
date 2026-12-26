@@ -174,6 +174,15 @@ NOMINATED_OUTSIDE: dict[tuple[str, str], str] = {
 NOMINATED_WAVE: dict[tuple[str, str], str] = {
     ("offloopback_needs_node_key", "wildcard_and_proxy"):
         "refusal: a worker listener another machine could reach was not refused worker_listener_needs_keys",
+    **{
+        ("private_directories", variant):
+            "refusal: a directory open to others or another user's was not refused directory_not_private"
+        for variant in (
+            "controller_catalogue", "controller_admin_socket", "worker_state", "worker_run_root",
+            "worker_launcher_socket", "launcher_socket", "launcher_run_root",
+        )
+    },
+    ("node_names_are_bounded", "a_byte_too_long"): "refusal: a name of 256 bytes was not refused bad_request",
 }
 
 

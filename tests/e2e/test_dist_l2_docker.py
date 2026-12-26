@@ -58,9 +58,11 @@ LAUNCHER_CONFIG = {
     "engine_command": ["python", "-m", "ralphd.testing.distfake.engine"], "launch_timeout": 600,
 }
 
-# writes the configurations it reads from stdin, then runs `python -m <module> --init <config>`
+# closes the volume to others, writes the configurations it reads from stdin, then runs
+# `python -m <module> --init <config>`
 PROVISION = """
-import json, subprocess, sys
+import json, os, subprocess, sys
+os.chmod("/state", 0o700)
 for name, config in json.load(sys.stdin).items():
     with open("/state/" + name + ".json", "w") as out:
         json.dump(config, out)

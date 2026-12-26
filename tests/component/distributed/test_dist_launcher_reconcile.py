@@ -74,7 +74,7 @@ class Node:
         self.clock = FakeClock()
         self.spawned: list[Spawned] = []
         self.launcher: Launcher | None = None
-        root.mkdir()
+        root.mkdir(mode=0o700)
         write_record(engine_records.run_root_marker_path(root), {"identity": MARKER})
 
     def spawn(self, argv) -> Spawned:

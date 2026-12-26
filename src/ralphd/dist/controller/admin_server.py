@@ -22,7 +22,7 @@ from ralphd.dist.controller import assignments, commands
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Decision, Ledger, View, Write
 from ralphd.dist.controller.stop_holds import held_causes, stop_causes
-from ralphd.dist.protocol import codec, engine_records, seam
+from ralphd.dist.protocol import codec, engine_records, names, seam
 from ralphd.dist.store import backup, listing
 from ralphd.dist.store.catalogue import CatalogueUnsupported
 
@@ -72,6 +72,8 @@ class Admin:
         node, identity = arguments["node"], arguments["identity"]
         if not node or not identity:
             raise admin.Refused("bad_request", "node and identity are non-empty")
+        if names.too_long(node) or names.too_long(identity):
+            raise admin.Refused("bad_request", f"node and identity are each {names.BOUND}")
 
         def decide(view: View) -> Decision:
             _refuse_under_stop(view)
@@ -95,6 +97,8 @@ class Admin:
             raise admin.Refused("bad_run")
         if not isinstance(payload, dict) or node == "":
             raise admin.Refused("bad_request", "payload is an object, node a name or null")
+        if node is not None and names.too_long(node):
+            raise admin.Refused("bad_request", f"node is {names.BOUND}")
         data = codec.canonical_dumps(payload)
         job = uuid.uuid4().hex
 

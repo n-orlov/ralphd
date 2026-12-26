@@ -64,7 +64,7 @@ class Command:
 
     def __init__(self, root: Path) -> None:
         self.data = root / "data"
-        self.data.mkdir()
+        self.data.mkdir(mode=0o700)
         self.catalogue = self.data / "catalogue.db"
         self.admin_socket = root / "admin.sock"
         self.config = root / "controller.json"

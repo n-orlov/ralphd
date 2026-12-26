@@ -225,4 +225,14 @@ GUARDS: dict[str, tuple[Witness, ...]] = {
             "listener", "offloopback_needs_node_key", "wildcard_and_proxy", REFUSAL
         )._replace(codes=("worker_listener_needs_keys",)),
     ),
+    "private_directories": tuple(
+        _row("closed", "private_directories", variant, REFUSAL)._replace(codes=("directory_not_private",))
+        for variant in (
+            "controller_catalogue", "controller_admin_socket", "worker_state", "worker_run_root",
+            "worker_launcher_socket", "launcher_socket", "launcher_run_root",
+        )
+    ),
+    "node_names_are_bounded": (
+        _row("closed", "node_names_are_bounded", "a_byte_too_long", REFUSAL)._replace(codes=("bad_request",)),
+    ),
 }

@@ -158,7 +158,7 @@ class Node:
         self.connections: list[Connection] = []
         self.launchers: list[Launcher] = []
         self.spawned_by_restart: list[list[str]] = []
-        self.root.mkdir()
+        self.root.mkdir(mode=0o700)
         write_record(engine_records.run_root_marker_path(self.root), {"identity": MARKER})
         os.mkfifo(self.gate)
         os.mkfifo(directory / fake.RELEASE_FIFO)

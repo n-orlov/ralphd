@@ -68,7 +68,7 @@ class Spawns:
 
 
 def provision(root: Path) -> None:
-    root.mkdir(parents=True, exist_ok=True)
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
     write_record(engine_records.run_root_marker_path(root), {"identity": "install-1"})
 
 

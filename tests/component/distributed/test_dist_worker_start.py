@@ -78,8 +78,8 @@ class Node:
         if identity is None:
             identity = worker_start.init_installation(str(self.state), str(self.run_root))
         else:
-            self.state.mkdir()
-            self.run_root.mkdir()
+            self.state.mkdir(mode=0o700)
+            self.run_root.mkdir(mode=0o700)
             write_record(self.state / worker_start.IDENTITY_FILE, {"identity": identity})
             write_record(engine_records.run_root_marker_path(self.run_root), {"identity": identity})
             upgrade.write_mark(str(self.state / upgrade.STATE_MARK))

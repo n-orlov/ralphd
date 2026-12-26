@@ -11,7 +11,8 @@ An engine is never the worker's child. The launcher keeps, under its run root:
 * ``.launcher/effects/<sha256 of the assignment id>/<sha256 of the command id>.json``: what a
   ``cancel`` or ``stop`` did (assignment, run, epoch, command, effect, acting).
 
-The run dir of a run is ``<run root>/<run id>``.
+The run dir of a run is ``<run root>/<run id>``. A run root `open` creates is closed to group and
+others, and ``python -m ralphd.dist.launcher`` refuses one that is not (``ralphd.dist.protocol.private``).
 
 The run root holds a format mark (``ralphd.dist.protocol.upgrade``). A run root without one is a1's:
 `open` refuses ``upgrade_needs_drain`` while a recorded state is ``starting``, ``live`` or
@@ -100,7 +101,7 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any, NamedTuple
 
 from ralphd.dist.lock import LockState, RunLock, process_holds_lock, read_lock, try_lock_file
-from ralphd.dist.protocol import codec, engine_records, launcher_wire, seam, upgrade
+from ralphd.dist.protocol import codec, engine_records, launcher_wire, private, seam, upgrade
 from ralphd.dist.protocol.clock import Clock
 from ralphd.dist.protocol.durable import (
     REAL,
@@ -158,6 +159,7 @@ REFUSAL_REASONS: tuple[str, ...] = (
     "io_error",
     "launcher_mismatch",
     upgrade.UNDRAINED,
+    private.NOT_PRIVATE,
 )
 
 
@@ -285,7 +287,8 @@ class Launcher:
         `LauncherRefused("launcher_locked")` when another holds the run root. An `OSError` leaves the
         launcher closed.
         """
-        self.fs.make_dir(self.run_root)
+        with private.creating_closed():
+            self.fs.make_dir(self.run_root)
         lock = try_lock_file(os.path.join(self.run_root, LOCK_FILE))
         if lock is None:
             raise LauncherRefused("launcher_locked", self.run_root)
