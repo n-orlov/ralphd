@@ -172,6 +172,10 @@ NOMINATED_OUTSIDE: dict[tuple[str, str], str] = {
 # this wave's guards, an inventory of their own: (guard, variant of its witness) -> the assertion the
 # disabled guard fails
 NOMINATED_WAVE: dict[tuple[str, str], str] = {
+    ("key_current_at_admission", "a_key_changed_after_proceed"):
+        "refusal: a hello whose connection's opening no longer holds was not refused node_key_not_current",
+    ("mismatch_reaches_the_stop", "another_catalogue"):
+        "J7: a worker of another catalogue that proved its key did not reach the stop",
     ("offloopback_needs_node_key", "wildcard_and_proxy"):
         "refusal: a worker listener another machine could reach was not refused worker_listener_needs_keys",
     ("no_plaintext_off_loopback", "every_way_off_loopback"):

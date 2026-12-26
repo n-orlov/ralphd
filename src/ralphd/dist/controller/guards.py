@@ -223,6 +223,12 @@ GUARDS: dict[str, tuple[Witness, ...]] = {
     ),
     "worker_locked": (_refusal("worker_locked", "second_worker", "worker_locked"),),
     # ---- the authenticated controller's guards -------------------------------------------------
+    "key_current_at_admission": (
+        _row("opening", "key_current_at_admission", "a_key_changed_after_proceed", REFUSAL)._replace(
+            codes=("node_key_not_current",)
+        ),
+    ),
+    "mismatch_reaches_the_stop": (_row("opening", "mismatch_reaches_the_stop", "another_catalogue", "J7"),),
     "offloopback_needs_node_key": (
         _row(
             "listener", "offloopback_needs_node_key", "wildcard_and_proxy", REFUSAL

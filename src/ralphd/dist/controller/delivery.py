@@ -82,6 +82,18 @@ def end_link(controller: Controller, ledger: Ledger, node: str, link: int, cause
     record_disconnect(controller, ledger, node, link, cause)
 
 
+def drop_link(controller: Controller, ledger: Ledger, node: str) -> None:
+    """The node's link is its link no more: every frame of it not yet applied is stale, nothing more
+    is sent on it and its connection is cut."""
+    old = controller.links.pop(node, None)
+    if old is None:
+        return
+    forget(old)
+    if old.connection is not None:
+        transport.abort(old.connection)
+    record_disconnect(controller, ledger, node, old.link, "closed")
+
+
 def send(link: NodeLink, frame_type: str, **fields: Any) -> None:
     """Queue one unnumbered frame."""
     message = frames.encode_frame(frame_type, link=link.link, attempt=link.attempt, **fields)

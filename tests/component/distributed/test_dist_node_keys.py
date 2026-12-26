@@ -243,7 +243,6 @@ async def test_the_private_key_is_in_no_frame_or_output_of_a_worker_that_holds_i
         keys.write(node.state / name, keys.generate())
         held.append(_secret(str(node.state / name)))
     current = keys.read(node.state / keys.CURRENT_FILE)
-    controller.controller.node_auth = "key"  # node-a has a key, which each link proves
     carried: list[str] = []
 
     def keep(data: Data) -> bool:
@@ -258,6 +257,7 @@ async def test_the_private_key_is_in_no_frame_or_output_of_a_worker_that_holds_i
         "INSERT INTO node_keys (key_id, node, public_key, current, created_generation) VALUES (?, ?, ?, 1, ?)",
         (current.key_id, "node-a", current.public_key, view.next_generation),
     )]))
+    controller.controller.node_auth = "key"  # node-a has a key, which each link proves
     async with node.launching(), controller.listening() as url, FrameRelay(proxy, url, name="node-a") as relay:
         async with node.running(relay.url):
             await live_at_epoch(node, controller, 1)

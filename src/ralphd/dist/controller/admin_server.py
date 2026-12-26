@@ -24,7 +24,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from ralphd.dist import admin
-from ralphd.dist.controller import assignments, audit, commands, policy, writes
+from ralphd.dist.controller import assignments, audit, commands, delivery, node_keys, policy, writes
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Decision, Ledger, View, Write
 from ralphd.dist.controller.stop_holds import held_causes, stop_causes
@@ -164,22 +164,44 @@ class Admin:
         return writes.commit(self.controller, self.ledger, request, judge=decide)
 
     async def _register(self, request: audit.Request) -> Arguments:
+        """A new name, or the first key of a node that never had one. Without a public key only under
+        ``node_auth: none``. A key ends the node's link."""
         node, identity = request.target, request.given["identity"]
+        public = request.given.get("public_key")
+        key = None if public is None else node_keys.parse(public)
 
         def register(view: View, at: str) -> tuple[list[Write], Arguments]:
             _refuse_under_stop(view)
-            if view.one("SELECT 1 FROM nodes WHERE name = ?", (node,)):
-                raise admin.Refused("node_registered")
-            if view.one("SELECT 1 FROM nodes WHERE installation = ?", (identity,)):
-                raise admin.Refused("identity_registered")
-            return [
-                Write(
+            made: list[Write] = []
+            found = view.one("SELECT installation, revoked_generation FROM nodes WHERE name = ?", (node,))
+            if found is not None:
+                # a registration is never replaced: only a keyless node takes a key, its first
+                keyless = found[1] is None and not view.one("SELECT 1 FROM node_keys WHERE node = ?", (node,))
+                if key is None or not keyless or found[0] != identity:
+                    raise admin.Refused("node_registered")
+            else:
+                if view.one("SELECT 1 FROM nodes WHERE installation = ?", (identity,)):
+                    raise admin.Refused("identity_registered")
+                made.append(Write(
                     "INSERT INTO nodes (name, installation, registered_generation) VALUES (?, ?, ?)",
                     (node, identity, view.next_generation),
-                )
-            ], {"node": node}
+                ))
+            if key is None:
+                if self.controller.node_auth != "none":
+                    raise admin.Refused("node_key_missing")
+                return made, {"node": node}
+            if view.one("SELECT 1 FROM node_keys WHERE key_id = ?", (key.key_id,)):  # another node's, dead or not
+                raise admin.Refused("key_not_acceptable")
+            made.append(Write(
+                "INSERT INTO node_keys (key_id, node, public_key, current, created_generation) VALUES (?, ?, ?, 1, ?)",
+                (key.key_id, node, key.hex, view.next_generation),
+            ))
+            return made, {"node": node}
 
-        return self._commit(request, effect=register).answer
+        done = self._commit(request, effect=register)
+        if key is not None and not done.replayed:
+            delivery.drop_link(self.controller, self.ledger, node)  # nothing awaited since the commit
+        return done.answer
 
     async def _submit(self, request: audit.Request) -> Arguments:
         run, node = request.target, request.given.get("node")
@@ -406,6 +428,12 @@ def _request(asked: wire.Line, arguments: Arguments) -> audit.Request:
         if names.too_long(node) or names.too_long(identity):
             raise admin.Refused("bad_request", f"node and identity are each {names.BOUND}")
         target, given = node, {"identity": identity}
+        if "public_key" in arguments:
+            try:
+                node_keys.parse(arguments["public_key"])
+            except node_keys.InvalidPublicKey as exc:
+                raise admin.Refused("bad_request", str(exc)) from None
+            given["public_key"] = arguments["public_key"]
     elif verb == "backup":
         target, given = None, {"path": arguments["path"]}
     else:

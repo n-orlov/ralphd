@@ -179,8 +179,8 @@ def test_a_worker_listener_the_decisions_allow_is_refused_naming_what_opens_it(c
 
 @pytest.mark.parametrize(
     "key, value",
-    [("auth", "token"), ("auth", None), ("node_auth", "key"), ("node_auth", None)],
-    ids=["auth_token", "auth_left_out", "node_auth_key", "node_auth_left_out"],
+    [("auth", "token"), ("auth", None)],
+    ids=["auth_token", "auth_left_out"],
 )
 def test_only_the_mode_none_starts(command, capsys, key, value) -> None:  # noqa: F811
     """`value` None leaves the key out, as an a1 configuration does."""
@@ -195,6 +195,16 @@ def test_only_the_mode_none_starts(command, capsys, key, value) -> None:  # noqa
 
 
 # --- what is accepted ------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("mode", ["key", None], ids=["key", "left_out"])
+def test_node_auth_key_starts_on_loopback(command, mode) -> None:  # noqa: F811
+    """`mode` None leaves the key out, which means ``key``."""
+    document = codec.decode(command.config.read_bytes())
+    del document["node_auth"]
+    command.config.write_bytes(codec.canonical_dumps(document | ({} if mode is None else {"node_auth": mode})))
+
+    command.accepted("127.0.0.1")
 
 
 def test_a_configuration_without_an_api_address_has_no_api_listener(command) -> None:  # noqa: F811

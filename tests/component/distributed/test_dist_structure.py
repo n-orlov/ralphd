@@ -554,13 +554,14 @@ CALLS: dict[str, str] = {
     " protocol.transport.listen",
     "protocol.transport.listen": "&.handler &listen.refuse_browser",
     "controller.links.serve_link": "controller.opening.Openings.accepted _serve controller.opening.Openings.lost",
-    "controller.links.accept_hello": "controller.delivery.record_disconnect controller.manifest_transition.apply_hello",
+    "controller.links.accept_hello": "controller.delivery.record_disconnect controller.delivery.drop_link"
+    " controller.manifest_transition.apply_hello",
     "controller.manifest_transition.apply_hello": "&apply_hello.decide controller.ledger.Ledger.transition"
     " protocol.frames.decode_frame",
     "controller.manifest_transition.apply_hello.decide": "_judge controller.manifest_entries.welcome_positions",
     "controller.manifest_transition._judge": "header_stop_causes entry_stop_causes self_conflicts"
     " protocol.manifest.digest_verifies controller.manifest_entries.judge_entries controller.stop_holds.stop_writes"
-    " !impostor_refused !first_binding_needs_empty_manifest !drop_superseded_hello !stop_admission"
+    " !impostor_refused _still_proven !key_current_at_admission !first_binding_needs_empty_manifest !drop_superseded_hello !stop_admission"
     " !failed_scan_counts_attempt !withdraw_on_failed_scan !header_before_withdrawal !stop_records_every_cause"
     " !manifest_self_consistent",
     "controller.manifest_transition.header_stop_causes": "_bound_as",
@@ -673,7 +674,7 @@ CALLS: dict[str, str] = {
     "controller.admin_server.Admin._verbs": "Admin._write",
     "controller.admin_server.Admin._write": "Admin._written Admin._effects Admin._bound !authorized_is_performed",
     "controller.admin_server.Admin._effects": "Admin._register Admin._submit Admin._resume Admin._backup",
-    "controller.admin_server.Admin._register": "&Admin._register.register Admin._commit",
+    "controller.admin_server.Admin._register": "&Admin._register.register Admin._commit controller.delivery.drop_link",
     "controller.admin_server.Admin._register.register": "_refuse_under_stop",
     "controller.admin_server._refuse_under_stop": "!stop_admission",
     "controller.admin_server.Admin._written": "Admin._authorize _request controller.writes.refused",
@@ -850,7 +851,7 @@ CALLS: dict[str, str] = {
     "controller.opening._judge": "!impostor_refused",
     "protocol.frames.fits_the_opening": "!opening_always_fits",
     "protocol.transport.listen.refuse_browser": ".browser",
-    "worker.link.SocketLink.authenticate": "SocketLink._opening*2",
+    "worker.link.SocketLink.authenticate": "SocketLink._opening*2 !mismatch_reaches_the_stop",
     "worker.link.SocketLink._opening": "protocol.frames.fits_the_opening protocol.frames.decode_frame",
 }
 
@@ -864,7 +865,7 @@ ENTRIES: dict[str, str] = {
         "entry_agrees_with_launcher epoch_check every_entry_cause failed_scan_counts_attempt final_not_below_buffered "
         "first_binding_needs_empty_manifest first_tuple_final frame_agrees_with_launcher header_before_withdrawal "
         "held_evidence_still_judged hold_admission holds_never_lift id_bound_once impostor_refused "
-        "judged_in_one_step ledger_atomic "
+        "judged_in_one_step key_current_at_admission ledger_atomic "
         "link_order live_vs_completion_pending live_vs_never_started lock_read_by_holder manifest_digest_check "
         "manifest_self_consistent missing_check_own_only missing_record_after_tuple missing_record_holds "
         "no_token_per_restart node_names_are_bounded nothing_above_final observation_beside_any_record offloopback_needs_node_key "
@@ -880,7 +881,7 @@ ENTRIES: dict[str, str] = {
         "drop_superseded_hello end_link_on_dead_frame entry_agrees_with_launcher epoch_check every_entry_cause "
         "failed_scan_counts_attempt final_not_below_buffered first_binding_needs_empty_manifest first_tuple_final "
         "frame_agrees_with_launcher header_before_withdrawal held_evidence_still_judged hold_admission "
-        "holds_never_lift impostor_refused ledger_atomic link_order live_vs_completion_pending live_vs_never_started "
+        "holds_never_lift impostor_refused key_current_at_admission ledger_atomic link_order live_vs_completion_pending live_vs_never_started "
         "lock_read_by_holder manifest_digest_check manifest_self_consistent missing_check_own_only "
         "missing_record_after_tuple missing_record_holds nothing_above_final observation_beside_any_record "
         "opening_always_fits "
@@ -919,7 +920,7 @@ ENTRIES: dict[str, str] = {
         "abort_reissued_at_start abort_request_retried ack_range_check ack_refusal_reported answer_from_evidence "
         "codec_before_compare command_admission completion_built_from_evidence durable_negative_answer epoch_check "
         "event_ack_recovery evidence_logged_before_send failed_scan_header_only final_mark_equals_source "
-        "finished_record_answer ingest_within_mark link_order log_every_foreign_lock mark_required "
+        "finished_record_answer ingest_within_mark link_order mismatch_reaches_the_stop log_every_foreign_lock mark_required "
         "never_started_tuple no_plaintext_off_loopback no_start_without_frame node_names_are_bounded opening_always_fits "
         "orphan_command_entries payload_digest_check private_directories "
         "prefix_verified_before_send record_equality reissue_every_start run_root_binding scan_until_stable "

@@ -4,7 +4,9 @@
 
 1. **hello admission**, in order, each refusal changing nothing: the envelope decodes (else the
    connection ends); an unregistered name is refused ``node_unknown``; another identity
-   ``identity_mismatch`` [``impostor_refused``]; an unbound hello with entries ``unbound_manifest``
+   ``identity_mismatch`` [``impostor_refused``];
+   a node whose key is no longer what the connection's opening proved ``node_key_not_current``
+   [``key_current_at_admission``]; an unbound hello with entries ``unbound_manifest``
    [``first_binding_needs_empty_manifest``]; an attempt not above the last accepted is dropped
    [``drop_superseded_hello``]; while the stop stands it is refused ``stopped``
    [``stop_admission``]. Past these the hello supersedes the node's live link and its attempt
@@ -58,8 +60,9 @@ NODE_UNKNOWN = "node_unknown"
 IDENTITY_MISMATCH = "identity_mismatch"
 UNBOUND_MANIFEST = "unbound_manifest"
 STOPPED = "stopped"
+NODE_KEY_NOT_CURRENT = "node_key_not_current"
 # the refusals of this module; a hello the schema refuses carries the frames module's own
-REFUSAL_REASONS: tuple[str, ...] = (NODE_UNKNOWN, IDENTITY_MISMATCH, UNBOUND_MANIFEST)
+REFUSAL_REASONS: tuple[str, ...] = (NODE_UNKNOWN, IDENTITY_MISMATCH, UNBOUND_MANIFEST, NODE_KEY_NOT_CURRENT)
 
 
 @dataclass(frozen=True)
@@ -77,7 +80,19 @@ class Admission:
         return self.outcome in _SUPERSEDING
 
 
-def apply_hello(ledger: Ledger, message: str | bytes) -> Admission:
+@dataclass(frozen=True)
+class Proven:
+    """What the opening of the `hello`'s connection proved: the id of the key, ``None`` for a link
+    without one, and the controller's `node_auth` mode."""
+
+    key: str | None = None
+    node_auth: str = "none"
+
+
+KEYLESS = Proven()
+
+
+def apply_hello(ledger: Ledger, message: str | bytes, proven: Proven = KEYLESS) -> Admission:
     """Judge one `hello` and commit, in one transition, all it calls for."""
     try:
         if not isinstance(message, str):
@@ -93,7 +108,7 @@ def apply_hello(ledger: Ledger, message: str | bytes) -> Admission:
     found: list[Admission] = []
 
     def decide(view: View) -> Decision:
-        outcome, reason, writes = _judge(view, frame.fields, manifest)
+        outcome, reason, writes = _judge(view, frame.fields, manifest, proven)
         welcome = None
         if outcome == "admitted":
             # nothing this transition writes moves a committed position
@@ -108,7 +123,21 @@ def apply_hello(ledger: Ledger, message: str | bytes) -> Admission:
     return replace(admission, welcome={**admission.welcome, "generation": committed.generation})
 
 
-def _judge(view: View, hello: Mapping[str, Any], manifest: Mapping[str, Any]) -> tuple[str, str, list[Write]]:
+def _still_proven(view: View, node: str, proven: Proven) -> bool:
+    """Whether what the opening proved still holds of `node`: its key is the node's current one, or,
+    without a key, the node still never had one and the mode still asks for none."""
+    revoked = view.one("SELECT revoked_generation FROM nodes WHERE name = ?", (node,))
+    if revoked is None or revoked[0] is not None:
+        return False
+    current = view.one("SELECT key_id FROM node_keys WHERE node = ? AND current = 1", (node,))
+    if proven.key is None:
+        return current is None and proven.node_auth == "none"
+    return current is not None and current[0] == proven.key
+
+
+def _judge(
+    view: View, hello: Mapping[str, Any], manifest: Mapping[str, Any], proven: Proven
+) -> tuple[str, str, list[Write]]:
     # 1. admission
     row = view.one("SELECT installation FROM nodes WHERE name = ?", (manifest["name"],))
     if row is None:
@@ -116,6 +145,8 @@ def _judge(view: View, hello: Mapping[str, Any], manifest: Mapping[str, Any]) ->
     installation = row[0]
     if manifest["identity"] != installation and seam.enabled("impostor_refused"):
         return "refused", IDENTITY_MISMATCH, []
+    if not _still_proven(view, manifest["name"], proven) and seam.enabled("key_current_at_admission"):
+        return "refused", NODE_KEY_NOT_CURRENT, []
     if manifest["catalogue"] is None and manifest["entries"] and seam.enabled("first_binding_needs_empty_manifest"):
         return "refused", UNBOUND_MANIFEST, []
     last = view.one("SELECT attempt FROM connection_attempts WHERE installation = ?", (installation,))

@@ -31,7 +31,7 @@ import sys
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, Protocol
 
-from ralphd.dist.protocol import codec, frames, transport
+from ralphd.dist.protocol import codec, frames, seam, transport
 from ralphd.dist.protocol.clock import Clock
 from ralphd.dist.protocol.durable import UnreadableRecord
 from ralphd.dist.worker.keys import NodeKey
@@ -130,9 +130,14 @@ class SocketLink:
     async def send(self, message: str) -> None:
         await transport.send_text(self.connection, message)
 
-    async def authenticate(self, *, node: str, identity: str, key: NodeKey | None) -> None:
+    async def authenticate(
+        self, *, node: str, identity: str, key: NodeKey | None, bound: str | None = None
+    ) -> None:
         """The opening (PRD C.2), before the `hello`: `connect`, naming `key`, and the `proof` of it
-        when the controller challenges. All of it is inside the handshake timeout, which no frame here
+        when the controller challenges. A challenge of another catalogue than the one the worker is
+        `bound` to is proven all the same, for the catalogue it names, and both ids are logged: the
+        `hello` then brings the controller to its stop ``catalogue_mismatch``
+        [``mismatch_reaches_the_stop``]. All of it is inside the handshake timeout, which no frame here
         moves. A refusal is the close of the connection (``transport.refusal_reason``)."""
         try:
             stage1 = frames.encode_frame(
@@ -145,6 +150,13 @@ class SocketLink:
                 return
             if key is None:
                 raise Unacceptable("challenged, and there is no key")
+            if bound is not None and answer["catalogue"] != bound:
+                print(
+                    f"worker: challenged by catalogue {answer['catalogue']!r}, bound to catalogue {bound!r}",
+                    file=sys.stderr, flush=True,
+                )
+                if not seam.enabled("mismatch_reaches_the_stop"):
+                    raise Unacceptable("challenged by another catalogue")
             signature = key.sign_proof(
                 version=frames.PROTOCOL_VERSION, catalogue=answer["catalogue"], random=answer["random"],
                 stage1=stage1,
@@ -281,6 +293,7 @@ async def stay_linked(
     context: ssl.SSLContext | None = None,
     renewal: Renewal | None = None,
     keys: Callable[[], Sequence[NodeKey]] = tuple,
+    bound: Callable[[], str | None] = lambda: None,
 ) -> None:
     """Dial the configured controller, pass the opening as `scanner`'s node and identity, say hello
     and serve the link until cancelled. `jitter` draws
@@ -288,7 +301,8 @@ async def stay_linked(
     `renewal` is told of each link.
 
     `keys` gives the node's keys, the current one first, read at each dial. A dial proves the first of
-    them; after each that ends before its welcome the next one takes a turn. None is ever deleted."""
+    them; after each that ends before its welcome the next one takes a turn. None is ever deleted.
+    `bound` gives the catalogue the worker is bound to, read at each dial too."""
     clock = scanner.clock
     delay = jittered(backoff(config["backoff_base"], config["backoff_ceiling"]), jitter)
     deadline = config["heartbeat_deadline"]
@@ -304,12 +318,13 @@ async def stay_linked(
         if renewal is not None:
             renewal.link = current
         try:
-            held = keys()
+            held, catalogue = keys(), bound()
         except (OSError, UnreadableRecord) as exc:
-            raise Unacceptable(f"the node key cannot be read: {exc}") from None
+            raise Unacceptable(f"the node key or the binding cannot be read: {exc}") from None
         await current.open(config["controller_url"])
         await current.authenticate(
-            node=scanner.node, identity=scanner.identity, key=held[turn % len(held)] if held else None
+            node=scanner.node, identity=scanner.identity, key=held[turn % len(held)] if held else None,
+            bound=catalogue,
         )
         return current
 

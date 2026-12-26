@@ -23,7 +23,7 @@ READ_VERBS: tuple[str, ...] = ("runs", "jobs", "assignments", "events", "nodes",
 # each verb's `args`: (required, optional). ANY is judged by the verb itself
 _PAGE: dict[str, codec.Field] = {"run": codec.STR, "limit": codec.ANY, "cursor": codec.ANY}
 VERB_ARGS: dict[str, tuple[dict[str, codec.Field], dict[str, codec.Field]]] = {
-    "register": ({"node": codec.STR, "identity": codec.STR}, {}),
+    "register": ({"node": codec.STR, "identity": codec.STR}, {"public_key": codec.STR}),
     "submit": ({"run": codec.STR, "payload": codec.ANY}, {"node": codec.nullable(codec.STR)}),
     "resume": ({"run": codec.STR}, {"payload": codec.ANY}),
     "command": ({"run": codec.STR, "kind": codec.STR, "arguments": codec.ANY}, {}),

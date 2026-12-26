@@ -1,9 +1,10 @@
-"""The witness of ``opening_always_fits``: a `connect` of exactly the bound is judged, and one a byte
-longer is refused before anything of it is."""
+"""The witnesses of the opening's guards: ``opening_always_fits``, ``key_current_at_admission`` and
+``mismatch_reaches_the_stop``."""
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 
 import pytest
 
@@ -11,10 +12,24 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
-from ralphd.dist.controller import links
-from ralphd.dist.protocol import frames
-from ralphd.testing.distfake import nominated, opening
-from tests.component.distributed.test_dist_opening import CURRENT, a_world
+from ralphd.dist.controller import admin_server, links
+from ralphd.dist.controller.controller import Controller, NodeLink
+from ralphd.dist.controller.ledger import Decision, Write
+from ralphd.dist.protocol import codec, frames, transport
+from ralphd.dist.worker import keys
+from ralphd.testing.distfake import line as socket_line
+from ralphd.testing.distfake import manifests, nominated, opening
+from ralphd.testing.distfake.clock import FakeClock
+from tests.component.distributed.test_dist_opening import (
+    CURRENT,
+    OTHER,
+    a_world,
+    heard,
+    listening,
+    said,
+    stage1,
+)
+from tests.component.distributed.test_dist_worker_start import Admitting, node  # noqa: F401 - fixture
 from tests.event_wait import wait_bound
 
 pytestmark = pytest.mark.component
@@ -40,3 +55,109 @@ def test_guard_opening_always_fits(variant: str, tmp_path) -> None:
             "refusal: a frame of the opening above 4,096 bytes was not refused opening_too_long"
         )
         assert [frames.decode_frame(sent).type for sent in heard[0].sent] == ["challenge"]
+
+
+ANOTHER_CATALOGUE = "f" * 32
+
+
+async def _to_proceed(worker, name: str, identity: str, key) -> None:
+    """Stages 1 and 2 of the opening, up to the `proceed`."""
+    message = stage1(name, identity, key)
+    await said(worker, message)
+    answer = await heard(worker)
+    if answer.type == "challenge":
+        asked = codec.canonical_dumps({"type": "challenge", **answer.fields}).decode()
+        await said(worker, opening.proof(asked, message, key))
+        answer = await heard(worker)
+    assert answer.type == "proceed", answer
+
+
+async def _registered(world) -> None:
+    admin = admin_server.Admin(world.controller, world.ledger, catalogue=str(world.path))
+    asked = {"verb": "register", "node": "node-b", "identity": "inst-b", "public_key": OTHER.public_key}
+    assert await admin.handle(socket_line.line(asked)) == {"ok": True, "node": "node-b"}
+
+
+async def _replaced(world) -> None:
+    """What `enrol` will do: the current key dies and another is current."""
+    world.ledger.transition(lambda view: Decision([
+        Write("UPDATE node_keys SET current = 0 WHERE node = 'node-a'"),
+        Write(
+            "INSERT INTO node_keys (key_id, node, public_key, current, created_generation)"
+            " VALUES (?, 'node-a', ?, 1, 5)",
+            (OTHER.key_id, OTHER.public_key),
+        ),
+    ]))
+
+
+async def _revoked(world) -> None:
+    world.ledger.transition(lambda view: Decision([
+        Write("UPDATE node_keys SET current = 0 WHERE node = 'node-a'"),
+        Write("UPDATE nodes SET revoked_generation = 1 WHERE name = 'node-a'"),
+    ]))
+
+
+# the node, its installation, the key its opening proves, the mode, and what changes before the `hello`
+CHANGES = {
+    "a_first_key_by_register": ("node-b", "inst-b", None, "none", _registered),
+    "a_key_replaced": ("node-a", "inst-a", CURRENT, "key", _replaced),
+    "a_key_revoked": ("node-a", "inst-a", CURRENT, "key", _revoked),
+}
+
+
+@pytest.mark.parametrize("variant", ["a_key_changed_after_proceed"])
+async def test_guard_key_current_at_admission(variant: str, tmp_path) -> None:
+    came, expected = {}, {}
+    for change, (name, identity, key, mode, make) in CHANGES.items():
+        (tmp_path / change).mkdir()
+        with a_world(tmp_path / change, mode) as world:
+            # a link of the other node, and one of this node unless `register` is what ends it
+            other = "node-b" if name == "node-a" else "node-a"
+            kept = [other] if make is _registered else [other, name]
+            world.controller.links.update({
+                one: NodeLink(n, eligible=True, attempt=1, connection=None) for n, one in enumerate(kept, 100)
+            })
+            links_before = dict(world.controller.links)
+            async with listening(world) as url, transport.dial(url) as worker:
+                await _to_proceed(worker, name, identity, key)
+                await make(world)
+                before = world.rows("SELECT * FROM connection_attempts")
+                with nominated.transition():
+                    await said(worker, manifests.hello(name=name, identity=identity, attempt=7))
+                    answer = await heard(worker)
+            came[change] = (
+                answer if isinstance(answer, tuple) else answer.type,
+                world.rows("SELECT * FROM connection_attempts") == before,
+                all(world.controller.links.get(one) is link for one, link in links_before.items()),
+            )
+            expected[change] = (("closed", "node_key_not_current"), True, True)
+
+    assert came == expected, (
+        "refusal: a hello whose connection's opening no longer holds was not refused node_key_not_current"
+    )
+
+
+@pytest.mark.parametrize("variant", ["another_catalogue"])
+async def test_guard_mismatch_reaches_the_stop(variant: str, node, tmp_path, monkeypatch, capsys) -> None:  # noqa: F811
+    """The real worker, bound to another catalogue than the one that challenges it."""
+    (tmp_path / "admitting").mkdir()
+    controller = Admitting(tmp_path / "admitting", monkeypatch)
+    controller.controller = Controller(clock=FakeClock())
+    key = keys.generate()
+    keys.write(node.state / keys.CURRENT_FILE, key)
+    controller.ledger.transition(lambda view: Decision([Write(
+        "INSERT INTO node_keys (key_id, node, public_key, current, created_generation) VALUES (?, 'node-a', ?, 1, 5)",
+        (key.key_id, key.public_key),
+    )]))
+    await node.records.bind(ANOTHER_CATALOGUE, 5)
+
+    with contextlib.closing(controller.conn):
+        async with node.launching(), controller.listening() as url:
+            with nominated.transition():
+                async with node.running(url):
+                    await asyncio.wait_for(node.backoff(), wait_bound())
+        stop = controller.ledger.read(lambda view: view.rows("SELECT cause FROM stop"))
+
+    assert stop == [("catalogue_mismatch",)], "J7: a worker of another catalogue that proved its key did not reach the stop"
+    logged = f"challenged by catalogue '{manifests.CATALOGUE}', bound to catalogue '{ANOTHER_CATALOGUE}'"
+    assert logged in capsys.readouterr().err

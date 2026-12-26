@@ -1,6 +1,6 @@
 """D.3, D.6, C.8: restarts over a1's command records beside this version's, and who judges a reused id.
 
-The restarts use real controller, worker and launcher processes and the fake engine, which lives
+The restarts run under `node_auth` ``key`` and use real controller, worker and launcher processes and the fake engine, which lives
 through them: it takes the inbox entries of both versions, and its response barrier holds a command at
 each state while the controller and the worker are killed. The catalogue's and the worker's records of
 a1 are written as a1 wrote them, with no principal.
@@ -157,7 +157,8 @@ def _sound(one: Loopback, engine: dict) -> None:
 
 
 async def test_a1s_command_records_beside_new_ones_survive_restarts_in_every_state() -> None:
-    async with loopback() as one:
+    # every link, after each restart too, is one whose opening proved the node's key
+    async with loopback(node_auth="key") as one:
         await one.join()
         await one.linked()
         await one.ask("submit", id="s-1", run=RUN, payload={**HELD, "note_barrier": True}, node=NODE)

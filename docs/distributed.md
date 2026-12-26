@@ -154,6 +154,19 @@ both ends [`opening_always_fits`]; a longer one ends the link, at the controller
 `opening_too_long`. Every frame the package makes fits, the longest name and identity with every
 character escaped too.
 
+**What was proven must still hold at the `hello`** [`key_current_at_admission`]. The admission of the
+`hello` asks, in its own ledger transition, that the key proven is still the node's current one, or, for
+a link without a key, that the node still never had one and the mode is still `none`. A key given,
+replaced or revoked in between refuses the `hello` `node_key_not_current`: nothing is superseded and no
+attempt is counted.
+
+**A worker bound to another catalogue still reaches the stop** [`mismatch_reaches_the_stop`]. Challenged
+by another catalogue id than it is bound to, a worker proves its key all the same, for the id it was
+challenged with, logs both ids and sends its `hello`, on which the controller commits
+`catalogue_mismatch`. Without the node's key it gets no further than a refusal and changes nothing. A
+link without a key has no challenge: its `hello` names the bound catalogue, and the worker does not
+learn the controller's.
+
 A worker dials with its current key, or with its candidate if it has no current one. After a dial that
 ends before its `welcome`, refused or lost, the next takes the other key if it has two, and so on in
 turn at its backoff. It deletes no key for a refusal.
@@ -236,7 +249,7 @@ not recorded, nor is one over the length above, which is not read.
 
 | Verb | Arguments (`?` optional) | Answer |
 |---|---|---|
-| `register` | `node`, `identity` | `node` |
+| `register` | `node`, `identity`, `public_key?` | `node` |
 | `submit` | `run`, `payload` (an object), `node?` | `job` (the new job's id), `run` |
 | `resume` | `run`, `payload?` (an object) | `run`, `assignment` (the new one's id), `epoch` |
 | `command` | `run`, `kind`, `arguments` (an object) | `id`, `state` (`answered` or `pending`), and when answered `answer`, `result` |
@@ -249,9 +262,14 @@ not recorded, nor is one over the length above, which is not read.
 | `catalogue` | none | `id`, `generation`, `stop`, `holds`, `assignments`, `completion_pending` |
 | `backup` | `path` | `path`, or for a retry `state` (`pending` or `indeterminate`) |
 
-`register` commits a node name's installation identity. A name that has one is refused
-`node_registered`, and an identity another name holds is `identity_registered`: one name per identity,
-and a registration is never replaced. A `node` or `identity` over the bound of
+`register` commits a node name's installation identity and its [public key](#node-keys). A name that has
+an identity is refused `node_registered`, and an identity another name holds is `identity_registered`:
+one name per identity, and a registration is never replaced. The one thing a registered name takes is
+its first key: a node that never had one, registered with that same identity, gets it, and its link ends
+in the same step. A node with a key, or a revoked one, is `node_registered`; a retry with the same
+request id gets the first answer. Without `public_key` a new name is registered only under `node_auth`
+`none` (else `node_key_missing`). A `public_key` that is no valid one is `bad_request`, and one that any
+node holds or has held is `key_not_acceptable`. A `node` or `identity` over the bound of
 [names](#closed-directories-and-bounded-names) is `bad_request`, and so is such a `node` of a `submit`.
 
 `submit` commits a job and queues it, for any node or for the named one; a node that is not connected, or
@@ -316,10 +334,10 @@ under it, and nothing that the stop bars becomes possible through them.
 
 | Status | Reasons |
 |---|---|
-| 400 | `bad_request`, `unknown_verb`, `request_id_required`, `unknown_command_kind`, `bad_credential_shape`, `bad_run`, `bad_cursor`, `bad_limit`, `run_required`, `backup_target` |
+| 400 | `bad_request`, `unknown_verb`, `request_id_required`, `unknown_command_kind`, `bad_credential_shape`, `bad_run`, `bad_cursor`, `bad_limit`, `run_required`, `backup_target`, `node_key_missing` |
 | 403 | `not_allowed` |
 | 404 | `run_not_found`, `token_not_found` |
-| 409 | `node_registered`, `identity_registered`, `run_owned`, `held`, `command_id_reused`, `not_assigned`, `abort_not_accepted`, `already_finished`, `not_settled`, `succeeded`, `token_name_taken` |
+| 409 | `node_registered`, `identity_registered`, `key_not_acceptable`, `run_owned`, `held`, `command_id_reused`, `not_assigned`, `abort_not_accepted`, `already_finished`, `not_settled`, `succeeded`, `token_name_taken` |
 | 500 | `backup_failed` |
 | 503 | `stopped`, `node_absent`, `node_unreachable`, `abort_unavailable_offline` |
 
@@ -490,9 +508,9 @@ the worker's configuration exits 2 (at `--init` too), `register` and the `node` 
 `bad_request`, and a worker whose recorded identity is longer is refused `installation_missing`. The
 bound is one check (`ralphd.dist.protocol.names`), for whatever else comes to take a name.
 
-An ordinary start of this build takes `auth` `none` and `node_auth` `none` alone: it has no token and no
-node key to check. A configuration that sets another mode, or leaves either key out, is refused with
-nothing opened; `--init` accepts it. Of the keys in the second table the controller acts on `auth`,
+An ordinary start of this build takes `auth` `none` alone: it checks no token. A configuration that sets
+`token`, or leaves `auth` out, is refused with nothing opened; `--init` accepts it. Either `node_auth`
+mode starts. Of the keys in the second table the controller acts on `auth`,
 `node_auth`, `plaintext_behind_tls_proxy` (see [The worker listener](#the-worker-listener)) and
 `request_timeout`. The others are typed and judged as above and nothing else reads them: it opens no API
 listener, and its worker listener is plain `ws://`.
@@ -581,8 +599,7 @@ token in the file is then usable as it is. A new path always makes another token
 ### The worker listener
 
 A node that never had a key proves nothing about which node it is: under `node_auth` `none` the
-controller believes the node name and the installation identity it says. This build starts under that mode
-alone, so no other machine may reach the worker listener [`offloopback_needs_node_key`]. An ordinary start is refused
+controller believes the node name and the installation identity it says. No other machine may reach the worker listener [`offloopback_needs_node_key`]. An ordinary start is refused
 `worker_listener_needs_keys` when `listen_host` lies outside `127.0.0.0/8` and `::1`, the wildcard
 addresses included, and when `plaintext_behind_tls_proxy` is `true`, at any address, since a proxy would
 let other machines reach a loopback listener. The refusal names the key that makes
@@ -2106,6 +2123,7 @@ The guards of the authenticated controller are an inventory of their own beside 
 
 | Guard of the authenticated controller | Refusals |
 |---|---|
+| [`key_current_at_admission`] | `node_key_not_current` |
 | [`offloopback_needs_node_key`] | `worker_listener_needs_keys` |
 | [`no_plaintext_off_loopback`] | `plaintext_off_loopback` |
 | [`private_directories`] | `directory_not_private` |
@@ -2124,7 +2142,7 @@ A guard whose kill is none of those has a category named for what breaks:
 |---|---|
 | audit: a write took effect without its audit row, or under a row that names another action | [`audit_with_write`], [`authorized_is_performed`] |
 | mint: a start made a credential that it must not | [`no_token_per_restart`] |
-| (J7) stop and holds | [`judged_in_one_step`] |
+| (J7) stop and holds | [`judged_in_one_step`], [`mismatch_reaches_the_stop`] |
 
 A structural test reads the package's source and holds two things of it: each required entry point
 (a worker's connection, an admin request, the launcher's and the worker's own work) comes to its
@@ -2210,6 +2228,7 @@ Each closes the connection before it is a link and changes nothing but the refus
 | another identity than the node's, or a `hello` that does not name the node and identity of stage 1 | `identity_mismatch` |
 | a `connect` of a node without a key under `node_auth` `key` | `node_key_missing` |
 | a `connect` of a node with a key that does not name its current one | `node_key_not_current` |
+| a `hello` after the node's key changed, or it was revoked, since its connection's opening | `node_key_not_current` |
 | a `connect` of a revoked node | `node_revoked` |
 | a `proof` that does not verify | `bad_proof` |
 | an `enrol` | `enrolment_token_invalid` |

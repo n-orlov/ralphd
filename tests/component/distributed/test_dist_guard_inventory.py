@@ -162,6 +162,8 @@ OUTSIDE_GUARDS = 31
 
 # the guards of the authenticated controller, an inventory of their own beside F.2's, in OUTSIDE's columns
 WAVE = """
+key_current_at_admission node_key_not_current opening a_key_changed_after_proceed
+mismatch_reaches_the_stop J7 opening another_catalogue
 offloopback_needs_node_key worker_listener_needs_keys listener wildcard_and_proxy
 no_plaintext_off_loopback plaintext_off_loopback dial every_way_off_loopback
 opening_always_fits opening_too_long opening one_byte_past_the_bound

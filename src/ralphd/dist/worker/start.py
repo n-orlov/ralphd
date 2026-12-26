@@ -425,6 +425,7 @@ async def serve_forever(worker: Worker, config: dict[str, Any], installation: In
                 stay_linked(
                     scanner, config, session, jitter=worker.jitter, context=context, renewal=renewal,
                     keys=functools.partial(keys.held, config["state_dir"]),
+                    bound=lambda: worker.store.binding()["catalogue"],
                 )
             )
     finally:

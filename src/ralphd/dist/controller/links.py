@@ -51,7 +51,8 @@ def accept_hello(
     Returns the admission and the new link's id when this connection is the node's link now. It is
     not eligible: that is the welcome's to grant.
     """
-    admission = manifest_transition.apply_hello(ledger, message)
+    proven = manifest_transition.Proven(controller.proven.get(connection), controller.node_auth)
+    admission = manifest_transition.apply_hello(ledger, message, proven)
     commands.wake(controller, ledger)  # a manifest may have brought answers
     # a name no row may hold leaves none
     if admission.reason == manifest_transition.NODE_UNKNOWN and audit.is_node_name(admission.manifest["name"]):
@@ -61,12 +62,7 @@ def accept_hello(
         return admission, None
     node = admission.manifest["name"]
     link = next(controller.link_ids)
-    old = controller.links.pop(node, None)
-    if old is not None:
-        delivery.forget(old)
-        if old.connection is not None:
-            transport.abort(old.connection)
-        record_disconnect(controller, ledger, node, old.link, "closed")
+    delivery.drop_link(controller, ledger, node)
     if admission.outcome != "admitted":
         record_disconnect(controller, ledger, node, link, "closed")
         return admission, None

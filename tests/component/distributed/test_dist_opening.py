@@ -812,3 +812,61 @@ async def test_a_worker_with_two_keys_tries_them_in_turn_and_deletes_neither(
     ]
     assert "worker: link refused: node_key_not_current" in capsys.readouterr().err
     assert {name: (node.state / name).read_bytes() for name in stored} == stored
+
+
+# ---- a worker bound to another catalogue (C.2) --------------------------------------------------------
+
+ANOTHER_CATALOGUE = "f" * 32
+_CHANGEABLE = ("stop", "holds", "nodes", "node_keys", "connection_attempts", "node_disconnects")
+
+
+def _everything(admitting: Admitting) -> dict[str, list]:
+    return {
+        table: admitting.ledger.read(lambda view, table=table: view.rows(f"SELECT * FROM {table}"))
+        for table in _CHANGEABLE
+    }
+
+
+@pytest.mark.parametrize("mode", MODES)
+async def test_a_worker_of_another_catalogue_reaches_the_stop_only_with_the_node_s_key(
+    node, tmp_path, monkeypatch, mode: str  # noqa: F811
+) -> None:
+    """The real worker. The node has a key or, under ``none``, never had one; the worker without it
+    changes nothing."""
+    (tmp_path / "admitting").mkdir()
+    controller = Admitting(tmp_path / "admitting", monkeypatch)
+    controller.controller = Controller(clock=FakeClock(), node_auth=mode)
+    current = keys.generate()
+    if mode == "key":
+        controller.ledger.transition(lambda view: Decision([Write(
+            "INSERT INTO node_keys (key_id, node, public_key, current, created_generation)"
+            " VALUES (?, 'node-a', ?, 1, 5)",
+            (current.key_id, current.public_key),
+        )]))
+        keys.write(node.state / keys.CURRENT_FILE, keys.generate())  # not the node's
+    await node.records.bind(ANOTHER_CATALOGUE, 5)
+
+    with contextlib.closing(controller.conn):
+        before = _everything(controller)
+        async with node.launching(), controller.listening() as url, node.running(url):
+            await node.backoff()
+            if mode == "key":
+                assert [reason for _, _, reason in controller.connects] == ["node_key_not_current"]
+                assert _everything(controller) == before and controller.hellos == []
+                keys.write(node.state / keys.CANDIDATE_FILE, current)  # now it holds it
+                node.clock.advance(1)
+                await node.backoff()
+        assert controller.ledger.read(lambda view: view.rows("SELECT cause FROM stop")) == [("catalogue_mismatch",)]
+
+
+async def test_the_current_key_s_id_without_the_key_reaches_no_stop(world) -> None:
+    forged = SimpleNamespace(key_id=CURRENT.key_id, sign_proof=OTHER.sign_proof)
+    async with listening(world) as url:
+        link = worker_link.SocketLink(clock=FakeClock(), deadline=DEADLINE, attempt=1)
+        await link.open(url)
+        with pytest.raises(ConnectionClosed) as closed:
+            await link.authenticate(node="node-a", identity="inst-a", key=forged, bound=ANOTHER_CATALOGUE)
+        link.abort()
+    assert closed.value.rcvd.reason == "bad_proof"
+    assert world.rows("SELECT * FROM stop") == [] and world.rows("SELECT * FROM connection_attempts") == []
+    assert counted(world) == [("connect", "node-a", "bad_proof")]

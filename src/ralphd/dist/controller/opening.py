@@ -54,6 +54,7 @@ class Proceeded(NamedTuple):
 
     name: str
     identity: str
+    key: str | None  # the id of the key it proved, ``None`` when it has none
 
 
 class _Refused(Exception):
@@ -99,6 +100,7 @@ class Openings:
 
     def lost(self, connection: Any) -> None:
         """The connection is gone."""
+        self.controller.proven.pop(connection, None)
         if (watch := self.controller.unwelcomed.pop(connection, None)) is not None:
             watch.cancel()
 
@@ -150,6 +152,7 @@ async def _staged(connection: Any, *expected: str) -> tuple[str, frames.Frame]:
 
 class _Node(NamedTuple):
     reason: str | None  # why its `connect` is refused
+    key_id: str | None  # of the key to prove, ``None`` when it proceeds without
     public_key: str | None  # of the key to prove, ``None`` when it proceeds without
     catalogue: str
 
@@ -158,7 +161,7 @@ def _judge(view: View, stage1: frames.Frame, node_auth: str) -> _Node:
     """A `connect` by the node's state (C.2's table)."""
 
     def refused(reason: str) -> _Node:
-        return _Node(reason, None, view.catalogue_id)
+        return _Node(reason, None, None, view.catalogue_id)
 
     name = stage1["name"]
     row = view.one("SELECT installation, revoked_generation FROM nodes WHERE name = ?", (name,))
@@ -171,10 +174,10 @@ def _judge(view: View, stage1: frames.Frame, node_auth: str) -> _Node:
         return refused(NODE_REVOKED)
     current = view.one("SELECT key_id, public_key FROM node_keys WHERE node = ? AND current = 1", (name,))
     if current is None:
-        return _Node(None, None, view.catalogue_id) if node_auth == "none" else refused(NODE_KEY_MISSING)
+        return _Node(None, None, None, view.catalogue_id) if node_auth == "none" else refused(NODE_KEY_MISSING)
     if stage1["key"] != current[0]:
         return refused(NODE_KEY_NOT_CURRENT)
-    return _Node(None, current[1], view.catalogue_id)
+    return _Node(None, current[0], current[1], view.catalogue_id)
 
 
 def _proves(public_key: str, proof: frames.Frame, *, catalogue: str, random: str, stage1: str) -> bool:
@@ -212,7 +215,7 @@ async def _stages(controller: Controller, ledger: Ledger, connection: Any) -> Pr
         if not _proves(node.public_key, proof, catalogue=node.catalogue, random=random, stage1=text):
             raise _Refused(BAD_PROOF, name)
     await _send(connection, "proceed")
-    return Proceeded(name, identity)
+    return Proceeded(name, identity, node.key_id)
 
 
 async def hear(
@@ -222,6 +225,8 @@ async def hear(
     refused, which is then closed and counted. A connection that ends raises `ConnectionClosed`."""
     try:
         proceeded = await _stages(controller, ledger, connection)
+        if proceeded.key is not None:
+            controller.proven[connection] = proceeded.key  # for the check at admission
         message = await connection.recv()
         value = _value(message) if isinstance(message, str) else {}
         if value.get("type") == "hello" and value.get("version") == frames.PROTOCOL_VERSION:

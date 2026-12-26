@@ -7,7 +7,7 @@ The configuration is one JSON object (``ralphd.dist.controller.config``).
 
 An ordinary start refuses, before it opens anything, a worker listener outside loopback
 (``127.0.0.0/8``, ``::1``) or one declared behind a TLS proxy: nothing authenticates a worker yet. It
-also refuses ``auth`` and ``node_auth`` other than ``none``, since it checks no token and no node key.
+also refuses ``auth`` other than ``none``, since it checks no token. Either `node_auth` mode starts.
 Both it and ``--init`` refuse a directory of the catalogue or of the admin socket that is not the
 service's user's alone (``ralphd.dist.protocol.private``).
 
@@ -129,13 +129,9 @@ def check_worker_listener(config: dict[str, Any]) -> None:
 
 
 def check_modes_available(config: dict[str, Any]) -> None:
-    """This build checks no token and no node key, so an ordinary start takes neither mode."""
+    """This build checks no token, so an ordinary start takes no `auth` mode."""
     if config["auth"] != "none":
         raise BadConfig('auth token, which a configuration without auth means, is not available yet: set auth to "none"')
-    if config["node_auth"] != "none":
-        raise BadConfig(
-            'node_auth key, which a configuration without node_auth means, is not available yet: set node_auth to "none"'
-        )
 
 
 def check_directories(config: dict[str, Any]) -> None:

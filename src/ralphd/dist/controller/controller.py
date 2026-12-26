@@ -80,6 +80,8 @@ class Controller:
         self.max_unwelcomed = max_unwelcomed
         # each worker connection that has no welcome yet, with its deadline
         self.unwelcomed: dict[Any, Any] = {}
+        # connection without a welcome -> the id of the key its opening proved, when it proved one
+        self.proven: dict[Any, str] = {}
         # the requests waiting for a command's answer, by command id
         self.awaited: dict[str, list[asyncio.Future[None]]] = {}
         self.links: dict[str, NodeLink] = {}  # by node name: what is connected now, never durable

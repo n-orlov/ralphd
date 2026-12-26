@@ -45,6 +45,8 @@ STATUS: dict[str, int] = {
     BACKUP_TARGET: 400,
     "node_registered": 409,
     "identity_registered": 409,
+    "node_key_missing": 400,
+    "key_not_acceptable": 409,
     "run_owned": 409,
     "held": 409,
     "not_settled": 409,
