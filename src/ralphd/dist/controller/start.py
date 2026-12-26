@@ -253,7 +253,10 @@ def _start(catalogue: str, config: dict[str, Any], serve: Serve, seams: dict[str
             )
             ledger = Ledger(conn)
             recover_backups(controller, ledger)
-            asyncio.run(serve(controller, config, ledger))
+            try:
+                asyncio.run(serve(controller, config, ledger))
+            finally:
+                controller.refusals.write_counts(ledger)  # a stop loses no count, only a crash
         finally:
             conn.close()
 

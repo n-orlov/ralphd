@@ -232,9 +232,10 @@ def test_the_policy_is_judged_before_the_shape(served, monkeypatch, line, reason
     monkeypatch.setitem(policy.VERB_ACTIONS, line["verb"], "delete")
     generation = served.generation()
     assert ask(served, dict(line)) == refused(reason, 403)
-    written = line["verb"] in wire.WRITE_VERBS
-    assert served.audited() == ([(line["verb"], "refused", reason)] if written else [])
-    assert served.generation() == generation + written
+    # a write's row of its own, under its verb, or a read's counted one, under its action
+    action = line["verb"] if line["verb"] in wire.WRITE_VERBS else "delete"
+    assert served.audited() == [(action, "refused", reason)]
+    assert served.generation() == generation + 1
 
 
 @pytest.mark.parametrize("line", [

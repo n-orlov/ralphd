@@ -145,7 +145,7 @@ not ask (bad usage, or no reply). `json` is one argument of a process, which Lin
 longer request is written to the socket.
 
 An answer is `{"ok": true, ...}`. A refusal is `{"ok": false, "status": <code>, "reason": "<word>"}`
-and has no effect but the audit row of a refused write. A verb that mutates runs as one ledger transition,
+and has no effect but the audit row it has, its own or a counted one. A verb that mutates runs as one ledger transition,
 which commits its effect, its request binding and its audit row together (`audit_with_write`), and answers
 after its commit, so a lost reply leaves it done or not done, never part done: ask again with the same id.
 
@@ -156,9 +156,10 @@ answered so under the stop too. An id used for any other request is refused `com
 (`request_bound_once`), as is every id of a command bound before the upgrade. Between two requests of a
 `command` or an `abort` the command's binding alone decides ("Commands" below). A refused write binds
 nothing and commits one audit row, one whose line is refused `bad_request` as a whole too: its row holds
-the action, the target and the id as far as the line gives each once and readably. A line that names no
-write has no row, nor has one with a `token`, whose sender is not `local`, nor one over the length above,
-which is not read.
+the action, the target and the id as far as the line gives each once and readably. A refused line that
+names a read, and one with a `token`, whose sender is not `local`, are counted ("Counted refusals"
+below). One that names no verb of the interface and has no `token` asks neither a read nor a write and is
+not recorded, nor is one over the length above, which is not read.
 
 | Verb | Arguments (`?` optional) | Answer |
 |---|---|---|
@@ -247,6 +248,29 @@ While the stop stands a `register`, `submit`, `resume`, `command` or `abort` wit
 | 500 | `backup_failed` |
 | 503 | `stopped`, `node_absent`, `node_unreachable`, `abort_unavailable_offline` |
 
+### Counted refusals
+
+A refusal of a read, and a failure to authenticate on either listener, is counted and not written one by
+one. On the admin socket that is a refused `runs`, `jobs`, `assignments`, `events`, `nodes` or
+`catalogue`, a line refused whole that names one of them, and every line with a `token`. On the worker listener it is every connection refused before it is a link: a message that
+cannot be read (`unreadable`), a `hello` refused or dropped (its reason, or `dropped`), and a connection
+that said nothing within the heartbeat deadline (`handshake_timeout`).
+
+The first refusal of a (principal or peer address, action, reason) in a minute of the controller's clock
+(UTC) is written at once, as an audit row with the count 1. The rest of that minute is one row with their
+count, written when the minute ends, or when the controller is stopped. It has no target and no request
+id. Beyond 1,000 distinct keys in a minute one row, `refusal_keys_exceeded`, counts the remainder. So a
+caller without a credential grows the catalogue by at most 1,000 first rows and 1,001 counts a minute.
+The counts are in memory: a crash may lose a count, never a first row, and a restart within a minute
+writes a key's first row again.
+
+The row of a caller who was not authenticated has no principal. It holds the interface, the peer address
+(a Unix socket has none), the action (on the worker listener `connect`), the reason and, of the worker
+listener, the node name the `hello` said, if that is at most 255 bytes and not shaped like one of our
+tokens (`rdc_t_...`, `rdc_n_...`). It holds nothing else the caller claimed. No log holds a request's
+query string or headers. Counted rows commit in a transition of their own, under the stop too, and that
+transition, the one a caller without a principal reaches, writes nothing but audit rows of refusals.
+
 ## The catalogue schema and migrations
 
 The catalogue is one SQLite file, created only by the controller's explicit `--init`. The controller's
@@ -284,7 +308,8 @@ rows, which triggers keep from being updated, deleted or replaced). It gives `co
 columns `principal`, `principal_name` and `legacy`: only the migration sets `legacy`, on every row it
 finds, and a row has a principal exactly when it is not legacy. An audit row holds its time, principal,
 name and role, interface, peer, action, target, request id, outcome, reason, state and, for a command, its
-kind and the digest and length of its arguments; it never holds a credential or an argument's text.
+kind and the digest and length of its arguments; it never holds a credential or an argument's text. An id
+or a target over 255 bytes, or shaped like one of our tokens, is held as its SHA-256.
 
 ### Migrations
 
@@ -1418,13 +1443,14 @@ result, so where a worker read them does not make two answers differ.
 `ralphd.dist.controller.manifest_transition` judges a `hello` in one ledger transition, against the
 catalogue as it stood before it, in these steps.
 
-1. **Admission**, in this order. A refusal changes nothing and keeps the node's live link.
+1. **Admission**, in this order. A refusal changes nothing, is counted ("Counted refusals") and keeps
+   the node's live link.
    - The envelope decodes: a text frame holding a `hello` whose manifest is typed and says each thing
      once. Otherwise the connection ends.
    - A protocol version this build cannot drive, or a reserved or unknown type, is refused with the
      frame's reason.
-   - A name with no registration is refused `node_unknown`. It is the one refusal that leaves a trace, a
-     row of the disconnect history.
+   - A name with no registration is refused `node_unknown`. It is the one refusal that leaves a row of the
+     disconnect history too, unless the name is over 255 bytes or shaped like one of our tokens.
    - A registered name with another identity is refused `identity_mismatch`, whatever its attempt
      (`impostor_refused`).
    - A hello with no bound catalogue and any entry is refused `unbound_manifest`
@@ -2005,12 +2031,12 @@ protocol error ("Versioning and reserved types"); a numbered frame disposed `ref
 
 ### Hello refusals
 
-Nothing is applied or superseded, and the live link is kept.
+Nothing is applied or superseded, the live link is kept, and the refusal is counted.
 
 | Row | Situation | Refusal |
 |---|---|---|
 | 33 | a registered name with another identity, also at a low attempt | `identity_mismatch` |
-| 33 | an unregistered name | `node_unknown`, in the disconnect history alone |
+| 33 | an unregistered name | `node_unknown`, in the disconnect history too |
 | 33 | an unbound hello with a non-empty manifest | `unbound_manifest` |
 
 ### Stop causes a hello raises

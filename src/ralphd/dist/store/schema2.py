@@ -39,17 +39,25 @@ NODE_PRINCIPAL = "node:"
 
 MAX_FIELD_BYTES = 255
 _DIGEST = "sha256:"
+# how an API token and an enrolment token begin (B.5, C.4)
+TOKEN_PREFIXES: tuple[str, ...] = ("rdc_t_", "rdc_n_")
+
+
+def token_shaped(text: str) -> bool:
+    """Whether `text` holds what could be one of our tokens, which no audit row or log holds (B.7)."""
+    return any(prefix in text for prefix in TOKEN_PREFIXES)
 
 
 def capped(text: str | None) -> str | None:
     """A caller's id or name as an audit row holds it: itself up to `MAX_FIELD_BYTES`, else its digest.
 
-    A text that looks like a digest is held as its own, so no two ids are held alike.
+    A token-shaped text is held as its digest too, and so is one that looks like a digest, so no two ids
+    are held alike.
     """
     if text is None:
         return None
     data = text.encode("utf-8")
-    if len(data) <= MAX_FIELD_BYTES and not text.startswith(_DIGEST):
+    if len(data) <= MAX_FIELD_BYTES and not text.startswith(_DIGEST) and not token_shaped(text):
         return text
     return f"{_DIGEST}{hashlib.sha256(data).hexdigest()}"
 

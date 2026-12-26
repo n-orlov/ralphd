@@ -440,14 +440,15 @@ def test_a_held_run_takes_no_submission_and_others_do(served):
     assert served.consistent() == []
 
 
-# each case under the id it had as a flat a1 line. A write refused for its shape has its row
+# each case under the id it had as a flat a1 line. A write refused for its shape has its row, and a
+# read its counted one; a line that names no verb has none
 _MALFORMED = {
     "[]": (b"[]", 0),
     "{}": (b"{}", 0),
     '{"verb":1}': (b'{"verb":1,"args":{}}', 0),
     "": (b"", 0),
-    '{"verb":"nodes","verb":"nodes"}': (b'{"verb":"nodes","verb":"nodes","args":{}}', 0),
-    '{"verb":"nodes","extra":1}': (b'{"verb":"nodes","args":{},"extra":1}', 0),
+    '{"verb":"nodes","verb":"nodes"}': (b'{"verb":"nodes","verb":"nodes","args":{}}', 1),
+    '{"verb":"nodes","extra":1}': (b'{"verb":"nodes","args":{},"extra":1}', 1),
     '{"verb":"register","node":"","identity":"i"}': (
         socket_line.line({"verb": "register", "node": "", "identity": "i"}), 1
     ),
@@ -462,7 +463,8 @@ def test_a_malformed_request_is_bad_request(served, line, rows):
     before = served.generation()
     assert served.raw(line) == refused("bad_request", 400)
     assert served.generation() == before + rows
-    assert served.audited() == [("register", "refused", "bad_request")] * rows
+    action = "nodes" if b'"nodes"' in line else "register"
+    assert served.audited() == [(action, "refused", "bad_request")] * rows
 
 
 @pytest.mark.parametrize("verb", ["clear", "unhold", "init"])

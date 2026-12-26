@@ -13,6 +13,7 @@ A binary frame is refused: the transport is aborted and `TransportRefusal("binar
 
 from __future__ import annotations
 
+import logging
 import ssl as _ssl
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -30,6 +31,11 @@ SCHEMES: tuple[str, ...] = ("ws", "wss")
 MAX_FRAME_BYTES = 1 << 20
 # the close code of a connection refused with a reason (policy violation)
 REFUSED_CODE = 1008
+# the close codes the library sends of a message it cannot read: protocol error, bad data, too long
+UNREADABLE_CODES: tuple[int, ...] = (1002, 1007, 1009)
+# the library's server logs a request's line and headers at DEBUG, which this logger never is (B.7)
+_SERVER_LOG = logging.getLogger("ralphd.dist.listener")
+_SERVER_LOG.setLevel(logging.INFO)
 # why a link that missed a deadline ended: before its handshake was over, and after
 HANDSHAKE_TIMEOUT = "handshake_timeout"
 HEARTBEAT_TIMEOUT = "heartbeat_timeout"
@@ -165,6 +171,7 @@ def listen(
         close_timeout=None,
         open_timeout=open_timeout,
         max_size=MAX_FRAME_BYTES,
+        logger=_SERVER_LOG,
         **kwargs,
     )
 

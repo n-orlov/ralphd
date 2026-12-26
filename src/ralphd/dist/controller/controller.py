@@ -12,6 +12,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from ralphd.dist.controller.refusals import Refusals
 from ralphd.dist.protocol.clock import Clock, Timer
 from ralphd.dist.protocol.ordering import Inbound
 
@@ -65,3 +66,4 @@ class Controller:
         self.awaited: dict[str, list[asyncio.Future[None]]] = {}
         self.links: dict[str, NodeLink] = {}  # by node name: what is connected now, never durable
         self.link_ids = itertools.count(1)
+        self.refusals = Refusals(clock)  # what is counted of this minute's refusals, never durable

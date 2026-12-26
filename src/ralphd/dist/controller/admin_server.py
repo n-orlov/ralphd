@@ -6,7 +6,8 @@ A write then is one request (principal, action, target, canonical arguments, req
 ledger's transition takes whole, so what is performed is what was authorized
 [``authorized_is_performed``]. The transition commits the write's effect, its request binding and its
 audit row (``ralphd.dist.controller.writes``), and `backup` goes through two; what reads
-runs under the ledger lock, so an answer never shows half a transition. The stop refuses every verb
+runs under the ledger lock, so an answer never shows half a transition. A refused read, and a line with
+a credential, are counted (``ralphd.dist.controller.refusals``). The stop refuses every verb
 that mutates [``stop_admission``] and answers the rest; a run's hold refuses what would act on that
 run [``hold_admission``]. No verb clears a stop or a hold.
 """
@@ -79,23 +80,37 @@ class Admin:
             arguments = self._read(line)
             # under ``auth: none`` no credential is accepted, and none is served as `local`
             if arguments.token is not None:
+                self._tally(_unauthenticated(arguments), "bad_credential_shape")
                 raise admin.Refused("bad_credential_shape")
             verb = arguments.verb
             if verb not in self._verbs:
                 raise admin.Refused("unknown_verb")
-            answer = await self._verbs[verb](arguments)
+            try:
+                answer = await self._verbs[verb](arguments)
+            except (wire.LineRefused, admin.Refused, listing.ListingRefused) as refused:
+                if verb not in wire.WRITE_VERBS:  # a write's refusal has its own row
+                    self._tally(_refused_read(arguments), refused.reason)
+                raise
         except (wire.LineRefused, admin.Refused, listing.ListingRefused, backup.BackupRefused) as refused:
             return admin.refusal(refused.reason)
         return {"ok": True, **answer}
 
+    def _tally(self, request: audit.Request, reason: str) -> None:
+        self.controller.refusals.tally(self.ledger, request, reason)
+
     def _read(self, line: bytes | str) -> wire.Line:
-        """The line's envelope; the refusal of one that names a write has its row."""
+        """The line's envelope; the refusal of one that names a write has its row, and that of one
+        with a credential or that names a read is counted."""
         try:
             return wire.decode_envelope(line)
         except wire.LineRefused as refused:
             asked = wire.refused_write(line)
             if asked is not None:
                 writes.refused(self.controller, self.ledger, _refused_request(asked), refused.reason)
+            elif wire.carries_token(line):
+                self._tally(audit.Request(None, "socket"), refused.reason)
+            elif (verb := wire.refused_read(line)) is not None:
+                self._tally(audit.Request(audit.LOCAL, "socket", policy.VERB_ACTIONS.get(verb)), refused.reason)
             raise
 
     def _authorize(self, asked: wire.Line) -> None:
@@ -344,6 +359,24 @@ def dispatched() -> tuple[str, ...]:
     interface opens and reads nothing, so this one is given no controller and no ledger."""
     nothing: Any = None
     return tuple(Admin(nothing, nothing, catalogue="")._verbs)
+
+
+def _unauthenticated(asked: wire.Line) -> audit.Request:
+    """A line with a credential that is not accepted: of its claims the row holds the action alone."""
+    action = None
+    if asked.verb == "command":
+        kind = asked.args.get("kind")
+        action = kind if isinstance(kind, str) and kind in policy.KINDS else None
+    else:
+        action = policy.VERB_ACTIONS.get(asked.verb)
+    return audit.Request(None, "socket", action)
+
+
+def _refused_read(asked: wire.Line) -> audit.Request:
+    """A refused read of `local`: its action, and the run it asked about when that is a run's id."""
+    run = asked.args.get("run")
+    target = run if isinstance(run, str) and engine_records.is_run_id(run) else None
+    return audit.Request(audit.LOCAL, "socket", policy.VERB_ACTIONS[asked.verb], target)
 
 
 def _refused_request(asked: wire.Line) -> audit.Request:

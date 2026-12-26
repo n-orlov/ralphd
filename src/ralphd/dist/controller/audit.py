@@ -5,7 +5,8 @@ Each returns the
 row are one commit.
 
 An audit row never holds a credential, an argument's text or free text a caller supplied. An id or a
-target longer than `schema2.MAX_FIELD_BYTES`, or shaped like a digest, is held as its digest. A row for
+target longer than `schema2.MAX_FIELD_BYTES`, or shaped like a digest or like one of our tokens, is held
+as its digest. A row for
 a caller who was not authenticated has no principal, and nothing that caller claimed but a node name on
 the worker listener.
 
@@ -64,8 +65,9 @@ def digest(arguments: bytes) -> str:
     return hashlib.sha256(arguments).hexdigest()
 
 
-def _is_node_name(name: str | None) -> bool:
-    return bool(name) and len(name.encode("utf-8")) <= MAX_NAME_BYTES
+def is_node_name(name: str | None) -> bool:
+    """Whether what a caller who was not authenticated says is a node name may be recorded."""
+    return bool(name) and len(name.encode("utf-8")) <= MAX_NAME_BYTES and not schema2.token_shaped(name)
 
 
 def audit_row(
@@ -76,7 +78,7 @@ def audit_row(
     command = who is not None and request.action in schema2.COMMAND_ACTIONS
     target = request.target
     # of such a caller's claims only a node name is kept, which the worker listener alone takes
-    if who is None and not (request.interface == "worker" and _is_node_name(target)):
+    if who is None and not (request.interface == "worker" and is_node_name(target)):
         target = None
     # the number is taken as the row is written, so the rows of one transition follow one another
     return Write(

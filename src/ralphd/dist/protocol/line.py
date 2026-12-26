@@ -18,6 +18,7 @@ from ralphd.dist.protocol import codec
 from ralphd.dist.protocol.frames import ABORT_KIND
 
 WRITE_VERBS: tuple[str, ...] = ("register", "submit", "resume", "command", "abort", "backup")
+READ_VERBS: tuple[str, ...] = ("runs", "jobs", "assignments", "events", "nodes", "catalogue")
 
 # each verb's `args`: (required, optional). ANY is judged by the verb itself
 _PAGE: dict[str, codec.Field] = {"run": codec.STR, "limit": codec.ANY, "cursor": codec.ANY}
@@ -99,6 +100,23 @@ def _string(text: str) -> str | None:
     except codec.CodecError:
         return None
     return value if isinstance(value, str) else None
+
+
+def carries_token(data: bytes | str) -> bool:
+    """Whether a line that `decode_envelope` refused has a member ``token``: its sender presents a
+    credential, and is nobody until it is judged."""
+    text = data if isinstance(data, str) else data.decode("utf-8", "surrogateescape")
+    return "token" in _named(text, ("token",))
+
+
+def refused_read(data: bytes | str) -> str | None:
+    """The read that a line `decode_envelope` refused asks, for its counted refusal: ``None`` when no
+    ``verb`` of it names a read, and the empty string when it names more than one."""
+    text = data if isinstance(data, str) else data.decode("utf-8", "surrogateescape")
+    verbs = {_string(value) for value in _named(text, ("verb",)).get("verb", [])}
+    if verbs.isdisjoint(READ_VERBS):
+        return None
+    return verbs.pop() if len(verbs) == 1 else ""
 
 
 def refused_write(data: bytes | str) -> Line | None:

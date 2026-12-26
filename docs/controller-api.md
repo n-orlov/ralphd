@@ -70,6 +70,9 @@ There are none.
 The API refuses nothing, having no request to judge. The admin socket's refusals are in
 [distributed.md](distributed.md#the-admin-interface).
 
+A refused read, and a failure to authenticate, is recorded in the audit log at a bounded rate
+([counted refusals](distributed.md#counted-refusals)).
+
 ## Streaming
 
 Nothing is streamed.

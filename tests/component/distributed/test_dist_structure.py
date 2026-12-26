@@ -537,7 +537,8 @@ def package_sources() -> dict[str, str]:
 CALLS: dict[str, str] = {
     # -- the controller: a worker's connection, its hello --
     "controller.start.main": "&serve_forever _start",
-    "controller.start._start": "check_actions check_worker_listener check_directories open_catalogue .serve",
+    "controller.start._start": "check_actions check_worker_listener check_directories open_catalogue .serve"
+    " controller.refusals.Refusals.write_counts",
     "controller.start.check_actions": "controller.policy.unlisted !unlisted_route_refused",
     "controller.start.check_worker_listener": "!offloopback_needs_node_key",
     "controller.start.check_directories": "protocol.private.problem",
@@ -546,7 +547,8 @@ CALLS: dict[str, str] = {
     "controller.start.serve_forever": "&controller.links.serve_link controller.admin_server.serve"
     " protocol.transport.listen",
     "protocol.transport.listen": "&.handler",
-    "controller.links.serve_link": "accept_hello admit receive controller.delivery.end_link",
+    "controller.links.serve_link": "accept_hello admit receive controller.delivery.end_link _count_opening*3",
+    "controller.links._count_opening": "controller.refusals.Refusals.tally",
     "controller.links.accept_hello": "controller.manifest_transition.apply_hello",
     "controller.manifest_transition.apply_hello": "&apply_hello.decide controller.ledger.Ledger.transition"
     " protocol.frames.decode_frame",
@@ -652,7 +654,15 @@ CALLS: dict[str, str] = {
     "controller.admin_server._connection": "Admin.handle",
     "controller.admin_server.Admin.handle": "Admin._verbs",
     "controller.admin_server.Admin._authorize": "controller.policy.action_of controller.policy.allowed",
-    "controller.admin_server.Admin._read": "controller.writes.refused",
+    "controller.admin_server.Admin._read": "controller.writes.refused Admin._tally",
+    "controller.admin_server.Admin._tally": "controller.refusals.Refusals.tally",
+    # -- the controller: counted refusals --
+    "controller.refusals.Refusals.tally": "Refusals.write_counts Refusals._commit Refusals._arm",
+    "controller.refusals.Refusals.write_counts": "Refusals._commit",
+    "controller.refusals.Refusals._arm": "&Refusals._due protocol.clock.SystemClock.call_later",
+    "controller.refusals.Refusals._due": "Refusals._arm Refusals.write_counts",
+    "controller.refusals.Refusals._commit": "&Refusals._commit.decide controller.ledger.Ledger.transition",
+    "controller.refusals.Refusals._commit.decide": "controller.audit.refusal_rows",
     "controller.admin_server.Admin._verbs": "Admin._write",
     "controller.admin_server.Admin._write": "Admin._written Admin._effects Admin._bound !authorized_is_performed",
     "controller.admin_server.Admin._effects": "Admin._register Admin._submit Admin._resume Admin._backup",
@@ -856,6 +866,9 @@ ENTRIES: dict[str, str] = {
     # an operator's line that is refused before it is a request; `handle` declares what a request comes to
     "controller.admin_server.Admin._read":
         "audit_with_write ledger_atomic",
+    # a refusal that is counted: of a read, or of a line by a caller who presents a credential
+    "controller.admin_server.Admin._tally":
+        "audit_with_write ledger_atomic",
     # the retransmission timer
     "controller.delivery._interval":
         "end_link_on_dead_frame",
@@ -907,6 +920,11 @@ ENTRIES: dict[str, str] = {
         "signal_proves_abort unmatched_exit_ambiguous",
 }
 
+# -- the one transition a caller who was not authenticated reaches (B.7), in the module that has it --
+COUNTED = "controller.refusals.Refusals._commit.decide"
+# the one function it, or anything else of its module, may come to that writes, and what that writes
+COUNTED_WRITES = ("controller.audit.audit_row", "audit_log")
+
 # -- what writes the catalogue: each function that constructs a `Write`, and each that calls one --
 
 # handed to `.transition(` by the one function that calls it
@@ -916,6 +934,7 @@ HANDED: dict[str, str] = {
     "controller.classification.receive.decide": "controller.classification.receive",
     "controller.delivery.record_disconnect.decide": "controller.delivery.record_disconnect",
     "controller.manifest_transition.apply_hello.decide": "controller.manifest_transition.apply_hello",
+    "controller.refusals.Refusals._commit.decide": "controller.refusals.Refusals._commit",
     "controller.start.recover_backups.record": "controller.start.recover_backups",
     "controller.writes.commit.decide": "controller.writes.commit",
     "controller.writes.refused.row": "controller.writes.refused",
@@ -947,7 +966,8 @@ CALLERS: dict[str, str] = {
     "controller.audit.acceptance_rows": "controller.admin_server.Admin._commit.decide controller.commands._bind",
     "controller.audit.replay_rows": "controller.admin_server.Admin._commit.decide"
     " controller.admin_server.Admin._backup.begin controller.commands._bind",
-    "controller.audit.refusal_rows": "controller.writes.commit.decide controller.writes.refused.row",
+    "controller.audit.refusal_rows": "controller.writes.commit.decide controller.writes.refused.row"
+    " controller.refusals.Refusals._commit.decide",
     "controller.audit.backup_started": "controller.admin_server.Admin._backup.begin",
     "controller.audit.backup_finished": "backups_unfinished controller.admin_server.Admin._copy.finish",
     "controller.audit.backups_unfinished": "controller.start.recover_backups.record",
@@ -1134,6 +1154,32 @@ def write_problems(package: Package) -> list[str]:
     return found
 
 
+def counted_problems(package: Package) -> list[str]:
+    """Each way the counted refusals' transition could write anything but audit rows of refusals."""
+    module = COUNTED.partition(".Refusals.")[0]
+    own = [name for name in package.functions if name.startswith(f"{module}.")]
+    found = [f"{name} hands a transition {reference}" for name in own
+             for reference in sorted(package.functions[name].transition_refs)
+             if reference in package.functions and reference != COUNTED]
+    seen: set[str] = set()
+    waiting = list(own)
+    while waiting:  # everything the module so much as names, the ledger's own writes apart
+        name = waiting.pop()
+        if name in seen or name.startswith("controller.ledger."):
+            continue
+        seen.add(name)
+        waiting += [full for reference in package.functions[name].refs
+                    if (full := package.defined_as(reference.removeprefix("&"))) in package.functions]
+    writer, table = COUNTED_WRITES
+    found += [f"{name} constructs a Write" for name in sorted(seen) if package.functions[name].names_write
+              and name != writer]
+    found += [f"{scope} writes {written}" for scope, written, _ in package.statements
+              if scope in seen and (scope, written) != COUNTED_WRITES]
+    if writer not in seen or (writer, table) not in {(scope, written) for scope, written, _ in package.statements}:
+        found.append(f"{COUNTED} no longer comes to {writer}")
+    return found
+
+
 @functools.cache
 def whole_package() -> Package:
     return Package(package_sources())
@@ -1154,6 +1200,41 @@ def test_each_entry_point_reaches_its_guards(package: Package) -> None:
 
 def test_each_writer_of_a_catalogue_table_is_called_only_from_a_transition(package: Package) -> None:
     assert write_problems(package) == []
+
+
+def test_the_transition_without_a_principal_writes_counted_refusal_rows_alone(package: Package) -> None:
+    assert counted_problems(package) == []
+
+
+@pytest.mark.parametrize(
+    "before, after, reported",
+    [
+        pytest.param(
+            "        def decide(view: View) -> Decision:\n",
+            "        def decide(view: View) -> Decision:\n            Write('DELETE FROM holds')\n",
+            "controller.refusals.Refusals._commit.decide writes holds",
+            id="a_write_of_its_own",
+        ),
+        pytest.param(
+            "                for one in counted\n",
+            "                for one in counted if audit.binding_row(one.request, state='final', outcome=1, generation=1)\n",
+            "controller.audit.binding_row writes request_bindings",
+            id="a_request_binding",
+        ),
+        pytest.param(
+            "        ledger.transition(decide)\n",
+            "        ledger.transition(decide)\n        ledger.transition(audit.backups_unfinished)\n",
+            "controller.refusals.Refusals._commit hands a transition controller.audit.backups_unfinished",
+            id="a_second_transition",
+        ),
+    ],
+)
+def test_a_write_planted_in_the_counted_transition_is_rejected(
+    package: Package, before: str, after: str, reported: str
+) -> None:
+    source = package.sources["controller.refusals"]
+    assert source.count(before) == 1
+    assert reported in counted_problems(package.changed("controller.refusals", source.replace(before, after)))
 
 
 def test_every_guard_is_required_of_an_entry_point(package: Package) -> None:

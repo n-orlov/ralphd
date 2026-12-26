@@ -4,7 +4,8 @@ A link gets its id from the controller. A `hello` that passes admission
 (``ralphd.dist.controller.manifest_transition``) supersedes the node's live link, whose transport is
 ended; a refused or dropped one supersedes nothing. A link that ends is written to the node's
 disconnect history (``ralphd.dist.controller.delivery``), and so is the refusal of an unregistered
-name. After the welcome, `receive` takes the worker's frames in link order (P.11).
+name. A connection refused before it is a link is counted (``ralphd.dist.controller.refusals``). After
+the welcome, `receive` takes the worker's frames in link order (P.11).
 
 A connection has the heartbeat deadline to say its `hello`, to take its welcome and, from then on,
 for each next frame; a `heartbeat` is queued on the link each heartbeat interval. A connection that
@@ -22,7 +23,7 @@ from typing import Any
 
 from websockets.exceptions import ConnectionClosed, ConnectionClosedOK
 
-from ralphd.dist.controller import assignments, commands, delivery, manifest_transition
+from ralphd.dist.controller import assignments, audit, commands, delivery, manifest_transition
 from ralphd.dist.controller.classification import Classified
 from ralphd.dist.controller.controller import Controller, NodeLink
 from ralphd.dist.controller.delivery import end_link, record_disconnect
@@ -43,7 +44,8 @@ def accept_hello(
     """
     admission = manifest_transition.apply_hello(ledger, message)
     commands.wake(controller, ledger)  # a manifest may have brought answers
-    if admission.reason == manifest_transition.NODE_UNKNOWN:
+    # a name no row may hold leaves none
+    if admission.reason == manifest_transition.NODE_UNKNOWN and audit.is_node_name(admission.manifest["name"]):
         record_disconnect(
             controller, ledger, admission.manifest["name"], next(controller.link_ids), "closed"
         )
@@ -213,6 +215,17 @@ async def _beat(controller: Controller, node: str, link: int, interval: float) -
         delivery.send(current, "heartbeat")
 
 
+def _count_opening(
+    controller: Controller, ledger: Ledger, connection: Any, reason: str, node: str | None = None
+) -> None:
+    """One refused opening of the worker listener: who was refused is not authenticated, and its row
+    holds the peer's address, the reason and at most a node name."""
+    address = getattr(connection, "remote_address", None)  # a transport need not have one
+    peer = address[0] if address else None
+    request = audit.Request(None, "worker", "connect", node if audit.is_node_name(node) else None, peer=peer)
+    controller.refusals.tally(ledger, request, reason)
+
+
 async def serve_link(
     controller: Controller,
     ledger: Ledger,
@@ -234,13 +247,19 @@ async def serve_link(
     watch.arm()
     try:
         message = await connection.recv()
-    except ConnectionClosed:
+    except ConnectionClosed as closed:
         if watch.passed:
             print(f"controller: a connection ended: {transport.HANDSHAKE_TIMEOUT}", file=sys.stderr, flush=True)
+            _count_opening(controller, ledger, connection, transport.HANDSHAKE_TIMEOUT)
+        elif closed.sent is not None and closed.sent.code in transport.UNREADABLE_CODES:
+            _count_opening(controller, ledger, connection, "unreadable")
         return
     finally:
         watch.cancel()
     admission, link = accept_hello(controller, ledger, message, connection)
+    if admission.outcome in ("unreadable", "refused", "dropped"):
+        name = None if admission.manifest is None else admission.manifest["name"]
+        _count_opening(controller, ledger, connection, admission.reason or admission.outcome, name)
     if admission.outcome in ("refused", "dropped"):
         reason = admission.reason or admission.outcome
         await transport.refuse(connection, reason, clock=controller.clock, deadline=deadline)

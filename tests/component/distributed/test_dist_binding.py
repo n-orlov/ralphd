@@ -358,6 +358,22 @@ def everything(path: Path) -> list[str]:
         return list(conn.iterdump())
 
 
+def generation_of(dumped: list[str]) -> int:
+    [row] = [line for line in dumped if line.startswith('INSERT INTO "catalogue_meta"')]
+    return int(row.split(",")[3])
+
+
+def assert_counted(before: list[str], after: list[str]) -> None:
+    """`after` is `before` with an impostor's counted refusal: its audit row and the generation of the
+    commit that wrote it."""
+    added = [line for line in after if line not in before]
+    [row] = [line for line in added if 'INSERT INTO "audit_log"' in line]
+    assert "NULL,NULL,NULL,'worker','127.0.0.1','connect','node-a',NULL,'refused','identity_mismatch'" in row
+    assert [line for line in added if "audit_log" not in line and "catalogue_meta" not in line] == []
+    assert len(after) == len(before) + 1
+    assert generation_of(after) == generation_of(before) + 1
+
+
 def genuine_hello(attempt: int = 3) -> str:
     return manifests.hello([manifests.assignment_entry(n) for n in (1, 2, 3)], attempt=attempt)
 
@@ -377,7 +393,7 @@ async def test_an_impostor_is_refused_and_the_live_link_kept(seeded, tmp_path, a
 
         assert ended.value.rcvd.reason == "identity_mismatch"
         assert seeded.controller.links["node-a"].link == live and seeded.eligible()
-        assert everything(tmp_path) == before
+        assert_counted(before, everything(tmp_path))
     assert seam.hits()["impostor_refused"] > 0
 
 
@@ -412,7 +428,11 @@ async def test_reregistered_name_inherits_nothing(seeded, tmp_path) -> None:
                     async with new.running(url):
                         await wait_for_event_async(lambda: refusals() == 1 or None, what="the refusal")
                         assert seeded.controller.links["node-a"].link == live
-                        assert everything(tmp_path) == before
+                        # counted once: the dials that follow are the rest of its minute, which the
+                        # fake clock never ends
+                        counted = everything(tmp_path)
+                        assert_counted(before, counted)
+                        before = counted
 
                         await old.close()
                         await wait_for_event_async(
