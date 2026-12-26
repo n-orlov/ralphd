@@ -277,6 +277,7 @@ class Admin:
         self._asked(asked)
         def look(view: View) -> list[dict[str, Any]]:
             registered = dict(view.rows("SELECT name, installation FROM nodes"))
+            revoked = {name for (name,) in view.rows("SELECT name FROM nodes WHERE revoked_generation IS NOT NULL")}
             # an unregistered name is known only by its disconnect history
             names = set(registered).union(name for (name,) in view.rows("SELECT DISTINCT node FROM node_disconnects"))
             found = []
@@ -289,6 +290,7 @@ class Admin:
                 found.append({
                     "node": name,
                     "identity": registered.get(name),
+                    "revoked": name in revoked,
                     "eligible": current is not None and current.eligible,
                     "link": None if current is None else current.link,
                     "disconnects": [{"link": link, "cause": cause, "at": at} for link, cause, at in reversed(last)],

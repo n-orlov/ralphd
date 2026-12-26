@@ -537,7 +537,9 @@ def test_nodes_shows_identity_link_eligibility_and_the_last_64_disconnects(serve
     assert (a["node"], a["identity"], a["eligible"], a["link"]) == ("node-a", "inst-a", True, 72)
     assert [d["link"] for d in a["disconnects"]] == list(range(7, 71))
     assert a["disconnects"][-1] == {"link": 70, "cause": causes[70 % 4], "at": "t70"}
-    assert b == {"node": "node-b", "identity": "inst-b", "eligible": False, "link": None, "disconnects": []}
+    assert b == {
+        "node": "node-b", "identity": "inst-b", "revoked": False, "eligible": False, "link": None, "disconnects": [],
+    }
     # an unregistered name is known by its history alone
     assert (x["node"], x["identity"], [d["link"] for d in x["disconnects"]]) == ("node-x", None, [71])
     served.controller.links["node-b"] = NodeLink(link=73, eligible=False)

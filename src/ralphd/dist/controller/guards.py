@@ -233,10 +233,9 @@ GUARDS: dict[str, tuple[Witness, ...]] = {
     "one_open_token": (
         _row("enrolment", "one_open_token", "a_second_token", REFUSAL)._replace(codes=("enrolment_token_revoked",)),
     ),
-    "key_change_closes_tokens": (
-        _row("enrolment", "key_change_closes_tokens", "a_first_key_by_register", REFUSAL)._replace(
-            codes=("enrolment_token_revoked",)
-        ),
+    "key_change_closes_tokens": tuple(
+        _row("enrolment", "key_change_closes_tokens", path, REFUSAL)._replace(codes=("enrolment_token_revoked",))
+        for path in ("a_first_key_by_register", "a_revocation")
     ),
     "enrol_atomic": (
         _row("enrolment", "enrol_atomic", "two_enrols_with_one_token", REFUSAL)._replace(
@@ -248,8 +247,9 @@ GUARDS: dict[str, tuple[Witness, ...]] = {
             codes=("key_not_acceptable",)
         ),
     ),
-    "key_change_ends_link": (
-        _row("enrolment", "key_change_ends_link", "a_replacement_by_enrol", REFUSAL)._replace(codes=("stale",)),
+    "key_change_ends_link": tuple(
+        _row("enrolment", "key_change_ends_link", change, REFUSAL)._replace(codes=("stale",))
+        for change in ("a_replacement_by_enrol", "a_revocation")
     ),
     "offloopback_needs_node_key": (
         _row(

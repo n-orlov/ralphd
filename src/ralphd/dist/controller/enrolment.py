@@ -1,4 +1,4 @@
-"""Enrolment tokens and the `enrol` transition at the controller (PRD C.4, C.5).
+"""Enrolment tokens, the `enrol` transition and a node's revocation at the controller (PRD C.4, C.5).
 
 A token is ``rdc_n_<controller id>_<token id>_<secret>``, with the secret, the id, the stored digest
 and the comparison of an API token (``ralphd.dist.controller.tokens``). It is for one node name, and a
@@ -18,6 +18,11 @@ clock as it stands within the transition, and the key. A key that stopped being 
 again [``dead_key_stays_dead``]. An acceptance has its audit row, of the principal ``node:<name>``, whose
 target is the token's id. A refusal writes nothing here: its caller counts it (B.7). A key that changes
 ends the node's link (``delivery.key_changed``).
+
+`revoke` is a client's write too. It makes a node ``revoked``, its current key dead, closes the name's
+open token and ends its link. Of a revoked node, and of a name that has only a token, it closes the
+token and registers nothing; a name with neither is refused ``node_not_found``. No run of the node is
+touched: its runs wait for it, as for any absent node. The stop does not bar it (B.7).
 """
 
 from __future__ import annotations
@@ -37,7 +42,8 @@ from ralphd.dist.protocol import frames, names, seam
 from ralphd.dist.store import schema2
 
 PREFIX = schema2.TOKEN_PREFIXES[1]
-ISSUE, ENROL = "enrolment_token", "enrol"
+ISSUE, ENROL, REVOKE = "enrolment_token", "enrol", "node_revoke"
+NODE_NOT_FOUND = "node_not_found"
 DEFAULT_HOURS = 24
 MAX_HOURS = 30 * 24
 _HOUR = 60 * 60
@@ -134,6 +140,41 @@ def issue(controller: Controller, ledger: Ledger, request: audit.Request) -> dic
         return Decision(made, [writes.Done({**outcome, "token": minted.token})])
 
     return writes.commit(controller, ledger, request, judge=judge).answer
+
+
+def revoke(controller: Controller, ledger: Ledger, request: audit.Request) -> dict[str, Any]:
+    """Revoke the node that `request`'s target names; the answer is its ``node``.
+
+    A name that has no node and no open enrolment token is refused ``node_not_found``. A retry gets the
+    recorded answer and changes nothing: a key the node has been given since keeps its link.
+    """
+    node = request.target
+    assert node is not None
+
+    def judge(view: View, at: str) -> Decision:
+        found = writes.earlier(view, request)
+        if found is not None:
+            replay = audit.replay_rows(request, at=at, state=found.state)
+            return Decision(replay, [writes.Done(found.outcome, replayed=True)])
+        registered = view.one("SELECT revoked_generation FROM nodes WHERE name = ?", (node,))
+        if registered is None and not view.one(
+            "SELECT 1 FROM enrolment_tokens WHERE node = ? AND state = 'open'", (node,)
+        ):
+            raise admin.Refused(NODE_NOT_FOUND)
+        made = [close_open(node)] if seam.enabled("key_change_closes_tokens") else []
+        if registered is not None and registered[0] is None:
+            made += [
+                Write("UPDATE nodes SET revoked_generation = ? WHERE name = ?", (view.next_generation, node)),
+                Write("UPDATE node_keys SET current = 0 WHERE node = ? AND current = 1", (node,)),
+            ]
+        outcome = {"node": node}
+        made += audit.acceptance_rows(view, request, at=at, outcome=outcome)
+        return Decision(made, [writes.Done(outcome)])
+
+    done = writes.commit(controller, ledger, request, judge=judge)
+    if not done.replayed:
+        delivery.key_changed(controller, ledger, node)  # nothing awaited since the commit
+    return done.answer
 
 
 def _presented(view: View, offer: Offer) -> tuple[str, str, int, str | None] | None:

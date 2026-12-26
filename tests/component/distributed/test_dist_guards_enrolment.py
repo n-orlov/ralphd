@@ -23,6 +23,7 @@ from tests.component.distributed.test_dist_enrolment import (
     served,  # noqa: F401 - fixture
     stale_frame_after_a_replacement,
 )
+from tests.component.distributed.test_dist_revocation import revoke, stale_frame_after_a_revocation
 
 pytestmark = pytest.mark.component
 
@@ -37,15 +38,24 @@ def test_guard_one_open_token(state: str, served) -> None:  # noqa: F811
     )
 
 
-@pytest.mark.parametrize("path", ["a_first_key_by_register"])
+@pytest.mark.parametrize("path", ["a_first_key_by_register", "a_revocation"])
 def test_guard_key_change_closes_tokens(path: str, served) -> None:  # noqa: F811
-    register(served)
+    register(served, key=None if path == "a_first_key_by_register" else FIRST)
     token = issue(served)["token"]
     with nominated.transition():
-        register(served, key=FIRST)
-    assert enrol(served, SECOND, token) == "enrolment_token_revoked", (
-        "refusal: a token issued before the node's key changed was not refused enrolment_token_revoked"
-    )
+        if path == "a_first_key_by_register":
+            register(served, key=FIRST)
+        else:
+            revoke(served)
+    answer = enrol(served, SECOND, token)
+    if path == "a_first_key_by_register":
+        assert answer == "enrolment_token_revoked", (
+            "refusal: a token issued before the node's key changed was not refused enrolment_token_revoked"
+        )
+    else:
+        assert answer == "enrolment_token_revoked", (
+            "refusal: a token open at a revocation was not refused enrolment_token_revoked"
+        )
 
 
 def _offer(served, key, token: str) -> enrolment.Offer:  # noqa: F811
@@ -91,8 +101,14 @@ def test_guard_dead_key_stays_dead(key: str, served) -> None:  # noqa: F811
     assert answer == "key_not_acceptable", "refusal: a dead key offered again was not refused key_not_acceptable"
 
 
-@pytest.mark.parametrize("change", ["a_replacement_by_enrol"])
+@pytest.mark.parametrize("change", ["a_replacement_by_enrol", "a_revocation"])
 def test_guard_key_change_ends_link(change: str, served) -> None:  # noqa: F811
     with nominated.transition():
-        delivery, _ = stale_frame_after_a_replacement(served)
-    assert delivery == "sent", "refusal: a frame of the link a key change ended was applied and not refused stale"
+        if change == "a_replacement_by_enrol":
+            delivery, _ = stale_frame_after_a_replacement(served)
+        else:
+            delivery, _ = stale_frame_after_a_revocation(served)
+    if change == "a_replacement_by_enrol":
+        assert delivery == "sent", "refusal: a frame of the link a key change ended was applied and not refused stale"
+    else:
+        assert delivery == "sent", "refusal: a frame of the link a revocation ended was applied and not refused stale"

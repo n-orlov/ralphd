@@ -217,7 +217,8 @@ A token's expiry is judged by the clock as it stands within the transition, not 
 
 **A dead key**, one that stopped being current, opens no link and is never enrolled again
 [`dead_key_stays_dead`]. **A change of a node's key ends the node's link in the same step**
-[`key_change_ends_link`]: a replacement, and a first key for a node that had none. Every frame of that
+[`key_change_ends_link`]: a replacement, a first key for a node that had none, and a
+[revocation](#revocation). Every frame of that
 link not yet applied is stale, nothing more is sent on it, and an admission still waiting for the ledger
 fails ("What was proven must still hold" above).
 
@@ -225,6 +226,22 @@ An accepted `enrol` has an audit row on the interface `worker`, of the principal
 target is the token's id; the repeat of one is marked `replayed`. It has no request id. A refused one is
 [counted](#counted-refusals), as every refused opening is, and writes nothing else; under the stop the
 token stays open.
+
+### Revocation
+
+A node's revocation is a write of the controller's ledger (`ralphd.dist.controller.enrolment`) that no
+route or verb reaches; it has a request id, a request binding and an audit row, whose target is the
+node name, and it works under the stop. In one transition it makes a node with a key, or one that never
+had one, `revoked`: its current key is dead and the name's open [enrolment token](#enrolment) is
+closed, so an `enrol` with it is `enrolment_token_revoked`. Its link ends as for any change of its key.
+Of a node that is revoked already, and of a name that has only an open token, it closes the token and
+registers nothing. A name with no node and no open token is `node_not_found` (`404`).
+
+**Its runs are not settled, moved or held.** No row of a run changes: they wait, as for any absent
+node, and an engine that is running there runs on. The node is refused `node_revoked` at its `connect`,
+and `nodes` shows it `revoked`. The way back is a new token and an enrolment of a new key, after which
+the node's link is admitted as before and its runs go on: what its worker had not had acknowledged is
+sent again.
 
 ### The transport
 
@@ -336,7 +353,8 @@ it ("Resume" below). `payload` replaces the current epoch's; without it the same
 and `cursor` the next page's token, `null` on the last page. An event's `content` is its canonical JSON
 text. A submitted job has no run row until its first assignment.
 
-`nodes` lists each registered name, by name, with its `identity`, `eligible`, its current `link` (`null`
+`nodes` lists each registered name, by name, with its `identity`, whether it is `revoked`
+([revocation](#revocation)), `eligible`, its current `link` (`null`
 when it has none) and `disconnects`, the last 64 links' `link`, `cause` (`heartbeat_timeout`, `closed`,
 `error` or `handshake_timeout`) and `at`, the controller's clock time, oldest first. A name that has only
 a disconnect history is listed with a `null` identity.
@@ -386,13 +404,14 @@ under it, and nothing that the stop bars becomes possible through them.
 |---|---|
 | 400 | `bad_request`, `unknown_verb`, `request_id_required`, `unknown_command_kind`, `bad_credential_shape`, `bad_run`, `bad_cursor`, `bad_limit`, `run_required`, `backup_target`, `node_key_missing` |
 | 403 | `not_allowed` |
-| 404 | `run_not_found`, `token_not_found` |
+| 404 | `run_not_found`, `token_not_found`, `node_not_found` |
 | 409 | `node_registered`, `identity_registered`, `key_not_acceptable`, `run_owned`, `held`, `command_id_reused`, `not_assigned`, `abort_not_accepted`, `already_finished`, `not_settled`, `succeeded`, `token_name_taken` |
 | 500 | `backup_failed` |
 | 503 | `stopped`, `node_absent`, `node_unreachable`, `abort_unavailable_offline` |
 
 `token_not_found` and `token_name_taken` are refusals of the writes of [API
-tokens](controller-api.md#api-tokens), which no verb of this socket makes.
+tokens](controller-api.md#api-tokens), and `node_not_found` of a [revocation](#revocation), which no verb
+of this socket makes.
 
 ### Counted refusals
 

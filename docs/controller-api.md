@@ -73,6 +73,18 @@ reaches that write. A token is what a worker enrols with
 An issue is one ledger transition, with its request binding and audit row, whose target is the node name.
 Under the stop it is refused `stopped`.
 
+### Node revocation
+
+The controller's ledger revokes a node (`ralphd.dist.controller.enrolment`); no route or verb reaches it
+yet. What a revocation does is in [distributed.md](distributed.md#revocation).
+
+- **It is for** one node name. It answers that `node`, and a retry under the same request id answers
+  the same and changes nothing, whatever the node has been given since.
+- **A name that has no node and no open enrolment token** is `node_not_found`.
+
+It is one ledger transition, with its request binding and audit row, whose target is the node name. The
+stop does not bar it.
+
 ## Roles
 
 An action is one semantic operation: each command kind is its own action, as is each kind of read. One

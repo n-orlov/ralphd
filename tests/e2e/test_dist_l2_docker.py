@@ -208,7 +208,7 @@ class Dist:
 
     def node(self, name: str) -> dict:
         return next((one for one in self.look("nodes")["items"] if one["node"] == NODES[name]),
-                    {"eligible": False, "link": None, "identity": None, "disconnects": []})
+                    {"eligible": False, "link": None, "identity": None, "revoked": False, "disconnects": []})
 
     def linked(self, name: str, *, other_than: int | None = None) -> int:
         """Wait for the node's welcomed link (not `other_than`); its id."""
