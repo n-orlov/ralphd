@@ -45,6 +45,10 @@ def test_the_api_doc_shows_the_released_version():
         for hit in re.findall(r'(?:__version__ = |^version = |"ralphd": )"([^"]+)"',
                               (ROOT / rel).read_text(), re.MULTILINE):
             assert hit == RELEASE, (rel, hit)
+    # The two documents that introduce the package name this release too.
+    assert f"`ralphd` (version {RELEASE}, " in (ROOT / "README.md").read_text()
+    assert (f"**Implementation snapshot:** `{RELEASE}`."
+            in (ROOT / "docs" / "solution-tech-spec.md").read_text())
     # The roadmap's newest shipped entry is this release; the superseded 0.40.1 spelling is gone everywhere
     # the release is reported (operator ruling: main already shipped v0.40.2, so 0.40.1 would go backwards).
     roadmap = (ROOT / "docs" / "roadmap.md").read_text()

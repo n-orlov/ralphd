@@ -1,6 +1,6 @@
 # ralphd solution technical specification
 
-**Implementation snapshot:** `0.44.0`.
+**Implementation snapshot:** `0.45.0`.
 
 This document explains how the implemented harness turns a product requirement
 document (PRD) into a durable, supervised coding run. It is intended for engineers
