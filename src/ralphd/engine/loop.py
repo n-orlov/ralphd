@@ -17275,7 +17275,9 @@ class LoopSupervisor:
             return result
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
-        answers = petitions.replacement_answers(text, questions)
+        answers, refused = petitions.replacement_answers(
+            text, questions, tasks)
+        self._emit_amendment_refusals(refused)
         if not answers:
             return result
         for index, answer in answers.items():
@@ -25242,6 +25244,15 @@ class LoopSupervisor:
             self._emit_task_changes()
         return changed
 
+    def _emit_amendment_refusals(self, refusals: list[dict]) -> None:
+        """PRD v0.45 E.2: one `task.criteria_amendment_refused` for each
+        replacement that is not applied."""
+        for r in refusals:
+            self.run.emit(
+                "task.criteria_amendment_refused", target=r["target"],
+                reason=r["reason"], obligation=r.get("obligation"),
+                adjudication=r["adjudication"])
+
     def _apply_criteria_amendments(self, adjudications) -> list[str]:
         """Task 006 (requirement B.1, #114): the write-back half of
         `engine.petitions.criteria_amendment_candidates` -- called from
@@ -25303,12 +25314,8 @@ class LoopSupervisor:
             self.workspace, contract_text=self._contract_text(), run=self.run)
         candidates = petitions.criteria_amendment_candidates(
             adjudications, open_filed, all_tasks)
-        for r in petitions.criteria_amendment_refusals(
-                adjudications, open_filed, all_tasks):
-            self.run.emit(
-                "task.criteria_amendment_refused", target=r["target"],
-                reason=r["reason"], obligation=r.get("obligation"),
-                adjudication=r["adjudication"])
+        self._emit_amendment_refusals(petitions.criteria_amendment_refusals(
+            adjudications, open_filed, all_tasks))
         if not candidates:
             return []
         changed = []

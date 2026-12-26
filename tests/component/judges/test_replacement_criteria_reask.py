@@ -377,25 +377,27 @@ def _plan_ids(sup: LoopSupervisor, *ids: str) -> None:
     atomic_write_json(sup.run.tasks_file, plan)
 
 
-@pytest.mark.parametrize("obligation, ids", [
-    (f"task retired: {CRITERIA}", ["1"]),
-    (f"Task Retired: {CLAUSE}", ["1"]),
-    (f"task `old-report`: {CRITERIA}", ["1"]),
-    (f"task retired : {CRITERIA}", ["1"]),
-    (f"**task retired:** {CRITERIA}", ["1"]),
-    (f"`task 2`: {CRITERIA}", ["1", "2"]),
-    (f"task retired: {CRITERIA}", ["1", "retired"]),
-    (f"task retired: {CRITERIA}", ["1", "retired2"]),
-    (f"task old report: {CRITERIA}", ["1", "old report"]),
+@pytest.mark.parametrize("obligation, ids, asked", [
+    (f"task retired: {CRITERIA}", ["1"], False),
+    (f"Task Retired: {CLAUSE}", ["1"], False),
+    (f"task `old-report`: {CRITERIA}", ["1"], False),
+    (f"task retired : {CRITERIA}", ["1"], False),
+    (f"**task retired:** {CRITERIA}", ["1"], False),
+    (f"`task 2`: {CRITERIA}", ["1", "2"], True),
+    (f"task retired: {CRITERIA}", ["1", "retired"], True),
+    (f"task retired: {CRITERIA}", ["1", "retired2"], False),
+    (f"task old report: {CRITERIA}", ["1", "old report"], False),
 ], ids=["not-in-the-plan", "not-in-the-plan-with-a-clause", "with-a-hyphen",
         "space-before-the-colon", "bold", "in-backticks", "in-the-plan",
         "a-longer-id-in-the-plan", "an-id-with-a-space"])
 @pytest.mark.parametrize("ruled", ["with-a-replacement", "without"])
 @pytest.mark.parametrize("kind", KINDS)
 def test_a_petition_that_names_another_task_changes_no_criteria(
-        tmp_path, kind, ruled, obligation, ids):
+        tmp_path, kind, ruled, obligation, ids, asked):
     """`task <id>:` names that task whatever the id looks like, also when the
-    plan does not hold it."""
+    plan does not hold it. Without a replacement in the ruling the judge is
+    `asked` for one when a review was shown the petition (none of the others
+    refers to anything in the run); the answer for task 1 is refused."""
     fields = ({"task_id": "1", "replacement_criteria": NEW_CRITERIA}
               if ruled == "with-a-replacement" else {})
     judge = _Judge([_confirmed(obligation, **fields)])
@@ -406,16 +408,128 @@ def test_a_petition_that_names_another_task_changes_no_criteria(
     _review(sup, kind)
 
     assert judge.prompts
-    criteria = {t["id"]: t["successCriteria"]
-                for t in sup.run.read_tasks()["tasks"]}
-    assert criteria["1"] == CRITERIA
+    assert {t["successCriteria"]
+            for t in sup.run.read_tasks()["tasks"]} == {CRITERIA}
+    assert len(judge.questions) == (1 if asked and not fields else 0)
+    assert _events(sup, "task.criteria_amended") == []
     refused = _events(sup, "task.criteria_amendment_refused")
-    if fields:
-        assert set(criteria.values()) == {CRITERIA}
-        assert judge.questions == []
-        assert _events(sup, "task.criteria_amended") == []
     assert [(e["target"], e["reason"]) for e in refused] == (
-        [("1", petitions.OTHER_TASK)] if fields else [])
+        [("1", petitions.OTHER_TASK)] if fields or asked else [])
+
+
+ANCHORED = f"Requirement A.1 is met, and {CLAUSE}."
+
+
+@pytest.mark.parametrize("name", [
+    "task retired:", "Task Retired:", "task `old-report`:",
+    "task retired :", "**task retired:**",
+], ids=["a-word", "a-capital", "in-backticks", "space-before-the-colon",
+        "bold"])
+@pytest.mark.parametrize("kind", KINDS)
+def test_an_absent_task_name_is_asked_about_and_its_answer_refused(
+        tmp_path, kind, name):
+    """For the question a name the plan does not hold, with no digit in it,
+    names no task: the text is matched. The answer is for another task than
+    the petition names."""
+    obligation = f"{name} {ANCHORED}"
+    judge = _Judge([_confirmed(obligation)])
+    sup = _setup(tmp_path, judge, obligation=obligation, criteria=ANCHORED)
+
+    _review(sup, kind)
+
+    assert len(judge.questions) == 1
+    assert ANCHORED in judge.questions[0]
+    assert _task(sup)["successCriteria"] == ANCHORED
+    assert _events(sup, "task.criteria_amended") == []
+    refused = _events(sup, "task.criteria_amendment_refused")
+    assert [(e["target"], e["reason"], e["obligation"]) for e in refused] == [
+        ("1", petitions.OTHER_TASK, obligation)]
+    assert refused[0]["adjudication"]["replacement_criteria"] == NEW_CRITERIA
+    _assert_settled(sup, obligation)
+
+
+@pytest.mark.parametrize("name, ptype", [
+    ("task retired:", "environmental"), ("task 99:", "self-referential"),
+], ids=["another-type", "a-name-with-a-digit"])
+@pytest.mark.parametrize("kind", KINDS)
+def test_no_question_for_an_absent_task_that_is_still_a_name(
+        tmp_path, kind, name, ptype):
+    obligation = f"{name} {ANCHORED}"
+    judge = _Judge([_confirmed(obligation)])
+    sup = _setup(tmp_path, judge, obligation=obligation, criteria=ANCHORED,
+                 ptype=ptype)
+
+    _assert_no_question(sup, judge, kind, obligation)
+    assert _events(sup, "task.criteria_amendment_refused") == []
+
+
+def _replacement(task_id: str) -> dict:
+    return {"task_id": task_id, "replacement_criteria": NEW_CRITERIA}
+
+
+@pytest.mark.parametrize("obligation, answered, applied, refused", [
+    (f"task 1: {CLAUSE}", ["2"], [], [("2", petitions.OTHER_TASK)]),
+    (f"task 1: {CLAUSE}", ["2", "1"], ["1"], [("2", petitions.OTHER_TASK)]),
+    (f"task 1: {CLAUSE}", ["1", "2"], ["1"], [("2", petitions.OTHER_TASK)]),
+    (f"task 1: {CLAUSE}", ["2", "2"], [], [("2", petitions.OTHER_TASK)]),
+    (f"task 1: {CLAUSE}", ["9"], [], [("9", petitions.NO_SUCH_TASK)]),
+    (f"`task 2`: {CRITERIA}", ["1", "2"], ["2"],
+     [("1", petitions.OTHER_TASK)]),
+    (CRITERIA, ["2", "1"], ["2"], []),
+], ids=["another-task", "another-task-before-its-own",
+        "another-task-after-its-own", "another-task-twice",
+        "a-task-the-plan-does-not-hold", "a-marked-name", "unnamed-two-tasks"])
+@pytest.mark.parametrize("kind", KINDS)
+def test_an_answer_is_held_to_the_task_the_petition_names(
+        tmp_path, kind, obligation, answered, applied, refused):
+    judge = _Judge([_confirmed(obligation)],
+                   answer=_answer(*map(_replacement, answered)))
+    sup = _setup(tmp_path, judge, obligation=obligation)
+    _plan_ids(sup, "1", "2")
+    _file_a_shown_petition(sup)
+
+    _review(sup, kind)
+
+    assert len(judge.questions) == 1
+    assert {t["id"]: t["successCriteria"]
+            for t in sup.run.read_tasks()["tasks"]} == {
+        i: NEW_CRITERIA if i in applied else CRITERIA for i in ("1", "2")}
+    assert [e["taskId"] for e in _events(sup, "task.criteria_amended")
+            ] == applied
+    assert [(e["target"], e["reason"]) for e in
+            _events(sup, "task.criteria_amendment_refused")] == refused
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_two_petitions_each_report_the_refusal_of_their_own_answer(
+        tmp_path, kind):
+    """One question covers both. The answer for task 2 belongs to the petition
+    that was asked about task 2, which names a task the plan does not hold."""
+    other = "The log is kept beside the report and is signed."
+    first, second = CRITERIA, f"task retired: {other}"
+    judge = _Judge([_confirmed(first), _confirmed(second)],
+                   answer=_answer(_replacement("2"), _replacement("1")))
+    sup = _setup(tmp_path, judge, obligation=first)
+    _plan_ids(sup, "1", "2")
+    plan = sup.run.read_tasks()
+    plan["tasks"][1]["successCriteria"] = other
+    atomic_write_json(sup.run.tasks_file, plan)
+    reports = sup.run.root / "artifacts" / "reports" / "v0.16-petitions.md"
+    reports.write_text(
+        reports.read_text() + "\n## Petition: two\n\n"
+        f"**Obligation**: {second} requirement A.1\n"
+        "**Type**: self-referential\n**Evidence**: it cannot be signed\n")
+    judge.ruling = _ok(judge.ruling.final_text.replace(
+        second, f"{second} requirement A.1"))
+
+    _review(sup, kind)
+
+    assert len(judge.questions) == 1
+    assert [t["successCriteria"] for t in sup.run.read_tasks()["tasks"]] == [
+        NEW_CRITERIA, other]
+    refused = _events(sup, "task.criteria_amendment_refused")
+    assert [(e["target"], e["reason"], e["obligation"]) for e in refused] == [
+        ("2", petitions.OTHER_TASK, f"{second} requirement A.1")]
 
 
 @pytest.mark.parametrize("obligation, task_id, criteria", [

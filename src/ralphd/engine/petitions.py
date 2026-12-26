@@ -3186,19 +3186,31 @@ def _plan_task_named_by(norm: str, task_ids: set[str]) -> "str | None":
     return None
 
 
+def _task_the_question_reads(norm: str, task_ids: set[str]) -> "str | None":
+    """The task a normalised obligation names for the further question of E.1
+    (`replacement_criteria_questions`): the text starts with `task` and an id
+    of the plan or a name with a digit in it (`_task_named_by`). Any other
+    opening names none there, so the judge is asked about the task whose
+    criteria the text matches. The answer is held to `_plan_task_named_by`,
+    as every replacement is."""
+    named = _task_named_by(norm)
+    if named is not None and (named in task_ids
+                              or any(c.isdigit() for c in named)):
+        return named
+    return None
+
+
 def _obligation_is_about(obligation: str, task: dict,
-                         task_ids: set[str]) -> bool:
+                         named: "str | None") -> bool:
     """Whether `obligation` is about `task`'s own `successCriteria`. One
-    that opens by naming a task (`_plan_task_named_by`; `task_ids` are the
-    plan's, lower-cased) is about that task and no other, whatever its text
-    contains and whether or not the plan holds that task. One that names none
+    that names a task (`named`, as the caller reads its opening) is about
+    that task and no other, whatever its text contains. One that names none
     is matched by its text: the criteria or a part of them, or more than
     them, under `_normalize_obligation`."""
     current = task.get("successCriteria")
     if not isinstance(current, str) or not current.strip():
         return False
     norm_obligation = _normalize_obligation(obligation)
-    named = _plan_task_named_by(norm_obligation, task_ids)
     if named is not None:
         return named == str(task.get("id")).lower()
     norm_current = _normalize_obligation(current)
@@ -3272,15 +3284,16 @@ def replacement_criteria_questions(adjudications, open_petitions,
     petition (`open_petitions`, matched as `criteria_amendment_candidates`
     matches it) is of a `CRITERIA_AMENDMENT_TYPES` type and is about the own
     criteria of a task that can still be worked on (its status is not in
-    `state.TASK_TERMINAL_STATUSES`). An obligation that names no task is
-    about one only when it holds that task's whole criteria, or quotes at
-    least `_MIN_CRITERION_CLAUSE_ANCHOR` characters of them: a bare
-    requirement reference that some criteria mention is not a clause of
-    theirs, and neither is a part of the PRD (`contract_text`) that they
-    quote (`_is_about_the_prd`).
+    `state.TASK_TERMINAL_STATUSES`). An obligation that names no task
+    (`_task_the_question_reads`) is about one only when it holds that task's
+    whole criteria, or quotes at least `_MIN_CRITERION_CLAUSE_ANCHOR`
+    characters of them: a bare requirement reference that some criteria
+    mention is not a clause of theirs, and neither is a part of the PRD
+    (`contract_text`) that they quote (`_is_about_the_prd`).
 
     One dict per such entry: `{"index": <position in `adjudications`>,
-    "petition": <the filed petition>, "tasks": <the tasks it is about>}`."""
+    "entry": <that entry>, "petition": <the filed petition>,
+    "tasks": <the tasks it is about>}`."""
     from ralphd.engine.state import task_is_terminal
 
     if not isinstance(adjudications, list):
@@ -3305,10 +3318,11 @@ def replacement_criteria_questions(adjudications, open_petitions,
         petition = filed.get(norm)
         if petition is None or petition.get("type") not in CRITERIA_AMENDMENT_TYPES:
             continue
+        named = _task_the_question_reads(norm, task_ids)
         about = [
             t for t in tasks
-            if _obligation_is_about(obligation, t, task_ids)
-            and (_plan_task_named_by(norm, task_ids) in task_ids
+            if _obligation_is_about(obligation, t, named)
+            and (_task_named_by(norm) in task_ids
                  or ((len(norm) >= _MIN_CRITERION_CLAUSE_ANCHOR
                       or _normalize_obligation(t["successCriteria"]) in norm)
                      and not _is_about_the_prd(
@@ -3318,7 +3332,8 @@ def replacement_criteria_questions(adjudications, open_petitions,
                           if t.get("id") == item.get("task_id")]
         about = [t for t in named_by_entry or about if not task_is_terminal(t)]
         if about:
-            out.append({"index": index, "petition": petition, "tasks": about})
+            out.append({"index": index, "entry": item, "petition": petition,
+                        "tasks": about})
     return out
 
 
@@ -3361,12 +3376,17 @@ def replacement_question_prompt(questions: list[dict], ruling: str,
     return "".join(parts)
 
 
-def replacement_answers(text: str, questions: list[dict]) -> dict[int, dict]:
-    """The usable part of the judge's answer to
-    `replacement_question_prompt`: `{<entry's position>: {"task_id": str,
-    "replacement_criteria": str}}`. An item counts when it names a task its
-    question was about and carries a non-empty text; each question and each
-    task takes one. A missing or unreadable answer gives nothing."""
+def replacement_answers(text: str, questions: list[dict],
+                        tasks: list[dict]) -> "tuple[dict[int, dict], list[dict]]":
+    """The judge's answer to `replacement_question_prompt`, as `(answers,
+    refused)`. `answers` is `{<entry's position>: {"task_id": str,
+    "replacement_criteria": str}}`: an item counts when it names a task its
+    question was about, carries a non-empty text and E.2 applies it
+    (`criteria_amendment_refusals`); each question and each task takes one.
+    `refused` holds, as that function says it, every item with a text that E.2
+    applies to none of the questions' petitions, one that names another task
+    than its petition's among them. A missing or unreadable answer gives
+    nothing."""
     body = (text or "").strip()
     fenced = re.search(r"```(?:json)?\s*\n(.*?)\n\s*```", body, re.DOTALL)
     lines = body.splitlines()
@@ -3380,27 +3400,43 @@ def replacement_answers(text: str, questions: list[dict]) -> dict[int, dict]:
             continue
     items = parsed.get("replacements") if isinstance(parsed, dict) else None
     if not isinstance(items, list):
-        return {}
+        return {}, []
     out: dict[int, dict] = {}
-    taken: set[str] = set()
+    refused: list[dict] = []
+    seen: set[str] = set()
     for item in items:
         if not isinstance(item, dict):
             continue
         task_id = item.get("task_id")
         replacement = item.get("replacement_criteria")
-        if (not isinstance(task_id, str) or task_id in taken
+        if (not isinstance(task_id, str) or task_id in seen
                 or not isinstance(replacement, str) or not replacement.strip()):
             continue
-        for question in questions:
-            if (question["index"] not in out
-                    and any(t.get("id") == task_id
-                            for t in question["tasks"])):
-                out[question["index"]] = {
-                    "task_id": task_id,
-                    "replacement_criteria": replacement.strip()}
-                taken.add(task_id)
-                break
-    return out
+        seen.add(task_id)
+        answer = {"task_id": task_id,
+                  "replacement_criteria": replacement.strip()}
+        refusals = {
+            question["index"]: criteria_amendment_refusals(
+                [{**question["entry"], **answer}], [question["petition"]],
+                tasks)
+            for question in questions}
+        takers = [
+            question["index"] for question in questions
+            if not refusals[question["index"]]
+            and any(t.get("id") == task_id for t in question["tasks"])]
+        free = [index for index in takers if index not in out]
+        if free:
+            out[free[0]] = answer
+        elif not takers and all(refusals.values()):
+            # One event per item: as the petition asked about that task says
+            # it, else as one that names a task does.
+            asked = [refusals[q["index"]][0] for q in questions
+                     if any(t.get("id") == task_id for t in q["tasks"])]
+            said = asked or sorted(
+                (r[0] for r in refusals.values()),
+                key=lambda r: r["reason"] != OTHER_TASK)
+            refused.extend(said[:1])
+    return out, refused
 
 
 # PRD v0.45 E.2: why a replacement was not applied, as
@@ -3447,10 +3483,11 @@ def _amendment_decisions(adjudications, open_petitions, tasks: list[dict]):
             reason = NO_SUCH_PETITION
         elif petition.get("type") not in CRITERIA_AMENDMENT_TYPES:
             reason = OTHER_PETITION_TYPE
-        elif _obligation_is_about(obligation, task, task_ids):
+        elif _obligation_is_about(
+                obligation, task,
+                named := _plan_task_named_by(norm, task_ids)):
             reason = None
         else:
-            named = _plan_task_named_by(norm, task_ids)
             reason = (NO_TEXT_MATCH
                       if named is None or named == task_id.lower()
                       else OTHER_TASK)

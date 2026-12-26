@@ -2759,7 +2759,10 @@ before the verdict settles, when its filed petition has one of those two types
 and is about the own criteria of a task whose status is not in
 `TASK_TERMINAL_STATUSES` (`petitions.replacement_criteria_questions`): the
 obligation opens by naming the task (`task <id>:`), or it names none and holds
-the task's whole criteria or quotes at least 24 characters of them. One that
+the task's whole criteria or quotes at least 24 characters of them. For the
+question, an obligation names a task only when it starts with the word `task`
+and an id the plan holds or a name with a digit in it; any other opening counts
+as naming none there, so the text is matched. One that
 names no task is about the PRD, and is not asked about, when it opens with a
 reference to a part of the PRD (`requirement A.1`, `Definition of Done`, or an
 id that opens a line of the PRD) or when the words it shares with the criteria
@@ -2772,8 +2775,10 @@ It is a text-only side call on the review hat's model
 usage in `usage.byPhase["review"]` and held to the spend caps, bounded by
 `brief_timeout_s`, transcript `artifacts/replacement-question/NNNN.jsonl`), and
 it is advice, not a contract check: the judge may answer that no replacement is
-needed. A usable answer is written into the verdict's own entry and applied by
-its settlement, once. An answer that is missing or unusable leaves the first
+needed. The answer is held to the rule of E.2 below. A usable answer is written
+into the verdict's own entry and applied by its settlement, once; a replacement
+that E.2 applies to no petition of the question, one for another task than the
+petition's among them, records `task.criteria_amendment_refused`. An answer that is missing or unusable leaves the first
 verdict as it was, and that one settles: no contract violation, no re-ask and
 no hold.
 
@@ -2796,7 +2801,8 @@ form `task <id>:` names a task whatever the id looks like; without the
 colon only an id of the plan, or a name with a digit in it, does, so a clause
 that opens with "Task runner output ..." names none.
 One entry changes one task. No replacement is dropped in silence: each
-CONFIRMED entry with replacement text that is not applied writes
+CONFIRMED entry with replacement text that is not applied, and each item of the
+further question's answer that E.2 refuses, writes
 `task.criteria_amendment_refused` with `target` (the entry's `task_id`),
 `obligation`, `adjudication` and the first `reason` that holds: ``no
 `task_id` ``, `no such task`, `no such petition`, `another petition type`,

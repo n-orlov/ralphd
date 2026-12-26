@@ -237,10 +237,16 @@ applied records `task.criteria_amendment_refused` with its reason:
 
 If such an entry comes without the replacement and the task can still be worked
 on (its status is not terminal), the engine asks the judge **once** more before
-the verdict settles, in the final review and in one in the middle of a run. A
-petition is about a task's criteria when its obligation opens with `task
-<id>:`, or names no task and holds the task's whole criteria or quotes at least
-24 characters of them. One that names no task is about the PRD when it opens
+the verdict settles, in the final review and in one in the middle of a run. For
+the question, a petition is about a task's criteria when its obligation opens by
+naming the task (`task <id>:`), or names no task and holds the task's whole
+criteria or quotes at least 24 characters of them. The question reads a name
+more narrowly than the rule above: the text starts with the word `task`, and the
+id is one the plan holds or has a digit in it. Any other opening counts as
+naming no task there, so the judge may be asked about a task whose criteria the
+text matches. The answer is held to the rule above: a replacement for another
+task than the one the petition names is refused, with the same event as one
+written in the ruling. One that names no task is about the PRD when it opens
 with a reference to a part of the PRD (`requirement A.1`, for example), or when
 the words it shares with the criteria are the PRD's own, such as the title of a
 requirement that the criteria quote. This reading is for the question alone; a
