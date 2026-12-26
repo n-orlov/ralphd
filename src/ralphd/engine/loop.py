@@ -9265,7 +9265,9 @@ class LoopSupervisor:
         no slot or bound waits for it. Returns the ids released.
 
         v0.45 D.1: idle time goes on while an idle run waits here for a
-        poll, so a `long_wait` that falls due meanwhile is raised then."""
+        poll, so a `long_wait` that falls due meanwhile is raised then. At
+        that very moment the polls get one turn first: one that returns
+        without the clock moving on has released its task by the 6 hours."""
         released: list[str] = []
         owned: dict[asyncio.Future, str] = {}
         if own_in_flight:
@@ -9290,12 +9292,15 @@ class LoopSupervisor:
 
         long_wait_due = (self._long_wait_due()
                          if stop is None and not finished() else None)
+        heard = False
         while not finished():
             now = self._now_epoch()
             if long_wait_due is not None and self._at_or_before(
                     long_wait_due, now):
-                self._raise_long_wait()
-                long_wait_due = None  # said, or left to the next wait
+                if heard or not self._at_or_before(now, long_wait_due):
+                    self._raise_long_wait()
+                    long_wait_due = None  # said, or left to the next wait
+                heard = True
             self._poll_bell.clear()
             waiters: list[asyncio.Future] = [
                 asyncio.ensure_future(self._poll_bell.wait())]
@@ -9461,10 +9466,16 @@ class LoopSupervisor:
         # so time spent recording the poll never counts against it.
         done = max(self._now_epoch(), at)
         # v0.45 D.1: before this poll may release the last waiting task. No
-        # idle time is on record beside a hat.
+        # idle time is on record beside a hat. A return at the 6 hours to
+        # the moment is arbitrated first when another task is deferred
+        # beside this one: what it releases is selectable by then, and with
+        # nothing released the next wait raises `long_wait`.
         long_wait_due = self._long_wait_due()
-        if long_wait_due is not None and self._at_or_before(
-                long_wait_due, done):
+        if (long_wait_due is not None
+                and self._at_or_before(long_wait_due, done)
+                and not (self._at_or_before(done, long_wait_due)
+                         and len(self._waiting_deferred_tasks(
+                             self.run.read_tasks())) > 1)):
             self._raise_long_wait()
         # Whichever iteration is running now sees this poll's bookkeeping
         # (the poll may have started before that iteration did).
@@ -9851,7 +9862,8 @@ class LoopSupervisor:
         when another task is deferred beside it; the only deferred task has
         waited until then, and its own release there does not silence
         `long_wait`. A task whose own check is running is released by that
-        check's return, never earlier (E.2), so it counts as waiting."""
+        check's return, never earlier (E.2), so it counts as waiting; a
+        check that returns at `moment` is written down before this is asked."""
         status_by_id = {str(t.get("id")): t.get("status", "pending")
                         for t in tasks_doc.get("tasks", [])
                         if isinstance(t, dict)}
@@ -9923,6 +9935,22 @@ class LoopSupervisor:
                 self._write_operator_record(waits, said)
         except Exception as exc:  # noqa: BLE001 -- the wait goes on
             log.warning("could not note a long wait: %r", exc)
+
+    def _check_due_by(self, moment: float) -> bool:
+        """D.1: whether a condition check is due by `moment` while more than
+        one task is deferred. The deferred wait runs that check right after
+        its sleep, and `long_wait` is decided once the check has had its
+        turn (`_poll_deferral_conditions`), or at the next wait."""
+        try:
+            waiting = self._waiting_deferred_tasks(self.run.read_tasks())
+            return len(waiting) > 1 and any(
+                self._at_or_before(self._condition_next_poll_epoch(
+                    t[self.DEFERRED_CONDITION_FIELD]), moment)
+                for t in waiting
+                if isinstance(t.get(self.DEFERRED_CONDITION_FIELD), dict))
+        except Exception as exc:  # noqa: BLE001 -- the wait goes on
+            log.warning("could not read the checks that are due: %r", exc)
+            return False
 
     def _note_operator_needed(self, tasks_doc: dict) -> float | None:
         """D.1/D.2: the loop is about to wait for a deferred task with
@@ -10094,7 +10122,8 @@ class LoopSupervisor:
                 await asyncio.sleep(wait_s)
                 return
             await asyncio.sleep(max(0.0, long_wait_due - self._now_epoch()))
-            self._raise_long_wait()
+            if not self._check_due_by(long_wait_due):
+                self._raise_long_wait()
             await asyncio.sleep(max(0.0, bound_epoch - self._now_epoch()))
 
         timer_task = asyncio.ensure_future(_timer())

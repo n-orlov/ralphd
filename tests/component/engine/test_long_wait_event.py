@@ -459,6 +459,149 @@ def test_a_bound_at_six_hours_waits_for_the_tasks_own_check(
     assert _raised(sup) == raised
 
 
+class EndsAt(Checks):
+    """The first check that starts at 21,595 s or later ends at `ends` with
+    `exit_code`; every other one fails at once. `ticking` as in
+    `LastCheck`."""
+
+    def __init__(self, clock, ends, exit_code, ticking=False):
+        super().__init__(clock, (1,))
+        self.ends, self.exit_code, self.ticking = ends, exit_code, ticking
+        self.over = False
+
+    async def __call__(self, cmd, **kwargs):
+        result = await super().__call__(cmd, **kwargs)
+        if self.clock.now - NOW < 7 * 3085 or self.over:
+            return result
+        self.over = True
+        for _ in range(200 if self.ticking else 0):
+            await _real_asyncio_sleep(0)
+            if self.clock.now >= NOW + min(self.ends, 6 * H):
+                break
+        self.clock.now = NOW + self.ends
+        return PollResult(self.exit_code, False, "")
+
+
+@TICKING
+@pytest.mark.parametrize("ends, exit_code, max_, raised", [
+    pytest.param(6 * H, 0, "7h", False, id="succeeds-at-six-hours"),
+    pytest.param(6 * H, 1, "6h", False, id="fails-at-its-bound"),
+    pytest.param(6 * H, 1, "21598s", False, id="fails-past-its-bound"),
+    pytest.param(6 * H, 1, "7h", True, id="fails-and-waits-on"),
+    pytest.param(6 * H + 0.001, 0, "7h", True, id="succeeds-just-after"),
+    pytest.param(6 * H + 0.001, 1, "6h", True, id="its-bound-just-after"),
+])
+def test_a_check_that_returns_at_six_hours_beside_another_task(
+        tmp_path, run, ticking, ends, exit_code, max_, raised):
+    """Its return is the release, so the return's moment decides."""
+    sup = _waiting(tmp_path / "run", [
+        _defer(_at(8 * H)), _defer({**ELSEWHERE, "max": max_}), _complete,
+        _complete], ids=(M, OTHER))
+    sup._poll_runner = checks = EndsAt(sup._clock, ends, exit_code, ticking)
+    assert run(sup) == "succeeded", sup.run.read_status()
+    assert checks.over
+    assert [r[1:] for r in _raised(sup)] == (
+        [("long_wait", _at(0))] if raised else [])
+
+
+class AtSixHours(Checks):
+    """Checks that take no time. All fail before six hours and succeed after
+    them; at six hours those named in `green` succeed."""
+
+    def __init__(self, clock, green):
+        super().__init__(clock, (1,))
+        self.green = green
+
+    async def __call__(self, cmd, **kwargs):
+        await super().__call__(cmd, **kwargs)
+        now = self.clock.now - NOW
+        met = now > 6 * H or (now == 6 * H and cmd in self.green)
+        return PollResult(0 if met else 1, False, "")
+
+
+HOURLY = _check_cmd("1h", ELSEWHERE["cmd"])
+
+
+@pytest.mark.parametrize("first, second, green, raised", [
+    pytest.param(_at(8 * H), HOURLY, {HOURLY["cmd"]}, False,
+                 id="the-second-succeeds"),
+    pytest.param(HOURLY, _at(8 * H), {HOURLY["cmd"]}, False,
+                 id="the-first-succeeds"),
+    pytest.param(_check_cmd(), HOURLY, {HOURLY["cmd"]}, False,
+                 id="one-fails-and-one-succeeds"),
+    pytest.param(_check_cmd(), HOURLY, {BUILD}, False,
+                 id="one-succeeds-and-one-fails"),
+    pytest.param(_at(8 * H), HOURLY, set(), True, id="it-fails"),
+    pytest.param(_check_cmd(), HOURLY, set(), True, id="both-fail"),
+])
+def test_a_check_due_at_six_hours_is_heard_first(tmp_path, run, first, second,
+                                                 green, raised):
+    sup = _waiting(tmp_path / "run", [
+        _defer(first), _defer(second), _complete, _complete], ids=(M, OTHER))
+    sup._poll_runner = checks = AtSixHours(sup._clock, green)
+    seen = _note_times(sup)
+    assert run(sup) == "succeeded", sup.run.read_status()
+    assert 6 * H in checks.at
+    assert seen == ([6 * H] if raised else [])
+
+
+def _then(emit, hook):
+    """`emit` that calls `hook` once `long_wait` is out."""
+    def told(type_, **data):
+        emit(type_, **data)
+        if type_ == EVENT:
+            hook()
+    return told
+
+
+def test_a_check_due_at_six_hours_that_goes_on_is_not_waited_for(tmp_path,
+                                                                 run):
+    """It starts at six hours and ends only once the event is out."""
+    sup = _waiting(tmp_path / "run", [
+        _defer(_at(8 * H)), _defer(HOURLY), _complete, _complete],
+        ids=(M, OTHER))
+    heard = asyncio.Event()
+    sup._poll_runner = checks = SlowCheck(sup._clock, _green_after(5), 6,
+                                          heard)
+    seen = _note_times(sup)
+    sup.run.emit = _then(sup.run.emit, heard.set)
+    assert run(sup) == "succeeded", sup.run.read_status()
+    assert seen == [6 * H]
+    assert checks.at == [H * n for n in range(1, 7)]
+
+
+def test_a_check_due_at_six_hours_keeps_the_schedule(tmp_path, run,
+                                                     monkeypatch):
+    def outcome(root) -> tuple:
+        sup = _waiting(root, [_defer(_at(8 * H)), _defer(HOURLY), _complete,
+                              _complete], ids=(M, OTHER),
+                       codes=_green_after(6))
+        assert run(sup) == "succeeded", sup.run.read_status()
+        return (len(_raised(sup)), sup._poll_runner.at, sup.iterations_used,
+                [(e["boundedBy"], e["sleptUntil"])
+                 for e in _events(sup, "deferred_wait")],
+                sup.run.read_tasks()["tasks"], sup._clock.now)
+
+    told = outcome(tmp_path / "told")
+    with monkeypatch.context() as patch:
+        patch.setattr(LoopSupervisor, "LONG_WAIT_S", float("inf"))
+        silent = outcome(tmp_path / "silent")
+    assert (told[0], silent[0]) == (1, 0)
+    assert told[1:] == silent[1:]
+
+
+@pytest.mark.parametrize("until, codes", [
+    pytest.param(_at(6 * H), (1,), id="its-time"),
+    pytest.param(_check_cmd(), _green_after(5), id="its-check"),
+])
+def test_the_only_deferred_task_released_at_six_hours_raises_it(
+        tmp_path, run, until, codes):
+    sup = _waiting(tmp_path / "run", [_defer(until), _complete], codes=codes)
+    assert run(sup) == "succeeded", sup.run.read_status()
+    assert sup._clock.now == NOW + 6 * H
+    assert _raised(sup) == [(M, "long_wait", _at(0))]
+
+
 @pytest.mark.parametrize("first", [
     pytest.param(_at(9 * H), id="times"),
     pytest.param(_check_cmd("1h"), id="the-other-is-checked-first"),

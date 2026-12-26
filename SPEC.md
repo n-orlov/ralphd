@@ -3654,7 +3654,10 @@ passes, the operator undefers it) may not be written down yet. A task that is
 selectable by then keeps the event silent, one released at the 6 hours to the
 moment included. The only deferred task has waited the whole 6 hours when its
 own release falls on that moment, so there the event is raised. A task whose own
-check is running still waits, also past its bound, until the check returns.
+check is running still waits, also past its bound, until the check returns: that
+return is the moment of its release. A check that returns at the 6 hours to the
+moment is therefore recorded before the event is decided, and one that is due then
+is started first; the event does not wait for a check that goes on past them.
 
 The event is a wake-up of the run's callbacks (`input_needed`, with the event's
 `reason`, `other` for any other text) and has one escalation message (§4.6),
