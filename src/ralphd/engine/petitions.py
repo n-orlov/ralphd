@@ -3197,7 +3197,8 @@ def _obligation_is_about(obligation: str, task: dict,
 # `R-7`, `B:`). An id alone counts only when a line of the PRD opens with it
 # (`_is_prd_id`), and never when it reads as a version (`v0.45`).
 _PRD_ID = r"[a-z]{0,5}[-_.]?\d+(?:[._-]\w+)*"
-_PRD_NAME = r"(?:prd|product\s+requirements?(?:\s+document)?)"
+_PRD_NAME = (r"(?:prds?|product\s+(?:requirements?(?:\s+document)?"
+             r"|spec(?:ification)?)|requirements\s+document)")
 _PRD_PART = (
     rf"(?:(?:(?:{_PRD_NAME}(?:'s)?\s+)?(?:requirements?|reqs?)"
     rf"|{_PRD_NAME}(?:'s)?(?:,?\s+section)?)"
@@ -3221,7 +3222,9 @@ _PRD_MENTION_RE = re.compile(
     r"|(?:under|per|as|to|section|clause|item|part)\s+"
     r"(?P<introduced>\d+(?:\.\d+)+|(?<=section\s)\d+|[b-z]|a(?=\s*[,:]))"
     rf"|(?P<whole>{_PRD_NAME})(?!\.\w)"
-    r"|contract(?:'s\s+\w+)?\s+(?:requires|demands|asks|says|states|wants)"
+    r"|(?:contract(?:'s\s+\w+)?|the\s+requirements?)"
+    r"\s+(?:require|demand|ask|say|state|want|specif(?:y|ie)|prescribe"
+    r"|mandate|call(?=s?\s+for\b))s?"
     r"|(?:under|per|as|by|according\s+to)\s+the\s+contract"
     r")(?!\w)"
     # "requirements A.1, A.2 and B.3" is one reference.
@@ -3247,14 +3250,15 @@ _WORK_FOR_RE = re.compile(
     r"\b(?:tests?|cases?|modules?|code|change|copy|copies|path)"
     r"\s+(?:for|of|to|behind)\s+$")
 _IS_MET_RE = re.compile(
-    r"\s+(?:is|are|stays?|remains?)\s+(?:\w+\s+)?(?:met|satisfied|covered"
-    r"|implemented|fulfilled|tested|checked|verified|kept)\b"
-    r"(?!\s+(?:only|when|if|by|as|once|where|through|unless)\b)")
-# The PRD as a file that the work leaves alone, links or copies.
+    r"\s+(?:is|are|stays?|remains?)\s+(?!not\b|never\b|only\b)(?:\w+\s+)?"
+    r"(?:met|satisfied|covered|implemented|fulfilled|tested|checked|verified"
+    r"|kept)\b(?!\s*:|\s+(?:only|when|if|by|as|once|where|through|unless)\b)")
+# The PRD, or a part of it, as a text that the work leaves alone, links, copies
+# or shows.
 _IS_A_FILE_RE = re.compile(
-    r"(?:\s+file)?\s+(?:is|stays?|remains?)\s+(?:not\s+|never\s+)?(?:committed"
-    r"|changed|unchanged|edited|touched|untouched|copied|linked|attached"
-    r"|published|read|out\s+of|in\s+place)\b")
+    r"(?:\s+file|'s\s+\w+)?\s+(?:is|are|stays?|remains?)\s+"
+    r"(?:not\s+|never\s+)?(?:committed|changed|unchanged|edited|touched"
+    r"|untouched|copied|linked|attached|published|read|shown|listed|quoted|cited|out\s+of|in\s+place)\b")
 _AT_ODDS_RE = re.compile(
     r"\b(?:contradict(?:s|ing|ed)?|(?:conflict|clash)(?:s|es|ing)?\s+with"
     r"|together\s+with|(?:at\s+odds|incompatible)\s+with)\s+$")
@@ -3280,6 +3284,45 @@ def _opens_on_the_prd(norm: str, contract_text: str) -> "re.Match | None":
     return match if _is_prd_id(match.group("id"), contract_text) else None
 
 
+_LIST_MARK_RE = re.compile(
+    r"(?:^|(?<=\s))(?:\((\d+|[a-z])\)|(?:(?<=[.;:]\s)|^)(\d+)[.)])\s+")
+
+
+def _list_items(norm: str) -> tuple[str, list[str]]:
+    """A normalised text's lead and the items of its numbered list (`(1) ...
+    (2) ...`, `(a) ... (b) ...`, `1. ... 2. ...`), or the text and no item
+    when it holds no such list."""
+    marks: list[re.Match] = []
+    for match in _LIST_MARK_RE.finditer(norm):
+        name = match.group(1) or match.group(2)
+        number = int(name) if name.isdigit() else ord(name) - ord("a") + 1
+        if number == len(marks) + 1:
+            marks.append(match)
+    if len(marks) < 2:
+        return norm, []
+    ends = [m.start() for m in marks[1:]] + [len(norm)]
+    return norm[:marks[0].start()], [
+        norm[m.end():end].strip() for m, end in zip(marks, ends)]
+
+
+def _holds_an_item_of_its_own(norm_criteria: str, contract_text: str) -> bool:
+    """Whether normalised criteria are a numbered list with an item that is
+    not about the PRD. The items are statements of their own, so a reference
+    in one says nothing about the next; but one in the lead, or one that the
+    first item opens with, speaks for them all."""
+    lead, items = _list_items(norm_criteria)
+    if not items or (lead.strip()
+                     and _speaks_for_the_prd(lead, lead, contract_text)):
+        return False
+    opening = _PRD_MENTION_RE.search(items[0])
+    if (_opens_on_the_prd(items[0], contract_text)
+            or (opening and len(items[0][:opening.start()].split()) < 3)
+            ) and _speaks_for_the_prd(items[0], items[0], contract_text):
+        return False
+    return any(not _is_about_the_prd(item, item, contract_text)
+               for item in items)
+
+
 def _speaks_for_the_prd(norm: str, norm_criteria: str, contract_text: str,
                         quoted: bool = False) -> bool:
     """Whether a normalised obligation refers to the PRD as the source of what
@@ -3287,18 +3330,24 @@ def _speaks_for_the_prd(norm: str, norm_criteria: str, contract_text: str,
     "..., as the PRD demands"). Every reference counts, except
 
     - one that the clause deals with ("the tests cover requirement A.1 and
-      ...", "..., requirement A.1 is met, and ..."), when the text does not
-      open on it, and the PRD as a file that the work leaves alone;
-    - an id alone in parentheses at the end, a mark that criteria carry,
-      unless the criteria hold the text as a quotation (`quoted`);
+      ...", "requirement A.1 is met, and ..."), and the PRD as a text that the
+      work leaves alone or shows;
+    - an id alone in parentheses at the end of a sentence, a mark that
+      criteria carry, unless they hold the text as a quotation (`quoted`);
+    - any, when the words shared with the criteria are a numbered list with
+      an item of the task's own (`_holds_an_item_of_its_own`);
     - when the obligation holds the whole criteria (`norm_criteria`): one
-      inside them that is in parentheses before their end, that opens them as
-      a thing that is met, or that stands in criteria of several sentences,
-      and one beside them that they are said to contradict."""
+      inside them that is alone in parentheses before the end of its sentence,
+      and one beside them that they are said to contradict.
+
+    How many sentences the text has changes nothing: what follows the one that
+    refers to the PRD may go on saying what the PRD asks, and the criteria may
+    be a quotation as a whole. A petition about criteria that speak for the
+    PRD names its task."""
     whole = norm_criteria.strip(" .;")
     held = norm.find(whole)
-    several = re.match(
-        r"(?:\S+\s+){2}.*?[.;]\s+(?:\S+\s+){4}", whole) is not None
+    own_item = _holds_an_item_of_its_own(
+        whole if held >= 0 else norm, contract_text)
     tail = _TRAILING_PARENTHESIS_RE.search(norm)
     if tail:
         mark = _opens_on_the_prd(tail.group(1), contract_text)
@@ -3306,36 +3355,37 @@ def _speaks_for_the_prd(norm: str, norm_criteria: str, contract_text: str,
             return True
         if mark is None or not mark.group("id"):
             tail = None
-    references = [(m.start(), m.end(), m.group("whole") is not None)
+    references = [(m.start(), m.end(), m.group("whole") is not None,
+                   m.group("id") is not None)
                   for m in _PRD_MENTION_RE.finditer(norm)
                   if all(_is_prd_id(name, contract_text)
                          for name in (m.group("id"), m.group("introduced"))
                          if name)]
     first = _opens_on_the_prd(norm, contract_text)
     if first and not any(start < first.end() for start, *_ in references):
-        references.append((0, first.end(), False))
-    for start, end, is_whole in references:
+        references.append((0, first.end(), False, False))
+    for start, end, is_whole, is_id in references:
         before, after = norm[:start], norm[end:]
         inside = held >= 0 and held <= start and end <= held + len(whole)
-        if tail and start >= tail.start():
+        if (tail and start >= tail.start()) or (
+                own_item and (inside or held < 0)):
             continue
-        if inside and (several or (before.strip(" (")
-                                   and before.count("(") > before.count(")")
-                                   and re.match(
-                                       r"[^()]*\)(?:[,;]|\s+(?:and|or|but)\b)",
-                                       after))):
+        if (is_id and not quoted and before.strip(" (")
+                and before.endswith("(") and after.startswith(").")):
+            continue
+        if (inside and re.search(r"\S\s*\((?:see\s+)?$", before)
+                and re.match(r"\)(?:[,;]|\s+(?:and|or|but)\b)", after)):
             continue
         if _DEALS_WITH_RE.search(before) and _DEALT_WITH_RE.match(after):
             continue
         if _MEETS_RE.search(before) and (
-                _AND_MORE_RE.match(after)
-                or (inside and _DEALT_WITH_RE.match(after))):
+                _AND_MORE_RE.match(after) or _DEALT_WITH_RE.match(after)):
             continue
         if _WORK_FOR_RE.search(before) and not re.match(r"\s*[:,]", after):
             continue
         if is_whole and _IS_A_FILE_RE.match(after):
             continue
-        if _IS_MET_RE.match(after) and (inside or before.strip(" \"'(")):
+        if _IS_MET_RE.match(after):
             continue
         if held >= 0 and not inside and _AT_ODDS_RE.search(before):
             continue
@@ -3350,8 +3400,9 @@ def _is_about_the_prd(norm: str, norm_criteria: str,
     (`norm_criteria`) hold the same words: criteria often quote the
     requirement they serve. It is when it speaks for the PRD
     (`_speaks_for_the_prd`), or when the words the two share are the PRD's
-    own, with or without a reference around them. Emphasis, code and
-    quotation marks and the section sign are no part of a reference."""
+    own, sentence by sentence, with or without a reference around them.
+    Emphasis, code and quotation marks and the section sign are no part of a
+    reference."""
     quoted = re.search(
         rf"[\"'\u201c\u2018]{re.escape(norm)}[.,;]?[\"'\u201d\u2019]",
         norm_criteria) is not None
@@ -3374,7 +3425,13 @@ def _is_about_the_prd(norm: str, norm_criteria: str,
     def words(text: str) -> str:
         return " ".join(["", *re.findall(r"\w+", text.lower()), ""])
 
-    return words(shared) in words(contract_text)
+    contract = words(contract_text)
+    lead, items = _list_items(shared)
+    return words(shared) in contract or all(
+        words(sentence) in contract
+        for part in (lead, *items)
+        for sentence in re.split(r"[.;:!?]+(?:\s+|$)", part)
+        if words(sentence).strip())
 
 
 def _is_about_own_criteria(obligation: str, task: dict, task_ids: set[str],

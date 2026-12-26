@@ -232,6 +232,10 @@ TITLED_PRD = (
 PARAPHRASE = "the report must recount every unsettled decision"
 
 
+CATALOG = "a catalog of every open incident"
+REVIEWER = "each entry must name its assigned reviewer"
+
+
 def _quoted(obligation: str) -> str:
     return (f'Include the product obligation "{obligation}" in the report. '
             "Check that the archive holds one copy.")
@@ -265,6 +269,10 @@ QUOTING = [
         f"Under the PRD requirement A.1, {PARAPHRASE}",
         f"{PARAPHRASE}, as requirement A.1 demands",
         f"The PRD demands that {PARAPHRASE}")),
+    *((text, text) for text in (
+        f"The PRD requires {CATALOG}. {REVIEWER.capitalize()}.",
+        f"The report holds {CATALOG}. {REVIEWER.capitalize()}, as "
+        "requirement A.1 demands.")),
 ]
 QUOTING_IDS = [
     "reference-and-title", "id-and-title", "title", "title-and-id",
@@ -273,7 +281,8 @@ QUOTING_IDS = [
     "id-and-paraphrase", "letter-and-paraphrase", "body-text",
     "definition-of-done", "bare-reference", "id-in-code-marks",
     "section-sign", "section-after-a-comma", "reference-after-an-introduction",
-    "reference-after-the-paraphrase", "the-prd-as-a-whole"]
+    "reference-after-the-paraphrase", "the-prd-as-a-whole",
+    "sentences-after-the-reference", "sentences-before-the-reference"]
 
 
 @pytest.mark.parametrize("obligation, criteria", QUOTING, ids=QUOTING_IDS)
@@ -426,6 +435,9 @@ def test_an_id_at_the_end_of_a_quotation_is_a_reference():
     f"the contract tests pass and {CLAUSE}",
     f"python 3.5 runs the report and {CLAUSE}",
     f"(a) the report is on file; (b) {CLAUSE}",
+    f"requirement A.1 is implemented. {CLAUSE}",
+    f"{CLAUSE}. The report meets requirement A.1",
+    f"the PRD's list is shown, and {CLAUSE}",
 ])
 def test_a_clause_that_only_mentions_the_prd_is_the_tasks_own(clause):
     for criteria in (f"The work is done. It holds: {clause}", clause,
@@ -433,11 +445,53 @@ def test_a_clause_that_only_mentions_the_prd_is_the_tasks_own(clause):
         assert _decided(clause, criteria) == (True, False, True), criteria
 
 
+@pytest.mark.parametrize("text", [
+    f"Requirement A.1: {CATALOG} is kept. {REVIEWER}.",
+    f"A.1: the report is on file. Beside it, {REVIEWER}.",
+    f"The report holds {CATALOG}. The PRD also requires that {REVIEWER}.",
+    f"The report holds {CATALOG}. {REVIEWER}. This is what the PRD asks.",
+    f"The report holds {CATALOG} (PRD requirement A.1). {REVIEWER}.",
+    f"The report holds {CATALOG} (the PRD requires it), and {REVIEWER}.",
+    f"The PRD requires: (1) {CATALOG}; (2) that {REVIEWER}.",
+    f"Under requirement A.1: 1. {CATALOG} is kept. 2. {REVIEWER}.",
+    f"(1) The PRD requires {CATALOG}. (2) By requirement A.1, {REVIEWER}.",
+    f"(1) The PRD requires {CATALOG}. (2) {REVIEWER}.",
+    f"Done when: 1. as requirement A.1 asks, {CATALOG} is kept; 2. {REVIEWER}.",
+    f"Requirement A.1 is not met. {CATALOG} is asked for, and {REVIEWER}.",
+    f"Requirement A.1 is met: {CATALOG} is kept, and {REVIEWER}.",
+    f"The product specification asks for {CATALOG}. {REVIEWER}.",
+    f"The requirements call for {CATALOG}. {REVIEWER}.",
+    f"The contract calls for {CATALOG}. {REVIEWER}.",
+    # The PRD's own sentences, from two of its sections and with no reference.
+    "The report names every open point of the plan. A plan is kept.",
+])
+def test_several_sentences_that_speak_for_the_prd_change_no_criteria(text):
+    for criteria in (text, text.rstrip("."), _quoted(text),
+                     f"It holds: {text}",
+                     f"(1) {text} (2) The tests pass and {CLAUSE}."):
+        assert _decided(text, criteria) == (False, True, False), criteria
+    # Its author can still say that the petition is about the criteria.
+    assert _decided(f"task 1: {text}", text) == (True, False, True)
+
+
 def test_whole_criteria_that_cite_a_requirement_are_the_tasks_own():
     for criteria in (
             f"The report is on file (requirement A.1), and {CLAUSE}.",
-            f"A.1: the report is on file. Beside it, {CLAUSE}."):
+            f"The report is on file (A.1). Beside it, {CLAUSE}.",
+            f"The report cites requirement A.1. {CLAUSE}.",
+            f"Requirement A.1 is implemented. {CLAUSE}.",
+            f"The report is on file. {CLAUSE}. It meets requirement A.1."):
         assert _decided(criteria, criteria) == (True, False, True), criteria
+
+
+@pytest.mark.parametrize("text", [
+    f"(1) The report lists its points as requirement A.1 asks. (2) {CLAUSE}.",
+    f"(a) {CLAUSE}; (b) the report has the form that the PRD demands.",
+    f"Done when: 1. the report has the PRD's list; 2. {CLAUSE}.",
+])
+def test_a_numbered_list_with_an_item_of_the_tasks_own_is_the_tasks(text):
+    for criteria in (text, f"The work is done. {text}"):
+        assert _decided(text, criteria) == (True, False, True), criteria
 
 
 @pytest.mark.parametrize("status", TASK_TERMINAL_STATUSES)

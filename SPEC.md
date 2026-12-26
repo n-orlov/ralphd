@@ -2763,15 +2763,20 @@ the task's whole criteria or quotes at least 24 characters of them. One that
 names no task is about the PRD, and is not asked about, when it refers to the
 PRD anywhere as the source of what it says (`Under requirement A.1, ...`,
 `..., as the PRD demands`, `Definition of Done`, or an id that opens a line of
-the PRD), or when the words it shares with the criteria are the PRD's own:
-criteria often quote the requirement they serve. A reference counts unless it
-is one of these: a thing the clause itself deals with (`the tests cover
-requirement A.1 and ...`, `the PRD is not committed`); an id alone in
-parentheses at the end of a text that the criteria do not hold as a quotation;
-or, when the obligation holds the task's whole criteria, one in parentheses
-within them or in criteria of several sentences, and one they are said to
-contradict. This holds for every review that settles adjudications, the final
-review and the ones in the middle of a run alike. One question covers every such entry of the verdict.
+the PRD), or when every sentence it shares with the criteria is the PRD's own:
+criteria often quote the requirement they serve, and may be nothing but that
+quotation. One reference speaks for all the sentences of a text. A reference
+counts unless it is one of these: a thing the clause itself deals with
+(`the tests cover requirement A.1 and ...`, `the PRD is not committed`); an id
+alone in parentheses at the end of a sentence that the criteria do not hold as a
+quotation; one in an item of a numbered list that has another item of the task's
+own, unless the list's lead or the opening of its first item refers to the PRD;
+or, when the obligation holds the task's whole criteria, one alone in
+parentheses within a sentence of them, and one they are said to contradict. A
+petition about criteria that speak for the PRD in this way opens with
+`task <id>:`. This holds for every review that settles adjudications, the final
+review and the ones in the middle of a run alike. One question covers every such
+entry of the verdict.
 It is a text-only side call on the review hat's model
 (`LoopSupervisor._ask_for_replacement_criteria`; no tools, no iteration slot,
 usage in `usage.byPhase["review"]` and held to the spend caps, bounded by

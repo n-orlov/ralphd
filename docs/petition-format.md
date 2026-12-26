@@ -241,13 +241,16 @@ petition is about a task's criteria when its obligation opens with `task
 <id>:`, or names no task and holds the task's whole criteria or quotes at least
 24 characters of them. One that names no task is about the PRD when it refers to
 the PRD as the source of what it says (`Under requirement A.1, ...` or `..., as
-the PRD demands`, for example), or when the words it shares with the criteria
-are the PRD's own, such as the title of a requirement that the criteria quote. A
-clause that only deals with a part of the PRD (`the tests cover requirement A.1
-and ...`) is the task's own. A petition about a task's own criteria that quote
-or cite the PRD therefore opens with `task <id>:`. No question is asked for
-an `environmental`, `temporal` or `external` petition, for one about a PRD
-requirement, or for a task with a terminal status. The question is advice: the
+the PRD demands`, for example), in one sentence of several too, or when the
+words it shares with the criteria are the PRD's own, such as the title of a
+requirement that the criteria quote. A numbered list with an item that is not
+about the PRD is the task's own, unless its lead or the opening of its first
+item refers to the PRD. A clause that only deals with a part of the PRD (`the
+tests cover requirement A.1 and ...`) is the task's own. A petition about a
+task's own criteria that quote or cite the PRD therefore opens with `task
+<id>:`. No question is asked for an `environmental`, `temporal` or `external`
+petition, for one about a PRD requirement, or for a task with a terminal status.
+The question is advice: the
 judge may answer that no replacement is needed, and a missing or unusable
 answer leaves the first verdict as it was. It is never a failed contract, a
 retry or a hold.
