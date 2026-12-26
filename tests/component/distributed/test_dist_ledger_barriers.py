@@ -175,6 +175,8 @@ class Node(Cluster):
             "admin_socket": str(self.directory / "admin.sock"),
             "heartbeat_interval": 5,
             "heartbeat_deadline": 15,
+            "auth": "none",
+            "node_auth": "none",
         }))
         return config
 

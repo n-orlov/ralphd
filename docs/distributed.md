@@ -106,7 +106,8 @@ After the welcome two things are called a refusal, and only the first ends the l
 
 The adapter `ralphd.dist.protocol.transport` is the only module that names the `websockets` library for
 the wire; the library comes with the `dist` extra (`pip install 'ralphd[dist]'`), and the core install
-does not carry it. A worker dials one outbound `ws://` or `wss://` websocket (any other URL is refused as
+does not carry it. A controller or worker process that cannot import it exits 1, naming the missing module
+and the `dist` extra. A worker dials one outbound `ws://` or `wss://` websocket (any other URL is refused as
 `bad_url`) and every frame is a JSON text frame. Compression is off on both sides, so the extension is
 never offered or accepted. The library's keepalive pings and close timeouts are off: liveness is the
 application heartbeat, and a transport that must end is aborted without a close handshake. Environment
@@ -249,14 +250,62 @@ part-way is rolled back whole, the catalogue stays at the previous version with 
 the earlier migrations stay applied. A file at a version newer than the build knows is
 `catalogue_unsupported` and untouched.
 
+### The controller's configuration
+
+The configuration is one JSON object (`ralphd.dist.controller.config`). It holds these keys:
+
+| Key | Value |
+|---|---|
+| `listen_host`, `listen_port` | the worker listener: where workers connect |
+| `catalogue` | the catalogue file |
+| `admin_socket` | the admin socket, an absolute path |
+| `heartbeat_interval`, `heartbeat_deadline` | whole seconds, the deadline longer than the interval (here and in the worker's) |
+
+It may hold these. A path is absolute, a number is a whole number of at least 1 unless the table says
+otherwise, and a key left out takes its default.
+
+| Key | Value | Default |
+|---|---|---|
+| `api_host`, `api_port` | the API listener's address and port, both or neither | no API listener |
+| `tls_cert_file`, `tls_key_file` | the worker listener's certificate and key, both or neither | none |
+| `api_tls_cert_file`, `api_tls_key_file` | the API listener's certificate and key, both or neither | none |
+| `plaintext_behind_tls_proxy` | `true` or `false`: a proxy terminates TLS before the worker listener | `false` |
+| `api_plaintext_behind_tls_proxy` | the same for the API listener | `false` |
+| `auth` | `token` or `none`: how a client proves who it is | `token` |
+| `node_auth` | `key` or `none`: how a worker proves which node it is | `key` |
+| `first_admin_file` | where the first admin's token is written | none |
+| `max_body_bytes` | the largest body of an API request | 524288 |
+| `token_default_days`, `token_max_days` | the life of an API token, and the longest one it may be given | 90, 365 |
+| `max_unwelcomed_connections` | worker connections without a `welcome` | 64 |
+| `request_timeout` | seconds a `command` or `abort` waits for its answer | 30 |
+| `call_limit` | seconds a call of the run service may take to be answered | the longer of 10 and `heartbeat_deadline` |
+| `link_max_calls`, `link_credit_frames` | the run service's calls, and its pool of data frames, on one link | 32, 64 |
+| `max_clients` | the run service's clients on one controller | 256 |
+| `download_stall_timeout`, `viewer_stall_timeout` | seconds a download's or a stream's client may take nothing | 30, 5 |
+
+A listener's address (`listen_host`, `api_host`) is an IP literal; a host name is refused. Loopback means
+inside `127.0.0.0/8` or `::1`, decided from the literal, never by resolving a name. Before anything else is
+opened, an unknown key, a missing one, a value of another type, half of a pair and these combinations are
+refused, the message naming the key:
+
+- `auth` `none` with any listener off loopback;
+- `node_auth` `none` with the worker listener off loopback;
+- a proxy option with `none` on the same listener (`auth` for the API's, `node_auth` for the worker's),
+  since a proxy would make a loopback listener public;
+- a listener off loopback without its certificate and key, unless its proxy option is set.
+
+An ordinary start of this build takes `auth` `none` and `node_auth` `none` alone: it has no token and no
+node key to check. A configuration that sets another mode, or leaves either key out, is refused with
+nothing opened; `--init` accepts it. Of the keys in the second table the controller acts on `auth`,
+`node_auth`, `plaintext_behind_tls_proxy` (see [The worker listener](#the-worker-listener)) and
+`request_timeout`. The others are typed and judged as above and nothing else reads them: it opens no API
+listener, and its worker listener is plain `ws://`.
+
 ### Creating the catalogue and starting on it
 
-`python -m ralphd.dist.controller [--init] <config>` reads one JSON object: `listen_host` and `listen_port`
-(where workers connect), `catalogue` (the catalogue file), `admin_socket` (an absolute path) and
-`heartbeat_interval` and `heartbeat_deadline` (whole seconds, the deadline longer than the interval, here
-and in the worker's), and may hold `plaintext_behind_tls_proxy` (`true` or `false`, `false` when left
-out). `listen_host` is an IP literal; a host name is refused. A configuration that cannot be used exits 2.
-A refusal prints `controller: <reason>: <detail>` on standard error and exits 1.
+`python -m ralphd.dist.controller [--init] <config>` reads [the configuration](#the-controllers-configuration).
+A configuration that cannot be used exits 2. A refusal prints `controller: <reason>: <detail>` on standard
+error and exits 1.
 
 Both forms first take the controller lock, a `flock` on `<catalogue>.lock` that the process holds for its
 life; the kernel drops it when the process dies. A second controller, and an `--init` beside a running one,
@@ -282,8 +331,7 @@ No worker proves which node it is: the controller believes the node name and the
 that a `hello` carries. So no other machine may reach the worker listener [`offloopback_needs_node_key`]. An ordinary start is refused
 `worker_listener_needs_keys` when `listen_host` lies outside `127.0.0.0/8` and `::1`, the wildcard
 addresses included, and when `plaintext_behind_tls_proxy` is `true`, at any address, since a proxy would
-let other machines reach a loopback listener. Loopback is decided from the literal, never by resolving a
-name. The refusal comes before anything else the start does: no lock file, catalogue, listener or admin
+let other machines reach a loopback listener. The refusal comes before anything else the start does: no lock file, catalogue, listener or admin
 socket is opened. The controller cannot see a forwarder that nobody declared, so none may carry other
 machines' connections to this listener.
 

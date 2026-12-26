@@ -937,7 +937,7 @@ def test_an_inconsistent_catalogue_is_refused_before_any_socket_is_opened(tmp_pa
             codec.canonical_dumps(
                 {
                     "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": str(path), "admin_socket": str(admin),
-                    "heartbeat_interval": 5, "heartbeat_deadline": 15,
+                    "heartbeat_interval": 5, "heartbeat_deadline": 15, "auth": "none", "node_auth": "none",
                 }
             )
         )

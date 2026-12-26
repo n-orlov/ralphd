@@ -168,6 +168,8 @@ def _configure(directory: Path) -> Path:
                 "admin_socket": str(directory / "admin.sock"),
                 "heartbeat_interval": 5,
                 "heartbeat_deadline": 15,
+                "auth": "none",
+                "node_auth": "none",
             }
         )
     )

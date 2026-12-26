@@ -32,6 +32,8 @@ def test_guard_offloopback_needs_node_key(short, capsys, variant: str) -> None: 
             "admin_socket": str(short / "admin.sock"),
             "heartbeat_interval": 5,
             "heartbeat_deadline": 15,
+            "auth": "none",
+            "node_auth": "none",
         }
         path = short / "controller.json"
         path.write_bytes(codec.canonical_dumps(config | change))

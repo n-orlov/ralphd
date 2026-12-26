@@ -366,6 +366,8 @@ class Cluster:
             "admin_socket": str(self.directory / "admin.sock"),
             "heartbeat_interval": 1,
             "heartbeat_deadline": 600,
+            "auth": "none",
+            "node_auth": "none",
         }))
         with open(self.directory / "controller.log", "ab") as log:
             process = subprocess.Popen(  # noqa: ASYNC220

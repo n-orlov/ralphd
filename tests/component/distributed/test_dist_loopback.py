@@ -83,6 +83,8 @@ class Loopback:
             admin_socket=self.admin,
             heartbeat_interval=1,
             heartbeat_deadline=heartbeat_deadline,
+            auth="none",
+            node_auth="none",
         )
         self.configure(
             "worker",

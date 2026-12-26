@@ -81,6 +81,8 @@ class Command:
             "admin_socket": str(self.admin_socket),
             "heartbeat_interval": 5 * scale,
             "heartbeat_deadline": 15 * scale,
+            "auth": "none",
+            "node_auth": "none",
         }
         self.config.write_bytes(codec.canonical_dumps(config | change))
 

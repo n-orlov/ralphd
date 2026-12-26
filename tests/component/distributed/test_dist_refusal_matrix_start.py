@@ -108,6 +108,8 @@ class Start:
                     "admin_socket": str(self.admin_socket),
                     "heartbeat_interval": 5,
                     "heartbeat_deadline": 15,
+                    "auth": "none",
+                    "node_auth": "none",
                 }
             )
         )

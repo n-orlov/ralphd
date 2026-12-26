@@ -1,0 +1,240 @@
+"""The controller's configuration (PRD A.3, Decisions 5-8): its keys, their types and defaults, and the
+combinations of them that are refused.
+
+The configuration is one JSON object. `load_config` refuses an unknown key, a missing one, a value of
+another type and half of a pair; `check_combinations`, a combination the Decisions forbid. Both name
+the key and open nothing but the configuration file.
+
+The listeners are the worker's (``listen_host``, ``listen_port``) and the API's (``api_host``,
+``api_port``, both left out when there is none). A listener's address is an IP literal, and loopback
+(``127.0.0.0/8``, ``::1``) is decided from the literal alone.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+from dataclasses import dataclass
+from typing import Any
+
+from ralphd.dist.protocol import codec
+
+# the keys every configuration holds
+CONFIG_FIELDS: dict[str, codec.Field] = {
+    "listen_host": codec.STR,
+    "listen_port": codec.UINT,
+    "catalogue": codec.STR,
+    "admin_socket": codec.STR,
+    "heartbeat_interval": codec.POS,
+    "heartbeat_deadline": codec.POS,
+}
+
+PROXY_KEY = "plaintext_behind_tls_proxy"  # the worker listener's
+AUTH_MODES: tuple[str, ...] = ("token", "none")
+NODE_AUTH_MODES: tuple[str, ...] = ("key", "none")
+
+
+def _bool(value: Any) -> bool:
+    if not isinstance(value, bool):
+        raise codec.CodecError("not_boolean", type(value).__name__)
+    return value
+
+
+def _one_of(words: tuple[str, ...]) -> codec.Field:
+    def check(value: Any) -> str:
+        if not isinstance(value, str) or value not in words:
+            raise codec.CodecError("not_allowed", " or ".join(words))
+        return value
+
+    return codec.Field("word", check)
+
+
+def _path(value: Any) -> str:
+    if not isinstance(value, str) or "\0" in value or not os.path.isabs(value):
+        raise codec.CodecError("not_path", "an absolute path")
+    return value
+
+
+BOOL = codec.Field("bool", _bool)
+PATH = codec.Field("path", _path)
+
+# the limits, each a number of at least 1; a key left out takes the number here
+LIMITS: dict[str, int] = {
+    "max_body_bytes": 512 * 1024,  # the body of an API request
+    "token_default_days": 90,  # the life of an API token created without one
+    "token_max_days": 365,  # the longest life an API token may be given
+    "max_unwelcomed_connections": 64,  # worker connections without a `welcome`
+    "request_timeout": 30,  # seconds a `command` or `abort` waits for its answer
+    "link_max_calls": 32,  # the run service's calls and streams on one link
+    "link_credit_frames": 64,  # its pool of data frames on one link
+    "max_clients": 256,  # its clients on one controller
+    "download_stall_timeout": 30,  # seconds a download's client may take nothing
+    "viewer_stall_timeout": 5,  # seconds a stream's client may take nothing while output waits
+}
+CALL_LIMIT = "call_limit"  # seconds; left out, the longer of CALL_LIMIT_FLOOR and heartbeat_deadline
+CALL_LIMIT_FLOOR = 10
+
+
+@dataclass(frozen=True)
+class Optional:
+    field: codec.Field
+    default: Any = None
+
+
+OPTIONAL: dict[str, Optional] = {
+    "api_host": Optional(codec.STR),
+    "api_port": Optional(codec.UINT),
+    "tls_cert_file": Optional(PATH),
+    "tls_key_file": Optional(PATH),
+    "api_tls_cert_file": Optional(PATH),
+    "api_tls_key_file": Optional(PATH),
+    PROXY_KEY: Optional(BOOL, False),
+    "api_plaintext_behind_tls_proxy": Optional(BOOL, False),
+    "auth": Optional(_one_of(AUTH_MODES), "token"),
+    "node_auth": Optional(_one_of(NODE_AUTH_MODES), "key"),
+    "first_admin_file": Optional(PATH),
+    CALL_LIMIT: Optional(codec.POS),
+    **{name: Optional(codec.POS, default) for name, default in LIMITS.items()},
+}
+
+_LOOPBACK_V4 = ipaddress.ip_network("127.0.0.0/8")
+_LOOPBACK_V6 = ipaddress.ip_address("::1")
+
+
+class BadConfig(Exception):
+    """The configuration cannot be used."""
+
+
+def is_loopback(literal: str) -> bool:
+    """Inside ``127.0.0.0/8`` or ``::1``, decided from the literal alone."""
+    address = ipaddress.ip_address(literal)
+    return address in _LOOPBACK_V4 if address.version == 4 else address == _LOOPBACK_V6
+
+
+def _key_of_a_bad_number(data: bytes) -> str:
+    """The key whose number the codec refuses (a float, a negative, one too large), else ``""``.
+
+    The codec refuses those while it reads, before there is a key to name.
+    """
+    try:
+        document = json.loads(data)
+    except (ValueError, RecursionError):
+        return ""
+    for name, value in document.items() if isinstance(document, dict) else ():
+        if isinstance(value, float) or (type(value) is int and not 0 <= value < codec.INT_LIMIT):
+            return f"{name}: "
+    return ""
+
+
+def _typed(document: dict[str, Any]) -> dict[str, Any]:
+    fields = {**CONFIG_FIELDS, **{name: one.field for name, one in OPTIONAL.items()}}
+    for name in document:
+        if name not in fields:
+            raise BadConfig(f"{name} is not a key of the configuration")
+    for name in CONFIG_FIELDS:
+        if name not in document:
+            raise BadConfig(f"{name} is missing")
+    config = {name: one.default for name, one in OPTIONAL.items()}
+    for name, value in document.items():
+        try:
+            config[name] = fields[name].check(value)
+        except codec.CodecError as exc:
+            raise BadConfig(f"{name} has a wrong value: {exc}") from None
+    if config[CALL_LIMIT] is None:
+        config[CALL_LIMIT] = max(CALL_LIMIT_FLOOR, config["heartbeat_deadline"])
+    return config
+
+
+def load_config(path: str) -> dict[str, Any]:
+    """The configuration at `path`, typed, with every key of `CONFIG_FIELDS` and `OPTIONAL`."""
+    data = b""
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read()
+        document = codec.decode(data)
+    except OSError as exc:
+        raise BadConfig(str(exc)) from None
+    except codec.CodecError as exc:
+        raise BadConfig(f"{_key_of_a_bad_number(data)}{exc}") from None
+    if not isinstance(document, dict):
+        raise BadConfig("the configuration is one JSON object")
+    config = _typed(document)
+    for name in ("listen_host", "catalogue", "admin_socket"):
+        if not config[name] or "\0" in config[name]:
+            raise BadConfig(f"{name} is a non-empty string")
+    for host, other in (("api_host", "api_port"), ("api_port", "api_host")):
+        if config[host] is not None and config[other] is None:
+            raise BadConfig(f"{other} is missing: {host} is set")
+    for name in ("listen_host", "api_host"):
+        if config[name] is None:
+            continue
+        try:
+            ipaddress.ip_address(config[name])
+        except ValueError:
+            raise BadConfig(f"{name} is an IP literal, not a name") from None
+    for name in ("listen_port", "api_port"):
+        if config[name] is not None and config[name] > 65535:
+            raise BadConfig(f"{name} is at most 65535")
+    for listener in (_WORKER, _API):
+        for have, lack in ((listener.cert, listener.key), (listener.key, listener.cert)):
+            if config[have] is not None and config[lack] is None:
+                raise BadConfig(f"{lack} is missing: {have} is set")
+    if not os.path.isabs(config["admin_socket"]):
+        raise BadConfig("admin_socket is an absolute path")
+    if config["heartbeat_deadline"] <= config["heartbeat_interval"]:
+        raise BadConfig("heartbeat_deadline is longer than heartbeat_interval")
+    return config
+
+
+@dataclass(frozen=True)
+class _Listener:
+    """The keys of one listener, and the authentication mode that guards it."""
+
+    host: str
+    mode: str
+    cert: str
+    key: str
+    proxy: str
+
+
+_WORKER = _Listener("listen_host", "node_auth", "tls_cert_file", "tls_key_file", PROXY_KEY)
+_API = _Listener(
+    "api_host", "auth", "api_tls_cert_file", "api_tls_key_file", "api_plaintext_behind_tls_proxy"
+)
+
+
+def _check_listener(config: dict[str, Any], listener: _Listener) -> None:
+    host = config[listener.host]
+    if host is None:
+        return
+    proxy = config[listener.proxy]
+    if proxy and config[listener.mode] == "none":
+        raise BadConfig(
+            f"{listener.proxy} cannot be combined with {listener.mode} none: "
+            "a proxy would make a loopback listener public"
+        )
+    if is_loopback(host):
+        return
+    # `auth: none` keeps every listener on loopback, the worker's too; `node_auth: none` the worker's
+    for mode in ("auth", listener.mode):
+        if config[mode] == "none":
+            raise BadConfig(f"{mode} none needs {listener.host} on loopback, and {host} is not")
+    if config[listener.cert] is None and not proxy:
+        raise BadConfig(f"{listener.cert} is missing: {listener.host} {host} is not on loopback")
+
+
+def check_worker_combinations(config: dict[str, Any]) -> None:
+    """Refuse what Decisions 6-8 forbid of the worker listener, naming the key."""
+    _check_listener(config, _WORKER)
+
+
+def check_api_combinations(config: dict[str, Any]) -> None:
+    """Refuse what Decisions 6 and 8 forbid of the API listener, naming the key."""
+    _check_listener(config, _API)
+
+
+def check_combinations(config: dict[str, Any]) -> None:
+    """Refuse what Decisions 6-8 forbid of either listener."""
+    check_worker_combinations(config)
+    check_api_combinations(config)

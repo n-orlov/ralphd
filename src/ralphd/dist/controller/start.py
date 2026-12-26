@@ -2,13 +2,11 @@
 
 ``python -m ralphd.dist.controller [--init] <config>``.
 
-The configuration is one JSON object: ``listen_host`` and ``listen_port`` (where workers connect),
-``catalogue`` (the catalogue file), ``admin_socket`` (an absolute path) and ``heartbeat_interval`` and
-``heartbeat_deadline`` (whole seconds, the deadline longer than the interval); optionally
-``plaintext_behind_tls_proxy`` (true or false). ``listen_host`` is an IP literal, never a name.
+The configuration is one JSON object (``ralphd.dist.controller.config``).
 
 An ordinary start refuses, before it opens anything, a worker listener outside loopback
-(``127.0.0.0/8``, ``::1``) or one declared behind a TLS proxy: nothing authenticates a worker yet.
+(``127.0.0.0/8``, ``::1``) or one declared behind a TLS proxy: nothing authenticates a worker yet. It
+also refuses ``auth`` and ``node_auth`` other than ``none``, since it checks no token and no node key.
 
 Both forms first take the controller lock, a ``flock`` on ``<catalogue>.lock`` that the process keeps
 for its life. ``--init`` then creates the catalogue, and is the only path that ever does. An ordinary
@@ -20,7 +18,6 @@ from __future__ import annotations
 
 import asyncio
 import functools
-import ipaddress
 import os
 import sqlite3
 import sys
@@ -29,10 +26,19 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from ralphd.dist.controller import admin_server, links
+from ralphd.dist.controller.config import (
+    PROXY_KEY,
+    BadConfig,
+    check_api_combinations,
+    check_combinations,
+    check_worker_combinations,
+    is_loopback,
+    load_config,
+)
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Ledger
 from ralphd.dist.lock import RunLock, try_lock_file
-from ralphd.dist.protocol import codec, seam, transport
+from ralphd.dist.protocol import seam, transport
 from ralphd.dist.protocol.clock import SystemClock
 from ralphd.dist.protocol.durable import REAL
 from ralphd.dist.store import catalogue as store
@@ -50,27 +56,10 @@ WORKER_LISTENER_NEEDS_KEYS = "worker_listener_needs_keys"
 # the refusals of this module; the classifier's and the consistency check's are their own
 REFUSAL_REASONS: tuple[str, ...] = (CONTROLLER_LOCKED, ALREADY_INITIALISED, WORKER_LISTENER_NEEDS_KEYS)
 
-CONFIG_FIELDS: dict[str, codec.Field] = {
-    "listen_host": codec.STR,
-    "listen_port": codec.UINT,
-    "catalogue": codec.STR,
-    "admin_socket": codec.STR,
-    "heartbeat_interval": codec.POS,
-    "heartbeat_deadline": codec.POS,
-}
-PROXY_KEY = "plaintext_behind_tls_proxy"  # may be left out, which is false
-
-_LOOPBACK_V4 = ipaddress.ip_network("127.0.0.0/8")
-_LOOPBACK_V6 = ipaddress.ip_address("::1")
-
 Serve = Callable[[Controller, dict[str, Any], Ledger], Awaitable[None]]
 
 # the ledger's lock, not the thread that opened the connection, is what serializes its use
 _connect = functools.partial(sqlite3.connect, check_same_thread=False)
-
-
-class BadConfig(Exception):
-    """The configuration cannot be used."""
 
 
 class StartRefused(Exception):
@@ -82,41 +71,6 @@ class StartRefused(Exception):
         self.detail = detail
 
 
-def load_config(path: str) -> dict[str, Any]:
-    try:
-        with open(path, "rb") as handle:
-            document = codec.decode(handle.read())
-        if not isinstance(document, dict):
-            raise BadConfig("the configuration is one JSON object")
-        proxy = document.pop(PROXY_KEY, False)
-        config = codec.decode_object(document, CONFIG_FIELDS)
-    except (OSError, codec.CodecError) as exc:
-        raise BadConfig(str(exc)) from None
-    if not isinstance(proxy, bool):
-        raise BadConfig(f"{PROXY_KEY} is true or false")
-    config[PROXY_KEY] = proxy
-    for name in ("listen_host", "catalogue", "admin_socket"):
-        if not config[name] or "\0" in config[name]:
-            raise BadConfig(f"{name} is a non-empty string")
-    try:
-        ipaddress.ip_address(config["listen_host"])
-    except ValueError:
-        raise BadConfig("listen_host is an IP literal, not a name") from None
-    if not os.path.isabs(config["admin_socket"]):
-        raise BadConfig("admin_socket is an absolute path")
-    if config["heartbeat_deadline"] <= config["heartbeat_interval"]:
-        raise BadConfig("heartbeat_deadline is longer than heartbeat_interval")
-    if config["listen_port"] > 65535:
-        raise BadConfig("listen_port is at most 65535")
-    return config
-
-
-def _is_loopback(literal: str) -> bool:
-    """Inside ``127.0.0.0/8`` or ``::1``, decided from the literal alone."""
-    address = ipaddress.ip_address(literal)
-    return address in _LOOPBACK_V4 if address.version == 4 else address == _LOOPBACK_V6
-
-
 def check_worker_listener(config: dict[str, Any]) -> None:
     """Refuse a worker endpoint that another machine could reach: no worker proves who it is."""
     if seam.enabled("offloopback_needs_node_key"):
@@ -125,11 +79,22 @@ def check_worker_listener(config: dict[str, Any]) -> None:
                 WORKER_LISTENER_NEEDS_KEYS,
                 f"{PROXY_KEY} puts the worker listener behind a proxy, and no worker is authenticated",
             )
-        if not _is_loopback(config["listen_host"]):
+        if not is_loopback(config["listen_host"]):
             raise StartRefused(
                 WORKER_LISTENER_NEEDS_KEYS,
                 f"listen_host {config['listen_host']} is not on loopback, and no worker is authenticated",
             )
+        check_worker_combinations(config)  # Decisions 6-8 say the same of this listener, and stay
+
+
+def check_modes_available(config: dict[str, Any]) -> None:
+    """This build checks no token and no node key, so an ordinary start takes neither mode."""
+    if config["auth"] != "none":
+        raise BadConfig('auth token, which a configuration without auth means, is not available yet: set auth to "none"')
+    if config["node_auth"] != "none":
+        raise BadConfig(
+            'node_auth key, which a configuration without node_auth means, is not available yet: set node_auth to "none"'
+        )
 
 
 def lock_file(catalogue: str) -> str:
@@ -216,6 +181,8 @@ async def serve_forever(controller: Controller, config: dict[str, Any], ledger: 
 
 def _start(catalogue: str, config: dict[str, Any], serve: Serve, seams: dict[str, Any]) -> None:
     check_worker_listener(config)  # before the lock file, the catalogue, a listener or a socket
+    check_api_combinations(config)
+    check_modes_available(config)
     try:
         lock = take_lock(catalogue)
     except OSError as exc:
@@ -225,7 +192,11 @@ def _start(catalogue: str, config: dict[str, Any], serve: Serve, seams: dict[str
     with lock:
         conn = open_catalogue(catalogue, **seams)
         try:
-            controller = Controller(clock=SystemClock(), retransmit_interval=config["heartbeat_interval"])
+            controller = Controller(
+                clock=SystemClock(),
+                retransmit_interval=config["heartbeat_interval"],
+                request_timeout=config["request_timeout"],
+            )
             asyncio.run(serve(controller, config, Ledger(conn)))
         finally:
             conn.close()
@@ -250,14 +221,14 @@ def main(argv: list[str], *, serve: Serve = serve_forever, **seams: Any) -> int:
         return EXIT_BAD_CONFIG
     try:
         config = load_config(rest[0])
-    except BadConfig as exc:
-        print(f"controller: bad config: {exc}", file=sys.stderr)
-        return EXIT_BAD_CONFIG
-    try:
         if init:
+            check_combinations(config)
             _init(config["catalogue"], seams)
         else:
             _start(config["catalogue"], config, serve, seams)
+    except BadConfig as exc:
+        print(f"controller: bad config: {exc}", file=sys.stderr)
+        return EXIT_BAD_CONFIG
     except StartRefused as exc:
         print(f"controller: {exc}", file=sys.stderr)
         return EXIT_REFUSED
