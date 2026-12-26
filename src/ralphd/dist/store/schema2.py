@@ -29,6 +29,7 @@ INTERFACES: tuple[str, ...] = ("api", "socket", "worker", "offline")
 # whose other rows say what became of it
 OUTCOMES: tuple[str, ...] = ("accepted", "replayed", "refused", "started", "succeeded", "failed", "indeterminate")
 ACCEPTANCES: tuple[str, ...] = ("accepted", "started")
+BACKUP_OUTCOMES: tuple[str, ...] = ("succeeded", "failed", "indeterminate")
 
 # the actions whose request binding is matched by a command binding
 COMMAND_ACTIONS: tuple[str, ...] = (*COMMAND_KINDS, ABORT_KIND)
@@ -40,13 +41,20 @@ FIXED_PRINCIPALS: tuple[str, ...] = ("local", "bootstrap", "offline")
 NODE_PRINCIPAL = "node:"
 
 MAX_FIELD_BYTES = 255
+_DIGEST = "sha256:"
 
 
 def capped(text: str | None) -> str | None:
-    """A caller's id or name as an audit row holds it: itself up to `MAX_FIELD_BYTES`, else its digest."""
-    if text is None or len(data := text.encode("utf-8")) <= MAX_FIELD_BYTES:
+    """A caller's id or name as an audit row holds it: itself up to `MAX_FIELD_BYTES`, else its digest.
+
+    A text that looks like a digest is held as its own, so no two ids are held alike.
+    """
+    if text is None:
+        return None
+    data = text.encode("utf-8")
+    if len(data) <= MAX_FIELD_BYTES and not text.startswith(_DIGEST):
         return text
-    return f"sha256:{hashlib.sha256(data).hexdigest()}"
+    return f"{_DIGEST}{hashlib.sha256(data).hexdigest()}"
 
 
 def _words(words: tuple[str, ...]) -> str:
@@ -198,3 +206,5 @@ GENERATIONS: Mapping[str, str] = {
     "node_keys": "created_generation",
     "request_bindings": "bound_generation",
 }
+# the generations a row may have beside its own
+MARKS: Mapping[str, str] = {"catalogue_meta": "first_admin_generation", "nodes": "revoked_generation"}

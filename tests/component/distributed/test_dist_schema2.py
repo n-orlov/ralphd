@@ -25,6 +25,7 @@ pytestmark = pytest.mark.component
 TOKEN = "a" * 32
 EMPTY_DIGEST = hashlib.sha256(b"{}").hexdigest()
 AT = "2027-01-01T00:00:00+00:00"
+DONE = '{"outcome":"succeeded","reason":null}'
 
 
 def _request(ident: str, action: str, target: str | None, state: str, outcome: str | None, principal: str = TOKEN) -> str:
@@ -67,7 +68,7 @@ ROWS: tuple[str, ...] = (
     _request("c-answered", "note", "run-1", "final", None),
     _request("r-submit", "submit", "run-1", "final", "{}"),
     _request("r-backup", "backup", None, "pending", None, "local"),
-    _request("r-done", "backup", None, "final", "{}", "local"),
+    _request("r-done", "backup", None, "final", DONE, "local"),
     _audit(1, TOKEN, "note", "run-1", "c-asked"),
     _audit(2, TOKEN, "note", "run-1", "c-answered"),
     _audit(3, TOKEN, "submit", "run-1", "r-submit"),
@@ -177,7 +178,6 @@ def test_the_schema_holds_a_principal_exactly_on_what_is_not_legacy(tmp_path, st
     conn.close()
 
 
-_DROP_ROW_9 = "DELETE FROM audit_log WHERE number = 9"
 # (relation, fixture id, statements on the consistent catalogue)
 FIXTURES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("node_keys", "key_of_no_node", (_key("k-lost", "node-z", 0),)),
@@ -216,12 +216,29 @@ FIXTURES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
         "UPDATE request_bindings SET state = 'pending', outcome = NULL WHERE request_id = 'r-submit'",)),
     ("request_states", "outcome_not_canonical", (
         "UPDATE request_bindings SET outcome = '{ }' WHERE request_id = 'r-submit'",)),
+    ("request_states", "backup_pending_after_its_outcome", (
+        "UPDATE request_bindings SET state = 'pending', outcome = NULL WHERE request_id = 'r-done'",)),
+    ("request_states", "backup_final_without_its_outcome_row", (
+        f"UPDATE request_bindings SET state = 'final', outcome = '{DONE}' WHERE request_id = 'r-backup'",)),
+    ("request_states", "backup_with_two_outcomes", (_audit(10, "local", "backup", None, "r-done", "indeterminate"),)),
+    ("request_states", "backup_outcome_another_than_its_row", (
+        "UPDATE audit_log SET outcome = 'failed' WHERE number = 6",)),
+    ("request_states", "backup_reason_another_than_its_row", (
+        "UPDATE audit_log SET reason = 'backup_target' WHERE number = 6",)),
+    ("request_states", "backup_outcome_without_its_words", (
+        "UPDATE request_bindings SET outcome = '{}' WHERE request_id = 'r-done'",)),
+    ("request_states", "backup_ended_by_another", ("UPDATE audit_log SET principal = 'bootstrap' WHERE number = 6",)),
+    ("request_states", "backup_ended_with_a_target", ("UPDATE audit_log SET target = 'run-1' WHERE number = 6",)),
+    ("request_states", "backup_ended_before_it_started", (
+        "UPDATE audit_log SET number = 99 WHERE number = 5", "UPDATE audit_log SET number = 5 WHERE number = 6",
+        "UPDATE audit_log SET number = 6 WHERE number = 99")),
+    ("request_states", "backup_outcome_of_no_request", (_audit(10, "local", "backup", None, "r-none", "failed"),)),
+    ("request_states", "backup_outcome_of_a_submit", (_audit(10, TOKEN, "submit", "run-1", "r-submit", "succeeded"),)),
     ("legacy_ids", "a_request_with_a_legacy_id", (
         _request("c-legacy", "submit", "run-1", "final", "{}"), _audit(10, TOKEN, "submit", "run-1", "c-legacy"))),
-    ("acceptances", "binding_without_row", (_DROP_ROW_9, "DELETE FROM audit_log WHERE number = 8",
-                                            "DELETE FROM audit_log WHERE number = 7",
-                                            "DELETE FROM audit_log WHERE number = 6",
-                                            "DELETE FROM audit_log WHERE number = 5")),
+    ("acceptances", "binding_without_row", (_request("r-alone", "submit", "run-1", "final", "{}"),)),
+    ("acceptances", "a_backup_accepted", ("UPDATE audit_log SET outcome = 'accepted' WHERE number = 4",)),
+    ("acceptances", "a_submit_started", ("UPDATE audit_log SET outcome = 'started' WHERE number = 3",)),
     ("acceptances", "row_without_binding", (_audit(10, TOKEN, "submit", "run-1", "r-none"),)),
     ("acceptances", "two_rows_of_one", (_audit(10, TOKEN, "submit", "run-1", "r-submit"),)),
     ("acceptances", "row_without_an_id", (_audit(10, TOKEN, "submit", "run-1", None),)),
@@ -233,6 +250,12 @@ FIXTURES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("principals", "unknown_everywhere_of_a_write", (
         "UPDATE request_bindings SET principal = 'b' WHERE request_id = 'r-submit'",
         "UPDATE audit_log SET principal = 'b' WHERE number = 3")),
+    ("principals", "node_of_a_write", (
+        "UPDATE request_bindings SET principal = 'node:node-a' WHERE request_id = 'r-submit'",
+        "UPDATE audit_log SET principal = 'node:node-a' WHERE number = 3")),
+    ("principals", "unknown_creator_of_a_token", ("UPDATE api_tokens SET creator = 'who'",)),
+    ("principals", "unknown_creator_of_an_enrolment", (
+        "UPDATE enrolment_tokens SET creator = 'who' WHERE token_id = 'e-open'",)),
     ("principals", "unauthenticated_with_a_target", ("UPDATE audit_log SET target = 'run-1' WHERE number = 9",)),
     ("principals", "unauthenticated_with_a_name", ("UPDATE audit_log SET name = 'claimed' WHERE number = 9",)),
     ("principals", "unauthenticated_accepted", ("UPDATE audit_log SET outcome = 'accepted' WHERE number = 9",)),
@@ -255,6 +278,8 @@ def test_a_broken_relation_is_refused_alone(tmp_path, relation, statements):
 @pytest.mark.parametrize("relation, statement", [
     ("generations", "UPDATE node_keys SET created_generation = 21 WHERE key_id = 'k-dead'"),
     ("generations", "UPDATE catalogue_meta SET generation = 6"),
+    ("generations", "UPDATE catalogue_meta SET first_admin_generation = 21"),
+    ("generations", "INSERT INTO nodes VALUES ('node-c', 'inst-c', 1, 21)"),
     ("types", "UPDATE api_tokens SET name = CAST(x'ff' AS TEXT)"),
     ("types", "UPDATE enrolment_tokens SET expires_at = 'soon' WHERE token_id = 'e-open'"),
     ("schema_tables", "DROP TABLE request_bindings"),

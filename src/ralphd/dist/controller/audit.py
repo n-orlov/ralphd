@@ -5,8 +5,9 @@ Nothing calls these yet: the catalogue has their tables only from migration 2 on
 row are one commit.
 
 An audit row never holds a credential, an argument's text or free text a caller supplied. An id or a
-target longer than `schema2.MAX_FIELD_BYTES` is held as its digest. A row for a caller who was not
-authenticated has no principal, and nothing that caller claimed but a node name on the worker listener.
+target longer than `schema2.MAX_FIELD_BYTES`, or shaped like a digest, is held as its digest. A row for
+a caller who was not authenticated has no principal, and nothing that caller claimed but a node name on
+the worker listener.
 
 `backup` commits its binding, pending, and a row ``started`` before the file is made
 (`backup_started`); its outcome and a second row after it (`backup_finished`). A start that finds one
@@ -24,7 +25,6 @@ from ralphd.dist.protocol.names import MAX_NAME_BYTES
 from ralphd.dist.store import schema2
 
 INDETERMINATE = "indeterminate"
-BACKUP_OUTCOMES: tuple[str, ...] = ("succeeded", "failed", INDETERMINATE)
 
 
 @dataclass(frozen=True)
@@ -185,7 +185,7 @@ def backup_finished(view: View, request_id: str, *, at: str, outcome: str, reaso
 
     It asks nothing of the stop or of the token (B.7): what was started is recorded.
     """
-    if outcome not in BACKUP_OUTCOMES:
+    if outcome not in schema2.BACKUP_OUTCOMES:
         raise ValueError(f"not a backup's outcome: {outcome!r}")
     row = view.one(
         "SELECT a.principal, a.name, a.role, a.interface, a.peer FROM request_bindings r"

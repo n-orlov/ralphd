@@ -404,6 +404,8 @@ def _check(conn: sqlite3.Connection) -> list[Finding]:
     _check_references(conn, data, out)
     generations = {**_GENERATIONS, **schema2.GENERATIONS} if version == 2 else _GENERATIONS
     _check_generations(data, top, out, generations)
+    if version == 2:
+        _check_generations(data, top, out, schema2.MARKS)
     nodes = {r["name"]: r for r in data["nodes"]}
     _check_registrations(data, nodes, out)
     jobs = {r["job_id"]: r for r in data["jobs"]}
@@ -451,7 +453,7 @@ def _check_generations(
 ) -> None:
     for table, column in generations.items():
         for r in data[table]:
-            if r[column] > top:
+            if r[column] is not None and r[column] > top:
                 out.add("generations", f"{_ident(table, r)} {column} {r[column]} is above the catalogue's {top}")
 
 

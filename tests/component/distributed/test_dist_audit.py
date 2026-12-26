@@ -159,6 +159,29 @@ def test_a_long_id_and_target_are_held_as_digests(made):
     assert made.findings() == []
 
 
+def test_ids_that_look_like_anothers_digest_are_held_apart(made):
+    long = "i" * 300
+    looks_so = f"sha256:{hashlib.sha256(long.encode()).hexdigest()}"
+    for request_id in (long, looks_so):
+        made.commit(lambda view, i=request_id: audit.acceptance_rows(view, _submit(i), at=AT, outcome={}))
+        made.commit(lambda view, i=request_id: audit.backup_started(view, _backup(f"{i}-b"), at=AT))
+    held = [row for (row,) in made.rows("audit_log", "request_id")]
+    assert len(set(held)) == 4
+    assert held[0] == looks_so
+    assert made.findings() == []
+
+
+@pytest.mark.parametrize("outcome", ["succeeded", "failed", "indeterminate"])
+def test_a_binding_that_disagrees_with_its_backups_journal_is_refused(made, outcome):
+    made.commit(lambda view: audit.backup_started(view, _backup(), at=AT))
+    made.commit(lambda view: audit.backup_finished(view, "b-1", at=AT, outcome=outcome))
+    assert made.findings() == []
+    conn = sqlite3.connect(made.path, isolation_level=None)  # the ledger's own lets no one else write
+    conn.execute("UPDATE request_bindings SET state = 'pending', outcome = NULL WHERE request_id = 'b-1'")
+    conn.close()
+    assert made.findings() == ["request_states: request b-1 is pending, and its backup's journal has 1 outcomes"]
+
+
 @pytest.mark.parametrize("outcome, reason", [("succeeded", None), ("failed", "backup_target")])
 def test_a_backup_is_journalled_started_then_its_outcome(made, outcome, reason):
     made.commit(lambda view: audit.backup_started(view, _backup(), at=AT))

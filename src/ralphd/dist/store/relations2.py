@@ -10,16 +10,19 @@
 ``request_states``
     a request binding is pending exactly while its command is unanswered or its backup unfinished. A
     command's answer is stored once, in its command binding, so its request binding holds no outcome;
-    any other holds one exactly when it is final.
+    any other holds one exactly when it is final. A backup is finished exactly when its journal holds a
+    second row, which is one, after `started`, by the same principal, and says what the binding holds.
 ``legacy_ids``
     a command binding has a principal exactly when it is not legacy, and no request id is a legacy
     command id.
 ``acceptances``
     request bindings and acceptance rows of the audit log match one to one, with the same id,
-    principal, action and target; the writes that have no request id are excepted by name.
+    principal, action and target; the writes that have no request id are excepted by name. A backup's
+    is `started`, and no other write's is.
 ``principals``
-    every principal is a known token or one of B.7's fixed names, and a row for a caller who was not
-    authenticated has none, nor anything such a caller claimed but a node name on the worker listener.
+    every principal, the creator of a token included, is a known token or one of B.7's fixed names, a
+    node's only in the audit log; and a row for a caller who was not authenticated has none, nor
+    anything such a caller claimed but a node name on the worker listener.
 ``audit_numbers``
     audit numbers are exactly 1..n.
 """
@@ -27,7 +30,7 @@
 from __future__ import annotations
 
 import hashlib
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Iterator, Mapping
 from typing import Any
 
@@ -55,6 +58,7 @@ def check(data: Data) -> Found:
     yield from _enrolment_tokens(data)
     yield from _command_requests(data)
     yield from _request_states(data)
+    yield from _backup_journal(data)
     yield from _legacy_ids(data)
     yield from _acceptances(data)
     yield from _principals(data)
@@ -134,6 +138,45 @@ def _request_states(data: Data) -> Found:
                 yield "request_states", f"{ident} outcome is not canonical JSON: {exc}"
 
 
+def _backup_journal(data: Data) -> Found:
+    backups = {
+        schema2.capped(r["request_id"]): r for r in data["request_bindings"] if r["action"] == schema2.BACKUP_ACTION
+    }
+    started: dict[str, int] = {}
+    ended: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in data["audit_log"]:
+        # one who was not authenticated is `principals`' finding, whatever its outcome
+        if row["principal"] is None:
+            continue
+        if row["outcome"] == "started" and row["request_id"] is not None:
+            started.setdefault(row["request_id"], row["number"])
+        elif row["outcome"] in schema2.BACKUP_OUTCOMES:
+            if row["action"] != schema2.BACKUP_ACTION or row["request_id"] not in backups:
+                yield "request_states", f"audit row {row['number']} is {row['outcome']}, and of no bound backup"
+            else:
+                ended[row["request_id"]].append(row)
+    for held, request in backups.items():
+        ident, rows = f"request {request['request_id']}", ended[held]
+        if len(rows) != (0 if request["state"] == "pending" else 1):
+            yield "request_states", f"{ident} is {request['state']}, and its backup's journal has {len(rows)} outcomes"
+        for row in rows:
+            if (row["principal"], row["target"]) != (request["principal"], schema2.capped(request["target"])):
+                yield "request_states", f"audit row {row['number']} differs from {ident} in principal or target"
+            # a backup without `started` is `acceptances`' finding
+            if row["number"] < started.get(held, 0):
+                yield "request_states", f"audit row {row['number']} ends {ident} before it started"
+            if request["outcome"] is not None and _outcome(request["outcome"]) != (row["outcome"], row["reason"]):
+                yield "request_states", f"audit row {row['number']} and {ident} differ in the backup's outcome"
+
+
+def _outcome(text: str) -> tuple[object, object] | None:
+    try:
+        record = codec.decode_canonical(text.encode("utf-8"))
+    except (codec.CodecError, UnicodeEncodeError):  # `_request_states` names it
+        return None
+    return (record.get("outcome"), record.get("reason")) if isinstance(record, dict) else None
+
+
 def _legacy_ids(data: Data) -> Found:
     legacy = set()
     for command in data["command_bindings"]:
@@ -159,6 +202,8 @@ def _acceptances(data: Data) -> Found:
         if row["outcome"] not in schema2.ACCEPTANCES or row["principal"] is None:
             continue
         ident = f"audit row {row['number']}"
+        if (row["outcome"] == "started") != (row["action"] == schema2.BACKUP_ACTION):
+            yield "acceptances", f"{ident} is {row['outcome']} for {row['action']}, and only a backup is started"
         if row["request_id"] is None:
             if row["action"] not in schema2.NO_REQUEST_ID_ACTIONS:
                 yield "acceptances", f"{ident} accepts {row['action']} without a request id"
@@ -179,11 +224,17 @@ def _acceptances(data: Data) -> Found:
 
 def _principals(data: Data) -> Found:
     known = {t["token_id"] for t in data["api_tokens"]} | set(schema2.FIXED_PRINCIPALS)
-    known |= {schema2.NODE_PRINCIPAL + n["name"] for n in data["nodes"]}
-    for table, key in (("command_bindings", "command_id"), ("request_bindings", "request_id"), ("audit_log", "number")):
+    nodes = {schema2.NODE_PRINCIPAL + n["name"] for n in data["nodes"]}
+    for table, key, column, names in (
+        ("api_tokens", "token_id", "creator", known),
+        ("enrolment_tokens", "token_id", "creator", known),
+        ("command_bindings", "command_id", "principal", known),
+        ("request_bindings", "request_id", "principal", known),
+        ("audit_log", "number", "principal", known | nodes),
+    ):
         for row in data[table]:
-            if row["principal"] is not None and row["principal"] not in known:
-                yield "principals", f"{table}[{row[key]}] names unknown principal {row['principal']}"
+            if row[column] is not None and row[column] not in names:
+                yield "principals", f"{table}[{row[key]}] names unknown principal {row[column]}"
     claimed = ("name", "role", "request_id", "state", "kind", "arguments_sha256", "arguments_length")
     for row in data["audit_log"]:
         if row["principal"] is not None:
