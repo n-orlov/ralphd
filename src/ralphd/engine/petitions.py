@@ -3107,8 +3107,67 @@ def _obligation_is_about(obligation: str, task: dict,
             or norm_obligation in norm_current)
 
 
+# How a text refers to a part of the PRD: `requirement A.1`, `PRD A.1`,
+# `Definition of Done item 3`, `non-negotiable 2`, or the id alone (`A.1`,
+# `R-7`, `B:`). An id alone counts only when a line of the PRD opens with it
+# (`_opens_on_the_prd`), and never when it reads as a version (`v0.45`).
+_PRD_ID = r"[a-z]{0,5}[-_.]?\d+(?:[._-]\w+)*"
+_PRD_REFERENCE_RE = re.compile(
+    r"\W*(?:the\s+)?(?:"
+    r"(?:(?:prd(?:['\u2019]s)?\s+)?requirements?|prd(?:['\u2019]s)?(?:\s+section)?)"
+    # "requirement a report must meet" names no requirement A.
+    rf"\s+(?:{_PRD_ID}|[b-z]|a(?=\s*(?:[^\w\s]|$)))"
+    r"|(?:prd(?:['\u2019]s)?\s+)?(?:(?:definition\s+of\s+done|dod)"
+    r"(?:\s+(?:item\s+)?\d+)?|non-negotiable\s+\d+)"
+    rf"|(?:section\s+)?(?!v\d)(?P<id>(?=[a-z]|\d+\.\d){_PRD_ID}"
+    r"|[a-z](?=\s*[:.)\u2013\u2014]))"
+    r")(?!\w)")
+_TRAILING_PARENTHESIS_RE = re.compile(r"\s*[(\[](?:see\s+)?([^()\[\]]*)[)\]]\W*$")
+
+
+def _opens_on_the_prd(norm: str, contract_text: str) -> "re.Match | None":
+    """The reference to a part of the PRD that a normalised text opens with,
+    or `None`."""
+    match = _PRD_REFERENCE_RE.match(norm)
+    if match is None or match.group("id") is None:
+        return match
+    # A line of prose may open with a one-letter word: a letter is an id only
+    # in a heading.
+    opening = r"\W*" if len(match.group("id")) > 1 else r"#+\W*"
+    return (match if re.search(
+        rf"^{opening}{re.escape(match.group('id'))}(?!\w|[.-]\w)",
+        contract_text, re.MULTILINE | re.IGNORECASE) else None)
+
+
+def _is_about_the_prd(norm: str, norm_criteria: str,
+                      contract_text: str) -> bool:
+    """Whether a normalised obligation that names no task is about a part of
+    the PRD (`contract_text`), though its text and some task's criteria
+    (`norm_criteria`) hold the same words: criteria often quote the
+    requirement they serve. It is when it opens with a reference to that part
+    (unless the reference is only how the task's whole criteria open, which
+    the obligation then opens with), or when the words the two share are the
+    PRD's own, with or without such a reference around them."""
+    if (_opens_on_the_prd(norm, contract_text)
+            and not norm.startswith(norm_criteria)):
+        return True
+    shared = norm_criteria if norm_criteria in norm else norm
+    tail = _TRAILING_PARENTHESIS_RE.search(shared)
+    if tail and _opens_on_the_prd(tail.group(1), contract_text):
+        shared = shared[:tail.start()]
+    head = _opens_on_the_prd(shared, contract_text)
+    if head:
+        shared = shared[head.end():]
+
+    def words(text: str) -> str:
+        return " ".join(["", *re.findall(r"\w+", text.lower()), ""])
+
+    return words(shared) in words(contract_text)
+
+
 def replacement_criteria_questions(adjudications, open_petitions,
-                                   tasks: list[dict]) -> list[dict]:
+                                   tasks: list[dict],
+                                   contract_text: str = "") -> list[dict]:
     """PRD v0.45 E.1: the CONFIRMED entries of `adjudications` the judge is
     asked about once more -- those without `replacement_criteria` whose FILED
     petition (`open_petitions`, matched as `criteria_amendment_candidates`
@@ -3118,7 +3177,8 @@ def replacement_criteria_questions(adjudications, open_petitions,
     about one only when it holds that task's whole criteria, or quotes at
     least `_MIN_CRITERION_CLAUSE_ANCHOR` characters of them: a bare
     requirement reference that some criteria mention is not a clause of
-    theirs.
+    theirs, and neither is a part of the PRD (`contract_text`) that they
+    quote (`_is_about_the_prd`).
 
     One dict per such entry: `{"index": <position in `adjudications`>,
     "petition": <the filed petition>, "tasks": <the tasks it is about>}`."""
@@ -3150,8 +3210,11 @@ def replacement_criteria_questions(adjudications, open_petitions,
             t for t in tasks
             if _obligation_is_about(obligation, t, task_ids)
             and (_task_named_by(norm) in task_ids
-                 or len(norm) >= _MIN_CRITERION_CLAUSE_ANCHOR
-                 or _normalize_obligation(t["successCriteria"]) in norm)]
+                 or ((len(norm) >= _MIN_CRITERION_CLAUSE_ANCHOR
+                      or _normalize_obligation(t["successCriteria"]) in norm)
+                     and not _is_about_the_prd(
+                         norm, _normalize_obligation(t["successCriteria"]),
+                         contract_text)))]
         named_by_entry = [t for t in about
                           if t.get("id") == item.get("task_id")]
         about = [t for t in named_by_entry or about if not task_is_terminal(t)]

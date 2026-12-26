@@ -17205,7 +17205,7 @@ class LoopSupervisor:
             petitions.open_unconfirmed_petitions(
                 self.workspace, self.run, contract_text=contract_text,
                 tasks=tasks),
-            tasks)
+            tasks, contract_text)
         if not questions:
             return result
         prompt = petitions.replacement_question_prompt(

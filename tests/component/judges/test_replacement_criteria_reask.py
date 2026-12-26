@@ -28,6 +28,7 @@ AMENDABLE = petitions.CRITERIA_AMENDMENT_TYPES
 CLAUSE = "the report must quote its own not-yet-written commit id"
 CRITERIA = f"The report is written, and {CLAUSE}."
 NEW_CRITERIA = "The report is written and names the commit it was built from."
+PRD = "# PRD\n\n## A.1 The report\n\nWrite the report.\n"
 QUESTION = "One question before your ruling settles."
 
 
@@ -80,13 +81,14 @@ class _Judge:
 def _setup(tmp_path: Path, judge: _Judge, obligation: str = CRITERIA,
            ptype: str = "self-referential",
            status: str = "awaiting-validation",
-           criteria: str = CRITERIA) -> LoopSupervisor:
+           criteria: str = CRITERIA,
+           prd: str = PRD) -> LoopSupervisor:
     root = tmp_path / "run"
     root.mkdir(parents=True)
     sup = make_supervisor(
         root, run_id="replacement-criteria", cfg_defaults=False,
         status={"state": "running"},
-        prd="# PRD\n\n## A.1 The report\n\nWrite the report.\n",
+        prd=prd,
         iterations=10, max_approaches=3, vigilant=True, on_complete="exit",
         infra_retry_backoff_s=[0.0], infra_retry_backoff_max_s=0.0,
         infra_outage_budget_s=1000.0, dead_end_resolutions=0,
@@ -217,6 +219,74 @@ def test_no_question_for_a_petition_about_a_requirement(
                  criteria="The report meets requirement A.1 in full.")
 
     _assert_no_question(sup, judge, kind, obligation)
+
+
+TITLE = "The report is both short and complete"
+TITLED_PRD = (
+    f"# v0.16.0: the report\n\n### A.1 {TITLE}\n\n"
+    "The report names\n**every** open point of the plan.\n\n"
+    "## B The plan\n\nA plan is kept.\n\n"
+    "## Definition of Done\n\n1. The report is on file.\n")
+
+
+@pytest.mark.parametrize("obligation, criteria", [
+    (f"requirement A.1: {TITLE}",
+     f"The work meets requirement A.1: {TITLE}."),
+    (f"A.1 {TITLE}", f"The report is on file (PRD: A.1 {TITLE})."),
+    (TITLE, f"The report is on file, see A.1, {TITLE}."),
+    (f"{TITLE} (A.1)", f"The report is on file: {TITLE} (A.1)."),
+    (f"requirement A.1: {TITLE}", TITLE),
+    (f"{TITLE}, as requirement A.1 asks, which nobody can do", TITLE),
+    ("PRD requirement A.1, a short report that is complete",
+     "Meets PRD requirement A.1, a short report that is complete."),
+    ("A.1, a short report that is complete",
+     "Meets A.1, a short report that is complete."),
+    ("B: the plan that is kept for the report",
+     "Serves B: the plan that is kept for the report."),
+    ("The report names every open point of the plan",
+     "As A.1 asks: the report names every open point of the plan."),
+    ("DoD item 1: the finished report is on file",
+     "Serves DoD item 1: the finished report is on file."),
+], ids=["reference-and-title", "id-and-title", "title", "title-and-id",
+        "title-is-the-whole-criteria",
+        "whole-criteria-and-an-argument", "reference-and-paraphrase",
+        "id-and-paraphrase", "letter-and-paraphrase", "body-text", "definition-of-done"])
+@pytest.mark.parametrize("kind", KINDS)
+def test_no_question_when_the_criteria_only_quote_the_requirement(
+        tmp_path, kind, obligation, criteria):
+    judge = _Judge([_confirmed(obligation)])
+    sup = _setup(tmp_path, judge, obligation=obligation, criteria=criteria,
+                 ptype="contradictory-clauses", prd=TITLED_PRD)
+
+    _assert_no_question(sup, judge, kind, obligation)
+    assert _task(sup)["successCriteria"] == criteria
+    assert _events(sup, "task.criteria_amended") == []
+
+
+@pytest.mark.parametrize("obligation, criteria", [
+    (f"Requirement A.1 is met, and {CLAUSE}.",
+     f"Requirement A.1 is met, and {CLAUSE}."),
+    (CLAUSE, f"Requirement A.1, {TITLE}, is met, and {CLAUSE}."),
+    (f"{CLAUSE} (A.1)", f"The report is on file, and {CLAUSE} (A.1)."),
+    ("v0.16.0 is named in the report beside its own commit id",
+     "Done when v0.16.0 is named in the report beside its own commit id."),
+    ("requirement a report must meet is that it names its own commit id",
+     "Holds requirement a report must meet is that it names its own commit id"),
+    (f"task 1: requirement A.1, {TITLE}",
+     f"The work meets requirement A.1, {TITLE}."),
+], ids=["whole-text-that-opens-with-a-reference", "clause-beside-a-reference",
+        "clause-that-ends-with-a-reference", "clause-that-opens-on-a-version",
+        "clause-with-the-word-requirement", "clause-naming-the-task"])
+def test_criteria_that_mention_a_requirement_are_still_the_tasks_own(
+        tmp_path, obligation, criteria):
+    judge = _Judge([_confirmed(obligation)])
+    sup = _setup(tmp_path, judge, obligation=obligation, criteria=criteria,
+                 prd=TITLED_PRD)
+
+    _review(sup, "midrun")
+
+    assert len(judge.questions) == 1
+    assert _task(sup)["successCriteria"] == NEW_CRITERIA
 
 
 @pytest.mark.parametrize("status", TASK_TERMINAL_STATUSES)

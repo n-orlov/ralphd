@@ -2737,7 +2737,12 @@ before the verdict settles, when its filed petition has one of those two types
 and is about the own criteria of a task whose status is not in
 `TASK_TERMINAL_STATUSES` (`petitions.replacement_criteria_questions`): the
 obligation opens by naming the task (`task <id>:`), or it names none and holds
-the task's whole criteria or quotes at least 24 characters of them. This holds
+the task's whole criteria or quotes at least 24 characters of them. One that
+names no task is about the PRD, and is not asked about, when it opens with a
+reference to a part of the PRD (`requirement A.1`, `Definition of Done`, or an
+id that opens a line of the PRD) or when the words it shares with the criteria
+are the PRD's own: criteria often quote the requirement they serve. A reference
+that is only the opening of the task's whole criteria does not count. This holds
 for every review that settles adjudications, the final review and the ones in
 the middle of a run alike. One question covers every such entry of the verdict.
 It is a text-only side call on the review hat's model
