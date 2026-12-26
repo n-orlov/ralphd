@@ -1,0 +1,134 @@
+"""The endpoint record: the host's own note of where a run's API is (`SPEC.md` §3.2).
+
+`endpoint.json` lives in the run's config directory, which only the host writes.
+`write_endpoint` is its writer and `run_endpoint` its one reader, for the CLI,
+the hub and the callbacks alike. Neither needs a docker client."""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+import re
+import stat
+from dataclasses import dataclass
+from pathlib import Path
+
+from ..engine.state import NAMESPACE_FILE, atomic_write_json
+
+ENDPOINT_FILE = "endpoint.json"
+ENDPOINT_SCHEMA = 1
+ENDPOINT_MAX_BYTES = 4096
+_NAMESPACE_MAX_BYTES = 64 * 1024
+
+#: why a run has no endpoint
+MISSING = "missing"
+INVALID = "invalid"
+STALE = "stale"
+
+_KEYS = frozenset(("schema", "runId", "container", "bind", "port"))
+_FULL_ID = re.compile(r"[0-9a-f]{64}")
+_HOST_LABEL = r"[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?"
+_HOST_NAME = re.compile(rf"(?:{_HOST_LABEL}\.)*{_HOST_LABEL}\.?")
+
+
+@dataclass(frozen=True)
+class Endpoint:
+    run_id: str
+    container: str
+    bind: str
+    port: int
+
+    @property
+    def url(self) -> str:
+        host = f"[{self.bind}]" if ":" in self.bind else self.bind
+        return f"http://{host}:{self.port}"
+
+
+def write_endpoint(cdir: Path, run_id: str, container: str, bind: str, port: int) -> None:
+    """Replace the endpoint record in the config directory `cdir`, atomically.
+    `container` is the full id of the run's job container."""
+    atomic_write_json(Path(cdir) / ENDPOINT_FILE,
+                      {"schema": ENDPOINT_SCHEMA, "runId": run_id, "container": container,
+                       "bind": bind, "port": port})
+
+
+def run_endpoint(root: Path, run_id: str) -> tuple[Endpoint | None, str | None]:
+    """`(endpoint, None)` for run `run_id` of the state directory `root`, else
+    `(None, reason)` with the reason `MISSING`, `INVALID` or `STALE`."""
+    if run_id in ("", ".", "..") or "/" in run_id or "\0" in run_id:
+        return None, MISSING
+    try:
+        record = _read_object(root, run_id, ENDPOINT_FILE, ENDPOINT_MAX_BYTES)
+    except FileNotFoundError:
+        return None, MISSING
+    except (OSError, ValueError, RecursionError):
+        return None, INVALID
+    if not _well_formed(record, run_id):
+        return None, INVALID
+    try:
+        namespace = _read_object(root, run_id, NAMESPACE_FILE, _NAMESPACE_MAX_BYTES)
+    except (OSError, ValueError, RecursionError):
+        return None, INVALID
+    container = namespace.get("containerId")
+    if not (isinstance(container, str) and _FULL_ID.fullmatch(container)):
+        return None, INVALID
+    if record["container"] != container:
+        return None, STALE
+    return Endpoint(run_id, container, record["bind"], record["port"]), None
+
+
+def _read_object(root: Path, run_id: str, name: str, limit: int) -> dict:
+    """The JSON object in `<root>/configs/<run_id>/<name>`, a regular file of at
+    most `limit` bytes reached through no link below `root`. Raises `OSError`
+    or `ValueError` for anything else."""
+    at = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in ("configs", run_id):
+            below = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=at)
+            os.close(at)
+            at = below
+        # O_NONBLOCK: a FIFO in the file's place must not hang the caller
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=at)
+    finally:
+        os.close(at)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"{name} is not a regular file")
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            data = f.read(limit + 1)
+    finally:
+        os.close(fd)
+    if len(data) > limit:
+        raise ValueError(f"{name} is over {limit} bytes")
+    doc = json.loads(data.decode("utf-8"))
+    if not isinstance(doc, dict):
+        raise ValueError(f"{name} does not hold a JSON object")
+    return doc
+
+
+def _well_formed(record: dict, run_id: str) -> bool:
+    if record.keys() != _KEYS:
+        return False
+    schema, port = record["schema"], record["port"]
+    # `type`, not `isinstance`: a boolean is no number here
+    if type(schema) is not int or schema != ENDPOINT_SCHEMA:
+        return False
+    if record["runId"] != run_id or not isinstance(record["container"], str):
+        return False
+    if type(port) is not int or not 1 <= port <= 65535:
+        return False
+    return _is_host(record["bind"])
+
+
+def _is_host(bind: object) -> bool:
+    """A host name or an IP address, and nothing else."""
+    if not isinstance(bind, str):
+        return False
+    if len(bind) <= 253 and _HOST_NAME.fullmatch(bind):
+        return True
+    try:
+        ipaddress.IPv6Address(bind)
+    except ValueError:
+        return False
+    return "%" not in bind  # a zone id is free text
