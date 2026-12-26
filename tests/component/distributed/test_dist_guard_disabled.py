@@ -178,6 +178,13 @@ NOMINATED_WAVE: dict[tuple[str, str], str] = {
         "J7: a worker of another catalogue that proved its key did not reach the stop",
     ("promote_only_proven", "a_welcome_without_a_key"):
         "key: a welcome of a link the candidate did not open made it the current key",
+    **{
+        ("token_withheld_on_mismatch", variant):
+            "refusal: a join met by another catalogue sent its token and was not refused catalogue_mismatch"
+        for variant in ("another_than_the_token_s", "another_than_the_bound_one")
+    },
+    ("dead_candidate_replaced", "a_candidate_revoked_since"):
+        "drain: a new token with join did not bring a node with a dead candidate back",
     ("one_open_token", "a_second_token"):
         "refusal: a token that a newer one replaced was not refused enrolment_token_revoked",
     ("key_change_closes_tokens", "a_first_key_by_register"):

@@ -7,7 +7,7 @@ shows its id alone, it signs rather than hands the key out, and an unreadable fi
 path and a reason code, never by anything read from it.
 
 A state directory holds at most two keys, each in a file of its own: the current one and a candidate.
-A key is made as a candidate (`registrable`), and becomes current only when the controller has shown
+A key is made as a candidate (`new_candidate`), and becomes current only when the controller has shown
 that it accepts it (`promote`).
 """
 
@@ -93,6 +93,22 @@ def held(state_dir: str, fs: Filesystem = REAL) -> list[NodeKey]:
     return [key for key in found if key is not None]
 
 
+def pair(state_dir: str, fs: Filesystem = REAL) -> tuple[NodeKey | None, NodeKey | None]:
+    """The current key and the candidate, ``None`` for the one there is none of. Those found are
+    durable when this returns, as `registrable`'s is."""
+    current, candidate = (read(os.path.join(state_dir, name), fs) for name in (CURRENT_FILE, CANDIDATE_FILE))
+    if current is not None or candidate is not None:
+        fs.fsync_dir(state_dir)
+    return current, candidate
+
+
+def new_candidate(state_dir: str, fs: Filesystem = REAL) -> NodeKey:
+    """A new key, stored as the candidate over any there was."""
+    key = generate()
+    write(os.path.join(state_dir, CANDIDATE_FILE), key, fs)
+    return key
+
+
 def registrable(state_dir: str, fs: Filesystem = REAL) -> NodeKey:
     """The key an admin can register for this node: the current one, else the candidate, which is
     made and stored if there is none. It is durable when this returns: one that was found may be one
@@ -101,8 +117,7 @@ def registrable(state_dir: str, fs: Filesystem = REAL) -> NodeKey:
     candidate = os.path.join(state_dir, CANDIDATE_FILE)
     found = read(current, fs) or read(candidate, fs)
     if found is None:
-        found = generate()
-        write(candidate, found, fs)
+        found = new_candidate(state_dir, fs)
     else:
         fs.fsync_dir(state_dir)
     return found

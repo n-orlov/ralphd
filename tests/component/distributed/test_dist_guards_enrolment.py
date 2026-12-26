@@ -1,7 +1,10 @@
 """The witnesses of enrolment's guards: ``one_open_token``, ``key_change_closes_tokens``,
-``enrol_atomic``, ``dead_key_stays_dead`` and ``key_change_ends_link``."""
+``enrol_atomic``, ``dead_key_stays_dead`` and ``key_change_ends_link``, and at the worker's `join`
+``token_withheld_on_mismatch`` and ``dead_candidate_replaced``."""
 
 from __future__ import annotations
+
+import asyncio
 
 import pytest
 
@@ -11,6 +14,7 @@ needs.require_websockets()
 
 from ralphd.dist.controller import enrolment
 from ralphd.dist.protocol import frames
+from ralphd.dist.worker import keys
 from ralphd.testing.distfake import nominated
 from ralphd.testing.distfake import opening as played
 from tests.component.distributed.test_dist_admin import short  # noqa: F401 - fixture
@@ -23,6 +27,16 @@ from tests.component.distributed.test_dist_enrolment import (
     served,  # noqa: F401 - fixture
     stale_frame_after_a_replacement,
 )
+from tests.component.distributed.test_dist_format_marks import installed  # noqa: F401 - fixture
+from tests.component.distributed.test_dist_identity import store
+from tests.component.distributed.test_dist_join import (
+    holds_the_token,
+    identity_of,
+    join,
+    point,
+    withheld,
+)
+from tests.component.distributed.test_dist_opening import listening
 from tests.component.distributed.test_dist_revocation import revoke, stale_frame_after_a_revocation
 
 pytestmark = pytest.mark.component
@@ -112,3 +126,30 @@ def test_guard_key_change_ends_link(change: str, served) -> None:  # noqa: F811
         assert delivery == "sent", "refusal: a frame of the link a key change ended was applied and not refused stale"
     else:
         assert delivery == "sent", "refusal: a frame of the link a revocation ended was applied and not refused stale"
+
+
+@pytest.mark.parametrize("variant", ["another_than_the_token_s", "another_than_the_bound_one"])
+async def test_guard_token_withheld_on_mismatch(variant: str, installed) -> None:  # noqa: F811
+    with nominated.transition():
+        _, heard, token = await withheld(installed, variant)
+    assert not holds_the_token(heard, token), (
+        "refusal: a join met by another catalogue sent its token and was not refused catalogue_mismatch"
+    )
+
+
+@pytest.mark.parametrize("variant", ["a_candidate_revoked_since"])
+def test_guard_dead_candidate_replaced(variant: str, served, installed) -> None:  # noqa: F811
+    dead = keys.generate()
+    register(served, identity=identity_of(installed), key=dead)
+    store(installed.state, candidate=dead)
+    revoke(served)
+    token = issue(served)["token"]
+
+    async def over() -> int:
+        async with listening(served) as url:
+            point(installed, url)
+            return await join(installed, token)
+
+    with nominated.transition():
+        status = asyncio.run(over())
+    assert status == 0, "drain: a new token with join did not bring a node with a dead candidate back"

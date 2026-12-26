@@ -234,6 +234,30 @@ target is the token's id; the repeat of one is marked `replayed`. It has no requ
 [counted](#counted-refusals), as every refused opening is, and writes nothing else; under the stop the
 token stays open.
 
+**At the worker: `join`.** `python -m ralphd.dist.worker join [--rotate] <config>` enrols this
+installation with an enrolment token, read from `--token-file <file>` or from standard input. A token is
+never an argument: one given as such is refused as usage. It passes the checks of an ordinary start
+under the worker's lock, as [`identity`](#installations-and-provisioning) does, so only one of `join`,
+`identity` and the worker runs at a time, while engines and the launcher run on. It does these steps
+(`ralphd.dist.worker.join`):
+
+1. If there is no candidate key, and there is no current key or `--rotate` was given, it writes a
+   candidate. One already there is kept, never made anew.
+2. It sends `join`. The catalogue the `challenge` names must be the token's and, for a bound worker,
+   the worker's own; else it stops and no frame with the token is sent
+   [`token_withheld_on_mismatch`].
+3. It sends `enrol` with the candidate if there is one, else with the current key.
+4. On `enrolled`, a candidate that was sent becomes the current key. On `key_not_acceptable` the key sent
+   is dead: it writes a new candidate, over the dead one if that was one [`dead_candidate_replaced`],
+   and goes to step 2 with the same token, once. Any other refusal or a lost link exits 1 and names it
+   (`link_lost` for a link that ended without one), and every key is kept.
+
+So `join --rotate` with a candidate left from an interrupted rotation finishes that rotation, and says
+so; a later call starts a new one. An `enrolled` that was lost is repeated by running `join` again with
+the same token. After a revocation the way back is a new token and `join`, with or without `--rotate`.
+`join` leaves the identity, the bound catalogue and the records as they were, and it is no connection
+attempt. The worker's deadline of `heartbeat_deadline` seconds covers its whole exchange.
+
 ### Revocation
 
 A node's revocation is a write of the controller's ledger (`ralphd.dist.controller.enrolment`) that no
@@ -1182,7 +1206,7 @@ skips only its quota check.
 
 A worker's installation is one random identity, written twice as `{"identity": ...}`: in
 `installation.json` in its state directory and in the run-root marker, `<run root>/.installation`.
-`python -m ralphd.dist.worker [--init | identity] <config>` reads one JSON object: `node` (the node name),
+`python -m ralphd.dist.worker [--init | identity | join [--rotate]] <config>` reads one JSON object: `node` (the node name),
 `controller_url` (`ws://` or `wss://`), `state_dir`, `run_root` and `launcher_socket` (absolute paths),
 `heartbeat_interval`, `heartbeat_deadline`, `backoff_base`, `backoff_ceiling` (at least the base) and
 `retransmit_interval` (whole seconds) and, optionally, `ca_file` (a PEM file of certificates, for a
@@ -2208,6 +2232,7 @@ The guards of the authenticated controller are an inventory of their own beside 
 | Guard of the authenticated controller | Refusals |
 |---|---|
 | [`key_current_at_admission`] | `node_key_not_current` |
+| [`token_withheld_on_mismatch`] | `catalogue_mismatch` |
 | [`one_open_token`] | `enrolment_token_revoked` |
 | [`key_change_closes_tokens`] | `enrolment_token_revoked` |
 | [`enrol_atomic`] | `enrolment_token_used` |
@@ -2232,6 +2257,7 @@ A guard whose kill is none of those has a category named for what breaks:
 | audit: a write took effect without its audit row, or under a row that names another action | [`audit_with_write`], [`authorized_is_performed`] |
 | mint: a start made a credential that it must not | [`no_token_per_restart`] |
 | key: a worker took as current a key that no controller had accepted | [`promote_only_proven`] |
+| drain: a node could not get back in, so what waits for it never ends | [`dead_candidate_replaced`] |
 | (J7) stop and holds | [`judged_in_one_step`], [`mismatch_reaches_the_stop`] |
 
 A structural test reads the package's source and holds two things of it: each required entry point

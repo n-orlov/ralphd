@@ -1,6 +1,7 @@
 """How a worker is provisioned and how it starts (PRD Decision 2, P.4, P.14, D.3 row 39).
 
-``python -m ralphd.dist.worker [--init] <config>`` and ``python -m ralphd.dist.worker identity <config>``.
+``python -m ralphd.dist.worker [--init] <config>``, ``python -m ralphd.dist.worker identity <config>``
+and ``python -m ralphd.dist.worker join [--rotate] <config> [--token-file <file>]``.
 
 The configuration is one JSON object: ``node`` (the node name), ``controller_url`` (``ws://`` or
 ``wss://``), ``state_dir``, ``run_root`` and ``launcher_socket`` (absolute paths), ``heartbeat_interval``,
@@ -24,6 +25,9 @@ reconciled.
 
 ``identity`` passes an ordinary start's checks, holding the same lock, and prints what ``register``
 takes: the node name, the identity and a public key (``ralphd.dist.worker.keys.registrable``).
+``join`` passes the same checks, holding the same lock, and enrols the installation's key with an
+enrolment token (``ralphd.dist.worker.join``), which it reads from the named file or from standard
+input and never takes as an argument.
 
 The state directory holds the identity (``installation.json``), the binding to a catalogue
 (``binding.json``: ``catalogue``, ``null`` until the first welcome, and the highest ``generation``
@@ -54,7 +58,16 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from ralphd.dist.lock import try_lock_directory
-from ralphd.dist.protocol import codec, engine_records, names, private, seam, transport, upgrade
+from ralphd.dist.protocol import (
+    codec,
+    engine_records,
+    names,
+    private,
+    seam,
+    token_shape,
+    transport,
+    upgrade,
+)
 from ralphd.dist.protocol.clock import SystemClock
 from ralphd.dist.protocol.durable import (
     REAL,
@@ -63,6 +76,8 @@ from ralphd.dist.protocol.durable import (
     is_temporary,
     read_record,
 )
+from ralphd.dist.store import schema2
+from ralphd.dist.worker import join as joining
 from ralphd.dist.worker import keys  # loaded at the start: without the `dist` extra it exits first
 from ralphd.dist.worker.commands import Commands
 from ralphd.dist.worker.ingest import Ingestor, read_event
@@ -84,6 +99,12 @@ from ralphd.dist.worker.worker import Worker
 
 EXIT_REFUSED = 1
 EXIT_BAD_CONFIG = 2
+USAGE = (
+    "usage: python -m ralphd.dist.worker [--init | identity] <config>\n"
+    "       python -m ralphd.dist.worker join [--rotate] <config> [--token-file <file>]"
+)
+ENROLMENT_PREFIX = schema2.TOKEN_PREFIXES[1]
+_TOKEN_READ = 4096  # far past a token and its line end
 
 ALREADY_INITIALISED = "already_initialised"
 MISSING = "installation_missing"
@@ -115,6 +136,10 @@ CONFIG_FIELDS: dict[str, codec.Field] = {
 
 class BadConfig(Exception):
     """The configuration cannot be used."""
+
+
+class BadToken(Exception):
+    """What `join` was given is no enrolment token. It never holds any of it."""
 
 
 class StartRefused(Exception):
@@ -456,13 +481,75 @@ def identify(config: dict[str, Any]) -> dict[str, str]:
     return {"node": config["node"], "identity": installation.identity, "public_key": key.public_key}
 
 
+def read_token(path: str | None) -> str:
+    """The enrolment token in the file at `path`, or on standard input when there is none."""
+    try:
+        if path is None:
+            data = sys.stdin.buffer.read(_TOKEN_READ)
+        else:
+            with open(path, "rb") as handle:
+                data = handle.read(_TOKEN_READ)
+    except OSError as exc:
+        raise BadToken(f"the token cannot be read: {exc}") from None
+    token = data.strip().decode("ascii", "replace")
+    if token_shape.named(token, ENROLMENT_PREFIX) is None:
+        raise BadToken(f"{'standard input' if path is None else path} holds no enrolment token")
+    return token
+
+
+def join(config: dict[str, Any], token: str, *, rotate: bool) -> str:
+    """``join``: enrol this installation with `token` and say what was done. The worker's lock is held,
+    and every check of its start is made before anything is written or dialled."""
+    catalogue, _ = token_shape.named(token, ENROLMENT_PREFIX)
+    state_dir = config["state_dir"]
+    with sole_worker(state_dir):
+        installation = check_installation(state_dir, config["run_root"])
+        try:
+            context = transport.tls_context(config["controller_url"], config["ca_file"])
+        except OSError as exc:  # an ssl.SSLError is one
+            raise BadConfig(f"ca_file cannot be loaded: {exc}") from None
+        asyncio.run(require_format(WorkerRecords(state_dir)))
+        try:
+            return asyncio.run(
+                joining.enrol(
+                    config, identity=installation.identity, bound=installation.catalogue, token=token,
+                    catalogue=catalogue, rotate=rotate, context=context, clock=SystemClock(),
+                )
+            )
+        except UnreadableRecord as exc:
+            raise StartRefused(INCONSISTENT, f"the node key cannot be read: {exc}") from None
+        except joining.Refused as exc:
+            raise StartRefused(exc.reason, exc.detail) from None
+
+
+def _join_arguments(rest: list[str]) -> tuple[bool, str, str | None] | None:
+    """``[--rotate] <config> [--token-file <file>]`` as (rotate, config, file), else ``None``. A token
+    among them is refused too: an argument is read by any process of the machine."""
+    if any(schema2.token_shaped(word) for word in rest):
+        return None
+    rotate = rest[:1] == ["--rotate"]
+    rest = rest[1:] if rotate else rest
+    if len(rest) == 1:
+        return rotate, rest[0], None
+    if len(rest) == 3 and rest[1] == "--token-file":
+        return rotate, rest[0], rest[2]
+    return None
+
+
 def main(argv: list[str], *, serve: Serve = serve_forever) -> int:
     """Run one form of the command; `serve` is a test's to replace."""
     init = argv[:1] == ["--init"]
     identity = argv[:1] == ["identity"] and len(argv) > 1
+    joins = argv[:1] == ["join"] and len(argv) > 1
     rest = argv[1:] if init or identity else argv
+    rotate, token_file = False, None
+    if joins:
+        asked = _join_arguments(argv[1:])
+        rest = [] if asked is None else [asked[1]]
+        if asked is not None:
+            rotate, _, token_file = asked
     if len(rest) != 1:
-        print("usage: python -m ralphd.dist.worker [--init | identity] <config>", file=sys.stderr)
+        print(USAGE, file=sys.stderr)
         return EXIT_BAD_CONFIG
     try:
         config = load_config(rest[0])
@@ -475,6 +562,8 @@ def main(argv: list[str], *, serve: Serve = serve_forever) -> int:
             print(init_installation(config["state_dir"], config["run_root"]), flush=True)
         elif identity:
             print(codec.canonical_dumps(identify(config)).decode(), flush=True)
+        elif joins:
+            print(f"worker: node {config['node']} {join(config, read_token(token_file), rotate=rotate)}", flush=True)
         else:
             with sole_worker(config["state_dir"]):
                 installation = check_installation(config["state_dir"], config["run_root"])
@@ -483,10 +572,13 @@ def main(argv: list[str], *, serve: Serve = serve_forever) -> int:
     except BadConfig as exc:
         print(f"worker: bad config: {exc}", file=sys.stderr)
         return EXIT_BAD_CONFIG
+    except BadToken as exc:
+        print(f"worker: {exc}", file=sys.stderr)
+        return EXIT_BAD_CONFIG
     except StartRefused as exc:
         print(f"worker: {exc}", file=sys.stderr)
         return EXIT_REFUSED
-    except OSError as exc:  # --init or identity could not write what it had to
+    except OSError as exc:  # --init, identity or join could not write what it had to
         print(f"worker: {exc}", file=sys.stderr)
         return EXIT_REFUSED
     return 0

@@ -233,6 +233,13 @@ GUARDS: dict[str, tuple[Witness, ...]] = {
     ),
     "mismatch_reaches_the_stop": (_row("opening", "mismatch_reaches_the_stop", "another_catalogue", "J7"),),
     "promote_only_proven": (_row("opening", "promote_only_proven", "a_welcome_without_a_key", KEY),),
+    "token_withheld_on_mismatch": tuple(
+        _row("enrolment", "token_withheld_on_mismatch", variant, REFUSAL)._replace(codes=("catalogue_mismatch",))
+        for variant in ("another_than_the_token_s", "another_than_the_bound_one")
+    ),
+    "dead_candidate_replaced": (
+        _row("enrolment", "dead_candidate_replaced", "a_candidate_revoked_since", DRAIN),
+    ),
     "one_open_token": (
         _row("enrolment", "one_open_token", "a_second_token", REFUSAL)._replace(codes=("enrolment_token_revoked",)),
     ),

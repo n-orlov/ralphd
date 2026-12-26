@@ -1,4 +1,4 @@
-"""``python -m ralphd.dist.worker [--init | identity] <config>``."""
+"""``python -m ralphd.dist.worker [--init | identity | join [--rotate]] <config>``."""
 
 from __future__ import annotations
 

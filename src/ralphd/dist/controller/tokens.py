@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import re
 import secrets
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
@@ -27,17 +26,12 @@ from ralphd.dist import admin
 from ralphd.dist.controller import audit, policy, writes
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Decision, Ledger, View, Write
-from ralphd.dist.protocol import codec, seam
+from ralphd.dist.protocol import codec, seam, token_shape
 from ralphd.dist.protocol.names import MAX_NAME_BYTES
+from ralphd.dist.protocol.token_shape import ID_BYTES, SECRET_BYTES
 from ralphd.dist.store import schema2
 
 PREFIX = schema2.TOKEN_PREFIXES[0]
-ID_BYTES = 16
-SECRET_BYTES = 32
-# after the prefix; the catalogue's id is 32 hexadecimal characters, a version 1 catalogue's may hold capitals
-_SHAPE = re.compile(
-    rf"([0-9a-fA-F]{{32}})_([0-9a-f]{{{2 * ID_BYTES}}})_([0-9a-f]{{{2 * SECRET_BYTES}}})\Z"
-)
 _DAY = 24 * 60 * 60
 CREATE, REVOKE = "token_create", "token_revoke"
 _REQUIRED, _OPTIONAL = frozenset({"name", "role"}), frozenset({"actions", "expires_days"})
@@ -79,8 +73,7 @@ def sha256(token: str) -> str:
 
 def named(presented: str, prefix: str = PREFIX) -> tuple[str, str] | None:
     """The controller id and the token id that `presented` names; ``None`` when it has no token's shape."""
-    shaped = _SHAPE.match(presented, len(prefix)) if presented.startswith(prefix) else None
-    return None if shaped is None else (shaped[1], shaped[2])
+    return token_shape.named(presented, prefix)
 
 
 def match(view: View, presented: str) -> Stored | None:

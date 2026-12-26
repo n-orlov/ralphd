@@ -47,6 +47,11 @@ INBOX = 16
 Handle = Callable[[str], Awaitable[None]]
 
 
+class OtherCatalogue(Exception):
+    """An enrolment stopped before its token was sent: the controller is not the token's, or not the
+    worker's."""
+
+
 class Linked(Protocol):
     """What holds one link's end of the protocol (``ralphd.dist.worker.session.Session``)."""
 
@@ -167,6 +172,39 @@ class SocketLink:
             await self.send(frames.encode_frame("proof", signature=signature).decode())
             await self._opening("proceed")
             self.proven = key
+        except transport.LINK_ERRORS:
+            if self.watch.passed:
+                raise TimeoutError(transport.HANDSHAKE_TIMEOUT) from None
+            raise
+
+    async def enrol(
+        self, *, node: str, identity: str, key: NodeKey, token: str, catalogue: str, bound: str | None
+    ) -> None:
+        """An enrolment of `key` in place of the opening (PRD C.4): `join`, and the `enrol` of the key
+        with `token`, the controller's `enrolled` being its end. The token is sent only to the
+        `catalogue` it names, which is the one the worker is `bound` to if it is bound; else
+        `OtherCatalogue`, with no frame holding the token sent [``token_withheld_on_mismatch``]. A
+        refusal is the close of the connection, as for `authenticate`, and all of it is inside the
+        handshake timeout, which no frame here moves."""
+        try:
+            stage1 = frames.encode_frame(
+                "join", version=frames.PROTOCOL_VERSION, name=node, identity=identity, key=key.key_id
+            ).decode()
+            await self.send(stage1)
+            asked = await self._opening("challenge")
+            offered = asked["catalogue"]
+            another = offered != catalogue or bound not in (None, offered)
+            if another and seam.enabled("token_withheld_on_mismatch"):
+                raise OtherCatalogue(
+                    f"the controller has catalogue {offered!r}, the token is for {catalogue!r}"
+                    + ("" if bound is None else f" and this worker is bound to {bound!r}")
+                )
+            signature = key.sign_enrol(
+                version=frames.PROTOCOL_VERSION, catalogue=offered, random=asked["random"], stage1=stage1
+            )
+            sent = frames.encode_frame("enrol", public_key=key.public_key, signature=signature, token=token)
+            await self.send(sent.decode())
+            await self._opening("enrolled")
         except transport.LINK_ERRORS:
             if self.watch.passed:
                 raise TimeoutError(transport.HANDSHAKE_TIMEOUT) from None

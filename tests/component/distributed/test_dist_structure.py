@@ -739,8 +739,14 @@ CALLS: dict[str, str] = {
     "protocol.ordering.Inbound.offer": "!link_order",
     "protocol.ordering.Inbound.next": "!link_order",
     # -- the worker: start, link and scan --
-    "worker.start.main": "load_config check_directories sole_worker check_installation serve_forever identify",
+    "worker.start.main":
+        "load_config check_directories sole_worker check_installation serve_forever identify join",
     "worker.start.identify": "sole_worker check_installation require_format worker.keys.registrable",
+    "worker.start.join": "sole_worker check_installation require_format worker.join.enrol",
+    "worker.join.enrol":
+        "worker.keys.new_candidate*2 _offer !dead_candidate_replaced worker.keys.promote",
+    "worker.join._offer": "worker.link.SocketLink.open worker.link.SocketLink.enrol",
+    "worker.link.SocketLink.enrol": "!token_withheld_on_mismatch",
     "worker.start.load_config": "protocol.names.too_long",
     "worker.start.check_directories": "protocol.private.problem",
     "worker.start.check_installation": "_identity*2",
@@ -951,6 +957,7 @@ ENTRIES: dict[str, str] = {
         "finished_record_answer ingest_within_mark link_order mismatch_reaches_the_stop log_every_foreign_lock mark_required "
         "never_started_tuple no_plaintext_off_loopback no_start_without_frame node_names_are_bounded opening_always_fits "
         "orphan_command_entries payload_digest_check private_directories promote_only_proven "
+        "dead_candidate_replaced token_withheld_on_mismatch "
         "prefix_verified_before_send record_equality reissue_every_start run_root_binding scan_until_stable "
         "unfinished_is_final welcome_binding welcome_catalogue_check worker_locked worker_refuses_live_predecessor",
     # a dial
