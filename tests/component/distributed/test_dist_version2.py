@@ -213,6 +213,45 @@ def test_a_kind_is_judged_before_the_id_is_looked_up(short, kind, reason):
     assert served.audited()[1:] == [(None, "refused", reason)]
 
 
+@pytest.mark.parametrize(("line", "row"), [
+    (b'{"verb":"submit","id":"r-9","args":[]}', ("submit", None, "r-9")),
+    (b'{"verb":"submit","id":"r-9","args":{"run":"run-1","payload":{"n":1.5}}}', ("submit", "run-1", "r-9")),
+    (b'{"verb":"register","id":"r-9","node":"node-b","identity":"inst-b"}', ("register", None, "r-9")),
+    (b'{"verb":"resume","id":7,"args":{"run":"run-1"}}', ("resume", "run-1", None)),
+    (b'{"verb":"command","id":"r-9","args":{"run":"run-1","kind":"note","arguments":{}},"x":1}',
+     ("note", "run-1", "r-9")),
+    (b'{"verb":"command","id":"r-9","args":{"run":"run-1","kind":"free text","arguments":{}},"x":1}',
+     (None, "run-1", "r-9")),
+    (b'{"verb":"abort","id":"r-9","args":{"run":"run-1"}', ("abort", "run-1", "r-9")),
+    (b'{"verb":"backup","id":"r-9","args":{"path":1.5}}', ("backup", None, "r-9")),
+    (b'{"verb":"abort","verb":"submit","id":"r-9","args":{"run":"run-1"}}', (None, "run-1", "r-9")),
+], ids=["args-no-object", "payload-refused", "flat", "id-no-string", "extra-member", "a-kind-not-listed", "cut-short",
+        "backup", "two-verbs"])
+def test_a_write_whose_line_is_refused_commits_its_row_and_binds_nothing(short, line, row):
+    served = Served(short)
+    before = served.generation()
+    assert _over_the_socket(served, line) == refused("bad_request", 400)
+    assert served.generation() == before + 1
+    assert _log(served) == [("local", "socket", *row, "refused", "bad_request")]
+    assert _bindings(served) == [] and served.rows("SELECT * FROM jobs") == []
+    assert served.consistent() == []
+
+
+def _over_the_socket(served: Served, line: bytes) -> dict:
+    """The reply to one line written to the real admin socket."""
+
+    async def scenario() -> dict:
+        path = str(served.directory / "s")
+        async with await admin_server.serve(served.admin, path):
+            reader, writer = await asyncio.open_unix_connection(path)
+            writer.write(line + b"\n")
+            reply = await reader.readline()
+            writer.close()
+            return json.loads(reply)
+
+    return asyncio.run(scenario())
+
+
 def test_a_line_with_a_token_is_refused_under_auth_none(short):
     served = Served(short)
     line = socket_line.wire.encode_line("nodes", {}, token="t")

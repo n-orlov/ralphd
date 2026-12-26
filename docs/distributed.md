@@ -153,7 +153,10 @@ same id and content answers the recorded outcome, has no effect but an audit row
 answered so under the stop too. An id used for any other request is refused `command_id_reused`
 (`request_bound_once`), as is every id of a command bound before the upgrade. Between two requests of a
 `command` or an `abort` the command's binding alone decides ("Commands" below). A refused write binds
-nothing and commits one audit row; a line that names no write has none.
+nothing and commits one audit row, one whose line is refused `bad_request` as a whole too: its row holds
+the action, the target and the id as far as the line gives each once and readably. A line that names no
+write has no row, nor has one with a `token`, whose sender is not `local`, nor one over the length above,
+which is not read.
 
 | Verb | Arguments (`?` optional) | Answer |
 |---|---|---|
@@ -612,7 +615,7 @@ assignment id, epoch, run-root marker and payload.
 | `identity.json` | the identity record: pid, `/proc` start time, argv, assignment id, epoch, run-root marker and `exit`, `null` until the engine exits and then its exit record (assignment id, outcome `succeeded`, `failed` or `aborted`, final mark) |
 | `events/<epoch>.jsonl` | the source: one canonical JSON value per line; an event's seq is its line number |
 | `events/<epoch>.mark` | the mark: the source's device and inode (decimal strings), byte length, event count and chained SHA-256 |
-| `inbox/<epoch>/<name>.json` | one command for that epoch's engine: its id, the assignment id and epoch it is bound to, kind, arguments and `principal` (an entry a1 wrote has none); `<name>` is the SHA-256 of the command id |
+| `inbox/<epoch>/<name>.json` | one command for that epoch's engine: its id, the assignment id and epoch it is bound to, kind, arguments and `principal` (an entry a1 wrote has none, and is read as legacy with `null`); `<name>` is the SHA-256 of the command id |
 | `replies/<epoch>/<name>.json` | the engine's reply to the command of that name: its id, the engine's assignment id and epoch, answer (`ok` or `refused`) and result |
 
 The chain of an empty source is the SHA-256 of nothing; each line, its newline included, extends it to

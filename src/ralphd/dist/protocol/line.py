@@ -10,7 +10,7 @@ id it needs, its arguments and a command's kind (B.1).
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -81,6 +81,48 @@ def decode_envelope(data: bytes | str) -> Line:
     if not isinstance(found["args"], dict):
         raise LineRefused("bad_request", "args is an object")
     return Line(found.get("token"), found.get("id"), found["verb"], found["args"])
+
+
+def _named(text: str, names: Collection[str]) -> dict[str, list[str]]:
+    """The texts of the values that the object `text` gives each of `names`."""
+    found: dict[str, list[str]] = {}
+    for name, value in codec.loose_members(text):
+        if name in names:
+            found.setdefault(name, []).append(value)
+    return found
+
+
+def _string(text: str) -> str | None:
+    """The string `text` is, ``None`` when it is none the codec takes."""
+    try:
+        value = codec.decode(text) if text.startswith('"') else None
+    except codec.CodecError:
+        return None
+    return value if isinstance(value, str) else None
+
+
+def refused_write(data: bytes | str) -> Line | None:
+    """What a line that `decode_envelope` refused says of the write it asks, for the refusal's audit row.
+
+    ``None`` when no ``verb`` of it names a write, and when it has a member ``token``: whoever presents a
+    credential is nobody until it is judged. The verb is empty when the line names more than one. The id,
+    and of the arguments the names a row may hold, are there when each is given once, as a string.
+    """
+    text = data if isinstance(data, str) else data.decode("utf-8", "surrogateescape")
+    found = _named(text, _ENVELOPE)
+    verbs = {_string(value) for value in found.get("verb", [])}
+    if "token" in found or verbs.isdisjoint(WRITE_VERBS):
+        return None
+    verb = verbs.pop() if len(verbs) == 1 else None
+    ids, args = found.get("id", []), found.get("args", [])
+    named = _named(args[0], ("node", "run", "kind")) if len(args) == 1 else {}
+    once = {name: _string(values[0]) for name, values in named.items() if len(values) == 1}
+    return Line(
+        None,
+        _string(ids[0]) if len(ids) == 1 else None,
+        verb or "",
+        {name: value for name, value in once.items() if value is not None},
+    )
 
 
 def check_kind(kind: str, offered: tuple[str, ...]) -> None:

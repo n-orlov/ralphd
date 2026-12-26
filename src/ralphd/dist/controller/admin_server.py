@@ -67,7 +67,7 @@ class Admin:
     async def handle(self, line: bytes | str) -> dict[str, Any]:
         """The reply to one request line."""
         try:
-            arguments = wire.decode_envelope(line)
+            arguments = self._read(line)
             # under ``auth: none`` no credential is accepted, and none is served as `local`
             if arguments.token is not None:
                 raise admin.Refused("bad_credential_shape")
@@ -78,6 +78,16 @@ class Admin:
         except (wire.LineRefused, admin.Refused, listing.ListingRefused, backup.BackupRefused) as refused:
             return admin.refusal(refused.reason)
         return {"ok": True, **answer}
+
+    def _read(self, line: bytes | str) -> wire.Line:
+        """The line's envelope; the refusal of one that names a write has its row."""
+        try:
+            return wire.decode_envelope(line)
+        except wire.LineRefused as refused:
+            asked = wire.refused_write(line)
+            if asked is not None:
+                writes.refused(self.controller, self.ledger, _refused_request(asked), refused.reason)
+            raise
 
     def _written(self, asked: wire.Line) -> tuple[audit.Request, Arguments]:
         """A write's request and typed arguments, its shape judged; a refusal of it has its row."""
@@ -311,7 +321,7 @@ class Admin:
 
 def _refused_request(asked: wire.Line) -> audit.Request:
     """What the row of a write refused for its shape says of it: nothing of its arguments."""
-    action: str | None = asked.verb
+    action: str | None = asked.verb or None
     if asked.verb == "command":
         kind = asked.args.get("kind")
         action = kind if isinstance(kind, str) and kind in A1_KINDS else None

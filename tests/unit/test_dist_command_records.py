@@ -79,13 +79,15 @@ def _inbox(run_dir):
 def test_an_inbox_entry_holds_the_principal(tmp_path, principal):
     command_records.send_command(tmp_path, inbox=1, command="c-1", assignment="a-1", epoch=1, kind="steer",
                                  arguments="{}", principal=principal)
-    assert command_records.read_inbox(_inbox(tmp_path))["principal"] == principal
+    entry = command_records.read_inbox(_inbox(tmp_path))
+    assert (entry["principal"], entry["legacy"]) == (principal, False)
 
 
-def test_an_a1_inbox_entry_is_read_as_it_is(tmp_path):
+def test_an_a1_inbox_entry_is_read_as_legacy_without_an_author(tmp_path):
     engine_records.send_command(tmp_path, inbox=1, command="c-1", assignment="a-1", epoch=1, kind="note")
     assert command_records.read_inbox(_inbox(tmp_path)) == {
         "command": "c-1", "assignment": "a-1", "epoch": 1, "kind": "note", "arguments": "{}",
+        "principal": None, "legacy": True,
     }
     assert command_records.read_inbox(tmp_path / "none") is None
     write_record(_inbox(tmp_path), {"command": "c-1"})
@@ -127,6 +129,37 @@ def test_a_line_of_another_shape_is_a_bad_request(data):
     with pytest.raises(line.LineRefused) as refused:
         line.decode_envelope(data)
     assert refused.value.reason == "bad_request"
+
+
+@pytest.mark.parametrize(("data", "found"), [
+    (b'{"verb":"submit","id":"r-1","args":[]}', ("r-1", "submit", {})),
+    (b'{"verb":"submit","id":"r-1","args":{"run":"run-1","payload":{"n":1.5}}}', ("r-1", "submit", {"run": "run-1"})),
+    (b'{"verb":"submit","run":"run-1","payload":{}}', (None, "submit", {})),  # a flat a1 line
+    (b' { "verb" : "command", "id" : 1, "args" : {"run":"r","kind":"note","kind":"note"} } ', (None, "command", {"run": "r"})),
+    (b'{"verb":"submit","id":"a","id":"b","args":{}}', (None, "submit", {})),
+    (b'{"verb":"submit","verb":"submit","id":"r-1","args":{}}', ("r-1", "submit", {})),
+    (b'{"verb":"nodes","verb":"submit","id":"r-1","args":{}}', ("r-1", "", {})),  # which one is not known
+    (b'{"verb":"submit","id":"\xff","args":{"run":"\\ud800"}}', (None, "submit", {})),
+    (b'{"verb":"submit","id":"r-1","args":{"run":"ru', ("r-1", "submit", {})),
+    (b'{"verb":"submit","id":"r-1","args":{}} more', ("r-1", "submit", {})),
+    (b'{"verb":"submit","id":"r-1","args":' + b"[" * 100_000, ("r-1", "submit", {})),
+])
+def test_a_refused_line_says_which_write_it_asks(data, found):
+    with pytest.raises(line.LineRefused):
+        line.decode_envelope(data)
+    assert line.refused_write(data) == line.Line(None, *found)
+
+
+@pytest.mark.parametrize("data", [
+    b"", b"not json", b'["verb","submit"]', b'{"args":{"verb":"submit"}}', b'{"verb":"nodes","args":[]}',
+    b'{"verb":["submit"],"args":{}}', b'{"verb":"submi', b'{"verb":"none","args":[]}',
+    b'{"verb":"submit","token":"t","args":[]}', b'{"verb":"submit","args":{},"token":null}',
+    b'{"verb":"submit","token":"cut sh',
+])
+def test_a_refused_line_that_names_no_write_or_holds_a_token_asks_none(data):
+    with pytest.raises(line.LineRefused):
+        line.decode_envelope(data)
+    assert line.refused_write(data) is None
 
 
 def _refusal(verb, args, request_id="r-1", offered=command_records.A1_KINDS):

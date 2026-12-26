@@ -112,16 +112,14 @@ def send_command(
 
 
 def read_inbox(path: str | os.PathLike[str], fs: Filesystem = REAL) -> dict[str, Any] | None:
-    """The inbox entry at `path` of either version, ``None`` when there is none.
-
-    An a1 entry is returned as it is, without ``principal``: an engine tells by it which commands came
-    in this version's form. `UnreadableRecord` when it is neither.
-    """
+    """The inbox entry at `path` of either version, ``None`` when there is none; `UnreadableRecord` when
+    it is neither. ``legacy`` beside its fields says that a1 wrote it: an engine takes from such an entry
+    only the kinds a1 had."""
     record = read_record(path, None, fs)
     if record is None:
         return None
-    fields = INBOX_FIELDS if "principal" in record else engine_records.COMMAND_FIELDS
     try:
-        return codec.decode_object(record, fields)
+        entry = codec.decode_object(_with_principal(record), INBOX_FIELDS)
     except codec.CodecError as exc:
         raise UnreadableRecord(os.fspath(path), exc.reason, exc.detail) from None
+    return {**entry, "legacy": "principal" not in record}

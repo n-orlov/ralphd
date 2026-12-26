@@ -455,7 +455,7 @@ class FakeEngine:
         if command["epoch"] != self.epoch and seam.enabled("epoch_check"):
             return "refused", "other_epoch"
         applied = {"command": command["command"], "kind": command["kind"]}
-        if "principal" in command:  # version 2's form
+        if not command["legacy"]:
             applied |= {"arguments": command["arguments"], "principal": command["principal"]}
             if command["kind"] in command_records.FURTHER_KINDS:
                 if not self._applied(command["command"]):

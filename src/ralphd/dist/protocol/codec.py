@@ -225,9 +225,9 @@ def _string_end(text: str, at: int) -> int:
     return len(text)
 
 
-def _member_texts(text: str, at: int) -> Iterator[str]:
+def _member_texts(text: str, at: int, *, cut: bool = False) -> Iterator[str]:
     """The text of each member of the object whose content starts at `at`, found by its strings, brackets and
-    commas alone. One that no comma or closing brace ends is cut short, and is left out."""
+    commas alone. One that no comma or closing brace ends is cut short, and is left out unless `cut`."""
     start, depth = at, 0
     while (match := _STRUCTURE.search(text, at)) is not None:
         mark, at = match.group(), match.end()
@@ -243,6 +243,30 @@ def _member_texts(text: str, at: int) -> Iterator[str]:
             if mark == "}":
                 return
             start = at
+    if cut:
+        yield text[start:]
+
+
+def _keyed_texts(text: str, at: int, *, cut: bool = False) -> Iterator[tuple[str, str]]:
+    """`_member_texts`, each as its key and the text of its value; what cannot be read as a key names none."""
+    for member in _member_texts(text, at, cut=cut):
+        start = _skip(member, 0)
+        if member[start : start + 1] != '"':
+            continue
+        try:
+            key, start = _scan_key(member, start)
+        except ValueError:
+            continue
+        yield key, member[start:]
+
+
+def loose_members(text: str) -> Iterator[tuple[str, str]]:
+    """The top-level members of a document that `decode` refuses, each key with the text of its value, a
+    repeated one each time and one cut short too; none when the text opens no object. Nothing is judged: it
+    is for a record of the refusal, never for acting on what the document asks."""
+    at = _skip(text, 0)
+    if text[at : at + 1] == "{":
+        yield from _keyed_texts(text, at + 1, cut=True)
 
 
 def peek_members(data: bytes | bytearray | memoryview | str, names: tuple[str, ...]) -> dict[str, int]:
@@ -260,18 +284,11 @@ def peek_members(data: bytes | bytearray | memoryview | str, names: tuple[str, .
     if text[at : at + 1] != "{":
         raise CodecError("not_object", "not an object")
     found: dict[str, int] = {}
-    for member in _member_texts(text, at + 1):
-        start = _skip(member, 0)
-        if member[start : start + 1] != '"':
-            continue
-        try:
-            key, start = _scan_key(member, start)
-        except ValueError:  # what cannot be read as a key names none of `names`
-            continue
+    for key, value in _keyed_texts(text, at + 1):
         if key in names:
             if key in found:
                 raise CodecError("duplicate_key", key)
-            found[key] = POS.check(_parse_int(member[start:].rstrip(" \t\n\r")))
+            found[key] = POS.check(_parse_int(value.rstrip(" \t\n\r")))
     missing = [name for name in names if name not in found]
     if missing:
         raise CodecError("missing_field", ",".join(missing))

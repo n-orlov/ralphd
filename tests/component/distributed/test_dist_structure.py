@@ -650,6 +650,7 @@ CALLS: dict[str, str] = {
     "controller.admin_server.serve": "&_connection",
     "controller.admin_server._connection": "Admin.handle",
     "controller.admin_server.Admin.handle": "Admin._verbs",
+    "controller.admin_server.Admin._read": "controller.writes.refused",
     "controller.admin_server.Admin._verbs": "Admin._register Admin._submit Admin._resume Admin._command Admin._abort Admin._backup",
     "controller.admin_server.Admin._register": "&Admin._register.register Admin._written Admin._commit",
     "controller.admin_server.Admin._register.register": "_refuse_under_stop",
@@ -844,6 +845,9 @@ ENTRIES: dict[str, str] = {
         "epoch_check hold_admission id_bound_once ledger_atomic node_names_are_bounded owner_check record_equality "
         "request_bound_once resend_only_if_assignable "
         "resume_needs_verdict send_revalidates stop_admission",
+    # an operator's line that is refused before it is a request; `handle` declares what a request comes to
+    "controller.admin_server.Admin._read":
+        "audit_with_write ledger_atomic",
     # the retransmission timer
     "controller.delivery._interval":
         "end_link_on_dead_frame",
