@@ -30,7 +30,7 @@ from ralphd.testing.distfake import manifests, needs, opening
 needs.require_websockets()
 
 from ralphd.dist import extra
-from ralphd.dist.controller import start
+from ralphd.dist.controller import api_listener, start
 from ralphd.dist.protocol import codec, frames, transport
 from ralphd.testing.distfake.clock import FakeClock
 from tests.component.distributed.test_dist_admin import short  # noqa: F401 - fixtures
@@ -501,3 +501,39 @@ def test_slow_api_clients_do_not_delay_a_workers_heartbeats_and_commits(command,
             await asyncio.wait({serving})
 
     assert start.main([str(command.config)], serve=serve) == 0
+
+
+async def test_an_answer_says_when_its_connection_is_over_and_drops_that_one_alone() -> None:
+    scopes = []
+
+    async def app(scope, receive, send) -> None:
+        scopes.append(scope)
+        headers = [(b"connection", b"close"), (b"content-length", b"%d" % (16 << 20))]
+        await send({"type": "http.response.start", "status": 200, "headers": headers})
+        # at once with the web server, though it is more than the two sockets hold
+        await send({"type": "http.response.body", "body": bytes(16 << 20)})
+
+    listener = await api_listener.open_listener(app, "127.0.0.1", 0, ssl=None)
+    clients = []
+    try:
+        for asked in (1, 2):  # clients that read nothing
+            clients.append(await asyncio.open_connection("127.0.0.1", int(listener.url.rsplit(":", 1)[1])))
+            clients[-1][1].write(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            await wait_for_event_async(lambda: len(scopes) == asked or None, what="the request")
+        for _ in range(50):
+            await asyncio.sleep(0)
+        first, second = scopes
+        assert not first["ralphd.gone"]() and not second["ralphd.gone"]()
+
+        first["ralphd.abort"]()
+        await wait_for_event_async(lambda: first["ralphd.gone"]() or None, what="the connection to be dropped")
+        first["ralphd.abort"]()  # of a connection that is over: nothing
+
+        assert not second["ralphd.gone"]()
+        whole = await asyncio.wait_for(clients[1][0].read(), wait_bound())
+        assert len(whole.partition(b"\r\n\r\n")[2]) == 16 << 20
+        await wait_for_event_async(lambda: second["ralphd.gone"]() or None, what="the connection to be over")
+    finally:
+        for _, writer in clients:
+            writer.close()
+        await listener.close()

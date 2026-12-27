@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import socket
 
 import pytest
 
@@ -391,11 +392,14 @@ async def test_the_expiry_closes_a_stream_within_five_seconds(world, node, of: s
         assert await rest(stream, stepping(world)) == []
 
 
+def asked_with(bearer: str) -> audit.Request:
+    ident = bearer.split("_")[3]
+    return audit.Request(audit.Principal(ident, ident, "viewer", None, by_token=True), "api", "events", "run-1")
+
+
 async def test_a_revocation_stops_the_events_of_a_page_that_is_taken_slowly(world) -> None:
     commit(world, 10)
     bearer = token(world, "viewer")
-    ident = bearer.split("_")[3]
-    asked = audit.Request(audit.Principal(ident, ident, "viewer", None, by_token=True), "api", "events", "run-1")
     sent: list[bytes] = []
 
     async def send(message) -> None:
@@ -408,10 +412,159 @@ async def test_a_revocation_stops_the_events_of_a_page_that_is_taken_slowly(worl
     async def receive():
         await asyncio.Event().wait()
 
-    run = streaming.EventStream(world.controller, world.ledger, asked)({}, receive, send)
+    run = streaming.EventStream(world.controller, world.ledger, asked_with(bearer))({}, receive, send)
     await asyncio.wait_for(run, wait_bound())
 
     assert [one.split(b"\n")[-4] for one in sent[:-1]] == [b"event: event"] * 2
     assert sent[-1].startswith(b"event: error\n")
     assert codec.decode(sent[-1].split(b"data: ")[1].strip()) == {"reason": "revoked"}
     assert not world.controller.clients.count
+
+
+# more than the sockets of a connection hold between them
+UNREAD = 16 * 1024 * 1024
+
+
+@contextlib.asynccontextmanager
+async def unread(world, node, monkeypatch, of: str):
+    """An open stream of `of` whose client has read its head and reads no more, once the controller finds
+    the client's socket full: its token, what waits until nothing is held for it, and what then reads on:
+    all that came of the body, up to the connection's end."""
+    held: list[bytes] = []  # what a send has not taken yet, whenever the loop does something else
+    write = streaming._Told._write
+
+    async def watched(told, body, **more):
+        held.append(body)
+        try:
+            await write(told, body, **more)
+        finally:
+            held.pop()
+
+    monkeypatch.setattr(streaming._Told, "_write", watched)
+    async with contextlib.AsyncExitStack() as stack:
+        if of == "events":
+            for _ in range(16):
+                commit(world, 16, size=UNREAD // 256)
+            port, bearer = await stack.enter_async_context(served(world))
+            over = left
+        else:
+            api_ = await stack.enter_async_context(reading(world, node))
+            port, bearer = api_.port, api_.bearer
+            engine = engine_of(api_.run_dir, events=1, log_bytes=0)
+            engine.start()
+            stack.callback(engine.close)
+            log(api_.run_dir, 1).write_bytes((b"x" * 1023 + b"\n") * (UNREAD // 1024))
+
+            async def over(_) -> None:
+                await api_.freed()
+
+        sock = socket.socket()
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 64 * 1024)
+        sock.setblocking(False)
+        await asyncio.get_running_loop().sock_connect(sock, ("127.0.0.1", port))
+        reader, writer = await asyncio.open_connection(sock=sock)
+        stack.callback(writer.close)
+        writer.write(
+            f"GET /api/v1/runs/run-1/{of}/stream HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            f"Authorization: Bearer {bearer}\r\n\r\n".encode()
+        )
+        head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), wait_bound())
+        assert head.startswith(b"HTTP/1.1 200 ")
+        await wait_for_event_async(lambda: held or None, what="the client's socket to be full")
+
+        async def rest_of_it() -> bytes:
+            came = bytearray()
+            with contextlib.suppress(ConnectionResetError):
+                while more := await asyncio.wait_for(reader.read(1 << 20), wait_bound()):
+                    came += more
+            return bytes(came)
+
+        yield bearer, lambda: over(world), rest_of_it
+
+
+CLEAN_END = b"\r\n0\r\n\r\n"  # of an answer in chunks
+
+
+@pytest.mark.parametrize("end", ["revocation", "expiry"])
+@pytest.mark.parametrize("of", ["events", "logs"])
+async def test_a_client_that_reads_nothing_is_cut_off_within_five_seconds(
+    world, node, monkeypatch, of: str, end: str
+) -> None:
+    async with unread(world, node, monkeypatch, of) as (bearer, over, rest_of_it):
+        clock = world.controller.clock
+        if end == "revocation":
+            revoke(world, bearer)
+        else:
+            expires = (int(clock.time()) + 1,)
+            world.ledger.transition(lambda view: Decision([Write("UPDATE api_tokens SET expires_at = ?", expires)]))
+            clock.advance(1)
+        for _ in range(10):
+            clock.advance(0.5)
+            await turns()
+
+        await over()  # with nothing read by the client
+        came = await rest_of_it()
+
+    assert len(came) < UNREAD
+    assert b"event: error" not in came and b"event: end" not in came and not came.endswith(CLEAN_END)
+
+
+@pytest.mark.parametrize("of", ["events", "logs"])
+async def test_a_client_that_reads_on_in_time_is_told_that_its_token_ended(
+    world, node, monkeypatch, of: str
+) -> None:
+    async with unread(world, node, monkeypatch, of) as (bearer, over, rest_of_it):
+        revoke(world, bearer)
+        world.controller.clock.advance(2)  # the controller has seen it
+
+        came = await rest_of_it()
+        await over()
+
+    assert len(came) < UNREAD  # and nothing more of the history
+    last = came.removesuffix(CLEAN_END).split(b"event: ")[-1]
+    assert came.endswith(CLEAN_END)
+    assert last == b'error\ndata: {"reason":"revoked"}\n\n'
+
+
+@pytest.mark.parametrize("taken", ["blocked", "buffered", "whole"])
+async def test_a_revocation_while_the_end_waits_closes_the_connection_and_sends_no_other(world, taken: str) -> None:
+    commit(world, 1)
+    settled(world)
+    bearer = token(world, "viewer")
+    sent: list[bytes] = []
+    aborted: list[float] = []
+    dropped = asyncio.Event()
+    clock = world.controller.clock
+
+    async def send(message) -> None:
+        sent.append(message.get("body", b""))
+        if taken == "blocked" and b"event: end" in sent[-1]:
+            await dropped.wait()
+
+    async def receive():
+        await asyncio.Event().wait()
+
+    def abort() -> None:
+        aborted.append(clock.monotonic())
+        dropped.set()
+
+    scope = {"ralphd.abort": abort, "ralphd.gone": lambda: taken == "whole" or dropped.is_set()}
+    stream = streaming.EventStream(world.controller, world.ledger, asked_with(bearer))
+    run = asyncio.ensure_future(stream(scope, receive, send))
+    await wait_for_event_async(lambda: any(b"event: end" in one for one in sent) or None, what="the end")
+    await turns()
+    assert run.done() == (taken != "blocked")
+    clock.advance(3)
+    assert not aborted  # its token holds
+
+    revoke(world, bearer)
+    revoked = clock.monotonic()
+    clock.advance(5)
+    await asyncio.wait_for(run, wait_bound())
+
+    assert not world.controller.clients.count
+    assert [one for one in sent if b"event: e" in one][-1].startswith(b"event: end\n") and len(sent) == 3
+    if taken == "whole":
+        assert not aborted and clock.next_deadline() is None  # nothing looks at the token any more
+    else:
+        assert len(aborted) == 1 and aborted[0] <= revoked + 5

@@ -526,13 +526,15 @@ has a name and one line of `data`, a JSON object:
 - **Only a `log` event has an `id`**, the cursor after its bytes. From any `id` the rest follows with no gap
   and no duplicate, after a restart of the client, the worker or the controller too
   ([`stream_resumes_exactly`]).
-- **`end` and `error` are the last event**, and the connection's answer ends cleanly after it; a client does
-  not reconnect. `end` is sent once the catalogue has the epoch's verdict, the whole of its log was sent and
+- **`end` and `error` are the last event**, the answer ends cleanly after it and its connection is closed
+  (`Connection: close`); a client does not reconnect. `end` is sent once the catalogue has the epoch's verdict, the whole of its log was sent and
   the epoch is still the run's latest. A stream that is open across a resume goes on into the new epoch.
 - While the node is away the stream stays open, says `offline` once and `online` once when something comes
   again. What only the worker can judge is judged then, so a stream opened meanwhile may end late with
   `bad_cursor`, `history_incomplete` or `not_recorded`.
-- A token that is revoked or expires ends the stream with `error` `revoked` or `expired`.
+- A token that is revoked or expires ends the stream within 5 seconds, with `error` `revoked` or `expired`. A
+  client that has not taken what waits for it by then, that `error` or an `end` sent before included, loses its
+  connection without it.
 - A stream that has had nothing to say for 15 seconds is sent the comment `: keep-alive`.
 
 ### The event stream
@@ -559,8 +561,8 @@ past which the answer is `503` `busy`.
 - `end` is judged in one read: the latest epoch, its verdict and that no event is left. An epoch that
   committed no event ends with no new cursor. A stream that is open when a later epoch is committed goes on
   into it, and a new request from the last `id` of an ended stream goes on into an epoch resumed since.
-- **`end` and `error` are the last event.** A token that is revoked or expires ends the stream with `error`
-  `revoked` or `expired`.
+- **`end` and `error` are the last event**, and a token that is revoked or expires ends the stream, as they do
+  the log stream.
 - A stream that has had nothing to say for 15 seconds is sent the comment `: keep-alive`.
 
 ## The command line

@@ -25,15 +25,20 @@ The stream of the engines' events has these:
   every event it committed was sent, judged in one read.
 * ``error``: ``{"reason"}``, the token holds no longer.
 
-``end`` and ``error`` end a stream, and nothing follows either. No event but ``log`` and ``event`` has an
-``id``. A stream that has had nothing to say for a while is sent a comment.
+``end`` and ``error`` end a stream, and nothing follows either: the connection is closed after it. No event
+but ``log`` and ``event`` has an ``id``. A stream that has had nothing to say for a while is sent a comment.
+
+The token is judged again as time goes, whatever the stream waits for: its client's socket too. One that holds
+no longer ends the stream with ``error``, and a client that has not taken all of it soon after loses its
+connection with whatever is buffered for it, an ending sent before included.
 """
 
 from __future__ import annotations
 
 import asyncio
 import base64
-from collections.abc import Awaitable, Callable, Mapping
+import contextlib
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from typing import Any
 
 from ralphd.dist import admin
@@ -45,6 +50,9 @@ from ralphd.dist.store import listing
 
 # the most of a log that one message holds
 MESSAGE_BYTES = 8 * 1024
+# how long a client whose token holds no longer has to take what it is still sent; with the time between two
+# looks at the token, `history.AUTHORITY_EVERY`, it is within the 5 seconds of B.4
+LAST_WORD_SECONDS = 2.0
 # how long after the last thing sent a comment keeps the connection alive
 KEEP_ALIVE_SECONDS = 15.0
 # the most events that one read of the catalogue takes for a viewer, and the size of their contents after
@@ -93,8 +101,10 @@ class LogStream:
             return
         leaving = asyncio.ensure_future(_left(receive))
         try:
-            await _begin(send)
-            await _Viewer(self, follower, send, leaving).run()
+            token = _Token(self, scope)
+            with token.judged():
+                await _begin(send)
+                await _Viewer(self, follower, token, send, leaving).run()
         finally:
             leaving.cancel()
             follower.close()
@@ -127,8 +137,10 @@ class EventStream:
             return
         leaving = asyncio.ensure_future(_left(receive))
         try:
-            await _begin(send)
-            await _Events(self, after, send, leaving).run()
+            token = _Token(self, scope)
+            with token.judged():
+                await _begin(send)
+                await _Events(self, after, token, send, leaving).run()
         finally:
             leaving.cancel()
             self.controller.clients.leave()
@@ -160,15 +172,69 @@ class EventStream:
         return after
 
 
-class _Told:
-    """What one client of a stream is sent."""
+class _Token:
+    """Whether the token of a stream's request still holds, judged on a timer of its own: a client that
+    takes nothing holds a send up, and not this."""
 
-    def __init__(self, stream: LogStream | EventStream, send: Send, leaving: asyncio.Future[None]) -> None:
+    def __init__(self, stream: LogStream | EventStream, scope: Mapping[str, Any]) -> None:
+        self.principal = stream.asked.principal
+        self.clock = stream.controller.clock
+        self.ledger = stream.ledger
+        self.lapsed: str | None = None  # why it is no good any more
+        self.wake = asyncio.Event()  # the stream has something to do before its next poll
+        self._answered = False
+        self._abort: Callable[[], None] = scope.get("ralphd.abort", lambda: None)
+        self._gone: Callable[[], bool] = scope.get("ralphd.gone", lambda: True)
+
+    @contextlib.contextmanager
+    def judged(self) -> Iterator[None]:
+        """Judge the token while the answer is given in this context, and after it until the connection is
+        over: the answer's last bytes may still wait for the client."""
+        if self.principal is not None and self.principal.by_token:
+            self._look_later()
+        try:
+            yield
+        finally:
+            self._answered = True
+
+    def _look_later(self) -> None:
+        self.clock.call_later(history.AUTHORITY_EVERY, self._look)
+
+    def _look(self) -> None:
+        if self._answered and self._gone():
+            return
+
+        def look(view: View) -> None:
+            authority.still_holds(view, self.principal, now=self.clock.time())
+
+        try:
+            self.ledger.read(look)
+        except admin.Refused as refused:
+            self.lapsed = refused.reason
+            self.wake.set()
+            self.clock.call_later(LAST_WORD_SECONDS, self._abort)
+            return
+        self._look_later()
+
+
+class _Told:
+    """What one client of a stream is sent, for as long as `token` holds."""
+
+    def __init__(
+        self,
+        stream: LogStream | EventStream,
+        token: _Token,
+        send: Send,
+        leaving: asyncio.Future[None],
+    ) -> None:
         self.run_id = str(stream.asked.target)
         self.clock = stream.controller.clock
         self.send = send
         self.leaving = leaving
         self.sent = self.clock.monotonic()
+        self.token = token
+        self.wake = token.wake
+        leaving.add_done_callback(lambda _: self.wake.set())
 
     async def _failed(self, reason: str, iteration: int | None = None) -> None:
         said: dict[str, Any] = {"reason": reason}
@@ -188,6 +254,9 @@ class _Told:
             await self._write(b": keep-alive\n\n")
 
     async def _write(self, body: bytes, *, last: bool = False) -> None:
+        """Send `body`; what is not the stream's ending is refused once the token holds no longer."""
+        if self.token.lapsed is not None and not last:
+            raise admin.Refused(self.token.lapsed)
         await self.send({"type": "http.response.body", "body": body, "more_body": not last})
         self.sent = self.clock.monotonic()
 
@@ -197,22 +266,23 @@ class _Events(_Told):
     leaves. Each read of the catalogue judges the token again."""
 
     def __init__(
-        self, stream: EventStream, after: tuple[int, int], send: Send, leaving: asyncio.Future[None]
+        self,
+        stream: EventStream,
+        after: tuple[int, int],
+        token: _Token,
+        send: Send,
+        leaving: asyncio.Future[None],
     ) -> None:
-        super().__init__(stream, send, leaving)
+        super().__init__(stream, token, send, leaving)
         self.stream = stream
         self.after = after  # the (epoch, seq) up to which the client was sent the history
 
     async def run(self) -> None:
-        wake = asyncio.Event()
-        self.leaving.add_done_callback(lambda _: wake.set())
         try:
             while not self.leaving.done():
-                looked = self.clock.monotonic()
                 events, ending = self._read()
                 for epoch, seq, content in events:
-                    # a client that takes its events slowly has the token judged again between them
-                    if self.leaving.done() or self.clock.monotonic() - looked >= history.AUTHORITY_EVERY:
+                    if self.leaving.done():
                         break
                     self.after = (epoch, seq)
                     said = {"run_id": self.run_id, "epoch": epoch, "seq": seq, "content": content}
@@ -225,12 +295,12 @@ class _Events(_Told):
                     await self._event("end", {"epoch": ending[0], "verdict": ending[1]}, last=True)
                     return
                 await self._keep_alive()
-                timer = self.clock.call_later(following.POLL_SECONDS, wake.set)
+                timer = self.clock.call_later(following.POLL_SECONDS, self.wake.set)
                 try:
-                    await wake.wait()
+                    await self.wake.wait()
                 finally:
                     timer.cancel()
-                wake.clear()
+                self.wake.clear()
         except admin.Refused as refused:  # the token is no good any more
             await self._failed(refused.reason)
 
@@ -268,30 +338,31 @@ class _Viewer(_Told):
     leaves."""
 
     def __init__(
-        self, stream: LogStream, follower: following.Follower, send: Send, leaving: asyncio.Future[None]
+        self,
+        stream: LogStream,
+        follower: following.Follower,
+        token: _Token,
+        send: Send,
+        leaving: asyncio.Future[None],
     ) -> None:
-        super().__init__(stream, send, leaving)
+        super().__init__(stream, token, send, leaving)
         self.follower = follower
         self.held = b""  # the start of a character whose end the next record has
         self.away = False  # the client was told that nothing can come
         self.ended: int | None = None  # the epoch whose final mark was reached
 
     async def run(self) -> None:
-        wake = asyncio.Event()
-        self.leaving.add_done_callback(lambda _: wake.set())
-        looked = self.sent
         waiting: asyncio.Future[following.Item] | None = None
         try:
             while True:
                 if waiting is None:
                     waiting = asyncio.ensure_future(self.follower.next())
-                    waiting.add_done_callback(lambda _: wake.set())
-                wake.clear()
+                    waiting.add_done_callback(lambda _: self.wake.set())
+                self.wake.clear()
                 if self.leaving.done():
                     return
-                if self.clock.monotonic() - looked >= history.AUTHORITY_EVERY:
-                    looked = self.clock.monotonic()
-                    self.follower.verdict(None)  # judges the token again
+                if self.token.lapsed is not None:
+                    raise admin.Refused(self.token.lapsed)
                 if waiting.done():
                     item, waiting = waiting.result(), None
                     if isinstance(item, following.Failed):
@@ -303,9 +374,9 @@ class _Viewer(_Told):
                     await self._event("end", {"epoch": self.ended, "verdict": verdict}, last=True)
                     return
                 await self._keep_alive()
-                timer = self.clock.call_later(following.POLL_SECONDS, wake.set)
+                timer = self.clock.call_later(following.POLL_SECONDS, self.wake.set)
                 try:
-                    await wake.wait()
+                    await self.wake.wait()
                 finally:
                     timer.cancel()
         except admin.Refused as refused:  # the token is no good any more
@@ -385,6 +456,7 @@ async def _begin(send: Send) -> None:
         "headers": [
             (b"content-type", b"text/event-stream; charset=utf-8"),
             (b"cache-control", b"no-store"),
+            (b"connection", b"close"),  # the end of a stream is the end of its connection
             (b"x-content-type-options", b"nosniff"),
         ],
     })

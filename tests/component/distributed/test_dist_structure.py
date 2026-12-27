@@ -965,7 +965,11 @@ CALLS: dict[str, str] = {
     # the log stream of the API
     "controller.streaming.LogStream.__call__":
         "controller.following.Follower controller.following.Follower.close controller.history.refuse"
-        " _Viewer.run",
+        " _Token.judged _Viewer.run",
+    "controller.streaming._Token.judged": "_Token._look_later",
+    "controller.streaming._Token._look_later": "&_Token._look protocol.clock.SystemClock.call_later",
+    "controller.streaming._Token._look": "&_Token._look.look controller.ledger.Ledger.read _Token._look_later",
+    "controller.streaming._Token._look.look": "controller.authority.still_holds",
     "controller.streaming._Viewer.run":
         "controller.following.Follower.next controller.following.Follower.verdict _Viewer._tell",
     "controller.streaming._Viewer._tell": "_cut !stream_resumes_exactly",
@@ -973,7 +977,7 @@ CALLS: dict[str, str] = {
     "controller.following.Follower.verdict.look": "controller.authority.still_holds",
     # the event stream of the API
     "controller.streaming.EventStream.__call__":
-        "EventStream._admit controller.history.refuse _Events.run",
+        "EventStream._admit controller.history.refuse _Token.judged _Events.run",
     "controller.streaming.EventStream._admit": "&EventStream._admit.look controller.ledger.Ledger.read",
     "controller.streaming.EventStream._admit.look":
         "controller.authority.still_holds controller.assignments.require_run",
