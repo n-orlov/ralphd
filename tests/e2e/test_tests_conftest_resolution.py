@@ -293,12 +293,15 @@ def test_full_collection_under_the_strongest_decoy_has_no_errors(tmp_path):
     errors. This is the exact failure #64 reports -- installed wheels
     shipping a top-level `tests` package turned `python -m pytest -q` into
     "42 errors during collection" with no tests run at all -- expressed as
-    a check. `--collect-only` keeps it to about a second.
+    a check. Nothing runs under `--collect-only`, so no assertion needs
+    rewriting: `--assert=plain` spares the child the rewrite of every test
+    module of a fresh checkout, which on a loaded agent takes it past the
+    test's time limit. Modules are found as they are with rewriting.
     """
     decoy_root = _make_decoy(tmp_path, regular_package=True)
     env = _prepend_pythonpath(dict(os.environ), decoy_root)
 
-    result = _run_pytest(env, ["--collect-only", "tests"])
+    result = _run_pytest(env, ["--collect-only", "--assert=plain", "tests"])
     assert result.returncode == 0, result.stdout[-4000:] + result.stderr[-4000:]
     # Matched narrowly: `-q --collect-only` prints every node id, and plenty of
     # this suite's test *names* contain the word "error".
