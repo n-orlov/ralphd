@@ -10,6 +10,8 @@ committed and not yet accepted is not read, and a worker that lacks a named one'
 `history_incomplete`. With no welcomed link to the run's node the read is `node_unreachable`, whatever the
 acceptance; with one and no accepted assignment it is `not_assigned`.
 
+A worker that lacks an iteration's record before a later one names it, and the refusal says which.
+
 The answer's head is sent once the worker's has come, with the exact length it announces. The body is
 passed on as the client takes it, a frame's credit free only then. **The last byte, or for an empty
 body the whole response, waits for the worker's `end`**: on an `error`, a lost link or a wrong length
@@ -108,9 +110,11 @@ class Read:
         """The response of `call`. Returning with it unfinished drops the client's connection."""
         await _until(call, lambda: call.head is not None or call.outcome is not None)
         if call.head is None:
-            reason = call.outcome if call.outcome in ENDED else UNREADABLE
+            reason, _, missing = str(call.outcome).partition(":")  # `history_incomplete:<iteration>`
+            if reason not in ENDED:
+                reason = UNREADABLE
             if call.outcome != calling.LEFT:
-                await self._refuse(send, str(reason))
+                await self._refuse(send, reason, missing)
             return
         length = call.head["length"]
         if length is None:  # no finite body is a follower's
@@ -143,10 +147,14 @@ class Read:
         if call.outcome == calling.END and sent + len(last) == length:
             await send({"type": "http.response.body", "body": last})
 
-    async def _refuse(self, send: Send, reason: str) -> None:
+    async def _refuse(self, send: Send, reason: str, missing: str = "") -> None:
+        """Say the refusal, with the iteration whose record is `missing` when the worker named one."""
         self.controller.refusals.tally(self.ledger, self.asked, reason)
         status = STATUS.get(reason, admin.STATUS[reason])
-        said = codec.canonical_dumps({**admin.refusal(reason), "status": status})
+        named = {}
+        if reason == "history_incomplete" and missing.isascii() and missing.isdigit() and len(missing) < 10:
+            named["iteration"] = int(missing)
+        said = codec.canonical_dumps({**admin.refusal(reason), **named, "status": status})
         await send(_start(status, JSON, len(said)))
         await send({"type": "http.response.body", "body": said})
 

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import os
 import threading
 from typing import Any
@@ -43,6 +44,8 @@ OPERATIONS = {
     "/api/v1/runs/{id}/tasks": "tasks",
     "/api/v1/runs/{id}/documents": "documents",
     "/api/v1/runs/{id}/documents/{name:any}": "documents/notes.md",
+    "/api/v1/runs/{id}/iterations": "iterations",
+    "/api/v1/runs/{id}/cost": "cost",
 }
 SEEDED = ("a-1", "a-2", "a-3")
 REAL_RESENDS = assignments.resends_for  # `world` puts its own in place
@@ -86,6 +89,9 @@ class Around(Reading):
             assert status == 200, (path, body)
             if asked == "documents":
                 assert "notes.md" in [one["name"] for one in codec.decode(body)["items"]]
+            elif asked in ("iterations", "cost"):
+                numbers = sorted(int(one.name) for one in (run_dir / "iterations").iterdir())
+                assert [one["number"] for one in json.loads(body)["items"]] == numbers, path
             else:
                 file = asked.removeprefix("documents/") if "/" in asked else f"{asked}.json"
                 assert body == (run_dir / file).read_bytes(), path

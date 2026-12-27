@@ -37,7 +37,7 @@ from ralphd.dist.controller import (
 from ralphd.dist.controller.admin_server import Admin, typed
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Ledger, View
-from ralphd.dist.protocol import codec
+from ralphd.dist.protocol import codec, cursors
 from ralphd.dist.protocol import line as wire
 from ralphd.dist.protocol.loopback import NAME, is_loopback
 from ralphd.dist.store import listing, schema2
@@ -108,6 +108,9 @@ def _limit(value: str | None) -> Any:
 
 
 PAGED = frozenset({"limit", "cursor"})
+# a page of a run's iterations: how many it holds when the request says none, and the most
+ITERATIONS = 100
+MAX_ITERATIONS = 500
 
 
 def _list_tokens(call: Call) -> dict[str, Any]:
@@ -145,11 +148,30 @@ def _catalogue(call: Call) -> dict[str, Any]:
     return reads.catalogue(call.view)
 
 
-def _history(operation: str) -> Callable[[Call], history.Read]:
+def _named(call: Call) -> dict[str, Any]:
+    return {name: value for name, value in call.path.items() if name == "name"}
+
+
+def _page_asked(call: Call) -> dict[str, Any]:
+    """What a page of iterations asks: the iteration it follows and how many it may hold."""
+    limit = _limit(call.query.get("limit", str(ITERATIONS)))
+    if not isinstance(limit, int) or not 1 <= limit <= MAX_ITERATIONS:
+        raise admin.Refused("bad_limit")
+    after = 0
+    if (cursor := call.query.get("cursor")) is not None:
+        found = cursors.iteration_of(cursor, str(call.asked.target))
+        if found is None:
+            raise admin.Refused("bad_cursor")
+        after = found
+    return {"after": after, "limit": limit}
+
+
+def _history(
+    operation: str, arguments: Callable[[Call], Mapping[str, Any]] = _named
+) -> Callable[[Call], history.Read]:
     def answer(call: Call) -> history.Read:
         assert call.gate is not None
-        named = {name: value for name, value in call.path.items() if name == "name"}
-        return history.Read(call.gate.controller, call.gate.ledger, call.asked, operation, named)
+        return history.Read(call.gate.controller, call.gate.ledger, call.asked, operation, arguments(call))
 
     return answer
 
@@ -253,6 +275,11 @@ ROUTES: tuple[Route, ...] = (
     Route(READ, "/api/v1/runs/{id}/tasks", "history", _history("tasks"), history=True),
     Route(READ, "/api/v1/runs/{id}/documents", "history", _history("documents"), history=True),
     Route(READ, "/api/v1/runs/{id}/documents/{name:any}", "history", _history("documents"), history=True),
+    Route(
+        READ, "/api/v1/runs/{id}/iterations", "history", _history("iterations", _page_asked), query=PAGED,
+        history=True,
+    ),
+    Route(READ, "/api/v1/runs/{id}/cost", "history", _history("cost"), history=True),
     Route(READ, "/api/v1/jobs", "jobs", _list, query=BY_RUN),
     Route(READ, "/api/v1/assignments", "assignments", _list, query=BY_RUN),
     Route(READ, "/api/v1/events", "events", _list, query=BY_RUN),
@@ -416,9 +443,9 @@ class Gate:
             return _refusal(reason)
 
         auth = self.controller.auth
-        if route.history:  # it judges the credential again as it admits the call
-            return 200, route.answer(Call(asked, auth, gate=self, path=request.path_params))
         try:
+            if route.history:  # it judges the credential again as it admits the call
+                return 200, route.answer(Call(asked, auth, query=query, gate=self, path=request.path_params))
             if writing:  # its transition judges the credential again and writes its rows, a refusal's too
                 answer = await route.answer(Call(asked, auth, arguments=arguments, gate=self))
                 return _accepted(str(asked.action), answer), answer

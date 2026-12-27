@@ -55,6 +55,27 @@ def open_confined(
         raise
 
 
+def list_confined(run_root: str, run: str, name: str, fs: Filesystem = REAL) -> list[str]:
+    """The names in the directory `name` of the run `run`, which is its own entry there and no link.
+    `FileNotFoundError` when there is none, `Outside` when something else is at its place."""
+    if not seam.enabled("path_confined"):
+        return os.listdir(os.path.join(run_root, run, name))
+    top = os.open(os.path.join(run_root, run), _DIRECTORY)
+    try:
+        try:
+            directory = fs.open_at(name, _DIRECTORY, top)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise Outside(name) from None
+            raise
+        try:
+            return fs.names_in(directory)
+        finally:
+            os.close(directory)
+    finally:
+        os.close(top)
+
+
 def _walk(
     run_root: str, run: str, asked: tuple[str, ...], own: Own, fs: Filesystem
 ) -> tuple[int, os.stat_result]:

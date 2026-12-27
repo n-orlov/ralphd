@@ -2232,7 +2232,7 @@ announced ends the call with `changed`, and one that cannot be read with `unread
 
 ### The history reads
 
-The worker answers three operations from a run's directory (`ralphd.dist.worker.history`), and the API's
+The worker answers these operations from a run's directory (`ralphd.dist.worker.history`), and the API's
 [history routes](controller-api.md#history-reads) pass one call's answer on. The controller stores nothing
 of it.
 
@@ -2241,14 +2241,22 @@ of it.
 | `status` | `status.json` | the file |
 | `tasks` | `tasks.json` | the file |
 | `documents` | `notes.md`, `review-findings.md`, `composite-prd.md`, `debt.md` | without a `name`, `{"items": [{"name", "size"}]}` of those that are there; with one, that file |
+| `iterations` | the directory `iterations/` and `iterations/NNNN/meta.json` | a page: `{"items", "cursor"}` of the records after `after`, at most `limit` |
+| `cost` | the same | `{"items": [{"number", "usage"}], "total"}` of every iteration |
 
-`open`'s arguments are `run`, `assignments`, the ids of the run's accepted assignments on the node, and a
-document's `name`. Which are accepted the catalogue alone says, whether the worker's `accepted` or an
+`open`'s arguments are `run`, `assignments`, the ids of the run's accepted assignments on the node, a
+document's `name`, and a page's `after`, an iteration's number, and `limit`. Which are accepted the catalogue alone says, whether the worker's `accepted` or an
 admitted manifest recorded it: an assignment committed and not yet accepted is named by no call, and a run
 with no other is `not_assigned`, its node linked. A worker that lacks the record of one of those
 assignments answers `history_incomplete`. A file that is not there is `not_found`, and `not_recorded` when none of the
 assignments' engines records history ([the upgrade from a1](#the-upgrade-from-a1)); the listing of such a
 run with no document is `not_recorded` too.
+
+The worker lists `iterations/`, which must be a directory of the run and no link, to find the latest number,
+and opens only the records it answers from: a page's own, or all for `cost`. A record that is missing below
+the latest number ends the call with `history_incomplete:<number>`, from which the controller takes the
+refusal's `iteration`; the latest one's may not be written yet. A run with no iteration and no engine that
+records history is `not_recorded`.
 
 **A file is served only when the place it is reached at is one of its operation's own**
 ([`path_confined`]). A name with an empty, `.` or `..` component, or an absolute one, is none. The worker

@@ -228,6 +228,8 @@ exist is an empty page, and reads answer under the stop and a hold. `backup` com
 | `GET /api/v1/runs/{id}/tasks` | `viewer` | the run's [`tasks.json`](#history-reads) |
 | `GET /api/v1/runs/{id}/documents` | `viewer` | the [state documents](#history-reads) the run has: `items`, each a `name` and `size` |
 | `GET /api/v1/runs/{id}/documents/{name}` | `viewer` | [one of them](#history-reads), as text |
+| `GET /api/v1/runs/{id}/iterations` | `viewer` | a [page](#history-reads) of the run's iterations: `items`, each iteration's record, and `cursor` |
+| `GET /api/v1/runs/{id}/cost` | `viewer` | [the recorded usage](#history-reads) of each iteration, `items`, and their `total` |
 | `GET /api/v1/jobs` | `viewer` | a page of the jobs; `run` narrows it to one run's |
 | `GET /api/v1/assignments` | `viewer` | a page of the assignments; `run` narrows it to one run's |
 | `GET /api/v1/events` | `viewer` | a page of one run's events; `run` names it (else `run_required`) |
@@ -274,11 +276,27 @@ part of the arguments.
 
 ### History reads
 
-`status`, `tasks` and `documents` are read from the run directory of the worker that has the run, as
-[the history reads](distributed.md#the-history-reads) say; their action is `history`. `status` and `tasks`
+`status`, `tasks`, `documents`, `iterations` and `cost` are read from the run directory of the worker that
+has the run, as [the history reads](distributed.md#the-history-reads) say; their action is `history`. `status` and `tasks`
 are the file's bytes as `application/json`, a document's `text/plain; charset=utf-8`, each with
-`X-Content-Type-Options: nosniff`. They answer for a run that is live or settled, and under the stop and a
+`X-Content-Type-Options: nosniff`, and the other answers are JSON. They answer for a run that is live or settled, and under the stop and a
 hold while the node's link lasts.
+
+`iterations` answers `{"items": [...], "cursor": ...}`. Each item is the iteration's record as the run holds
+it, with its `number`, in the order of the numbers; `limit` is 1 to 500 iterations (100 when left out, else
+`bad_limit`) and `cursor` the value that the page before answered, `null` on the last page. A cursor belongs
+to its run; any other value is `bad_cursor`. A page reads the records of its own iterations only, so walking
+all pages reads each once, and an iteration added meanwhile comes after those already listed.
+
+`cost` answers `{"items": [{"number", "usage"}], "total": {...}}`: every iteration's recorded usage, `null`
+for one whose record holds none, and the sum of each number in them by its name, in objects inside them too.
+What is no number, such as a flag or a basis, is not summed.
+
+Iterations are numbered from 1. One whose record is missing while a later iteration exists is `502`
+`history_incomplete`, and the refusal names it in `iteration`; a page answers so for the iterations it
+holds, `cost` for any. The latest iteration's record may not be written yet, and it is then not listed. A
+record that is no JSON object, or over 256 KiB, is `502` `history_unreadable`. A run with no iteration has an
+empty list and an empty total, or is `404` `not_recorded` when none of its engines records history.
 
 The token is judged again in the step that admits the call, so a token revoked before it is `401` and the
 worker is sent nothing. A run that neither a job nor a run row names is `404` `run_not_found`, and one never

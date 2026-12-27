@@ -122,6 +122,10 @@ class Filesystem:
         """The entry `name` of the open directory `directory`."""
         return os.open(name, flags, dir_fd=directory)
 
+    def names_in(self, directory: int) -> list[str]:
+        """The names of the entries of the open directory `directory`."""
+        return os.listdir(directory)
+
     def fsync_dir(self, directory: str) -> None:
         fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         try:
