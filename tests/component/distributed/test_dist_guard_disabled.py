@@ -214,6 +214,10 @@ NOMINATED_WAVE: dict[tuple[str, str], str] = {
         )
     },
     ("node_names_are_bounded", "a_byte_too_long"): "refusal: a name of 256 bytes was not refused bad_request",
+    ("oversize_notice_is_fixed_size", "a_header_over_the_limit"):
+        "refusal: a hello over the limit was not replaced by a notice and refused manifest_too_large",
+    ("oversize_evidence_kept", "a_position_left_out"):
+        "J7: a position ahead of the catalogue's, left out of a notice, never reached the stop",
     ("audit_with_write", "a_row_that_cannot_be_written"):
         "audit: a write whose audit row could not be written took effect",
     ("request_bound_once", "another_run"):

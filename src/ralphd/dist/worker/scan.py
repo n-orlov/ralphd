@@ -23,7 +23,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from ralphd.dist.protocol import codec, engine_records, frames, launcher_wire, manifest, seam
+from ralphd.dist.protocol import codec, engine_records, frames, launcher_wire, manifest, seam, transport
 from ralphd.dist.protocol.clock import Clock
 from ralphd.dist.worker.launcher_client import LauncherMismatch
 from ralphd.dist.worker.records import ScanFailed, Scan, Snapshot, WorkerRecords
@@ -52,6 +52,7 @@ class Link(Protocol):
 class Scanned:
     hello: str
     failed: str | None = None  # why the scan failed
+    too_large: bool = False  # a notice went in the `hello`'s place, which the controller refuses
 
 
 def _is_run_dir(name: str) -> bool:
@@ -96,8 +97,10 @@ class Scanner:
         node: str,
         identity: str,
         clock: Clock,
+        limit: int = transport.MAX_FRAME_BYTES,
     ) -> None:
-        """`identity` is the installation's, which its engines carry as their run-root marker."""
+        """`identity` is the installation's, which its engines carry as their run-root marker. `limit`
+        is the most bytes of a `hello`, the controller's frame limit."""
         self.store = store
         self.bind = bind
         self.query = query
@@ -105,6 +108,8 @@ class Scanner:
         self.node = node
         self.identity = identity
         self.clock = clock
+        self.limit = limit
+        self._left_out = False  # whether a notice has left positions and evidence out
         self._unlogged: list[dict[str, Any]] = []  # [``evidence_logged_before_send``] disabled
 
     async def hello(self, attempt: int, send: Callable[[str], Awaitable[None]]) -> Scanned:
@@ -138,6 +143,9 @@ class Scanner:
         for offset, body in enumerate(self._unlogged):
             entry = {"id": scan.next_evidence_id() + offset, "kind": manifest.OBSERVATION_KIND, "body": body}
             evidence.append(entry)
+        watermarks = header.watermarks
+        if self._left_out and not seam.enabled("oversize_evidence_kept"):
+            watermarks, evidence = [], []  # disabled, what a notice left out is not said again
         catalogue = header.binding["catalogue"]
         fields = {
             "version": frames.PROTOCOL_VERSION,
@@ -147,12 +155,37 @@ class Scanner:
             "catalogue": catalogue,
             "generation": None if catalogue is None else header.binding["generation"],
             "scan": "ok" if failed is None else result,
-            "watermarks": header.watermarks,
+            "watermarks": watermarks,
             "evidence": evidence,
             "entries": entries,
         }
         fields["digest"] = manifest.manifest_digest(fields)
-        return Scanned(codec.canonical_dumps({"type": "hello", **fields}).decode("utf-8"), failed)
+        return self._fitted(codec.canonical_dumps({"type": "hello", **fields}), fields, failed)
+
+    def _fitted(self, hello: bytes, fields: Mapping[str, Any], failed: str | None) -> Scanned:
+        """The `hello`, or, when it is over the limit, the notice in its place
+        [``oversize_notice_is_fixed_size``]: of the header only what has a bounded size, and no part
+        of the positions, evidence or entries, which the worker keeps [``oversize_evidence_kept``]
+        for the first `hello` that fits."""
+        size = len(hello)
+        if size <= self.limit or not seam.enabled("oversize_notice_is_fixed_size"):
+            if manifest.warns(size, self.limit):
+                self._warn(f"the manifest is {size} bytes of at most {self.limit}")
+            return Scanned(hello.decode("utf-8"), failed)
+        self._warn(f"the manifest is {size} bytes, over the limit of {self.limit}: a notice is sent in its place")
+        self._left_out = True
+        notice = frames.encode_frame(
+            "hello",
+            **{name: fields[name] for name in ("version", "attempt", "name", "identity", "catalogue", "generation")},
+            scan=frames.MANIFEST_TOO_LARGE,
+            size=size,
+            limit=self.limit,
+            missing=list(frames.NOTICE_MISSING),
+        )
+        return Scanned(notice.decode("utf-8"), failed, too_large=True)
+
+    def _warn(self, message: str) -> None:
+        print(f"worker: warning: {message}", file=sys.stderr, flush=True)
 
     # ---- the reads ------------------------------------------------------------------------------
 
@@ -291,6 +324,8 @@ async def greet(
 
     Each dial takes the next attempt number, which `dial` is given. A failed scan's link is
     closed once its header is sent, and the `n`-th failure in a row waits `delay(n)` seconds before the next dial.
+    The link of a notice is returned whatever its scan came to: the controller's refusal is to be read
+    from it.
     """
     failures = 0
 
@@ -300,9 +335,10 @@ async def greet(
     while True:
         attempt, link = await scanner.store.dial(connect)
         scanned = await scanner.hello(attempt, link.send)
-        if scanned.failed is None:
+        if scanned.failed is not None:
+            print(f"worker: scan failed: {scanned.failed}", file=sys.stderr, flush=True)
+        if scanned.failed is None or scanned.too_large:
             return link
-        print(f"worker: scan failed: {scanned.failed}", file=sys.stderr, flush=True)
         await link.close()
         failures += 1
         await scanner.clock.sleep(delay(failures))

@@ -261,6 +261,10 @@ snapshot in which the token is judged again. They answer under the stop and a ho
   names has no row until its first assignment: all but its `run_id` is `null`. A run that neither a job nor
   a run row names is `404` `run_not_found`. A filtered listing of such a run, or of a node with no run, is
   an empty page.
+- **A node's manifest.** `nodes` shows each node's `manifest_bytes`, `manifest_limit`, `manifest_warning`
+  and `refused` ([the manifest's limit](distributed.md#the-manifests-limit)). A run or a job that waits for
+  a node refused `manifest_too_large` has `waiting_on`, with the `node` and `refused`, in `runs`, `jobs`
+  and one run.
 - **Commands.** `commands` lists the bindings of one run, oldest first: `command_id`, `run_id`, `epoch`,
   `assignment_id`, `kind`, `principal` (the `id` and `name` of who bound it), `legacy`, `state` (`pending`
   or `answered`) and, when answered, `answer` and `result` (else `null`). A binding made before the upgrade

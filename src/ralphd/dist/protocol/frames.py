@@ -257,6 +257,27 @@ _HELLO_FIELDS: dict[str, Field] = {
     "digest": STR,
 }
 
+# the scan result of the notice a worker sends in place of a `hello` over the frame limit (PRD C.3):
+# a `hello` of the fields below, all of bounded size, which says what it leaves out
+MANIFEST_TOO_LARGE = "manifest_too_large"
+NOTICE_MISSING: tuple[str, ...] = ("watermarks", "evidence", "entries")
+
+
+def _missing(value: Any) -> list[str]:
+    if value != list(NOTICE_MISSING):
+        raise CodecError("not_allowed_value", f"a notice leaves out {', '.join(NOTICE_MISSING)}")
+    return value
+
+
+_NOTICE_FIELDS: dict[str, Field] = {
+    **{name: _HELLO_FIELDS[name] for name in ("version", "attempt", "name", "identity", "catalogue", "generation")},
+    "scan": STR,
+    "size": POS,
+    "limit": POS,
+    "missing": Field("missing", _missing),
+}
+_NOTICE = FrameSpec("hello", WORKER, False, _NOTICE_FIELDS, linked=False)
+
 _HEX_KEY = re.compile(r"[0-9a-f]{64}\Z")
 
 
@@ -418,6 +439,8 @@ def decode_frame(data: bytes | bytearray | memoryview | str, *, sender: str | No
         # a frame of another version may carry other fields: refuse its version, with the reason,
         # before judging its schema
         check_version(POS.check(value["version"]))
+    if frame_type == "hello" and value.get("scan") == MANIFEST_TOO_LARGE:
+        spec = _NOTICE
     fields = codec.decode_object(value, spec.schema())
     check = _CROSS_CHECKS.get(frame_type)
     if check is not None:

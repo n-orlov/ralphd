@@ -153,7 +153,7 @@ class Controlling:
         self.controller = Controller(clock=FakeClock(), node_auth="none")
         self.admin = admin_server.Admin(self.controller, self.ledger, catalogue=str(database))
         for name, identity in manifests.NODES.items():
-            self.write("INSERT INTO nodes VALUES (?, ?, 1, NULL)", (name, identity))
+            self.write("INSERT INTO nodes (name, installation, registered_generation) VALUES (?, ?, 1)", (name, identity))
         self.write("UPDATE catalogue_meta SET generation = 1")
 
     def write(self, sql: str, params=()) -> None:

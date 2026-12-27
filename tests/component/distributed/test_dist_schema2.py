@@ -281,7 +281,7 @@ def test_a_broken_relation_is_refused_alone(tmp_path, relation, statements):
     ("generations", "UPDATE node_keys SET created_generation = 21 WHERE key_id = 'k-dead'"),
     ("generations", "UPDATE catalogue_meta SET generation = 6"),
     ("generations", "UPDATE catalogue_meta SET first_admin_generation = 21"),
-    ("generations", "INSERT INTO nodes VALUES ('node-c', 'inst-c', 1, 21)"),
+    ("generations", "INSERT INTO nodes (name, installation, registered_generation, revoked_generation) VALUES ('node-c', 'inst-c', 1, 21)"),
     ("types", "UPDATE api_tokens SET name = CAST(x'ff' AS TEXT)"),
     ("types", "UPDATE enrolment_tokens SET expires_at = 'soon' WHERE token_id = 'e-open'"),
     ("schema_tables", "DROP TABLE request_bindings"),

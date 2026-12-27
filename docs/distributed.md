@@ -62,7 +62,7 @@ number from 1 after `welcome`, in the order of the sender's durable changes.
 | `proceed` | controller | no | `catalogue` id |
 | `enrol` | worker | no | `public_key`, `signature`, `token` |
 | `enrolled` | controller | no | nothing |
-| `hello` | worker | no | protocol `version`, `attempt`, `name`, `identity`, bound `catalogue` id and highest `generation` (both `null` while unbound), `scan` result, `watermarks`, unacked `evidence`, manifest `entries`, `digest` |
+| `hello` | worker | no | protocol `version`, `attempt`, `name`, `identity`, bound `catalogue` id and highest `generation` (both `null` while unbound), `scan` result, `watermarks`, unacked `evidence`, manifest `entries`, `digest`. In its place, when it would be over the limit, [a notice](#the-manifests-limit) |
 | `welcome` | controller | no | `version`, `catalogue` id, `generation`, committed `positions` |
 | `assignment` | controller | yes | run, assignment id, job, epoch, node, installation, catalogue id, issue generation, payload and its `sha256` |
 | `resend` | controller | yes | the same fields as `assignment`, for a launch resend |
@@ -399,11 +399,13 @@ it ("Resume" below). `payload` replaces the current epoch's; without it the same
 `runs`, `jobs`, `assignments`, `events` and `commands` are the paged listings below, `items` being rows by
 column name (a command binding as [the API shows it](controller-api.md#catalogue-reads)) and `cursor` the
 next page's token, `null` on the last page. An event's `content` is its canonical JSON text. A submitted job
-has no run row until its first assignment.
+has no run row until its first assignment. A run or job that waits for a node refused
+`manifest_too_large` has `waiting_on` too.
 
 `nodes` lists each registered name, by name, with its `identity`, whether it is `revoked`
 ([revocation](#revocation)), `eligible`, its current `link` (`null`
-when it has none) and `disconnects`, the last 64 links' `link`, `cause` (`heartbeat_timeout`, `closed`,
+when it has none), `manifest_bytes`, `manifest_limit`, `manifest_warning` and `refused`
+([the manifest's limit](#the-manifests-limit); the size is `null` before a first one) and `disconnects`, the last 64 links' `link`, `cause` (`heartbeat_timeout`, `closed`,
 `error` or `handshake_timeout`) and `at`, the controller's clock time, oldest first. A name that has only
 a disconnect history is listed with a `null` identity.
 
@@ -540,7 +542,9 @@ Migration 2 adds `api_tokens`, `enrolment_tokens`, `node_keys`, `request_binding
 its principal, action, target, argument digest, state and recorded outcome) and `audit_log` (numbered
 rows, which triggers keep from being updated, deleted or replaced). It gives `command_bindings` the
 columns `principal`, `principal_name` and `legacy`: only the migration sets `legacy`, on every row it
-finds, and a row has a principal exactly when it is not legacy. It indexes `node_disconnects` by node
+finds, and a row has a principal exactly when it is not legacy. It gives `nodes` the columns
+`revoked_generation`, `manifest_bytes`, `manifest_limit` and `manifest_refused`
+([the manifest's limit](#the-manifests-limit)). It indexes `node_disconnects` by node
 and time. An audit row holds its time, principal,
 name and role, interface, peer, action, target, request id, outcome, reason, state and, for a command, its
 kind and the digest and length of its canonical arguments; it never holds a credential or an argument's
@@ -1556,7 +1560,8 @@ reported, until a frame of the controller's gives the authority to start it agai
 
 It then keeps one outbound websocket to `controller_url` (`ralphd.dist.worker.link`). Each dial takes the
 next attempt number, and each connection begins with [the opening](#the-opening), then a scan and its `hello`. A dial that fails and a
-link that ends are followed by another dial after a backoff that doubles from `backoff_base` to
+link that ends are followed by another dial (but for one refused `manifest_too_large`, "The manifest's
+limit") after a backoff that doubles from `backoff_base` to
 `backoff_ceiling` seconds, less a random part of up to half of it, and starts over once a link
 was welcomed. A failed scan waits the same way. The deadlines of a link are under "Heartbeats and the
 handshake timeout" below.
@@ -1769,7 +1774,8 @@ name, identity, bound catalogue id, highest generation, welcome watermarks, scan
 `launcher_mismatch` (a failed scan too),
 and each unacked evidence entry as its id, kind and body) and the entries. `digest` is the SHA-256, in
 hex, of its canonical JSON (`manifest_digest_check`). `ralphd.dist.protocol.manifest` types the entries;
-an unknown kind, an unknown or missing field or a value that does not fit is a codec refusal. An evidence
+an unknown kind, an unknown or missing field or a value that does not fit is a codec refusal. (The fourth
+scan result, `manifest_too_large`, is [the notice's](#the-manifests-limit), which has other fields.) An evidence
 entry of kind `lock_observation` is a logged lock reading: its body is the run and the lock, of a reading a
 lock entry can have. One of kind `history_unavailable` is a report of unavailable history, one of kind
 `ack_refusal` a refused position, and one of kind `stale_epoch_live` a resumed assignment the worker
@@ -1791,6 +1797,38 @@ An assignment entry's `sha256` is that of the payload bytes the record holds whe
 never the digest the record stores (`payload_digest_check`). A manifest says each thing once: an entry
 repeated byte for byte, or a command entry carried twice byte for byte, by one entry or by any two, is an
 envelope failure.
+
+### The manifest's limit
+
+A `hello` is one frame, so it is at most 1 MiB (1,048,576 bytes), the most the controller reads of one.
+No record is ever deleted, so an installation that works long enough reaches it. `nodes` shows the size
+of each node's last manifest and the limit and warns from half of it (`manifest_bytes`,
+`manifest_limit`, `manifest_warning`); the worker logs the same warning. The size is that of the last
+`hello` that was admitted, or the one a notice reports.
+
+**A worker whose `hello` would not fit sends a notice in its place** [`oversize_notice_is_fixed_size`], a
+failed scan's header that would not fit too. It is a `hello` of `version`, `attempt`, `name`, `identity`,
+bound `catalogue` id and highest `generation`, the `scan` result `manifest_too_large`, the `size` in
+bytes of the `hello` it replaces, the `limit`, and `missing`, which is `watermarks`, `evidence` and
+`entries`: no position, no evidence and no entry is in it, not even in part, and it has no digest.
+
+The controller judges it by [the manifest transition](#the-manifest-transition)'s admission in its order,
+so one from an older link changes nothing and a genuine one supersedes the node's link, and then by the
+catalogue id and the generation alone, which can still commit the stop. Else it refuses it
+`manifest_too_large`: no run is settled, held or moved, no evidence is acknowledged and the node is not
+eligible. The refusal is counted, and the catalogue keeps it: `nodes` shows the node `refused`
+`manifest_too_large`, with both numbers, after a controller restart too, until the node is welcomed. A
+run whose queued job names the node, or whose latest assignment is on it without a verdict, says so in
+the `runs` and `jobs` listings: `waiting_on`, with the `node` and `refused`.
+
+**What the notice leaves out is late, never lost** [`oversize_evidence_kept`]: the worker keeps every
+position and every piece of evidence, and the first `hello` that fits carries them, stop causes
+included. Until then the controller knows no more of the node than of an absent one. A worker that has
+received the refusal stops dialling until it is restarted and logs why as an error; its engines run on.
+When the answer was lost it dials again after its backoff.
+
+The `welcome` carries a position for each assignment the `hello` listed, one per (run, epoch), each
+smaller than the entry it answers, so every admitted `hello` has a `welcome` within the same limit.
 
 ### Record equality
 
@@ -1820,6 +1858,9 @@ catalogue as it stood before it, in these steps.
      (`first_binding_needs_empty_manifest`).
    - An attempt not above the installation's last accepted one is dropped (`drop_superseded_hello`).
    - While the stop stands it is refused `stopped` (`stop_admission`).
+
+   [A notice](#the-manifests-limit) passes these as a `hello` with no entry does, and of the steps below
+   only the catalogue id and the generation of step 2 are asked of it, before its link ends.
 
    Past these the hello supersedes the node's live link and its attempt becomes the last accepted,
    whatever follows (`failed_scan_counts_attempt`). A digest that does not verify then withdraws the node:
@@ -2281,6 +2322,7 @@ The guards of the authenticated controller are an inventory of their own beside 
 | [`opening_always_fits`] | `opening_too_long` |
 | [`request_bound_once`] | `command_id_reused` |
 | [`retry_same_principal`] | `command_id_reused` |
+| [`oversize_notice_is_fixed_size`] | `manifest_too_large` |
 | [`upgrade_needs_drain`] | `upgrade_needs_drain` |
 | [`unlisted_route_refused`] | `unlisted_route` |
 
@@ -2292,7 +2334,7 @@ A guard whose kill is none of those has a category named for what breaks:
 | mint: a start made a credential that it must not | [`no_token_per_restart`] |
 | key: a worker took as current a key that no controller had accepted | [`promote_only_proven`] |
 | drain: a node could not get back in, so what waits for it never ends | [`dead_candidate_replaced`] |
-| (J7) stop and holds | [`judged_in_one_step`], [`mismatch_reaches_the_stop`] |
+| (J7) stop and holds | [`judged_in_one_step`], [`mismatch_reaches_the_stop`], [`oversize_evidence_kept`] |
 
 A structural test reads the package's source and holds two things of it: each required entry point
 (a worker's connection, an admin request, the launcher's and the worker's own work) comes to its
@@ -2457,6 +2499,13 @@ Nothing is applied or superseded, the live link is kept, and the refusal is coun
 | 33 | a registered name with another identity, also at a low attempt | `identity_mismatch` |
 | 33 | an unregistered name | `node_unknown`, in the disconnect history too, which is bounded |
 | 33 | an unbound hello with a non-empty manifest | `unbound_manifest` |
+
+[A notice](#the-manifests-limit) of a manifest over the limit is refused too, and unlike these it
+supersedes the node's live link:
+
+| Situation | Refusal |
+|---|---|
+| a notice that passes the admission and proves no stop | `manifest_too_large` |
 
 ### Stop causes a hello raises
 

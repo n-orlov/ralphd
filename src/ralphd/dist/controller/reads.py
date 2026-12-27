@@ -13,7 +13,7 @@ from typing import Any
 from ralphd.dist.controller import assignments
 from ralphd.dist.controller.controller import NodeLink
 from ralphd.dist.controller.ledger import View
-from ralphd.dist.protocol import codec
+from ralphd.dist.protocol import codec, frames, manifest, transport
 from ralphd.dist.store import listing
 
 MAX_DISCONNECTS = 64
@@ -42,6 +42,8 @@ def page(
     """One page of the listing `kind` (``ralphd.dist.store.listing``)."""
     found = listing.list_page(view, kind, limit=limit, cursor=cursor, run_id=run, where=where, newest=newest)
     items = [_command(row) for row in found.items] if kind == "commands" else list(found.items)
+    if kind in ("runs", "jobs"):
+        items = _told_waiting(view, items, "run_id" if kind == "runs" else "job_id")
     return {"items": items, "cursor": found.next_cursor}
 
 
@@ -51,12 +53,34 @@ def run(view: View, run_id: str) -> dict[str, Any]:
     assignments.require_run(view, run_id)
     columns = listing.LISTINGS["runs"].columns
     row = view.one(f"SELECT {', '.join(columns)} FROM runs WHERE run_id = ?", (run_id,))
-    return dict.fromkeys(columns) | {"run_id": run_id} if row is None else dict(zip(columns, row, strict=True))
+    found = dict.fromkeys(columns) | {"run_id": run_id} if row is None else dict(zip(columns, row, strict=True))
+    return _told_waiting(view, [found], "run_id")[0]
+
+
+def _told_waiting(view: View, items: list[dict[str, Any]], key: str) -> list[dict[str, Any]]:
+    """`items`, each that waits for a node refused ``manifest_too_large`` saying so, in `waiting_on`
+    (C.3): a job queued for that node, and an assignment to it that has no verdict."""
+    rows = view.rows(
+        "SELECT w.run_id, w.job_id, w.node FROM ("
+        "SELECT j.run_id, j.job_id, q.node FROM queue q JOIN jobs j ON j.job_id = q.job_id"
+        " UNION ALL SELECT a.run_id, a.job_id, a.node FROM assignments a"
+        " WHERE a.epoch = (SELECT MAX(epoch) FROM assignments WHERE run_id = a.run_id)"
+        " AND NOT EXISTS (SELECT 1 FROM verdicts v WHERE v.run_id = a.run_id AND v.epoch = a.epoch)"
+        ") w JOIN nodes n ON n.name = w.node"
+        " WHERE n.manifest_refused IS NOT NULL AND n.revoked_generation IS NULL"
+    )
+    column = ("run_id", "job_id").index(key)
+    waiting = {row[column]: {"node": row[2], "refused": frames.MANIFEST_TOO_LARGE} for row in rows}
+    return [{**item, "waiting_on": waiting[item[key]]} if item[key] in waiting else item for item in items]
 
 
 def nodes(view: View, links: Mapping[str, NodeLink]) -> dict[str, Any]:
     """Each registered node, by name, with what `links` says of it now."""
     registered = dict(view.rows("SELECT name, installation FROM nodes"))
+    sizes = {
+        name: found
+        for name, *found in view.rows("SELECT name, manifest_bytes, manifest_limit, manifest_refused FROM nodes")
+    }
     revoked = {name for (name,) in view.rows("SELECT name FROM nodes WHERE revoked_generation IS NOT NULL")}
     # an unregistered name is known only by its disconnect history
     names = set(registered).union(name for (name,) in view.rows("SELECT DISTINCT node FROM node_disconnects"))
@@ -67,12 +91,18 @@ def nodes(view: View, links: Mapping[str, NodeLink]) -> dict[str, Any]:
             (name, MAX_DISCONNECTS),
         )
         current = links.get(name)
+        size, limit, refused = sizes.get(name, (None, None, None))
+        limit = transport.MAX_FRAME_BYTES if limit is None else limit
         found.append({
             "node": name,
             "identity": registered.get(name),
             "revoked": name in revoked,
             "eligible": current is not None and current.eligible,
             "link": None if current is None else current.link,
+            "manifest_bytes": size,
+            "manifest_limit": limit,
+            "manifest_warning": size is not None and manifest.warns(size, limit),
+            "refused": None if refused is None else frames.MANIFEST_TOO_LARGE,
             "disconnects": [{"link": link, "cause": cause, "at": at} for link, cause, at in reversed(last)],
         })
     return {"items": found}

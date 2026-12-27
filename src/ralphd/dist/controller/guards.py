@@ -281,6 +281,12 @@ GUARDS: dict[str, tuple[Witness, ...]] = {
             "worker_launcher_socket", "launcher_socket", "launcher_run_root",
         )
     ),
+    "oversize_notice_is_fixed_size": (
+        _row("limit", "oversize_notice_is_fixed_size", "a_header_over_the_limit", REFUSAL)._replace(
+            codes=("manifest_too_large",)
+        ),
+    ),
+    "oversize_evidence_kept": (_row("limit", "oversize_evidence_kept", "a_position_left_out", "J7"),),
     "node_names_are_bounded": (
         _row("closed", "node_names_are_bounded", "a_byte_too_long", REFUSAL)._replace(codes=("bad_request",)),
     ),

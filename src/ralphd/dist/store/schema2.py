@@ -72,6 +72,10 @@ _BINDING_COLUMNS = "command_id, run_id, epoch, assignment_id, kind, arguments, b
 STATEMENTS: tuple[str, ...] = (
     "ALTER TABLE catalogue_meta ADD COLUMN first_admin_generation INTEGER",
     "ALTER TABLE nodes ADD COLUMN revoked_generation INTEGER",
+    # of the node's last manifest (C.3): its size and the limit, and whether it was refused as too large
+    "ALTER TABLE nodes ADD COLUMN manifest_bytes INTEGER",
+    "ALTER TABLE nodes ADD COLUMN manifest_limit INTEGER",
+    "ALTER TABLE nodes ADD COLUMN manifest_refused INTEGER",
     # rebuilt, not altered: the two checks are across columns. The rowids, which order deliveries, stay
     """CREATE TABLE command_bindings_2 (
         command_id TEXT PRIMARY KEY,
@@ -175,7 +179,10 @@ _TIME, _MAYBE_TIME = (_I, False, 0), (_I, True, 0)
 # the columns the migration adds to version 1's tables
 ADDED_TYPES: Mapping[str, Mapping[str, tuple[type, bool, int]]] = {
     "catalogue_meta": {"first_admin_generation": _MAYBE_GENERATION},
-    "nodes": {"revoked_generation": _MAYBE_GENERATION},
+    "nodes": {
+        "revoked_generation": _MAYBE_GENERATION, "manifest_bytes": _MAYBE_GENERATION,
+        "manifest_limit": _MAYBE_GENERATION, "manifest_refused": _MAYBE_GENERATION,
+    },
     "command_bindings": {"principal": _MAYBE_TEXT, "principal_name": _MAYBE_TEXT, "legacy": (_I, False, 0)},
 }
 TYPES: Mapping[str, Mapping[str, tuple[type, bool, int]]] = {

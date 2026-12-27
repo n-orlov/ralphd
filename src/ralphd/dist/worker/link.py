@@ -20,7 +20,8 @@ nothing else.
 
 A link that ends, and a dial that fails, is followed by another after a backoff that doubles from
 `base` to `ceiling` seconds (`backoff`), less a drawn part of up to half of it (`jittered`), and
-starts over once a link was welcomed.
+starts over once a link was welcomed. One refusal ends the dialling until the worker is restarted:
+``manifest_too_large``, the answer to a notice (PRD C.3), which the same records would get again.
 """
 
 from __future__ import annotations
@@ -347,7 +348,9 @@ async def stay_linked(
     them; after each that ends before its welcome the next one takes a turn. None is ever deleted.
     `bound` gives the catalogue the worker is bound to, read at each dial too.
     `promote` is told, at each `welcome`, the key the link proved, and says whether that key has
-    now become the current one (``ralphd.dist.worker.keys.promote``)."""
+    now become the current one (``ralphd.dist.worker.keys.promote``).
+
+    It returns only when the controller refuses ``manifest_too_large``."""
     clock = scanner.clock
     delay = jittered(backoff(config["backoff_base"], config["backoff_ceiling"]), jitter)
     deadline = config["heartbeat_deadline"]
@@ -391,7 +394,14 @@ async def stay_linked(
                 finally:
                     linked.close()
             except _ENDED as exc:
-                if (reason := transport.refusal_reason(exc)) is not None:
+                if (reason := transport.refusal_reason(exc)) == frames.MANIFEST_TOO_LARGE:
+                    print(
+                        f"worker: error: link refused: {reason}: the records of this installation no longer fit"
+                        " one manifest; not dialling again until the worker is restarted, engines run on",
+                        file=sys.stderr, flush=True,
+                    )
+                    return
+                elif reason is not None:
                     print(f"worker: link refused: {reason}", file=sys.stderr, flush=True)
                 else:
                     print(f"worker: link failed: {exc}", file=sys.stderr, flush=True)

@@ -791,7 +791,8 @@ CALLS: dict[str, str] = {
     "worker.link.SocketLink.serve": ".handle",
     "worker.scan.greet": "Scanner.hello",
     "worker.scan.Scanner.hello": "Scanner._scan",
-    "worker.scan.Scanner._scan": ".bind Scanner._until_stable Scanner._entries !failed_scan_header_only",
+    "worker.scan.Scanner._scan": ".bind Scanner._until_stable Scanner._entries !failed_scan_header_only"
+    " !oversize_evidence_kept Scanner._fitted",
     "worker.scan.Scanner._until_stable": "Scanner._read*2 !scan_until_stable",
     "worker.scan.Scanner._read": "Scanner._observe",
     "worker.scan.Scanner._observe": "!log_every_foreign_lock !evidence_logged_before_send",
@@ -902,6 +903,7 @@ CALLS: dict[str, str] = {
     "protocol.transport.listen.refuse_browser": ".browser",
     "worker.link.SocketLink.authenticate": "SocketLink._opening*2 !mismatch_reaches_the_stop",
     "worker.link.SocketLink._opening": "protocol.frames.fits_the_opening protocol.frames.decode_frame",
+    "worker.scan.Scanner._fitted": "!oversize_notice_is_fixed_size",
 }
 
 # the required entry points, each with the guards it has to reach: what the outside world drives
@@ -998,14 +1000,15 @@ ENTRIES: dict[str, str] = {
         "event_ack_recovery evidence_logged_before_send failed_scan_header_only final_mark_equals_source "
         "finished_record_answer ingest_within_mark link_order mismatch_reaches_the_stop log_every_foreign_lock mark_required "
         "never_started_tuple no_plaintext_off_loopback no_start_without_frame node_names_are_bounded opening_always_fits "
-        "orphan_command_entries payload_digest_check private_directories promote_only_proven "
+        "orphan_command_entries oversize_evidence_kept oversize_notice_is_fixed_size "
+        "payload_digest_check private_directories promote_only_proven "
         "dead_candidate_replaced token_withheld_on_mismatch "
         "prefix_verified_before_send record_equality reissue_every_start run_root_binding scan_until_stable "
         "unfinished_is_final welcome_binding welcome_catalogue_check worker_locked worker_refuses_live_predecessor",
     # a dial
     "worker.scan.Scanner.hello":
         "evidence_logged_before_send failed_scan_header_only log_every_foreign_lock orphan_command_entries "
-        "payload_digest_check scan_until_stable",
+        "oversize_evidence_kept oversize_notice_is_fixed_size payload_digest_check scan_until_stable",
     # a controller's frame
     "worker.session.Session.handle":
         "abort_request_retried ack_range_check ack_refusal_reported answer_from_evidence codec_before_compare "
@@ -1069,6 +1072,7 @@ CALLERS: dict[str, str] = {
     "controller.manifest_entries._Entries.apply": "_Entries.judge_records judge_entries",
     "controller.manifest_entries._Entries.judge_records": "judge_entries",
     "controller.stop_holds.stop_writes": "controller.classification.classify controller.manifest_transition._judge",
+    "controller.manifest_transition._manifest_size": "controller.manifest_transition._judge",
     "controller.stop_holds.hold_writes": "controller.classification.classify"
     " controller.manifest_entries.judge_entries",
     "controller.completion.advertise_writes": "controller.manifest_entries._Entries.apply",

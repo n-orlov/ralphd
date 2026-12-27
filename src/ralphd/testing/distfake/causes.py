@@ -235,7 +235,14 @@ def _report_stops(catalogue: Catalogue, kind: str, body: Any) -> set[Cause]:
 # ---- a hello (P.7) ----------------------------------------------------------------------------------
 
 
+def _notice(hello: Mapping[str, Any]) -> bool:
+    """Whether it is the notice sent in place of a `hello` over the limit, which has its header alone."""
+    return hello["scan"] == frames.MANIFEST_TOO_LARGE
+
+
 def hello_verified(hello: Mapping[str, Any]) -> bool:
+    if _notice(hello):
+        return True  # no manifest, so no digest of one
     covered = {name: value for name, value in hello.items() if name not in ("type", "digest")}
     return hello["digest"] == hashlib.sha256(_canonical(covered)).hexdigest()
 
@@ -245,7 +252,7 @@ def hello_passes(catalogue: Catalogue, hello: Mapping[str, Any]) -> bool:
     installation = catalogue.nodes.get(hello["name"])
     if installation is None or hello["identity"] != installation:
         return False
-    if hello["catalogue"] is None and hello["entries"]:
+    if hello["catalogue"] is None and hello.get("entries"):
         return False
     if hello["attempt"] <= catalogue.attempts.get(installation, 0):
         return False
@@ -265,12 +272,12 @@ def _header_stops(catalogue: Catalogue, hello: Mapping[str, Any]) -> set[Cause]:
         found.add((None, "catalogue_mismatch"))
     if hello["generation"] is not None and hello["generation"] > catalogue.generation:
         found.add((None, "gen_ahead"))
-    for mark in hello["watermarks"]:
+    for mark in hello.get("watermarks", ()):
         if mark["position"] > _position(catalogue, mark["run"], mark["epoch"]):
             found.add((None, "watermark_ahead"))
         elif ours and 0 < _highest(catalogue, mark["run"]) < mark["epoch"]:
             found.add((None, "unknown_assignment"))
-    for logged in hello["evidence"]:
+    for logged in hello.get("evidence", ()):
         if logged["kind"] in STOP_KINDS:
             found.add((None, logged["kind"]))
         elif logged["kind"] == "binding_refusal":
@@ -528,7 +535,7 @@ def predict_hello(catalogue: Catalogue, hello: Mapping[str, Any], died: Collecti
     if not _reads(hello) or not hello_passes(catalogue, hello) or not hello_verified(hello):
         return Prediction()
     stops = _header_stops(catalogue, hello)
-    failed = hello["scan"] != "ok"
+    failed = hello["scan"] != "ok"  # a notice too, which has no entry to read
     if not failed:
         stops |= _entry_stops(catalogue, hello)
     if stops:

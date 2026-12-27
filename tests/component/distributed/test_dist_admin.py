@@ -539,6 +539,7 @@ def test_nodes_shows_identity_link_eligibility_and_the_last_64_disconnects(serve
     assert a["disconnects"][-1] == {"link": 70, "cause": causes[70 % 4], "at": "t70"}
     assert b == {
         "node": "node-b", "identity": "inst-b", "revoked": False, "eligible": False, "link": None, "disconnects": [],
+        "manifest_bytes": None, "manifest_limit": 1024 * 1024, "manifest_warning": False, "refused": None,
     }
     # an unregistered name is known by its history alone
     assert (x["node"], x["identity"], [d["link"] for d in x["disconnects"]]) == ("node-x", None, [71])

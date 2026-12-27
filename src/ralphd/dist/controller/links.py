@@ -269,10 +269,17 @@ async def _serve(
     if message is None:
         return
     admission, link = accept_hello(controller, ledger, message, connection)
-    if admission.outcome in ("unreadable", "refused", "dropped"):
+    too_large = (admission.outcome, admission.reason) == ("withdrawn", manifest_transition.MANIFEST_TOO_LARGE)
+    if too_large or admission.outcome in ("unreadable", "refused", "dropped"):
         name = None if admission.manifest is None else admission.manifest["name"]
         opening.count(controller, ledger, connection, admission.reason or admission.outcome, name)
-    if admission.outcome in ("refused", "dropped"):
+    if too_large:  # the worker is told why, and dials no more
+        print(
+            f"controller: {admission.manifest['name']} is refused {admission.reason}: its manifest is"
+            f" {admission.manifest['size']} bytes of at most {admission.manifest['limit']}",
+            file=sys.stderr, flush=True,
+        )
+    if too_large or admission.outcome in ("refused", "dropped"):
         watch.cancel()
         reason = admission.reason or admission.outcome
         await transport.refuse(connection, reason, clock=controller.clock, deadline=deadline)
