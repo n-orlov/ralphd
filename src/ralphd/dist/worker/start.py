@@ -78,10 +78,12 @@ from ralphd.dist.protocol.durable import (
     read_record,
 )
 from ralphd.dist.store import schema2
+from ralphd.dist.worker import (
+    history,
+    keys,  # loaded at the start: without the `dist` extra it exits first
+    reading,
+)
 from ralphd.dist.worker import join as joining
-from ralphd.dist.worker import history
-from ralphd.dist.worker import keys  # loaded at the start: without the `dist` extra it exits first
-from ralphd.dist.worker import reading
 from ralphd.dist.worker.commands import Commands
 from ralphd.dist.worker.ingest import Ingestor, read_event
 from ralphd.dist.worker.launch import Launches
