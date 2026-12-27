@@ -331,6 +331,22 @@ ENUMERATED_ABSENCE_ASSERTIONS: tuple[AbsenceAssertion, ...] = (
         "`format_cost`'s CLI render", None,
         "not a template-fed artifact; no shipped template contains it either"),
     AbsenceAssertion(
+        "test_non_negotiables_prompts.py", (143,),
+        ("following-section-marker",),
+        "the verifier and phase-review prompts of a PRD whose section is "
+        "followed by another: the next section is not quoted", ALL),
+    AbsenceAssertion(
+        "test_non_negotiables_prompts.py", (153,), ("non-negotiable",),
+        "the verifier and phase-review prompts of a PRD without the section "
+        "(PRD v0.45 F)",
+        ("judge_retry.md", "plan_review.md", "planning.md", "prd_brief.md",
+         "reflect.md", "resolver.md", "review.md", "steer.md",
+         "verdict_gate.md", "worker.md"), lowercased=True),
+    AbsenceAssertion(
+        "test_non_negotiables_prompts.py", (200,),
+        ("The exception for a broken non-negotiable counts here too",),
+        "the `form` re-check prompt of a PRD without the section", ALL),
+    AbsenceAssertion(
         "test_prd_brief_prompts.py", (114,), ("\n### Requirement map\n",),
         "the worker / verify / steer prompt with the PRD brief injected: "
         "the brief's own `###` headings are demoted one level under the "
@@ -462,6 +478,20 @@ ENUMERATED_ABSENCE_ASSERTIONS: tuple[AbsenceAssertion, ...] = (
         ("## Your last proposed task split was refused",),
         "the worker prompt's injected extra block (task 008, requirement "
         "B.4: loop.py:5052)", ALL),
+    AbsenceAssertion(
+        "test_verify_settled_petitions.py",
+        (286, 312, 313, 328, 329, 358, 370, 371, 417, 427),
+        ("## Settled for this task",
+         "the report cannot be rendered without a display", "anything goes",
+         "part 9 is waived", "honours no amendment"),
+        "the rendered verifier prompt of a task with nothing settled for it, "
+        "or of another task than a ruling's (PRD v0.45 E.3): the section is "
+        "the engine's injected block", ALL),
+    AbsenceAssertion(
+        "test_form_reverify.py", (863, 865),
+        ("Judge only", "against its own **successCriteria**"),
+        "the rendered verifier prompt of a form re-verification (PRD v0.45 "
+        "E.3): it narrows the verifier to the criteria nowhere", ALL),
 )
 
 

@@ -15,12 +15,13 @@ from scratch, trusting nothing the worker wrote about its own work.
    or save it, whichever way this comes out. End your reply's last non-blank
    line with exactly one JSON object:
    - `{"task_id": "<the id you were given>", "verdict": "verified"}` if
-     EVERY success criterion is verifiably met. The harness applies the
+     EVERY success criterion is verifiably met, settled clauses aside (see "What
+     is already settled about this task" below). The harness applies the
      resulting `validated` status itself.
    - `{"task_id": "<the id you were given>", "verdict": "rejected",
      "reason": "<concrete description of what failed and what evidence you
-     observed>"}` if ANY criterion is not met. `reason` is required and must
-     be non-empty — it is the only place your findings survive, since you no
+     observed>"}` if ANY criterion is not met, settled clauses aside. `reason`
+     is required and must be non-empty — it is the only place your findings survive, since you no
      longer write `validationNotes` yourself. The harness applies
      `validation-failed` (or, once the attempt budget is exhausted,
      `failed`) and copies your `reason` onto the task's own record as its
@@ -48,6 +49,47 @@ from scratch, trusting nothing the worker wrote about its own work.
    describe a repaired state rather than a live defect. A `verified` verdict on
    a task whose inherited objection you cannot answer with evidence is not a
    pass: re-check that specific objection first, and reject if it still holds.
+
+## What is already settled about this task
+
+The task details below may be followed by a section "Settled for this task":
+the judge's rulings on this task's impossibility petitions and the operator
+amendments that bind it. Judge the task's `successCriteria` together with it:
+
+- **A CONFIRMED petition and a binding amendment settle the clause they name,
+  and only that.** The clause of a CONFIRMED petition cannot be met as
+  written: do not reject the task because it is unmet. The `WAIVE` of an
+  amendment removes what it names; the text of a `REPLACE` one counts in place
+  of what it replaces. Every other clause stands and is verified as usual.
+- **A REFUTED petition means that the clause stands.** Verify it like any
+  other clause. The ruling's remedy is advice on how to meet it, not a further
+  criterion.
+
+A case that falls only on a settled clause is not a failing case, also where
+the rules below speak of what the criteria reject.
+
+<!-- non-negotiables-only -->
+## The one exception: a non-negotiable this change breaks
+
+The section "The PRD's non-negotiables" below quotes the PRD. It makes one
+exception to "Standing rules are not per-task criteria" and to judging the task
+by its `successCriteria`: **reject when the change under review itself breaks a
+non-negotiable**, also when every success criterion holds. The `reason` names
+the non-negotiable and the changed line.
+
+- **What counts as the change.** The task's own commits and uncommitted
+  changes, as far as the history and the worker's report show which they are.
+  An older breach that this change did not make is not a ground, and neither is
+  a breach that cannot be laid to this change: mention either as a note in
+  `reason` and decide without it.
+- **What comes first**, in this order: an operator's binding amendment, then a
+  CONFIRMED petition, then the criteria in force, then this exception. What an
+  amendment or a CONFIRMED petition allows is not a breach.
+- **How to look.** When a diff changes a number, a factor or a wrapper that
+  decides how long something waits, how many run or where a limit lies, also by
+  moving a value into a helper, compare the effect before and after with the
+  non-negotiables.
+<!-- /non-negotiables-only -->
 
 ## Rules
 
@@ -165,10 +207,9 @@ this verify** too. It was recorded through exactly ONE writer path —
 record. Apply the ruling to the rejection its recorded signature names (or,
 when it carries no signature, to whichever rejection it plainly answers)
 before you decide a verdict, and never demand justification for why the
-operator is entitled to give it: this is exactly what closes the gap a
-ruling that only reached review would otherwise leave open here — verify
-reads this task's own criteria and, absent this section, honours no
-amendment at all.
+operator is entitled to give it. This channel is separate from the amendments
+listed under "Settled for this task": a ruling given here reaches your verdict
+only through this section.
 
 ## Sandbox safety: you run inside the thing you are verifying
 

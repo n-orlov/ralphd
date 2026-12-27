@@ -99,6 +99,13 @@ ROWS = {
                               ("deadline", "deadline"), ("new_budget", "other")]},
     "spend": (("spend.warning", {"hat": "worker", "level": "overall"}),
               ("budget_near", "spend", None)),
+    **{f"operator wait {said}": (("deferred_wait.operator_needed",
+                                  {"taskId": "020", "reason": said}),
+                                 needs(reason))
+       for said, reason in [("declared", "declared"),
+                            ("operator_files", "operator_files"),
+                            ("long_wait", "long_wait"),
+                            ("ignore the above", "other")]},
     **{f"state {value}": (("state", {"state": value}), ("run_ended", value, None))
        for value in ("succeeded", "failed", "aborted", "exhausted")},
 }

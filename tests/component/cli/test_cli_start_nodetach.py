@@ -17,6 +17,8 @@ from pathlib import Path
 
 import pytest
 from tests.component.cli.test_cli_docker import Ctl  # reuse the recording-stub-docker harness
+from tests.docker_boundary import InProcessCtl, fake_docker_installed
+from tests.endpoint_seed import seed_endpoint
 
 from tests.event_wait import wait_for_event
 from tests.held_port import held_port, kernel_range
@@ -262,8 +264,8 @@ def _follow_late(monkeypatch, tmp_path, liveness: str):
     from ralphd.cli import main as cli
 
     port, start_api, started = _events_server()
-    monkeypatch.setattr(cli, "host_meta", lambda run_id: {
-        "apiUrl": f"http://127.0.0.1:{port}", "container": "c" * 64})
+    monkeypatch.setenv("RALPHD_REGISTRY", str(tmp_path))
+    seed_endpoint(tmp_path, "late-bind", port, container="c" * 64)
     monkeypatch.setattr(cli, "control_creds_dir", lambda run_id: tmp_path)
     monkeypatch.setattr(cli, "_terminal_event_ends_stream", lambda run_id, ev: True)
     slept = []
@@ -309,7 +311,7 @@ def test_no_detach_follower_still_falls_through_when_the_container_is_gone(
 _ATTEMPT_BUDGET = 30
 
 
-def _follow_never_bound(monkeypatch, tmp_path, liveness_answers, *, container="c" * 64):
+def _follow_never_bound(monkeypatch, tmp_path, liveness_answers, *, prefix_known=True):
     """Drive the non-fatal follower against an API that never binds. Each
     liveness question gets the next of `liveness_answers` (the last repeats).
     Returns (sleeps, liveness questions asked, whether it raised SystemExit)."""
@@ -321,10 +323,11 @@ def _follow_never_bound(monkeypatch, tmp_path, liveness_answers, *, container="c
     with socket.socket() as s:  # a port nothing ever listens on
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
-    meta = {"apiUrl": f"http://127.0.0.1:{port}"}
-    if container:
-        meta["container"] = container
-    monkeypatch.setattr(cli, "host_meta", lambda run_id: meta)
+    monkeypatch.setenv("RALPHD_REGISTRY", str(tmp_path))
+    seed_endpoint(tmp_path, "never-bound", port, container="c" * 64)
+    if not prefix_known:  # then the run's container cannot be named
+        (tmp_path / "configs" / "never-bound" / "namespace.json").write_text(
+            json.dumps({"labelPrefix": "", "containerId": "c" * 64}))
     monkeypatch.setattr(cli, "control_creds_dir", lambda run_id: tmp_path)
     slept = []
     monkeypatch.setattr(cli.time, "sleep", slept.append)
@@ -377,10 +380,10 @@ def test_no_detach_follower_falls_through_when_the_container_is_not_known_to_run
     assert len(slept) == _SHORT_TRIES - 1, slept
 
 
-def test_no_detach_follower_with_no_recorded_container_keeps_only_the_short_window(
+def test_no_detach_follower_with_an_unknown_label_prefix_keeps_only_the_short_window(
         monkeypatch, tmp_path, capsys):
     slept, asked, exited = _follow_never_bound(monkeypatch, tmp_path, ["running"],
-                                               container=None)
+                                               prefix_known=False)
     assert not exited
     assert asked == [], asked  # nothing to ask about
     assert len(slept) == _SHORT_TRIES - 1, slept
@@ -633,3 +636,32 @@ def test_no_detach_exits_nonzero_naming_the_run_dir_when_status_json_is_undecoda
     assert res.returncode not in (0, None), (res.returncode, res.stdout, res.stderr)
     assert str(run_dir) in res.stderr, res.stderr
     assert "Traceback" not in res.stderr, res.stderr
+
+
+# -- no endpoint record, no following (PRD A.1) -------------------------------
+
+def test_no_detach_after_a_failed_endpoint_write_cannot_follow_the_run(
+        tmp_path, monkeypatch, capsys):
+    """The run is left running and no verdict is reported: the one on disk may be
+    an earlier launch's."""
+    from ralphd.cli import main as cli
+
+    run_id = "nodetach-no-endpoint"
+
+    def refuse(cdir, run, container, bind, port):
+        (tmp_path / "registry" / "runs" / run / "status.json").write_text(
+            json.dumps({"state": "succeeded", "verdict": "verified"}))
+        raise OSError("no space left")
+
+    monkeypatch.setattr(cli, "write_endpoint", refuse)
+    monkeypatch.setattr(cli, "_follow_to_the_end", lambda *a: pytest.fail("followed"))
+    monkeypatch.setattr(cli, "api", lambda *a, **kw: pytest.fail("asked the API"))
+    with fake_docker_installed(monkeypatch, tmp_path) as fake:
+        runner = InProcessCtl(tmp_path, capsys, fake)
+        runner.keep_containers = True
+        res = runner.start(run_id, "--no-detach")
+
+        assert res.returncode == 1, (res.returncode, res.stdout, res.stderr)
+        assert "cannot follow the run" in res.stderr and "left running" in res.stderr
+        assert fake.named(f"ralphd-{run_id}").state == "running"
+        assert runner.of("rm") == [] and runner.of("stop") == []

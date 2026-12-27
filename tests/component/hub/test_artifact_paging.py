@@ -239,7 +239,7 @@ def test_the_text_view_never_reads_past_the_cap(tmp_path, monkeypatch):
     # file, is at most ARTIFACT_PREVIEW_MAX_BYTES -- the sniff included.
     registry = _seed(tmp_path, {"big.txt": b"z" * (3 * MIB)})
     seen: list[int] = []
-    real = Path.open
+    real = state.open_in_run_dir
 
     class Spy:
         def __init__(self, fh):
@@ -251,6 +251,9 @@ def test_the_text_view_never_reads_past_the_cap(tmp_path, monkeypatch):
             seen.append(len(data))
             return data
 
+        def fileno(self):  # the size of the opened file
+            return self._fh.fileno()
+
         def __getattr__(self, name):
             raise AssertionError(f"unexpected file call {name}")
 
@@ -260,8 +263,8 @@ def test_the_text_view_never_reads_past_the_cap(tmp_path, monkeypatch):
         def __exit__(self, *a):
             self._fh.close()
 
-    monkeypatch.setattr(Path, "open",
-                        lambda self, *a, **k: Spy(real(self, *a, **k)))
+    monkeypatch.setattr(state, "open_in_run_dir",
+                        lambda *a, **k: Spy(real(*a, **k)))
     view = artifact_view(registry, RUN, "big.txt")
     assert ARTIFACT_PREVIEW_MAX_BYTES == MIB
     assert sum(seen) == MIB, seen

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import socket
 import struct
 import subprocess
@@ -33,12 +34,30 @@ def reachable(address: str, port: int) -> bool:
         return False
 
 
-@pytest.mark.parametrize("flags, listens, refuses", [
-    ([], LOOPBACK, OTHER),
-    (["--route-listen", OTHER], OTHER, LOOPBACK),
+def listening_on(pid: int, port: int) -> set[str]:
+    """The IPv4 addresses on which process `pid` itself listens at `port`. Another process may hold
+    the same port number on another loopback address, so a connection there proves nothing."""
+    held = set()
+    for entry in Path(f"/proc/{pid}/fd").iterdir():
+        try:
+            held.add(os.readlink(entry))
+        except FileNotFoundError:
+            pass  # closed meanwhile
+    found = set()
+    for line in Path("/proc/net/tcp").read_text().splitlines()[1:]:
+        fields = line.split()
+        address, at = fields[1].split(":")
+        if fields[3] == "0A" and int(at, 16) == port and f"socket:[{fields[9]}]" in held:
+            found.add(socket.inet_ntoa(struct.pack("=I", int(address, 16))))
+    return found
+
+
+@pytest.mark.parametrize("flags, listens", [
+    ([], LOOPBACK),
+    (["--route-listen", OTHER], OTHER),
 ], ids=["default", "route-listen"])
 def test_serve_listens_for_routes_on_the_address_and_for_control_on_loopback(
-        tmp_path, flags, listens, refuses):
+        tmp_path, flags, listens):
     ready = tmp_path / "ready.json"
     child = subprocess.Popen([sys.executable, "-m", faultproxy.__name__, "serve",
                               "--control-port", "0", "--ready-file", str(ready), *flags])
@@ -51,8 +70,8 @@ def test_serve_listens_for_routes_on_the_address_and_for_control_on_loopback(
         control = wait_for_event(control_port, what="the proxy's ready file")
         answer = faultproxy.ctl(control, "route", "r", f"{LOOPBACK}:9", timeout=scaled(10))
         route = int(answer.removeprefix("ok "))
-        assert reachable(listens, route) and not reachable(refuses, route)
-        assert reachable(LOOPBACK, control) and not reachable(OTHER, control)
+        assert reachable(listens, route) and listening_on(child.pid, route) == {listens}
+        assert reachable(LOOPBACK, control) and listening_on(child.pid, control) == {LOOPBACK}
     finally:
         child.kill()
         child.wait()

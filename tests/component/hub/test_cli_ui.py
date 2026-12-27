@@ -27,8 +27,11 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import pytest
+
 from tests.conftest import call_ralphctl_in_process
 from tests.covers import covers
+from tests.endpoint_seed import refusing_port, seed_endpoint
 from tests.event_wait import scaled
 from tests.hub_process import UiServer, ui  # noqa: F401  (re-exported for the modules that import them from here)
 
@@ -216,6 +219,7 @@ def _write_run_with_api(registry: Path, run_id: str, engine: StubEngineApi,
     (run_dir / "host.json").write_text(json.dumps(
         {"runId": run_id, "port": engine.port,
          "apiUrl": f"http://127.0.0.1:{engine.port}"}))
+    seed_endpoint(registry, run_id, engine.port)
     if token or control_token:
         # Task 003 (requirement A, #201): current layout keeps both
         # tokens host-only, under `<registry>/control/<run-id>/`, never a
@@ -228,6 +232,12 @@ def _write_run_with_api(registry: Path, run_id: str, engine: StubEngineApi,
         if control_token:
             (ccdir / ".control-token").write_text(control_token)
     return run_dir
+
+
+@pytest.fixture
+def refused_port():
+    with refusing_port() as port:
+        yield port
 
 
 @covers("SPEC §11")
@@ -271,7 +281,7 @@ def test_run_detail_and_unknown_run_404(tmp_path, hub_ui):
     assert "not found" in body["error"]
 
 
-def test_dead_nonterminal_run_is_flagged_container_gone_in_list_and_detail(tmp_path, hub_ui):
+def test_dead_nonterminal_run_is_flagged_container_gone_in_list_and_detail(tmp_path, hub_ui, refused_port):
     """Task 024 (#8): a run whose status.json still records `running` while
     its API no longer answers died without recording a terminal state. The
     hub payload has to say so (`containerGone`), otherwise the UI can only
@@ -280,6 +290,8 @@ def test_dead_nonterminal_run_is_flagged_container_gone_in_list_and_detail(tmp_p
     registry = tmp_path / "registry"
     _write_dead_run(registry, "run-zombie", state="running", verdict=None)
     _write_dead_run(registry, "run-starting-zombie", state="starting", verdict=None)
+    for zombie in ("run-zombie", "run-starting-zombie"):
+        seed_endpoint(registry, zombie, refused_port)
     # terminal runs are unreachable BY DESIGN -- never flagged
     _write_dead_run(registry, "run-done", state="succeeded", verdict="verified")
     _write_dead_run(registry, "run-failed", state="failed", verdict="unverified")

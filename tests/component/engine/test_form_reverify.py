@@ -851,6 +851,23 @@ def test_the_built_verify_prompt_carries_the_remedy_and_says_it_is_no_criterion(
     assert ordinary.count("Form remedy recorded by review") == 0
 
 
+def test_the_form_reverify_prompt_does_not_narrow_the_verifier_to_the_criteria(
+        tmp_path):
+    sup = _supervisor(tmp_path)
+    task = _tasks(sup)[HELD]
+    prompt = " ".join(sup.build_prompt(
+        "verify", extra=sup._verify_task_extra(
+            task, form_remedy=petitions.pending_form_reverify(task)),
+        prompt_name="task-verify").split())
+
+    assert "Judge only" not in prompt
+    section = prompt.split("## Form remedy recorded by review", 1)[1]
+    assert "against its own **successCriteria**" not in section
+    assert "The remedy is advice and NOT a criterion" in section
+    assert "with what is settled about this task" in section
+    assert "settle the clause they name, and only that" in prompt
+
+
 def test_the_form_reverify_prompt_is_what_the_dispatched_verify_sees(tmp_path):
     sup = _supervisor(tmp_path)
     verify = _verifier([_pass()])

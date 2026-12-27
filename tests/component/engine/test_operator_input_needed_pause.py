@@ -22,6 +22,7 @@ from pathlib import Path
 import pytest
 
 from ralphd.engine import findings, transitions
+from ralphd.engine import loop as loop_mod
 from ralphd.engine.config import JobConfig
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import PAUSED_STATE, RunDir, read_events
@@ -387,23 +388,38 @@ def test_effective_config_surfaces_the_flag():
 # ===========================================================================
 
 
+class _HeldClock:
+    """`time` as the loop module sees it, with the monotonic clock held still."""
+
+    def __init__(self, now: float) -> None:
+        self._now = now
+
+    def monotonic(self) -> float:
+        return self._now
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
 @pytest.mark.asyncio
 async def test_the_pause_holds_past_timeouts_and_credits_the_wall_clock_on_resume(
-        tmp_path):
+        tmp_path, monkeypatch):
     root = tmp_path / "run"
     sup = _supervisor(root, max_approaches=2, operator_input_needed_pause=True,
                       iteration_timeout_s=0.01, job_timeout_s=0.02)
     sup._approach = 1
     findings.write_findings_json(sup.run.findings_json_file, _MIXED_FINDINGS)
     _reject(sup)
-    # Give the review step itself time to reach the park: on a slow or busy
-    # runner the setup above, or `_step_review`'s own rejection pass, can
-    # outlast a 20 ms deadline, and `_step_review` would exit `tail`. The
-    # 20 ms job deadline is re-armed once the run is parked, which is what
-    # the rest of this test holds the pause past.
-    sup.deadline = time.monotonic() + 5.0
-
-    outcome = await sup._step_review()
+    # The loop's clock stands still until the run is parked: on a busy runner
+    # the setup above, or `_step_review`'s own rejection pass, can outlast any
+    # real deadline, and `_step_review` would exit `tail`. The 20 ms job
+    # deadline is re-armed on the real clock once the run is parked, which is
+    # what the rest of this test holds the pause past.
+    now = time.monotonic()
+    sup.deadline = now + 0.02
+    with monkeypatch.context() as held:
+        held.setattr(loop_mod, "time", _HeldClock(now))
+        outcome = await sup._step_review()
     assert outcome == ("advance", "paused", "operator_input_needed")
     sup.deadline = time.monotonic() + 0.02
 

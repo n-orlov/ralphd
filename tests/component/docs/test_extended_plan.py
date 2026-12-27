@@ -449,14 +449,17 @@ def test_a_gate_module_split_across_two_gate_shards_is_still_a_gate_module(plan,
     def nodes_of(candidate):
         return sorted(n for n in membership if n.split("::", 1)[0] == candidate)
 
-    module = next(m for m in gate_shards[0]["modules"] if len(nodes_of(m)) >= 2)
-    gate_shards[0]["modules"].remove(module)
+    # A shard of the checked-in plan may hold single nodes and no whole module.
+    here, module = next((s, m) for s in gate_shards for m in s["modules"] if len(nodes_of(m)) >= 2)
+    other = next(s for s in gate_shards if s is not here)
+    others_own = other.get("nodes", [])
+    here["modules"].remove(module)
     nodes = nodes_of(module)
-    gate_shards[0]["nodes"] = nodes[::2]
-    gate_shards[1].setdefault("nodes", []).extend(nodes[1::2])
+    here["nodes"] = [*here.get("nodes", []), *nodes[::2]]
+    other["nodes"] = [*others_own, *nodes[1::2]]
     assert ep.plan_problems(plan, membership, split) == []
     # The same plan read as 0.42 reads it (nodes ignored) would call the module a gate module no
     # gate shard holds: the guard names the node when a split node is dropped from the gate plan.
-    gate_shards[1]["nodes"] = []
+    other["nodes"] = others_own
     problems = ep.plan_problems(plan, membership, split)
     assert any("a gate node whose module is in no gate shard" in p for p in problems), problems[:3]

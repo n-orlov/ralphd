@@ -861,11 +861,31 @@ def _call_name(node: ast.Call) -> str:
     return node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
 
 
+def _nodes(root: ast.AST) -> list[ast.AST]:
+    """The nodes of `ast.walk(root)`, in its order, as a list kept on `root` (the trees read here
+    are never changed). `ast.walk` resumes a generator or two for every node, one definition is
+    walked for each test that reaches it, and branch coverage's tracer is called at each resume:
+    over every test module that took the exclude-list guard past a CI shard's per-test bound."""
+    nodes = vars(root).get("walked")
+    if nodes is None:
+        nodes = vars(root)["walked"] = [root]
+        for node in nodes:  # the list grows while it is read: breadth first
+            for name in node._fields:
+                value = getattr(node, name, None)
+                if isinstance(value, ast.AST):
+                    nodes.append(value)
+                elif isinstance(value, list):
+                    for item in value:
+                        if isinstance(item, ast.AST):
+                            nodes.append(item)
+    return nodes
+
+
 def _bindings(fn: ast.AST) -> dict[str, list[ast.AST]]:
     """Local name -> the values a function (its nested functions included) binds it to; a loop or
     comprehension variable is bound to what it iterates over."""
     binds: dict[str, list[ast.AST]] = {}
-    for sub in ast.walk(fn):
+    for sub in _nodes(fn):
         pairs = []
         if isinstance(sub, ast.Assign):
             pairs = [(t, sub.value) for t in sub.targets]
@@ -902,7 +922,7 @@ def _parametrized(fn: ast.AST, name: str) -> ast.AST | None:
 def _returns(fn: ast.AST) -> list[ast.AST]:
     if isinstance(fn, ast.Lambda):
         return [fn.body]
-    return [sub.value for sub in ast.walk(fn)
+    return [sub.value for sub in _nodes(fn)
             if isinstance(sub, (ast.Return, ast.Yield)) and sub.value is not None]
 
 
@@ -1067,7 +1087,7 @@ class _Module:
         found: set[str] = set()
         if depth > 4:
             return found
-        for sub in ast.walk(fn):
+        for sub in _nodes(fn):
             if not isinstance(sub, ast.Call):
                 continue
             name = _call_name(sub)
@@ -1114,12 +1134,12 @@ def module_tests(source: str) -> dict[str, bool]:
         elif isinstance(node, (ast.Assign, ast.AnnAssign)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             for target in targets:
-                for name in ast.walk(target):
+                for name in _nodes(target):
                     if isinstance(name, ast.Name):
                         defs.setdefault(name.id, node)
     imported: set[str] = set()
     product: set[str] = set()
-    for node in ast.walk(tree):
+    for node in _nodes(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 imported.add((alias.asname or alias.name).split(".")[0])
@@ -1140,7 +1160,7 @@ def module_tests(source: str) -> dict[str, bool]:
     self_attrs: dict[str, set[str]] = {}
     for key, node in defs.items():
         names_in[key], self_attrs[key], named_py[key] = set(), set(), False
-        for sub in ast.walk(node):
+        for sub in _nodes(node):
             if (isinstance(sub, ast.Constant) and isinstance(sub.value, str)
                     and sub.value.endswith(".py") and "\n" not in sub.value):
                 named_py[key] = True

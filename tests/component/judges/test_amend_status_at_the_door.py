@@ -29,6 +29,7 @@ from ralphd.engine import loop as loop_mod
 from ralphd.engine.state import (AMENDMENT_REFUSED_EVENT, atomic_write_json,
                                  outstanding_refused_rulings, write_amendment)
 from tests.conftest import make_supervisor
+from tests.endpoint_seed import seed_endpoint
 from tests.event_wait import scaled
 
 RUN = "tst-door"
@@ -177,6 +178,7 @@ class _RealEngine:
         (rdir / "host.json").write_text(json.dumps(
             {"runId": RUN, "port": self.port,
              "apiUrl": f"http://127.0.0.1:{self.port}"}))
+        seed_endpoint(rdir.parents[1], RUN, self.port)
 
     def stop(self):
         self.server.should_exit = True
@@ -286,6 +288,7 @@ def test_a_denied_record_with_a_dead_engine_api_records_nothing(ctl):
     engine.close()  # the recorded apiUrl now refuses connections
     (ctl.registry / "runs" / RUN / "host.json").write_text(json.dumps(
         {"runId": RUN, "apiUrl": f"http://127.0.0.1:{engine.port}"}))
+    seed_endpoint(ctl.registry, RUN, engine.port)
     undo = _deny_record(cdir, "denied")
     try:
         res = ctl.run("amend", RUN, "001", "--status", "skipped", "moot")
@@ -303,6 +306,7 @@ def test_a_denied_record_with_an_engine_lacking_the_route_records_nothing(ctl):
         _write_run_with_api(ctl.registry, "tmp-unused", engine, state="running")
         (ctl.registry / "runs" / RUN / "host.json").write_text(json.dumps(
             {"runId": RUN, "apiUrl": f"http://127.0.0.1:{engine.port}"}))
+        seed_endpoint(ctl.registry, RUN, engine.port)
         undo = _deny_record(cdir, "denied")
         try:
             res = ctl.run("amend", RUN, "001", "--status", "skipped", "moot")
@@ -430,6 +434,7 @@ def test_an_engine_answer_not_marked_authoritative_records_nothing(ctl, body):
     try:
         (rdir / "host.json").write_text(json.dumps(
             {"runId": RUN, "apiUrl": f"http://127.0.0.1:{srv.server_port}"}))
+        seed_endpoint(ctl.registry, RUN, srv.server_port)
         undo = _deny_record(cdir, "denied")
         try:
             res = ctl.run("amend", RUN, "001", "--status", "skipped", "moot")

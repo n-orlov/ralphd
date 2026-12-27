@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import copy
 import dataclasses
 import hashlib
 import itertools
@@ -1945,7 +1946,9 @@ class LoopSupervisor:
                           reason=reason, by="operator")
             self.run.emit("task.deferral_released", taskId=tid,
                           releasedBy="operator")
-        return [str(r[0]) for r in released]
+        ids = [str(r[0]) for r in released]
+        self._forget_operator_waits(lambda tid: tid in ids)
+        return ids
 
     def _clear_deferral_record(self, task: dict, *,
                                drop_behind_edges: bool) -> None:
@@ -1956,7 +1959,8 @@ class LoopSupervisor:
         it no longer waits for."""
         for f in ("deferredUntil", "deferredReason",
                   self.DEFERRED_CONDITION_FIELD, self.DEFERRED_BEHIND_FIELD,
-                  self.DEFERRED_BEHIND_SATISFIED_FIELD):
+                  self.DEFERRED_BEHIND_SATISFIED_FIELD,
+                  self.DEFERRED_NEEDS_OPERATOR_FIELD):
             task.pop(f, None)
         added = task.pop(self.DEFERRED_BEHIND_ADDED_FIELD, None)
         if drop_behind_edges and added:
@@ -2728,8 +2732,12 @@ class LoopSupervisor:
         # only block (review.md's REFUTED-remedy shape rule) survives only
         # into a prompt built for a petition adjudication -- one whose
         # `extra` carries `petitions.REMEDY_SHAPE_RULE`.
-        parts = [petitions.render_adjudication_only_blocks(
-            self.prompt_text(prompt_name or phase), extra)]
+        # PRD v0.45 F: a template's non-negotiables block (task-verify.md's
+        # exception) survives only when the PRD has that section.
+        parts = [findings.render_non_negotiables_blocks(
+            petitions.render_adjudication_only_blocks(
+                self.prompt_text(prompt_name or phase), extra),
+            self._contract_text())]
         # v0.40.2: the PRD brief, for the worker, task-verify and steer hats
         # only, just before the job context that names the full PRD's path.
         # Read from the cache `_ensure_prd_brief` filled before the dispatch;
@@ -4400,6 +4408,11 @@ class LoopSupervisor:
         # ends the whole run, stays recorded in _abort_reason).
         self._operator_interrupted = False
         self.iterations_used = n
+        # v0.45 D.2: a task's iteration clears what was raised for the others,
+        # and any iteration ends the idle time `long_wait` counts.
+        self._forget_operator_waits(
+            lambda tid: task_id is not None and tid != str(task_id),
+            iteration=True)
         # Task 019 (#44): NOT `iteration_dir(n)` -- a resumed engine reuses the
         # number of a slot whose engine was killed mid-iteration, so anything
         # that attempt left there is archived to `attempts/NN/` before this one
@@ -8719,6 +8732,7 @@ class LoopSupervisor:
         current["status"] = "pending"
         current["deferredUntil"] = until
         current["deferredReason"] = reason
+        self._record_needs_operator(current, payload)
         current.pop(self.DEFERRAL_TIMED_OUT_FIELD, None)
         self.run.write_tasks(tasks_data)
         self._emit_task_status(assigned_task_id, old_status, "pending",
@@ -8815,6 +8829,7 @@ class LoopSupervisor:
         current["deferredUntil"] = release_at
         current["deferredReason"] = reason
         current[self.DEFERRED_CONDITION_FIELD] = condition
+        self._record_needs_operator(current, payload)
         current.pop(self.DEFERRAL_TIMED_OUT_FIELD, None)
         self.run.write_tasks(tasks_data)
         self._emit_task_status(assigned_task_id, old_status, "pending",
@@ -8826,6 +8841,24 @@ class LoopSupervisor:
                      f"condition (until {release_at}): {reason} (E.1, "
                      "#329); moved behind every runnable task"))
         return []
+
+    # v0.45 D.1: set on the task while it is deferred when the report said
+    # `needsOperator: true`.
+    DEFERRED_NEEDS_OPERATOR_FIELD = "deferredNeedsOperator"
+    # v0.45 D.2: the optional `status.json` key holding what has been raised,
+    # `{"waits": [{taskId, reason, since, condition, inputs, waiting}],
+    # "idle": {since, taskId?}}`: one `waits` entry per task and condition, and
+    # in `idle` the start of the present idle time, with the task once
+    # `long_wait` has been raised for it.
+    OPERATOR_NEEDED_STATUS_KEY = "operatorNeeded"
+    # v0.45 D.1: how long the run is idle in a wait before `long_wait`.
+    LONG_WAIT_S = 6 * 3600
+
+    def _record_needs_operator(self, task: dict, payload: dict) -> None:
+        if payload.get("needsOperator") is True:
+            task[self.DEFERRED_NEEDS_OPERATOR_FIELD] = True
+        else:
+            task.pop(self.DEFERRED_NEEDS_OPERATOR_FIELD, None)
 
     # #335: the per-task deferral-behind-tasks record. `deferredBehind` is the
     # list of ids the task currently waits behind (present only while the
@@ -8953,6 +8986,7 @@ class LoopSupervisor:
         current[self.DEFERRED_BEHIND_ADDED_FIELD] = added
         current[self.DEFERRAL_ROUNDS_FIELD] = rounds
         current["deferredReason"] = reason
+        self._record_needs_operator(current, payload)
         current.pop(self.DEFERRAL_TIMED_OUT_FIELD, None)
         if condition_built is not None:
             release, condition = condition_built
@@ -9228,7 +9262,12 @@ class LoopSupervisor:
         `stop` is set, then the ones running at that moment. A poll started
         while it waited and still running when it returns goes on and
         records itself. So no call is held longer than one poll bound, and
-        no slot or bound waits for it. Returns the ids released."""
+        no slot or bound waits for it. Returns the ids released.
+
+        v0.45 D.1: idle time goes on while an idle run waits here for a
+        poll, so a `long_wait` that falls due meanwhile is raised then. At
+        that very moment the polls get one turn first: one that returns
+        without the clock moving on has released its task by the 6 hours."""
         released: list[str] = []
         owned: dict[asyncio.Future, str] = {}
         if own_in_flight:
@@ -9251,7 +9290,17 @@ class LoopSupervisor:
                 owned.update((f, t) for t, f in self._poll_futures.items())
             return draining and all(f.done() for f in owned)
 
+        long_wait_due = (self._long_wait_due()
+                         if stop is None and not finished() else None)
+        heard = False
         while not finished():
+            now = self._now_epoch()
+            if long_wait_due is not None and self._at_or_before(
+                    long_wait_due, now):
+                if heard or not self._at_or_before(now, long_wait_due):
+                    self._raise_long_wait()
+                    long_wait_due = None  # said, or left to the next wait
+                heard = True
             self._poll_bell.clear()
             waiters: list[asyncio.Future] = [
                 asyncio.ensure_future(self._poll_bell.wait())]
@@ -9260,6 +9309,11 @@ class LoopSupervisor:
             if wake is not None:
                 waiters.append(asyncio.ensure_future(asyncio.sleep(
                     max(0.0, wake - self._now_epoch()))))
+            if (long_wait_due is not None and long_wait_due - now
+                    <= deferral_poll.POLL_BOUND_CAP_S):
+                # Later than that, every poll waited for here is in.
+                waiters.append(asyncio.ensure_future(asyncio.sleep(
+                    max(0.0, long_wait_due - now))))
             if not draining:
                 waiters.append(asyncio.ensure_future(stop.wait()))
             try:
@@ -9411,6 +9465,18 @@ class LoopSupervisor:
         # else runs (the tail, the poll event, the re-read of tasks.json),
         # so time spent recording the poll never counts against it.
         done = max(self._now_epoch(), at)
+        # v0.45 D.1: before this poll may release the last waiting task. No
+        # idle time is on record beside a hat. A return at the 6 hours to
+        # the moment is arbitrated first when another task is deferred
+        # beside this one: what it releases is selectable by then, and with
+        # nothing released the next wait raises `long_wait`.
+        long_wait_due = self._long_wait_due()
+        if (long_wait_due is not None
+                and self._at_or_before(long_wait_due, done)
+                and not (self._at_or_before(done, long_wait_due)
+                         and len(self._waiting_deferred_tasks(
+                             self.run.read_tasks())) > 1)):
+            self._raise_long_wait()
         # Whichever iteration is running now sees this poll's bookkeeping
         # (the poll may have started before that iteration did).
         self._poll_touched.add(tid)
@@ -9598,6 +9664,7 @@ class LoopSupervisor:
         current["status"] = "pending"
         current["deferredUntil"] = until
         current["deferredReason"] = reason
+        current.pop(self.DEFERRED_NEEDS_OPERATOR_FIELD, None)
         self.run.write_tasks(tasks_data)
         self._emit_task_status(task_id, old_status, "pending",
                                deferredUntil=until, deferredReason=reason)
@@ -9646,6 +9713,298 @@ class LoopSupervisor:
                 if isinstance(t, dict)
                 and t.get("status", "pending") == "pending"
                 and t.get("deferredUntil")]
+
+    def _operator_wait_reason(self, task: dict) -> str | None:
+        """D.1: why the wait for deferred `task` needs an operator, or
+        `None`. The first row that holds gives the reason."""
+        if task.get(self.DEFERRED_NEEDS_OPERATOR_FIELD) is True:
+            return "declared"
+        cond = task.get(self.DEFERRED_CONDITION_FIELD)
+        if (isinstance(cond, dict)
+                and deferral_poll.names_operator_files(cond.get("cmd"))):
+            return "operator_files"
+        return None
+
+    def _operator_wait_condition(self, task: dict) -> str:
+        """D.2: a digest of what `task` waits for: the text of `until.cmd`,
+        without one the `untilTasks` list or the time it is deferred to."""
+        cond = task.get(self.DEFERRED_CONDITION_FIELD)
+        behind = task.get(self.DEFERRED_BEHIND_FIELD)
+        if isinstance(cond, dict):
+            waits_for = ["cmd", cond.get("cmd")]
+        elif isinstance(behind, list):
+            waits_for = ["untilTasks", sorted(str(i) for i in behind)]
+        else:
+            waits_for = ["time", task.get("deferredUntil")]
+        return hashlib.sha256(json.dumps(waits_for).encode()).hexdigest()
+
+    def _operator_inputs(self) -> str:
+        """D.2: a digest of the names of every steer, ruling, waiver and
+        amendment on record. A new one changes it, also one that was
+        recorded while no engine ran."""
+        names = []
+        for directory, pattern in (
+                (self.run.steering_dir, state.STEERING_GLOB),
+                (state.rulings_dir(self.run.root), state.RULING_GLOB),
+                (state.waivers_dir(self.run.root), state.WAIVER_GLOB),
+                (state.amendments_dir(CONFIG_DIR), state.AMENDMENT_GLOB)):
+            names.append(sorted(p.name for p in directory.glob(pattern)))
+        return hashlib.sha256(json.dumps(names).encode()).hexdigest()
+
+    def _operator_record(self) -> tuple[list[dict], dict | None]:
+        """D.2: the `waits` entries and the `idle` record kept in
+        `status.json`."""
+        record = self.run.read_status().get(self.OPERATOR_NEEDED_STATUS_KEY)
+        if not isinstance(record, dict):
+            return [], None
+        waits = record.get("waits")
+        idle = record.get("idle")
+        try:
+            self._parse_iso_epoch(idle["since"])
+        except (AttributeError, KeyError, TypeError, ValueError):
+            idle = None
+        return ([e for e in waits if isinstance(e, dict)]
+                if isinstance(waits, list) else []), idle
+
+    def _write_operator_record(self, waits: list[dict],
+                               idle: dict | None) -> None:
+        record: dict = {"waits": waits}
+        if idle:
+            record["idle"] = idle
+        self.run.update_status(**{self.OPERATOR_NEEDED_STATUS_KEY: (
+            record if waits or idle else state.REMOVE_STATUS_KEY)})
+
+    def _forget_operator_waits(self, forget, *,
+                               iteration: bool = False) -> None:
+        """D.2: drop every entry of a task id `forget` accepts, and mark
+        what stays as not waiting. Only an `iteration` ends the idle time.
+        Never changes what the run does."""
+        try:
+            before, idle = self._operator_record()
+            after = [{**entry, "waiting": False} for entry in before
+                     if not forget(str(entry.get("taskId")))]
+            if after != before or (iteration and idle):
+                self._write_operator_record(after,
+                                            None if iteration else idle)
+        except Exception as exc:  # noqa: BLE001 -- a note, never the run
+            log.warning("could not update the operator wait record: %r", exc)
+
+    def _waiting_deferred_tasks(self, tasks_doc: dict) -> list[dict]:
+        """D.1: every pending task with a deferral, also one that only waits
+        behind other tasks."""
+        return [t for t in tasks_doc.get("tasks", [])
+                if isinstance(t, dict)
+                and t.get("status", "pending") == "pending"
+                and (t.get("deferredUntil") or isinstance(
+                    t.get(self.DEFERRED_BEHIND_FIELD), list))]
+
+    # v0.45 D.3: what each reason says in the escalation message.
+    _OPERATOR_WAIT_MEANS = {
+        "declared": "the worker said that the task waits for a person",
+        "operator_files": "the task's condition looks for a steer, a ruling "
+                          "or an amendment",
+        "long_wait": "the run has been idle in this wait for 6 hours, which "
+                     "need not mean that you are needed; this task's wait "
+                     "ends first",
+    }
+
+    def _say_operator_needed(self, task_id, reason: str, since: str) -> bool:
+        """Write the event and its escalation message; `False` when the event
+        could not be written, and a later wait then raises it."""
+        try:
+            self.run.emit("deferred_wait.operator_needed", taskId=task_id,
+                          reason=reason, since=since)
+        except Exception as exc:  # noqa: BLE001 -- the wait goes on
+            log.warning("could not write the operator wait event: %r", exc)
+            return False
+        try:
+            self._escalate_operator_wait(task_id, reason, since)
+        except Exception as exc:  # noqa: BLE001 -- the wait goes on
+            log.warning("could not escalate an operator wait: %r", exc)
+        return True
+
+    def _escalate_operator_wait(self, task_id, reason: str,
+                                since: str) -> None:
+        """D.3: the escalation message of one operator wait event."""
+        run_id = self.cfg.run_id
+        lines = [
+            f"run {run_id}: task {task_id} waits since {since} ({reason})",
+            self._OPERATOR_WAIT_MEANS[reason],
+            "This is not a parked run: `ralphctl answer` has nothing to "
+            "answer.",
+            "What moves the run:",
+            f"  a steer: ralphctl steer {run_id} --file <file>",
+            f"  a ruling: ralphctl rule {run_id} --file <file>",
+            f"  an amendment: ralphctl amend {run_id} {task_id} "
+            "--file <file>",
+            f"  taking the deferral back: ralphctl undefer {run_id} {task_id}",
+        ]
+        self._escalation_message(
+            "\n".join(lines), stage="raised", reason=reason,
+            task_ids=[str(task_id)], send=self._send_beside_the_wait)
+
+    def _send_beside_the_wait(self, text: str) -> None:
+        """Send without holding up the loop: a slow notifier moves no
+        condition check of the wait it reports."""
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            self._notify_input_event(text)
+        else:
+            running.run_in_executor(None, self._notify_input_event, text)
+
+    def _selectable_by(self, tasks_doc: dict, moment: float) -> bool:
+        """D.1: whether the scheduler has a task to hand out once every
+        deferral that ended by `moment` counts as released. The loop writes
+        such a release down only after `long_wait` is decided or the
+        condition checks it waits for are in, so the plan on disk may still
+        show the task as deferred. A release due at `moment` itself counts
+        when another task is deferred beside it; the only deferred task has
+        waited until then, and its own release there does not silence
+        `long_wait`. A task whose own check is running is released by that
+        check's return, never earlier (E.2), so it counts as waiting; when
+        another task is deferred beside it, a check that returns at `moment`
+        is written down before this is asked."""
+        status_by_id = {str(t.get("id")): t.get("status", "pending")
+                        for t in tasks_doc.get("tasks", [])
+                        if isinstance(t, dict)}
+        settled = self._settled_petitioned_ids(tasks_doc)
+        now = self._now_epoch()
+        view = copy.deepcopy(tasks_doc)
+        waiting = self._waiting_deferred_tasks(view)
+        for task in waiting:
+            tid = str(task.get("id"))
+            if tid in self._poll_futures:
+                continue
+            ended = []
+            if task.get("deferredUntil"):
+                ended.append(self._parse_iso_epoch(task["deferredUntil"]))
+            first = self._first_release_trigger(
+                task, status_by_id=status_by_id, settled=settled, now=now,
+                accepted=self._queued_undefer_epoch(tid))
+            if first is not None:
+                ended.append(first[1])
+            if any(self._at_or_before(at, moment) if len(waiting) > 1
+                   else not self._at_or_before(moment, at) for at in ended):
+                self._clear_deferral_record(task, drop_behind_edges=True)
+        return scheduler.select_next_task(
+            self._scheduler_tasks(view), phases=view.get("phases"),
+            settled=settled) is not None
+
+    def _say_long_wait(self, idle: dict) -> dict:
+        """D.1, row `long_wait`: raise it for the task whose wait ends first,
+        unless a deferred task has another reason or a task is selectable.
+        Reads the plan as it is now: a condition check may have released a
+        task since the wait began. Returns `idle`, naming the task once the
+        event is written."""
+        tasks_doc = self.run.read_tasks()
+        deferred = self._waiting_deferred_tasks(tasks_doc)
+        timed = [t for t in deferred if t.get("deferredUntil")]
+        if (not timed or any(self._operator_wait_reason(t) for t in deferred)
+                or self._selectable_by(
+                    tasks_doc, self._parse_iso_epoch(idle["since"])
+                    + self.LONG_WAIT_S)):
+            return idle
+        first = min(timed, key=lambda t: self._parse_iso_epoch(
+            t["deferredUntil"]))
+        since = utc_from_epoch(self._parse_iso_epoch(idle["since"]))
+        if not self._say_operator_needed(first.get("id"), "long_wait", since):
+            return idle
+        return {**idle, "taskId": str(first.get("id"))}
+
+    def _long_wait_due(self) -> float | None:
+        """The moment the present idle time reaches `LONG_WAIT_S`; `None`
+        when the run is not idle or `long_wait` has been raised for it."""
+        try:
+            _, idle = self._operator_record()
+            if idle is None or "taskId" in idle:
+                return None
+            return self._parse_iso_epoch(idle["since"]) + self.LONG_WAIT_S
+        except Exception as exc:  # noqa: BLE001 -- the wait goes on
+            log.warning("could not read the idle time: %r", exc)
+            return None
+
+    def _raise_long_wait(self) -> None:
+        """The idle time reached `LONG_WAIT_S` in the middle of a sleep or
+        while a condition check was running."""
+        try:
+            waits, idle = self._operator_record()
+            if idle is None or "taskId" in idle:
+                return
+            said = self._say_long_wait(idle)
+            if said != idle:
+                self._write_operator_record(waits, said)
+        except Exception as exc:  # noqa: BLE001 -- the wait goes on
+            log.warning("could not note a long wait: %r", exc)
+
+    def _check_due_by(self, moment: float) -> bool:
+        """D.1: whether a condition check is due by `moment` while more than
+        one task is deferred. The deferred wait runs that check right after
+        its sleep, and `long_wait` is decided once the check has had its
+        turn (`_poll_deferral_conditions`), or at the next wait."""
+        try:
+            waiting = self._waiting_deferred_tasks(self.run.read_tasks())
+            return len(waiting) > 1 and any(
+                self._at_or_before(self._condition_next_poll_epoch(
+                    t[self.DEFERRED_CONDITION_FIELD]), moment)
+                for t in waiting
+                if isinstance(t.get(self.DEFERRED_CONDITION_FIELD), dict))
+        except Exception as exc:  # noqa: BLE001 -- the wait goes on
+            log.warning("could not read the checks that are due: %r", exc)
+            return False
+
+    def _note_operator_needed(self, tasks_doc: dict) -> float | None:
+        """D.1/D.2: the loop is about to wait for a deferred task with
+        nothing else selectable. Emit `deferred_wait.operator_needed` once
+        per task and condition for a wait that needs an operator, and once
+        per idle time for a long wait. Returns the moment `long_wait` falls
+        due when this wait may still raise it, else `None`. The wait itself
+        is not touched, also when this fails."""
+        try:
+            deferred = self._waiting_deferred_tasks(tasks_doc)
+            now = self._now_epoch()
+            if any(t.get("deferredUntil")
+                   and self._parse_iso_epoch(t["deferredUntil"]) <= now
+                   for t in deferred):
+                return None  # a release is due: nothing to wait for
+            before, idle_before = self._operator_record()
+            # To the microsecond: six hours are counted from this moment.
+            idle = idle_before or {"since": self._bound_iso(now)}
+            inputs = self._operator_inputs()
+            waits = [{**entry, "waiting": False} for entry in before
+                     if entry.get("inputs") == inputs]
+            said = {(e.get("taskId"), e.get("condition")): e for e in waits}
+            needs_operator = False
+            for task in deferred:
+                tid = str(task.get("id"))
+                reason = self._operator_wait_reason(task)
+                if reason is None:
+                    continue
+                needs_operator = True
+                condition = self._operator_wait_condition(task)
+                entry = said.get((tid, condition))
+                if entry is not None:
+                    entry["waiting"] = True
+                    continue
+                since = utc_from_epoch(now)
+                if not self._say_operator_needed(task.get("id"), reason,
+                                                 since):
+                    continue
+                waits.append({"taskId": tid, "reason": reason,
+                              "since": since, "condition": condition,
+                              "inputs": inputs, "waiting": True})
+            due = None
+            if not needs_operator and "taskId" not in idle:
+                due = self._parse_iso_epoch(idle["since"]) + self.LONG_WAIT_S
+                if self._at_or_before(due, now):
+                    idle = self._say_long_wait(idle)
+                    due = None
+            if waits != before or idle != idle_before:
+                self._write_operator_record(waits, idle)
+            return due
+        except Exception as exc:  # noqa: BLE001 -- the wait goes on
+            log.warning("could not note a wait for the operator: %r", exc)
+            return None
 
     async def _sleep_until_earliest_deferred(self, tasks_doc: dict) -> bool:
         """v0.20 task 022 (PRD requirement C.1, #156), reworked by v0.25
@@ -9710,6 +10069,7 @@ class LoopSupervisor:
         exhaustion exactly as any other "nothing selectable" pass
         already does.
         """
+        long_wait_due = self._note_operator_needed(tasks_doc)
         if self._poll_futures:
             # E.2: a task's poll is still running (started beside the last
             # hat, or while an earlier call waited). Its slot is not a wake
@@ -9754,7 +10114,20 @@ class LoopSupervisor:
             # above must not be lost to the clear: ring the bell again.
             self._deferred_wake.set()
         started = time.time()
-        timer_task = asyncio.ensure_future(asyncio.sleep(wait_s))
+
+        async def _timer() -> None:
+            # v0.45 D.1: a `long_wait` that falls due inside this sleep wakes
+            # the timer alone; the race, its bound and its accounting stay.
+            if long_wait_due is None or not self._at_or_before(
+                    long_wait_due, bound_epoch):
+                await asyncio.sleep(wait_s)
+                return
+            await asyncio.sleep(max(0.0, long_wait_due - self._now_epoch()))
+            if not self._check_due_by(long_wait_due):
+                self._raise_long_wait()
+            await asyncio.sleep(max(0.0, bound_epoch - self._now_epoch()))
+
+        timer_task = asyncio.ensure_future(_timer())
         wake_task = asyncio.ensure_future(self._deferred_wake.wait())
         done, pending = await asyncio.wait(
             {timer_task, wake_task}, return_when=asyncio.FIRST_COMPLETED)
@@ -9842,7 +10215,8 @@ class LoopSupervisor:
                       "(task 022, requirement C.1, #156)"))
         return True
 
-    def _apply_worker_petition_declaration(self, payload: dict) -> list[str]:
+    def _apply_worker_petition_declaration(
+            self, payload: dict, task_id: str | None = None) -> list[str]:
         """Task 005 PART 1 (#114, closes task 004's residual gap -- see
         004's `validationNotes`, operator steer 001): the production write
         path for a worker's OPTIONAL structured impossibility declaration
@@ -9890,7 +10264,7 @@ class LoopSupervisor:
             return []
         return petitions.file_worker_petition(
             self.workspace, petition["obligation"], petition["type"],
-            petition["evidence"], run=self.run)
+            petition["evidence"], run=self.run, task_id=task_id)
 
     def _apply_worker_progress_report(
             self, payload: dict, assigned_task_id: str | None = None,
@@ -14061,13 +14435,7 @@ class LoopSupervisor:
             # every sweep out of selection until the episode ends. The
             # scheduler sees a held task under a status no step selects and
             # no dependency accepts, so the rest of the plan reads as before.
-            gate_held = self._pre_review_gate_held(
-                tasks_before.get("tasks", []))
-            sched_tasks = [
-                ({**t, "status": "held-by-pre-review-gate"}
-                 if isinstance(t, dict) and str(t.get("id")) in gate_held
-                 else t)
-                for t in tasks_before.get("tasks", [])]
+            sched_tasks = self._scheduler_tasks(tasks_before)
             selected = scheduler.select_next_task(
                 sched_tasks,
                 phases=tasks_before.get("phases"),
@@ -14919,7 +15287,8 @@ class LoopSupervisor:
                     "worker", respond,
                     max_retries=self.cfg.contract_retry_max,
                     state=self.run,
-                    extra_validate=lambda p: self._apply_worker_petition_declaration(p),
+                    extra_validate=lambda p: self._apply_worker_petition_declaration(
+                        p, assigned_id),
                 )
                 if petition_enforcement.ok:
                     stagnant = 0
@@ -16830,6 +17199,92 @@ class LoopSupervisor:
                 findings_list=findings_list)
         return verified, payload, contract_errors
 
+    async def _settle_review_verdict(
+        self, result: IterationResult, mid_run: bool = False,
+    ) -> tuple:
+        """Settle a review reply (`_review_verdict`), after the one further
+        question of PRD v0.45 E.1 where it is owed. Every review call site
+        settles through here."""
+        result = await self._ask_for_replacement_criteria(result)
+        return self._review_verdict(result, mid_run=mid_run)
+
+    async def _ask_for_replacement_criteria(
+        self, result: IterationResult,
+    ) -> IterationResult:
+        """PRD v0.45 E.1: when the reply CONFIRMS a petition about a task's
+        own criteria and writes no replacement
+        (`petitions.replacement_criteria_questions`), ask the judge for it
+        once, before the reply settles. A usable answer is written into the
+        reply's own entry, so it is applied by the settlement and nowhere
+        else; a missing or unusable one returns `result` as it came.
+
+        The question is advice: an uncharged, text-only side call with no
+        contract, no re-ask and no hold. A spend cap that refuses or cuts it
+        leaves the answer missing, and takes effect at the next dispatch."""
+        if result is None:
+            return result
+        try:
+            parsed = json.loads(last_nonblank_line(result.final_text))
+        except (json.JSONDecodeError, TypeError, RecursionError):
+            return result
+        if not isinstance(parsed, dict):
+            return result
+        entries = parsed.get("petition_adjudications")
+        # Nothing below (the petition read emits events) runs for a reply
+        # that confirms nothing without a replacement.
+        if not isinstance(entries, list) or not any(
+                isinstance(e, dict) and e.get("adjudication") == "CONFIRMED"
+                and not str(e.get("replacement_criteria") or "").strip()
+                for e in entries):
+            return result
+        if time.monotonic() >= self.deadline or self._abort_reason is not None:
+            return result
+        contract_text = self._contract_text()
+        tasks = self.run.read_tasks().get("tasks") or []
+        questions = petitions.replacement_criteria_questions(
+            entries,
+            petitions.open_unconfirmed_petitions(
+                self.workspace, self.run, contract_text=contract_text,
+                tasks=tasks),
+            tasks, contract_text)
+        if not questions:
+            return result
+        prompt = petitions.replacement_question_prompt(
+            questions,
+            (result.final_text or "")[-CONTRACT_REASK_FINAL_TEXT_MAX_CHARS:],
+            contract_text)
+        call_dir = self.run.artifacts_dir / "replacement-question"
+        call_dir.mkdir(parents=True, exist_ok=True)
+        number = 1
+        while (call_dir / f"{number:04d}.jsonl").exists():
+            number += 1
+        scratch = call_dir / f"{number:04d}.cwd"
+        scratch.mkdir(exist_ok=True)
+        timeout = self.cfg.brief_timeout_s
+        try:
+            text, _usage = await self._run_side_call(
+                "review", "review", prompt, call_dir / f"{number:04d}.jsonl",
+                usage_phase="review", timeout_s=timeout,
+                runner_kw={"cwd": scratch, "no_tools": True,
+                           "startup_timeout_s": min(
+                               self.cfg.infra_startup_timeout_s, timeout)})
+        except _SpendCapSpent:
+            return result
+        except Exception:
+            log.warning("the question for replacement criteria failed",
+                           exc_info=True)
+            return result
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
+        answers, refused = petitions.replacement_answers(
+            text, questions, tasks)
+        self._emit_amendment_refusals(refused)
+        if not answers:
+            return result
+        for index, answer in answers.items():
+            entries[index] = {**entries[index], **answer}
+        return dataclasses.replace(result, final_text=json.dumps(parsed))
+
     async def _review_contract_ladder(
         self, result: IterationResult | None, mid_run: bool = False, *,
         petition_only: bool | None = None,
@@ -18705,7 +19160,8 @@ class LoopSupervisor:
             result = await self._run_review_iteration(approach)
         if result is None:
             return self._review_unjudged_at_budget_end(approach)
-        verified, payload, contract_errors = self._review_verdict(result)
+        verified, payload, contract_errors = (
+            await self._settle_review_verdict(result))
         if not self._review_contract_unrepaired and not self._review_findings_unusable:
             # A usable verdict ends the judge-fault episode (v0.36 F.3).
             self._reset_judge_fault_episode()
@@ -18794,6 +19250,49 @@ class LoopSupervisor:
         "- Do not judge later phases' work.\n"
         "- Report through the normal `review` contract and findings "
         "(`severity`, `curable`, `clause`, `cured_when`).\n")
+
+    # PRD v0.45 F: added to the rules above, for the phase review only, when
+    # the PRD has a `Non-negotiables` section.
+    PHASE_REVIEW_NON_NEGOTIABLES_RULES = (
+        "- One exception to judging only what this phase claims, and to "
+        "leaving standing rules aside: **reject when the change under review "
+        "itself breaks a non-negotiable** of the PRD, quoted below. Report it "
+        "as a blocking finding that names the non-negotiable and the changed "
+        "line.\n"
+        "- The change under review is the diff range above. An older breach "
+        "that this change did not make is not a ground, and neither is a "
+        "breach that cannot be laid to this change: mention either as a note "
+        "and decide without it.\n"
+        "- What comes first, in this order: an operator's binding amendment, "
+        "then a CONFIRMED petition, then the criteria in force, then this "
+        "exception. What an amendment or a CONFIRMED petition allows is not a "
+        "breach.\n"
+        "- How to look. When a diff changes a number, a factor or a wrapper "
+        "that decides how long something waits, how many run or where a limit "
+        "lies, also by moving a value into a helper, compare the effect "
+        "before and after with the non-negotiables.\n")
+
+    def _non_negotiables_context(self, level: str = "##") -> str:
+        """PRD v0.45 F: the PRD's `Non-negotiables` section, word for word,
+        under an engine heading; `''` when the PRD has none."""
+        section = findings.extract_non_negotiables(self._contract_text())
+        if section is None:
+            return ""
+        return (f"\n{level} The PRD's non-negotiables\n\n"
+                "Quoted word for word from the PRD file.\n\n"
+                f"{section}\n\n")
+
+    def _phase_non_negotiables_context(self) -> str:
+        """PRD v0.45 F: what the phase review's rules gain when the PRD has a
+        `Non-negotiables` section -- the exception, then the section. `''`
+        outside a phase review. It follows `_phase_review_context` in the
+        review's prompt only; the peer gate of a phase does not take it."""
+        if self._phase_review_scope is None:
+            return ""
+        section = self._non_negotiables_context("###")
+        if not section:
+            return ""
+        return self.PHASE_REVIEW_NON_NEGOTIABLES_RULES + section
 
     def _phase_review_context(self) -> str:
         """PRD v0.37 requirement C.1: the `## Phase review` section of a
@@ -19076,7 +19575,7 @@ class LoopSupervisor:
                         self.run.update_status(gateRejectionEnding=None)
                         continue
                     verified, payload, contract_errors = (
-                        self._review_verdict(result))
+                        await self._settle_review_verdict(result))
                     fault = ("review_contract_unrepaired"
                              if self._review_contract_unrepaired
                              else "review_findings_unusable"
@@ -22420,7 +22919,9 @@ class LoopSupervisor:
         """PRD v0.43 A.4: the verifier's closing cure step -- construct a
         case of the rule in force (`cured_when`, or the `replace` ruling's
         version) and reject if it fails; for a `waive` ruling, construct no
-        case of the waived text and never reject on it."""
+        case of the waived text and never reject on it. PRD v0.45 E.3: what
+        an amendment or a CONFIRMED petition settles comes before that
+        demand."""
         if ruling is not None and ruling["waived"]:
             return (
                 "The operator waived this cure's `cured_when`: do NOT "
@@ -22433,6 +22934,9 @@ class LoopSupervisor:
                 else "the rule the operator ruling states (not the "
                      "historical `cured_when`)")
         return (
+            "A binding amendment or a CONFIRMED petition on the clause comes "
+            "before the demand below: where one settles what a case would "
+            "test, construct no such case and never reject on it.\n"
             "Before you validate: try at least one case of the SAME "
             "rule that is NOT taken from the finding's own evidence and "
             "NOT taken from any test the worker added -- construct it "
@@ -23803,7 +24307,8 @@ class LoopSupervisor:
              "ruling yet. Rule on EACH one in "
              "your verdict's `petition_adjudications` field -- one entry per "
              "task naming its obligation exactly as written here, with "
-             "`CONFIRMED` or `REFUTED`. " + petitions.REMEDY_SHAPE_RULE
+             "`CONFIRMED` or `REFUTED`. " + petitions.CONFIRMED_REASON_RULE
+             + " " + petitions.REMEDY_SHAPE_RULE
              + " A `verified` verdict that leaves any of them without a "
              "CONFIRMED or REFUTED entry is refused and you are asked "
              "again -- and so is a `rejected` one whose findings hold "
@@ -24170,6 +24675,16 @@ class LoopSupervisor:
         return pre_review_gate.held_task_ids(
             tasks, self.run.read_status().get(pre_review_gate.STATUS_KEY),
             approach=self._current_approach())
+
+    def _scheduler_tasks(self, tasks_doc: dict) -> list:
+        """The tasks of `tasks_doc` as the scheduler is given them: one held
+        by an open gate record has a status that no step selects and no
+        dependency accepts."""
+        tasks = tasks_doc.get("tasks", [])
+        held = self._pre_review_gate_held(tasks)
+        return [({**t, "status": "held-by-pre-review-gate"}
+                 if isinstance(t, dict) and str(t.get("id")) in held else t)
+                for t in tasks]
 
     def _set_pre_review_gate(self, pass_id: str, *, drop=(),
                              **fields) -> dict:
@@ -24730,6 +25245,15 @@ class LoopSupervisor:
             self._emit_task_changes()
         return changed
 
+    def _emit_amendment_refusals(self, refusals: list[dict]) -> None:
+        """PRD v0.45 E.2: one `task.criteria_amendment_refused` for each
+        replacement that is not applied."""
+        for r in refusals:
+            self.run.emit(
+                "task.criteria_amendment_refused", target=r["target"],
+                reason=r["reason"], obligation=r.get("obligation"),
+                adjudication=r["adjudication"])
+
     def _apply_criteria_amendments(self, adjudications) -> list[str]:
         """Task 006 (requirement B.1, #114): the write-back half of
         `engine.petitions.criteria_amendment_candidates` -- called from
@@ -24747,7 +25271,11 @@ class LoopSupervisor:
         whose type this needs to read, for no reason but call order. The
         unfiltered, on-disk view is exactly the fact this decision needs:
         the filed `Type` field never changes once written, regardless of
-        run-scope adjudication state.
+        run-scope adjudication state. It is read without the plan's `tasks`
+        for the same reason: with them the reader leaves out a petition whose
+        text refers to nothing in this run (`petitions._obligation_is_
+        history`), which decides what a judge is shown. Here the judge has
+        ruled, and which task the petition is about is E.2's rule alone.
 
         For each candidate `engine.petitions.criteria_amendment_
         candidates` returns, mutates the CURRENT `tasks.json`'s matching
@@ -24773,33 +25301,22 @@ class LoopSupervisor:
         touches neither the file nor the event log, exactly like its
         REFUTED sibling.
 
-        Task 008 (requirement B.2, #114): before anything is applied,
-        every CONFIRMED entry whose `task_id` names something that is
-        NOT a real task in the CURRENT plan (`petitions.
-        criteria_amendment_refusals`) -- the shape an attempted amendment
-        of the PRD text, a Definition-of-done item, or any path under
-        `/config` would take, since none of those is ever a key in the
-        plan's own task table -- gets its own `task.criteria_amendment_
-        refused` event, naming the offending `target` verbatim. This
-        fires even when `candidates` ends up empty, so a run that
-        attempts nothing BUT an out-of-table amendment still leaves a
-        record of the refusal, not silence.
+        PRD v0.45 E.2: before anything is applied, every CONFIRMED entry
+        with replacement text that will not be (`petitions.
+        criteria_amendment_refusals`) gets its own
+        `task.criteria_amendment_refused` event, naming the `target` and the
+        `reason`. This fires even when `candidates` ends up empty.
         """
         if not adjudications:
             return []
         tasks_doc = self.run.read_tasks()
         all_tasks = tasks_doc.get("tasks") or []
+        open_filed = petitions.open_petitions_in_workspace(
+            self.workspace, contract_text=self._contract_text(), run=self.run)
         candidates = petitions.criteria_amendment_candidates(
-            adjudications,
-            petitions.open_petitions_in_workspace(
-                self.workspace, contract_text=self._contract_text(),
-                tasks=all_tasks, run=self.run),
-            all_tasks)
-        refusals = petitions.criteria_amendment_refusals(adjudications, all_tasks)
-        for r in refusals:
-            self.run.emit(
-                "task.criteria_amendment_refused", target=r["target"],
-                obligation=r.get("obligation"), adjudication=r["adjudication"])
+            adjudications, open_filed, all_tasks)
+        self._emit_amendment_refusals(petitions.criteria_amendment_refusals(
+            adjudications, open_filed, all_tasks))
         if not candidates:
             return []
         changed = []
@@ -25608,9 +26125,9 @@ class LoopSupervisor:
         when no ruling has ever been recorded for this run -- the common
         case.
 
-        Verify needs this explicitly (A.2's own cure condition): it reads
-        `tasks.json` and honours no amendment today, so a ruling that only
-        reached review would come back as a verify failure. Both `_review_
+        Verify needs this explicitly (A.2's own cure condition): this channel
+        is not the amendment channel of `_verify_settled_context`, so a ruling
+        that only reached review would come back as a verify failure. Both `_review_
         extra_context` (review) and `_verify_task`'s own `extra` assembly
         call this -- `audience` here only ever arrives as `"review"` or
         `"verify"`.
@@ -25640,6 +26157,99 @@ class LoopSupervisor:
                          "applies to any")
             lines.append(f"\n### Ruling {e['seq']} ({scope})\n{e['text']}\n")
         return "".join(lines)
+
+    def _sort_operator_amendments(
+            self) -> "tuple[list[dict], list[dict], list[tuple[dict, str]]]":
+        """The recorded criteria rulings, sorted into `(binding, orphaned,
+        superseded)`, each superseded one with why it is there. The one
+        decision behind the judges' rulings section
+        (`_operator_amendment_review_context`, whose docstring states the
+        rules) and the verifier's (`_verify_settled_context`). It reports
+        nothing."""
+        # Task 005 (requirement E, #99): a `mode: status` ruling is NOT a
+        # criteria ruling and must never be rendered as one -- it carries
+        # the operator's reason for a status move, not replacement criteria
+        # text, and telling review "the text below REPLACES that task's
+        # successCriteria" for it is precisely the "a ruling must not be
+        # able to look like a claim the criteria were met" failure this
+        # requirement forbids. Those entries are applied to tasks.json by
+        # `_apply_operator_status_rulings` and bind review not at all --
+        # which, since GH #209 defect 6, that method does at this very
+        # boundary (a few lines earlier in `_step_review`), so the filter
+        # below costs a live status ruling nothing.
+        entries = [e for e in state.amendment_entries(CONFIG_DIR)
+                   if e.get("mode") != state.AMENDMENT_MODE_STATUS]
+        # v0.42 B.3: a `mode: reopen` ruling binds a judge only once the
+        # engine APPLIED it (its text is then the task's criteria of
+        # record). A refused one (the task was not failed/petitioned) changed
+        # nothing, and one not decided yet may still be refused: neither is
+        # rendered, and neither withdraws an earlier ruling on the task.
+        if any(e.get("mode") == state.AMENDMENT_MODE_REOPEN for e in entries):
+            applied = state.reopen_applied_files(self.run.root)
+            entries = [e for e in entries
+                       if e.get("mode") != state.AMENDMENT_MODE_REOPEN
+                       or str(e.get("file")) in applied]
+        if not entries:
+            return [], [], []
+        tasks_read = self.run.read_tasks_result()
+        plan_exists = tasks_read.present
+        plan_ids = {str(t.get("id")) for t in tasks_read.tasks}
+        current_approach = self._approach
+        binding: list[dict] = []
+        # `superseded` holds the whole not-binding-here bucket rendered
+        # under today's "Historical rulings" heading; each element pairs
+        # the entry with WHY it is there, because the two reasons get
+        # different per-entry wording (D.9/D.10, see the docstring):
+        # "replaced" -> the operator recorded a later ruling on the same
+        # target (withdrawn by that later ruling, keeps today's "NOT
+        # authoritative" wording); "replanned" -> an approach mismatch
+        # only (D.13's demotion, never called non-authoritative).
+        superseded: list[tuple[dict, str]] = []
+        orphaned: list[dict] = []
+        # Task 019 (D.9, #196): the LAST entry recorded against a target is
+        # the operator's current word on it; every earlier entry on that
+        # same target was superseded by it. `amendment_entries` returns
+        # oldest first (its own contract), so the last index wins.
+        def target_key(e: dict) -> tuple[str, str]:
+            if e.get("scope") == "wave":
+                return ("wave", "")
+            return ("task", str(e.get("taskId")))
+
+        latest_on_target: dict[tuple[str, str], int] = {}
+        for i, e in enumerate(entries):
+            latest_on_target[target_key(e)] = i
+        for i, e in enumerate(entries):
+            if latest_on_target[target_key(e)] != i:
+                superseded.append((e, "replaced"))
+                continue
+            # Task 018 (D.8, #196): a wave-scoped entry has no task id a
+            # replan could orphan and no approach it was ever pinned to --
+            # it binds whatever the approach and plan say, skipping the
+            # plan-membership and approach checks below entirely (only the
+            # supersession check above, an operator's own later wave-scoped
+            # ruling, can move one out of the binding block -- D.9).
+            if e.get("scope") == "wave":
+                binding.append(e)
+                continue
+            task_id = str(e.get("taskId"))
+            in_plan = (not plan_exists) or (task_id in plan_ids)
+            if not in_plan:
+                # Task 019 (D.9/D.10, #196): the target vanished under a
+                # replan -- the operator withdrew nothing, so this stays
+                # binding on its own terms, in its own bucket, never the
+                # "not authoritative" historical one.
+                orphaned.append(e)
+                continue
+            approach = e.get("approach")
+            if approach is None:
+                is_binding = True
+            else:
+                is_binding = approach == current_approach
+            if is_binding:
+                binding.append(e)
+            else:
+                superseded.append((e, "replanned"))
+        return binding, orphaned, superseded
 
     def _operator_amendment_review_context(self, audience: str = "review") -> str:
         """Task 028 (#26): render every operator ruling recorded under
@@ -25748,91 +26358,11 @@ class LoopSupervisor:
         """
         decision = ("review" if audience == "review"
                     else "verdict-gate decision")
-        # Task 005 (requirement E, #99): a `mode: status` ruling is NOT a
-        # criteria ruling and must never be rendered as one -- it carries
-        # the operator's reason for a status move, not replacement criteria
-        # text, and telling review "the text below REPLACES that task's
-        # successCriteria" for it is precisely the "a ruling must not be
-        # able to look like a claim the criteria were met" failure this
-        # requirement forbids. Those entries are applied to tasks.json by
-        # `_apply_operator_status_rulings` and bind review not at all --
-        # which, since GH #209 defect 6, that method does at this very
-        # boundary (a few lines earlier in `_step_review`), so the filter
-        # below costs a live status ruling nothing.
-        entries = [e for e in state.amendment_entries(CONFIG_DIR)
-                   if e.get("mode") != state.AMENDMENT_MODE_STATUS]
-        # v0.42 B.3: a `mode: reopen` ruling binds a judge only once the
-        # engine APPLIED it (its text is then the task's criteria of
-        # record). A refused one (the task was not failed/petitioned) changed
-        # nothing, and one not decided yet may still be refused: neither is
-        # rendered, and neither withdraws an earlier ruling on the task.
-        if any(e.get("mode") == state.AMENDMENT_MODE_REOPEN for e in entries):
-            applied = state.reopen_applied_files(self.run.root)
-            entries = [e for e in entries
-                       if e.get("mode") != state.AMENDMENT_MODE_REOPEN
-                       or str(e.get("file")) in applied]
-        if not entries:
+        binding, orphaned, superseded = self._sort_operator_amendments()
+        if not (binding or orphaned or superseded):
             return ""
-        tasks_read = self.run.read_tasks_result()
-        plan_exists = tasks_read.present
-        plan_ids = {str(t.get("id")) for t in tasks_read.tasks}
         current_approach = self._approach
-        orphan_ids: list[str] = []
-        binding: list[dict] = []
-        # `superseded` holds the whole not-binding-here bucket rendered
-        # under today's "Historical rulings" heading; each element pairs
-        # the entry with WHY it is there, because the two reasons get
-        # different per-entry wording (D.9/D.10, see the docstring):
-        # "replaced" -> the operator recorded a later ruling on the same
-        # target (withdrawn by that later ruling, keeps today's "NOT
-        # authoritative" wording); "replanned" -> an approach mismatch
-        # only (D.13's demotion, never called non-authoritative).
-        superseded: list[tuple[dict, str]] = []
-        orphaned: list[dict] = []
-        # Task 019 (D.9, #196): the LAST entry recorded against a target is
-        # the operator's current word on it; every earlier entry on that
-        # same target was superseded by it. `amendment_entries` returns
-        # oldest first (its own contract), so the last index wins.
-        def target_key(e: dict) -> tuple[str, str]:
-            if e.get("scope") == "wave":
-                return ("wave", "")
-            return ("task", str(e.get("taskId")))
-
-        latest_on_target: dict[tuple[str, str], int] = {}
-        for i, e in enumerate(entries):
-            latest_on_target[target_key(e)] = i
-        for i, e in enumerate(entries):
-            if latest_on_target[target_key(e)] != i:
-                superseded.append((e, "replaced"))
-                continue
-            # Task 018 (D.8, #196): a wave-scoped entry has no task id a
-            # replan could orphan and no approach it was ever pinned to --
-            # it binds whatever the approach and plan say, skipping the
-            # plan-membership and approach checks below entirely (only the
-            # supersession check above, an operator's own later wave-scoped
-            # ruling, can move one out of the binding block -- D.9).
-            if e.get("scope") == "wave":
-                binding.append(e)
-                continue
-            task_id = str(e.get("taskId"))
-            in_plan = (not plan_exists) or (task_id in plan_ids)
-            if not in_plan:
-                # Task 019 (D.9/D.10, #196): the target vanished under a
-                # replan -- the operator withdrew nothing, so this stays
-                # binding on its own terms, in its own bucket, never the
-                # "not authoritative" historical one.
-                orphan_ids.append(task_id)
-                orphaned.append(e)
-                continue
-            approach = e.get("approach")
-            if approach is None:
-                is_binding = True
-            else:
-                is_binding = approach == current_approach
-            if is_binding:
-                binding.append(e)
-            else:
-                superseded.append((e, "replanned"))
+        orphan_ids = [str(e.get("taskId")) for e in orphaned]
         if orphan_ids:
             self.run.emit("amendment_target_not_in_plan", taskIds=orphan_ids)
             # Task 020 (D.11, #196): escalate to the operator through the
@@ -26082,7 +26612,7 @@ class LoopSupervisor:
                 return True
             result = await self._review_contract_ladder(
                 result, mid_run=True, petition_only=True)
-            self._review_verdict(result, mid_run=True)
+            await self._settle_review_verdict(result, mid_run=True)
             return True
         finally:
             self._release_review_channel()
@@ -26120,7 +26650,8 @@ class LoopSupervisor:
             "petition, in your verdict payload's `petition_adjudications` "
             "field: `CONFIRMED` (the obligation genuinely cannot be "
             "satisfied as written) or `REFUTED` (state CONCRETELY, in "
-            "that entry's `remedy`, what would satisfy the obligation).\n"
+            "that entry's `remedy`, what would satisfy the obligation). "
+            + petitions.CONFIRMED_REASON_RULE + "\n"
             "\nTask 008 (requirement A.4, #155): on a `REFUTED` entry, "
             "also add `\"remedy_type\": \"form\"` or `\"substance\"` -- "
             "`form` when the remedy changes NO deliverable, only how it "
@@ -26144,16 +26675,11 @@ class LoopSupervisor:
             "end state that will be true once it is done), and classify a "
             "remedy that changes no deliverable as `form` instead. "
             + petitions.REMEDY_SHAPE_RULE + "\n"
-            "\nTask 006 (requirement B.1, #114): if a petition's `Type` is "
-            "`contradictory-clauses` or `self-referential` AND its "
-            "obligation IS the affected task's own `successCriteria` text "
-            "(never a PRD requirement, a Definition-of-done item, or "
-            "another task's criteria), you MAY confirm it and re-scope "
-            "that ONE task by adding `task_id` (that task's id) and "
-            "`replacement_criteria` (the full, achievable replacement "
-            "text) to that entry -- the engine applies the rewrite, the "
-            "fingerprint recompute and the validation-attempt reset "
-            "itself. Omit both fields on every other entry.\n",
+            "\n" + petitions.REPLACEMENT_CRITERIA_RULE + " The engine "
+            "applies the rewrite, the fingerprint recompute and the "
+            "validation-attempt reset itself. A PRD requirement, a "
+            "Definition-of-done item and another task's criteria are not "
+            "that: write neither field on any other entry.\n",
         ]
         for p in open_petitions:
             lines.append(
@@ -26367,7 +26893,7 @@ class LoopSupervisor:
         # cures are built from its accepted record like any other review's.
         result = await self._review_contract_ladder(
             result, mid_run=True, petition_only=False)
-        self._review_verdict(result, mid_run=True)
+        await self._settle_review_verdict(result, mid_run=True)
         findings_list = self._review_findings(mid_run=True, accepted=True) or []
         blocking = [f for f in findings_list if f.get("severity") == "blocking"]
         if not blocking:
@@ -26962,6 +27488,7 @@ class LoopSupervisor:
                 self._confirmation_review_context() +
                 self._pre_review_gate_failed_context() +
                 self._phase_review_context() +
+                self._phase_non_negotiables_context() +
                 self._earlier_phase_reviews_context())
 
     @staticmethod
@@ -27122,6 +27649,42 @@ class LoopSupervisor:
         self._emit_task_changes()
         return False
 
+    def _verify_settled_context(self, tid: str) -> str:
+        """PRD v0.45 E.3: what is already settled about the task under test
+        -- the rulings on its petitions
+        (`petitions.settled_petitions_for_task`) and the operator amendments
+        that bind it, wave-wide ones included. `''` when there is neither."""
+        rulings = petitions.settled_petitions_for_task(self.run, tid)
+        binding, _orphaned, _superseded = self._sort_operator_amendments()
+        amendments = [e for e in binding
+                      if e.get("scope") == "wave" or str(e.get("taskId")) == tid]
+        if not (rulings or amendments):
+            return ""
+        text = "\n## Settled for this task\n"
+        if rulings:
+            text += ("\n### Settled petitions\n\nThe judge's rulings on the "
+                     "impossibility petitions of this task.\n")
+        for entry in rulings:
+            confirmed = entry["adjudication"] == "CONFIRMED"
+            text += (f"\n- **obligation**: {entry['obligation']}\n"
+                     f"  - **decision**: {entry['adjudication']}\n")
+            said = entry.get("judgeText" if confirmed else "remedy")
+            if said:
+                label = "judge's text" if confirmed else "remedy"
+                text += f"  - **{label}**: {said}\n"
+        if amendments:
+            text += ("\n### Operator amendments\n\nWritten by the operator "
+                     "on the host, where nothing this run executes can write. "
+                     "Each one binds this task: `WAIVE` waives what it names, "
+                     "`REPLACE` replaces the criteria with its text.\n")
+        for e in amendments:
+            kind = "WAIVE" if e.get("waive") else "REPLACE"
+            subject = ("wave-wide" if e.get("scope") == "wave"
+                       else f"task {e.get('taskId')}")
+            text += (f"\n- **{subject}** ({kind}, recorded {e.get('ts')}): "
+                     f"{e.get('text')}\n")
+        return text
+
     def _verify_task_extra(self, task: dict,
                            form_remedy: dict | None = None) -> str:
         """Build the `extra` text `_verify_task` folds into the per-task
@@ -27147,35 +27710,45 @@ class LoopSupervisor:
         # condition names this explicitly: verify reads `tasks.json` and
         # honours no amendment today, so a ruling that only reached review
         # would come back as a verify failure.
+        # PRD v0.45 F: the verifier also sees the PRD's non-negotiables; the
+        # exception they make is `task-verify.md`'s own conditional block.
+        non_negotiables = self._non_negotiables_context()
         extra = (self._review_materiality_rubric_context() +
-                self._operator_ruling_review_context(audience="verify") + (
+                self._operator_ruling_review_context(audience="verify") +
+                non_negotiables + (
             f"## Task under verification\n\n"
             f"- **id**: {tid}\n"
             f"- **title**: {title}\n"
             f"- **successCriteria**: {criteria}\n"
             f"- **validationAttempts**: {attempts} of {VALIDATION_ATTEMPT_LIMIT}\n"
         ))
+        extra += self._verify_settled_context(str(tid))
         # PRD v0.42 A.4: what the worker said last, carried as text only.
         extra += self._worker_final_message_context(tid)
         # PRD v0.43 A.7: the one form re-verification of a REFUTED petition.
         # The remedy is review's advice about how the deliverable is
-        # produced; the task's own criteria stay the only thing judged.
+        # produced, never a criterion. PRD v0.45 E.3: what is settled about
+        # the task counts here as in any other verification.
         if form_remedy is not None:
             extra += (
                 "\n## Form remedy recorded by review\n\n"
                 "Review REFUTED this task's impossibility petition and "
                 "classified its remedy as `form`: it changes no deliverable, "
                 "only how one is produced or described. This is ONE "
-                "independent re-verification of the task against its own "
-                "**successCriteria** above, at the current head of the "
-                "workspace.\n\n"
+                "independent re-verification of the task at the current head "
+                "of the workspace.\n\n"
                 f"- **obligation**: {form_remedy.get('obligation') or ''}\n"
                 f"- **remedy**: {form_remedy.get('remedy') or ''}\n\n"
-                "The remedy is NOT a criterion: do not reject the task "
-                "because the remedy has not been carried out, and do not add "
-                "it to the criteria. Judge only the **successCriteria**; "
-                "report `verified` when they hold and `rejected` with the "
-                "unmet clause when they do not.\n")
+                "The remedy is advice and NOT a criterion: do not reject the "
+                "task because the remedy has not been carried out, and do not "
+                "add it to the criteria. Verify the **successCriteria** above "
+                "as in any verification, with what is settled about this "
+                "task; report `verified` when they hold and `rejected` with "
+                "the unmet clause when they do not.\n")
+            if non_negotiables:
+                extra += (
+                    "The exception for a broken non-negotiable counts here "
+                    "too: reject when the change under review breaks one.\n")
         # PRD v0.43 A.1: a verify at `validationAttempts > 0` is told why
         # the previous verify rejected the task (the notes the engine wrote
         # at that rejection), so it re-checks that ground first. Absent at
@@ -27288,7 +27861,7 @@ class LoopSupervisor:
         `_apply_reported_task_status` already uses for review/reflect.
 
         Task 014 (requirement E.7, #212): this method deliberately carries
-        no petition awareness of its own -- a decision, not an omission; the
+        no awareness of an open petition -- a decision, not an omission; the
         reasoning and citations live in `docs/petition-format.md`'s "Verify's
         own awareness of an open filing" section. In short: this method's
         sole call site (the `pending_verify` loop in `_step_worker`) never
@@ -27304,8 +27877,9 @@ class LoopSupervisor:
         seam would either duplicate what it already decides (REFUTED with a
         `substance` remedy -> `failed`, bypassing verify; REFUTED with a
         `form` remedy -> one engine-run call here with `form_remedy=`, PRD
-        v0.43 A.7; CONFIRMED -> a residual review, not
-        verify, accounts for) or let an unsettled worker claim soften
+        v0.43 A.7; a settled ruling reaches the prompt from the run's own
+        record, `_verify_settled_context`) or let an unsettled worker claim
+        soften
         verify's own judgment -- exactly what this method's "trusting
         nothing the worker wrote about its own work" doctrine forbids.
 

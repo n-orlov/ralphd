@@ -52,6 +52,7 @@ from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.state import RunDir
 from ralphd import collapse_index, log_merge, render_index
 from ralphd.log_merge import OUTPUT_FILENAME, merged_lines
+from tests.open_probe import observe_opens
 
 
 def _write_iteration(run_root: pathlib.Path, n: int) -> None:
@@ -74,21 +75,19 @@ def _write_run(run_root: pathlib.Path, num_iterations: int) -> None:
 def _count_transcript_reads(monkeypatch) -> list[int]:
     """Every real OPEN of an `output.jsonl` file -- one "iteration
     transcript read" in H.6's own words -- counted via a thin wrapper
-    around `pathlib.Path.open` (not `.read_text`: task 005's bounded byte
-    reader opens the file itself, in binary mode, rather than calling
-    `.read_text()`, so counting only `.read_text()` calls would silently
-    stop counting these opens at all), filtered by filename so a
+    around every open (`tests.open_probe`; not `.read_text`: task 005's
+    bounded byte reader opens the file itself, in binary mode, so counting
+    only `.read_text()` calls would silently stop counting these opens at
+    all), filtered by filename so a
     `meta.json` open (needed for every candidate iteration regardless of
     the bound) never inflates the count this test is actually about."""
     counts = [0]
-    real_open = pathlib.Path.open
 
-    def counted(self, *args, **kwargs):
-        if self.name == OUTPUT_FILENAME:
+    def counted(path, f):
+        if path.name == OUTPUT_FILENAME:
             counts[0] += 1
-        return real_open(self, *args, **kwargs)
 
-    monkeypatch.setattr(pathlib.Path, "open", counted)
+    observe_opens(monkeypatch, counted)
     return counts
 
 
@@ -103,11 +102,9 @@ def _count_transcript_bytes(monkeypatch) -> list[int]:
     file being pulled through `.read_text()` (the pre-fix shape) just as
     surely as a bounded `open(..., "rb")` read."""
     counts = [0]
-    real_open = pathlib.Path.open
 
-    def counted(self, mode="r", *args, **kwargs):
-        f = real_open(self, mode, *args, **kwargs)
-        if self.name == OUTPUT_FILENAME:
+    def counted(path, f):
+        if path.name == OUTPUT_FILENAME:
             real_read = f.read
 
             def read(*a, **k):
@@ -116,9 +113,8 @@ def _count_transcript_bytes(monkeypatch) -> list[int]:
                 return data
 
             f.read = read
-        return f
 
-    monkeypatch.setattr(pathlib.Path, "open", counted)
+    observe_opens(monkeypatch, counted)
     return counts
 
 
@@ -151,7 +147,7 @@ def test_merged_lines_reads_a_bounded_number_of_iteration_transcripts_regardless
     # run's own length: 300 vs 3000 iterations cost the identical number of
     # transcript reads, never 300 or 3000 of them.
     assert small_reads == large_reads
-    assert small_reads <= 200
+    assert 0 < small_reads <= 200
     assert large_reads < 3000
 
 

@@ -297,6 +297,9 @@ def parse_patch(text: str) -> tuple[FilePatch, ...]:
     ignored (agents like to narrate), and so is a `diff --git` line's own copy
     of the paths -- the `---`/`+++` pair is the authority, since that is what
     the hunks belong to.
+
+    A header path on either side that is absolute or has a `..` component
+    refuses the whole diff here, before anything is opened for it.
     """
     files: list[FilePatch] = []
     hunks: list[Hunk] = []
@@ -377,8 +380,20 @@ def parse_patch(text: str) -> tuple[FilePatch, ...]:
     return tuple(files)
 
 
+def _refuse_leading_out(path: str) -> None:
+    """A header path is joined to the target tree, so one that is absolute or
+    has a `..` component refuses the whole diff. `/dev/null` is the format's
+    own word for "no file on this side" and is never joined."""
+    if path != DEV_NULL and (path.startswith("/") or ".." in path.split("/")):
+        raise PatchError(
+            f"{path}: a path that is absolute or has a `..` component is "
+            "refused, and the whole diff with it")
+
+
 def _build_file_patch(old_path: str, new_path: str,
                       hunks: tuple[Hunk, ...]) -> FilePatch:
+    _refuse_leading_out(old_path)
+    _refuse_leading_out(new_path)
     if not hunks:
         raise PatchError(f"{new_path or old_path}: file header with no hunks")
     if old_path == DEV_NULL and new_path == DEV_NULL:

@@ -62,6 +62,9 @@ case "$1" in
     if [ -e "$D/on-build" ]; then . "$D/on-build"; fi ;;
   run)
     if [ -e "$D/on-run" ]; then . "$D/on-run"; fi
+    cidfile= before=  # a docker client writes the new id to `--cidfile`
+    for a; do if [ "$before" = --cidfile ]; then cidfile=$a; fi; before=$a; done
+    if [ -n "$cidfile" ]; then printf %s {container} > "$cidfile"; fi
     echo {container} ;;
   rm)
     if [ -e "$D/on-rm" ]; then . "$D/on-rm"; fi

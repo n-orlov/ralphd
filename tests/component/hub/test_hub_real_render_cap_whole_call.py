@@ -94,6 +94,7 @@ from ralphd import collapse_index, render_index
 from ralphd.cli import ui_server
 from ralphd.cli.log_render import new_render_state, render_to_lines
 from ralphd.log_merge import merged_lines
+from tests.open_probe import observe_opens
 
 from tests.component.hub.test_log_merge_bounded_reads import (
     _api_logs_text,
@@ -949,12 +950,9 @@ def test_unchanged_cached_iteration_is_not_rescanned_after_another_changes(
             # of this node is to tell iteration 1's own reads apart from
             # iteration 2's.
             counts = {1: 0, 2: 0}
-            real_open = Path.open
-
-            def opened(self, mode="r", *a, **kw):
-                f = real_open(self, mode, *a, **kw)
-                if self.name == "output.jsonl":
-                    number = int(self.parent.name)
+            def opened(path, f):
+                if path.name == "output.jsonl":
+                    number = int(path.parent.name)
                     real_read = f.read
 
                     def read(*args, **kwargs):
@@ -964,10 +962,9 @@ def test_unchanged_cached_iteration_is_not_rescanned_after_another_changes(
                         return data
 
                     f.read = read
-                return f
 
             _wire_path(monkeypatch, sub, run_root, path)
-            monkeypatch.setattr(Path, "open", opened)
+            observe_opens(monkeypatch, opened)
             _, actual = ui_server.rendered_log_lines(sub / "registry", "probe", 200)
             monkeypatch.undo()
 

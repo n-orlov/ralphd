@@ -730,6 +730,7 @@ from pathlib import Path
 import pytest
 from tests.component.cli.test_cli_docker import Ctl, ctl, unix_sock
 from tests.component.hub.test_cli_ui import StubEngineApi, UiServer
+from tests.endpoint_seed import seed_endpoint  # noqa: E402
 
 from ralphd.cli import main as cli_main
 from ralphd.cli import ui_server
@@ -1176,6 +1177,7 @@ def test_a_live_run_keeps_the_columns_source_local(tmp_path, hub_in_process, ctl
         (run_dir / "host.json").write_text(json.dumps(
             {"runId": "run-live", "port": engine.port,
              "apiUrl": f"http://127.0.0.1:{engine.port}"}))
+        seed_endpoint(ctl.registry, "run-live", engine.port)
         rows = json.loads(ctl.run("--json", "runs").stdout)
         assert rows[0]["tasksDisplay"] == "5/7"     # disk, not the empty live plan
         assert engine.requests == []

@@ -35,6 +35,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 from tests.component.cli.test_cli_docker import Ctl, ctl, unix_sock
 from tests.component.cli.test_cli_resume import _seed_run
+from tests.endpoint_seed import seed_endpoint
 
 __all__ = ["ctl", "unix_sock"]
 
@@ -86,6 +87,7 @@ def _seed(c: Ctl, run_id: str, engine: _StubEngine | None = None,
     meta["port"] = port
     meta["apiUrl"] = f"http://127.0.0.1:{port}"
     (rdir / "host.json").write_text(json.dumps(meta))
+    seed_endpoint(rdir.parents[1], run_id, port)
     (rdir / "status.json").write_text(json.dumps({"state": "running"}))
 
 

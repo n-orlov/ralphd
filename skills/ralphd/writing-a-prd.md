@@ -133,6 +133,9 @@ govern how review applies it:
 
 ## Non-negotiables
 
+The task verifier and the phase review get this section word for word and reject
+a change that breaks it, so state only what a change can be held to.
+
 - **No weakened test.** A test pinning behaviour this wave changes is
   rewritten in the same commit, naming the covering node it is rewritten to;
   nothing else about the suite is retired.

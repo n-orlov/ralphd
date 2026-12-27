@@ -31,16 +31,16 @@ import hashlib
 import json
 import os
 import re
-import stat
 from collections.abc import Iterator, MutableMapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, BinaryIO
 
+from ..engine.state import list_run_dir, open_in_run_dir, stat_dir_in_run_dir
 from .callbacks_store import Run
 
-# a longer line is skipped; a longer host.json or termination marker is missing
+# a longer line is skipped; a longer host.json is missing
 MAX_BYTES = 1024 * 1024
 _CHUNK = 64 * 1024
 _TASK_ID = re.compile(r"(cure-|retake-)?[0-9]{1,6}(-[0-9]{1,6}){0,3}[a-z]?")
@@ -68,6 +68,8 @@ _DEAD_ENDS = {"stagnation": "stagnation",
 _VERDICT_CHANNELS = {"review": "final_review", "verdictGate": "peer_gate"}
 _PHASE_JUDGES = {"review": "phase_review", "verdict_gate": "phase_peer_gate"}
 _BUDGETS = {"iterations": "iterations", "deadline": "deadline"}
+_OPERATOR_WAITS = {reason: reason
+                   for reason in ("declared", "operator_files", "long_wait")}
 
 
 def _listed(reasons: dict[str, str], value: Any) -> str:
@@ -94,6 +96,9 @@ def _wakeup_of(event: dict) -> tuple[str, str | None, str | None] | None:
             kind = event.get("kind")
             if isinstance(kind, str) and kind in _DEAD_ENDS:
                 return "input_needed", _DEAD_ENDS[kind], None
+        case "deferred_wait.operator_needed":
+            return ("input_needed",
+                    _listed(_OPERATOR_WAITS, event.get("reason")), None)
         case "task" if event.get("newStatus") == "failed":
             task = event.get("taskId")
             if not (isinstance(task, str) and _TASK_ID.fullmatch(task)):
@@ -180,26 +185,24 @@ def state_dir_field(run: Run) -> str | None:
 # -- the files of a run directory ---------------------------------------------
 
 @contextlib.contextmanager
-def _open_regular(path: Path) -> Iterator[BinaryIO | None]:
-    """`path` opened for reading if it is a regular file and no symlink, else
-    None: the job can write there, and could point anywhere."""
+def _open_regular(directory: Path, name: str) -> Iterator[BinaryIO | None]:
+    """`directory/name` of the run directory `directory`, opened for reading if
+    it is a regular file reached through no symlink below it, else None: the job
+    can write there, and could point anywhere."""
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        opened = open_in_run_dir(directory, name)
     except OSError:
         yield None
         return
-    if not stat.S_ISREG(os.fstat(fd).st_mode):
-        os.close(fd)
-        yield None
-        return
-    with os.fdopen(fd, "rb") as handle:
-        yield handle
+    with opened:
+        yield opened
 
 
-def read_document(path: Path) -> dict[str, Any] | None:
-    """`host.json` or `operator-termination.json`: the JSON object, or None for
-    one that counts as missing or holds none."""
-    with _open_regular(path) as handle:
+def read_document(directory: Path, name: str) -> dict[str, Any] | None:
+    """A JSON document, `host.json`, of the run directory
+    `directory`: the object, or None for one that counts as missing or
+    holds none."""
+    with _open_regular(directory, name) as handle:
         if handle is None:
             return None
         data = handle.read(MAX_BYTES + 1)
@@ -292,13 +295,13 @@ def run_directory(run: Run) -> Path:
 def record_size(directory: Path) -> int:
     """The size of the run directory's `events.jsonl` in bytes, 0 for one that
     counts as missing."""
-    with _open_regular(directory / "events.jsonl") as handle:
+    with _open_regular(directory, "events.jsonl") as handle:
         return 0 if handle is None else os.fstat(handle.fileno()).st_size
 
 
 def _events_from(run: Run, offset: int) -> Iterator[tuple[int, dict, bytes]]:
     """`(start, event, bytes)` of each complete line from `offset` that is one."""
-    with _open_regular(run_directory(run) / "events.jsonl") as handle:
+    with _open_regular(run_directory(run), "events.jsonl") as handle:
         if handle is None:
             return
         for begin, _end, _digest, content in _lines(handle, offset):
@@ -338,10 +341,9 @@ def check_readable(run: Run) -> None:
     """Raise OSError when the run directory or its record may not be read. A
     record that counts as missing is no error."""
     directory = run_directory(run)
-    os.listdir(directory)
+    list_run_dir(directory)
     try:
-        os.close(os.open(directory / "events.jsonl",
-                         os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK))
+        open_in_run_dir(directory, "events.jsonl").close()
     except PermissionError:
         raise
     except OSError:
@@ -458,7 +460,8 @@ class _Endings:
 def run_gone(run: Run) -> bool:
     """Whether the run directory is certainly not there any more."""
     try:
-        return not stat.S_ISDIR(os.stat(run_directory(run)).st_mode)
+        stat_dir_in_run_dir(run_directory(run))
+        return False
     except (FileNotFoundError, NotADirectoryError):
         return True
     except OSError:
@@ -480,7 +483,7 @@ def read_run(run: Run, position: Position, *, launches: Sequence[dict] = (),
     directory = run_directory(run)
     if run_gone(run):
         return Reading([], position, False, deleted=True)
-    with _open_regular(directory / "events.jsonl") as handle:
+    with _open_regular(directory, "events.jsonl") as handle:
         size = 0 if handle is None else os.fstat(handle.fileno()).st_size
         first = None
         if handle is not None:

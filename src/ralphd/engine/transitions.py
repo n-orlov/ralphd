@@ -1803,6 +1803,9 @@ HAT_SCHEMAS: dict[str, dict] = {
             # (see `worker_deferred_report_errors`, `plan_ingestion.
             # lint_until_tasks`). Only the outer TYPE is checked here.
             "untilTasks": {"type": "array"},
+            # v0.45 D.1: OPTIONAL, only meaningful on `verdict: "deferred"`
+            # -- true when the task waits for a person.
+            "needsOperator": {"type": "boolean"},
             "notes": {"type": "string"},
             # Task 021 (requirement N, #102): an OPTIONAL split proposal --
             # "the assigned task is too big; here is how I'd break it up" --
