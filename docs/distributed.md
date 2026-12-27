@@ -2170,11 +2170,13 @@ its own clock:
 |---|---|---|---|
 | the `open` | the call takes its place | the `open` is handed to the socket | the client is told `503` `worker_silent`; no id was used and no frame sent, and the link is left alone ([`unsent_open_is_bounded`]) |
 | the head | the `open` is handed to the socket | the head | the client is told `worker_silent`; the call is given up |
-| silence in a body of announced length | while credit that was sent is outstanding: anew at each data frame, and when the credit sent goes from none to some, never at a top-up | the last announced byte, or no credit sent outstanding | the same |
+| silence in a body | while credit that was sent is outstanding and more is to come: anew at each data frame, and when the credit sent goes from none to some, never at a top-up | the last announced byte, a follower's `mark`, or no credit sent outstanding | the same |
 | the ending | the last announced byte, or the head of an empty body, is received | `end` or `error` | the link ends, `ending_overdue` ([`cancel_is_bounded`]) |
 | the cancel | the `cancel` is handed to the socket | `end` or `error` | the link ends, `cancel_unanswered` ([`cancel_is_bounded`]) |
 
-A follower's head announces no length, so it has no deadline after its head, however long it is idle. A
+A follower's head announces no length, so it has no ending deadline. More is to come from its head, and
+from data that follows a `mark`, until the next `mark` says that all there is for now was sent; a follower
+that waits for growth is under no deadline, however long it is idle. A
 `cancel` that waits for the writer has no deadline: its client was answered already, and its place stays
 taken until the cancel is answered or the link ends. A link ended for a missed ending or cancel says so in
 the controller's log, and [the disconnect history](#the-disconnect-history-of-refused-dials) records it as
@@ -2404,7 +2406,16 @@ While the run has no assignment or the latest one's acceptance is not in the cat
 that it waits, and no mark of an earlier epoch ends it; with no welcomed link it says that it is offline,
 and a lost link drops what was not yet given, the mark included, which the next call asks for again from the
 last cursor given. A worker that lacks a named assignment's record answers `history_incomplete`, the
-follower's last word. **Every mark of an end and every `not_recorded` is read for the call's epoch**
+follower's last word.
+
+**A failure that passes ends no follower.** After a lost link, a worker that stays silent (`worker_silent`:
+the `open` was not handed over, no head came, or nothing came in the body) or one that is too busy (`busy`),
+the call is [given up](#the-run-services-calls) and, once its place is free, the next one goes on from the
+last cursor given, so a follower never has two calls. When no head came the follower says that it is
+offline, and it says nothing of the node for the other two. A later call that finds every place of the link
+taken waits for one. Any other failure after the first call is opened is the follower's last word.
+
+**Every mark of an end and every `not_recorded` is read for the call's epoch**
 ([`late_error_is_for_its_epoch`]): when a resume has committed a later one, the old call is
 [disposed of](#the-run-services-calls) and the follower goes on into the new epoch, from the same cursor,
 once its place is free. It does so too after a mark that named what was then the latest epoch. Each of its

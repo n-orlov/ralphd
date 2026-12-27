@@ -14,6 +14,12 @@ after a mark that named the latest epoch, once a later one is committed. A lost 
 yet given, the mark included, and the next call asks for it again. A call is opened only once the one
 before holds no place.
 
+**A transient failure ends no follower.** A lost link, a worker that stays silent (``worker_silent``,
+after the call's `open` waited, gave no head, or fell silent in the body) and a worker that is too busy
+(``busy``) give up the call, and the next one goes on from the cursor the client was last given. A call
+that got no head tells the client that the follower is offline. Any other failure is the follower's last
+word.
+
 Each catalogue read judges the client's token again.
 """
 
@@ -22,7 +28,7 @@ from __future__ import annotations
 from typing import NamedTuple
 
 from ralphd.dist import admin
-from ralphd.dist.controller import assignments, audit, authority, calling, history
+from ralphd.dist.controller import assignments, audit, authority, calling, credit, history
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Ledger, View
 from ralphd.dist.protocol import codec, cursors, frames, seam
@@ -30,7 +36,10 @@ from ralphd.dist.protocol import codec, cursors, frames, seam
 OPERATION = "follow"
 # how long a follower that has nothing to hear from a call waits before it reads the catalogue again
 POLL_SECONDS = 0.5
+# the outcomes of a call after which another one goes on, from the same cursor
+TRANSIENT: frozenset[str] = frozenset({calling.LINK_LOST, calling.WORKER_SILENT, credit.BUSY})
 # why there is nothing to hear: the latest epoch's assignment is not accepted, or its node has no link
+# or gave a call no head
 WAITING = "waiting"
 OFFLINE = "offline"
 
@@ -175,10 +184,13 @@ class Follower:
         await self._wait(call)
         return None
 
-    async def _over(self, call: calling.Call) -> Failed | None:
+    async def _over(self, call: calling.Call) -> Source | Failed | None:
         """The call ended with `call.outcome`, and all it gave has been taken."""
         reason, _, missing = str(call.outcome).partition(":")  # `history_incomplete:<iteration>`
-        if reason == calling.LINK_LOST or (reason == "not_recorded" and self._moved_on()):
+        if reason == calling.WORKER_SILENT and call.head is None and self._said != OFFLINE:
+            self._said = OFFLINE  # the open waited, or no head came: said before the place is free
+            return Source(OFFLINE)
+        if reason in TRANSIENT or (reason == "not_recorded" and self._moved_on()):
             await self._give_up(call)
             return None
         if reason not in history.ENDED:
@@ -199,7 +211,13 @@ class Follower:
             arguments["place"] = list(cursors.log_place(self.cursor, self.run))
         elif self.tail is not None:
             arguments["tail"] = self.tail
-        self._call = link.service.open(OPERATION, arguments)
+        try:
+            self._call = link.service.open(OPERATION, arguments)
+        except admin.Refused:  # every place of the link is taken
+            if not self._epoch:
+                raise
+            await self.controller.clock.sleep(POLL_SECONDS)  # others took the one this follower gave up
+            return None
         self._epoch = seen.epoch
         return None
 

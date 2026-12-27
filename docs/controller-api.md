@@ -513,7 +513,7 @@ has a name and one line of `data`, a JSON object:
 | Event | `data` | What it says |
 |---|---|---|
 | `log` | `iteration`, `unfinished`, and `text` or `base64` | bytes of one iteration's log; `text` when they are valid UTF-8; `unfinished` when they are a part of a line |
-| `source` | `state` | `offline`: the node has no welcomed link; `waiting`: the run has no assignment yet, or its latest one is not accepted; `online`: what was missing is there again |
+| `source` | `state` | `offline`: the node has no welcomed link, or its worker did not take up a call of the run service; `waiting`: the run has no assignment yet, or its latest one is not accepted; `online`: what was missing is there again |
 | `end` | `epoch`, `verdict` | the epoch's log was sent whole and the run has its verdict |
 | `error` | `reason`, and `iteration` for `history_incomplete` | the stream cannot go on |
 
@@ -532,6 +532,10 @@ has a name and one line of `data`, a JSON object:
 - While the node is away the stream stays open, says `offline` once and `online` once when something comes
   again. What only the worker can judge is judged then, so a stream opened meanwhile may end late with
   `bad_cursor`, `history_incomplete` or `not_recorded`.
+- A failure that passes does not end the stream: a lost link, a worker that stays silent or is too busy to
+  read. The controller asks again and goes on after the bytes it was last given, with no gap and no
+  duplicate. When the worker does not take the request up at all, the stream says `offline` meanwhile.
+  A follower that only waits for the log to grow is never cut, however long it waits.
 - A token that is revoked or expires ends the stream within 5 seconds, with `error` `revoked` or `expired`. A
   client that has not taken what waits for it by then, that `error` or an `end` sent before included, loses its
   connection without it.

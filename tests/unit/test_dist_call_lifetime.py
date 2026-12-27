@@ -89,13 +89,20 @@ class Wire:
         assert service.take_text(self.controller, None, "node-a", "inst-a", message)
 
     def started(self, length: int | None) -> calling.Call:
-        """A call opened and granted, its head of `length` received."""
+        """A call opened and granted, its head of `length` received. A follower's, of no length, has said
+        that there is nothing to send for now, as one that waits for growth does."""
         call = self.open()
         self.hand_all(call)
         self.served[call.id].head(length, {})
         self.flush(call)
         assert call.head is not None
+        if length is None:
+            self.caught_up(call)
         return call
+
+    def caught_up(self, call: calling.Call) -> None:
+        self.served[call.id].mark("cursor", None)
+        assert self.flush(call) == ["mark"]
 
     def send(self, call: calling.Call, body: bytes) -> None:
         self.served[call.id].data(body)
@@ -461,6 +468,7 @@ def test_an_idle_follower_older_than_each_deadline_stays() -> None:
     other = other_call(wire)
     call = wire.started(None)
     wire.send(call, b"a line")
+    wire.caught_up(call)
     assert call.take() == b"a line"
     wire.hand_all(call)
 

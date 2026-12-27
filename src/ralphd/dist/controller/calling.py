@@ -13,7 +13,9 @@ long:
   [``unsent_open_is_bounded``];
 * **head**, from then until the head comes;
 * **body**, of a finite body, while credit that was sent is outstanding: anew at each data frame, and
-  when the credit sent goes from none to some, never at a top-up;
+  when the credit sent goes from none to some, never at a top-up. A follower's body is under it too while
+  more is to come: from its head, or from data that followed a `mark`, until the next `mark`, which says
+  that all there is for now was sent. A follower that waits for growth is under none;
 * **ending**, from the last byte the head announced, or the head of an empty body, until `end` or
   `error` [``cancel_is_bounded``];
 * **cancel**, from when the `cancel` is handed to the socket until `end` or `error`
@@ -21,7 +23,7 @@ long:
 
 A missed open, head or body deadline gives the call up, and its client is told ``worker_silent``. A
 missed ending or cancel ends the link (`LinkCalls.overdue`). A follower's head announces no length, so it
-has neither body nor ending deadline.
+has no ending deadline.
 
 A call that is given up is disposed of in one step [``abandoned_call_is_disposed``], whatever its state:
 an `open` not yet handed over is removed with its place and credit, a live call gets one `cancel` and
@@ -69,6 +71,7 @@ class Call:
         self.mark: frames.Frame | None = None  # the latest one
         self.data: deque[bytes] = deque()  # received and not yet taken
         self.received = 0  # bytes of the body that have come
+        self.caught_up = False  # a follower's `mark` came, and no data since
         self.ended = False  # its `end` or `error` is received
         self.given_up = False
         self.cancel_waits = False  # a `cancel` waits for the writer
@@ -107,6 +110,8 @@ class Call:
             self._head(what)
         elif what.type == "mark" and not self.given_up:
             self.mark = what
+            self.caught_up = True
+            self._progress()
             self.changed.set()
 
     def _head(self, head: frames.Frame) -> None:
@@ -122,26 +127,30 @@ class Call:
             return
         self.data.append(body)
         self.mark = None  # data came after it, so there was more: a later mark says when there is none
+        self.caught_up = False
         self.received += len(body)
         self._progress()
         self.changed.set()
 
     def _progress(self) -> None:
-        """The head or a data frame has come: which deadline a finite body is under from here."""
-        length = None if self.head is None else self.head["length"]
-        if length is None or self.ended:  # a follower, or no head yet: its deadline stands
+        """The head, a data frame or a mark has come: which deadline the body is under from here."""
+        if self.head is None or self.ended:  # no head yet: its deadline stands
             return
-        if self.received >= length:
+        length = self.head["length"]
+        if length is not None and self.received >= length:
             self._arm(ENDING_OVERDUE)
-        elif self.charge.sent:
+        elif self.charge.sent and self._awaits_data():
             self._arm("body")
         else:
             self._disarm()
 
-    def _body_is_short(self) -> bool:
-        """Whether the head of a finite body has come and not all the bytes it announced."""
-        length = None if self.head is None else self.head["length"]
-        return length is not None and self.received < length
+    def _awaits_data(self) -> bool:
+        """Whether the head has come and more is to come: of a finite body not all the bytes it
+        announced, of a follower's all but what a `mark` says is all for now."""
+        if self.head is None:
+            return False
+        length = self.head["length"]
+        return not self.caught_up if length is None else self.received < length
 
     def _ending(self, frame: frames.Frame) -> None:
         if self.ended:
@@ -188,7 +197,7 @@ class Call:
             return frames.encode_frame("cancel", **envelope, call=self.id).decode()
         outstanding = self.charge.sent
         granted = self.service.credit.grant(self.charge)
-        if not outstanding and self._body_is_short():
+        if not outstanding and self._awaits_data():
             self._arm("body")  # credit is out again
         return frames.encode_frame("grant", **envelope, call=self.id, credit=granted).decode()
 
