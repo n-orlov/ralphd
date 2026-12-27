@@ -202,7 +202,7 @@ async def test_a_killed_controller_leaves_the_last_frame_s_time(world, node, rec
 
 
 async def test_a_killed_controller_leaves_the_time_of_a_history_answer(world, node, recording) -> None:  # noqa: F811
-    """The answer's own frames commit nothing; the link records the contact a second later, once."""
+    """The answer's own frames commit nothing; the link's own timer, due at once, records the contact."""
     async with reading(world, node) as api_:
         written(node)
         world.controller.clock.advance(5)
@@ -211,7 +211,7 @@ async def test_a_killed_controller_leaves_the_time_of_a_history_answer(world, no
             assert (await api_.get("status"))[0] == 200
         assert world.ledger.read(lambda view: view.generation) == before
 
-        world.controller.clock.advance(1)
+        world.controller.clock.advance(0)
 
         assert after_a_kill(world) == (True, heard)
         assert world.ledger.read(lambda view: view.generation) == before + 1

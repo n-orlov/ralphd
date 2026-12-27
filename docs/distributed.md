@@ -2032,8 +2032,7 @@ once for all of one second: a frame's before the frame is handled, a `hello`'s a
 killed during a link so leaves the time to the next one. A contact is any frame of the node's link, a heartbeat too, and a `hello` that
 is the node's own by its installation and key, also one that gets no link: withdrawn, dropped, refused as
 unbound or under the stop, or stopping the controller. A frame of [the run service](#the-run-services-frames)
-commits nothing itself: the link records that contact at its next other frame, at its end, or one second
-later, whichever is first.
+commits nothing itself: the link records that contact right after it, on a timer of its own.
 
 **Heartbeats and the handshake timeout.** Each end queues a `heartbeat` on the link every
 `heartbeat_interval` seconds from the welcome on. It is not numbered or answered. Each end gives the other

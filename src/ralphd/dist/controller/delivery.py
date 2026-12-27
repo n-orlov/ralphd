@@ -22,7 +22,6 @@ from ralphd.dist.controller.controller import Controller, NodeLink, Sent
 from ralphd.dist.controller.ledger import Decision, Ledger, View, Write
 from ralphd.dist.protocol import frames, seam, transport
 
-CONTACT_DELAY = 1  # seconds until a link records the contact that a frame of the run service was
 MAX_UNREGISTERED_NAMES = 100  # past which a refused dial brings no new name into the history
 
 # the distinct names of the history that are not registered, stepping the index from name to name
@@ -87,11 +86,9 @@ def commit_contact(ledger: Ledger, node: str, at: float) -> None:
 
 def record_contact_soon(controller: Controller, ledger: Ledger, node: str, link: NodeLink) -> None:
     """The same for a frame of the run service, which takes no ledger lock and changes nothing durable
-    (E.1): the link records the contact itself, `CONTACT_DELAY` later, once for all that came by then."""
+    (E.1): the link records the contact itself, on a timer that is due at once, and at most once a second."""
     if link.contact_timer is None and int(link.heard_at) > link.contact:
-        link.contact_timer = controller.clock.call_later(
-            CONTACT_DELAY, partial(_contact_due, controller, ledger, node, link)
-        )
+        link.contact_timer = controller.clock.call_later(0, partial(_contact_due, controller, ledger, node, link))
 
 
 def _contact_due(controller: Controller, ledger: Ledger, node: str, link: NodeLink) -> None:
