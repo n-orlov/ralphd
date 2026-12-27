@@ -281,8 +281,14 @@ are the file's bytes as `application/json`, a document's `text/plain; charset=ut
 hold while the node's link lasts.
 
 The token is judged again in the step that admits the call, so a token revoked before it is `401` and the
-worker is sent nothing. A run that neither a job nor a run row names is `404` `run_not_found`, one with no
-accepted assignment `404` `not_assigned`, and one whose node has no welcomed link `503` `node_unreachable`.
+worker is sent nothing. A run that neither a job nor a run row names is `404` `run_not_found`, and one never
+assigned `404` `not_assigned`. An assigned run whose node has no welcomed link is `503` `node_unreachable`,
+whatever else holds.
+
+**An assignment is read once the catalogue has it accepted**, which the worker's `accepted` or an admitted
+manifest records. Until then a run's first assignment is `404` `not_assigned`, and a resumed run answers
+from its earlier accepted epochs. From then on a worker that lacks the assignment's record answers `502`
+`history_incomplete`, never an empty history or an earlier epoch's.
 [The run service's limits](distributed.md#the-run-services-credit) hold: past them `503` `busy`.
 
 The answer has the exact length of the body. **A cut body is never passed off as whole**: its last byte, or
@@ -355,7 +361,7 @@ with the reasons of its verb; the table lists those the API's routes add or shar
 | 404 | `run_not_found` | a single run's read, or a write on one run, of an id that nothing names |
 | 404 | `node_not_found` | a revocation of a name that has no node and no open enrolment token |
 | 404 | `token_not_found` | a revocation of an id no token has |
-| 404 | `not_assigned` | [a history read](#history-reads) of a run with no accepted assignment |
+| 404 | `not_assigned` | [a history read](#history-reads) of a run never assigned, or with no accepted assignment |
 | 404 | `not_found` | a history read of what the run directory has not, or of a file that is none of the operation's own |
 | 404 | `not_recorded` | a history read of what a run that records no history does not hold |
 | 409 | `command_id_reused` | the request id is bound to another request or to another principal's |

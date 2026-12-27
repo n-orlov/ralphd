@@ -2243,8 +2243,10 @@ of it.
 | `documents` | `notes.md`, `review-findings.md`, `composite-prd.md`, `debt.md` | without a `name`, `{"items": [{"name", "size"}]}` of those that are there; with one, that file |
 
 `open`'s arguments are `run`, `assignments`, the ids of the run's accepted assignments on the node, and a
-document's `name`. A worker that lacks the record of one of those assignments answers
-`history_incomplete`. A file that is not there is `not_found`, and `not_recorded` when none of the
+document's `name`. Which are accepted the catalogue alone says, whether the worker's `accepted` or an
+admitted manifest recorded it: an assignment committed and not yet accepted is named by no call, and a run
+with no other is `not_assigned`, its node linked. A worker that lacks the record of one of those
+assignments answers `history_incomplete`. A file that is not there is `not_found`, and `not_recorded` when none of the
 assignments' engines records history ([the upgrade from a1](#the-upgrade-from-a1)); the listing of such a
 run with no document is `not_recorded` too.
 

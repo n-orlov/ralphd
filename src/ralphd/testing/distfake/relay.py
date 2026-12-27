@@ -1,8 +1,8 @@
 """The websocket face of a `FrameProxy`, for links between real processes on loopback.
 
 A `FrameRelay` listens for one node's workers, dials the controller for each connection it accepts and
-passes every text frame through the proxy, so each mode of `ralphd.testing.distfake.proxy` acts on
-real sockets. Point a worker at `relay.url` instead of the controller's URL. A `closed` from the proxy
+passes every frame through the proxy, a worker's binary data frames among them, so each mode of
+`ralphd.testing.distfake.proxy` acts on real sockets. Point a worker at `relay.url` instead of the controller's URL. A `closed` from the proxy
 aborts that side's transport, and an `eof` half-closes its TCP stream. A connection made while the
 node is cut is aborted before the controller hears of it.
 
@@ -55,7 +55,10 @@ class _End:
             kind, data = await self._queue.get()
             if kind == "frame":
                 try:
-                    await transport.send_text(self.connection, data)
+                    if isinstance(data, str):
+                        await transport.send_text(self.connection, data)
+                    else:
+                        await self.connection.send(data)
                 except ConnectionClosed:
                     pass  # this end is gone: the frame is lost, as on a real network
             elif kind == "eof" and self.connection.transport.can_write_eof():
@@ -92,6 +95,7 @@ class FrameRelay:
             transport.abort(downstream)
             return
         self._connections.add(downstream)
+        transport.take_data_frames(downstream)  # the controller it stands for judges a binary frame
         ends: list[_End] = []
         try:
             async with transport.dial(self.target) as upstream:

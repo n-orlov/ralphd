@@ -5,6 +5,11 @@ The read is admitted in one step: the token judged again in a catalogue snapshot
 node has the run and which of its assignments are accepted, and the call opened with nothing awaited
 between [``authority_at_commit``]. So a revocation before that answers `401` and no frame is sent.
 
+The catalogue alone says which assignments are accepted, and the call names those: a later one that is
+committed and not yet accepted is not read, and a worker that lacks a named one's record answers
+`history_incomplete`. With no welcomed link to the run's node the read is `node_unreachable`, whatever the
+acceptance; with one and no accepted assignment it is `not_assigned`.
+
 The answer's head is sent once the worker's has come, with the exact length it announces. The body is
 passed on as the client takes it, a frame's credit free only then. **The last byte, or for an empty
 body the whole response, waits for the worker's `end`**: on an `error`, a lost link or a wrong length
@@ -78,20 +83,20 @@ class Read:
         def look(view: View) -> tuple[str, list[str]]:
             authority.still_holds(view, self.asked.principal, now=self.controller.clock.time())
             assignments.require_run(view, run)
-            accepted = view.rows(
-                "SELECT assignment_id, node FROM assignments WHERE run_id = ? AND delivery = 'accepted'"
-                " ORDER BY epoch",
-                (run,),
+            made = view.rows(
+                "SELECT assignment_id, node, delivery FROM assignments WHERE run_id = ? ORDER BY epoch", (run,)
             )
-            if not accepted:
+            if not made:
                 raise admin.Refused("not_assigned")
-            node = accepted[-1][1]
-            return node, [assignment for assignment, held_by in accepted if held_by == node]
+            node = made[-1][1]
+            return node, [one for one, held_by, delivery in made if delivery == "accepted" and held_by == node]
 
         node, named = self.ledger.read(look)
         link = self.controller.links.get(node)
         if link is None or not link.eligible or link.service is None:
             raise admin.Refused("node_unreachable")
+        if not named:
+            raise admin.Refused("not_assigned")  # committed, and its acceptance not yet known
         self.controller.clients.enter()
         try:
             return link.service.open(self.operation, {**self.arguments, "run": run, "assignments": named})
