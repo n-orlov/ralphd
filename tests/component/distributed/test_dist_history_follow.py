@@ -435,6 +435,109 @@ async def test_an_epoch_that_logged_nothing_is_marked_too(world, node, growing, 
             await followed.freed()
 
 
+def named(item: following.Item) -> bool:
+    """What ends a wait for a follower's verdict on its epoch: anything but a mark that names none."""
+    return not isinstance(item, following.Mark) or item.epoch is not None
+
+
+@pytest.mark.parametrize("lost", ["its_log", "the_iteration"])
+async def test_the_latest_iteration_s_lost_log_never_ends_an_epoch(world, node, growing, lost: str) -> None:
+    async with reading(world, node) as api_:
+        wrote(api_.run_dir, iterations=2, log_bytes=100)
+        await ran(api_)
+        first = log(api_.run_dir, 1).read_bytes()
+        if lost == "its_log":
+            log(api_.run_dir, 2).unlink()
+        else:
+            shutil.rmtree(log(api_.run_dir, 2).parent)
+
+        def at(number: int, offset: int) -> dict[str, str]:
+            return {"cursor": cursors.in_log("run-1", number, offset)}
+
+        # where to start, and what comes before the refusal
+        for start, expected in (
+            ({}, first), ({"tail": 0}, b""), ({"tail": 1000}, first), (at(1, 0), first), (at(1, 100), b""),
+            (at(2, 0), b""), (at(2, 40), b""), (at(2, 100), b""),
+        ):
+            followed = Followed(api_, growing, **start)
+            assert await followed.until(named) == following.Failed("history_incomplete", 2), start
+            assert followed.data() == expected, start
+            await followed.freed()
+
+
+async def test_the_lost_log_of_an_iteration_that_logged_nothing_is_missed(world, node, growing) -> None:
+    async with reading(world, node) as api_:
+        wrote(api_.run_dir, iterations=1, log_bytes=0)
+        await ran(api_)
+        log(api_.run_dir, 1).unlink()
+
+        for start in ({}, {"tail": 10}, {"cursor": cursors.in_log("run-1", 0, 0)}):
+            followed = Followed(api_, growing, **start)
+            assert await followed.until(named) == following.Failed("history_incomplete", 1), start
+            await followed.freed()
+
+
+@pytest.mark.parametrize("logged", [b"", b"one\n"], ids=["nothing", "a_line"])
+async def test_a_log_lost_while_its_engine_runs_ends_the_follower(world, node, growing, logged: bytes) -> None:
+    async with reading(world, node) as api_:
+        engine = engine_of(api_.run_dir, events=1, log_bytes=0)
+        engine.start()
+        log(api_.run_dir, 1).write_bytes(logged)
+        followed = Followed(api_, growing)
+        waits = await followed.caught_up()
+
+        log(api_.run_dir, 1).unlink()
+
+        assert await followed.until(named) == following.Failed("history_incomplete", 1)
+        again = Followed(api_, growing, cursor=waits.cursor)
+        assert await again.until(named) == following.Failed("history_incomplete", 1)
+        again.follower.close()
+        engine.close()
+        await followed.freed()
+
+
+@pytest.mark.parametrize(
+    "sizes", [(0,), (0, 0), (100, 0), (0, 100)], ids=["empty", "two_empty", "empty_last", "empty_first"]
+)
+async def test_intact_logs_of_no_bytes_end_their_epoch(world, node, growing, sizes: tuple[int, ...]) -> None:
+    async with reading(world, node) as api_:
+        wrote(api_.run_dir, iterations=len(sizes), log_bytes=100)
+        for number, size in enumerate(sizes, 1):
+            if not size:
+                log(api_.run_dir, number).write_bytes(b"")
+        await ran(api_)
+        end = max(((number, size) for number, size in enumerate(sizes, 1) if size), default=(0, 0))
+
+        followed = Followed(api_, growing)
+        mark = await followed.complete(1)
+        assert cursors.log_place(mark.cursor, "run-1") == end
+        assert followed.data() == logs_of(api_.run_dir)
+        for start in ({"cursor": mark.cursor}, {"cursor": cursors.in_log("run-1", len(sizes), sizes[-1])}):
+            again = Followed(api_, growing, **start)
+            assert await again.complete(1) == mark, start
+            assert not again.records
+            again.follower.close()
+        await followed.freed()
+
+
+async def test_an_epoch_that_never_started_is_not_ended_over_a_lost_log(world, node, around, growing) -> None:
+    async with around() as api_:
+        wrote(api_.run_dir, iterations=2, log_bytes=100)
+        _, assignment = resumed(world)
+        await api_.accepted(assignment)
+        done = manifests.completion(2, outcome="aborted", evidence="cancelled")
+        await node.records.never_start(assignment, {**done, "assignment": assignment, "epoch": 2}, "cancelled")
+        followed = Followed(api_, growing)
+        assert cursors.log_place((await followed.complete(2)).cursor, "run-1") == (2, 100)
+        await followed.freed()
+
+        log(api_.run_dir, 2).unlink()
+        followed = Followed(api_, growing)
+        assert await followed.until(named) == following.Failed("history_incomplete", 2)
+        assert followed.data() == log(api_.run_dir, 1).read_bytes()
+        await followed.freed()
+
+
 # --- committed, and not yet accepted ------------------------------------------------------------------
 
 

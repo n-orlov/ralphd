@@ -17,8 +17,11 @@ one that names no epoch is an earlier engine's, since each engine that records h
 the epochs before left without a record is passed over. When none of the epochs records history the latest
 one decides alone, and nothing of the directory is looked at but for the final cursor.
 
-**A record that was lost is never taken for one that was not written.** Before a mark names the epoch, the
-iteration that ``status.json`` names has to have its record, for an engine writes its status after it.
+**What was lost is never taken for what was not written.** An iteration that has its record has its log,
+for an engine makes the log, though empty, before the record: without it the call ends with
+``history_incomplete``, the latest iteration's too. Before a mark names the epoch, and before a cursor past
+what the logs hold is refused, the iteration that ``status.json`` names has to have its record, for an
+engine writes its status after it.
 
 A frame ends a line, or is a piece of one that no frame holds whole, or is the last of its iteration. An
 unfinished line is kept back until its newline is there or its iteration has ended, so that the last
@@ -143,15 +146,18 @@ class Following:
         """Start at `offset` of iteration `number`, which the logs have to hold; at the stream's start for
         one before it."""
         latest = history._numbered(self.run)
+        if number > latest:
+            yield from self._recorded()  # it may be of an iteration that was lost
         if not 0 < number <= latest:
             raise reading.Refused(history.BAD_CURSOR)
         followed = self.first is not None and number >= self.first
         if followed and (yield from history._record(self.run, number, latest)) is None:
+            yield from self._recorded()
             raise reading.Refused(history.BAD_CURSOR)
         yield b""
         log = _log(number)
         found = history._found(self.run, log.name, log.own)
-        if found is None and followed and number < latest:
+        if found is None and followed and (number < latest or offset):
             raise reading.Refused(f"{history.HISTORY_INCOMPLETE}:{number}")
         if offset > (0 if found is None else found.st_size):
             raise reading.Refused(history.BAD_CURSOR)
@@ -214,7 +220,7 @@ class Following:
                 if record is not None:
                     ended = self.number < latest or self.over or record.get("endedAt") is not None
                     yield b""
-                    frame, size = self._frame(latest, ended, limit)
+                    frame, size = self._frame(ended, limit)
                     if frame:
                         return frame
                     if self.number < latest and self.offset == size:
@@ -252,18 +258,14 @@ class Following:
         if history._found(self.run, "/".join(place), lambda found: found == place) is None:
             raise reading.Refused(f"{history.HISTORY_INCOMPLETE}:{number}")
 
-    def _frame(self, latest: int, ended: bool, limit: int) -> tuple[bytes, int]:
-        """The frame from the current place of its log, none when nothing of it can be sent yet, and the
-        log's size."""
+    def _frame(self, ended: bool, limit: int) -> tuple[bytes, int]:
+        """The frame from the current place of the log of an iteration that has its record, none when
+        nothing of it can be sent yet, and the log's size."""
         log = _log(self.number)
         try:
             fd, found = self.run.open(log.name, log.own)
         except FileNotFoundError:
-            if self.number < latest:
-                raise reading.Refused(f"{history.HISTORY_INCOMPLETE}:{self.number}") from None
-            if self.offset:
-                raise reading.Refused(reading.CHANGED) from None
-            return b"", 0
+            raise reading.Refused(f"{history.HISTORY_INCOMPLETE}:{self.number}") from None
         except (confine.Outside, UnreadableRecord):
             raise reading.Refused(history.NOT_FOUND) from None
         try:

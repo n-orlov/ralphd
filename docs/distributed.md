@@ -2327,8 +2327,9 @@ header is canonical JSON and a newline, with the `iteration`, the `offset` of th
 line that no frame holds whole; or `last`, they are the last of their iteration. An unfinished line waits
 for its newline or for the end of its iteration, which has ended when a later one exists, its record gives
 its end, or the followed epoch's engine is over: so an iteration's last bytes always come marked `last`, or
-end a line. A place the logs have not is `bad_cursor`, a missing iteration below the latest is
-`history_incomplete:<number>`, and a log that was replaced or shrank ends the call with `changed`.
+end a line. A place the logs have not is `bad_cursor`, a missing iteration below the latest, or a lost log or
+record of the latest, is `history_incomplete:<number>`, and a log that was replaced or shrank ends the call
+with `changed`.
 
 A `mark` says that all there is for now has been sent, with the cursor of the place after it; it ends
 nothing, at most one waits in a call, and the same one is not sent twice. The worker then looks again every
@@ -2353,9 +2354,12 @@ place after the last byte that the run directory holds, theirs included. **When 
 latest alone decides** between the mark of one that never started and `not_recorded`, whatever the run
 directory holds or lacks of the others.
 
-**A lost record is never taken for one that was not written yet.** An engine writes `status.json` after the
-record of the iteration it names. Before a mark names the epoch, the worker looks for that record, if the
-iteration is of a recording epoch the call names, and answers `history_incomplete:<number>` without it.
+**What was lost is never taken for what was not written yet.** An engine makes an iteration's log, though it
+stays empty, before the record, and writes `status.json` after the record of the iteration it names. So a
+followed iteration that has its record and no log ends the call with `history_incomplete:<number>`, the
+latest one too, while the engine runs as after it. Before a mark names the epoch, and before a cursor past
+what the logs hold is refused, the worker looks for the record of the iteration that `status.json` names, if
+it is of a recording epoch the call names, and answers `history_incomplete:<number>` without it.
 
 **The controller opens a call only for an accepted latest epoch**, and names the accepted epochs up to it.
 While the run has no assignment or the latest one's acceptance is not in the catalogue, the follower says
