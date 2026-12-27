@@ -2178,8 +2178,10 @@ second. The answer to a `cancel` with none decided is `error` with the reason `c
 
 Each side has **one writer** (`ralphd.dist.protocol.writer`). It hands frames to the socket one at a time,
 each only when the connection's own send buffer is below 64 KiB, and chooses a frame only then, so a frame
-never waits in the process behind more than that and one frame. At the worker it runs from the `welcome`
-on; the frames before that, the opening and the `hello`, are sent one by one.
+never waits in the process behind more than that and one frame. The send buffer is everything of the
+connection that the process still holds: with TLS also what waits, encrypted, for the TCP socket. At the
+worker it runs from the `welcome` on; the frames before that, the opening and the `hello`, are sent one by
+one.
 
 Two queues wait for it: the protocol's frames, in the order they were queued, and the run service's. **The
 protocol's go first** ([`control_before_bulk`]); after 32 of them, or 256 KiB of them, in a row, one

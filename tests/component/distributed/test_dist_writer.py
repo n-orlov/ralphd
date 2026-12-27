@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import socket
 import types
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -12,7 +16,7 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
-from ralphd.dist.controller import calling, credit, service
+from ralphd.dist.controller import calling, credit, service, tls
 from ralphd.dist.controller.controller import NodeLink
 from ralphd.dist.protocol import calls, frames, seam, transport, writer
 from ralphd.dist.worker import serving
@@ -21,6 +25,7 @@ from ralphd.testing.distfake import manifests
 from ralphd.testing.distfake.clock import FakeClock
 from tests.component.distributed.test_dist_guards_writer import a1, drained, opened, said, scripted
 from tests.component.distributed.test_dist_service_frames import linked
+from tests.component.distributed.test_dist_tls import certificates  # noqa: F401 - fixtures
 from tests.component.distributed.test_dist_worker_start import controller, node  # noqa: F401 - fixtures
 from tests.event_wait import wait_bound, wait_for_event_async
 
@@ -138,6 +143,125 @@ async def test_the_wire_takes_a_frame_only_below_64_kib_buffered(buffered: int, 
     await transport.Wire(connection).writable()
 
     assert (writer.BUFFER_LIMIT, state["drained"]) == (64 * 1024, waits)
+
+
+# --- the send buffer of a real connection --------------------------------------------------------------
+
+
+SOCKET_BUFFER = 64 * 1024  # of each socket, so that a paused peer soon leaves the rest in this process
+
+
+def held(connection: Any) -> int:
+    """The bytes of `connection` that this process still holds, asked of the TCP transport itself."""
+    outer = connection.transport
+    if outer.get_extra_info("ssl_object") is None:
+        return outer.get_write_buffer_size()
+    secured = outer._ssl_protocol
+    return type(secured)._get_write_buffer_size(secured) + secured._transport.get_write_buffer_size()
+
+
+class Watched(transport.Wire):
+    """The production wire, which notes what the process holds as each frame is handed over."""
+
+    def __init__(self, connection: Any) -> None:
+        super().__init__(connection)
+        self.found: list[int] = []
+
+    async def send(self, frame: writer.Frame) -> None:
+        self.found.append(held(self.connection))
+        await super().send(frame)
+
+
+@contextlib.asynccontextmanager
+async def ends_of(certificates: Path, secured: bool, side: str) -> AsyncIterator[tuple[Any, Any]]:  # noqa: F811
+    """Both ends of a connection of the production transport over loopback: that of `side`, which
+    writes, and its peer, which reads nothing until it is told to."""
+    accepted = asyncio.get_running_loop().create_future()
+
+    async def handler(connection: Any) -> None:
+        accepted.set_result(connection)
+        await connection.wait_closed()
+
+    named = {"cert": str(certificates / "loopback.pem"), "key": str(certificates / "loopback.key")}
+    context = tls.server_context(named, "cert", "key") if secured else None
+    async with transport.listen(handler, "127.0.0.1", 0, ssl=context) as server:
+        url = f"{'wss' if secured else 'ws'}://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        trusted = transport.tls_context(url, str(certificates / "ca.pem") if secured else None)
+        async with transport.dial(url, ssl=trusted) as dialled:
+            pair = [await accepted, dialled]
+            sender, peer = pair if side == "controller" else reversed(pair)
+            sender.transport.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, SOCKET_BUFFER)
+            peer.transport.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, SOCKET_BUFFER)
+            peer.transport.pause_reading()
+            try:
+                yield sender, peer
+            finally:
+                for connection in pair:
+                    transport.abort(connection)
+
+
+SECURED = pytest.mark.parametrize("secured", [False, True], ids=["ws", "wss"])
+SIDES = pytest.mark.parametrize("side", ["controller", "worker"])
+
+
+@SECURED
+@SIDES
+@pytest.mark.parametrize(
+    "bulk", [["e" * 900_000], ["e" * 30_000] * 40], ids=["one_large_event", "many_events"]
+)
+async def test_a_frame_waits_while_the_process_holds_64_kib(
+    certificates, secured: bool, side: str, bulk: list[str]  # noqa: F811
+) -> None:
+    """A peer that stops reading holds back the next frame, whichever layer the bytes wait in."""
+    async with ends_of(certificates, secured, side) as (sender, peer):
+        outbox, wire = writer.Outbox(), Watched(sender)
+        for frame in (*bulk, "heartbeat"):
+            outbox.put_nowait(frame)
+        writing = asyncio.ensure_future(writer.Writer(wire, outbox, Waiting()).run())
+        try:
+            total = len(bulk) + 1
+            await wait_for_event_async(
+                lambda: bool(sender.drain_waiters) or len(wire.found) == total or None, what="a full buffer"
+            )
+            handed = len(wire.found)
+            assert handed < total and not outbox.empty()  # the heartbeat is not chosen yet
+            if len(bulk) == 1:
+                assert handed == 1 and held(sender) >= writer.BUFFER_LIMIT
+
+            peer.transport.resume_reading()
+            order = [await asyncio.wait_for(transport.recv_text(peer), wait_bound()) for _ in range(total)]
+        finally:
+            writing.cancel()
+
+    assert order == [*bulk, "heartbeat"]
+    assert len(wire.found) == total and max(wire.found) < writer.BUFFER_LIMIT
+
+
+@SECURED
+async def test_a_writer_that_waits_for_the_send_buffer_ends_with_the_connection(
+    certificates, secured: bool  # noqa: F811
+) -> None:
+    async with ends_of(certificates, secured, "controller") as (sender, _):
+        outbox = writer.Outbox()
+        for frame in ("e" * 900_000, "heartbeat"):
+            outbox.put_nowait(frame)
+        writing = asyncio.ensure_future(writer.Writer(transport.Wire(sender), outbox, Waiting()).run())
+        await wait_for_event_async(lambda: sender.drain_waiters or writing.done() or None, what="a full buffer")
+        transport.abort(sender)
+
+        with pytest.raises(transport.LINK_ERRORS):
+            await asyncio.wait_for(writing, wait_bound())
+
+
+async def test_a_wire_of_a_connection_already_lost_leaves_the_error_to_the_send(certificates) -> None:  # noqa: F811
+    async with ends_of(certificates, True, "controller") as (sender, _):
+        transport.abort(sender)
+        await sender.wait_closed()
+        wire = transport.Wire(sender)
+        await wire.writable()
+
+        with pytest.raises(transport.LINK_ERRORS):
+            await wire.send("heartbeat")
 
 
 # --- the calls take turns ----------------------------------------------------------------------------

@@ -392,11 +392,35 @@ async def send_text(connection: ClientConnection | ServerConnection, text: str) 
     await connection.send(text, text=True)
 
 
+def _count_beneath_tls(transport: Any) -> None:
+    """Let a TLS transport count what waits in the TCP transport beneath it as its own send buffer, in
+    its size and in its flow control. asyncio counts only what TLS has not passed down, which is nothing
+    until the TCP transport is full, and a frame of any size is passed down whole.
+
+    asyncio offers no public way to the TCP transport. Its names are not looked up with a default: a
+    release without them must fail each TLS link and not lose the bound in silence.
+    """
+    extra = getattr(transport, "get_extra_info", None)  # a connection in memory has none
+    if extra is None or extra("ssl_object") is None:
+        return
+    tls = transport._ssl_protocol
+    tcp = None if tls is None else tls._transport
+    if tcp is None:
+        return  # the connection is lost, and the send raises
+    # TLS judges the size again when it writes and when the TCP transport tells it to go on, so it must be
+    # told once that is empty: at any other limit the last answer could be "full", and none would follow
+    tcp.set_write_buffer_limits(high=0)
+    within = tls._get_write_buffer_size
+    tls._get_write_buffer_size = lambda: within() + tcp.get_write_buffer_size()
+
+
 class Wire:
-    """A connection as its writer writes to it (``ralphd.dist.protocol.writer.Wire``)."""
+    """A connection as its writer writes to it (``ralphd.dist.protocol.writer.Wire``). Its send buffer is
+    all that waits in this process, under TLS too."""
 
     def __init__(self, connection: ClientConnection | ServerConnection) -> None:
         self.connection = connection
+        _count_beneath_tls(connection.transport)
 
     async def writable(self) -> None:
         # a connection in memory has no send buffer to ask
