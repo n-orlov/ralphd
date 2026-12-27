@@ -2178,6 +2178,32 @@ first of `end`, `error` and the answer to a `cancel` that is decided wins. A `ca
 and marks not yet sent; the ending already decided, if there is one, is the answer, and there is no
 second. The answer to a `cancel` with none decided is `error` with the reason `cancelled`.
 
+**Limits.** A time that a frame waits for the writer ends no link. A frame is sent whole, and how long one
+may take is judged by the deadlines of the [link](#links) alone. Three things follow.
+
+* **A peer that still sends and no longer reads.** A worker that keeps to the protocol and receives no
+  frame of its link ends it after its own `heartbeat_deadline`, whatever its handler does. That key is in
+  the worker's configuration and may differ from the controller's. The controller may end the link
+  earlier: for a missed ending, for a cancel handed over and not answered, or for one of the link's own
+  reasons. If the peer keeps sending, ignores its own deadline and none of these deadlines of the
+  controller is running, the controller has no general deadline for a writer that is blocked. The link's
+  calls and credit are bounded by `link_max_calls` and `link_credit_frames`, but viewers who wait count
+  against `max_clients`, and the protocol's frames queue without a bound while the writer is blocked. So
+  the controller's memory and availability are not guaranteed against such a peer.
+  [Revoking](#revocation) the node's key ends its link.
+* **A cancel's deadline covers its way to the worker and its answer's way back** (`call_limit`): every frame
+  already handed over, a frame begun before the worker learns of the cancel, and the time the send
+  buffers take to drain. Either way can use up the time although neither side has gone a
+  `heartbeat_deadline` without hearing the other, so the link can be ended although it would otherwise
+  have been kept. One large frame can be enough, with equal heartbeat deadlines too. With a backlog that
+  keeps coming back, cuts and reconnects can repeat, and a follower may make no progress. `call_limit` must
+  exceed the longest such exchange that the installation expects: the longer of the two
+  `heartbeat_deadline`s alone is no guarantee. The remedy is a smaller backlog, or a longer `call_limit`
+  where that exchange is bounded. No finite value covers every delay.
+* **A finite read other than a download, whose next grant waits.** Once its head has come, a read whose
+  next grant waits behind a blocked writer has no deadline of its own, whatever `call_limit` says: it ends
+  with the link, or when its client gives up.
+
 ### The worker's reading
 
 The worker reads the files of its calls (`ralphd.dist.worker.reading`) in one pool of `read_threads`
