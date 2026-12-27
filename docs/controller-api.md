@@ -391,8 +391,10 @@ dropped short of the announced length:
 
 - `stale` `true` when its node has no welcomed link, with `last_contact`, the time of the last contact with
   the node, in whole seconds; else `stale` `false` and `last_contact` `null`, a run that no node has yet too.
-  It is the same whether the controller saw the link end or was killed during it, since
-  [each contact is recorded](distributed.md#links) as it is made. It is `null` for a node that was never heard;
+  [Each contact is recorded](distributed.md#links) as it is made, so a controller killed during the link
+  leaves its time to the next one. Only an answer to a history read is never recorded: the running
+  controller counts it, and one started since tells the last recorded contact, such as the heartbeats the
+  worker sends beside its answers. It is `null` for a node that was never heard;
 - `held`, the causes of its holds, when it has any, and `stopped`, the causes of the stop, when the
   controller is stopped.
 

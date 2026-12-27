@@ -227,7 +227,7 @@ class Read:
             node = self.node
             named |= {
                 "history": "unavailable", "node": node, "run": str(self.asked.target),
-                **self.ledger.read(lambda view: reads.stale(view, node, self.controller.links)),
+                **self.ledger.read(lambda view: reads.stale(view, node, self.controller)),
             }
             more.append((b"x-history", b"unavailable"))
         said = codec.canonical_dumps({**admin.refusal(reason), **named, "status": status})

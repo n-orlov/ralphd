@@ -7,6 +7,7 @@ The controller, its API, node-a's worker and the link are real, as in ``test_dis
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import shutil
 import sqlite3
@@ -185,7 +186,7 @@ def recording(monkeypatch) -> None:
 def after_a_kill(world) -> tuple:  # noqa: F811
     """What another controller over the same catalogue says of run-1, this one's link ends unseen."""
     other = Controller(clock=FakeClock())
-    said = world.ledger.read(lambda view: reads.run(view, "run-1", other.links))
+    said = world.ledger.read(lambda view: reads.run(view, "run-1", other))
     return said["stale"], said["last_contact"]
 
 
@@ -201,20 +202,47 @@ async def test_a_killed_controller_leaves_the_last_frame_s_time(world, node, rec
             assert after_a_kill(world) == (True, now(world))
 
 
-async def test_a_killed_controller_leaves_the_time_of_a_history_answer(world, node, recording) -> None:  # noqa: F811
-    """The answer's own frames commit nothing; the link's own timer, due at once, records the contact."""
+async def test_a_history_answer_is_a_contact_that_leaves_the_catalogue_as_it_was(  # noqa: F811
+    world, node, around, recording, tmp_path
+) -> None:
+    """The run service's frames never change what is durable (E.1), at once, later or as their link ends:
+    the running controller tells their time, and the next one that of the last other frame."""
+
+    def catalogue() -> list[str]:
+        with contextlib.closing(sqlite3.connect(tmp_path / "catalogue.db")) as conn:
+            return list(conn.iterdump())
+
+    async with around() as api_:
+        written(node)
+        # the worker's one other frame: how run-1's cancelled epoch finished
+        await wait_for_event_async(lambda: api_.link.heard_at, what="the last frame but the run service's")
+        other, before = now(world), catalogue()
+        world.controller.clock.advance(2)
+        for path in OPERATIONS.values():
+            assert (await api_.get(path))[0] == 200, path
+        await api_.freed()
+        heard = now(world)
+        world.controller.clock.advance(1)  # whatever a frame has left to be done by then
+        assert catalogue() == before
+
+        await api_.cut()
+
+        assert summaries(await of_the_run(world, api_.port, api_.bearer)) == [("node-a", True, heard)] * 3
+        await unavailable(api_, "node_unreachable", stale=True, last_contact=heard)
+        assert after_a_kill(world) == (True, other)
+
+
+async def test_the_heartbeat_after_a_history_answer_is_recorded(world, node, recording) -> None:  # noqa: F811
+    """In the second of the answer too: what the answer leaves unrecorded hides no other frame."""
     async with reading(world, node) as api_:
         written(node)
         world.controller.clock.advance(5)
-        heard, before = now(world), world.ledger.read(lambda view: view.generation)
-        for _ in range(2):
-            assert (await api_.get("status"))[0] == 200
-        assert world.ledger.read(lambda view: view.generation) == before
-
-        world.controller.clock.advance(0)
-
-        assert after_a_kill(world) == (True, heard)
-        assert world.ledger.read(lambda view: view.generation) == before + 1
+        hello = after_a_kill(world)
+        assert (await api_.get("status"))[0] == 200
+        assert after_a_kill(world) == hello
+        node.clock.advance(1000)
+        await wait_for_event_async(lambda: api_.link.heard_at, what="the heartbeat")
+        assert after_a_kill(world) == (True, now(world))
 
 
 async def test_frames_of_one_second_record_one_contact(world, node, recording) -> None:  # noqa: F811

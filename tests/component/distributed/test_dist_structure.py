@@ -605,12 +605,9 @@ CALLS: dict[str, str] = {
     " protocol.ordering.Inbound.offer protocol.ordering.Inbound.next !dispose_refused_frames",
     "controller.links._decoded": "protocol.frames.decode_frame",
     "controller.links._control": "controller.delivery.retransmit",
-    "controller.links._record_contact": "controller.delivery.record_contact controller.delivery.record_contact_soon",
     "controller.delivery.commit_contact.record": "contacted",
     "controller.delivery.commit_contact": "&commit_contact.record controller.ledger.Ledger.transition",
     "controller.delivery.record_contact": "commit_contact",
-    "controller.delivery.record_contact_soon": "&_contact_due protocol.clock.SystemClock.call_later",
-    "controller.delivery._contact_due": "record_contact",
     "controller.assignments.receive_frame": "&receive_frame.stops &receive_frame.holds &receive_frame.duplicate"
     " &receive_frame.ordinary controller.classification.receive",
     "controller.classification.receive": "&receive.decide controller.ledger.Ledger.transition",
@@ -884,7 +881,7 @@ CALLS: dict[str, str] = {
     # -- the opening of a link (PRD C.2), at both ends --
     "controller.links._serve": "controller.opening.hear accept_hello admit receive controller.delivery.end_link"
     " controller.opening.count*3 controller.opening.Openings.welcomed controller.service.take_data _deliver"
-    " _record_contact controller.delivery.commit_contact",
+    " controller.delivery.record_contact controller.delivery.commit_contact",
     # -- the run service's frames (PRD E.1) --
     "controller.links.receive": "_take controller.service.take_text",
     "controller.service.take_text": "controller.assignments.receive_frame !service_changes_nothing"

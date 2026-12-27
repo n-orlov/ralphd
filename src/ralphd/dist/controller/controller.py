@@ -49,9 +49,9 @@ class NodeLink:
     attempt: int | None = None  # of the hello that opened it
     connection: Any = None
     heard: float | None = None  # when the last frame came after the hello, on the clock
-    heard_at: float | None = None  # the same moment as the clock's time of day
+    # the clock's time of day when the last frame came that may change what is durable: none of the run service's
+    heard_at: float | None = None
     contact: int = 0  # the second of the last contact with the node that the catalogue holds from this link
-    contact_timer: Timer | None = None  # of recording what the run service's frames leave to be recorded
     numbered: int = 0  # the link number of the last numbered frame queued
     # the frames handed to this link, sent in the order they were queued
     outbox: Outbox = field(default_factory=Outbox)
@@ -113,5 +113,7 @@ class Controller:
         # the requests waiting for a command's answer, by command id
         self.awaited: dict[str, list[asyncio.Future[None]]] = {}
         self.links: dict[str, NodeLink] = {}  # by node name: what is connected now, never durable
+        # node name -> the time of day of the last frame of a link of its, of any kind; never durable
+        self.heard: dict[str, float] = {}
         self.link_ids = itertools.count(1)
         self.refusals = Refusals(clock)  # what is counted of this minute's refusals, never durable

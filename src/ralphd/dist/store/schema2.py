@@ -93,7 +93,7 @@ STATEMENTS: tuple[str, ...] = (
     "ALTER TABLE nodes ADD COLUMN manifest_limit INTEGER",
     "ALTER TABLE nodes ADD COLUMN manifest_refused INTEGER",
     # when the controller last had contact with the node (E.5): the second of the last hello of its
-    # own or of the last frame of its link, written while the link lasts
+    # own or of the last frame of its link, but for the run service's, written while the link lasts
     "ALTER TABLE nodes ADD COLUMN contact_at TEXT",
     # rebuilt, not altered: the two checks are across columns. The rowids, which order deliveries, stay
     """CREATE TABLE command_bindings_2 (

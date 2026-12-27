@@ -37,7 +37,7 @@ def record_disconnect(
     heard: float | None = None,
 ) -> None:
     """A row of `node`'s disconnect history. That of a `refused_dial` is written only if it is due. With
-    `heard`, when the last frame came on the link, that is the node's last contact from here (E.5)."""
+    `heard`, the link's `heard_at`, that is the node's last contact from here (E.5)."""
     at = stamp(controller.clock.time())
 
     def decide(view: View) -> Decision:
@@ -58,16 +58,20 @@ def stamp(at: float) -> str:
     return datetime.fromtimestamp(at, UTC).isoformat()
 
 
+def contact_time(at: float) -> str:
+    """The time of a contact with a node as it is held and told, in whole seconds (E.5)."""
+    return stamp(int(at))
+
+
 def contacted(node: str, at: float) -> Write:
-    """The controller had contact with `node` at `at`, which the catalogue holds in whole seconds; an
-    earlier time than it holds changes nothing."""
+    """The controller had contact with `node` at `at`; an earlier time than the catalogue holds changes nothing."""
     return Write(
-        "UPDATE nodes SET contact_at = MAX(COALESCE(contact_at, ''), ?) WHERE name = ?", (stamp(int(at)), node)
+        "UPDATE nodes SET contact_at = MAX(COALESCE(contact_at, ''), ?) WHERE name = ?", (contact_time(at), node)
     )
 
 
 def record_contact(ledger: Ledger, node: str, link: NodeLink) -> None:
-    """Commit when `link` was last heard, if that is a later second than the catalogue holds, so that a
+    """Commit the `heard_at` of `link`, if that is a later second than the catalogue holds, so that a
     controller killed before the link's end leaves the time (E.5)."""
     if link.heard_at is None or int(link.heard_at) <= link.contact:
         return
@@ -82,19 +86,6 @@ def commit_contact(ledger: Ledger, node: str, at: float) -> None:
         return Decision([contacted(node, at)])
 
     ledger.transition(record)
-
-
-def record_contact_soon(controller: Controller, ledger: Ledger, node: str, link: NodeLink) -> None:
-    """The same for a frame of the run service, which takes no ledger lock and changes nothing durable
-    (E.1): the link records the contact itself, on a timer that is due at once, and at most once a second."""
-    if link.contact_timer is None and int(link.heard_at) > link.contact:
-        link.contact_timer = controller.clock.call_later(0, partial(_contact_due, controller, ledger, node, link))
-
-
-def _contact_due(controller: Controller, ledger: Ledger, node: str, link: NodeLink) -> None:
-    link.contact_timer = None
-    if controller.links.get(node) is link:
-        record_contact(ledger, node, link)
 
 
 def _dial_is_due(view: View, node: str, at: str) -> bool:
@@ -119,9 +110,6 @@ def forget(link: NodeLink) -> None:
     if link.timer is not None:
         link.timer.cancel()
         link.timer = None
-    if link.contact_timer is not None:
-        link.contact_timer.cancel()
-        link.contact_timer = None
     link.unacked.clear()
     if link.service is not None:
         link.service.lose()

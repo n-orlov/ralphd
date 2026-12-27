@@ -249,12 +249,15 @@ async def _beat(controller: Controller, node: str, link: int, interval: float) -
         delivery.send(current, "heartbeat")
 
 
-def _record_contact(controller: Controller, ledger: Ledger, node: str, link: NodeLink, message: str | bytes) -> None:
-    """The link was heard, by `message`: at once, or soon for the run service's frames."""
-    if isinstance(message, str) and frames.service_type(message) is None:
-        delivery.record_contact(ledger, node, link)
-    else:
-        delivery.record_contact_soon(controller, ledger, node, link)
+def _heard(controller: Controller, node: str, link: NodeLink, message: str | bytes) -> bool:
+    """The link was heard, by `message`. Whether that may be recorded: a frame of the run service never
+    changes what is durable (E.1), so only the running controller knows of it."""
+    link.heard = controller.clock.monotonic()
+    at = controller.heard[node] = controller.clock.time()
+    if not isinstance(message, str) or frames.service_type(message) is not None:
+        return False
+    link.heard_at = at
+    return True
 
 
 async def serve_link(
@@ -277,9 +280,10 @@ async def serve_link(
     unnumbered ones are handled (``assignments.handles``), and the run service's text and data frames
     (``ralphd.dist.controller.service``): any other ends the link.
 
-    With `record_contacts`, which the process start gives, each second in which the link is heard is
-    committed as the node's last contact (E.5), before the frame heard is handled, and so is a `hello`
-    of the node's own that gets no link; without it, only an admitted `hello` and the link's end are.
+    With `record_contacts`, which the process start gives, each second in which the link is heard by a
+    frame that is none of the run service's is committed as the node's last contact (E.5), before the frame
+    is handled, and so is a `hello` of the node's own that gets no link; without it, only an admitted
+    `hello` and the link's end are.
     """
     openings = opening.Openings(controller, ledger, deadline)
     watch = openings.accepted(connection)
@@ -358,10 +362,9 @@ async def _serve(
                 heard = True
                 current = controller.links.get(node)
                 if current is not None and current.link == link:
-                    current.heard = controller.clock.monotonic()
-                    current.heard_at = controller.clock.time()
-                    if record_contacts:
-                        _record_contact(controller, ledger, node, current, message)
+                    may_record = _heard(controller, node, current, message)
+                    if may_record and record_contacts:
+                        delivery.record_contact(ledger, node, current)
             if isinstance(message, str):
                 kept = receive(controller, ledger, node, installation, message)
             else:
