@@ -272,6 +272,10 @@ NOMINATED_WAVE: dict[tuple[str, str], str] = {
         "service: a waiting call's frame did not go after a row of a1's frames",
     ("endings_do_not_queue", "a_cancel_behind_a_waiting_queue"):
         "service: the answer to a cancel or the pair of an ending waited behind the queues",
+    ("hung_read_keeps_its_thread", "four_hung_reads_cancelled"):
+        "service: a fifth call got a thread that four hung reads keep",
+    ("disk_read_is_bounded", "a_hung_read"):
+        "service: a hung read did not end its call busy at half the call limit",
 }
 
 

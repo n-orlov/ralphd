@@ -898,6 +898,14 @@ CALLS: dict[str, str] = {
     "controller.calling.Call.leave": "Call._dispose",
     "controller.calling.Call._dispose": "!abandoned_call_is_disposed",
     "controller.config.load_config": "!call_limit_covers_heartbeat",
+    # -- the worker's reading for a call (E.2) --
+    "worker.link.SocketLink._serve_call": "SocketLink.opener",
+    "worker.link.SocketLink.opener": "worker.reading.Readers.serve",
+    "worker.reading.Readers.serve": "_Reading.run",
+    "worker.reading._Reading.run": "_Reading._send",
+    "worker.reading._Reading._send": "_Reading._step*2",
+    "worker.reading._Reading._step": "Pool.drop !disk_read_is_bounded",
+    "worker.reading.Pool.drop": "!hung_read_keeps_its_thread",
     # -- the one writer of each side (E.3) --
     "controller.links._deliver": "protocol.writer.Writer.run",
     "worker.link.SocketLink._start_writer": "SocketLink._write",
@@ -1047,6 +1055,7 @@ ENTRIES: dict[str, str] = {
         "dead_candidate_replaced token_withheld_on_mismatch "
         "prefix_verified_before_send record_equality reissue_every_start run_root_binding scan_until_stable "
         "service_passes_the_backlog control_before_bulk bulk_not_starved "
+        "disk_read_is_bounded hung_read_keeps_its_thread "
         "unfinished_is_final welcome_binding welcome_catalogue_check worker_locked worker_refuses_live_predecessor",
     # a dial
     "worker.scan.Scanner.hello":

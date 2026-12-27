@@ -40,7 +40,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, Protocol
 
 from ralphd.dist.protocol import calls, codec, frames, seam, transport, writer
-from ralphd.dist.worker import serving
+from ralphd.dist.worker import reading, serving
 from ralphd.dist.protocol.clock import Clock
 from ralphd.dist.protocol.durable import UnreadableRecord
 from ralphd.dist.worker.keys import NodeKey
@@ -54,8 +54,6 @@ INBOX = 16
 
 # `handle(message)`: one frame of the link
 Handle = Callable[[str], Awaitable[None]]
-# `opener(frame)`: what takes the grants and the cancel of the call an `open` frame starts
-Opener = Callable[[frames.Frame], calls.Take]
 
 
 class OtherCatalogue(Exception):
@@ -97,13 +95,15 @@ def jittered(delay: Callable[[int], float], draw: Callable[[], float]) -> Callab
 
 class SocketLink:
     def __init__(
-        self, *, clock: Clock, deadline: float, attempt: int, context: ssl.SSLContext | None = None
+        self, *, clock: Clock, deadline: float, attempt: int, context: ssl.SSLContext | None = None,
+        readers: reading.Readers | None = None,
     ) -> None:
         """A link not yet dialled (`open`), the frames of which name the dial `attempt`. A handshake
         or a heartbeat that takes `deadline` seconds aborts it, as does a close the peer has not
         answered within them. A `wss://` URL is dialled with `context`, or with one over the system
-        store (``transport.tls_context``)."""
+        store (``transport.tls_context``). `readers` answers the run service's calls."""
         self.context = context
+        self.readers = readers
         self.connection: Any = None
         self.clock = clock
         self.deadline = deadline
@@ -116,7 +116,6 @@ class SocketLink:
         self.heard: float | None = None  # when its last frame came, from the welcome on, on the clock
         self.calls = calls.Calls()  # the run service's on this link
         self.served = serving.ServedCalls(self.calls, lambda: {"link": self.number, "attempt": self.attempt})
-        self.opener: Opener = self._unserved
         # a1's frames while the writer runs, and who waits for each to be handed over
         self._outbox: writer.Outbox | None = None
         self._sending: deque[asyncio.Future[None]] = deque()
@@ -161,10 +160,13 @@ class SocketLink:
         self._outbox.put_nowait(message)
         await handed
 
-    def _unserved(self, opening: frames.Frame) -> calls.Take:
-        """No operation is served yet: a call takes its grants and its cancel, and sends only the
-        answer to that."""
-        return self.served.add(opening["call"]).take
+    def opener(self, opening: frames.Frame) -> calls.Take:
+        """What takes the grants and the cancel of the call `opening` starts, which `readers` answers.
+        A call of an operation nothing serves sends only the answer to its cancel."""
+        served = self.served.add(opening["call"])
+        if self.readers is not None:
+            self.readers.serve(served, opening["operation"], opening["arguments"], opening["budget"])
+        return served.take
 
     def _handed(self) -> None:
         handed = self._sending.popleft()
@@ -333,7 +335,7 @@ class SocketLink:
             inbox.put_nowait(message)
         heard = False
         writing = self._start_writer()
-        reading = asyncio.ensure_future(self._read(inbox, waiting))
+        incoming = asyncio.ensure_future(self._read(inbox, waiting))
         try:
             while True:
                 message = await inbox.get()
@@ -354,9 +356,10 @@ class SocketLink:
                 print(f"worker: link ended: {exc}", file=sys.stderr, flush=True)
             return heard
         finally:
-            reading.cancel()
+            incoming.cancel()
             writing.cancel()
             self._drop_writer()  # here, for a writer cancelled before it ran too
+            self.served.close()
             self.watch.cancel()
 
     async def _read(self, inbox: asyncio.Queue[str | Exception], waiting: set[str]) -> None:
@@ -414,6 +417,7 @@ async def stay_linked(
     jitter: Callable[[], float],
     context: ssl.SSLContext | None = None,
     renewal: Renewal | None = None,
+    readers: reading.Readers | None = None,
     keys: Callable[[], Sequence[NodeKey]] = tuple,
     bound: Callable[[], str | None] = lambda: None,
     promote: Callable[[NodeKey | None], bool] = lambda proven: False,
@@ -421,7 +425,7 @@ async def stay_linked(
     """Dial the configured controller, pass the opening as `scanner`'s node and identity, say hello
     and serve the link until cancelled. `jitter` draws
     from [0, 1) for each backoff, `context` is what a `wss://` controller is verified with and
-    `renewal` is told of each link.
+    `renewal` is told of each link. `readers` answers the run service's calls of every link.
 
     `keys` gives the node's keys, the current one first, read at each dial. A dial proves the first of
     them; after each that ends before its welcome the next one takes a turn. None is ever deleted.
@@ -441,7 +445,9 @@ async def stay_linked(
         nonlocal current, turn
         if current is not None:
             turn = 0 if current.welcomed else turn + 1
-        current = SocketLink(clock=clock, deadline=deadline, attempt=attempt, context=context)
+        current = SocketLink(
+            clock=clock, deadline=deadline, attempt=attempt, context=context, readers=readers
+        )
         if renewal is not None:
             renewal.link = current
         try:

@@ -318,6 +318,12 @@ GUARDS: dict[str, tuple[Witness, ...]] = {
     "endings_do_not_queue": (
         _row("writer", "endings_do_not_queue", "a_cancel_behind_a_waiting_queue", SERVICE),
     ),
+    "hung_read_keeps_its_thread": (
+        _row("reading", "hung_read_keeps_its_thread", "four_hung_reads_cancelled", SERVICE),
+    ),
+    "disk_read_is_bounded": (
+        _row("reading", "disk_read_is_bounded", "a_hung_read", SERVICE),
+    ),
     "no_plaintext_off_loopback": (
         _row(
             "dial", "no_plaintext_off_loopback", "every_way_off_loopback", REFUSAL

@@ -130,6 +130,18 @@ class BadConfig(Exception):
     """The configuration cannot be used."""
 
 
+def disk_budget(call_limit: float, key: str = CALL_LIMIT) -> int:
+    """Half the call limit in whole milliseconds, rounded down: the disk budget `open` carries (E.2).
+    Refused, naming `key`, which the limit comes from, when no frame can carry it."""
+    half = int(call_limit * 500)
+    if not 0 < half < codec.INT_LIMIT:
+        raise BadConfig(
+            f"{key} {call_limit} gives a disk budget of {half} ms, half the call limit: "
+            f"it is from 1 to {codec.INT_LIMIT - 1}"
+        )
+    return half
+
+
 def _key_of_a_refused_value(data: bytes) -> str:
     """``"<key>: "`` of the first member whose value the codec refuses at any depth, else ``""``.
 
@@ -162,8 +174,11 @@ def _typed(document: dict[str, Any]) -> dict[str, Any]:
             config[name] = fields[name].check(value)
         except codec.CodecError as exc:
             raise BadConfig(f"{name} has a wrong value: {exc}") from None
+    limit_from = CALL_LIMIT
     if config[CALL_LIMIT] is None:
+        limit_from = "heartbeat_deadline"
         config[CALL_LIMIT] = max(CALL_LIMIT_FLOOR, config["heartbeat_deadline"])
+    disk_budget(config[CALL_LIMIT], limit_from)
     if config["token_max_days"] > TOKEN_DAYS_BOUND:
         raise BadConfig(f"token_max_days is at most {TOKEN_DAYS_BOUND}")
     # a default left out is never longer than the longest life

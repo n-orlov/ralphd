@@ -625,7 +625,9 @@ refused, the message naming the key:
 
 A `token_default_days` over `token_max_days`, a `token_max_days` over 36500, a `link_credit_frames`
 under twice `link_max_calls`, and a `call_limit` shorter than `heartbeat_deadline`, are refused the same
-way.
+way. So is a call limit whose half, [the disk budget](#the-workers-reading), is less than 1 ms or too large
+for a frame (2^53 ms or more); the message names `call_limit`, or `heartbeat_deadline` when the limit
+comes from it.
 
 #### Closed directories and bounded names
 
@@ -1285,7 +1287,8 @@ A worker's installation is one random identity, written twice as `{"identity": .
 `controller_url` (`ws://` or `wss://`), `state_dir`, `run_root` and `launcher_socket` (absolute paths),
 `heartbeat_interval`, `heartbeat_deadline`, `backoff_base`, `backoff_ceiling` (at least the base) and
 `retransmit_interval` (whole seconds) and, optionally, `ca_file` (a PEM file of certificates, for a
-`wss://` `controller_url` only). A configuration that cannot be used, including a `ca_file` that cannot be
+`wss://` `controller_url` only) and `read_threads` (the threads of [the worker's reading](#the-workers-reading),
+4 when left out). A configuration that cannot be used, including a `ca_file` that cannot be
 loaded at an ordinary start, exits 2. A refusal prints `worker: <reason>: <detail>` on standard error and exits 1.
 
 `--init` is the only path that creates an installation. If the state directory or the marker exists it
@@ -2084,7 +2087,8 @@ final of that (run, epoch)'s pending or settled completion, holds the run `histo
 
 The worker answers calls about its run directories over its one link: the controller opens a call, grants
 it credit and may cancel it (`open`, `grant`, `cancel`), and the worker answers it (`head`, `mark`, `end`,
-`error` and data frames). No operation is served yet. These text frames carry the link id and attempt and
+`error` and data frames). No operation is served yet; one that is, is answered through
+[the worker's reading](#the-workers-reading). These text frames carry the link id and attempt and
 no number. A **data frame** is binary: the call id in 8 bytes, most significant first, then at most
 16 KiB of a body. Only a worker sends one.
 
@@ -2173,6 +2177,29 @@ without its ending has failed, and one with its ending keeps what it received fo
 first of `end`, `error` and the answer to a `cancel` that is decided wins. A `cancel` throws away the data
 and marks not yet sent; the ending already decided, if there is one, is the answer, and there is no
 second. The answer to a `cancel` with none decided is `error` with the reason `cancelled`.
+
+### The worker's reading
+
+The worker reads the files of its calls (`ralphd.dist.worker.reading`) in one pool of `read_threads`
+threads (4) with stacks of 256 KiB, never on its event loop, one data frame's worth at a time, however
+many calls there are. A call reads the next frame only when it has credit and no data frame of it waits
+to be sent, so it has at most one read waiting or running; while it waits for its turn on the link, for
+credit or for its file to grow it holds no thread. A `cancel` and a lost link remove a read that waits.
+**A read that hangs keeps its thread until it returns, cancelled or not**
+([`hung_read_keeps_its_thread`]), so new calls cannot pile up more threads.
+
+**The disk has a budget, always shorter than the controller's limit** ([`disk_read_is_bounded`]). `open`
+carries it in milliseconds: half the [call limit](#the-run-services-calls), rounded down. All that one step
+of a call does with the disk, waiting for a thread, reading and the last check of the file, a follower's
+step too, is done within it: one deadline from the moment the step could begin, which no read inside the
+step and no change of thread renews. Waiting for growth or for credit is no part of it. A step that passes
+it ends its call with the error `busy`, and what its thread brings afterwards is dropped, as is what comes
+after a `cancel`. Calls work again when a thread returns.
+
+**The last check of the file belongs to the step of the last data frame**, or of the head for an empty
+body: that frame is handed over only once the check is done, with `end` or `error` right behind it, so no
+disk work is left when the controller waits for the ending. A file that ends before the length its head
+announced ends the call with `changed`, and one that cannot be read with `unreadable`.
 
 ### The shared connection
 
@@ -2530,7 +2557,7 @@ A guard whose kill is none of those has a category named for what breaks:
 | key: a worker took as current a key that no controller had accepted | [`promote_only_proven`] |
 | drain: a node could not get back in, so what waits for it never ends | [`dead_candidate_replaced`] |
 | (J7) stop and holds | [`judged_in_one_step`], [`mismatch_reaches_the_stop`], [`oversize_evidence_kept`] |
-| service: a rule of the run service did not hold: a frame of it reached the ledger or waited behind the worker's handler, a call's deadline, disposal or single ending did not apply, a link's credit account did not balance, bound its sender or keep a frame for every call, or the writer's order on the shared connection did not hold | [`service_changes_nothing`], [`service_passes_the_backlog`], [`credit_conserved`], [`credit_bounds_sender`], [`credit_reserved_per_call`], [`credit_freed_when_consumed`], [`unsent_open_is_bounded`], [`cancel_is_bounded`], [`call_limit_covers_heartbeat`], [`abandoned_call_is_disposed`], [`call_ends_once`], [`control_before_bulk`], [`bulk_not_starved`], [`endings_do_not_queue`] |
+| service: a rule of the run service did not hold: a frame of it reached the ledger or waited behind the worker's handler, a call's deadline, disposal or single ending did not apply, a link's credit account did not balance, bound its sender or keep a frame for every call, the writer's order on the shared connection did not hold, or the worker's disk had no bound | [`service_changes_nothing`], [`service_passes_the_backlog`], [`credit_conserved`], [`credit_bounds_sender`], [`credit_reserved_per_call`], [`credit_freed_when_consumed`], [`unsent_open_is_bounded`], [`cancel_is_bounded`], [`call_limit_covers_heartbeat`], [`abandoned_call_is_disposed`], [`call_ends_once`], [`control_before_bulk`], [`bulk_not_starved`], [`endings_do_not_queue`], [`hung_read_keeps_its_thread`], [`disk_read_is_bounded`] |
 
 A structural test reads the package's source and holds two things of it: each required entry point
 (a worker's connection, an admin request, the launcher's and the worker's own work) comes to its

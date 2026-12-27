@@ -40,7 +40,7 @@ from collections.abc import Callable, Mapping
 from functools import partial
 from typing import Any
 
-from ralphd.dist.controller import credit
+from ralphd.dist.controller import config, credit
 from ralphd.dist.protocol import frames, seam
 from ralphd.dist.protocol.clock import Clock, Timer
 
@@ -179,7 +179,7 @@ class Call:
             self._arm("head")
             return frames.encode_frame(
                 "open", **envelope, call=self.id, operation=self.operation, arguments=dict(self.arguments),
-                budget=int(self.service.limit * 500),  # half the call limit, in whole milliseconds
+                budget=config.disk_budget(self.service.limit),
             ).decode()
         if self.cancel_waits:
             self.cancel_waits = False

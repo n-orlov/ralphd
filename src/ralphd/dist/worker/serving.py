@@ -37,6 +37,10 @@ class ServedCall:
         self.call = call
         self._ready = ready
         self._cancelling = cancelling
+        # what reads for the call (``ralphd.dist.worker.reading``): told of credit and of a frame taken,
+        # and to stop
+        self.moved: Callable[[], None] = lambda: None
+        self.stopped: Callable[[], None] = lambda: None
         self.length: int | None = None  # the length of the body, as its head announces it
         self.body = 0  # bytes of it handed over
         self.credit = 0  # data frames that may still be sent
@@ -49,6 +53,7 @@ class ServedCall:
         """The controller's `grant` or `cancel` of this call."""
         if frame.type == "grant":
             self.credit += frame["credit"]
+            self.moved()
             self._ready()
         elif frame.type == "cancel":
             self.cancel()
@@ -72,6 +77,7 @@ class ServedCall:
     def cancel(self) -> None:
         """Drop what is not sent of the body, and answer: with the ending already decided, if one is."""
         self.cancelled = True
+        self.stopped()
         self._queue = deque(one for one in self._queue if one[0] not in ("data", "mark"))
         self._decide("error", {"reason": CANCELLED})
         self._cancelling(self)
@@ -91,7 +97,13 @@ class ServedCall:
         if kind == "data":
             self.credit -= 1
             self.body += len(what)
+            self.moved()
         return kind, what
+
+    @property
+    def wants(self) -> bool:
+        """Whether the call has credit for a data frame and none waits to be sent."""
+        return self.credit > 0 and not any(kind == "data" for kind, _ in self._queue)
 
     @property
     def ready(self) -> bool:
@@ -154,6 +166,11 @@ class ServedCalls:
         served = ServedCall(call, ready=lambda: self.wake(), cancelling=self._cancelled.append)
         self._calls[served] = None
         return served
+
+    def close(self) -> None:
+        """The link is over: nothing is read for its calls any more."""
+        for served in list(self._calls):
+            served.stopped()
 
     def urgent(self) -> list[str | bytes] | None:
         """What answers the next `cancel`, which goes ahead of every queue [``endings_do_not_queue``]."""

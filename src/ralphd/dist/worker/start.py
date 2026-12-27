@@ -6,7 +6,8 @@ and ``python -m ralphd.dist.worker join [--rotate] <config> [--token-file <file>
 The configuration is one JSON object: ``node`` (the node name), ``controller_url`` (``ws://`` or
 ``wss://``), ``state_dir``, ``run_root`` and ``launcher_socket`` (absolute paths), ``heartbeat_interval``,
 ``heartbeat_deadline``, ``backoff_base``, ``backoff_ceiling`` and ``retransmit_interval`` (whole
-seconds) and, optionally, ``ca_file``. A ``wss://`` controller is verified, certificate and hostname,
+seconds) and, optionally, ``ca_file`` and ``read_threads`` (the threads that read files for the run
+service, ``ralphd.dist.worker.reading``; 4 when left out). A ``wss://`` controller is verified, certificate and hostname,
 against ``ca_file`` alone when it is set and else against the system store; no key turns that off.
 
 The state directory, the run root and the directory of the launcher's socket are this user's alone:
@@ -79,6 +80,7 @@ from ralphd.dist.protocol.durable import (
 from ralphd.dist.store import schema2
 from ralphd.dist.worker import join as joining
 from ralphd.dist.worker import keys  # loaded at the start: without the `dist` extra it exits first
+from ralphd.dist.worker import reading
 from ralphd.dist.worker.commands import Commands
 from ralphd.dist.worker.ingest import Ingestor, read_event
 from ralphd.dist.worker.launch import Launches
@@ -131,6 +133,7 @@ CONFIG_FIELDS: dict[str, codec.Field] = {
     "backoff_base": codec.POS,
     "backoff_ceiling": codec.POS,
     "retransmit_interval": codec.POS,
+    "read_threads": codec.POS,
 }
 
 
@@ -169,6 +172,7 @@ def load_config(path: str) -> dict[str, Any]:
             found = codec.decode(handle.read())
         if isinstance(found, dict):
             found.setdefault("ca_file", None)
+            found.setdefault("read_threads", reading.THREADS)
         config = codec.decode_object(found, CONFIG_FIELDS)
         transport.check_url(config["controller_url"])
     except (OSError, ValueError, codec.CodecError, transport.TransportRefusal) as exc:
@@ -449,6 +453,9 @@ async def serve_forever(worker: Worker, config: dict[str, Any], installation: In
         )
         return newest
 
+    # no operation is served yet; a hand-built configuration may leave the key out
+    readers = reading.Readers(reading.Pool(config.get("read_threads", reading.THREADS)), worker.clock)
+
     try:
         await commands.reissue(marked)
         async with asyncio.TaskGroup() as running:
@@ -457,12 +464,14 @@ async def serve_forever(worker: Worker, config: dict[str, Any], installation: In
             running.create_task(
                 stay_linked(
                     scanner, config, session, jitter=worker.jitter, context=context, renewal=renewal,
+                    readers=readers,
                     keys=functools.partial(keys.held, config["state_dir"]),
                     bound=lambda: worker.store.binding()["catalogue"],
                     promote=functools.partial(keys.promote, config["state_dir"]),
                 )
             )
     finally:
+        readers.pool.close()
         commands.close()
         await launcher.close()
 
