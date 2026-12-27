@@ -25,9 +25,10 @@ replaces an uncertain execution or changes a committed verdict.
 ## Frames and versioning
 
 The worker connects to the controller over a websocket (`ws://` on loopback, `wss://` with a verified
-certificate otherwise). Every frame is one text message holding one canonical JSON object. A
+certificate otherwise). Every frame is one text message holding one canonical JSON object, but for
+the data frames of [the run service](#the-run-services-frames), which are binary. A
 connection begins with [the opening](#the-opening). The
-`connect`, `join` and `hello` frames carry the protocol version; an unsupported version, a binary message and the reserved
+`connect`, `join` and `hello` frames carry the protocol version; an unsupported version, any other binary message and the reserved
 `log` and `service` frame types are refused. Frame types, their schemas and which of them are numbered
 on a link are listed here as the frames module defines them.
 
@@ -80,8 +81,16 @@ number from 1 after `welcome`, in the order of the sender's durable changes.
 | `nack` | either | no | the first `missing` number |
 | `position_query` | worker | no | run and epoch |
 | `heartbeat` | either | no | nothing |
+| `open` | controller | no | `call` id, `operation`, its `arguments`, the disk `budget` in milliseconds |
+| `grant` | controller | no | `call` id, the `credit` added, in data frames |
+| `cancel` | controller | no | `call` id |
+| `head` | worker | no | `call` id, the exact `length` of the body (`null` for a follower's), `about`, the operation's own facts |
+| `mark` | worker | no | `call` id, `cursor`, `complete` (`null`, or the epoch whose log is complete) |
+| `end` | worker | no | `call` id |
+| `error` | worker | no | `call` id, `reason` |
 
-Link acks, event acks, nacks, position queries and heartbeats carry no number and are never
+Link acks, event acks, nacks, position queries, heartbeats and the frames of
+[the run service](#the-run-services-frames) carry no number and are never
 acknowledged. Every frame a commit causes carries that commit's `generation` (`welcome`,
 `assignment` and `resend` the issue generation, `command` and `lookup` the binding commit's, however
 late they are sent, `evidence_ack` and `event_ack` the recording commit's). A command's `arguments`
@@ -107,7 +116,8 @@ reason of the websocket.
 
 After the welcome two things are called a refusal, and only the first ends the link:
 
-- **A protocol error.** A frame of the link that is binary, or that the codec, its schema or the rules
+- **A protocol error.** A frame of the link that is binary (but for
+  [the run service's data frames](#the-run-services-frames), at the controller), or that the codec, its schema or the rules
   above refuse, is not applied or acknowledged, and its receiver ends the link. Two kinds are dropped
   instead and the link goes on: a superseded link's frame, and, at the controller while the stop stands,
   a frame whose link id and attempt can be read ("Frame classification").
@@ -283,7 +293,8 @@ The adapter `ralphd.dist.protocol.transport` is the only module that names the `
 the wire. A worker dials one outbound `ws://` or `wss://` websocket (any other URL is refused as
 `bad_url`) and every frame is a JSON text frame. Compression is off on both sides, so the extension is
 never offered or accepted. The library's keepalive pings and close timeouts are off: liveness is the
-application heartbeat, and a transport that must end is aborted without a close handshake. A binary frame aborts the transport and is refused as `binary_frame`. The
+application heartbeat, and a transport that must end is aborted without a close handshake. A binary frame aborts the transport and is refused as `binary_frame`, but at the controller from the
+welcome on, where [the run service's data frames](#the-run-services-frames) are binary. The
 controller receives frames of at most 1 MiB, and a longer one ends the link; a worker receives frames of
 any size, since an assignment carries its payload whole.
 
@@ -908,7 +919,8 @@ there.
 
 ### Frame classification
 
-A `hello` is admitted by the manifest transition. Every other frame a worker sends is judged by one
+A `hello` is admitted by the manifest transition. Every other frame a worker sends, but for those of
+[the run service](#the-run-services-frames), is judged by one
 function, `ralphd.dist.controller.classification.classify`, inside a ledger transition and in one
 order; the first class that matches decides, and the decision is recorded once that transition has
 committed.
@@ -1998,7 +2010,8 @@ close within the heartbeat deadline is cut off. Every link that ends is written 
 history, as `closed` (the worker closed it, or the controller ended it for a newer one or for a dead
 frame), `error`, `heartbeat_timeout` or `handshake_timeout`. Nothing but the `hello` is read from a link before its welcome. Of the worker's frames after it
 `accepted`, `live`, `events`, `finished`, `result`, an `evidence` report of unavailable history, of a refused
-position or of a refused resumed assignment, `link_ack`, `nack`, `position_query` and `heartbeat` are handled; any other ends the link.
+position or of a refused resumed assignment, `link_ack`, `nack`, `position_query`, `heartbeat` and
+[the run service's](#the-run-services-frames) are handled; any other ends the link.
 
 **Heartbeats and the handshake timeout.** Each end queues a `heartbeat` on the link every
 `heartbeat_interval` seconds from the welcome on. It is not numbered or answered. Each end gives the other
@@ -2062,6 +2075,34 @@ the event's seq and the SHA-256 of its content, nothing of its frame commits, th
 another (run, epoch) owns is judged as that and not compared. An event at the next position, above the
 final of that (run, epoch)'s pending or settled completion, holds the run `history_conflict` too
 (`nothing_above_final`); one further on is a gap, judged first.
+
+### The run service's frames
+
+The worker answers calls about its run directories over its one link: the controller opens a call, grants
+it credit and may cancel it (`open`, `grant`, `cancel`), and the worker answers it (`head`, `mark`, `end`,
+`error` and data frames). No operation is served yet. These text frames carry the link id and attempt and
+no number. A **data frame** is binary: the call id in 8 bytes, most significant first, then at most
+16 KiB of a body. Only a worker sends one.
+
+**The exception to the frame classification**, complete. A text frame of these seven types passes its
+first two steps as any other: its envelope is read, one of a stale link is dropped whatever the rest
+holds, and only then is it decoded. A data frame has no link id: it belongs to the connection it arrives
+on, and is dropped unless that connection is, at that moment, the node's welcomed link. A data frame
+shorter than its call id or longer than 16 KiB behind it ends the link, as does a binary frame sent to a
+worker or before the welcome. Neither kind goes further: it is not numbered, acknowledged, evidence or
+subject to the stop or a hold, never takes the ledger lock and changes no durable state at either end
+([`service_changes_nothing`]).
+
+**Past the backlog.** At the worker, from the welcome on and once a frame is known not to be of a stale
+link, a frame of the run service does not wait for the handler that the link's other frames wait for,
+and none is left out as a repeat ([`service_passes_the_backlog`]): each `grant` and `cancel` is applied
+once, in the order sent, equal grants add up, and a handler that is stuck holds back no `cancel`.
+The rule for the other frames' [backlog](#links) is unchanged.
+
+**Calls** (`ralphd.dist.protocol.calls`). Call ids rise by one within a link, given when the `open` is
+handed to the socket, so the highest one tells a call that is over from one that never was. A frame for
+a call that is over is dropped; one for an id never opened on the link, or an `open` that is not the next
+id, ends the link. A link's calls die with it.
 
 ### Dispatch and launch resends
 
@@ -2388,6 +2429,7 @@ A guard whose kill is none of those has a category named for what breaks:
 | key: a worker took as current a key that no controller had accepted | [`promote_only_proven`] |
 | drain: a node could not get back in, so what waits for it never ends | [`dead_candidate_replaced`] |
 | (J7) stop and holds | [`judged_in_one_step`], [`mismatch_reaches_the_stop`], [`oversize_evidence_kept`] |
+| service: a frame of the run service reached the ledger, or waited behind the worker's handler | [`service_changes_nothing`], [`service_passes_the_backlog`] |
 
 A structural test reads the package's source and holds two things of it: each required entry point
 (a worker's connection, an admin request, the launcher's and the worker's own work) comes to its

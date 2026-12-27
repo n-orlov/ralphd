@@ -788,7 +788,7 @@ CALLS: dict[str, str] = {
     "worker.link.stay_linked": "worker.scan.greet &stay_linked.dial .session SocketLink.serve &worker.session.Session.handle",
     "worker.link.stay_linked.dial": "SocketLink.open SocketLink.authenticate",
     "worker.link.SocketLink.open": "protocol.transport.dial",
-    "worker.link.SocketLink.serve": ".handle",
+    "worker.link.SocketLink.serve": ".handle SocketLink._read SocketLink._serve_call",
     "worker.scan.greet": "Scanner.hello",
     "worker.scan.Scanner.hello": "Scanner._scan",
     "worker.scan.Scanner._scan": ".bind Scanner._until_stable Scanner._entries !failed_scan_header_only"
@@ -878,7 +878,11 @@ CALLS: dict[str, str] = {
     "launcher.launcher.Launcher._decide_never_started": "!lock_held_across_decision",
     # -- the opening of a link (PRD C.2), at both ends --
     "controller.links._serve": "controller.opening.hear accept_hello admit receive controller.delivery.end_link"
-    " controller.opening.count*3 controller.opening.Openings.welcomed",
+    " controller.opening.count*3 controller.opening.Openings.welcomed controller.service.take_data",
+    # -- the run service's frames (PRD E.1) --
+    "controller.links.receive": "_take controller.service.take_text",
+    "controller.service.take_text": "controller.assignments.receive_frame !service_changes_nothing",
+    "worker.link.SocketLink._read": "SocketLink._serve_call !service_passes_the_backlog",
     "controller.opening.Openings.accepted": "count",
     "controller.opening.count": "controller.refusals.Refusals.tally",
     "controller.opening.hear": "_stages count",
@@ -925,7 +929,7 @@ ENTRIES: dict[str, str] = {
         "opening_always_fits other_root_is_copy "
         "owned_by_reporter owner_check private_directories "
         "readopt_pending_live record_equality refused_dials_are_bounded request_bound_once resend_only_if_assignable resume_needs_verdict retry_same_principal send_revalidates "
-        "seq_gap_is_contradiction settled_orphan_record_missing socket_needs_principal stop_admission stop_records_every_cause stop_terminal "
+        "seq_gap_is_contradiction service_changes_nothing settled_orphan_record_missing socket_needs_principal stop_admission stop_records_every_cause stop_terminal "
         "tuple_validated unlisted_pair_holds unlisted_route_refused upgrade_needs_drain welcome_names_own_only "
         "withdraw_on_failed_scan",
     # a worker's connection
@@ -940,7 +944,7 @@ ENTRIES: dict[str, str] = {
         "missing_record_after_tuple missing_record_holds nothing_above_final observation_beside_any_record "
         "opening_always_fits "
         "other_root_is_copy owned_by_reporter owner_check readopt_pending_live record_equality refused_dials_are_bounded "
-        "resend_only_if_assignable send_revalidates seq_gap_is_contradiction settled_orphan_record_missing "
+        "resend_only_if_assignable send_revalidates seq_gap_is_contradiction service_changes_nothing settled_orphan_record_missing "
         "stop_admission stop_records_every_cause stop_terminal tuple_validated unlisted_pair_holds "
         "welcome_names_own_only withdraw_on_failed_scan",
     # an operator's request
@@ -1004,6 +1008,7 @@ ENTRIES: dict[str, str] = {
         "payload_digest_check private_directories promote_only_proven "
         "dead_candidate_replaced token_withheld_on_mismatch "
         "prefix_verified_before_send record_equality reissue_every_start run_root_binding scan_until_stable "
+        "service_passes_the_backlog "
         "unfinished_is_final welcome_binding welcome_catalogue_check worker_locked worker_refuses_live_predecessor",
     # a dial
     "worker.scan.Scanner.hello":

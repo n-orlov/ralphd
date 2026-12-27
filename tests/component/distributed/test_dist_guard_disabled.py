@@ -244,6 +244,10 @@ NOMINATED_WAVE: dict[tuple[str, str], str] = {
         "J7: a job was submitted under a stop that committed before its write",
     ("refused_dials_are_bounded", "a_name_again_and_one_name_too_many"):
         "refusal: a node_unknown dial wrote a disconnect row past the bounds of the history",
+    ("service_changes_nothing", "under_a_hold_and_the_stop"):
+        "service: a frame of the run service took the ledger lock",
+    ("service_passes_the_backlog", "two_grants_and_a_cancel"):
+        "service: two equal grants and a cancel were not each applied once behind a blocked handler",
 }
 
 

@@ -626,8 +626,9 @@ def _frame_holds(catalogue: Catalogue, installation: str, frame: Mapping[str, An
 
 def predict_frame(catalogue: Catalogue, installation: str, frame: Mapping[str, Any]) -> Prediction:
     """What a delivered worker frame other than a `hello`, of a current link, requires. One the codec or
-    the schema refuses proves nothing, whatever its fields say (P.3)."""
-    if not _reads(frame) or (frame["type"] == "evidence" and not _reports(frame)):
+    the schema refuses proves nothing, whatever its fields say (P.3), and neither does one of the run
+    service's, which leave P.3 (E.1)."""
+    if not _reads(frame) or frame["type"] in frames.SERVICE_TYPES or (frame["type"] == "evidence" and not _reports(frame)):
         return Prediction()
     stops = _frame_stops(catalogue, frame)
     if catalogue.stop:  # judged for evidence only: both are recorded

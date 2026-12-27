@@ -9,7 +9,9 @@ deadline and a missed one aborts the transport, so nothing here may wait on a cl
 Environment proxies are not consulted. `wss://` is always dialled with a context that verifies
 certificate and hostname (`tls_context`). A `ws://` dial sends nothing off loopback, and no redirect
 is followed (Decision 8, `_Dial`).
-A binary frame is refused: the transport is aborted and `TransportRefusal("binary_frame")` raised.
+A binary frame is refused: the transport is aborted and `TransportRefusal("binary_frame")` raised. Only
+a connection that `take_data_frames` was called for, the controller's of a welcomed link, lets them
+through.
 """
 
 from __future__ import annotations
@@ -365,13 +367,20 @@ async def _close(
         timer.cancel()
 
 
-async def recv_text(connection: ClientConnection | ServerConnection) -> str:
-    """The next frame as text. A binary frame aborts the transport and is refused.
+def take_data_frames(connection: ClientConnection | ServerConnection) -> None:
+    """Let the run service's data frames through on `connection` from here on: `recv_text` then gives a
+    binary frame back, as bytes. For the controller's end of a link it has welcomed, and no other."""
+    connection.data_frames = True
+
+
+async def recv_text(connection: ClientConnection | ServerConnection) -> str | bytes:
+    """The next frame as text. A binary frame aborts the transport and is refused, unless the connection
+    lets data frames through (`take_data_frames`).
 
     Connection closure surfaces as the library's own `ConnectionClosed`.
     """
     message = await connection.recv()
-    if isinstance(message, str):
+    if isinstance(message, str) or getattr(connection, "data_frames", False):
         return message
     abort(connection)
     raise TransportRefusal("binary_frame", f"{len(message)} bytes")
@@ -385,5 +394,5 @@ async def send_text(connection: ClientConnection | ServerConnection, text: str) 
 __all__ = [
     "HANDSHAKE_TIMEOUT", "HEARTBEAT_TIMEOUT", "LINK_ERRORS", "MAX_FRAME_BYTES", "SCHEMES", "REFUSAL_REASONS",
     "Deadline", "Server", "TransportRefusal", "abort", "check_context", "check_url", "dial", "finish", "listen",
-    "recv_text", "refusal_reason", "refuse", "send_text", "tls_context",
+    "recv_text", "refusal_reason", "refuse", "send_text", "take_data_frames", "tls_context",
 ]

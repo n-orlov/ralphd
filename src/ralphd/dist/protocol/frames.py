@@ -1,6 +1,7 @@
 """Frame types, link ids and numbers, versioning and the reserved types (PRD P.3, P.11, Decisions 5, 7).
 
-One frame is one text message holding one canonical JSON object. Every frame is decoded through
+One frame is one text message holding one canonical JSON object, but for the run service's data frames,
+which are binary (below). Every text frame is decoded through
 `ralphd.dist.protocol.codec` (strict numbers, duplicate keys, unknown and missing fields) before any
 field is compared, and encoded back to canonical bytes, so a retransmission of the same frame is
 byte for byte identical.
@@ -19,6 +20,11 @@ late they are sent), the `evidence_ack` and the `event_ack`.
 Arguments. A `command` or `lookup` carries the binding's canonical argument bytes as text, decoded
 through `codec.decode_arguments`: a float form, a duplicate key, a non-finite number or bytes that
 are not their own canonical form are codec failures, in the frame as in the store.
+
+The run service (PRD E.1). The frames of `SERVICE_TYPES` open a call, grant it credit, cancel it and
+answer it. They name their call by `call` beside the link id and attempt, and are unnumbered. A **data
+frame** is binary: the call id in `CALL_ID_BYTES` bytes, most significant first, then at most
+`MAX_DATA_BYTES` bytes of a body. It has no link id: it belongs to the connection it arrives on.
 
 Judged fields. A field a schema types as judged (`JUDGED`: a tuple's `evidence`, the launcher's
 outcome, evidence and mark) decodes whatever its value and its depth and is judged by its own rule (P.9,
@@ -57,6 +63,13 @@ OPENING_MAX_BYTES = 4096
 # the frame types whose version is judged before anything else of them
 _VERSIONED: tuple[str, ...] = ("connect", "join", "hello")
 
+# the frames of the run service: what the controller sends, then what the worker answers with
+SERVICE_TYPES: tuple[str, ...] = ("open", "grant", "cancel", "head", "mark", "end", "error")
+# a data frame's header, and the most bytes of a body behind it
+CALL_ID_BYTES = 8
+_SERVICE_TEXTS: Mapping[str, str] = {f'"{name}"': name for name in SERVICE_TYPES}
+MAX_DATA_BYTES = 16 * 1024
+
 # the frame types the protocol defines, in the order the docs list them
 FRAME_TYPES: tuple[str, ...] = (
     *OPENING_TYPES,
@@ -78,6 +91,7 @@ FRAME_TYPES: tuple[str, ...] = (
     "nack",
     "position_query",
     "heartbeat",
+    *SERVICE_TYPES,
 )
 # types a peer may never send (Decision 5)
 RESERVED_FRAME_TYPES: tuple[str, ...] = ("log", "service")
@@ -137,6 +151,16 @@ def array_of(inner: Field) -> Field:
         return result
 
     return Field("array", check)
+
+
+def _object(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise CodecError("not_object", type(value).__name__)
+    return value
+
+
+# an object whose members are its operation's to judge
+OBJECT = Field("object", _object)
 
 
 def one_of(allowed: tuple[str, ...]) -> Field:
@@ -357,6 +381,16 @@ _SPECS: tuple[FrameSpec, ...] = (
     FrameSpec("nack", BOTH, False, {"missing": POS}),
     FrameSpec("position_query", WORKER, False, {"run": STR, "epoch": POS}),
     FrameSpec("heartbeat", BOTH, False, {}),
+    # `budget` is the milliseconds one step of the call may spend on the worker's disk (E.2)
+    FrameSpec("open", CONTROLLER, False, {"call": POS, "operation": STR, "arguments": OBJECT, "budget": POS}),
+    FrameSpec("grant", CONTROLLER, False, {"call": POS, "credit": POS}),  # in data frames
+    FrameSpec("cancel", CONTROLLER, False, {"call": POS}),
+    # `length` is the body's, exact; ``null`` for a follower's, which announces none
+    FrameSpec("head", WORKER, False, {"call": POS, "length": nullable(UINT), "about": OBJECT}),
+    # all there is for now has been sent; `complete` names the epoch whose log is complete, when one is
+    FrameSpec("mark", WORKER, False, {"call": POS, "cursor": STR, "complete": nullable(POS)}),
+    FrameSpec("end", WORKER, False, {"call": POS}),
+    FrameSpec("error", WORKER, False, {"call": POS, "reason": STR}),
 )
 
 SPECS: Mapping[str, FrameSpec] = {spec.type: spec for spec in _SPECS}
@@ -446,6 +480,33 @@ def decode_frame(data: bytes | bytearray | memoryview | str, *, sender: str | No
     if check is not None:
         check(fields)
     return Frame(frame_type, fields)
+
+
+def service_type(message: str | bytes) -> str | None:
+    """The type of a run service's text frame, read without decoding it: nothing else of the text is
+    read or judged, and a data frame or any other text has none."""
+    if not isinstance(message, str):
+        return None
+    for name, value in codec.loose_members(message):
+        if name == "type" and (found := _SERVICE_TEXTS.get(value.strip())) is not None:
+            return found
+    return None
+
+
+def encode_data(call: int, data: bytes) -> bytes:
+    """One data frame of call `call`."""
+    if len(data) > MAX_DATA_BYTES:
+        raise CodecError("data_frame_too_long", f"{len(data)} bytes of body")
+    return POS.check(call).to_bytes(CALL_ID_BYTES, "big") + data
+
+
+def decode_data(message: bytes) -> tuple[int, bytes]:
+    """The call id and the body of a data frame."""
+    if len(message) < CALL_ID_BYTES:
+        raise CodecError("data_frame_too_short", f"{len(message)} bytes")
+    if len(message) > CALL_ID_BYTES + MAX_DATA_BYTES:
+        raise CodecError("data_frame_too_long", f"{len(message)} bytes")
+    return int.from_bytes(message[:CALL_ID_BYTES], "big"), message[CALL_ID_BYTES:]
 
 
 def encode_frame(frame_type: str, **fields: Any) -> bytes:

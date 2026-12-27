@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ralphd.dist.controller.refusals import Refusals
+from ralphd.dist.protocol.calls import Calls
 from ralphd.dist.protocol.clock import Clock, Timer
 from ralphd.dist.protocol.ordering import Inbound
 
@@ -50,6 +51,7 @@ class NodeLink:
     unacked: dict[int, Sent] = field(default_factory=dict)  # by link number
     timer: Timer | None = None  # of the next retransmission
     inbound: Inbound = field(default_factory=Inbound)  # the worker's numbered frames
+    calls: Calls = field(default_factory=Calls)  # the run service's on this link
 
 
 class Controller:

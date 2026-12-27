@@ -32,6 +32,7 @@ from ralphd.dist.controller import (
     delivery,
     manifest_transition,
     opening,
+    service,
 )
 from ralphd.dist.controller.classification import Classified
 from ralphd.dist.controller.controller import Controller, NodeLink
@@ -121,8 +122,11 @@ def receive(controller: Controller, ledger: Ledger, node: str, installation: str
 
     A numbered frame of the node's current link waits for its turn (``ralphd.dist.protocol.ordering``),
     is then classified, and is acknowledged with its disposition; a refused one advances the order too
-    [``dispose_refused_frames``]. Every other frame is classified as it arrives.
+    [``dispose_refused_frames``]. Every other frame is classified as it arrives, but for the run
+    service's, which leave P.3 (``ralphd.dist.controller.service``).
     """
+    if frames.service_type(message) is not None:
+        return service.take_text(controller, ledger, node, installation, message)
     kept = _take(controller, ledger, node, installation, message)
     commands.wake(controller, ledger)  # a `result` may have brought an answer
     return kept
@@ -236,7 +240,8 @@ async def serve_link(
     its accept to its welcome, and then as long for each next frame, or it is aborted. Of the worker's
     frames ``accepted``, ``live``, ``events``, ``finished``, ``result``, an ``evidence`` report
     (unavailable history, a refused position, a refused resumed assignment) and the link's own
-    unnumbered ones are handled (``assignments.handles``): any other ends the link.
+    unnumbered ones are handled (``assignments.handles``), and the run service's text and data frames
+    (``ralphd.dist.controller.service``): any other ends the link.
     """
     openings = opening.Openings(controller, ledger, deadline)
     watch = openings.accepted(connection)
@@ -295,6 +300,7 @@ async def _serve(
     try:
         outbox = await admit(controller, ledger, admission, link, connection)
         openings.welcomed(connection)
+        transport.take_data_frames(connection)
         if outbox is not None:
             tasks.append(asyncio.ensure_future(_deliver(connection, outbox)))
             if interval is not None:
@@ -302,14 +308,21 @@ async def _serve(
         watch.arm()
         while True:
             message = await transport.recv_text(connection)
-            stale = frames.is_superseded(message, link=link, attempt=admission.manifest["attempt"])
+            if isinstance(message, str):
+                stale = frames.is_superseded(message, link=link, attempt=admission.manifest["attempt"])
+            else:  # a data frame is its connection's
+                stale = not service.is_welcomed(controller, node, connection)
             if not stale:
                 watch.cancel()
                 heard = True
                 current = controller.links.get(node)
                 if current is not None and current.link == link:
                     current.heard = controller.clock.monotonic()
-            if not receive(controller, ledger, node, installation, message):
+            if isinstance(message, str):
+                kept = receive(controller, ledger, node, installation, message)
+            else:
+                kept = service.take_data(controller, node, connection, message)
+            if not kept:
                 break
             if not stale:
                 watch.arm()

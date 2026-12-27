@@ -18,6 +18,12 @@ so a handler that is slow is no silence of the controller's and one stuck in a s
 cut. A link that misses either deadline is aborted, without a close handshake. It ends the link and
 nothing else.
 
+The run service's frames do not wait for the handler [``service_passes_the_backlog``]: from the welcome
+on, the reader gives each that is not of a superseded link to the call it names
+(``ralphd.dist.protocol.calls``), in the order they came and none of them left out, a repeat too. One
+for a call that is over is dropped; one for a call never opened on the link, or that does not decode,
+ends the link.
+
 A link that ends, and a dial that fails, is followed by another after a backoff that doubles from
 `base` to `ceiling` seconds (`backoff`), less a drawn part of up to half of it (`jittered`), and
 starts over once a link was welcomed. One refusal ends the dialling until the worker is restarted:
@@ -32,7 +38,7 @@ import sys
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, Protocol
 
-from ralphd.dist.protocol import codec, frames, seam, transport
+from ralphd.dist.protocol import calls, codec, frames, seam, transport
 from ralphd.dist.protocol.clock import Clock
 from ralphd.dist.protocol.durable import UnreadableRecord
 from ralphd.dist.worker.keys import NodeKey
@@ -46,6 +52,13 @@ INBOX = 16
 
 # `handle(message)`: one frame of the link
 Handle = Callable[[str], Awaitable[None]]
+# `opener(frame)`: what takes the grants and the cancel of the call an `open` frame starts
+Opener = Callable[[frames.Frame], calls.Take]
+
+
+def _unserved(opening: frames.Frame) -> calls.Take:
+    """No operation is served yet: a call's frames are taken and nothing is answered."""
+    return lambda frame: None
 
 
 class OtherCatalogue(Exception):
@@ -104,6 +117,8 @@ class SocketLink:
         self.proven: NodeKey | None = None  # the key this link's `proof` was made with, if any
         self.cause: str | None = None  # why this end aborted it for silence
         self.heard: float | None = None  # when its last frame came, from the welcome on, on the clock
+        self.calls = calls.Calls()  # the run service's on this link
+        self.opener: Opener = _unserved
         self._dialling: asyncio.Future[Any] | None = None
 
     async def open(self, url: str) -> None:
@@ -283,7 +298,10 @@ class SocketLink:
                     raise message
                 waiting.discard(message)
                 heard = True
-                await handle(message)
+                if frames.service_type(message) is None:
+                    await handle(message)
+                else:  # held here only without ``service_passes_the_backlog``
+                    self._serve_call(message)
         except _ENDED as exc:
             # a refused frame or connection, or a record that could not be written: not only a link
             # that closed
@@ -306,13 +324,29 @@ class SocketLink:
                 if frames.is_superseded(message, link=self.number, attempt=self.attempt):
                     continue
                 self._heard()
+                if frames.service_type(message) is not None and seam.enabled("service_passes_the_backlog"):
+                    self._serve_call(message)
+                    continue
                 if inbox.qsize() >= INBOX and message in waiting:
                     continue
                 waiting.add(message)
                 inbox.put_nowait(message)
         except Exception as exc:  # the handler raises it, after the frames already read
             self.watch.cancel()  # the connection is over: no silence is left to find
+            if isinstance(exc, Unacceptable):
+                self.abort()  # a frame of the run service's that ends the link does so now
             inbox.put_nowait(exc)
+
+    def _serve_call(self, message: str) -> None:
+        """One text frame of the run service's, to the call it names."""
+        try:
+            frame = frames.decode_frame(message, sender=frames.CONTROLLER)
+            if frame.type == "open":
+                self.calls.opened(frame["call"], self.opener(frame))
+            else:
+                self.calls.take(frame["call"], frame)
+        except (codec.CodecError, frames.FrameRefusal, calls.CallError) as exc:
+            raise Unacceptable(str(exc)) from None
 
 
 class Renewal:

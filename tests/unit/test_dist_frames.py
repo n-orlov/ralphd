@@ -35,6 +35,13 @@ EXPECTED_TYPES = {
     "nack": False,
     "position_query": False,
     "heartbeat": False,
+    "open": False,
+    "grant": False,
+    "cancel": False,
+    "head": False,
+    "mark": False,
+    "end": False,
+    "error": False,
 }
 
 RUN = {"run": "run-1", "epoch": 1, "assignment": "asg-1"}
@@ -105,6 +112,13 @@ BODIES = {
     "nack": {"missing": 3},
     "position_query": {"run": "run-1", "epoch": 1},
     "heartbeat": {},
+    "open": {"call": 1, "operation": "status", "arguments": {"run": "run-1"}, "budget": 5000},
+    "grant": {"call": 1, "credit": 2},
+    "cancel": {"call": 1},
+    "head": {"call": 1, "length": None, "about": {}},
+    "mark": {"call": 1, "cursor": "c", "complete": None},
+    "end": {"call": 1},
+    "error": {"call": 1, "reason": "busy"},
 }
 
 

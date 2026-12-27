@@ -12,7 +12,8 @@ id to one `Witness` per deterministic scenario:
 A `category` is what a kill of the guard shows: an invariant ``J1`` to ``J8``, ``drain`` for the
 drain contract, ``audit`` for a write without its audit row or under one that names another
 action, ``mint`` for a start that makes a credential it must not, ``key`` for a worker that takes a
-key no controller has accepted, or ``refusal``, whose `codes` are the refusals the guard gives (``codec`` is the
+key no controller has accepted, ``service`` for a frame of the run service that reaches the ledger or
+waits behind the worker's handler, or ``refusal``, whose `codes` are the refusals the guard gives (``codec`` is the
 classification of a frame the codec refuses, ``stale`` that of a frame of a link that is no longer
 the node's).
 
@@ -31,7 +32,11 @@ DRAIN = "drain"
 AUDIT = "audit"  # a write took effect without its audit row, or under another action's (PRD B.1, B.7)
 MINT = "mint"  # a start made a credential that it must not (PRD B.6)
 KEY = "key"  # a worker took as current a key that the controller had not accepted (PRD C.1)
-CATEGORIES: tuple[str, ...] = ("J1", "J2", "J3", "J4", "J5", "J6", "J7", "J8", DRAIN, REFUSAL, AUDIT, MINT, KEY)
+# a frame of the run service took a1's path: it reached the ledger, or waited behind the handler (PRD E.1)
+SERVICE = "service"
+CATEGORIES: tuple[str, ...] = (
+    "J1", "J2", "J3", "J4", "J5", "J6", "J7", "J8", DRAIN, REFUSAL, AUDIT, MINT, KEY, SERVICE
+)
 
 
 class Witness(NamedTuple):
@@ -265,6 +270,12 @@ GUARDS: dict[str, tuple[Witness, ...]] = {
         _row(
             "listener", "offloopback_needs_node_key", "wildcard_and_proxy", REFUSAL
         )._replace(codes=("worker_listener_needs_keys",)),
+    ),
+    "service_changes_nothing": (
+        _row("service", "service_changes_nothing", "under_a_hold_and_the_stop", SERVICE),
+    ),
+    "service_passes_the_backlog": (
+        _row("service", "service_passes_the_backlog", "two_grants_and_a_cancel", SERVICE),
     ),
     "no_plaintext_off_loopback": (
         _row(
