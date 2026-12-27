@@ -57,7 +57,9 @@ class Route:
     its own transition. A read takes the query parameters `query` and no other. A write's `shape` types
     what its body holds into the request its transition takes, or refuses it. The row of a write that is
     refused before that says of the body what `claimed` takes from it, else nothing. A route of `kinds`
-    has no action of its own: the ``{kind}`` of its path is the action, one of the command kinds."""
+    has no action of its own: the ``{kind}`` of its path is the action, one of the command kinds. A
+    parameter of the type ``any`` takes any text, the empty one, a slash and a line break too, so that
+    what is no kind or no node is refused in the order of judgement and not as an unknown path."""
 
     method: str
     path: str
@@ -238,15 +240,14 @@ ROUTES: tuple[Route, ...] = (
     Route("POST", "/api/v1/runs/{id}/resume", "resume", _perform, shape=_resume_asked),
     Route("POST", "/api/v1/runs/{id}/abort", "abort", _perform, shape=_abort_asked),
     Route(
-        "POST", "/api/v1/runs/{id}/commands/{kind}", None, _perform, shape=_command_asked,
+        "POST", "/api/v1/runs/{id}/commands/{kind:any}", None, _perform, shape=_command_asked,
         claimed=_claimed_arguments, kinds=True,
     ),
     Route(
         "POST", "/api/v1/nodes/enrolment-tokens", "enrolment_token", _issue_enrolment,
         shape=_enrolment_asked, claimed=_claimed_node,
     ),
-    # a node's name may hold a slash
-    Route("DELETE", "/api/v1/nodes/{name:path}/key", "node_revoke", _revoke_node, shape=_nothing_asked),
+    Route("DELETE", "/api/v1/nodes/{name:any}/key", "node_revoke", _revoke_node, shape=_nothing_asked),
 )
 
 
@@ -255,7 +256,7 @@ def dispatched() -> dict[str, str | None]:
     found: dict[str, str | None] = {}
     for route in ROUTES:
         for kind in policy.KINDS if route.kinds else ():
-            found[f"{route.method} {route.path.replace('{kind}', kind)}"] = kind
+            found[f"{route.method} {route.path.replace('{kind:any}', kind)}"] = kind
         if not route.kinds:
             found[f"{route.method} {route.path}"] = route.action
     return found
@@ -480,10 +481,16 @@ def create_app(gate: Gate, routes: Sequence[Route] | None = None) -> Any:
     """The application that serves `routes`, `ROUTES` when left out, behind `gate`."""
     from fastapi import FastAPI
     from fastapi.exception_handlers import http_exception_handler
+    from starlette.convertors import PathConvertor, register_url_convertor
     from starlette.exceptions import HTTPException
     from starlette.requests import ClientDisconnect, Request
     from starlette.responses import Response
     from starlette.routing import Route as Served
+
+    class Anything(PathConvertor):
+        regex = r"[\s\S]*"  # the library's `path` ends at a line break
+
+    register_url_convertor("any", Anything())
 
     def answered(status: int, document: Any) -> Response:
         # a body over the cap is not read to its end, so the connection is not used again

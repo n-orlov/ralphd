@@ -230,7 +230,9 @@ exist is an empty page, and reads answer under the stop and a hold. `backup` com
 
 An answer is `200` with one JSON object. A route that needs no role needs no credential; one that is
 presented there is judged all the same, so an invalid one is refused and none is taken under `auth` `none`.
-Every other path, and every other method of these, is answered `404` or `405`, to a browser `403`.
+`{kind}` is the whole rest of its path: an empty kind, or one with a slash in it, is refused as any other
+text that is no kind is ([the order of judgement](#the-order-of-judgement)). Every other path, one with an
+empty `{id}` among them, and every other method of these, is answered `404` or `405`, to a browser `403`.
 
 A read takes no body and no query parameter but those of its pages and the filters and order named for it:
 another one, one given twice or a body is `400` `bad_request`, and a body over `max_body_bytes` (524288)

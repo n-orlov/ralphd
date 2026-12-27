@@ -8,6 +8,7 @@ import asyncio
 import functools
 import itertools
 from typing import Any
+from urllib.parse import quote
 
 import pytest
 
@@ -350,12 +351,42 @@ async def test_the_credential_and_the_policy_come_before_unavailable(world, name
         assert await post(port, path, body) == refusal("credential_required", 401)
         assert await post(port, path, body, bearer=operator[:-4] + "0000") == refusal("invalid", 401)
         assert await post(port, path, body, bearer=viewer) == refusal("not_allowed", 403)
-        for kind, reason in (("shout", "unknown_command_kind"), ("abort", "bad_request")):
+
+
+# what is no command kind -> its refusal
+NO_KINDS = {
+    "": "bad_request",
+    "abort": "bad_request",
+    **dict.fromkeys(
+        ("shout", "NOTE", "note/", "/note", "a/b", "note/abort", "note\n", "no\nte", " ", "n\u00f6te", "?"),
+        "unknown_command_kind",
+    ),
+}
+
+
+@pytest.mark.parametrize("auth", ["token", "none"])
+async def test_a_kind_that_is_none_is_refused_by_the_policy_as_on_the_socket(world, auth: str) -> None:  # noqa: F811
+    in_the_loop(world)
+    link = running(world)
+    world.controller.auth = auth
+    operator = token(world, "operator") if auth == "token" else None
+    while not link.outbox.empty():
+        link.outbox.get_nowait()
+    before = state(world)
+    async with listening(world) as port:
+        for kind, reason in NO_KINDS.items():
+            path = f"{RUNS}/run-1/commands/{quote(kind, safe='')}"
+            args = {"run": "run-1", "kind": kind, "arguments": {}}
+            if operator is not None:  # the credential is judged first
+                assert await post(port, path, {"arguments": {}}) == refusal("credential_required", 401), kind
             rows = audited(world)
-            answer = await post(port, f"{RUNS}/run-1/commands/{kind}", {"arguments": {}}, bearer=operator)
-            assert answer == refusal(reason, 400)
-            [row] = rows_by(world, "api", rows)
-            assert (row[1], row[2], row[4], row[5]) == (None, "run-1", "refused", reason)
+            said = await world.admin.handle(wire.encode_line("command", args, token=operator, request_id="c-1"))
+            answer = await post(port, path, {"arguments": {}}, bearer=operator, ident="c-1")
+            assert answer == refusal(reason, 400) == answered_as(said), kind
+            [by_socket], [by_api] = rows_by(world, "socket", rows), rows_by(world, "api", rows)
+            assert by_api == by_socket, kind
+            assert (by_api[1], by_api[2], by_api[4], by_api[5]) == (None, "run-1", "refused", reason), kind
+    assert state(world) == before and link.outbox.empty()
 
 
 LOCAL_CASES = [
@@ -434,15 +465,16 @@ async def test_the_node_routes_refuse_as_their_transitions_do(world) -> None:  #
     assert world.rows("SELECT COUNT(*) FROM enrolment_tokens") == [(0,)]
 
 
-async def test_a_node_whose_name_holds_a_slash_is_revoked_over_the_api(world) -> None:  # noqa: F811
+@pytest.mark.parametrize("name", ["rack/1", "rack\n1"], ids=["slash", "line-break"])
+async def test_a_node_of_any_name_is_revoked_over_the_api(world, name: str) -> None:  # noqa: F811
     world.controller.node_auth = "none"
     admin_token = token(world)
     world.controller.auth = "none"
-    assert (await socket_says(world, "register", "r-1", {"node": "rack/1", "identity": "inst-r"}))["ok"]
+    assert (await socket_says(world, "register", "r-1", {"node": name, "identity": "inst-r"}))["ok"]
     world.controller.auth = "token"
-    world.controller.links["rack/1"] = NodeLink(1, True, attempt=1)
+    world.controller.links[name] = NodeLink(1, True, attempt=1)
     async with listening(world) as port:
-        answer = await post(port, key_of("rack%2F1"), b"", method="DELETE", bearer=admin_token)
-    assert answer == (200, {"node": "rack/1"})
-    assert world.rows("SELECT revoked_generation IS NOT NULL FROM nodes WHERE name = 'rack/1'") == [(1,)]
-    assert "rack/1" not in world.controller.links
+        answer = await post(port, key_of(quote(name, safe="")), b"", method="DELETE", bearer=admin_token)
+    assert answer == (200, {"node": name})
+    assert world.rows("SELECT name, revoked_generation IS NOT NULL FROM nodes") == [(name, 1)]
+    assert name not in world.controller.links
