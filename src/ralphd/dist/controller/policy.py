@@ -37,10 +37,7 @@ ACTIONS: Mapping[str, str | None] = {
     **dict.fromkeys(_ADMIN, "admin"),
 }
 RESERVED: frozenset[str] = frozenset({"delete"})
-UNOFFERED: frozenset[str] = frozenset({
-    "history", "logs", *FURTHER_KINDS,
-    "enrolment_token", "node_revoke",
-})
+UNOFFERED: frozenset[str] = frozenset({"history", "logs", *FURTHER_KINDS})
 
 # the command kinds a client may send
 KINDS: tuple[str, ...] = A1_KINDS

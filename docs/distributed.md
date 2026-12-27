@@ -191,7 +191,7 @@ connections without a `welcome` exist at once; one more is closed at once and co
 ### Enrolment
 
 An enrolment token lets one node name take a key over the worker listener. Its issue is a write of the
-controller's ledger (`ralphd.dist.controller.enrolment`) that no route or verb reaches; its shape, life
+controller's ledger (`ralphd.dist.controller.enrolment`) that an admin asks over the API; its shape, life
 and retry are in [controller-api.md](controller-api.md#enrolment-tokens). **A name has at most one open
 token** [`one_open_token`]: issuing one closes the one before. **Every change of a node's key, by any
 path, closes the name's open token in the same transition** [`key_change_closes_tokens`], so a token
@@ -261,8 +261,8 @@ attempt. The worker's deadline of `heartbeat_deadline` seconds covers its whole 
 
 ### Revocation
 
-A node's revocation is a write of the controller's ledger (`ralphd.dist.controller.enrolment`) that no
-route or verb reaches; it has a request id, a request binding and an audit row, whose target is the
+A node's revocation is a write of the controller's ledger (`ralphd.dist.controller.enrolment`) that an
+admin asks over [the API](controller-api.md#node-revocation); it has a request id, a request binding and an audit row, whose target is the
 node name, and it works under the stop. In one transition it makes a node with a key, or one that never
 had one, `revoked`: its current key is dead and the name's open [enrolment token](#enrolment) is
 closed, so an `enrol` with it is `enrolment_token_revoked`. Its link ends as for any change of its key.
@@ -2559,7 +2559,7 @@ The limits of the guarantee, one sentence each.
 - Workers are trusted: under `node_auth` `none` nothing authenticates a worker, and under `auth` `none`
   nothing authenticates a client.
 - The run lock is proven on local filesystems only.
-- No route of the API reads or changes a run, and the package runs no real engine.
+- No route of the API reads a run's history, logs or files, and the package runs no real engine.
 - An event whose `events` frame would pass the controller's 1 MiB limit cannot be delivered: the controller
   ends the node's link each time it is sent, so its run gets no verdict.
 

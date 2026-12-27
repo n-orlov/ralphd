@@ -120,9 +120,9 @@ has the name as its target, a revocation's the token id.
 
 ### Enrolment tokens
 
-The controller's ledger issues enrolment tokens (`ralphd.dist.controller.enrolment`); no route or verb
-reaches that write. A token is what a worker enrols with
-([enrolment](distributed.md#enrolment)).
+The controller's ledger issues enrolment tokens (`ralphd.dist.controller.enrolment`). An admin asks for
+one over the API ([routes](#routes)); the admin socket has no verb for it. A token is what a worker enrols
+with ([enrolment](distributed.md#enrolment)).
 
 - **Shape.** `rdc_n_<controller id>_<token id>_<secret>`, with the id, the secret, the stored digest and
   the comparison of an API token.
@@ -138,8 +138,9 @@ Under the stop it is refused `stopped`.
 
 ### Node revocation
 
-The controller's ledger revokes a node (`ralphd.dist.controller.enrolment`); no route or verb reaches it
-yet. What a revocation does is in [distributed.md](distributed.md#revocation).
+The controller's ledger revokes a node (`ralphd.dist.controller.enrolment`). An admin asks for it over the
+API ([routes](#routes)); the admin socket has no verb for it. What a revocation does is in
+[distributed.md](distributed.md#revocation).
 
 - **It is for** one node name. It answers that `node`, and a retry under the same request id answers
   the same and changes nothing, whatever the node has been given since.
@@ -168,8 +169,9 @@ The admin socket offers `register`, `submit`, `resume`, `abort`, `runs`, `jobs`,
 `commands`, `nodes`, `catalogue` and `backup`, each the action its verb names, and `command`, whose action is its kind.
 The kinds a client may send are `note` and `release`; `abort` is an action of its own and no kind. The API
 offers `healthz`, `meta`, `whoami`, `runs`, `jobs`, `assignments`, `events`, `commands`, `nodes`,
-`catalogue`, `audit`, `token_list`, `token_create` and `token_revoke`. The other actions of
-the table have no interface yet. A verb, kind or route that names no action stops the controller at its
+`catalogue`, `audit`, `token_list`, `token_create`, `token_revoke`, `submit`, `resume`, `abort`, each
+command kind a client may send, `enrolment_token` and `node_revoke`. The other actions of the table have
+no interface yet. A verb, kind or route that names no action stops the controller at its
 start (`unlisted_route_refused`).
 
 ### The order of judgement
@@ -219,6 +221,12 @@ exist is an empty page, and reads answer under the stop and a hold. `backup` com
 | `GET /api/v1/tokens` | `admin` | a [page](#pages) of the tokens, oldest first: each one's `id`, `name`, `role`, `actions` (`null` when not narrowed), `creator`, `created_at`, `expires_at` and `revoked_at` (`null` while it is not revoked); never a secret or a digest |
 | `POST /api/v1/tokens` | `admin` | [a creation](#api-tokens): `id`, `name`, `expires_at` and, the first time only, `token`. The body is `name`, `role` and, optionally, `actions` and `expires_days` |
 | `DELETE /api/v1/tokens/{id}` | `admin` | [a revocation](#api-tokens): `id` and `revoked_at`. The body is empty or `{}` |
+| `POST /api/v1/runs` | `operator` | [`submit`](#runs-and-commands): `job` and `run`. The body is `run`, `payload` and, optionally, `node` |
+| `POST /api/v1/runs/{id}/resume` | `operator` | `resume`: `run`, `assignment` and `epoch`. The body is empty, `{}` or `payload` |
+| `POST /api/v1/runs/{id}/abort` | `operator` | `abort`: `id`, `state` and, once answered, `answer` and `result`. The body is empty or `{}` |
+| `POST /api/v1/runs/{id}/commands/{kind}` | `operator` | a command of the kind `{kind}`, answered as `abort` is. The body is `arguments`, an object |
+| `POST /api/v1/nodes/enrolment-tokens` | `admin` | [an enrolment token](#enrolment-tokens): `id`, `node`, `expires_at` and, the first time only, `token`. The body is `node` and, optionally, `expires_hours` |
+| `DELETE /api/v1/nodes/{name}/key` | `admin` | [a node's revocation](#node-revocation): `node`. The body is empty or `{}`; a slash in the name is written `%2F` |
 
 An answer is `200` with one JSON object. A route that needs no role needs no credential; one that is
 presented there is judged all the same, so an invalid one is refused and none is taken under `auth` `none`.
@@ -227,6 +235,19 @@ Every other path, and every other method of these, is answered `404` or `405`, t
 A read takes no body and no query parameter but those of its pages and the filters and order named for it:
 another one, one given twice or a body is `400` `bad_request`, and a body over `max_body_bytes` (524288)
 `413` `body_too_large`.
+
+### Runs and commands
+
+`submit`, `resume`, `abort` and the command kinds are the writes of
+[the admin socket's verbs](distributed.md#the-admin-interface) of the same names: each route types its
+request as the verb types its line and performs it by the same ledger transition, so the refusals, their
+order and the answer are the verb's. The path gives the run, and a command's kind, which the body may not
+repeat (`bad_request`). The request id is the header `Idempotency-Key` ([writes](#writes)); for `abort` and
+a command it is the command's id, the `id` of the answer. `abort` and a command wait for the answer as
+[the admin interface](distributed.md#the-admin-interface) says.
+
+Under `auth` `token` `abort` and every command answer `command_unavailable`
+([the order of judgement](#the-order-of-judgement)).
 
 ### Catalogue reads
 
@@ -270,7 +291,8 @@ the same content, answers the recorded outcome and does nothing more; any other 
 
 A refusal of a route is `{"ok": false, "status": <code>, "reason": "<word>"}`, the shape and, where the
 socket has them, the words of [the admin interface](distributed.md#the-admin-interface). The first refusal
-wins, in [the order of judgement](#the-order-of-judgement).
+wins, in [the order of judgement](#the-order-of-judgement). A write that both interfaces offer is refused
+with the reasons of its verb; the table lists those the API's routes add or share with the reads.
 
 | Status | Reason | When |
 |---|---|---|
@@ -283,7 +305,8 @@ wins, in [the order of judgement](#the-order-of-judgement).
 | 401 | `invalid`, `expired`, `revoked`, `wrong_controller` | a token that does not hold ([the judgement of a credential](#the-judgement-of-a-credential)), at the request or in the read's snapshot |
 | 403 | `browser_request_refused` | [a browser's request](#browsers) |
 | 403 | `not_allowed` | the principal's role or token lacks the route's action, or a creation grants an action its creator lacks |
-| 404 | `run_not_found` | a single run's read of an id that nothing names |
+| 404 | `run_not_found` | a single run's read, or a write on one run, of an id that nothing names |
+| 404 | `node_not_found` | a revocation of a name that has no node and no open enrolment token |
 | 404 | `token_not_found` | a revocation of an id no token has |
 | 409 | `command_id_reused` | the request id is bound to another request or to another principal's |
 | 409 | `token_name_taken` | a creation under the name of an unrevoked token |

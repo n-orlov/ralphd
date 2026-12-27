@@ -684,13 +684,15 @@ CALLS: dict[str, str] = {
     "controller.refusals.Refusals._commit": "&Refusals._commit.decide controller.ledger.Ledger.transition",
     "controller.refusals.Refusals._commit.decide": "controller.audit.refusal_rows",
     "controller.admin_server.Admin._verbs": "Admin._write",
-    "controller.admin_server.Admin._write": "Admin._written Admin._effects Admin._bound !authorized_is_performed",
+    "controller.admin_server.Admin._write": "Admin._written Admin.perform !authorized_is_performed",
+    "controller.admin_server.Admin.perform": "Admin._effects Admin._bound",
     "controller.admin_server.Admin._effects": "Admin._register Admin._submit Admin._resume Admin._backup",
     "controller.admin_server.Admin._register": "&Admin._register.register Admin._commit controller.delivery.key_changed",
     "controller.admin_server.Admin._register.register": "_refuse_under_stop controller.enrolment.close_open"
     " !key_change_closes_tokens",
     "controller.admin_server._refuse_under_stop": "!stop_admission",
-    "controller.admin_server.Admin._written": "Admin._authorize Admin._offered _request controller.writes.refused",
+    "controller.admin_server.Admin._written": "Admin._authorize Admin._offered typed controller.writes.refused",
+    "controller.admin_server.typed": "_request",
     "controller.admin_server.Admin._offered": "controller.policy.action_of controller.policy.unavailable",
     "controller.admin_server._request": "protocol.names.too_long*3",
     "controller.writes.refused": "&refused.row controller.ledger.Ledger.transition",
@@ -728,6 +730,16 @@ CALLS: dict[str, str] = {
     # -- the controller: the token writes --
     "controller.api._create_token": "controller.tokens.create",
     "controller.api._revoke_token": "controller.tokens.revoke",
+    # -- the controller: the writes the API shares with the socket, and its node writes --
+    "controller.api._perform": "controller.admin_server.Admin.perform",
+    "controller.api._submit_asked": "_as_line",
+    "controller.api._resume_asked": "_as_line",
+    "controller.api._abort_asked": "_as_line",
+    "controller.api._command_asked": "_as_line",
+    "controller.api._as_line": "controller.admin_server.typed",
+    "controller.api._issue_enrolment": "controller.enrolment.issue",
+    "controller.api._revoke_node": "controller.enrolment.revoke",
+    "controller.api._enrolment_asked": "controller.enrolment.shape",
     "controller.tokens.create": "&create.judge controller.writes.commit",
     "controller.tokens.create.judge": "controller.writes.earlier controller.audit.replay_rows"
     " controller.policy.grants*3 !no_wider_delegation mint row_of controller.audit.acceptance_rows",
@@ -950,14 +962,24 @@ ENTRIES: dict[str, str] = {
         " retry_same_principal",
     "controller.api._revoke_token":
         "audit_with_write authority_at_commit judged_in_one_step ledger_atomic request_bound_once retry_same_principal",
+    # the writes the API shares with the socket: its shapes, and what performs them
+    "controller.api._submit_asked": "node_names_are_bounded",
+    "controller.api._resume_asked": "node_names_are_bounded",
+    "controller.api._abort_asked": "node_names_are_bounded",
+    "controller.api._command_asked": "node_names_are_bounded",
+    "controller.api._perform":
+        "abort_bars_launch abort_needs_live_link audit_with_write authority_at_commit command_refused_offline "
+        "command_state_at_send end_link_on_dead_frame epoch_check hold_admission id_bound_once judged_in_one_step "
+        "ledger_atomic owner_check record_equality request_bound_once resend_only_if_assignable "
+        "resume_needs_verdict retry_same_principal send_revalidates stop_admission",
     # the issue of an enrolment token, which the API alone offers, and its shape
-    "controller.enrolment.issue":
+    "controller.api._issue_enrolment":
         "audit_with_write authority_at_commit judged_in_one_step ledger_atomic one_open_token request_bound_once retry_same_principal"
         " stop_admission",
-    "controller.enrolment.shape":
+    "controller.api._enrolment_asked":
         "node_names_are_bounded",
     # a node's revocation, which the API alone offers
-    "controller.enrolment.revoke":
+    "controller.api._revoke_node":
         "audit_with_write authority_at_commit judged_in_one_step key_change_closes_tokens key_change_ends_link ledger_atomic"
         " request_bound_once retry_same_principal",
     # the offline recovery of an admin token

@@ -176,7 +176,7 @@ class Admin:
         try:
             self._authorize(asked, principal)
             self._offered(asked)
-            return _request(asked, principal, wire.decode_args(asked, policy.KINDS))
+            return typed(asked, principal)
         except (wire.LineRefused, admin.Refused) as refused:
             given = codec.canonical_dumps(asked.args["arguments"]) if "arguments" in asked.args else b""
             writes.refused(self.controller, self.ledger, _refused_request(asked, principal, given), refused.reason)
@@ -197,6 +197,11 @@ class Admin:
         # what is done is what was authorized; disabled, it is what the verb is named for
         if not seam.enabled("authorized_is_performed") and asked.verb != "command":
             action = asked.verb
+        return await self.perform(action, request)
+
+    async def perform(self, action: str, request: audit.Request) -> Arguments:
+        """Do the write `action` that `request` asks, its principal and shape judged: what a line of
+        the socket comes to, and a route of the API that offers the same write."""
         if action in schema2.COMMAND_ACTIONS:
             return await self._bound(request)
         return await self._effects[action](request)
@@ -418,6 +423,12 @@ def _refused_request(asked: wire.Line, principal: audit.Principal, given: bytes)
     target = named if isinstance(named, str) and asked.verb != "backup" else None
     arguments = given if asked.verb == "command" else codec.canonical_arguments({})
     return audit.Request(principal, "socket", action, target, arguments, asked.request_id)
+
+
+def typed(asked: wire.Line, principal: audit.Principal) -> audit.Request:
+    """The request of a write's line, its arguments, its id and then their content judged; both
+    interfaces type the writes they share here, so one request is bound alike from either."""
+    return _request(asked, principal, wire.decode_args(asked, policy.KINDS))
 
 
 def _request(asked: wire.Line, principal: audit.Principal, arguments: Arguments) -> audit.Request:

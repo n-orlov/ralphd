@@ -391,6 +391,10 @@ def test_the_application_serves_the_table_s_routes_and_no_other(world) -> None:
             "runs", "jobs", "assignments", "events", "commands", "nodes", "catalogue", "audit",
         )),
         ("GET", "/api/v1/runs/{id}", "runs"),
+        ("POST", "/api/v1/runs", "submit"), ("POST", "/api/v1/runs/{id}/resume", "resume"),
+        ("POST", "/api/v1/runs/{id}/abort", "abort"), ("POST", "/api/v1/runs/{id}/commands/{kind}", None),
+        ("POST", "/api/v1/nodes/enrolment-tokens", "enrolment_token"),
+        ("DELETE", "/api/v1/nodes/{name:path}/key", "node_revoke"),
     }
 
 

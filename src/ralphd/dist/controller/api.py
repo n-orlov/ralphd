@@ -23,10 +23,12 @@ from typing import Any
 from urllib.parse import parse_qsl
 
 from ralphd.dist import admin
-from ralphd.dist.controller import audit, authority, credentials, policy, reads, tokens, writes
+from ralphd.dist.controller import audit, authority, credentials, enrolment, policy, reads, tokens, writes
+from ralphd.dist.controller.admin_server import Admin, typed
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Ledger, View
 from ralphd.dist.protocol import codec
+from ralphd.dist.protocol import line as wire
 from ralphd.dist.protocol.loopback import NAME, is_loopback
 from ralphd.dist.store import listing, schema2
 
@@ -53,7 +55,9 @@ class Call:
 class Route:
     """One route of the API: a read's `answer` is called in its snapshot, a write's is awaited and makes
     its own transition. A read takes the query parameters `query` and no other. A write's `shape` types
-    what its body holds into the request its transition takes, or refuses it."""
+    what its body holds into the request its transition takes, or refuses it. The row of a write that is
+    refused before that says of the body what `claimed` takes from it, else nothing. A route of `kinds`
+    has no action of its own: the ``{kind}`` of its path is the action, one of the command kinds."""
 
     method: str
     path: str
@@ -61,6 +65,8 @@ class Route:
     answer: Callable[[Call], Any]
     query: frozenset[str] = frozenset()
     shape: Callable[[audit.Request, Mapping[str, Any]], audit.Request] | None = None
+    claimed: Callable[[audit.Request, Mapping[str, Any]], audit.Request] | None = None
+    kinds: bool = False
 
 
 def _healthz(call: Call) -> dict[str, Any]:
@@ -148,6 +154,70 @@ async def _revoke_token(call: Call) -> dict[str, Any]:
     return tokens.revoke(call.gate.controller, call.gate.ledger, call.asked)
 
 
+def _as_line(verb: str, asked: audit.Request, arguments: Mapping[str, Any], **of_path: Any) -> audit.Request:
+    """The request of a write the admin socket offers too, typed as its line would be: `arguments` is
+    the body, and `of_path` the arguments of the line that the path gives, which the body may not."""
+    if set(arguments) & set(of_path):
+        raise admin.Refused("bad_request", "the path names it")
+    assert asked.principal is not None
+    line = wire.Line(None, asked.request_id, verb, {**arguments, **of_path})
+    return replace(typed(line, asked.principal), interface=asked.interface, peer=asked.peer)
+
+
+def _submit_asked(asked: audit.Request, arguments: Mapping[str, Any]) -> audit.Request:
+    return _as_line("submit", asked, arguments)
+
+
+def _resume_asked(asked: audit.Request, arguments: Mapping[str, Any]) -> audit.Request:
+    return _as_line("resume", asked, arguments, run=asked.target)
+
+
+def _abort_asked(asked: audit.Request, arguments: Mapping[str, Any]) -> audit.Request:
+    return _as_line("abort", asked, arguments, run=asked.target)
+
+
+def _command_asked(asked: audit.Request, arguments: Mapping[str, Any]) -> audit.Request:
+    return _as_line("command", asked, arguments, run=asked.target, kind=asked.action)
+
+
+def _claimed_run(asked: audit.Request, arguments: Mapping[str, Any]) -> audit.Request:
+    run = arguments.get("run")
+    return replace(asked, target=run) if isinstance(run, str) else asked
+
+
+def _claimed_arguments(asked: audit.Request, arguments: Mapping[str, Any]) -> audit.Request:
+    """A command's row has the digest and length of its arguments, whatever they are."""
+    if "arguments" not in arguments:
+        return asked
+    return replace(asked, arguments=codec.canonical_dumps(arguments["arguments"]))
+
+
+async def _perform(call: Call) -> dict[str, Any]:
+    """The write of the admin socket's verb, by the same transition and with the same answer."""
+    assert call.gate is not None and call.asked.action is not None
+    return await call.gate.admin.perform(call.asked.action, call.asked)
+
+
+def _enrolment_asked(asked: audit.Request, arguments: Mapping[str, Any]) -> audit.Request:
+    given = enrolment.shape(arguments)
+    return replace(asked, target=given["node"], arguments=codec.canonical_dumps(given), given=given)
+
+
+def _claimed_node(asked: audit.Request, arguments: Mapping[str, Any]) -> audit.Request:
+    node = arguments.get("node")
+    return replace(asked, target=node) if isinstance(node, str) else asked
+
+
+async def _issue_enrolment(call: Call) -> dict[str, Any]:
+    assert call.gate is not None
+    return enrolment.issue(call.gate.controller, call.gate.ledger, call.asked)
+
+
+async def _revoke_node(call: Call) -> dict[str, Any]:
+    assert call.gate is not None
+    return enrolment.revoke(call.gate.controller, call.gate.ledger, call.asked)
+
+
 ROUTES: tuple[Route, ...] = (
     Route(READ, "/healthz", "healthz", _healthz),
     Route(READ, "/api/v1/meta", "meta", _meta),
@@ -164,12 +234,31 @@ ROUTES: tuple[Route, ...] = (
     Route(READ, "/api/v1/tokens", "token_list", _list_tokens, query=PAGED),
     Route("POST", "/api/v1/tokens", "token_create", _create_token, shape=_token_asked),
     Route("DELETE", "/api/v1/tokens/{id}", "token_revoke", _revoke_token, shape=_nothing_asked),
+    Route("POST", "/api/v1/runs", "submit", _perform, shape=_submit_asked, claimed=_claimed_run),
+    Route("POST", "/api/v1/runs/{id}/resume", "resume", _perform, shape=_resume_asked),
+    Route("POST", "/api/v1/runs/{id}/abort", "abort", _perform, shape=_abort_asked),
+    Route(
+        "POST", "/api/v1/runs/{id}/commands/{kind}", None, _perform, shape=_command_asked,
+        claimed=_claimed_arguments, kinds=True,
+    ),
+    Route(
+        "POST", "/api/v1/nodes/enrolment-tokens", "enrolment_token", _issue_enrolment,
+        shape=_enrolment_asked, claimed=_claimed_node,
+    ),
+    # a node's name may hold a slash
+    Route("DELETE", "/api/v1/nodes/{name:path}/key", "node_revoke", _revoke_node, shape=_nothing_asked),
 )
 
 
 def dispatched() -> dict[str, str | None]:
-    """Each route of the table and its action."""
-    return {f"{route.method} {route.path}": route.action for route in ROUTES}
+    """Each route of the table and its action, a route of `kinds` once for each command kind."""
+    found: dict[str, str | None] = {}
+    for route in ROUTES:
+        for kind in policy.KINDS if route.kinds else ():
+            found[f"{route.method} {route.path.replace('{kind}', kind)}"] = kind
+        if not route.kinds:
+            found[f"{route.method} {route.path}"] = route.action
+    return found
 
 
 def _normal(host: str) -> str:
@@ -233,6 +322,8 @@ class Gate:
     ) -> None:
         self.controller = controller
         self.ledger = ledger
+        # performs the writes both interfaces offer; no route offers `backup`, which needs the catalogue's path
+        self.admin = Admin(controller, ledger, catalogue="")
         self.max_body = max_body
         local = (NAME,) if is_loopback(host) else ()
         self._hosts = frozenset(_normal(one) for one in (host, *names, *local))
@@ -251,34 +342,52 @@ class Gate:
     async def handle(self, route: Route, request: Any) -> tuple[int, Any]:
         """The status and the document that answer the request."""
         peer = None if request.client is None else request.client.host
-        nobody = audit.Request(None, INTERFACE, route.action, peer=peer)
+        kind = request.path_params.get("kind") if route.kinds else None
+        action = route.action
+        if kind in policy.KINDS:
+            action = kind
+        nobody = audit.Request(None, INTERFACE, action, peer=peer)
         try:
             if self.from_a_browser(request):
                 raise admin.Refused("browser_request_refused")
-            principal = self._authenticate(route, request)
+            principal = self._authenticate(action, request)
         except admin.Refused as refused:
             self._tally(nobody, refused.reason)
             return _refusal(refused.reason)
 
         writing = route.method != READ
         ids = _values(request, b"idempotency-key") if writing else []
-        target = request.path_params.get("id")
-        asked = audit.Request(principal, INTERFACE, route.action, target, peer=peer, request_id=_request_id(ids))
+        target = request.path_params.get("id", request.path_params.get("name"))
+        # a command's row has a digest of the arguments it gave, and none when it gave none
+        asked = audit.Request(
+            principal, INTERFACE, action, target, b"" if route.kinds else b"{}", _request_id(ids), peer
+        )
+        body = None
         try:
-            if principal is not None and not policy.allowed(principal, str(route.action)):
+            if route.kinds:
+                wire.check_kind(str(kind), policy.KINDS)
+            if principal is not None and not policy.allowed(principal, str(action)):
                 raise admin.Refused("not_allowed")
-            query, arguments = await self._shape(route, writing, request)
+            if policy.unavailable(str(action), auth=self.controller.auth):
+                raise admin.Refused("command_unavailable")
+            body = await self._body(request)
+            query, arguments = self._shape(route, writing, request, body)
             if writing:
                 if route.shape is not None:
                     asked = route.shape(asked, arguments)
                 if asked.request_id is None:
-                    raise admin.Refused("bad_request" if ids else "request_id_required")
-        except admin.Refused as refused:
+                    raise admin.Refused("request_id_required")
+        except (admin.Refused, wire.LineRefused) as refused:
+            reason = refused.reason
+            if reason == "request_id_required" and ids:  # given, but not one that is any
+                reason = "bad_request"
             if writing and principal is not None:
-                writes.refused(self.controller, self.ledger, asked, refused.reason)
+                if route.claimed is not None and reason != "body_too_large":
+                    asked = route.claimed(asked, await self._claims(request, body))
+                writes.refused(self.controller, self.ledger, asked, reason)
             else:
-                self._tally(asked, refused.reason)
-            return _refusal(refused.reason)
+                self._tally(asked, reason)
+            return _refusal(reason)
 
         auth = self.controller.auth
         try:
@@ -298,11 +407,11 @@ class Gate:
     def _tally(self, request: audit.Request, reason: str) -> None:
         self.controller.refusals.tally(self.ledger, request, reason)
 
-    def _authenticate(self, route: Route, request: Any) -> audit.Principal | None:
+    def _authenticate(self, action: str | None, request: Any) -> audit.Principal | None:
         """The principal of the request's one credential. ``None`` for a route that needs no role when
         none is presented; one that is presented is judged on every route."""
         presented = credentials.from_headers(_values(request, b"authorization"))
-        if not presented.given and policy.ACTIONS.get(str(route.action), "") is None:
+        if not presented.given and policy.ACTIONS.get(str(action), "") is None:
             return None
 
         def judged(view: View) -> audit.Principal:
@@ -310,12 +419,11 @@ class Gate:
 
         return self.ledger.read(judged)
 
-    async def _shape(
-        self, route: Route, writing: bool, request: Any
+    def _shape(
+        self, route: Route, writing: bool, request: Any, body: bytes
     ) -> tuple[Mapping[str, str], Mapping[str, Any]]:
         """The query parameters and the arguments of a request whose size, content type and content are
         in order. A read has no arguments, and takes no body."""
-        body = await self._body(request)
         if writing:
             kinds = [value.partition(";")[0].strip().lower() for value in _values(request, b"content-type")]
             if kinds != [JSON]:
@@ -325,13 +433,22 @@ class Gate:
             return query, {}
         if not writing:
             raise admin.Refused("bad_request")
-        try:
-            document = codec.decode(body)
-        except codec.CodecError:
-            raise admin.Refused("bad_request") from None
-        if not isinstance(document, dict):
+        document = _object(body)
+        if document is None:
             raise admin.Refused("bad_request")
         return query, document
+
+    async def _claims(self, request: Any, body: bytes | None) -> Mapping[str, Any]:
+        """What the body of a refused write holds, read now if the refusal came before it was; nothing
+        of one that cannot be read, is over the cap or is no object."""
+        from starlette.requests import ClientDisconnect
+
+        if body is None:
+            try:
+                body = await self._body(request)
+            except (admin.Refused, ClientDisconnect):  # the refusal has its row all the same
+                return {}
+        return _object(body) or {}
 
     async def _body(self, request: Any) -> bytes:
         """The request's body, of which no more than the cap is read."""
@@ -344,6 +461,15 @@ class Gate:
             if len(read) > self.max_body:
                 raise admin.Refused("body_too_large")
         return bytes(read)
+
+
+def _object(body: bytes) -> dict[str, Any] | None:
+    """The one JSON object the codec takes that `body` is, ``None`` for anything else."""
+    try:
+        document = codec.decode(body)
+    except codec.CodecError:
+        return None
+    return document if isinstance(document, dict) else None
 
 
 def _refusal(reason: str) -> tuple[int, dict[str, Any]]:
