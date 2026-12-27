@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import socket
 import types
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
 
@@ -397,6 +397,75 @@ async def test_a_cancel_between_another_s_last_frame_and_its_ending_goes_after_t
     assert sent == ["head 1", "head 2", "head 3", "data 1", "end 1", "error 2", "a1's"]
 
 
+# --- a writer that sleeps ----------------------------------------------------------------------------
+
+
+def _finite(call: serving.ServedCall, credit_: int) -> None:
+    call.head(4, {})
+    granted(call, credit_)
+
+
+def _starved(ending: str) -> Callable[[serving.ServedCall], None]:
+    """The credit is used up, and what is left of the body holds back the ending decided."""
+
+    def before(call: serving.ServedCall) -> None:
+        call.head(None, {})
+        call.data(b"no credit")
+        call.mark("cursor", None)
+        call.end() if ending == "end" else call.error("busy")
+
+    return before
+
+
+def _cancel(call: serving.ServedCall) -> None:
+    call.take(frames.Frame("cancel", {"call": call.call}))
+
+
+@pytest.mark.parametrize(
+    "before, event, expected",
+    [
+        (lambda call: None, lambda call: call.head(None, {}), ["head 1"]),
+        (lambda call: _finite(call, 1), lambda call: call.data(b"x"), ["data 1"]),
+        (lambda call: (_finite(call, 0), call.data(b"x")), lambda call: granted(call, 1), ["data 1"]),
+        (lambda call: None, lambda call: call.mark("cursor", None), ["mark 1"]),
+        (lambda call: None, lambda call: call.end(), ["end 1"]),
+        (lambda call: None, lambda call: call.error("busy"), ["error 1"]),
+        (lambda call: (_finite(call, 1), call.data(b"body")), lambda call: call.end(), ["data 1", "end 1"]),
+        (lambda call: call.head(0, {}), lambda call: call.error("busy"), ["head 1", "error 1"]),
+        (lambda call: None, _cancel, ["error 1"]),
+        (lambda call: call.head(0, {}), _cancel, ["head 1", "error 1"]),
+        (lambda call: (_finite(call, 1), call.data(b"body")), _cancel, ["error 1"]),
+        (_starved("end"), _cancel, ["end 1"]),
+        (_starved("error"), _cancel, ["error 1"]),
+    ],
+    ids=[
+        "a_head", "data_with_credit", "a_grant", "a_mark", "an_end", "an_error", "the_end_a_last_frame_waits_for",
+        "the_error_an_empty_body_waits_for", "a_cancel", "a_cancel_of_an_empty_body", "a_cancel_of_a_last_frame",
+        "a_cancel_that_frees_an_end", "a_cancel_that_frees_an_error",
+    ],
+)
+async def test_what_makes_a_frame_ready_wakes_the_writer(before, event, expected: list[str]) -> None:
+    """On an idle link with nothing else to send, the frame goes at once: no other frame has to come."""
+    served, wire = serving.ServedCalls(calls.Calls(), lambda: {"link": 1, "attempt": 1}), Barred()
+    wire.below.set()
+    one = writer.Writer(wire, writer.Outbox(), served)
+    call = opened(served)
+    before(call)
+    writing = asyncio.ensure_future(one.run())
+    try:
+        await wait_for_event_async(lambda: bool(one._wake._waiters) or None, what="the writer asleep")
+        assert one.next() is None
+        wire.sent.clear()
+
+        event(call)
+
+        await wait_for_event_async(lambda: len(wire.sent) >= len(expected) or None, what="the frames")
+        await wait_for_event_async(lambda: bool(one._wake._waiters) or None, what="the writer asleep again")
+        assert [said(frame) for frame in wire.sent] == expected
+    finally:
+        writing.cancel()
+
+
 # --- a client that never reads -----------------------------------------------------------------------
 
 
@@ -498,9 +567,12 @@ CALLS = 32
 
 class Round:
     """Both ends of one link in memory, each with its writer. A data frame takes `FRAME_SECONDS` of
-    the fake clock to reach the controller; the calls' clients take their data as it comes."""
+    the fake clock to reach the controller. Each call has a body of `body` frames, which its client
+    takes as they come if `reads`."""
 
-    def __init__(self) -> None:
+    def __init__(self, count: int = CALLS, body: int = 2, reads: bool = True) -> None:
+        self.count, self.body, self.reads = count, body, reads
+        self.answers: list[str] = []  # the text frames the worker sent
         self.clock = FakeClock()
         self.overdue: list[str] = []
         self.connection = object()
@@ -529,8 +601,8 @@ class Round:
                     call = round_.served.add(frame["call"])
                     round_.table.opened(frame["call"], call.take)
                     round_.opened.append(call)
-                    call.head(2 * 100, {})
-                    for _ in range(2):
+                    call.head(round_.body * 100, {})
+                    for _ in range(round_.body):
                         call.data(bytes(100))
                     call.end()
                 else:
@@ -548,10 +620,11 @@ class Round:
                 if isinstance(frame, bytes):
                     round_.clock.advance(FRAME_SECONDS)
                     kept = service.take_data(round_.controller, "node-a", round_.connection, frame)
-                    for call in mine:
+                    for call in mine if round_.reads else ():
                         while call.take() is not None:
                             pass
                 else:
+                    round_.answers.append(said(frame))
                     kept = service.take_text(round_.controller, None, "node-a", "inst-a", frame)
                 assert kept
 
@@ -560,7 +633,7 @@ class Round:
 
     @contextlib.asynccontextmanager
     async def writing(self):
-        self.mine = [self.link.service.open("status", {}) for _ in range(CALLS)]
+        self.mine = [self.link.service.open("status", {}) for _ in range(self.count)]
         tasks = [
             asyncio.ensure_future(writer.Writer(self.downward(), self.down, self.link.service).run()),
             asyncio.ensure_future(writer.Writer(self.upward(), self.up, self.served).run()),
@@ -593,3 +666,43 @@ async def test_a_full_round_longer_than_the_call_limit_ends_no_link(pairs: bool)
     assert set(outcomes) == {calling.END, calling.WORKER_SILENT}
     account = one.link.credit
     assert (account.free, account.taken_places, len(one.served)) == (64, 0, 0)
+
+
+async def test_a_cancel_on_an_idle_link_is_answered_by_the_ending_that_waited_for_credit() -> None:
+    """The whole body and its end are decided, and the client reads nothing: the worker's writer sleeps
+    with its credit used up. The cancel drops the rest of the body, and the end is its answer at once,
+    with no other frame on the link to wake the writer."""
+    one = Round(count=1, body=100, reads=False)
+    account = one.link.credit
+    lent = account.pool - account.places + 1
+    async with one.writing() as (call,):
+        await wait_for_event_async(lambda: len(call.data) == lent or None, what="all it has credit for")
+        assert call.charge.sent == 0 and one.opened[0].ending == "end"
+        before = one.clock.monotonic()
+
+        call.leave()
+
+        await wait_for_event_async(lambda: call.ended or None, what="the answer to the cancel")
+        assert one.clock.monotonic() == before
+        one.clock.advance(2 * LIMIT)
+
+    assert one.answers == ["head 1", "end 1"] and one.overdue == []
+    assert call.outcome == calling.LEFT
+    assert (account.free, account.taken_places, len(one.served)) == (64, 0, 0)
+
+
+async def test_a_client_that_reads_again_wakes_both_writers() -> None:
+    """The grant for what the client takes is the only frame to send on an idle link, and the data it
+    allows is the only answer: the rest of the body comes."""
+    one = Round(count=1, body=40, reads=False)
+    async with one.writing() as (call,):
+        lent = one.link.credit.pool - one.link.credit.places + 1
+        await wait_for_event_async(lambda: len(call.data) == lent or None, what="all it has credit for")
+        taken = 0
+        while taken < 40:
+            await wait_for_event_async(lambda: bool(call.data) or None, what="the next frame")
+            while call.take() is not None:
+                taken += 1
+        await wait_for_event_async(lambda: call.ended or None, what="the ending")
+
+    assert call.outcome == calling.END and one.overdue == []

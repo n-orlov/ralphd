@@ -75,6 +75,7 @@ class ServedCall:
         self._queue = deque(one for one in self._queue if one[0] not in ("data", "mark"))
         self._decide("error", {"reason": CANCELLED})
         self._cancelling(self)
+        self._ready()  # an ending decided earlier, which waited behind that data, is the answer now
 
     @property
     def waiting(self) -> bool:

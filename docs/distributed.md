@@ -2197,7 +2197,9 @@ announced and the call's `end` or `error`, or the head of an empty body and its 
 a frame waits until the ending is decided, the ending is the next frame on the connection once the send
 buffer allows it, and nothing comes between the two. At the first boundary outside such a pair, waiting
 cancels, and the worker's answers to them, go ahead of both queues, in the order they came. An ending
-already sent is never sent again, and neither an ending nor a cancel waits for credit.
+decided earlier that waited behind data without credit is such an answer, and the cancel sends it at once,
+on an idle link too. An ending already sent is never sent again, and neither an ending nor a cancel waits
+for credit.
 
 The controller's reader of a worker's connection never waits for a client: a data frame is put in its
 call's buffer, which credit bounds, and the next frame is read. So a client that takes nothing holds back
