@@ -327,6 +327,9 @@ GUARDS: dict[str, tuple[Witness, ...]] = {
     "path_confined": (
         _row("history", "path_confined", "links_and_names_out_of_an_operation_s_files", SERVICE),
     ),
+    "last_byte_waits_for_end": (
+        _row("history", "last_byte_waits_for_end", "an_error_after_the_last_data_frame", SERVICE),
+    ),
     "no_plaintext_off_loopback": (
         _row(
             "dial", "no_plaintext_off_loopback", "every_way_off_loopback", REFUSAL

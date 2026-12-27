@@ -1,5 +1,5 @@
-"""The witness of the guard of the worker's history reads, ``path_confined`` (PRD E.4), and the run
-directory it and the confinement's tests are made of."""
+"""The witnesses of the guards of the history reads: ``path_confined``, with the run directory it and the
+confinement's tests are made of, and ``last_byte_waits_for_end`` (PRD E.4)."""
 
 from __future__ import annotations
 
@@ -8,8 +8,13 @@ from pathlib import Path
 
 import pytest
 
+from ralphd.testing.distfake import needs, nominated
+
+needs.require_websockets()
+
 from ralphd.dist.worker import confine, history, reading
-from ralphd.testing.distfake import nominated
+from tests.component.distributed.test_dist_history_reads import raw, reading as api_reading, world, written  # noqa: F401
+from tests.component.distributed.test_dist_worker_start import node  # noqa: F401 - a fixture
 
 pytestmark = pytest.mark.component
 
@@ -74,6 +79,25 @@ def test_guard_path_confined(tmp_path, variant: str) -> None:
 
     assert served == ["not_found"] * 5, "service: a file outside the operation's own was served"
     assert runs.read("documents", "notes.md") == NOTES
+
+
+@pytest.mark.parametrize("variant", ["an_error_after_the_last_data_frame"])
+async def test_guard_last_byte_waits_for_end(world, node, monkeypatch, variant: str) -> None:
+    async with api_reading(world, node) as api_:
+        written(node)
+
+        def changed(body):
+            raise reading.Refused(reading.CHANGED)
+
+        monkeypatch.setattr(history.Window, "check", changed)
+
+        with nominated.transition():
+            status, headers, body = await raw(api_.port, "/api/v1/runs/run-1/logs", api_.bearer)
+
+        assert status == 200 and len(body) < int(headers["content-length"]), (
+            "service: a cut body was passed off as whole"
+        )
+        await api_.freed()
 
 
 def test_a_refusal_of_the_confinement_is_of_no_file(tmp_path) -> None:

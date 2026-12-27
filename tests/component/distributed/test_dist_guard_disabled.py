@@ -278,6 +278,8 @@ NOMINATED_WAVE: dict[tuple[str, str], str] = {
         "service: a hung read did not end its call busy at half the call limit",
     ("path_confined", "links_and_names_out_of_an_operation_s_files"):
         "service: a file outside the operation's own was served",
+    ("last_byte_waits_for_end", "an_error_after_the_last_data_frame"):
+        "service: a cut body was passed off as whole",
 }
 
 

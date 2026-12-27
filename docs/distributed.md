@@ -2247,9 +2247,11 @@ of it.
 | `documents` | `notes.md`, `review-findings.md`, `composite-prd.md`, `debt.md` | without a `name`, `{"items": [{"name", "size"}]}` of those that are there; with one, that file |
 | `iterations` | the directory `iterations/` and `iterations/NNNN/meta.json` | a page: `{"items", "cursor"}` of the records after `after`, at most `limit` |
 | `cost` | the same | `{"items": [{"number", "usage"}], "total"}` of every iteration |
+| `logs` | the same, and each iteration's log | [a window of the logs](#the-logs) |
 
 `open`'s arguments are `run`, `assignments`, the ids of the run's accepted assignments on the node, a
-document's `name`, and a page's `after`, an iteration's number, and `limit`. Which are accepted the catalogue alone says, whether the worker's `accepted` or an
+document's `name`, a page's `after`, an iteration's number, and `limit`, and a window's `iteration`, `place`,
+`limit` and `tail`. Which are accepted the catalogue alone says, whether the worker's `accepted` or an
 admitted manifest recorded it: an assignment committed and not yet accepted is named by no call, and a run
 with no other is `not_assigned`, its node linked. A worker that lacks the record of one of those
 assignments answers `history_incomplete`. A file that is not there is `not_found`, and `not_recorded` when none of the
@@ -2280,6 +2282,33 @@ directory and a device are `not_found`. **The check and the open are one step**:
 that was judged, in the directory that was judged, so a run that swaps a link meanwhile gets the file
 judged or `not_found`. The worker's last check of the file finds the same one at the same place, no shorter
 than its head announced, else the call ends with `changed`.
+
+#### The logs
+
+`logs` serves one byte stream: the logs of the iterations up to the latest of the accepted epochs, in the
+order of their numbers, or with `iteration` that one alone. A finished iteration's log never changes and
+numbers only grow, so a place in the stream is an iteration and a byte offset in its log, the run's start
+being `(0, 0)`, before its first iteration. The cursor is that place and the run
+(`ralphd.dist.protocol.cursors`), opaque to clients, and it holds across new iterations and epochs. The
+controller refuses a malformed cursor, or another run's, before it opens a call; a place that the stream
+has not, past its end included, ends the call with `bad_cursor`.
+
+A window covers the bytes there when the worker sized the logs, so what is written meanwhile is not part of
+it: from the cursor's place, or the stream's start, at most `limit` bytes, or the last `tail` bytes moved
+forward to a line start, which follows a newline or begins an iteration's log. The head's `about` holds the
+`size` of the stream, the `start` of the window in it, `next`, the cursor of the place after it, and `end`,
+whether the window reaches the size.
+
+A log that is missing while a later iteration exists, or whose record is, ends the call with
+`history_incomplete:<number>`; the latest one's may not be written yet, and is then empty or not yet of the
+stream. It is never read as an empty one. The worker sizes a few logs in each turn of a thread, holds one
+file at a time, and checks each after its last read of it: replaced or shorter than it was sized, the call
+ends with `changed`.
+
+**A cut body is never passed off as whole** ([`last_byte_waits_for_end`]). The controller holds back the
+last byte of a history read's body, and for an empty body the whole answer, until the worker's `end` has
+come. On an `error`, a lost link or a length other than the head's, it drops the client's connection without
+a clean end.
 
 ### The shared connection
 
@@ -2637,7 +2666,7 @@ A guard whose kill is none of those has a category named for what breaks:
 | key: a worker took as current a key that no controller had accepted | [`promote_only_proven`] |
 | drain: a node could not get back in, so what waits for it never ends | [`dead_candidate_replaced`] |
 | (J7) stop and holds | [`judged_in_one_step`], [`mismatch_reaches_the_stop`], [`oversize_evidence_kept`] |
-| service: a rule of the run service did not hold: a frame of it reached the ledger or waited behind the worker's handler, a call's deadline, disposal or single ending did not apply, a link's credit account did not balance, bound its sender or keep a frame for every call, the writer's order on the shared connection did not hold, the worker's disk had no bound, or a history read served a file that is not one of its operation's own | [`service_changes_nothing`], [`service_passes_the_backlog`], [`credit_conserved`], [`credit_bounds_sender`], [`credit_reserved_per_call`], [`credit_freed_when_consumed`], [`unsent_open_is_bounded`], [`cancel_is_bounded`], [`call_limit_covers_heartbeat`], [`abandoned_call_is_disposed`], [`call_ends_once`], [`control_before_bulk`], [`bulk_not_starved`], [`endings_do_not_queue`], [`hung_read_keeps_its_thread`], [`disk_read_is_bounded`], [`path_confined`] |
+| service: a rule of the run service did not hold: a frame of it reached the ledger or waited behind the worker's handler, a call's deadline, disposal or single ending did not apply, a link's credit account did not balance, bound its sender or keep a frame for every call, the writer's order on the shared connection did not hold, the worker's disk had no bound, or a history read served a file that is not one of its operation's own or passed off a cut body as whole | [`service_changes_nothing`], [`service_passes_the_backlog`], [`credit_conserved`], [`credit_bounds_sender`], [`credit_reserved_per_call`], [`credit_freed_when_consumed`], [`unsent_open_is_bounded`], [`cancel_is_bounded`], [`call_limit_covers_heartbeat`], [`abandoned_call_is_disposed`], [`call_ends_once`], [`control_before_bulk`], [`bulk_not_starved`], [`endings_do_not_queue`], [`hung_read_keeps_its_thread`], [`disk_read_is_bounded`], [`path_confined`], [`last_byte_waits_for_end`] |
 
 A structural test reads the package's source and holds two things of it: each required entry point
 (a worker's connection, an admin request, the launcher's and the worker's own work) comes to its

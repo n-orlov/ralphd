@@ -10,17 +10,21 @@ committed and not yet accepted is not read, and a worker that lacks a named one'
 `history_incomplete`. With no welcomed link to the run's node the read is `node_unreachable`, whatever the
 acceptance; with one and no accepted assignment it is `not_assigned`.
 
-A worker that lacks an iteration's record before a later one names it, and the refusal says which.
+A worker that lacks an iteration's record or log before a later one names it, and the refusal says which.
 
 The answer's head is sent once the worker's has come, with the exact length it announces. The body is
 passed on as the client takes it, a frame's credit free only then. **The last byte, or for an empty
-body the whole response, waits for the worker's `end`**: on an `error`, a lost link or a wrong length
-the client's connection is dropped without a clean end.
+body the whole response, waits for the worker's `end`** [``last_byte_waits_for_end``]: on an `error`, a
+lost link or a wrong length the client's connection is dropped without a clean end.
+
+A window of the logs says in its head's headers the size of the stream, where it starts, the cursor after
+it and whether it reaches the end.
 """
 
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
@@ -28,7 +32,7 @@ from ralphd.dist import admin
 from ralphd.dist.controller import assignments, audit, authority, calling
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Ledger, View
-from ralphd.dist.protocol import codec
+from ralphd.dist.protocol import codec, seam
 
 # a history read's refusals whose status is not the one of the other writes and reads
 STATUS: Mapping[str, int] = {"not_assigned": 404}
@@ -36,8 +40,12 @@ STATUS: Mapping[str, int] = {"not_assigned": 404}
 UNREADABLE = "history_unreadable"
 # the reasons a worker, or the call itself, may end a call with before its head
 ENDED: frozenset[str] = frozenset(
-    {"not_found", "not_recorded", "history_incomplete", "busy", calling.WORKER_SILENT, calling.LINK_LOST}
+    {
+        "not_found", "not_recorded", "history_incomplete", "bad_cursor", "busy", calling.WORKER_SILENT,
+        calling.LINK_LOST,
+    }
 )
+_CURSOR = re.compile(r"[A-Za-z0-9_-]{1,1024}\Z")
 
 JSON = b"application/json"
 TEXT = b"text/plain; charset=utf-8"
@@ -120,16 +128,24 @@ class Read:
         if length is None:  # no finite body is a follower's
             await self._refuse(send, UNREADABLE)
             return
-        content = TEXT if "name" in self.arguments else JSON
-        if not length:
-            await _until(call, lambda: call.outcome is not None)
-            if call.outcome != calling.END:  # a head that announces what never comes, so no end is clean
-                await send(_start(200, content, 1))
+        content = TEXT if "name" in self.arguments or self.operation == "logs" else JSON
+        said: list[tuple[bytes, bytes]] | None = []
+        if self.operation == "logs":
+            said = _window_headers(call.head["about"], length)
+            if said is None:
+                await self._refuse(send, UNREADABLE)
                 return
-            await send(_start(200, content, 0))
+        held = seam.enabled("last_byte_waits_for_end")
+        if not length:
+            if held:
+                await _until(call, lambda: call.outcome is not None)
+                if call.outcome != calling.END:  # a head that announces what never comes: no end is clean
+                    await send(_start(200, content, 1, said))
+                    return
+            await send(_start(200, content, 0, said))
             await send({"type": "http.response.body", "body": b""})
             return
-        await send(_start(200, content, length))
+        await send(_start(200, content, length, said))
         sent, last = 0, b""
         while True:
             await _until(call, lambda: bool(call.data) or call.outcome is not None)
@@ -138,7 +154,7 @@ class Read:
             body = call.data[0]
             if sent + len(last) + len(body) > length:
                 return
-            if sent + len(body) == length:
+            if held and sent + len(body) == length:
                 body, last = body[:-1], body[-1:]
             if body:
                 await send({"type": "http.response.body", "body": body, "more_body": True})
@@ -159,11 +175,29 @@ class Read:
         await send({"type": "http.response.body", "body": said})
 
 
-def _start(status: int, content: bytes, length: int) -> dict[str, Any]:
+def _window_headers(about: Mapping[str, Any], length: int) -> list[tuple[bytes, bytes]] | None:
+    """The headers that say what window of the logs the worker's head announces; None for what is none."""
+    size, start, after, end = (about.get(name) for name in ("size", "start", "next", "end"))
+    if type(size) is not int or type(start) is not int or not 0 <= start <= size - length:
+        return None
+    if type(after) is not str or not _CURSOR.match(after) or type(end) is not bool:
+        return None
+    return [
+        (b"x-log-size", str(size).encode("ascii")),
+        (b"x-log-start", str(start).encode("ascii")),
+        (b"x-log-next", after.encode("ascii")),
+        (b"x-log-eof", b"1" if end else b"0"),
+    ]
+
+
+def _start(
+    status: int, content: bytes, length: int, more: list[tuple[bytes, bytes]] | None = None
+) -> dict[str, Any]:
     headers = [
         (b"content-type", content),
         (b"content-length", str(length).encode("ascii")),
         (b"x-content-type-options", b"nosniff"),
+        *(more or []),
     ]
     return {"type": "http.response.start", "status": status, "headers": headers}
 

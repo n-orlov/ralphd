@@ -175,9 +175,9 @@ The admin socket offers `register`, `submit`, `resume`, `abort`, `runs`, `jobs`,
 The kinds a client may send are `note`, `release`, `steer`, `budget`, `answer`, `rule` and `amend`; `abort` is
 an action of its own and no kind. The API
 offers `healthz`, `meta`, `whoami`, `runs`, `jobs`, `assignments`, `events`, `commands`, `nodes`,
-`catalogue`, `history`, `audit`, `token_list`, `token_create`, `token_revoke`, `submit`, `resume`, `abort`,
-each command kind a client may send, `enrolment_token` and `node_revoke`. The other actions of the table have
-no interface yet. A verb, kind or route that names no action stops the controller at its
+`catalogue`, `history`, `logs`, `audit`, `token_list`, `token_create`, `token_revoke`, `submit`, `resume`,
+`abort`, each command kind a client may send, `enrolment_token` and `node_revoke`. `register` and `backup` are
+the socket's alone. A verb, kind or route that names no action stops the controller at its
 start (`unlisted_route_refused`).
 
 ### The order of judgement
@@ -230,6 +230,7 @@ exist is an empty page, and reads answer under the stop and a hold. `backup` com
 | `GET /api/v1/runs/{id}/documents/{name}` | `viewer` | [one of them](#history-reads), as text |
 | `GET /api/v1/runs/{id}/iterations` | `viewer` | a [page](#history-reads) of the run's iterations: `items`, each iteration's record, and `cursor` |
 | `GET /api/v1/runs/{id}/cost` | `viewer` | [the recorded usage](#history-reads) of each iteration, `items`, and their `total` |
+| `GET /api/v1/runs/{id}/logs` | `viewer` | [a window](#logs) of the iterations' logs, as bytes |
 | `GET /api/v1/jobs` | `viewer` | a page of the jobs; `run` narrows it to one run's |
 | `GET /api/v1/assignments` | `viewer` | a page of the assignments; `run` narrows it to one run's |
 | `GET /api/v1/events` | `viewer` | a page of one run's events; `run` names it (else `run_required`) |
@@ -276,8 +277,9 @@ part of the arguments.
 
 ### History reads
 
-`status`, `tasks`, `documents`, `iterations` and `cost` are read from the run directory of the worker that
-has the run, as [the history reads](distributed.md#the-history-reads) say; their action is `history`. `status` and `tasks`
+`status`, `tasks`, `documents`, `iterations`, `cost` and `logs` are read from the run directory of the worker
+that has the run, as [the history reads](distributed.md#the-history-reads) say; the action of `logs` is `logs`,
+and of the others `history`. `status` and `tasks`
 are the file's bytes as `application/json`, a document's `text/plain; charset=utf-8`, each with
 `X-Content-Type-Options: nosniff`, and the other answers are JSON. They answer for a run that is live or settled, and under the stop and a
 hold while the node's link lasts.
@@ -299,6 +301,30 @@ record that is no JSON object, or over 256 KiB, is `502` `history_unreadable`. A
 epoch is in neither answer until the catalogue has that epoch's assignment accepted (below): the list ends
 before it, also when the engine wrote it already. The last page's `cursor` may so lead to an empty page. A run with no iteration has an
 empty list and an empty total, or is `404` `not_recorded` when none of its engines records history.
+
+#### Logs
+
+`logs` answers the bytes of the iterations' logs, in the order of their numbers, as one stream, or with
+`iteration=N` the log of one iteration, as `text/plain; charset=utf-8`. A read is one window of the stream,
+either `cursor` and `limit` or `tail`:
+
+| Parameter | What it asks |
+|---|---|
+| `cursor` | the window starts at this place; left out, at the stream's start |
+| `limit` | at most this many bytes; 1 MiB left out; less than 1 is `bad_limit` |
+| `tail` | the last so many bytes, moved forward to a line start; with `cursor` or `limit` it is `bad_request` |
+| `iteration` | one iteration's log alone, numbered from 1 |
+
+The answer's headers say where the window is: `X-Log-Size`, the bytes of the stream when it was read;
+`X-Log-Start`, where in it the window starts; `X-Log-Next`, the cursor of the place after the window; and
+`X-Log-Eof`, `1` when the window reaches that size, else `0`. Walking `X-Log-Next` gives every byte once,
+across iterations and resumes and while the logs grow; a cursor at the end gives an empty window, and the
+same cursor gives what has been written since. A cursor is opaque and belongs to its run; a malformed one,
+another run's and one that names no place of the stream asked for, past its end included, are `400`
+`bad_cursor`.
+
+An iteration whose log is missing while a later one exists is `502` `history_incomplete`, named in
+`iteration`, never an empty log. An `iteration` that the run has not is `404` `not_found`.
 
 The token is judged again in the step that admits the call, so a token revoked before it is `401` and the
 worker is sent nothing. A run that neither a job nor a run row names is `404` `run_not_found`, and one never
@@ -372,7 +398,7 @@ with the reasons of its verb; the table lists those the API's routes add or shar
 | 400 | `bad_credential_shape` | two `Authorization` headers, another scheme or no token; any credential under `auth` `none` |
 | 400 | `bad_request` | a query parameter the route does not take, or one given twice; a body on a read; a write's body that is not one JSON object the codec takes, or not the arguments its route takes; an empty or repeated `Idempotency-Key`, or one that is not UTF-8 |
 | 400 | `request_id_required` | a write without `Idempotency-Key` |
-| 400 | `bad_cursor`, `bad_limit` | [a page](#pages) that names none |
+| 400 | `bad_cursor`, `bad_limit` | [a page](#pages) that names none, or [a window of the logs](#logs) that names none |
 | 400 | `run_required` | `events` or `commands` without a `run` |
 | 401 | `credential_required` | no credential under `auth` `token`, on a route that needs a role |
 | 401 | `invalid`, `expired`, `revoked`, `wrong_controller` | a token that does not hold ([the judgement of a credential](#the-judgement-of-a-credential)), at the request or in the read's snapshot |
@@ -388,7 +414,7 @@ with the reasons of its verb; the table lists those the API's routes add or shar
 | 409 | `token_name_taken` | a creation under the name of an unrevoked token |
 | 413 | `body_too_large` | a body over `max_body_bytes`; the connection is closed after it |
 | 415 | `content_type_not_json` | a write whose content type is not `application/json` |
-| 502 | `history_incomplete` | the node's worker lacks the record of an accepted assignment |
+| 502 | `history_incomplete` | the node's worker lacks the record of an accepted assignment, or an iteration's record or log before a later one |
 | 502 | `history_unreadable` | the node's worker could not read the file |
 | 503 | `node_unreachable` | a history read of a run whose node has no welcomed link |
 | 503 | `link_lost` | the link was lost before the answer's head |

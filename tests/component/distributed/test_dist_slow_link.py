@@ -233,7 +233,7 @@ class Slow:
     async def follower(self) -> calling.Call:
         """A stream the controller opens, its head handed over by the worker."""
         calls = len(self.served)
-        call = self.link.service.open("logs", {"run": "run-1"})
+        call = self.link.service.open("unserved", {"run": "run-1"})
         await wait_for_event_async(lambda: len(self.served) > calls or None, what="the open")
         self.served[-1].head(None, {})
         await settle()

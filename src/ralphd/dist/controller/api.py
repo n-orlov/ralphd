@@ -111,6 +111,8 @@ PAGED = frozenset({"limit", "cursor"})
 # a page of a run's iterations: how many it holds when the request says none, and the most
 ITERATIONS = 100
 MAX_ITERATIONS = 500
+# how many bytes of the logs a window holds when the request says neither a limit nor a tail
+LOG_WINDOW = 1 << 20
 
 
 def _list_tokens(call: Call) -> dict[str, Any]:
@@ -164,6 +166,33 @@ def _page_asked(call: Call) -> dict[str, Any]:
             raise admin.Refused("bad_cursor")
         after = found
     return {"after": after, "limit": limit}
+
+
+def _count(value: str, least: int, reason: str) -> int:
+    found = _limit(value)
+    if not isinstance(found, int) or found < least:
+        raise admin.Refused(reason)
+    return found
+
+
+def _window_asked(call: Call) -> dict[str, Any]:
+    """What a window of the logs asks: one iteration's or all of them, and the last bytes, or those from
+    a cursor's place up to a limit."""
+    query = call.query
+    asked: dict[str, Any] = {}
+    if "iteration" in query:
+        asked["iteration"] = _count(query["iteration"], 1, "bad_request")
+    if "tail" in query:
+        if "cursor" in query or "limit" in query:
+            raise admin.Refused("bad_request")
+        return {**asked, "tail": _count(query["tail"], 0, "bad_limit")}
+    asked["limit"] = _count(query.get("limit", str(LOG_WINDOW)), 1, "bad_limit")
+    if (cursor := query.get("cursor")) is not None:
+        place = cursors.log_place(cursor, str(call.asked.target))
+        if place is None:
+            raise admin.Refused("bad_cursor")
+        asked["place"] = list(place)
+    return asked
 
 
 def _history(
@@ -280,6 +309,10 @@ ROUTES: tuple[Route, ...] = (
         history=True,
     ),
     Route(READ, "/api/v1/runs/{id}/cost", "history", _history("cost"), history=True),
+    Route(
+        READ, "/api/v1/runs/{id}/logs", "logs", _history("logs", _window_asked),
+        query=frozenset({"cursor", "limit", "tail", "iteration"}), history=True,
+    ),
     Route(READ, "/api/v1/jobs", "jobs", _list, query=BY_RUN),
     Route(READ, "/api/v1/assignments", "assignments", _list, query=BY_RUN),
     Route(READ, "/api/v1/events", "events", _list, query=BY_RUN),

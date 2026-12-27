@@ -1,5 +1,6 @@
 """What the worker answers of a run's history, from its run directory (PRD E.4): ``status``, ``tasks``,
-the state ``documents``, listed or one by its name, a page of its ``iterations`` and its ``cost``.
+the state ``documents``, listed or one by its name, a page of its ``iterations``, its ``cost`` and a
+window of its ``logs``.
 
 Each is a body of the run service (``ralphd.dist.worker.reading``), so its disk work runs in the
 readers' pool under the call's budget. Its file is opened through ``ralphd.dist.worker.confine``. The
@@ -19,6 +20,13 @@ and the worker's own assignment records alike, which hold their jobs' payloads.
 **An iteration of an epoch later than the assignments asked for is not listed**: numbers grow with the
 epochs, so the first one ends the list. Its record says the epoch; for one that does not, as 0.x's own,
 the engines' sources in ``events/`` say whether there can be a later epoch's.
+
+``logs`` is one byte stream, the iterations' logs in the order of their numbers, or one iteration's. A
+place in it is an iteration and an offset in its log (``ralphd.dist.protocol.cursors``). A window covers
+the bytes there when it was opened: from a place, at most ``limit`` of them, or the last ``tail``, moved
+forward to a line start, which the start of an iteration's log is one of. A log that is not there while a
+later iteration exists is ``history_incomplete:<number>``; the latest one's may not be written yet, and
+is then empty. A place the stream has not is ``bad_cursor``.
 """
 
 from __future__ import annotations
@@ -27,13 +35,15 @@ import json
 import math
 import os
 import re
+from collections import deque
 from collections.abc import Callable, Generator, Mapping
-from typing import Any
+from typing import Any, NamedTuple
 
 from ralphd.dist.protocol import codec, cursors, engine_records, frames
 from ralphd.dist.protocol.durable import REAL, Filesystem, UnreadableRecord
 from ralphd.dist.worker import confine, reading
 from ralphd.dist.worker.records import WorkerRecords
+from ralphd.log_merge import OUTPUT_FILENAME
 
 STATUS_FILE = "status.json"
 TASKS_FILE = "tasks.json"
@@ -50,6 +60,9 @@ _NUMBERED = re.compile(r"[0-9]{4,9}\Z")
 NOT_FOUND = "not_found"
 NOT_RECORDED = "not_recorded"
 HISTORY_INCOMPLETE = "history_incomplete"
+BAD_CURSOR = "bad_cursor"
+# how many logs are sized in one turn of a thread
+_SIZED_IN_A_TURN = 32
 
 
 # a body's pieces, in order
@@ -136,12 +149,9 @@ class File:
         assert self.fd is not None and self.found is not None
         if os.fstat(self.fd).st_size < self.found.st_size:
             raise reading.Refused(reading.CHANGED)
-        try:
-            again, now = self.run.open(self.name, self.own)
-        except (confine.Outside, OSError, UnreadableRecord):
-            raise reading.Refused(reading.CHANGED) from None
+        again, now = _again(self.run, self.name, self.own)
         self.run.fs.close(again)
-        if (now.st_dev, now.st_ino) != (self.found.st_dev, self.found.st_ino):
+        if _identity(now) != _identity(self.found):
             raise reading.Refused(reading.CHANGED)
 
     async def grown(self) -> None:
@@ -151,6 +161,18 @@ class File:
         self.recording.close()  # and the record it was in the middle of
         if self.fd is not None:
             self.run.fs.close(self.fd)
+
+
+def _identity(found: os.stat_result) -> tuple[int, int]:
+    return found.st_dev, found.st_ino
+
+
+def _again(run: Run, name: str, own: confine.Own) -> tuple[int, os.stat_result]:
+    """A file that was there, opened anew: whatever keeps it from that changed it."""
+    try:
+        return run.open(name, own)
+    except (confine.Outside, OSError, UnreadableRecord):
+        raise reading.Refused(reading.CHANGED) from None
 
 
 class Made:
@@ -340,6 +362,172 @@ def _cost(run: Run) -> Pieces:
     yield b'],"total":' + _encoded(total) + b"}"
 
 
+class Log(NamedTuple):
+    """One iteration's log as it was when the window was opened."""
+
+    number: int
+    base: int  # where it begins in the stream
+    size: int
+    identity: tuple[int, int] | None  # None for one that is not written yet
+
+    @property
+    def name(self) -> str:
+        return f"{ITERATIONS_DIR}/{self.number:04d}/{OUTPUT_FILENAME}"
+
+    def own(self, place: tuple[str, ...]) -> bool:
+        return place == (ITERATIONS_DIR, f"{self.number:04d}", OUTPUT_FILENAME)
+
+
+def _log_file(run: Run, log: Log) -> int:
+    """`log` opened, when it is still the file that was sized."""
+    fd, found = _again(run, log.name, log.own)
+    if _identity(found) != log.identity:
+        run.fs.close(fd)
+        raise reading.Refused(reading.CHANGED)
+    return fd
+
+
+def _sized(run: Run, wanted: int | None) -> Generator[bytes, None, list[Log]]:
+    """The logs of the stream, in order: those of the iterations up to the latest of the accepted epochs,
+    or of iteration `wanted` alone."""
+    latest = yield from _latest(run)
+    yield b""
+    last = latest
+    while last and (yield from _record(run, last, latest)) is None:
+        last -= 1  # a later epoch's, or one whose record is not written yet
+        yield b""
+    if wanted is not None and wanted > last:
+        raise reading.Refused(NOT_FOUND)
+    logs: list[Log] = []
+    base = 0
+    for count, number in enumerate(range(1, last + 1) if wanted is None else (wanted,), 1):
+        if not count % _SIZED_IN_A_TURN:
+            yield b""
+        log = Log(number, base, 0, None)
+        try:
+            fd, found = run.open(log.name, log.own)
+        except FileNotFoundError:
+            if number < latest:
+                raise reading.Refused(f"{HISTORY_INCOMPLETE}:{number}") from None
+        except (confine.Outside, UnreadableRecord):
+            raise reading.Refused(NOT_FOUND) from None
+        else:
+            run.fs.close(fd)
+            log = Log(number, base, found.st_size, _identity(found))
+        logs.append(log)
+        base += log.size
+    return logs
+
+
+def _line_start(run: Run, logs: list[Log], at: int) -> Generator[bytes, None, int]:
+    """The first place of the stream, `at` or after it, where a line starts: the start of a log, or what
+    follows a newline; the stream's end when there is none."""
+    log = next((log for log in logs if log.base <= at < log.base + log.size), None)
+    if log is None or at == log.base:
+        return at
+    fd = _log_file(run, log)
+    try:
+        offset = at - log.base - 1
+        while offset < log.size:
+            yield b""
+            data = run.fs.read_range(fd, offset, min(offset + frames.MAX_DATA_BYTES, log.size))
+            if not data:
+                raise reading.Refused(reading.CHANGED)
+            if (found := data.find(b"\n")) >= 0:
+                return log.base + offset + found + 1
+            offset += len(data)
+    finally:
+        run.fs.close(fd)
+    return log.base + log.size
+
+
+def _offset(logs: list[Log], place: tuple[int, int], whole: bool) -> int:
+    """Where in the stream the iteration and offset of `place` are."""
+    number, offset = place
+    if whole and place == (0, 0):
+        return 0
+    for log in logs:
+        if log.number == number and offset <= log.size:
+            return log.base + offset
+    raise reading.Refused(BAD_CURSOR)
+
+
+def _after(logs: list[Log], at: int, wanted: int | None) -> tuple[int, int]:
+    """The iteration and offset of the place after the stream's first `at` bytes."""
+    if wanted is not None:
+        return wanted, at
+    for log in logs:
+        if log.base < at <= log.base + log.size:
+            return log.number, at - log.base
+    return 0, 0
+
+
+class Window:
+    """The body of one window of the logs."""
+
+    def __init__(self, run: Run, arguments: Mapping[str, Any]) -> None:
+        self.run = run
+        self.arguments = arguments
+        self.opening = self._open()
+        # what is left to read, each a log with the offsets to read from and to
+        self.left: deque[tuple[Log, int, int]] = deque()
+        self.fd: int | None = None  # of the first of them
+
+    def _open(self) -> Generator[bytes, None, tuple[int, dict[str, Any]]]:
+        wanted = self.arguments.get("iteration")
+        logs = yield from _sized(self.run, wanted)
+        size = logs[-1].base + logs[-1].size if logs else 0
+        if (tail := self.arguments.get("tail")) is not None:
+            start = yield from _line_start(self.run, logs, max(0, size - tail))
+            end = size
+        else:
+            place = self.arguments.get("place")
+            start = 0 if place is None else _offset(logs, (place[0], place[1]), wanted is None)
+            end = min(size, start + self.arguments["limit"])
+        for log in logs:
+            if (first := max(start, log.base)) < (after := min(end, log.base + log.size)):
+                self.left.append((log, first - log.base, after - log.base))
+        after_it = cursors.in_log(self.run.run, *_after(logs, end, wanted))
+        return end - start, {"size": size, "start": start, "next": after_it, "end": end == size}
+
+    def head(self) -> tuple[int, dict[str, Any]] | None:
+        try:
+            next(self.opening)
+            return None
+        except StopIteration as done:
+            return done.value
+
+    def read(self, limit: int) -> bytes:
+        log, offset, end = self.left[0]
+        if self.fd is None:
+            self.fd = _log_file(self.run, log)
+        data = self.run.fs.read_range(self.fd, offset, min(offset + limit, end))
+        if offset + len(data) < end:
+            self.left[0] = log, offset + len(data), end
+        elif len(self.left) > 1:  # the last one's check is the body's
+            self.check()
+            self.run.fs.close(self.fd)
+            self.fd = None
+            self.left.popleft()
+        return data
+
+    def check(self) -> None:
+        if self.fd is None:
+            return  # an empty window
+        log = self.left[0][0]
+        if os.fstat(self.fd).st_size < log.size:
+            raise reading.Refused(reading.CHANGED)
+        self.run.fs.close(_log_file(self.run, log))
+
+    async def grown(self) -> None:
+        raise AssertionError("a finite body does not grow")
+
+    def close(self) -> None:
+        self.opening.close()  # and the file it was in the middle of
+        if self.fd is not None:
+            self.run.fs.close(self.fd)
+
+
 def operations(run_root: str, store: WorkerRecords, fs: Filesystem = REAL) -> dict[str, reading.Operation]:
     """The operations of a worker whose run root is `run_root`, by the names a call's `open` gives."""
 
@@ -360,7 +548,10 @@ def operations(run_root: str, store: WorkerRecords, fs: Filesystem = REAL) -> di
         run = Run(run_root, store, arguments, fs)
         return Made(lambda: _cost(run))
 
+    def logs(arguments: Mapping[str, Any]) -> reading.Body:
+        return Window(Run(run_root, store, arguments, fs), arguments)
+
     return {
         "status": one(STATUS_FILE), "tasks": one(TASKS_FILE), "documents": documents,
-        "iterations": iterations, "cost": cost,
+        "iterations": iterations, "cost": cost, "logs": logs,
     }

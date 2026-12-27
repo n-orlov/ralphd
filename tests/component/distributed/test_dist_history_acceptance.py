@@ -34,6 +34,7 @@ from ralphd.testing.distfake.clock import FakeClock
 from ralphd.testing.distfake.history import History, Shape
 from ralphd.testing.distfake.proxy import FrameProxy, of_type
 from ralphd.testing.distfake.relay import FrameRelay
+from ralphd.log_merge import OUTPUT_FILENAME
 from tests.component.distributed.test_dist_api_gate import listening
 from tests.component.distributed.test_dist_history_reads import Reading, world, written  # noqa: F401 - a fixture
 from tests.component.distributed.test_dist_worker_start import node  # noqa: F401 - a fixture
@@ -49,6 +50,7 @@ OPERATIONS = {
     "/api/v1/runs/{id}/documents/{name:any}": "documents/notes.md",
     "/api/v1/runs/{id}/iterations": "iterations",
     "/api/v1/runs/{id}/cost": "cost",
+    "/api/v1/runs/{id}/logs": "logs",
 }
 SEEDED = ("a-1", "a-2", "a-3")
 REAL_RESENDS = assignments.resends_for  # `world` puts its own in place
@@ -92,6 +94,9 @@ class Around(Reading):
             assert status == 200, (path, body)
             if asked == "documents":
                 assert "notes.md" in [one["name"] for one in codec.decode(body)["items"]]
+            elif asked == "logs":
+                logs = [(run_dir / "iterations" / f"{n:04d}" / OUTPUT_FILENAME) for n in self.iterations(run, epochs)]
+                assert body == b"".join(log.read_bytes() for log in logs)
             elif asked in ("iterations", "cost"):
                 assert [one["number"] for one in json.loads(body)["items"]] == self.iterations(run, epochs), path
             else:
