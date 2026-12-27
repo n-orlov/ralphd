@@ -347,7 +347,7 @@ async def _drive_with_waker(sleep_fn, sup, delay: float, action):
 
 def test_a_steering_wake_routes_the_very_next_pass_to_the_steer_hat(tmp_path):
     root = tmp_path / "run"
-    until = utc_from_epoch(time.time() + 2.0)
+    until = utc_from_epoch(time.time() + scaled(2.0))
     tasks = [_task(deferredUntil=until,
                   deferredReason="waiting on a gated window to open")]
 
