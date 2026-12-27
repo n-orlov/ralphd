@@ -232,6 +232,7 @@ exist is an empty page, and reads answer under the stop and a hold. `backup` com
 | `GET /api/v1/runs/{id}/cost` | `viewer` | [the recorded usage](#history-reads) of each iteration, `items`, and their `total` |
 | `GET /api/v1/runs/{id}/logs` | `viewer` | [a window](#logs) of the iterations' logs, as bytes |
 | `GET /api/v1/runs/{id}/logs/stream` | `viewer` | [the log stream](#streaming), as server-sent events |
+| `GET /api/v1/runs/{id}/events/stream` | `viewer` | [the event stream](#the-event-stream), as server-sent events |
 | `GET /api/v1/runs/{id}/artifacts` | `viewer` | a [page](#artifacts) of the files under the run's `artifacts/`: `items`, each a `name` and `size`, and `cursor` |
 | `GET /api/v1/runs/{id}/artifacts/{name}` | `viewer` | [one of them](#artifacts), whole or one range of it, as an attachment |
 | `GET /api/v1/jobs` | `viewer` | a page of the jobs; `run` narrows it to one run's |
@@ -532,6 +533,34 @@ has a name and one line of `data`, a JSON object:
   again. What only the worker can judge is judged then, so a stream opened meanwhile may end late with
   `bad_cursor`, `history_incomplete` or `not_recorded`.
 - A token that is revoked or expires ends the stream with `error` `revoked` or `expired`.
+- A stream that has had nothing to say for 15 seconds is sent the comment `: keep-alive`.
+
+### The event stream
+
+`GET /api/v1/runs/{id}/events/stream` follows the committed events of a run, those `GET /api/v1/events`
+lists, as server-sent events. It takes the action `events`. It reads the catalogue alone: no worker is asked,
+so it answers for a run that no node has yet and for one whose node is away.
+
+It starts where [the log stream](#streaming) does, by the same rules, except that its cursor is one of the
+run's events and `?tail=N` starts before the last N events. Its cursor is the one `GET /api/v1/events` gives;
+a log's cursor, like another run's, is `400` `bad_cursor`, and an event's is `bad_cursor` to the log stream.
+It is judged as every read and holds one of the controller's [places for clients](distributed.md#the-run-services-credit),
+past which the answer is `503` `busy`.
+
+| Event | `data` | What it says |
+|---|---|---|
+| `event` | `run_id`, `epoch`, `seq`, `content` | one committed event, as the listing says it |
+| `end` | `epoch`, `verdict` | the run's latest epoch has its verdict and every event of it was sent |
+| `error` | `reason` | the stream cannot go on |
+
+- **Each `event` has an `id`**, the cursor after it, made from its own epoch and seq, the last one too. From
+  any `id` the rest follows with no gap and no duplicate, after a restart of the controller and across a
+  resume of the run.
+- `end` is judged in one read: the latest epoch, its verdict and that no event is left. An epoch that
+  committed no event ends with no new cursor. A stream that is open when a later epoch is committed goes on
+  into it, and a new request from the last `id` of an ended stream goes on into an epoch resumed since.
+- **`end` and `error` are the last event.** A token that is revoked or expires ends the stream with `error`
+  `revoked` or `expired`.
 - A stream that has had nothing to say for 15 seconds is sent the comment `: keep-alive`.
 
 ## The command line

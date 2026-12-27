@@ -397,6 +397,7 @@ def test_the_application_serves_the_table_s_routes_and_no_other(world) -> None:
                   "artifacts/{name:any}",
               )),
         ("GET", "/api/v1/runs/{id}/logs", "logs"), ("GET", "/api/v1/runs/{id}/logs/stream", "logs"),
+        ("GET", "/api/v1/runs/{id}/events/stream", "events"),
         ("POST", "/api/v1/runs", "submit"), ("POST", "/api/v1/runs/{id}/resume", "resume"),
         ("POST", "/api/v1/runs/{id}/abort", "abort"), ("POST", "/api/v1/runs/{id}/commands/{kind:any}", None),
         ("POST", "/api/v1/nodes/enrolment-tokens", "enrolment_token"),

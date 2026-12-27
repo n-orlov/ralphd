@@ -615,7 +615,7 @@ otherwise, and a key left out takes its default.
 | `request_timeout` | seconds a `command` or `abort` waits for its answer | 30 |
 | `call_limit` | seconds of each [deadline of a run service call](#the-run-services-calls), at least `heartbeat_deadline` | the longer of 10 and `heartbeat_deadline` |
 | `link_max_calls`, `link_credit_frames` | the [run service's calls, and its pool of data frames](#the-run-services-credit), on one link; the pool at least twice the calls | 32, 64 |
-| `max_clients` | the run service's clients on one controller | 256 |
+| `max_clients` | the run service's clients and the event streams on one controller | 256 |
 | `download_stall_timeout`, `viewer_stall_timeout` | seconds a download's or a stream's client may take nothing | 30, 5 |
 
 A listener's address (`listen_host`, `api_host`) is an IP literal; a host name is refused. Loopback means
@@ -2134,8 +2134,8 @@ id, ends the link. A link's calls die with it.
 Credit is counted in whole data frames, and the controller keeps one account for each link
 (`ralphd.dist.controller.credit`). A link has at most `link_max_calls` calls and streams (32) and a pool of
 `link_credit_frames` frames (64, which is 1 MiB), never less than twice the calls; one controller has at
-most `max_clients` clients of the run service (256). Past the calls of a link, or past the clients, the
-answer is `503` `busy`. A worker sends nothing it has no credit for.
+most `max_clients` clients (256), those of the run service and of the event streams together. Past the calls
+of a link, or past the clients, the answer is `503` `busy`. A worker sends nothing it has no credit for.
 
 **One frame of the pool is set aside for each place, open or not** ([`credit_reserved_per_call`]), so a
 new call always finds its own. Only the rest is lent, in equal shares to the calls whose client is taking
@@ -2422,6 +2422,13 @@ its own bytes** ([`stream_resumes_exactly`]), inside a record too, so a client t
 The stream's `end` waits for the final mark of an epoch, and then for one read of the catalogue to say both
 that the epoch has its verdict and that it is still the run's latest; until then the follower goes on, into a
 later epoch too. The client's token is judged again every 2 seconds.
+
+**The event stream** of the API ([its messages](controller-api.md#the-event-stream)) reads the catalogue and
+asks no worker. One read takes at most 100 committed events after the last one sent, and no other once their
+contents reach 64 KiB; the next read is made only when they are with the connection, so a viewer holds no
+more. A read that finds no event says, in the same read, whether the run's latest epoch has its verdict,
+which ends the stream. Each read judges the client's token again, and when there is nothing to send one is
+made every half second. A stream holds one of the `max_clients` places.
 
 ### The shared connection
 

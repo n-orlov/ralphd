@@ -65,11 +65,13 @@ class Stream:
         self._reading: asyncio.Task | None = None
 
     @classmethod
-    async def open(cls, port: int, bearer: str, *, run: str = "run-1", query: str = "", headers=()) -> Stream:
+    async def open(
+        cls, port: int, bearer: str, *, run: str = "run-1", of: str = "logs", query: str = "", headers=()
+    ) -> Stream:
         reader, writer = await asyncio.open_connection("127.0.0.1", port)
         more = "".join(f"{name}: {value}\r\n" for name, value in headers)
         writer.write(
-            f"GET /api/v1/runs/{run}/logs/stream{query} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            f"GET /api/v1/runs/{run}/{of}/stream{query} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
             f"Authorization: Bearer {bearer}\r\n{more}\r\n".encode("latin-1")
         )
         head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), wait_bound())

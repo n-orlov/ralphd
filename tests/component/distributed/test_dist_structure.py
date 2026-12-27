@@ -971,6 +971,15 @@ CALLS: dict[str, str] = {
     "controller.streaming._Viewer._tell": "_cut !stream_resumes_exactly",
     "controller.following.Follower.verdict": "&Follower.verdict.look controller.ledger.Ledger.read",
     "controller.following.Follower.verdict.look": "controller.authority.still_holds",
+    # the event stream of the API
+    "controller.streaming.EventStream.__call__":
+        "EventStream._admit controller.history.refuse _Events.run",
+    "controller.streaming.EventStream._admit": "&EventStream._admit.look controller.ledger.Ledger.read",
+    "controller.streaming.EventStream._admit.look":
+        "controller.authority.still_holds controller.assignments.require_run",
+    "controller.streaming._Events.run": "_Events._read",
+    "controller.streaming._Events._read": "&_Events._read.look controller.ledger.Ledger.read",
+    "controller.streaming._Events._read.look": "controller.authority.still_holds",
     "worker.confine.open_confined": "_walk !path_confined",
     "worker.confine.list_confined": "!path_confined",
     # -- the one writer of each side (E.3) --
@@ -1107,6 +1116,7 @@ ENTRIES: dict[str, str] = {
     "controller.streaming.LogStream.__call__":
         "abandoned_call_is_disposed authority_at_commit cancel_is_bounded history_unavailable_is_said "
         "late_error_is_for_its_epoch stream_resumes_exactly unsent_open_is_bounded",
+    "controller.streaming.EventStream.__call__": "authority_at_commit history_unavailable_is_said",
     "controller.following.Follower.verdict": "authority_at_commit",
     "controller.following.Follower.__init__": "authority_at_commit",
     "controller.following.Follower.next":

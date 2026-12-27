@@ -222,10 +222,9 @@ def _history(
     return answer
 
 
-def _log_stream(call: Call) -> streaming.LogStream:
-    """The stream of a run's logs from where the request says: a cursor, of `?cursor=` or of
-    ``Last-Event-ID``, or else the last bytes, or else the start."""
-    assert call.gate is not None
+def _stream_asked(call: Call) -> tuple[str | None, int | None]:
+    """Where a stream starts, as the request says: at a cursor, of `?cursor=` or of ``Last-Event-ID``, or
+    else at the last so many, or else, with neither, at the start."""
     query = call.query
     if len(call.last_ids) > 1 or "cursor" in query and "tail" in query:
         raise admin.Refused("bad_request")
@@ -239,7 +238,21 @@ def _log_stream(call: Call) -> streaming.LogStream:
         tail = _count(query["tail"], 0, "bad_limit")
         if cursor is not None:
             tail = None  # a resumed request names its place
+    return cursor, tail
+
+
+def _log_stream(call: Call) -> streaming.LogStream:
+    """The stream of a run's logs from where the request says."""
+    assert call.gate is not None
+    cursor, tail = _stream_asked(call)
     return streaming.LogStream(call.gate.controller, call.gate.ledger, call.asked, cursor=cursor, tail=tail)
+
+
+def _event_stream(call: Call) -> streaming.EventStream:
+    """The stream of a run's events from where the request says."""
+    assert call.gate is not None
+    cursor, tail = _stream_asked(call)
+    return streaming.EventStream(call.gate.controller, call.gate.ledger, call.asked, cursor=cursor, tail=tail)
 
 
 BY_RUN = PAGED | {"run"}
@@ -357,6 +370,10 @@ ROUTES: tuple[Route, ...] = (
     ),
     Route(
         READ, "/api/v1/runs/{id}/logs/stream", "logs", _log_stream, query=frozenset({"cursor", "tail"}),
+        live=True,
+    ),
+    Route(
+        READ, "/api/v1/runs/{id}/events/stream", "events", _event_stream, query=frozenset({"cursor", "tail"}),
         live=True,
     ),
     Route(READ, "/api/v1/jobs", "jobs", _list, query=BY_RUN),
@@ -643,7 +660,7 @@ def create_app(gate: Gate, routes: Sequence[Route] | None = None) -> Any:
         async def serve(request: Request) -> Any:
             try:
                 status, document = await gate.handle(route, request)
-                if isinstance(document, (history.Read, streaming.LogStream)):
+                if isinstance(document, (history.Read, streaming.LogStream, streaming.EventStream)):
                     return document
                 return answered(status, document)
             except ClientDisconnect:  # nobody is left to answer
