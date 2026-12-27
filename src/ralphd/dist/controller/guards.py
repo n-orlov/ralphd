@@ -16,7 +16,8 @@ key no controller has accepted, ``service`` for a rule of the run service that d
 it reaches the ledger or waits behind the worker's handler, a call's deadline, disposal or single ending
 does not apply, or a link's credit account does not balance,
 bound its sender or keep a frame for every call, the writer's order on the shared connection does
-not hold, or a history operation serves a file that is not one of its own), or ``refusal``, whose `codes` are the refusals the guard gives (``codec`` is the
+not hold, or a history operation serves a file that is not one of its own, or a stream's message has an id that does
+not resume after it), or ``refusal``, whose `codes` are the refusals the guard gives (``codec`` is the
 classification of a frame the codec refuses, ``stale`` that of a frame of a link that is no longer
 the node's).
 
@@ -338,6 +339,9 @@ GUARDS: dict[str, tuple[Witness, ...]] = {
     ),
     "late_error_is_for_its_epoch": (
         _row("history", "late_error_is_for_its_epoch", "not_recorded_behind_a_resume", SERVICE),
+    ),
+    "stream_resumes_exactly": (
+        _row("history", "stream_resumes_exactly", "a_restart_from_the_first_piece_of_a_record", SERVICE),
     ),
     "no_plaintext_off_loopback": (
         _row(

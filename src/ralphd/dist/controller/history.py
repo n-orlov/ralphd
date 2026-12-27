@@ -142,6 +142,9 @@ class Read:
             self.controller.clients.leave()
             raise
 
+    async def _refuse(self, send: Send, reason: str, detail: str = "") -> None:
+        await refuse(self.controller, self.ledger, self.asked, self.node, send, reason, detail)
+
     async def _answer(self, call: calling.Call, watch: _Watch, send: Send) -> None:
         """The response of `call`. Returning with it unfinished drops the client's connection."""
         await _until(call, lambda: call.head is not None or call.outcome is not None)
@@ -208,31 +211,34 @@ class Read:
             return None if found is None else (found[0], BYTES, found[1])
         return 200, TEXT if "name" in self.arguments else JSON, []
 
-    async def _refuse(self, send: Send, reason: str, detail: str = "") -> None:
-        """Say the refusal, with what the worker named beside its reason: the iteration whose record is
-        missing, or the size that no part of the range asked for lies in. One with the status `503` says
-        too that the history is unavailable, and of which node and run."""
-        if reason in ABSENT and self.node is not None:
-            node = self.node
-            reason = self.ledger.read(lambda view: reads.refusal_of(view, node)) or reason
-        self.controller.refusals.tally(self.ledger, self.asked, reason)
-        status = STATUS.get(reason, admin.STATUS[reason])
-        named, more = {}, []
-        number = int(detail) if detail.isascii() and detail.isdigit() and len(detail) < 19 else None
-        if number is not None and reason == "history_incomplete":
-            named["iteration"] = number
-        if number is not None and reason == UNSATISFIABLE:
-            more.append((b"content-range", f"bytes */{number}".encode("ascii")))
-        if status == 503 and seam.enabled("history_unavailable_is_said"):
-            node = self.node
-            named |= {
-                "history": "unavailable", "node": node, "run": str(self.asked.target),
-                **self.ledger.read(lambda view: reads.stale(view, node, self.controller)),
-            }
-            more.append((b"x-history", b"unavailable"))
-        said = codec.canonical_dumps({**admin.refusal(reason), **named, "status": status})
-        await send(_start(status, JSON, len(said), more))
-        await send({"type": "http.response.body", "body": said})
+
+async def refuse(
+    controller: Controller, ledger: Ledger, asked: audit.Request, node: str | None, send: Send, reason: str,
+    detail: str = "",
+) -> None:
+    """Say the refusal of a history request before the head of its answer, of the run of `asked.target`
+    on `node`, with what the worker named beside its reason: the iteration whose record is missing, or the
+    size that no part of the range asked for lies in. One with the status `503` says too that the history
+    is unavailable, and of which node and run."""
+    if reason in ABSENT and node is not None:
+        reason = ledger.read(lambda view: reads.refusal_of(view, node)) or reason
+    controller.refusals.tally(ledger, asked, reason)
+    status = STATUS.get(reason, admin.STATUS[reason])
+    named, more = {}, []
+    number = int(detail) if detail.isascii() and detail.isdigit() and len(detail) < 19 else None
+    if number is not None and reason == "history_incomplete":
+        named["iteration"] = number
+    if number is not None and reason == UNSATISFIABLE:
+        more.append((b"content-range", f"bytes */{number}".encode("ascii")))
+    if status == 503 and seam.enabled("history_unavailable_is_said"):
+        named |= {
+            "history": "unavailable", "node": node, "run": str(asked.target),
+            **ledger.read(lambda view: reads.stale(view, node, controller)),
+        }
+        more.append((b"x-history", b"unavailable"))
+    said = codec.canonical_dumps({**admin.refusal(reason), **named, "status": status})
+    await send(_start(status, JSON, len(said), more))
+    await send({"type": "http.response.body", "body": said})
 
 
 class _Watch:

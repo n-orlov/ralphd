@@ -913,7 +913,8 @@ CALLS: dict[str, str] = {
     "worker.reading.Pool.drop": "!hung_read_keeps_its_thread",
     # -- the history reads (E.4) --
     "controller.history.Read.__call__": "Read._admit Read._answer Read._refuse controller.calling.Call.leave _leaving",
-    "controller.history.Read._refuse": "!history_unavailable_is_said",
+    "controller.history.Read._refuse": "controller.history.refuse",
+    "controller.history.refuse": "!history_unavailable_is_said",
     "controller.history.Read._answer": "!last_byte_waits_for_end",
     "controller.history._leaving": "controller.calling.Call.leave",
     "controller.history.Read._admit":
@@ -961,6 +962,15 @@ CALLS: dict[str, str] = {
     "controller.following.Follower._look":
         "&Follower._look.look controller.ledger.Ledger.read",
     "controller.following.Follower._look.look": "controller.authority.still_holds",
+    # the log stream of the API
+    "controller.streaming.LogStream.__call__":
+        "controller.following.Follower controller.following.Follower.close controller.history.refuse"
+        " _Viewer.run",
+    "controller.streaming._Viewer.run":
+        "controller.following.Follower.next controller.following.Follower.verdict _Viewer._tell",
+    "controller.streaming._Viewer._tell": "_cut !stream_resumes_exactly",
+    "controller.following.Follower.verdict": "&Follower.verdict.look controller.ledger.Ledger.read",
+    "controller.following.Follower.verdict.look": "controller.authority.still_holds",
     "worker.confine.open_confined": "_walk !path_confined",
     "worker.confine.list_confined": "!path_confined",
     # -- the one writer of each side (E.3) --
@@ -1093,7 +1103,11 @@ ENTRIES: dict[str, str] = {
         "end_link_on_dead_frame",
     # the run service's calls, which no route makes yet: a call, its client leaving, and a controller's frame
     # a history read of the API, and the operations of a worker that answer it
-    # a follower of a run's logs, which no route makes yet, and the worker's body that answers it
+    # a follower of a run's logs, which the log stream of the API makes, and the worker's body that answers it
+    "controller.streaming.LogStream.__call__":
+        "abandoned_call_is_disposed authority_at_commit cancel_is_bounded history_unavailable_is_said "
+        "late_error_is_for_its_epoch stream_resumes_exactly unsent_open_is_bounded",
+    "controller.following.Follower.verdict": "authority_at_commit",
     "controller.following.Follower.__init__": "authority_at_commit",
     "controller.following.Follower.next":
         "abandoned_call_is_disposed authority_at_commit cancel_is_bounded late_error_is_for_its_epoch "

@@ -1,6 +1,7 @@
 """The witnesses of the guards of the history reads: ``path_confined``, with the run directory it and the
 confinement's tests are made of, ``last_byte_waits_for_end``, a follower's ``log_end_is_proven`` and
-``late_error_is_for_its_epoch`` (PRD E.4), and ``history_unavailable_is_said`` (E.5)."""
+``late_error_is_for_its_epoch`` (PRD E.4), ``history_unavailable_is_said`` (E.5), and the log stream's
+``stream_resumes_exactly`` (F.1)."""
 
 from __future__ import annotations
 
@@ -23,8 +24,19 @@ from ralphd.testing.distfake.clock import FakeClock
 from ralphd.testing.distfake.proxy import of_type
 from tests.component.distributed.test_dist_api_gate import listening, token
 from tests.component.distributed.test_dist_history_acceptance import around, resumed  # noqa: F401 - a fixture
-from tests.component.distributed.test_dist_history_follow import ran_as_legacy
+from tests.component.distributed.test_dist_history_follow import (
+    growing,  # noqa: F401 - a fixture
+    ran,
+    ran_as_legacy,
+)
 from tests.component.distributed.test_dist_history_reads import raw, reading as api_reading, world, written  # noqa: F401
+from tests.component.distributed.test_dist_stream_logs import (
+    Stream,
+    clocks,  # noqa: F401 - a fixture
+    settle,
+    whole,
+    written_logs,
+)
 from tests.component.distributed.test_dist_worker_start import node  # noqa: F401 - a fixture
 from tests.event_wait import scaled, wait_bound, wait_for_event_async
 
@@ -199,3 +211,21 @@ def test_a_refusal_of_the_confinement_is_of_no_file(tmp_path) -> None:
         confine.open_confined(str(runs.root), "run-1", "identity.json", lambda place: place == ("notes.md",))
     with pytest.raises(FileNotFoundError):
         confine.open_confined(str(runs.root), "run-1", "notes.md", lambda place: place == ("notes.md",))
+
+
+@pytest.mark.parametrize("variant", ["a_restart_from_the_first_piece_of_a_record"])
+async def test_guard_stream_resumes_exactly(world, node, clocks, variant: str) -> None:
+    logged = b"x" * 12_000 + b"\n"  # one data frame's record, which two messages take
+    async with api_reading(world, node) as api_:
+        written_logs(api_, logged)
+        await ran(api_)
+        settle(api_)
+
+        with nominated.transition():
+            first = (await whole(await Stream.open(api_.port, api_.bearer), clocks)).messages[0]
+        again = await whole(
+            await Stream.open(api_.port, api_.bearer, headers=[("Last-Event-ID", first.id)]), clocks
+        )
+
+        assert first.bytes + again.data == logged, "service: a restart from a message's id did not give the rest"
+        await api_.freed()

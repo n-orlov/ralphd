@@ -231,6 +231,7 @@ exist is an empty page, and reads answer under the stop and a hold. `backup` com
 | `GET /api/v1/runs/{id}/iterations` | `viewer` | a [page](#history-reads) of the run's iterations: `items`, each iteration's record, and `cursor` |
 | `GET /api/v1/runs/{id}/cost` | `viewer` | [the recorded usage](#history-reads) of each iteration, `items`, and their `total` |
 | `GET /api/v1/runs/{id}/logs` | `viewer` | [a window](#logs) of the iterations' logs, as bytes |
+| `GET /api/v1/runs/{id}/logs/stream` | `viewer` | [the log stream](#streaming), as server-sent events |
 | `GET /api/v1/runs/{id}/artifacts` | `viewer` | a [page](#artifacts) of the files under the run's `artifacts/`: `items`, each a `name` and `size`, and `cursor` |
 | `GET /api/v1/runs/{id}/artifacts/{name}` | `viewer` | [one of them](#artifacts), whole or one range of it, as an attachment |
 | `GET /api/v1/jobs` | `viewer` | a page of the jobs; `run` narrows it to one run's |
@@ -496,7 +497,40 @@ own row. A path without a route asks neither and is not recorded.
 
 ## Streaming
 
-Nothing is streamed.
+`GET /api/v1/runs/{id}/logs/stream` follows [the logs](#logs) of a run as server-sent events
+(`text/event-stream`), while they grow and across iterations and resumes. It takes the action `logs`.
+
+**Where it starts.** At the beginning; at a cursor, given as `Last-Event-ID` or as `?cursor=`; or, with
+`?tail=N`, at a line start within the last N bytes. Two cursors that differ, two `Last-Event-ID` headers and
+`?cursor=` with `?tail=` are `400` `bad_request`; an empty `Last-Event-ID` is none. With a `Last-Event-ID`,
+`tail` is not looked at, so a client that reconnects to the URL it started with goes on where it was. A
+cursor is one of this run's logs: any other, an event's too, is `400` `bad_cursor`.
+
+The request is judged as every read, and refused as one before the stream begins. After the `200` each event
+has a name and one line of `data`, a JSON object:
+
+| Event | `data` | What it says |
+|---|---|---|
+| `log` | `iteration`, `unfinished`, and `text` or `base64` | bytes of one iteration's log; `text` when they are valid UTF-8 |
+| `source` | `state` | `offline`: the node has no welcomed link; `waiting`: the run has no assignment yet, or its latest one is not accepted; `online`: what was missing is there again |
+| `end` | `epoch`, `verdict` | the epoch's log was sent whole and the run has its verdict |
+| `error` | `reason`, and `iteration` for `history_incomplete` | the stream cannot go on |
+
+- **The bytes of all the `log` events, joined, are the log's bytes.** An event holds whole lines, several
+  short ones together, at most 8 KiB. A longer line comes in pieces cut between characters, and a last line
+  without a newline comes once its iteration has ended: `unfinished` is `true` on both, and on no event that
+  ends with a newline. An empty iteration sends nothing.
+- **Only a `log` event has an `id`**, the cursor after its bytes. From any `id` the rest follows with no gap
+  and no duplicate, after a restart of the client, the worker or the controller too
+  ([`stream_resumes_exactly`]).
+- **`end` and `error` are the last event**, and the connection's answer ends cleanly after it; a client does
+  not reconnect. `end` is sent once the catalogue has the epoch's verdict, the whole of its log was sent and
+  the epoch is still the run's latest. A stream that is open across a resume goes on into the new epoch.
+- While the node is away the stream stays open, says `offline` once and `online` once when something comes
+  again. What only the worker can judge is judged then, so a stream opened meanwhile may end late with
+  `bad_cursor`, `history_incomplete` or `not_recorded`.
+- A token that is revoked or expires ends the stream with `error` `revoked` or `expired`.
+- A stream that has had nothing to say for 15 seconds is sent the comment `: keep-alive`.
 
 ## The command line
 

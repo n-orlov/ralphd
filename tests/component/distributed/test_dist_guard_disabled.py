@@ -282,6 +282,8 @@ NOMINATED_WAVE: dict[tuple[str, str], str] = {
         "service: a cut body was passed off as whole",
     ("log_end_is_proven", "files_that_look_whole_under_a_live_record"):
         "service: an epoch's log was said to be complete without proof",
+    ("stream_resumes_exactly", "a_restart_from_the_first_piece_of_a_record"):
+        "service: a restart from a message's id did not give the rest",
     ("late_error_is_for_its_epoch", "not_recorded_behind_a_resume"):
         "service: an earlier epoch's not_recorded ended the follower",
     ("history_unavailable_is_said", "a_read_of_a_run_whose_node_is_away"):

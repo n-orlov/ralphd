@@ -114,6 +114,20 @@ class Follower:
                 self._fail(refused.reason)
         return self._failed
 
+    def verdict(self, epoch: int | None) -> str | None:
+        """The verdict of `epoch` once the catalogue has it and `epoch` is still the run's latest, both
+        judged in one read, which judges the token again; None for no epoch."""
+
+        def look(view: View) -> str | None:
+            authority.still_holds(view, self.asked.principal, now=self.controller.clock.time())
+            if epoch is None:
+                return None
+            latest = view.one("SELECT MAX(epoch) FROM assignments WHERE run_id = ?", (self.run,))
+            found = view.one("SELECT outcome FROM verdicts WHERE run_id = ? AND epoch = ?", (self.run, epoch))
+            return None if found is None or latest is None or latest[0] != epoch else found[0]
+
+        return self.ledger.read(look)
+
     def close(self) -> None:
         """Give up the call and the client's place."""
         if self._closed:

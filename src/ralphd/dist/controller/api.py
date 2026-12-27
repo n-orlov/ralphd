@@ -31,6 +31,7 @@ from ralphd.dist.controller import (
     history,
     policy,
     reads,
+    streaming,
     tokens,
     writes,
 )
@@ -60,6 +61,7 @@ class Call:
     arguments: Mapping[str, Any] = field(default_factory=dict)  # what a write's body holds
     gate: Gate | None = None  # what judged it: the controller, and a write's ledger
     path: Mapping[str, str] = field(default_factory=dict)  # the parameters of the route's path
+    last_ids: Sequence[str] = ()  # the `Last-Event-ID` headers of a request for a stream
 
 
 @dataclass(frozen=True)
@@ -72,7 +74,8 @@ class Route:
     parameter of the type ``any`` takes any text, the empty one, a slash and a line break too, so that
     what is no kind or no node is refused in the order of judgement and not as an unknown path. The
     `answer` of a route of `history` reads nothing itself: it is the response the worker's answer is
-    passed on as (``ralphd.dist.controller.history``), which judges the credential again."""
+    passed on as (``ralphd.dist.controller.history``), which judges the credential again. So is that of a
+    `live` route, a stream (``ralphd.dist.controller.streaming``)."""
 
     method: str
     path: str
@@ -83,6 +86,7 @@ class Route:
     claimed: Callable[[audit.Request, Mapping[str, Any]], audit.Request] | None = None
     kinds: bool = False
     history: bool = False
+    live: bool = False
 
 
 def _healthz(call: Call) -> dict[str, Any]:
@@ -218,6 +222,26 @@ def _history(
     return answer
 
 
+def _log_stream(call: Call) -> streaming.LogStream:
+    """The stream of a run's logs from where the request says: a cursor, of `?cursor=` or of
+    ``Last-Event-ID``, or else the last bytes, or else the start."""
+    assert call.gate is not None
+    query = call.query
+    if len(call.last_ids) > 1 or "cursor" in query and "tail" in query:
+        raise admin.Refused("bad_request")
+    cursor = query.get("cursor")
+    if call.last_ids and call.last_ids[0]:
+        if cursor not in (None, call.last_ids[0]):
+            raise admin.Refused("bad_request", "the cursor and Last-Event-ID differ")
+        cursor = call.last_ids[0]
+    tail = None
+    if "tail" in query:
+        tail = _count(query["tail"], 0, "bad_limit")
+        if cursor is not None:
+            tail = None  # a resumed request names its place
+    return streaming.LogStream(call.gate.controller, call.gate.ledger, call.asked, cursor=cursor, tail=tail)
+
+
 BY_RUN = PAGED | {"run"}
 
 
@@ -330,6 +354,10 @@ ROUTES: tuple[Route, ...] = (
     Route(
         READ, "/api/v1/runs/{id}/logs", "logs", _history("logs", _window_asked),
         query=frozenset({"cursor", "limit", "tail", "iteration"}), history=True,
+    ),
+    Route(
+        READ, "/api/v1/runs/{id}/logs/stream", "logs", _log_stream, query=frozenset({"cursor", "tail"}),
+        live=True,
     ),
     Route(READ, "/api/v1/jobs", "jobs", _list, query=BY_RUN),
     Route(READ, "/api/v1/assignments", "assignments", _list, query=BY_RUN),
@@ -495,8 +523,10 @@ class Gate:
 
         auth = self.controller.auth
         try:
-            if route.history:  # it judges the credential again as it admits the call
-                return 200, route.answer(Call(asked, auth, query=query, gate=self, path=request.path_params))
+            if route.history or route.live:  # it judges the credential again as it admits the call
+                last_ids = _values(request, b"last-event-id") if route.live else ()
+                call = Call(asked, auth, query=query, gate=self, path=request.path_params, last_ids=last_ids)
+                return 200, route.answer(call)
             if writing:  # its transition judges the credential again and writes its rows, a refusal's too
                 answer = await route.answer(Call(asked, auth, arguments=arguments, gate=self))
                 return _accepted(str(asked.action), answer), answer
@@ -613,7 +643,9 @@ def create_app(gate: Gate, routes: Sequence[Route] | None = None) -> Any:
         async def serve(request: Request) -> Any:
             try:
                 status, document = await gate.handle(route, request)
-                return document if isinstance(document, history.Read) else answered(status, document)
+                if isinstance(document, (history.Read, streaming.LogStream)):
+                    return document
+                return answered(status, document)
             except ClientDisconnect:  # nobody is left to answer
                 return Response(status_code=400)
 

@@ -2409,6 +2409,17 @@ follower's last word. **Every mark of an end and every `not_recorded` is read fo
 once its place is free. It does so too after a mark that named what was then the latest epoch. Each of its
 reads of the catalogue judges the client's token again.
 
+**The log stream** of the API (`ralphd.dist.controller.streaming`; [its messages](controller-api.md#streaming))
+passes a follower's records on to one client. A record makes one or more messages of at most 8 KiB of the
+log, each whole lines or a part of one line: a line that no message holds is cut between characters, and the
+start of a character that a `piece` ends in waits for the next record. **A message's `id` is the cursor after
+its own bytes** ([`stream_resumes_exactly`]), inside a record too, so a client that starts again from any
+`id` it was given gets exactly the rest. The controller keeps no viewer: the cursor is all there is of one.
+
+The stream's `end` waits for the final mark of an epoch, and then for one read of the catalogue to say both
+that the epoch has its verdict and that it is still the run's latest; until then the follower goes on, into a
+later epoch too. The client's token is judged again every 2 seconds.
+
 ### The shared connection
 
 Each side has **one writer** (`ralphd.dist.protocol.writer`). It hands frames to the socket one at a time,
@@ -2765,7 +2776,7 @@ A guard whose kill is none of those has a category named for what breaks:
 | key: a worker took as current a key that no controller had accepted | [`promote_only_proven`] |
 | drain: a node could not get back in, so what waits for it never ends | [`dead_candidate_replaced`] |
 | (J7) stop and holds | [`judged_in_one_step`], [`mismatch_reaches_the_stop`], [`oversize_evidence_kept`] |
-| service: a rule of the run service did not hold: a frame of it reached the ledger or waited behind the worker's handler, a call's deadline, disposal or single ending did not apply, a link's credit account did not balance, bound its sender or keep a frame for every call, the writer's order on the shared connection did not hold, the worker's disk had no bound, a history read served a file that is not one of its operation's own or passed off a cut body as whole, a follower was told that an epoch's log is complete without proof, or an earlier epoch's end ended it, or a history read's `503` did not say that the history is unavailable | [`service_changes_nothing`], [`service_passes_the_backlog`], [`credit_conserved`], [`credit_bounds_sender`], [`credit_reserved_per_call`], [`credit_freed_when_consumed`], [`unsent_open_is_bounded`], [`cancel_is_bounded`], [`call_limit_covers_heartbeat`], [`abandoned_call_is_disposed`], [`call_ends_once`], [`control_before_bulk`], [`bulk_not_starved`], [`endings_do_not_queue`], [`hung_read_keeps_its_thread`], [`disk_read_is_bounded`], [`path_confined`], [`last_byte_waits_for_end`], [`log_end_is_proven`], [`late_error_is_for_its_epoch`], [`history_unavailable_is_said`] |
+| service: a rule of the run service did not hold: a frame of it reached the ledger or waited behind the worker's handler, a call's deadline, disposal or single ending did not apply, a link's credit account did not balance, bound its sender or keep a frame for every call, the writer's order on the shared connection did not hold, the worker's disk had no bound, a history read served a file that is not one of its operation's own or passed off a cut body as whole, a follower was told that an epoch's log is complete without proof, or an earlier epoch's end ended it, a history read's `503` did not say that the history is unavailable, or a message of a log stream had an id that does not resume after it | [`service_changes_nothing`], [`service_passes_the_backlog`], [`credit_conserved`], [`credit_bounds_sender`], [`credit_reserved_per_call`], [`credit_freed_when_consumed`], [`unsent_open_is_bounded`], [`cancel_is_bounded`], [`call_limit_covers_heartbeat`], [`abandoned_call_is_disposed`], [`call_ends_once`], [`control_before_bulk`], [`bulk_not_starved`], [`endings_do_not_queue`], [`hung_read_keeps_its_thread`], [`disk_read_is_bounded`], [`path_confined`], [`last_byte_waits_for_end`], [`log_end_is_proven`], [`late_error_is_for_its_epoch`], [`history_unavailable_is_said`], [`stream_resumes_exactly`] |
 
 A structural test reads the package's source and holds two things of it: each required entry point
 (a worker's connection, an admin request, the launcher's and the worker's own work) comes to its
