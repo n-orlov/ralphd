@@ -7,6 +7,7 @@ import asyncio
 import functools
 import hashlib
 import json
+import socket
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -342,6 +343,24 @@ def _spy(one: Loopback) -> list[dict]:
     return passed
 
 
+async def _launcher_started(one: Loopback) -> None:
+    """Start the launcher and return once it takes connections: a worker that scans before then says a
+    failed scan's hello and dials again. A killed launcher leaves its socket file, so that the file is
+    there says nothing."""
+    one.spawn("launcher")
+
+    def taking() -> bool | None:
+        assert one.processes["launcher"].poll() is None, one.logs()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+            try:
+                probe.connect(str(one.directory / "launcher.sock"))
+            except (FileNotFoundError, ConnectionRefusedError):
+                return None
+        return True
+
+    await wait_for_event_async(taking, what="the launcher to take connections")
+
+
 async def _restarted_controller(one: Loopback) -> None:
     one.kill("controller")
     await one.start_controller()
@@ -448,7 +467,7 @@ async def test_an_a1_record_beside_a_new_one_survives_a_restart_of_every_part() 
         await one.start_controller()
         passed = _spy(one)
         one.kill("launcher")
-        one.spawn("launcher")
+        await _launcher_started(one)
         one.spawn("worker")
         await one.linked()
         [hello] = [sent for sent in passed if sent["type"] == "hello"]

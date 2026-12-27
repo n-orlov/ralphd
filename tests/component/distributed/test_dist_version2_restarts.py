@@ -44,7 +44,13 @@ from ralphd.testing.distfake.engine import (
 )
 from tests.component.distributed.test_dist_commands_controller import Commanding, pending, refused
 from tests.component.distributed.test_dist_loopback import HELD, NODE, RUN, Loopback, loopback
-from tests.component.distributed.test_dist_version2 import WHO, _logged, _rows, _spy
+from tests.component.distributed.test_dist_version2 import (
+    WHO,
+    _launcher_started,
+    _logged,
+    _rows,
+    _spy,
+)
 from tests.event_wait import wait_bound, wait_for_event_async
 
 pytestmark = pytest.mark.component
@@ -144,7 +150,7 @@ async def _restart(one: Loopback) -> list[dict]:
     await one.start_controller()
     one.relay.proxy.set_mode("pass")  # nothing is dropped from here on
     passed = _spy(one)
-    one.spawn("launcher")
+    await _launcher_started(one)
     one.spawn("worker")
     await one.linked()
     return passed
