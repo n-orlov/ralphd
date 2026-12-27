@@ -36,6 +36,7 @@ from tests.component.hub.test_cli_ui import (
     _write_dead_run,
     _write_run_with_api,
 )
+from tests.endpoint_seed import seed_endpoint
 
 
 @pytest.fixture
@@ -68,9 +69,11 @@ def _empty_dead_run(tmp_path: Path, run_id: str = "notranscript") -> Path:
     run_dir = _write_dead_run(registry, run_id, state="running", verdict=None,
                               iterationsUsed=0)
     (run_dir / "iterations").mkdir()
+    port = _closed_port()
     (run_dir / "host.json").write_text(json.dumps(
-        {"runId": run_id, "container": "e" * 12, "port": _closed_port(),
-         "apiUrl": f"http://127.0.0.1:{_closed_port()}", "image": "n/a"}))
+        {"runId": run_id, "container": "e" * 12, "port": port,
+         "apiUrl": f"http://127.0.0.1:{port}", "image": "n/a"}))
+    seed_endpoint(registry, run_id, port)
     return registry
 
 

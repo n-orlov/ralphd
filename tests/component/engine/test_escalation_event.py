@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 
 import pytest
 
@@ -17,6 +18,7 @@ from ralphd.engine import hat_tools, ladder, redact, state
 from ralphd.engine.config import MAX_NOTIFY_CHARS
 from ralphd.engine.run_record import build_notifications_section
 from tests.conftest import ScriptedRunner, attach_runner, make_supervisor
+from tests.event_wait import wait_bound
 
 RUN_ID = "escalation-event"
 ESCALATION = "notification.escalation"
@@ -270,7 +272,22 @@ def _phase_input_timeout(tmp_path, **cfg):
                            expires=True))
 
 
+DEFERRED_PLAN = [{"id": "001", "title": "waits", "status": "pending",
+                  "successCriteria": "c1", "deferredNeedsOperator": True,
+                  "deferredUntil": state.utc_from_epoch(NOW + 3600)}]
+
+
+def _operator_wait(tmp_path, **cfg):
+    sup = _supervisor(tmp_path, **cfg)
+
+    def drive():
+        sup._note_operator_needed({"tasks": [dict(DEFERRED_PLAN[0])]})
+
+    return sup, drive, dict(reason="declared", taskIds=["001"], question=None)
+
+
 ROWS = {
+    "_say_operator_needed": _operator_wait,
     "_park_for_commit_secret": _commit_secret,
     "_pause_and_escalate_operator_input_needed": _operator_input_needed,
     "_pause_and_escalate_gate_operator_input_needed":
@@ -292,6 +309,7 @@ ROWS = {
 
 # what a row's message reports, where that is not a park
 REPORTS = {
+    "_say_operator_needed": ("deferred_wait.operator_needed",),
     "_escalate_dead_end-budget": ("dead_end.escalated",),
     "_escalate_dead_end-contract": ("dead_end.escalated",),
     "_take_input_timeout_outcome": ("input.timed_out",),
@@ -545,3 +563,48 @@ def test_a_secret_across_the_cut_leaves_no_part_behind(tmp_path, monkeypatch):
     [event] = _events(sup, ESCALATION)
     assert len(event["text"]) == MAX_NOTIFY_CHARS
     assert SECRET[:10] not in _escalation_lines(sup)[0]
+
+
+def test_an_operator_wait_sends_one_message_that_says_how_to_move_the_run(
+        tmp_path):
+    sup, drive, _ = _operator_wait(tmp_path)
+    sent: list[str] = []
+    sup.notifier = sent.append
+
+    drive()
+    drive()  # the same wait again: no second event, no second message
+
+    [waited] = _events(sup, "deferred_wait.operator_needed")
+    [event] = _events(sup, ESCALATION)
+    assert (event["stage"], event["reason"], event["taskIds"]) == (
+        "raised", "declared", ["001"])
+    assert sent == [event["text"]]
+    text = event["text"]
+    for wanted in (
+            f"task 001 waits since {waited['since']} (declared)",
+            "not a parked run", "`ralphctl answer` has nothing to answer",
+            f"a steer: ralphctl steer {RUN_ID}",
+            f"a ruling: ralphctl rule {RUN_ID}",
+            f"an amendment: ralphctl amend {RUN_ID} 001",
+            f"taking the deferral back: ralphctl undefer {RUN_ID} 001"):
+        assert wanted in text, wanted
+
+
+def test_a_slow_notifier_does_not_hold_the_wait(tmp_path):
+    sup, drive, _ = _operator_wait(tmp_path)
+    release, sent = threading.Event(), []
+
+    def notifier(text):
+        assert release.wait(wait_bound())
+        sent.append(text)
+
+    sup.notifier = notifier
+
+    async def wait_begins():
+        drive()
+        assert sent == []  # the loop goes on while the send still runs
+        release.set()
+
+    asyncio.run(wait_begins())  # returns once the send has ended
+
+    assert len(sent) == 1

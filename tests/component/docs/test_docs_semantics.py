@@ -2416,3 +2416,30 @@ def test_no_progress_routing_docs_name_the_resolver_park_and_the_leftover_petiti
     note = transitions.guard_condition_note("stagnation_exhausted")
     assert "neither repaired the plan nor escalated it to the dead-end park" in note
     assert " ".join(note.split()) in _doc("docs/architecture.md")
+
+
+# The operator skill's section on how a session operates runs (PRD v0.45 G.4).
+
+def test_the_operator_skill_says_how_a_session_operates_its_runs():
+    raw = (REPO_ROOT / "skills/ralphd/SKILL.md").read_text(encoding="utf-8")
+    sections = dict(part.split("\n", 1) for part in raw.split("\n## ")[1:])
+    headings = list(sections)
+    assert "Ways of operating" in headings
+    assert headings.index("Ways of operating") == headings.index("Being called back") + 1
+    assert "\nralphctl on-event <run> " in sections["Watching a run"]
+    called_back = " ".join(sections["Being called back"].split())
+    assert called_back.startswith("The session which owns a run subscribes to it and does not poll.")
+    ways = " ".join(sections["Ways of operating"].split())
+    for passage in (
+            "The aim: a session spends tokens only when a run needs a decision or an action.",
+            "**Development goes through a run.**",
+            "**One babysitting session per run**, subscribed with `--on-event` at launch.",
+            "**Wake for a need, not by the clock.**",
+            "**Report upwards only what the reader must act on or decide**",
+            "### The babysitting session",
+            "**Subscribe at launch** with `start --on-event`",
+            "**Let a script, not the session, watch for what no event tells.**",
+            "**Wrap up when the run ends:**",
+            "An `input_needed` with the reason `declared`, `operator_files` or `long_wait` is not "
+            "a parked run: a deferred task waits, and `answer` does not settle it."):
+        assert passage in ways, passage

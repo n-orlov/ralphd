@@ -76,7 +76,8 @@ text to attach it to.
 Every petition section states, at minimum:
 
 1. **Obligation** — the requirement letter or DoD item it claims is
-   unachievable, quoted or cited precisely.
+   unachievable, quoted or cited precisely. A petition about a task's own
+   criteria opens it with `task <id>:`, then the clause.
 2. **Type** — exactly one of the five values below.
 3. **Evidence** — concrete, checkable support for the claim (a command's
    output, a missing capability in this sandbox, a contradiction between two
@@ -162,7 +163,9 @@ marker, for one) settles nothing: the petition stays outstanding:
   the engine runs ONE independent verify of the task against its own
   `successCriteria` at the current head, in either mode and whatever the
   task's earlier validation attempts; the verify's prompt carries the remedy
-  under `## Form remedy recorded by review` and says it is not a criterion. A
+  under `## Form remedy recorded by review` and says it is advice and not a
+  criterion, and what is settled about the task counts there as in any other
+  verification (below). A
   pass moves the task `petitioned -> validated` and records the remedy as one
   residual debt row; a rejection moves it to `failed` with that verify's notes
   and no retry; a verifier that reaches no verdict leaves the record pending
@@ -203,6 +206,65 @@ marker, for one) settles nothing: the petition stays outstanding:
 The run never grants itself a severity, a curability, or a petition outcome
 — only review adjudicates.
 
+## Replacement criteria for a task
+
+When review CONFIRMS a petition of type `contradictory-clauses` or
+`self-referential` that is about a task's own criteria, one clause of them
+included, it writes `task_id` (that task's id) and `replacement_criteria` (the
+full new text of the task's `successCriteria`) on that entry. The engine
+rewrites the task's criteria, resets its validation attempts and records
+`task.criteria_amended`.
+
+A clause is enough: an obligation that opens by naming the task in `task_id`
+(`task <id>:` and the clause) is about that task. One that names another task
+is refused, whatever its text contains and whether or not the plan still holds
+that task. The id counts as it is written, capitals included: `Publish` and
+`publish` are two tasks. Any single word between `task` and a colon is read as
+an id: a clause that itself opens that way goes after the `task <id>:` of its
+own task. Several words before a colon that are together no id of the plan are
+not that form: the first of them is read as one without a colon, so "Task list
+is printed in this order: ..." names no task. One that names none is matched by
+its text: it applies exactly when its normalised obligation contains the task's
+whole criteria or is contained in them. A reference to the PRD in either text
+changes nothing. The type comes from the filed petition, which counts whether
+or not review was shown it. A CONFIRMED entry with replacement text that is not
+applied records `task.criteria_amendment_refused` with its reason:
+
+| reason | the entry |
+|---|---|
+| ``no `task_id` `` | names no task in `task_id` |
+| `no such task` | has a `task_id` that the plan does not hold |
+| `no such petition` | has an obligation that no open filed petition has |
+| `another petition type` | is about a petition of another type than the two |
+| `another task than the petition's` | names one task, its petition another |
+| `a petition that names no task and does not match` | has a petition whose text is not about that task's criteria |
+
+If such an entry comes without the replacement and the task can still be worked
+on (its status is not terminal), the engine asks the judge **once** more before
+the verdict settles, in the final review and in one in the middle of a run. For
+the question, a petition is about a task's criteria when its obligation opens by
+naming the task (`task <id>:`), or names no task and holds the task's whole
+criteria or quotes at least 24 characters of them. The question reads a name
+more narrowly than the rule above: the text starts with the word `task`, and the
+id is one the plan holds, in whatever capitals, or has a digit in it. Any other
+opening counts as naming no task there, so the judge may be asked about a task whose criteria the
+text matches. The answer is held to the rule above: a replacement for another
+task than the one the petition names is refused, with the same event as one
+written in the ruling. So is one for a task that its petition was not asked
+about, and one for a second task of the same petition: each such task records
+one event with the reason `another task than the petition's`. A petition that
+names no task is about the PRD when it opens with a reference to a part of the
+PRD (`requirement A.1`, for example), or when the words it shares with the
+criteria are the PRD's own, such as the title of a requirement that the criteria
+quote. This reading is for the question alone; a replacement that the judge
+writes is applied by the rule above. A petition about a task's own criteria that
+quote the PRD opens with `task <id>:`, so that the judge is asked. No question
+is asked for an `environmental`, `temporal` or `external` petition, for one
+about a PRD requirement, or for a task with a terminal status. The question is
+advice: the judge may answer that no replacement is needed, and a missing or
+unusable answer leaves the first verdict as it was. It is never a failed
+contract, a retry or a hold.
+
 ## Verify's own awareness of an open filing (task 014, requirement E.7, #212)
 
 **Decision: decline.** E.7 asks whether `verify` should itself be made aware
@@ -212,8 +274,9 @@ cost: a filing that was silently dropped, four re-rejections on the ground it
 named, and a 48-hour run that ended `unverified` because the adjudication it
 needed could never arrive. This wave's E.1-E.5 fixed the actual defect (the
 silent drop on the anchor test and on the parser), and having fixed that, this
-second, optional question resolves to leaving `LoopSupervisor._verify_task`
-and `task-verify.md` untouched.
+second, optional question resolves to telling neither
+`LoopSupervisor._verify_task` nor `task-verify.md` anything about an open
+filing.
 
 The reason is that the harm E.7 names is already structurally foreclosed by a
 different, pre-existing seam (v0.24 requirement A.2, #114, before this wave):
@@ -240,16 +303,39 @@ REFUTED with a `substance` remedy already routes the task straight to
 `failed`, bypassing verify entirely, and REFUTED with a `form` remedy (PRD
 v0.43 A.7) already hands the task to exactly one engine-run verify against its
 own `successCriteria`, with the remedy shown as context and not as a criterion
-(see the refuted-petition paragraph above); CONFIRMED already persists the
-obligation as a settled residual that review, not verify, accounts for -- or
-it would let an open, still-
-unsettled filing change verify's OWN judgment of whether the criteria are
+(see the refuted-petition paragraph above); a settled petition reaches the
+verifier's prompt from the run's own record (below) -- or it would let an open,
+still-unsettled filing change verify's OWN judgment of whether the criteria are
 met. The second of those is exactly what `task-verify.md`'s "trusting nothing
 the worker wrote about its own work" doctrine and the PRD's standing
 prohibition against a weakened guard both forbid: an open petition is itself
 a claim the worker made about its own obligation, and softening or holding a
 rejection on the strength of that unsettled claim -- before an adjudicator has
 ever ruled on it -- is the guard-weakening both documents already rule out.
+
+## What the verifier is told of a settled petition
+
+The settled record keeps, beside the obligation, the decision and a REFUTED
+entry's remedy, the task that filed the petition and what the judge wrote on a
+CONFIRMED entry (its `reason`, else its `remedy`), when there is either. The
+judge is asked for that `reason` on every CONFIRMED entry: one or two sentences
+that say why the obligation cannot be met as written and what the ruling
+settles. An entry without one settles all the same. The
+engine states the filing task on its own filing, as a `**Filed by task**:`
+line above the fields, so the ruling stays with its task after the criteria
+have changed. The verify prompt of a task lists, under `## Settled for this
+task`, the CONFIRMED and REFUTED petitions that task filed or that open with
+`task <id>:` naming it, and the operator amendments that bind it. A record
+without a filing task belongs to the task its obligation names; one that names
+none is not listed. An open petition is never listed.
+
+`task-verify.md` says what they mean. A CONFIRMED petition and a binding
+amendment settle the clause they name, and only that: the verifier does not
+reject the task for it, and verifies every other clause as usual. A REFUTED
+petition means that the clause stands, and its remedy is advice. The same holds
+in the one re-check of a `form` remedy. After a cure, an amendment or a
+CONFIRMED petition on a clause comes before the demand for a fresh case of the
+finding's rule.
 
 ## Where duplicate detection lives, and what pins it
 

@@ -695,6 +695,20 @@ engine only notices after the bound. When a measuring task goes red, prefer
 `untilTasks` over fixing the problem inline: the fix is its own task, and the
 measurement is re-run once that task is done.
 
+### Waiting for a person: `needsOperator`
+
+When the thing you wait for is a person -- a go-ahead, a decision, a change
+only the operator can make -- add `"needsOperator": true` to the deferred
+report, beside whichever of `until` or `untilTasks` you carry:
+
+{"verdict": "deferred", "until": "<ISO-8601 time>", "needsOperator": true, "reason": "<what the person has to do>"}
+
+When nothing else can run, the engine then tells the operator that the run is
+waiting. Do not set it for a build, a test lane, a timer or another task:
+nobody has anything to do there. A condition command that names
+`/run/ralphd/steering`, `/run/ralphd/rulings` or `/config/amendments` tells the
+operator by itself.
+
 ## Declaring a structured impossibility petition on a single obligation
 
 `verdict: "unsatisfiable"` above ends your whole task. Sometimes only ONE
@@ -709,10 +723,14 @@ which breaks the contract, so the object below is written bare, never
 inside a code fence:
 
 {"verdict": "no_verdict",
- "petition": {"obligation": "<the requirement letter, DoD item, or your
-               own task's criterion clause this obligation names>",
+ "petition": {"obligation": "<the requirement letter, DoD item, or
+               `task <id>:` and then your own task's criterion clause>",
               "type": "<one of the five petition types below>",
               "evidence": "<concrete, checkable support for the claim>"}}
+
+A petition about your own task's criteria opens its `obligation` with
+`task <id>:` (your task's id), then the clause: `task <id>: <the clause>`. That
+is how review's ruling stays with your task.
 
 The five petition types, and exactly what each claims:
 

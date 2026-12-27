@@ -128,6 +128,47 @@ def test_the_no_newline_marker_is_recorded_as_a_flag_not_a_line():
     assert hunk.new_no_newline is True and hunk.old_no_newline is False
 
 
+_MODIFY = "@@ -1 +1 @@\n-one\n+two\n"
+_CREATE = "@@ -0,0 +1 @@\n+one\n"
+_DELETE = "@@ -1 +0,0 @@\n-one\n"
+
+
+@pytest.mark.parametrize("old_side,new_side,hunk,named", [
+    ("/etc/x.md", "/etc/x.md", _MODIFY, "/etc/x.md"),
+    ("a//etc/x.md", "b//etc/x.md", _MODIFY, "/etc/x.md"),
+    ("a/../x.md", "b/../x.md", _MODIFY, "../x.md"),
+    ("a/src/../../x.md", "b/src/../../x.md", _MODIFY, "src/../../x.md"),
+    ("a/src/..", "b/src/..", _MODIFY, "src/.."),
+    # one side only, the other harmless
+    ("a/../x.md", "b/x.md", _MODIFY, "../x.md"),
+    ("a/x.md", "/tmp/x.md", _MODIFY, "/tmp/x.md"),
+    # `/dev/null` on one side does not excuse the other
+    ("/dev/null", "b/../x.md", _CREATE, "../x.md"),
+    ("/dev/null", "/tmp/x.md", _CREATE, "/tmp/x.md"),
+    ("a/../x.md", "/dev/null", _DELETE, "../x.md"),
+    ("/tmp/x.md", "/dev/null", _DELETE, "/tmp/x.md"),
+])
+def test_a_path_that_is_absolute_or_has_a_dot_dot_component_is_refused(
+        old_side, new_side, hunk, named):
+    with pytest.raises(patch.PatchError) as e:
+        patch.parse_patch(f"--- {old_side}\n+++ {new_side}\n{hunk}")
+    assert str(e.value).startswith(f"{named}: ")
+    assert "absolute or has a `..` component" in str(e.value)
+
+
+def test_one_such_path_refuses_the_whole_diff():
+    with pytest.raises(patch.PatchError, match="absolute or has"):
+        patch.parse_patch(PROMPTS_DIFF + "--- a/../x.md\n+++ b/../x.md\n"
+                          + _MODIFY)
+
+
+@pytest.mark.parametrize("name", ["..x.md", "x..md", "src/.../x.md",
+                                  "..\\x.md"])
+def test_dots_that_are_not_a_dot_dot_component_are_part_of_a_name(name):
+    patches = patch.parse_patch(f"--- a/{name}\n+++ b/{name}\n{_MODIFY}")
+    assert [p.path for p in patches] == [name]
+
+
 @pytest.mark.parametrize("text,expected", [
     ("", "no file headers"),
     ("just a report, no diff at all\n", "no file headers"),

@@ -10,6 +10,7 @@ import atexit
 import bisect
 import contextlib
 import dataclasses
+import errno
 import functools
 import hashlib
 import http.client
@@ -38,6 +39,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import NoReturn, Self
 
@@ -78,6 +80,7 @@ from ..engine.redact import (MIN_SECRET_LEN, is_secret_name, job_yaml_secrets,
 from ..engine.tiers import TIERS
 from ..engine.pricing import resolve_pricing
 from ..engine.spend_caps import CAP_KEYS as SPEND_CAP_KEYS
+from ..engine.skills import InvalidSkillTar, check_skill_members
 from ..engine.transitions import (
     OPERATOR_RULEABLE_TASK_STATUSES,
     TASK_STATUSES,
@@ -110,14 +113,15 @@ from ..engine.state import (
     TERMINATION_CLASS_SELF,
     names_another_run,
     EXHAUSTED_STATE,
+    PAUSED_STATE,
     LEGACY_TIMED_OUT_STATE,
     amendment_entries,
     outstanding_refused_rulings,
     refused_amendment_rulings,
     task_status_change_refusal,
     archived_approach_dir,
-    archived_approach_numbers,
     archived_approaches_dir,
+    archived_approaches_list,
     artifact,
     artifact_entries,
     artifact_names,
@@ -155,6 +159,7 @@ from ..engine.state import (
     format_task_status,
     image_record,
     image_record_from,
+    OPERATOR_TERMINATION_FILE,
     is_operator_termination,
     read_docker_access,
     docker_access_unreadable,
@@ -162,6 +167,7 @@ from ..engine.state import (
     DEFAULT_DOCKER_REAP,
     DOCKER_REAP_FILE,
     DOCKER_REAP_VALUES,
+    LAUNCH_LOCK_FILE,
     NAMESPACE_FILE,
     LAUNCH_FILE,
     LaunchRecordError,
@@ -183,11 +189,21 @@ from ..engine.state import (
     write_run_namespace,
     atomic_write_json,
     write_in_run_dir,
+    RUN_DIR_FILE,
+    open_in_run_dir,
+    run_dir_kind,
+    NOTHING_THERE,
+    read_in_run_dir,
+    remove_in_run_dir,
+    read_run_json,
+    read_run_text,
+    stat_in_run_dir,
     iteration_detail,
     iteration_detail_text,
     parse_utc,
     read_iteration_prompt,
     read_operator_termination,
+    read_archived_tasks,
     read_tasks_doc,
     settled_petitioned_task_ids_on_disk,
     record_operator_termination,
@@ -202,11 +218,28 @@ from ..engine.state import (
     utc_from_epoch,
     utcnow,
     write_amendment,
+    ARTIFACT_KIND_LINK,
+    ARTIFACT_LINK,
+    ARTIFACTS_DIR_NAME,
+    RUN_DIR_DIR,
+    RUN_DIR_LINK,
+    walk_run_dir,
 )
 from ..log_merge import NO_TRANSCRIPT, iteration_numbers
 from ..log_merge import iteration_lines as _iteration_lines
 from ..log_merge import merged_lines as _merged_lines
 from . import callbacks_reader, callbacks_store, image, llm_profiles, patch, ui_server
+from .endpoint import (
+    ENDPOINT_FILE,
+    Endpoint,
+    is_full_id,
+    no_endpoint_message,
+    open_engine,
+    run_endpoint,
+    usable_address,
+    write_endpoint,
+)
+from .operator_stop import OPERATOR_STOP_FILE, read_operator_stop, write_operator_stop
 from .versions import compare_versions
 from .log_render import FULL_BACKLOG_TAIL as _FULL_BACKLOG_TAIL
 from .log_render import _ansi
@@ -672,13 +705,38 @@ def _network_args(network: str | None, api_bind: str, port: int,
     return ["-p", f"{api_bind}:{port}:7777"]
 
 
-def host_meta(run_id: str) -> dict:
-    return _read_json(run_root(run_id) / "host.json", {})
+def _record_endpoint(cdir: Path, run_id: str, cid: str | None, bind: str,
+                     port: int) -> bool:
+    """PRD A.1: write the endpoint record of the container just launched, after
+    `namespace.json`. A launch does not fail for it: when the record cannot be
+    written, one warning says why and names the way out, and the answer is
+    False."""
+    why = "the container's full id is not known"
+    if is_full_id(cid):
+        try:
+            # the record holds an IPv6 address without the brackets `--api-bind` may have
+            write_endpoint(cdir, run_id, cid,
+                           bind.removeprefix("[").removesuffix("]"), port)
+            return True
+        except OSError as exc:
+            why = str(exc)
+    print(f"ralphctl: warning: the endpoint record of run {run_id} was not written "
+          f"({why}), so ralphctl cannot reach its API; to record the address: "
+          f"ralphctl repair {run_id} --record-address", file=sys.stderr)
+    return False
+
+
+def _cannot_follow(run_id: str) -> NoReturn:
+    """PRD A.1: `--no-detach` of a launch that has no endpoint record. No verdict
+    is read: one on disk may be an earlier launch's."""
+    die(1, f"run {run_id}: cannot follow the run, which has no endpoint record; "
+           "it is left running")
 
 
 def _read_json(path: Path, default=None):
     """Read one small JSON document off disk, defaulting when absent or
-    mid-write.
+    mid-write. Not for a file of a run directory: that one is read through
+    `read_run_json`, which follows no link there (`SPEC.md` §3.2).
 
     Deliberately NOT for `tasks.json` (task 004, #15): that file is rewritten
     non-atomically by the agent, so `JSONDecodeError -> default` silently
@@ -697,12 +755,59 @@ def _read_json(path: Path, default=None):
         return default
 
 
-def _engine_request(url: str, method: str | None = None) -> urllib.request.Request:
-    """A request to a run's engine, with the correlation id (PRD v0.44 E)
-    when there is one. Every request this module sends an engine starts here."""
-    req = urllib.request.Request(url, method=method)
+class _NoEndpoint(Exception):
+    """The run has no usable endpoint record: no request is made and no token
+    is read."""
+
+    def __init__(self, run_id: str, reason: str) -> None:
+        super().__init__(no_endpoint_message(run_id, reason))
+
+
+class _NoEndpointExit(SystemExit):
+    """`api()`'s exit 4 for a run without an endpoint. A reader that falls back
+    to the run's files shows the line that says why."""
+
+
+def _endpoint(run_id: str) -> Endpoint:
+    """The run's endpoint, read from the host's record; `_NoEndpoint` without one."""
+    endpoint, reason = run_endpoint(registry(), run_id)
+    if endpoint is None:
+        raise _NoEndpoint(run_id, reason)
+    return endpoint
+
+
+def _open_engine(run_id: str, path: str, *, timeout: float, method: str = "GET",
+                 data: bytes | None = None, content_type: str | None = None,
+                 endpoint: Endpoint | None = None):
+    """Send one request to the run's engine and return the response. Every
+    request this module sends an engine goes through here: the address is the
+    one of the host's endpoint record (`SPEC.md` §3.2), no redirect is
+    followed, and a run without a record raises `_NoEndpoint` before any token
+    is read. A caller that has read the record already passes its `endpoint`."""
+    if endpoint is None:
+        endpoint = _endpoint(run_id)
+    req = urllib.request.Request(endpoint.url + path, method=method, data=data)
     ui_server.add_correlation_header(req)
-    return req
+    token_file = control_creds_dir(run_id) / ".api-token"
+    if token_file.exists():
+        req.add_header("Authorization", f"Bearer {token_file.read_text().strip()}")
+    # Task 004 (#62 candidate 1, requirement A): the mutating-only gate.
+    # `.control-token` is provisioned unconditionally by `start`/`resume`
+    # (unlike `.api-token`, which only exists when the operator opted into
+    # `--api-token`), so every mutating command (abort/pause/resume/retry/
+    # shutdown/budget/the config CRUD) works over the moved surface. Read
+    # fresh per call, not cached, so a `resume` that rotates the file
+    # mid-process is picked up.
+    if method in MUTATING_METHODS:
+        control_file = control_creds_dir(run_id) / ".control-token"
+        if control_file.exists():
+            req.add_header("X-Ralphd-Control-Token",
+                          control_file.read_text().strip())
+        if (principal := _principal()) is not None:
+            req.add_header(PRINCIPAL_HEADER, principal)
+    if content_type is not None:
+        req.add_header("Content-Type", content_type)
+    return open_engine(req, timeout)
 
 
 def _check_correlation_env() -> None:
@@ -731,41 +836,31 @@ def _check_principal_env() -> None:
 def api(run_id: str, method: str, path: str, body: dict | None = None,
         data: bytes | None = None, content_type: str | None = None,
         raw: bool = False, binary: bool = False, timeout: int = 30,
-        read=None):
-    meta = host_meta(run_id)
-    if not meta.get("apiUrl"):
-        die(4, f"no API endpoint recorded for run {run_id}")
-    req = _engine_request(meta["apiUrl"] + path, method=method)
-    token_file = control_creds_dir(run_id) / ".api-token"
-    if token_file.exists():
-        req.add_header("Authorization", f"Bearer {token_file.read_text().strip()}")
-    # Task 004 (#62 candidate 1, requirement A): the mutating-only gate.
-    # `.control-token` is provisioned unconditionally by `start`/`resume`
-    # (unlike `.api-token`, which only exists when the operator opted into
-    # `--api-token`), so this is the one place ralphctl needs to change for
-    # every mutating command (abort/pause/resume/retry/shutdown/budget/the
-    # config CRUD) to keep working over the moved surface -- they all share
-    # this one `api()` helper. Read fresh per call, not cached, so a
-    # `resume` that rotates the file mid-process is picked up.
-    if method in MUTATING_METHODS:
-        control_file = control_creds_dir(run_id) / ".control-token"
-        if control_file.exists():
-            req.add_header("X-Ralphd-Control-Token",
-                          control_file.read_text().strip())
-        if (principal := _principal()) is not None:
-            req.add_header(PRINCIPAL_HEADER, principal)
+        read=None, say_no_endpoint: bool = True,
+        accepted: Callable[[Endpoint], None] | None = None):
+    """Send one request to the run's engine and return its answer; exit 1, 4 or
+    5 without one. `accepted` is called with the endpoint that was asked as soon
+    as the engine has answered with success, before the answer's body is read."""
     if data is not None:
-        req.add_header("Content-Type", content_type or "application/octet-stream")
-        req.data = data
+        content_type = content_type or "application/octet-stream"
     elif body is not None:
-        req.add_header("Content-Type", "application/json")
-        req.data = json.dumps(body).encode()
+        data, content_type = json.dumps(body).encode(), "application/json"
+    else:
+        content_type = None
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        endpoint = _endpoint(run_id)
+        with _open_engine(run_id, path, method=method, data=data, content_type=content_type,
+                          timeout=timeout, endpoint=endpoint) as resp:
+            if accepted is not None:
+                accepted(endpoint)
             resp_data = read(resp) if read else resp.read()
             if binary:
                 return resp_data
             return resp_data.decode() if raw else (json.loads(resp_data) if resp_data else {})
+    except _NoEndpoint as e:
+        if say_no_endpoint:
+            print(f"ralphctl: {e}", file=sys.stderr)
+        raise _NoEndpointExit(4) from None
     except urllib.error.HTTPError as e:
         detail = e.read().decode(errors="replace")[:500]
         die(5 if e.code == 409 else 1, f"API {e.code}: {detail}")
@@ -1329,6 +1424,7 @@ class JobContainer:
     refusal: str | None = None  # why nothing may be stopped, removed or replaced
     adopt: bool = False         # the run's record is missing and this container settles it
     unanswered: bool = False    # refused only because docker did not answer
+    found: siblings_mod.Inspection | None = None  # the answer all of this is from
 
     @property
     def running(self) -> bool:
@@ -1396,7 +1492,8 @@ def inspect_job_container(run_id: str, *, half_made: bool = False) -> JobContain
             "changed. If it is this run's, from before the state directory "
             f"was moved, remove it by hand: docker rm -f {found.id[:12]}")
     return JobContainer(name, prefix, state, found.id, refusal,
-                        adopt=unknown_prefix is not None and not problem)
+                        adopt=unknown_prefix is not None and not problem,
+                        found=found)
 
 
 def record_adopted_container(run_id: str, job: JobContainer) -> None:
@@ -1511,7 +1608,7 @@ def _read_auto_resume_setting(run_id: str) -> bool:
     crash-loop counters are left untouched (neither advanced nor reset)
     while it stays held, matching the PRD's "only the hold is excluded".
     """
-    status = _read_json(run_root(run_id) / "status.json", {}) or {}
+    status = read_run_json(run_root(run_id), "status.json", {}) or {}
     if status.get("state") in (EXHAUSTED_STATE, LEGACY_TIMED_OUT_STATE):
         return False
     doc = _read_json(_auto_resume_path(config_root(run_id)), {}) or {}
@@ -1555,7 +1652,7 @@ def _read_auto_resume_state(run_id: str) -> dict:
     the counter, so a long-lived job is not eventually refused recovery
     because it was recovered four times over its lifetime.
     """
-    doc = _read_json(_auto_resume_state_path(run_id), {}) or {}
+    doc = read_run_json(run_root(run_id), _auto_resume_state_path(run_id).name, {}) or {}
     try:
         attempts = int(doc.get("attempts") or 0)
     except (TypeError, ValueError):
@@ -1612,7 +1709,7 @@ def _auto_resume_decision(run_id: str) -> tuple[str, dict]:
     caller can write it back as-is.
     """
     state = _read_auto_resume_state(run_id)
-    status = _read_json(run_root(run_id) / "status.json", {}) or {}
+    status = read_run_json(run_root(run_id), "status.json", {}) or {}
     used = status.get("iterationsUsed")
     if (state["attempts"] and isinstance(used, int)
             and state["iterationsUsed"] is not None
@@ -1959,15 +2056,29 @@ def image_exists(ref: str) -> bool:
     return sh([DOCKER, "image", "inspect", ref]).returncode == 0
 
 
-#: What `docker image inspect` says, in full, of an image the daemon has not.
-#: The reference is not compared: docker names it in its own spelling.
+#: The sentence in which `docker image inspect` says that the daemon has no such
+#: image, docker's or podman's. The reference is not compared: each names it in
+#: its own spelling.
 _MISSING_IMAGE_ANSWER = re.compile(
-    r"(?:Error(?: response from daemon)?: )?No such (?:image|object): \S+",
+    r"(?:(?:Error(?: response from daemon)?: )?No such (?:image|object): \S+"
+    r"|Error: \S+: image not known)",
     re.IGNORECASE)
+
+#: The start of a line that the client itself marks as a warning or a notice.
+_CLIENT_NOTICE_LINE = re.compile(
+    r'WARNING|time=(?:"[^"]*"|\S+) level=warning(?: |$)|Emulate Docker CLI using podman')
 
 #: What `docker image inspect --format '{{.Id}}'` answers: `sha256:` and the
 #: digest's 64 hexadecimal digits. Podman leaves the algorithm out.
 _IMAGE_ID_ANSWER = re.compile(r"(?:sha256:)?[0-9a-f]{64}")
+
+
+def _is_missing_image_answer(stderr: str) -> bool:
+    """True when `stderr` is one sentence saying that there is no such image,
+    beside nothing but the client's own warnings and notices."""
+    said = [line for line in stderr.strip().splitlines()
+            if not _CLIENT_NOTICE_LINE.match(line)]
+    return len(said) == 1 and _MISSING_IMAGE_ANSWER.fullmatch(said[0].strip()) is not None
 
 
 def inspect_image(ref: str, undecided: list[str] | None = None
@@ -1981,15 +2092,15 @@ def inspect_image(ref: str, undecided: list[str] | None = None
     reference; `(True, None)` when the daemon has it but would not say which id
     (never inferred as absence -- unknown is not gone).
 
-    An inspection that fails without docker saying that it has no such image
-    also answers `(False, None)`, and is described in `undecided` when given.
+    An inspection that fails without the client saying that it has no such image
+    (`_is_missing_image_answer`) also answers `(False, None)`, and is described in `undecided` when given.
     One that succeeds with an answer that is not an image id is described there
     too; the image is still present.
     """
     res = sh([DOCKER, "image", "inspect", "--format", "{{.Id}}", ref])
     if res.returncode != 0:
         said = res.stderr.strip()
-        if undecided is not None and not _MISSING_IMAGE_ANSWER.fullmatch(said):
+        if undecided is not None and not _is_missing_image_answer(said):
             undecided.append(f"docker image inspect {ref} failed: "
                              f"{said or f'exit {res.returncode}'}")
         return False, None
@@ -3236,10 +3347,10 @@ def _launches(run_id: str):
         lambda message: print(f"ralphctl: {message}", file=sys.stderr))
 
 
-def _take_launch_lock(run_id: str) -> LaunchLock:
+def _take_launch_lock(run_id: str, *, wait: bool = True) -> LaunchLock:
     """The run's launch lock (H.2), taken before the callbacks' one."""
     try:
-        return take_launch_lock(config_root(run_id))
+        return take_launch_lock(config_root(run_id), wait=wait)
     except LaunchLockHeld:
         die(5, f"another launch of run {run_id} holds its launch lock -- try "
                "again when that ends")
@@ -3317,6 +3428,7 @@ def _start(args, held: contextlib.ExitStack):
     # directory it can be the record of a start under way.
     if not rdir.exists():
         _drop_launch_record(cdir)
+        _drop_operator_stop(run_id)
     # Then the callbacks a deleted run of this id left: a start they refuse
     # builds no image. While the id has no directory, nothing can be registered
     # for the new run.
@@ -3783,6 +3895,7 @@ def _start(args, held: contextlib.ExitStack):
                 die(1, f"docker run failed: {res.stderr.strip()}")
             container = res.stdout.strip()
             write_run_namespace(cdir, prefix, cid)
+            recorded = _record_endpoint(cdir, run_id, cid, args.api_bind, port)
             launches.container(container)
             launches.release()
             meta = {"runId": run_id, "container": container, "port": port,
@@ -3830,6 +3943,8 @@ def _start(args, held: contextlib.ExitStack):
                **({"callbacks": callbacks} if callbacks else {})},
         f"{run_id}\n  container: {container[:12]}\n  api: {meta['apiUrl']}")
     if not args.detach:
+        if not recorded:
+            _cannot_follow(run_id)
         # fatal=False: if the container/API dies right at job completion
         # (on_complete=exit tears the server down immediately after emitting
         # the final event), a request racing that shutdown can see the
@@ -3971,7 +4086,8 @@ def _drop_launch_record(cdir: Path) -> None:
 
 # What a launch leaves in the config directory, one of them at least, whatever
 # the job does to its run directory.
-_RUN_RECORDS = (NAMESPACE_FILE, DOCKER_REAP_FILE, "job.yaml", LAUNCH_FILE)
+_RUN_RECORDS = (NAMESPACE_FILE, DOCKER_REAP_FILE, "job.yaml", LAUNCH_FILE,
+                ENDPOINT_FILE)
 
 
 def _drop_deleted_runs_records(run_id: str) -> None:
@@ -4037,7 +4153,7 @@ def _persisted_verdict(rdir: Path) -> str | None:
     permission), not UTF-8, not JSON, not an object, or no verdict in it. A
     file the CLI cannot read reports nothing; it never raises."""
     try:
-        return _final_verdict(json.loads((rdir / "status.json").read_bytes()
+        return _final_verdict(json.loads(read_in_run_dir(rdir, "status.json")
                                          .decode("utf-8")))
     except Exception:  # noqa: BLE001 -- any unreadable file is "no verdict"
         return None
@@ -4089,7 +4205,8 @@ def _has_later_state_event(run_id: str, ev_id) -> bool:
     if not isinstance(ev_id, int):
         return False
     try:
-        with open(run_root(run_id) / "events.jsonl") as f:
+        with io.TextIOWrapper(open_in_run_dir(run_root(run_id), _EVENTS_FILE),
+                              errors="replace") as f:
             for line in f:
                 try:
                     ev = json.loads(line)
@@ -4112,17 +4229,10 @@ def _engine_is_live(run_id: str) -> bool:
     not live. Deliberately does not go through api(): a failed probe here is
     an expected outcome, not a fatal CLI error, and must not print to stderr
     in the middle of a --json event stream."""
-    url = host_meta(run_id).get("apiUrl")
-    if not url:
-        return False
-    req = _engine_request(url + "/status")
-    token_file = control_creds_dir(run_id) / ".api-token"
-    if token_file.exists():
-        req.add_header("Authorization", f"Bearer {token_file.read_text().strip()}")
     try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with _open_engine(run_id, "/status", timeout=5) as resp:
             status = json.loads(resp.read() or b"{}")
-    except (urllib.error.URLError, TimeoutError, ConnectionError, OSError,
+    except (_NoEndpoint, urllib.error.URLError, TimeoutError, ConnectionError, OSError,
             json.JSONDecodeError):
         return False
     return isinstance(status, dict) and status.get("state") in LOADABLE_NONTERMINAL_STATES
@@ -4156,12 +4266,7 @@ def _terminal_event_ends_stream(run_id: str, ev: dict) -> bool:
 
 
 def _follow_events(args, run_id: str, fatal: bool = True):
-    meta = host_meta(run_id)
-    url = meta["apiUrl"] + "/events?since=0"
-    req = _engine_request(url)
-    token_file = control_creds_dir(run_id) / ".api-token"
-    if token_file.exists():
-        req.add_header("Authorization", f"Bearer {token_file.read_text().strip()}")
+    why = None
     connected = False
     post_connect_failures = 0
     # fatal=False callers (the --no-detach post-completion fall-through in
@@ -4187,7 +4292,7 @@ def _follow_events(args, run_id: str, fatal: bool = True):
     short_attempts = 12
     for attempt in range(30):
         try:
-            with urllib.request.urlopen(req, timeout=3600) as resp:
+            with _open_engine(run_id, "/events?since=0", timeout=3600) as resp:
                 connected = True
                 for line in resp:
                     line = line.decode().strip()
@@ -4206,6 +4311,9 @@ def _follow_events(args, run_id: str, fatal: bool = True):
                             and _terminal_event_ends_stream(run_id, ev)):
                         return
             return
+        except _NoEndpoint as e:
+            why = str(e)  # nothing to wait for
+            break
         except (urllib.error.URLError, TimeoutError, ConnectionError,
                 http.client.HTTPException):
             if connected:
@@ -4222,13 +4330,14 @@ def _follow_events(args, run_id: str, fatal: bool = True):
                 time.sleep(1 + attempt * 0.5)
             elif attempt + 1 < short_attempts:
                 time.sleep(0.3)
-            elif (meta.get("container") and run_container_name(run_id)
-                  and _container_liveness(meta["container"]) == CONTAINER_RUNNING):
+            elif (run_container_name(run_id)
+                  and (cid := _run_namespace(run_id).container_id)
+                  and _container_liveness(cid) == CONTAINER_RUNNING):
                 time.sleep(1 + (attempt + 1 - short_attempts) * 0.5)
             else:
                 break
     if fatal:
-        die(4, "could not connect to event stream")
+        die(4, "could not connect to event stream" + (f": {why}" if why else ""))
 
 
 def _read_job_yaml(path: Path) -> dict:
@@ -4275,7 +4384,7 @@ def _effective_budget_base(job: dict, rdir: Path) -> int:
     "status.json always wins".
     """
     job_budget = int(job.get("iterations", 25))
-    status = _read_json(rdir / "status.json", {}) or {}
+    status = read_run_json(rdir, "status.json", {}) or {}
     status_budget = status.get("iterationsBudget")
     if isinstance(status_budget, int) and status_budget > job_budget:
         return status_budget
@@ -4625,7 +4734,7 @@ def _report_dead_container_before_bind(container: str, rdir: Path) -> None:
     alone keeps this silent for the ordinary case -- no new liveness
     lookup is needed to distinguish the two.
     """
-    if (rdir / "status.json").exists():
+    if run_dir_kind(rdir, "status.json") == RUN_DIR_FILE:
         return
     if _container_liveness(container) != CONTAINER_EXITED:
         return
@@ -5013,8 +5122,10 @@ def cmd_resume(args):
     had_config = cdir.is_dir()
     with _take_launch_lock(run_id) as launch_lock, _launches(run_id) as launches:
         plan = _check_resume(args, launches, launch_lock.held, had_config)
-        container = _resume_container(args, launches, plan)
+        container, recorded = _resume_container(args, launches, plan)
     if not args.detach:
+        if not recorded:
+            _cannot_follow(run_id)
         _follow_to_the_end(args, run_id)
         sys.exit(_no_detach_exit_code(run_id, rdir, container))
 
@@ -5234,9 +5345,9 @@ def _check_resume(args, launches, locked: bool, had_config: bool) -> ResumePlan:
         docker_reap=docker_reap, proxied=proxied)
 
 
-def _resume_container(args, launches, plan: ResumePlan) -> str:
+def _resume_container(args, launches, plan: ResumePlan) -> tuple[str, bool]:
     """H.2's steps 2 to 4 of a resume that step 1 let through, to its output:
-    the new container's id."""
+    the new container's id, and whether its endpoint record was written."""
     run_id = args.run_id
     rdir = run_root(run_id)
     cdir = config_root(run_id)
@@ -5276,9 +5387,16 @@ def _resume_container(args, launches, plan: ResumePlan) -> str:
     # OTHER top-up passed alongside is still applied (the next resume then
     # needs only the named one).
     refusal = _exhausted_resume_refusal(
-        run_id, _read_json(rdir / "status.json", {}) or {}, args)
+        run_id, read_run_json(rdir, "status.json", {}) or {}, args)
     if refusal:
         die(2, f"resume refused -- {refusal}")
+    # PRD A.1: the old endpoint record goes before the old container does, and
+    # before the next `docker run`: it must not outlive what it names.
+    try:
+        (cdir / ENDPOINT_FILE).unlink(missing_ok=True)
+    except OSError as exc:
+        die(2, f"ralphctl resume: the old endpoint record cannot be removed: {exc} "
+               "-- no container was started")
     record_adopted_container(run_id, job_container)
     if job_container.id is not None:
         # exited/stopped container occupying the name -- `docker run --name`
@@ -5447,11 +5565,13 @@ def _resume_container(args, launches, plan: ResumePlan) -> str:
     if res.returncode != 0:
         launches.take_back()
         die(1, f"docker run failed: {res.stderr.strip()}")
+    _end_operator_stop(run_id)
     # H.2 step 4: the callbacks' container and release before the id goes into
     # `namespace.json`; then the prefix before `docker_reap`, as at `start`.
     launches.container(res.stdout.strip())
     launches.release()
     write_run_namespace(cdir, prefix, cid)
+    recorded = _record_endpoint(cdir, run_id, cid, args.api_bind, port)
     write_docker_reap(cdir, docker_reap, "resume")
     # Only an explicit flag re-records (and only once the container is up,
     # so a failed resume never flips it); a bare resume leaves the record --
@@ -5479,7 +5599,7 @@ def _resume_container(args, launches, plan: ResumePlan) -> str:
     _say_callbacks_down(launches.ensure_process())
     out(args, meta,
         f"{run_id} resumed\n  container: {container[:12]}\n  api: {meta['apiUrl']}")
-    return container
+    return container, recorded
 
 
 # ---------------------------------------------------------------- observation
@@ -5607,7 +5727,7 @@ def cmd_runs(args):
     runs_dir = registry() / "runs"
     if runs_dir.is_dir():
         for d in sorted(runs_dir.iterdir()):
-            status = _read_json(d / "status.json", {})
+            status = read_run_json(d, "status.json", {})
             if args.state and status.get("state") != args.state:
                 continue
             used = status.get("iterationsUsed", 0)
@@ -6215,7 +6335,7 @@ def _startup_status(run_id: str) -> dict:
     liveness = container_state(run_id)
     status: dict = {"runId": run_id, "startupContainer": liveness,
                     "state": "unknown"}
-    recorded = _read_json(rdir / STARTUP_FAILURE_FILE)
+    recorded = read_run_json(rdir, STARTUP_FAILURE_FILE)
     if not isinstance(recorded, dict):
         recorded = None
     if liveness == CONTAINER_RUNNING:
@@ -6473,6 +6593,30 @@ def _status_callbacks_line(said: dict) -> str:
     return "; ".join([line, *map(_failing_text, said["failing"])])
 
 
+def _format_operator_wait_lines(record) -> list[str]:
+    """v0.45 D.3: a `waiting:` line for each wait that `status.json`'s
+    `operatorNeeded` holds as going on now."""
+    if not isinstance(record, dict):
+        return []
+    waits, idle = record.get("waits"), record.get("idle")
+    going = [(w.get("taskId"), w.get("reason"), w.get("since"))
+             for w in (waits if isinstance(waits, list) else [])
+             if isinstance(w, dict) and w.get("waiting") is True]
+    if isinstance(idle, dict) and idle.get("taskId"):
+        going.append((idle["taskId"], "long_wait", idle.get("since")))
+    lines = []
+    for task_id, reason, since in going:
+        try:
+            # `long_wait`'s start can carry a fraction of a second
+            since = datetime.fromisoformat(since).astimezone(UTC).strftime(
+                "%Y-%m-%dT%H:%M:%SZ")
+        except (TypeError, ValueError):
+            pass
+        lines.append(f"waiting:   task {task_id} ({reason}) since "
+                     f"{format_local_time(since)}")
+    return lines
+
+
 def cmd_status(args):
     _say_prefix_problem(args.run_id)
     live = True
@@ -6634,7 +6778,9 @@ def cmd_status(args):
     # run that never needed recovery.
     status["autoResume"] = (
         _read_auto_resume_state(args.run_id)
-        if _auto_resume_state_path(args.run_id).is_file() else None)
+        if run_dir_kind(run_root(args.run_id),
+                        _auto_resume_state_path(args.run_id).name) == RUN_DIR_FILE
+        else None)
 
     # Task 022 (#8): an unreachable run whose recorded state is non-terminal
     # is almost certainly a zombie -- container died/removed outside
@@ -6940,6 +7086,12 @@ def cmd_status(args):
     # ordinary rejection.
     lines.extend(_format_gate_rejection_ending_lines(
         status.get("gateRejectionEnding")))
+    # v0.45 D.3: a run that has ended or whose container is gone waits for
+    # nobody, whatever its record still says.
+    if status.get("state") in ("running", PAUSED_STATE) and (
+            container_gone is None or container_gone["liveness"]
+            not in (CONTAINER_ABSENT, CONTAINER_EXITED)):
+        lines.extend(_format_operator_wait_lines(status.get("operatorNeeded")))
     lines.append(f"tasks:     {_summarize_tasks(status.get('tasks') or {})}")
     # Task 014 (#156, requirement A.4): the per-task progress budget task
     # 013 persists on status.json -- named here so a corroborated
@@ -7035,7 +7187,7 @@ def _progress_budget_doc(run_id: str) -> dict | None:
     except SystemExit as e:
         if e.code != 4:
             return None
-    status = _read_json(run_root(run_id) / "status.json") or {}
+    status = read_run_json(run_root(run_id), "status.json") or {}
     return status.get("progressBudget")
 
 
@@ -7073,6 +7225,8 @@ def _tasks_doc(run_id: str) -> tuple[bool, dict]:
         if e.code != 4:
             sys.stderr.write(err.getvalue())
             raise
+        if isinstance(e, _NoEndpointExit):
+            sys.stderr.write(err.getvalue())
     res = read_tasks_doc(run_root(run_id), persist=False)
     # Task 025 (#33): `TasksRead.payload`, the same shaping `GET /tasks` serves
     # -- so the on-disk answer carries the derived `taskFailureKinds` too and
@@ -7131,14 +7285,6 @@ def _archived_approach_dir(run_id: str, approach: int) -> Path:
     return archived_approach_dir(run_root(run_id), approach)
 
 
-def _archived_approach_numbers(run_id: str) -> list[int]:
-    """Every archived approach for a run, sorted numerically -- delegates to
-    `engine.state.archived_approach_numbers` (moved there by task 020, #24)
-    so the CLI and the hub skip the same not-a-plain-integer directory names
-    the same way, through the same resolver."""
-    return archived_approach_numbers(run_root(run_id))
-
-
 def _print_task_lines(tasks: list, blocked_by: dict | None = None,
                       progress_budget: dict | None = None) -> None:
     """Task 021 (#60 pillar 3): `blocked_by` is the harness-derived
@@ -7176,11 +7322,11 @@ def _cmd_tasks_approach(args, approach: int) -> None:
     live plan, which may be several approaches further on by the time this
     is read."""
     _require_run(args.run_id)
-    adir = _archived_approach_dir(args.run_id, approach)
-    if not (adir / "tasks.json").exists():
+    res = read_archived_tasks(run_root(args.run_id), approach)
+    if res is None:
+        adir = _archived_approach_dir(args.run_id, approach)
         die(1, f"approach {approach} was never archived for run "
                f"{args.run_id} (no {adir / 'tasks.json'})")
-    res = read_tasks_doc(adir, persist=False)
     payload = {**res.payload, "approach": approach}
     if args.json:
         print(json.dumps(payload, indent=2))
@@ -7197,17 +7343,9 @@ def _cmd_tasks_all(args) -> None:
     """`ralphctl tasks <run> --all` (task 019, #24): every archived approach
     with its OWN completed/total counts, each taken from that approach's own
     archived `tasks.json` -- never the live plan's counts repeated under a
-    different label."""
+    different label. The rows are the hub's (`archived_approaches_list`)."""
     _require_run(args.run_id)
-    numbers = _archived_approach_numbers(args.run_id)
-    rows = []
-    for n in numbers:
-        res = read_tasks_doc(_archived_approach_dir(args.run_id, n),
-                              persist=False)
-        counts = res.counts
-        rows.append({"approach": n, "counts": counts,
-                     "summary": format_task_counts(counts),
-                     **res.contract})
+    rows = archived_approaches_list(run_root(args.run_id))["approaches"]
     if args.json:
         print(json.dumps({"approaches": rows}, indent=2))
         return
@@ -7312,13 +7450,15 @@ def _logs_text(args, path: str, tail: int) -> tuple[bool, str]:
         if e.code != 4:
             sys.stderr.write(err.getvalue())
             raise
+        if isinstance(e, _NoEndpointExit):
+            sys.stderr.write(err.getvalue())
         return False, _snapshot_raw_text(args.run_id, args.iteration, tail)
 
 
 def _run_is_over(run_id: str) -> bool:
     """Whether the run's `status.json` has a terminal state."""
     try:
-        status = _read_json(run_root(run_id) / "status.json", {})
+        status = read_run_json(run_root(run_id), "status.json", {})
     except (OSError, ValueError):
         return False
     return isinstance(status, dict) and status.get("state") in TERMINAL_STATES
@@ -7336,19 +7476,16 @@ def _api_reachable(run_id: str, timeout: int = 5) -> bool:
     so the real follow should run and report that error itself.
 
     The snapshot ends the command with exit 0, so it is chosen only when
-    nothing listens (no address recorded, connection refused) or the run is
-    over: the slow engine of a run that goes on is followed.
+    nothing listens (connection refused), there is no endpoint to ask (which
+    is said on stderr) or the run is over: the slow engine of a run that goes
+    on is followed.
     """
-    meta = host_meta(run_id)
-    if not meta.get("apiUrl"):
-        return False
-    req = _engine_request(meta["apiUrl"] + "/status")
-    token_file = control_creds_dir(run_id) / ".api-token"
-    if token_file.exists():
-        req.add_header("Authorization", f"Bearer {token_file.read_text().strip()}")
     try:
-        with urllib.request.urlopen(req, timeout=timeout):
+        with _open_engine(run_id, "/status", timeout=timeout):
             return True
+    except _NoEndpoint as e:
+        print(f"ralphctl: {e}", file=sys.stderr)
+        return False
     except urllib.error.HTTPError:
         return True
     except (OSError, http.client.HTTPException) as e:
@@ -7564,7 +7701,7 @@ def _cost_spend_caps(job_path: Path, root: Path) -> list[dict]:
     caps or no job.yaml."""
     if not job_path.is_file():
         return []
-    status = _read_json(root / "status.json")
+    status = read_run_json(root, "status.json")
     return spend_caps_mod.run_entries(JobConfig.load(job_path), status, cost=True,
                                       run_root=root)
 
@@ -7755,17 +7892,22 @@ def _die_if_cut(run_id: str) -> None:
         die(4, "output is incomplete: the connection to the run's API ended")
 
 
-def _read_backlog(run_id: str, resp) -> bytes:
-    """`resp.read()` for the backlog of a follow, under the follow's rule for
-    a response that is not whole."""
+def _read_backlog(run_id: str, resp) -> tuple[list[bytes], bool]:
+    """The lines of the backlog of a follow, and whether all of it arrived.
+
+    A response that is not whole exits 4 while the run is not over. Of one for
+    a run that is over, every complete line is returned and an unfinished last
+    one is not. Not `resp.read()`, which keeps no line of a chunk that never
+    ends.
+    """
+    lines: list[bytes] = []
     try:
-        data = resp.read()
-    except (OSError, http.client.HTTPException):
+        for line in _follow_lines(resp):
+            lines.append(line)
+    except _StreamCut:
         _die_if_cut(run_id)
-        raise
-    if not _body_is_whole(resp):
-        _die_if_cut(run_id)
-    return data
+        return lines, False
+    return lines, True
 
 
 def _follow_lines(resp):
@@ -7826,19 +7968,12 @@ def _stream_logs(args, path: str, tty: bool, state: dict | None = None,
     touch stdin. Ctrl+C (KeyboardInterrupt) is deliberately NOT caught
     here -- it propagates to `cmd_logs`, which turns it into a clean,
     traceback-free exit at the documented `_SIGINT_EXIT_CODE`."""
-    meta = host_meta(args.run_id)
-    if not meta.get("apiUrl"):
-        die(4, f"no API endpoint recorded for run {args.run_id}")
-    req = _engine_request(meta["apiUrl"] + path)
-    token_file = control_creds_dir(args.run_id) / ".api-token"
-    if token_file.exists():
-        req.add_header("Authorization", f"Bearer {token_file.read_text().strip()}")
     if state is None:
         state = _new_render_state()
     skipped = 0
     watcher: _QuitWatcher | None = None
     try:
-        with urllib.request.urlopen(req, timeout=3600) as resp:
+        with _open_engine(args.run_id, path, timeout=3600) as resp:
             if sys.stdin.isatty():
                 watcher = _QuitWatcher(resp)
                 watcher.start()
@@ -7858,6 +7993,8 @@ def _stream_logs(args, path: str, tty: bool, state: dict | None = None,
             finally:
                 if watcher is not None:
                     watcher.stop()
+    except _NoEndpoint as e:
+        die(4, str(e))
     except _StreamCut:
         if watcher is not None and watcher.quit:
             return  # our own close, see below
@@ -7888,6 +8025,7 @@ def _stream_logs_pretty_tailed(args, base_path: str, tty: bool, tail: int | None
     SAME render state and continue live from a fresh follow=true
     connection, skipping the raw lines already consumed by the backlog
     fetch so nothing is double-rendered or dropped (see `_stream_logs`).
+    A backlog that was cut, of a run that is over, is shown and not followed.
 
     The follow connection is opened with an explicit huge `tail=` value
     (`_FULL_BACKLOG_TAIL`) rather than no `tail` param at all: `GET /logs`
@@ -7898,9 +8036,9 @@ def _stream_logs_pretty_tailed(args, base_path: str, tty: bool, tail: int | None
     `skip_lines` accounting above would eat genuinely-new content. A tail
     value far larger than any real transcript forces both endpoints to
     replay their full current backlog uniformly before continuing live."""
-    full_text = api(args.run_id, "GET", base_path, raw=True, timeout=30,
-                    read=functools.partial(_read_backlog, args.run_id))
-    already_raw_lines = len(full_text.splitlines()) if full_text else 0
+    lines, whole = api(args.run_id, "GET", base_path, binary=True, timeout=30,
+                       read=functools.partial(_read_backlog, args.run_id))
+    full_text = b"".join(line + b"\n" for line in lines).decode()
     state = _new_render_state()
     backlog = _render_to_lines(full_text, tty, state)
     if tail:
@@ -7916,8 +8054,10 @@ def _stream_logs_pretty_tailed(args, base_path: str, tty: bool, tail: int | None
     # live stream resumes.
     _render_pending_tool_invocations(state, tty)
     sys.stdout.flush()
+    if not whole:
+        return  # the run is over, and its engine may be gone: nothing to follow
     _stream_logs(args, f"{base_path}?follow=true&tail={_FULL_BACKLOG_TAIL}", tty,
-                 state=state, skip_lines=already_raw_lines)
+                 state=state, skip_lines=len(lines))
 
 
 def cmd_watch(args):
@@ -8133,9 +8273,13 @@ def cmd_skills(args):
     elif args.action == "get":
         body = api(args.run_id, "GET", f"/config/skills/{args.name}", binary=True)
         dest = Path(args.dest)
-        dest.mkdir(parents=True, exist_ok=True)
-        with tarfile.open(fileobj=io.BytesIO(body), mode="r:*") as tf:
-            tf.extractall(dest)
+        try:
+            with tarfile.open(fileobj=io.BytesIO(body), mode="r:*") as tf:
+                check_skill_members(tf, dest)
+                dest.mkdir(parents=True, exist_ok=True)
+                tf.extractall(dest, filter="data")
+        except (InvalidSkillTar, tarfile.TarError) as exc:
+            die(1, f"skills get: the archive of skill {args.name!r} is refused: {exc}")
         out(args, {"name": args.name, "dest": str(dest)},
             f"skill '{args.name}' written to {dest}")
     elif args.action == "add":
@@ -8653,6 +8797,21 @@ def _steer_preview(body: object, width: int = _STEER_PREVIEW_WIDTH) -> str:
     return text[:width - 1] + "\u2026"
 
 
+def _steering_answer(run_id: str):
+    """`GET /steering` of the run's engine for `steer --list`, or None when
+    there is no answer to show. A run without an endpoint says so."""
+    err = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(err):
+            return api(run_id, "GET", "/steering", timeout=5)
+    except SystemExit as e:
+        if isinstance(e, _NoEndpointExit):
+            sys.stderr.write(err.getvalue())
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def cmd_steer_list(args) -> None:
     """`ralphctl steer <run> --list` (task 018, #17): what has been steered.
 
@@ -8674,7 +8833,9 @@ def cmd_steer_list(args) -> None:
     """
     _require_run(args.run_id)
     # F.5 compares the run id in `status` and the hub's reads only.
-    live, entries = ui_server.steering_list(registry(), args.run_id, check_run=False)
+    live, entries = ui_server.steering_list(
+        registry(), args.run_id, check_run=False,
+        ask=functools.partial(_steering_answer, args.run_id))
     if not live:
         print(_STEER_SNAPSHOT_NOTICE, file=sys.stderr)
     if args.json:
@@ -8920,36 +9081,42 @@ def _amend_authoritative_task(run_id: str, task_id: str) -> tuple[str, dict | No
     with EACCES (the file behind that 0700 directory) lands there too: it is
     called directly because `Path.exists()` swallows that error on 3.14.
     Only when no record mount exists is the record looked for where the
-    engine then keeps it (`privsep.protected_tasks_dir`'s degrade).
+    engine then keeps it (`privsep.protected_tasks_dir`'s degrade), in the
+    run dir: there no link is followed, and one counts as `"unreadable"`.
     """
     if task_record_dir(run_id).is_dir():
         # The mount exists, so the engine keeps the record there and nowhere
         # else (`privsep.protected_tasks_dir`).
-        candidates = [task_record_dir(run_id) / "tasks.json"]
+        record = task_record_dir(run_id) / "tasks.json"
+        candidates = [(functools.partial(os.stat, record), record.read_text)]
     else:
+        root = run_root(run_id)
+        legacy = privsep.legacy_protected_tasks_dir(root).relative_to(root)
         candidates = [
-            # No record mount (a run started before #202's mount, or the
-            # unprivileged degrade): the engine keeps it in the run dir.
-            privsep.legacy_protected_tasks_dir(run_root(run_id))
-            / privsep.TASK_RECORD_FILENAME,
-            # No protected record at all: the pre-#60 layout, whose run-dir
-            # `tasks.json` is itself the record.
-            run_root(run_id) / "tasks.json",
+            (functools.partial(stat_in_run_dir, root, name),
+             functools.partial(read_run_text, root, name))
+            for name in (
+                # No record mount (a run started before #202's mount, or the
+                # unprivileged degrade): the engine keeps it in the run dir.
+                (legacy / privsep.TASK_RECORD_FILENAME).as_posix(),
+                # No protected record at all: the pre-#60 layout, whose
+                # run-dir `tasks.json` is itself the record.
+                "tasks.json")
         ]
-    rec = None
-    for c in candidates:
+    read = None
+    for stat, reader in candidates:
         try:
-            os.stat(c)
+            stat()
         except (FileNotFoundError, NotADirectoryError):
             continue
-        except OSError:   # EACCES: present behind a root-owned 0700 dir
+        except OSError:   # EACCES (a root-owned 0700 dir), or a link
             return "unreadable", None
-        rec = c
+        read = reader
         break
-    if rec is None:
+    if read is None:
         return "absent", None
     try:
-        doc = json.loads(rec.read_text())
+        doc = json.loads(read())
     except (OSError, ValueError):
         return "unreadable", None
     rows = doc.get("tasks") if isinstance(doc, dict) else None
@@ -9034,7 +9201,7 @@ def _amend_status_door_check(args, reason: str) -> None:
             cfg_path = config_root(args.run_id) / "job.yaml"
             vigilant = (JobConfig.load(cfg_path).vigilant
                         if cfg_path.is_file() else False)
-            status = _read_json(run_root(args.run_id) / "status.json", {}) or {}
+            status = read_run_json(run_root(args.run_id), "status.json", {}) or {}
             refusal = task_status_change_refusal(
                 current, args.status, vigilant, source="operator",
                 justification=reason,
@@ -9144,7 +9311,7 @@ def _amend_resolve_approach(args) -> int | None:
     """
     if args.approach is not None:
         return args.approach
-    status = _read_json(run_root(args.run_id) / "status.json", {}) or {}
+    status = read_run_json(run_root(args.run_id), "status.json", {}) or {}
     value = status.get("approach")
     return value if isinstance(value, int) else None
 
@@ -9480,7 +9647,7 @@ def cmd_unpause(args):
     exhausted run's engine is no longer running to answer."""
     _require_run(args.run_id)
     refusal = unpause_refusal(
-        args.run_id, _read_json(run_root(args.run_id) / "status.json", {}) or {})
+        args.run_id, read_run_json(run_root(args.run_id), "status.json", {}) or {})
     if refusal:
         die(5, f"unpause refused -- {refusal}")
     out(args, api(args.run_id, "POST", "/resume"), "unpaused")
@@ -9660,33 +9827,92 @@ def cmd_budget(args):
 
 
 def cmd_abort(args):
-    result = api(args.run_id, "POST", "/abort", {"reason": args.reason or ""})
+    reason = args.reason or ""
+
     # Task 029 (#8): the engine records the same marker itself (loop.abort);
     # doing it host-side too covers the case where the container dies before
     # it gets that far. Either way `doctor --fix` must never auto-resume a
-    # run the operator deliberately terminated.
-    _record_operator_termination(args.run_id, "abort", args.reason or "")
+    # run the operator deliberately terminated. The record names the container
+    # that was asked: the endpoint record can change while the command runs.
+    def accepted(endpoint: Endpoint) -> None:
+        _record_operator_stop(args.run_id, "abort", reason, endpoint.container)
+
+    result = api(args.run_id, "POST", "/abort", {"reason": reason}, accepted=accepted)
     out(args, result, "aborting")
 
 
-def _record_operator_termination(run_id: str, action: str, reason: str) -> None:
-    """Host-side writer for the operator-termination marker (task 029, #8).
-    Thin wrapper over engine/state.py's single implementation so the CLI and
-    the engine can never disagree about the file's name or shape."""
-    record_operator_termination(run_root(run_id), action, reason=reason,
-                               source="cli")
+def _record_operator_stop(run_id: str, action: str, reason: str,
+                          container: str | None) -> None:
+    """Record what the operator did to `container` (PRD C): first the host's
+    record in the control directory, then the operator-termination marker in
+    the run directory. Either write that fails is told and stops neither the
+    other one nor the command."""
+    cdir = control_creds_dir(run_id)
+    try:
+        write_operator_stop(cdir, run_id, container, action, reason)
+    except OSError as exc:
+        _warn_of_unrecorded_stop(cdir / OPERATOR_STOP_FILE, exc)
+    try:
+        record_operator_termination(run_root(run_id), action, reason=reason,
+                                    source="cli")
+    except OSError as exc:
+        _warn_of_unrecorded_stop(run_root(run_id) / OPERATOR_TERMINATION_FILE, exc)
+
+
+def _warn_of_unrecorded_stop(path: Path, exc: OSError) -> None:
+    print(f"ralphctl: warning: the stop is not recorded in {path}: "
+          f"{exc.strerror or exc}", file=sys.stderr)
+
+
+def _drop_operator_stop(run_id: str) -> None:
+    """Remove the host's record of an operator's stop, of a run that is gone."""
+    path = control_creds_dir(run_id) / OPERATOR_STOP_FILE
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as exc:
+        print(f"ralphctl: warning: {path} could not be removed: "
+              f"{exc.strerror or exc}", file=sys.stderr)
+
+
+def _end_operator_stop(run_id: str) -> None:
+    """A new container of the run is up, so the stop before it is over (PRD C):
+    remove the host's record and the operator-termination marker. One that
+    cannot be removed is told, and keeps its veto on automatic resume."""
+    cdir = control_creds_dir(run_id)
+    path = cdir / OPERATOR_STOP_FILE
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as exc:
+        _warn_of_kept_stop(path, exc, read_operator_stop(cdir, run_id) is not None)
+    try:
+        remove_in_run_dir(run_root(run_id), OPERATOR_TERMINATION_FILE)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        try:
+            vetoes = is_operator_termination(read_operator_termination(run_root(run_id)))
+        except OSError:  # nor can automatic resume read it, so it resumes nothing
+            vetoes = True
+        _warn_of_kept_stop(run_root(run_id) / OPERATOR_TERMINATION_FILE, exc, vetoes)
+
+
+def _warn_of_kept_stop(path: Path, exc: OSError, vetoes: bool) -> None:
+    then = (": automatic resume stays off for this run while the file is there"
+            if vetoes else "")
+    print(f"ralphctl: warning: {path} could not be removed: "
+          f"{exc.strerror or exc}{then}", file=sys.stderr)
 
 
 def _teardown_container(run_id: str, reason: str, job: JobContainer, *,
                         stop_on_failed_removal: bool = False
                         ) -> tuple[str | None, list[siblings_mod.Candidate]]:
     """Take a run's containers down: ask the engine to shut down, remove the
-    job container, reap the run's siblings, record the operator termination.
+    job container, reap the run's siblings, record the operator's stop.
 
     The ONE implementation of that sequence (task 029, #19): `stop` and
     `rm --force` must not be able to drift apart on the order of the steps,
     on the sibling reaping, or on the label discipline `_reap_siblings()`
-    documents. The marker is written last, after the container is gone, so
+    documents. The stop is recorded last, after the container is gone, so
     nothing races the engine's own writes -- `stop` is the sharpest case:
     `--force` removes the container while status.json may still say
     `running`, which is exactly the shape of a crashed run, and without the
@@ -9697,10 +9923,12 @@ def _teardown_container(run_id: str, reason: str, job: JobContainer, *,
     always ignored the first; the removal sequence keeps the run's state then, and passes
     `stop_on_failed_removal` so that a job container docker would not remove
     ends the sequence before the reap (E.2, F.3). A `ReapRefused` goes to the
-    caller, after the marker: the job container is gone by then.
+    caller, after the record: the job container is gone by then.
     """
     try:
-        api(run_id, "POST", "/shutdown")
+        # a run without an endpoint is not asked, and nothing is said: its
+        # container goes all the same
+        api(run_id, "POST", "/shutdown", say_no_endpoint=False)
     except SystemExit:
         pass
     time.sleep(1)
@@ -9717,12 +9945,12 @@ def _teardown_container(run_id: str, reason: str, job: JobContainer, *,
     try:
         left, kept = _reap_siblings(run_id, job.prefix)
     finally:
-        _record_operator_termination(run_id, "stop", reason)
+        _record_operator_stop(run_id, "stop", reason, job.id)
     return problem or left, kept
 
 
 def cmd_stop(args):
-    status = _read_json(run_root(args.run_id) / "status.json", {})
+    status = read_run_json(run_root(args.run_id), "status.json", {})
     state = status.get("state")
     # Task 008 (v0.24 requirement B.1, #169): an `exhausted` run is HELD, not
     # working -- its job deadline (or iteration budget) expired, the
@@ -9752,7 +9980,8 @@ def cmd_stop(args):
     if (state not in TERMINAL_STATES
             and state not in (EXHAUSTED_STATE, LEGACY_TIMED_OUT_STATE)):
         try:
-            api(args.run_id, "POST", "/abort", {"reason": "stop --force"})
+            api(args.run_id, "POST", "/abort", {"reason": "stop --force"},
+                say_no_endpoint=False)
             time.sleep(2)
         except SystemExit:
             pass
@@ -9801,8 +10030,8 @@ class RunRemovalRefused(RunRemovalError):
     `job` that is not this run's."""
 
 
-def remove_run_state(run_id: str, *, job: JobContainer, reason: str
-                     ) -> list[dict]:
+def remove_run_state(run_id: str, *, job: JobContainer, reason: str,
+                     forced: bool = True) -> list[dict]:
     """Take a run's containers and both of its directories away.
 
     The ONE removal sequence (task 030, #19), shared by `ralphctl rm` and the
@@ -9819,7 +10048,8 @@ def remove_run_state(run_id: str, *, job: JobContainer, reason: str
     gate in here would force one policy on both.
 
     F.3's order: the teardown or the reap, the proxy's socket directory (A.3),
-    the run and config directories, the run callbacks last. A teardown or reap that fails part way (a job
+    the run and config directories and the host's record of an operator's stop,
+    the run callbacks last. A teardown or reap that fails part way (a job
     container or a sibling docker would not remove, a listing it refused), or a
     socket directory that cannot be removed,
     raises `RunRemovalError` before the run's directories are touched: what was removed
@@ -9833,6 +10063,10 @@ def remove_run_state(run_id: str, *, job: JobContainer, reason: str
 
     Returns `{id, name}` of each container the reap left because of its
     `<prefix>.reap=no`, for the caller to name.
+
+    `forced` says that the removal stops the run (`rm --force`, the hub's
+    delete): without a job container that is recorded here, as the teardown
+    records it with one.
     """
     record_adopted_container(run_id, job)
     try:
@@ -9844,7 +10078,11 @@ def remove_run_state(run_id: str, *, job: JobContainer, reason: str
                                                 stop_on_failed_removal=True)
         else:
             # No container record: nothing to stop, but siblings can outlive it.
-            problem, kept = _reap_siblings(run_id, job.prefix)
+            try:
+                problem, kept = _reap_siblings(run_id, job.prefix)
+            finally:
+                if forced:
+                    _record_operator_stop(run_id, "stop", reason, None)
     except ReapRefused as exc:
         raise RunRemovalRefused(f"{exc} — {run_id} was not deleted") from exc
     if problem:
@@ -9855,6 +10093,7 @@ def remove_run_state(run_id: str, *, job: JobContainer, reason: str
                               "that directory by hand and try again")
     shutil.rmtree(run_root(run_id), ignore_errors=True)
     shutil.rmtree(config_root(run_id), ignore_errors=True)
+    _drop_operator_stop(run_id)
     _forget_callbacks(run_id)
     return [{"id": c.id, "name": c.name} for c in kept]
 
@@ -9920,7 +10159,7 @@ def _status_json_kind(rdir: Path) -> tuple[str, dict | None]:
     a missing file is what a run that died before the engine wrote anything
     leaves, a corrupt one is a record nobody may guess about."""
     try:
-        raw = (rdir / "status.json").read_bytes()
+        raw = read_in_run_dir(rdir, "status.json")
     except FileNotFoundError:
         return "missing", None
     except OSError:
@@ -10009,7 +10248,7 @@ def cmd_rm(args):
         die(5, refusal)
     try:
         kept = remove_run_state(
-            run_id, job=job,
+            run_id, job=job, forced=args.force,
             reason="stopped by operator (`ralphctl rm --force`)")
     except RunRemovalError as exc:
         die(5, str(exc))
@@ -10022,6 +10261,20 @@ def cmd_rm(args):
                **({"keptContainers": kept} if kept else {})}, text)
 
 
+_EVENTS_FILE = "events.jsonl"
+
+
+def _refuse_event_log(rdir: Path, why: str) -> None:
+    die(2, f"{rdir / _EVENTS_FILE} {why}, so the repair cannot be recorded there")
+
+
+def _require_event_log(rdir: Path) -> None:
+    """PRD B.2: `repair` ends here, before it changes anything, when its audit
+    entry would have no regular or new file to go to."""
+    if run_dir_kind(rdir, _EVENTS_FILE) not in (None, RUN_DIR_FILE):
+        _refuse_event_log(rdir, "is not a regular file")
+
+
 def _append_run_event(rdir: Path, type_: str, **data) -> dict:
     """CLI-side sibling of RunDir.emit() (src/ralphd/engine/state.py) for
     tooling that must append to a run's events.jsonl without a live engine
@@ -10029,19 +10282,23 @@ def _append_run_event(rdir: Path, type_: str, **data) -> dict:
     E) being the first user. Deliberately never passed a secret value by
     any caller (repair only ever records file/field/key *names*, task ids,
     and issue descriptions -- never credential contents), so unlike
-    RunDir.emit() this does not need scrub_text().
+    RunDir.emit() this does not need scrub_text(). The file is opened through
+    no link and only a regular or new one is appended to (B.2).
     """
-    events_path = rdir / "events.jsonl"
-    last = 0
-    if events_path.is_file():
-        for line in events_path.read_text().splitlines():
+    try:
+        opened = open_in_run_dir(rdir, _EVENTS_FILE, append=True)
+    except OSError as exc:
+        _refuse_event_log(rdir, f"cannot be appended to ({exc.strerror})")
+    with opened:
+        opened.seek(0)
+        last = 0
+        for line in opened.read().decode(errors="replace").splitlines():
             try:
                 last = max(last, json.loads(line).get("id", 0))
             except json.JSONDecodeError:
                 continue
-    event = {"id": last + 1, "ts": utcnow(), "type": type_, **data}
-    with open(events_path, "a") as f:
-        f.write(json.dumps(event) + "\n")
+        event = {"id": last + 1, "ts": utcnow(), "type": type_, **data}
+        opened.write((json.dumps(event) + "\n").encode())
     return event
 
 
@@ -10069,18 +10326,28 @@ _STATUS_STATES = ("starting", "running", "paused", "finishing", "exhausted", "aw
 _NONTERMINAL_STATUS_STATES = LOADABLE_NONTERMINAL_STATES
 
 
+def _diagnosed_json(rdir: Path, name: str) -> tuple[object, str | None]:
+    """The JSON document in the run's file `name` for `repair`, as `(doc, None)`,
+    or `(None, issue)` when it is absent, unreadable or malformed. A link and
+    anything else that is not a regular file is unreadable, not absent."""
+    try:
+        return json.loads(read_run_text(rdir, name)), None
+    except FileNotFoundError:
+        return None, f"{name}: missing"
+    except OSError as exc:
+        return None, f"{name}: unreadable ({exc.strerror})"
+    except ValueError as exc:
+        return None, f"{name}: malformed JSON ({exc})"
+
+
 def _diagnose_status_json(rdir: Path) -> list[str]:
     """Schema issues in status.json (docs/architecture.md 'State model'):
     must parse as a JSON object, carry a recognized 'state', and a
     schemaVersion this build actually knows (mirrors the engine's own
     refusal / doctor's registry_schema check, task 027/020)."""
-    p = rdir / "status.json"
-    if not p.is_file():
-        return ["status.json: missing"]
-    try:
-        doc = json.loads(p.read_text())
-    except json.JSONDecodeError as e:
-        return [f"status.json: malformed JSON ({e})"]
+    doc, issue = _diagnosed_json(rdir, "status.json")
+    if issue:
+        return [issue]
     if not isinstance(doc, dict):
         return ["status.json: expected a JSON object"]
     issues = []
@@ -10102,13 +10369,9 @@ def _diagnose_tasks_json(rdir: Path) -> list[str]:
     """Schema issues in tasks.json (docs/architecture.md 'tasks.json schema
     (v1)'). Absent entirely is normal for a run that hasn't finished
     planning yet -- not an error."""
-    p = rdir / "tasks.json"
-    if not p.is_file():
-        return []
-    try:
-        doc = json.loads(p.read_text())
-    except json.JSONDecodeError as e:
-        return [f"tasks.json: malformed JSON ({e})"]
+    doc, issue = _diagnosed_json(rdir, "tasks.json")
+    if issue:
+        return [] if issue == "tasks.json: missing" else [issue]
     if not isinstance(doc, dict):
         return ["tasks.json: expected a JSON object"]
     tasks = doc.get("tasks")
@@ -10158,13 +10421,9 @@ def _diagnose_host_json(rdir: Path) -> list[str]:
     """Schema issues in host.json (cmd_start's/cmd_resume's meta dict).
     Absent entirely means the container was never successfully launched
     (or the file was deleted) -- worth reporting, not fatal to diagnose."""
-    p = rdir / "host.json"
-    if not p.is_file():
-        return ["host.json: missing"]
-    try:
-        doc = json.loads(p.read_text())
-    except json.JSONDecodeError as e:
-        return [f"host.json: malformed JSON ({e})"]
+    doc, issue = _diagnosed_json(rdir, "host.json")
+    if issue:
+        return [issue]
     if not isinstance(doc, dict):
         return ["host.json: expected a JSON object"]
     issues = []
@@ -10207,13 +10466,66 @@ def _diagnose_dangling_container(run_id: str) -> list[str]:
     entry = _dangling_run_entry(run_id)
     if entry is None:
         return []
-    state = _read_json(run_root(run_id) / "status.json", {}).get("state")
+    state = read_run_json(run_root(run_id), "status.json", {}).get("state")
     issue = (f"container: {entry['container']} "
              f"{_dangling_phrase(entry, 'state')}, but "
              f"status.json still records state {state!r} -- "
              f"{_dangling_phrase(entry, 'why')}; "
              f"{_dangling_remedy(run_id)}")
     return [issue]
+
+
+def _published_address(found: siblings_mod.Inspection) -> tuple[str, int] | None:
+    """PRD A.4: where the host reaches the engine of the inspected container:
+    on the host network what its environment tells the engine to listen on,
+    else the one published binding of the engine's port."""
+    if found.network_mode == "host":
+        env = dict(entry.partition("=")[::2] for entry in found.env)
+        return usable_address(env.get("RALPHD_BIND"), env.get("RALPHD_PORT"))
+    bindings = found.ports.get("7777/tcp")
+    if not (isinstance(bindings, list) and len(bindings) == 1
+            and isinstance(bindings[0], dict)):
+        return None
+    return usable_address(bindings[0].get("HostIp"), bindings[0].get("HostPort"))
+
+
+def _record_address(args) -> None:
+    """PRD A.4: `repair --record-address`, the endpoint record of a run whose
+    container is at work. It takes docker's word only: nothing of the run
+    directory is read or written. Every check comes before the first write."""
+    run_id = args.run_id
+    cdir = config_root(run_id)
+    try:
+        lock = _take_launch_lock(run_id, wait=False)
+    except OSError as exc:
+        die(2, f"{cdir / LAUNCH_LOCK_FILE} cannot be opened: {exc}")
+    with lock:
+        job = inspect_job_container(run_id)
+        if job.refusal:
+            die(5, job.refusal)
+        if not job.running:
+            die(2, f"container {job.name} is not running, so it has no address "
+                   f"to record; `ralphctl resume {run_id}` writes the record")
+        address = _published_address(job.found)
+        if address is None or not is_full_id(job.id):
+            die(2, f"docker's answer for container {job.name} holds no single "
+                   "usable address of the engine with a full container id; "
+                   "nothing was recorded")
+        bind, port = address
+        # the namespace record first: the endpoint record is only good beside it
+        try:
+            cdir.mkdir(parents=True, exist_ok=True)
+            write_run_namespace(cdir, job.prefix, job.id)
+        except OSError as exc:
+            die(2, f"{cdir / NAMESPACE_FILE} was not written: {exc}")
+        try:
+            write_endpoint(cdir, run_id, job.id, bind, port)
+        except OSError as exc:
+            die(2, f"{cdir / ENDPOINT_FILE} was not written: {exc}")
+    url = Endpoint(run_id, job.id, bind, port).url
+    out(args, {"runId": run_id, "action": "record-address", "container": job.id,
+               "apiUrl": url},
+        f"{run_id}: recorded the API address {url} (container {job.id[:12]})")
 
 
 def cmd_repair(args):
@@ -10235,6 +10547,9 @@ def cmd_repair(args):
     so the terminal state on disk is self-explaining rather than a bare
     state flip.
 
+    `--record-address` is the exception to both (`_record_address`): it is for
+    a running job, and writes only the run's config directory.
+
     `--env KEY=VAL` (task 010) adds/updates a recorded value in the
     persisted env wiring (`env-wiring.json`, task 001's
     `_write_extra_env_wiring`/`_read_extra_env_wiring`) -- the exact
@@ -10247,6 +10562,11 @@ def cmd_repair(args):
     rdir = run_root(run_id)
     set_state = getattr(args, "set_state", None)
     env_updates = getattr(args, "env", None)
+    if getattr(args, "record_address", False):
+        if set_state is not None or env_updates:
+            die(2, "--record-address cannot be combined with --set-state or --env")
+        _record_address(args)
+        sys.exit(0)
     unknown_prefix = _prefix_problem(run_id)
     if unknown_prefix:
         # docker is not asked about such a run, so whether it is live is not
@@ -10262,6 +10582,10 @@ def cmd_repair(args):
             die(5, f"container {job.name} is running -- repair refuses to touch "
                    "a live run; `abort` or `stop` it first")
 
+    # every mode below ends with an audit entry: none starts without a place
+    # for it (B.2)
+    _require_event_log(rdir)
+
     # the zombie condition, computed once for both the --set-state reason
     # and diagnosis (doctor's check, one implementation).
     dangling = _dangling_run_entry(run_id)
@@ -10269,10 +10593,15 @@ def cmd_repair(args):
         if set_state not in _STATUS_STATES:
             die(2, f"--set-state: invalid state {set_state!r} (expected "
                    f"one of {', '.join(_STATUS_STATES)})")
-        status_path = rdir / "status.json"
         try:
-            doc = json.loads(status_path.read_text()) if status_path.is_file() else {}
-        except json.JSONDecodeError as e:
+            doc = json.loads(read_run_text(rdir, "status.json"))
+        except OSError as e:
+            # nothing of status.json there, a link included: nothing is read,
+            # and the write below puts a new file in its place
+            if e.errno not in NOTHING_THERE:
+                die(1, f"status.json: unreadable ({e.strerror})")
+            doc = {}
+        except ValueError as e:
             die(1, f"status.json: malformed JSON ({e}) -- fix it by hand "
                    f"before --set-state")
         if not isinstance(doc, dict):
@@ -10293,7 +10622,10 @@ def cmd_repair(args):
                       f"{old_state!r} -> {set_state!r} by `ralphctl repair "
                       f"--set-state`")
             doc["reason"] = reason
-        write_in_run_dir(rdir, status_path.name, json.dumps(doc, indent=2), mode=0o600)
+        try:
+            write_in_run_dir(rdir, "status.json", json.dumps(doc, indent=2), mode=0o600)
+        except OSError as e:
+            die(1, f"status.json cannot be written ({e.strerror})")
         _append_run_event(rdir, "repair", action="set-state",
                           old=old_state, new=set_state, reason=reason)
         result = {"runId": run_id, "action": "set-state", "old": old_state,
@@ -10413,6 +10745,62 @@ def cmd_docs(args):
 _DEFAULT_ARTIFACTS_DEST = "./artifacts"
 
 
+def _die_no_artifact(run_id: str, entry: dict) -> None:
+    """Exit 1 for an artifact that is not there to read: never written, or a
+    link, which is not followed."""
+    why = (ARTIFACT_LINK if entry["kind"] == ARTIFACT_KIND_LINK
+           else RUN_DOCUMENT_ABSENT)
+    present = [e["path"] for e in artifact_entries(run_root(run_id))
+               if e["kind"] != ARTIFACT_KIND_LINK]
+    die(1, f"run {run_id} has no artifacts/{entry['path']} ({why}; on disk: "
+           f"{', '.join(present) if present else 'nothing'})")
+
+
+def _pull_artifacts(root: Path, dest: Path) -> list[str]:
+    """Copy the regular files and the directories of the run's `artifacts/` into
+    `dest`, following no link below the run directory and naming each link on
+    stderr. Returns what could not be copied."""
+    failed: list[str] = []
+
+    def skipped(name: str) -> None:
+        print(f"ralphctl: skipped a link: {name}", file=sys.stderr)
+
+    def cannot(rel: str, exc: OSError) -> None:
+        failed.append(f"{ARTIFACTS_DIR_NAME}/{rel}: {exc.strerror}")
+
+    if run_dir_kind(root, ARTIFACTS_DIR_NAME) == RUN_DIR_LINK:
+        skipped(ARTIFACTS_DIR_NAME)
+        return failed
+    for rel, kind in walk_run_dir(root, ARTIFACTS_DIR_NAME, onerror=cannot):
+        name, target = f"{ARTIFACTS_DIR_NAME}/{rel}", dest / rel
+        try:
+            if kind == RUN_DIR_LINK:
+                skipped(name)
+            elif kind == RUN_DIR_DIR:
+                target.mkdir(exist_ok=True)
+            elif kind == RUN_DIR_FILE:
+                _copy_run_file(root, name, target)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                skipped(name)
+            else:
+                cannot(rel, exc)
+    return failed
+
+
+def _copy_run_file(root: Path, name: str, target: Path) -> None:
+    """Copy the regular file `root/name`, with its mode and times, to `target`."""
+    with open_in_run_dir(root, name) as source:
+        found = os.fstat(source.fileno())
+        # `dest` may be the run's own `artifacts/`: opening would empty the file
+        if target.exists() and os.path.samestat(found, target.stat()):
+            raise OSError(errno.EINVAL, "source and destination are the same file")
+        with target.open("wb") as copy:
+            shutil.copyfileobj(source, copy)
+    os.chmod(target, stat_mod.S_IMODE(found.st_mode))
+    os.utime(target, ns=(found.st_atime_ns, found.st_mtime_ns))
+
+
 def cmd_artifacts(args):
     """What the job left behind in `artifacts/` (task 023, #18.3).
 
@@ -10432,7 +10820,9 @@ def cmd_artifacts(args):
     if args.action == "pull":
         dest = Path(args.name or _DEFAULT_ARTIFACTS_DEST)
         dest.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(root / "artifacts", dest, dirs_exist_ok=True)
+        failed = _pull_artifacts(root, dest)
+        if failed:
+            die(1, f"could not copy every artifact to {dest}: {'; '.join(failed)}")
         out(args, {"pulled": str(dest)}, f"artifacts copied to {dest}")
         return
     if args.action == "show":
@@ -10446,10 +10836,7 @@ def cmd_artifacts(args):
                    f"{', '.join(artifact_names())}, or a path under "
                    "artifacts/)")
         if not entry["exists"]:
-            present = [e["path"] for e in artifact_entries(root)]
-            die(1, f"run {args.run_id} has no artifacts/{entry['path']} "
-                   f"({RUN_DOCUMENT_ABSENT}; on disk: "
-                   f"{', '.join(present) if present else 'nothing'})")
+            _die_no_artifact(args.run_id, entry)
         text = artifact_text(entry)
         if args.json:
             # `text` is the same complete rendering the human output prints
@@ -10622,7 +11009,7 @@ def _suggestions_tree_ties(rdir: Path, root: Path, source_hash: str) -> list[str
     rec = image_record(rdir)
     if rec.get("imageHash") and rec["imageHash"] == source_hash:
         reasons.append(MIDFLIGHT_REASON_IMAGE.format(hash=source_hash))
-    meta = _read_json(rdir / "host.json", {}) or {}
+    meta = read_run_json(rdir, "host.json", {}) or {}
     spelled = [meta.get("workspace")]
     if isinstance(meta.get("workspaces"), dict):
         spelled += list(meta["workspaces"].values())
@@ -10651,7 +11038,7 @@ def _suggestions_midflight(root: Path, source_hash: str) -> list[dict]:
         return []
     live = []
     for d in sorted(runs_dir.iterdir()):
-        status = _read_json(d / "status.json", {})
+        status = read_run_json(d, "status.json", {})
         if not isinstance(status, dict) or \
                 status.get("state") not in LOADABLE_NONTERMINAL_STATES:
             continue
@@ -10687,9 +11074,8 @@ def _suggestions_conflicts(root: Path, run_id: str,
         if d.name == run_id:
             continue
         rel = artifact_relpath("suggestions")
-        diff = d / "artifacts" / rel
         try:
-            other = patch.plan_text(root, diff.read_text())
+            other = patch.plan_text(root, read_run_text(d, f"artifacts/{rel}"))
         except (OSError, UnicodeDecodeError, patch.PatchError):
             continue
         if not other.ok:
@@ -10726,11 +11112,8 @@ def _suggestions_target(args) -> Path:
 def _suggestions_diff(run_id: str) -> dict:
     """The run's `suggestions.diff` artifact entry, or exit 1 saying so."""
     entry = artifact(run_root(run_id), "suggestions")
-    if entry is None or not entry["exists"]:
-        present = [e["path"] for e in artifact_entries(run_root(run_id))]
-        die(1, f"run {run_id} has no artifacts/{artifact_relpath('suggestions')}"
-               f" ({RUN_DOCUMENT_ABSENT}; on disk: "
-               f"{', '.join(present) if present else 'nothing'})")
+    if not entry["exists"]:
+        _die_no_artifact(run_id, entry)
     return entry
 
 
@@ -10766,8 +11149,11 @@ def cmd_suggestions(args):
     _require_run(args.run_id)
     entry = _suggestions_diff(args.run_id)
     root = _suggestions_target(args)
-    text = (run_root(args.run_id) / "artifacts"
-            / artifact_relpath("suggestions")).read_text()
+    try:
+        text = read_run_text(run_root(args.run_id),
+                             f"artifacts/{artifact_relpath('suggestions')}")
+    except OSError as e:
+        die(1, f"run {args.run_id}: cannot read its diff: {e.strerror}")
     try:
         patches = patch.parse_patch(text)
     except patch.PatchError as e:
@@ -11076,7 +11462,8 @@ def _auto_resume_dangling(args, dangling: list[dict]) -> dict:
 
     Task 029 (#8) adds the two refusals that protect the operator: a run
     whose termination was *operator-initiated* (`abort`/`stop`, recorded in
-    the run dir by `record_operator_termination`) is never resurrected, and
+    the run dir by `record_operator_termination`, or in the host's own
+    `operator-stop.json`, PRD C) is never resurrected, and
     the dangling condition is re-checked immediately before each resume so a
     run that reached a terminal state (or whose container came back) between
     doctor's registry scan and this moment is left alone. Terminal runs never
@@ -11084,8 +11471,8 @@ def _auto_resume_dangling(args, dangling: list[dict]) -> dict:
     matches a non-terminal recorded state -- but the scan-to-resume window is
     real, and "resumed a job that had already succeeded" is unrecoverable.
 
-    Task 015 (#46) narrows the first of those refusals to what it always
-    meant: `is_operator_termination` (not "a marker exists"), so a
+    Task 015 (#46) narrows the marker's half of the first refusal to what it
+    always meant: `is_operator_termination` (not "a marker exists"), so a
     *self-inflicted* termination -- a signal that reached the engine with no
     operator abort behind it, e.g. the agent killing its own supervisor -- is
     resumed like any other crashed container instead of being stranded
@@ -11121,8 +11508,11 @@ def _auto_resume_dangling(args, dangling: list[dict]) -> dict:
     busy: list[str] = []
     for entry in dangling:
         run_id = entry["runId"]
+        # PRD C: the job's marker or the host's own record, either one
         term = read_operator_termination(run_root(run_id))
-        if is_operator_termination(term):
+        if not is_operator_termination(term):
+            term = read_operator_stop(control_creds_dir(run_id), run_id)
+        if term is not None:
             operator_terminated.append(
                 {"runId": run_id, "action": term.get("action"),
                  "at": term.get("at"), "reason": term.get("reason") or ""})
@@ -11142,7 +11532,7 @@ def _auto_resume_dangling(args, dangling: list[dict]) -> dict:
             continue
         with lock as launch_lock, _launches(run_id) as launches:
             # finished since the scan: nothing to check, and nothing to ask docker
-            status = _read_json(run_root(run_id) / "status.json", {}) or {}
+            status = read_run_json(run_root(run_id), "status.json", {}) or {}
             if status.get("state") not in _NONTERMINAL_STATUS_STATES:
                 recovered.append(run_id)
                 continue
@@ -11195,7 +11585,7 @@ def _auto_resume_dangling(args, dangling: list[dict]) -> dict:
                 # second implementation of it.
                 recovered.append(run_id)
                 continue
-            status = _read_json(run_root(run_id) / "status.json", {}) or {}
+            status = read_run_json(run_root(run_id), "status.json", {}) or {}
             used = status.get("iterationsUsed")
             state = {**state, "attempts": state["attempts"] + 1,
                      "lastAt": utcnow(),
@@ -11418,7 +11808,7 @@ def _registry_uses_codex(reg: Path, reg_cfg: dict) -> bool:
     runs = reg / "runs"
     if runs.is_dir():
         for d in sorted(runs.iterdir()):
-            status = _read_json(d / "status.json", {})
+            status = read_run_json(d, "status.json", {})
             if not isinstance(status, dict) or status.get("state") not in LOADABLE_NONTERMINAL_STATES:
                 continue
             if _harness_tables_name_codex(load(config_root(d.name) / "job.yaml")):
@@ -11504,7 +11894,7 @@ def _run_image_staleness(source_hash: str | None) -> list[dict]:
         return []
     entries = []
     for d in sorted(runs_dir.iterdir()):
-        status = _read_json(d / "status.json", {})
+        status = read_run_json(d, "status.json", {})
         if not isinstance(status, dict) or status.get("state") not in LOADABLE_NONTERMINAL_STATES:
             continue
         rec = image_record(d)
@@ -11567,7 +11957,7 @@ def _run_notifier_configuration() -> list[str]:
         return []
     unconfigured = []
     for d in sorted(runs_dir.iterdir()):
-        status = _read_json(d / "status.json", {})
+        status = read_run_json(d, "status.json", {})
         if not isinstance(status, dict) or status.get("state") not in LOADABLE_NONTERMINAL_STATES:
             continue
         if not _run_notifier_url_configured(d.name):
@@ -11863,12 +12253,14 @@ def _registry_schema_issues(reg: Path) -> list[str]:
     runs_dir = reg / "runs"
     if runs_dir.is_dir():
         for d in sorted(runs_dir.iterdir()):
-            sp = d / "status.json"
-            if not sp.is_file():
-                continue
             try:
-                doc = json.loads(sp.read_text())
-            except json.JSONDecodeError as e:
+                doc = json.loads(read_run_text(d, "status.json"))
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError as e:
+                issues.append(f"unreadable status.json for run {d.name}: {e.strerror}")
+                continue
+            except ValueError as e:
                 issues.append(f"malformed status.json for run {d.name}: {e}")
                 continue
             sv = doc.get("schemaVersion", 0)
@@ -11946,7 +12338,7 @@ def _dangling_run_entry(run_id: str, *, adopt: bool = False) -> dict | None:
     A run whose label prefix is not known (F.2) is not asked about. `adopt` is
     for automatic resume, which replaces the container: it matches such a run
     when its container `ralphd-<run-id>` exists, has exited and passes F.3."""
-    status = _read_json(run_root(run_id) / "status.json", {})
+    status = read_run_json(run_root(run_id), "status.json", {})
     if status.get("state") not in _NONTERMINAL_STATUS_STATES:
         return None
     name = run_container_name(run_id)
@@ -12472,8 +12864,11 @@ def build_parser() -> argparse.ArgumentParser:
                    default=None,
                    help="opt this run in to self-recovery: `ralphctl doctor "
                         "--fix` resumes it if its container vanishes while "
-                        "the run is still non-terminal (default: off, or the "
-                        "template's / `ralphctl config set auto_resume` value)")
+                        "the run is still non-terminal. Automatic resume is "
+                        f"{'on' if AUTO_RESUME_DEFAULT else 'off'} by "
+                        "default; a template's auto_resume value, or else "
+                        "`ralphctl config set auto_resume true|false`, "
+                        "changes that")
     s.add_argument("--no-auto-resume", dest="auto_resume", action="store_false",
                    default=None,
                    help="opt this run out of self-recovery even when a "
@@ -12992,6 +13387,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="add/update a recorded value in the persisted env "
                         "wiring (repeatable); never echoed, audit event "
                         "records the KEY only")
+    s.add_argument("--record-address", action="store_true",
+                   help="record where a running job's API is, from docker's "
+                        "answer about its container; cannot be combined with "
+                        "--set-state or --env")
     s.set_defaults(func=cmd_repair)
 
     s = sub.add_parser("artifacts", help="what the job left in artifacts/: "
@@ -13105,6 +13504,18 @@ def _start_callbacks_process(args) -> None:
             args.callbacks_process = callbacks_process.ensure_process(store)
 
 
+def _check_run_id(args) -> None:
+    """A run id names a directory below the registry's (`SPEC.md` §3.2): one that
+    is absolute or has a `..` component ends the command before a path is opened."""
+    run_id = getattr(args, "run_id", None)
+    # `on-event` refuses every such name itself (`_on_event_run`, exit 3), and
+    # names no argument: what it was given can be part of an unquoted command
+    if run_id is None or args.command in _UNSHOWN_LEFTOVERS:
+        return
+    if os.path.isabs(run_id) or ".." in run_id.split("/"):
+        die(2, f"run id {run_id!r} is refused: it is absolute or has a `..` component")
+
+
 def main() -> None:
     parser = build_parser()
     args, extras = parser.parse_known_args(_preprocess_logs_argv(sys.argv[1:]))
@@ -13117,6 +13528,7 @@ def main() -> None:
         if fields is None:
             parser.error("unrecognized arguments: %s" % " ".join(extras))
         _place_leftover_positional(args.command, extras, args, fields)
+    _check_run_id(args)  # before anything of a run is looked at
     label_prefix()  # an invalid setting ends every command, before it does anything
     _check_correlation_env()  # so does an invalid correlation id
     _check_principal_env()  # and an invalid principal

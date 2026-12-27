@@ -26,6 +26,7 @@ from pathlib import Path
 import pytest
 
 from tests.conftest import RALPHCTL
+from tests.endpoint_seed import seed_endpoint
 
 
 class StubEventApi:
@@ -153,6 +154,7 @@ def _seed(registry: Path, run_id: str, events: list[dict],
     api = StubEventApi(run_dir / "events.jsonl", state=state)
     (run_dir / "host.json").write_text(json.dumps(
         {"runId": run_id, "port": api.port, "apiUrl": f"http://127.0.0.1:{api.port}"}))
+    seed_endpoint(registry, run_id, api.port)
     return run_dir, api
 
 
@@ -310,10 +312,13 @@ def test_a_terminal_marker_ends_the_stream_only_when_nothing_supersedes_it_and_t
         with open(run_dir / "events.jsonl", "a") as f:
             f.writelines((ev if isinstance(ev, str) else json.dumps(ev)) + "\n" for ev in after)
         if status == "unreachable":
+            port = _closed_port()
             (run_dir / "host.json").write_text(json.dumps(
-                {"runId": "decide", "apiUrl": f"http://127.0.0.1:{_closed_port()}"}))
+                {"runId": "decide", "apiUrl": f"http://127.0.0.1:{port}"}))
+            seed_endpoint(registry, "decide", port)
         elif status == "no api":
             (run_dir / "host.json").write_text(json.dumps({"runId": "decide"}))
+            (registry / "configs" / "decide" / "endpoint.json").unlink()
         else:
             api.status = status
         assert cli._terminal_event_ends_stream("decide", dict(MARKER, id=marker_id)) is ends, case

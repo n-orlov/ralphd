@@ -18,6 +18,7 @@ import json
 
 import pytest
 from tests.component.cli.test_cli_docker import Ctl
+from tests.docker_boundary import InProcessCtl, fake_docker_installed
 
 REPO_MOUNT = ":/run/ralphd"
 
@@ -188,6 +189,33 @@ def test_fix_does_not_touch_a_run_whose_container_is_alive(ctl):
                                 "waiting": [], "gaveUp": [],
                                 "operatorTerminated": [], "recovered": []}
     assert len(_docker_runs(ctl)) == 1
+
+
+@pytest.mark.parametrize("fix", [(), ("--fix",)], ids=["doctor", "doctor --fix"])
+def test_a_running_job_without_an_endpoint_is_not_taken_for_dead(
+        tmp_path, capsys, monkeypatch, fix):
+    """Whether a run is dead is docker's answer; the endpoint record has no say."""
+    with fake_docker_installed(monkeypatch, tmp_path) as fake:
+        ctl = InProcessCtl(tmp_path, capsys, fake)
+        ctl.keep_containers = True
+        started = ctl.start("tst-no-endpoint", "--auto-resume")
+        assert started.returncode == 0, started.stderr
+        (ctl.config_dir("tst-no-endpoint") / "endpoint.json").unlink()
+        (ctl.registry / "runs" / "tst-no-endpoint" / "status.json").write_text(
+            json.dumps({"state": "running", "schemaVersion": 1}))
+
+        res = ctl.run("--json", "doctor", *fix)
+
+        doc = json.loads(res.stdout)
+        assert doc["danglingRegistryEntries"] == []
+        if fix:
+            assert doc["autoResume"] == {"resumed": [], "skipped": [], "failed": [],
+                                         "waiting": [], "gaveUp": [],
+                                         "operatorTerminated": [], "recovered": []}
+        else:
+            assert doc["autoResume"] is None
+        launched = [argv for argv in ctl.of("run") if "-d" in argv]
+        assert len(launched) == 1, "only the start: nothing was resumed"
 
 
 def test_plain_doctor_never_resumes_anything(ctl):

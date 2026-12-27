@@ -216,10 +216,16 @@ function stateMarkerSpans(pauseMarker, escalationUndeliveredMarker, runId) {
 // both markers next to the gone marker.
 // Task 008 (v0.26, #269): `r.runId` rides along too, so the parked-for-
 // input marker on THIS row can link straight to that run's own panel.
+// A run without an endpoint record carries `r.endpointReason` where the gone
+// marker would be: nothing was asked, so it is not called gone.
 function runRowStateChildren(r) {
   const children = [pill(r.state, r.stateDisplay)];
   if (r.containerGone === true) {
     children.push(h("span", { class: "container-gone-marker" }, [" \u26A0 container gone"]));
+  }
+  if (r.endpointReason) {
+    children.push(h("span", { class: "endpoint-reason-marker" },
+      [" \u26A0 endpoint record " + r.endpointReason]));
   }
   children.push(...stateMarkerSpans(r.pauseMarker, r.escalationUndeliveredMarker, r.runId));
   return children;
@@ -1171,6 +1177,9 @@ async function loadArtifacts(runId) {
 // `allow-same-origin` -- so the document runs nothing and has an opaque origin.
 const ARTIFACT_PAGE_LIMIT = 200;
 const ARTIFACT_KIND_DIR = "dir";
+// A link the job left in artifacts/: the server never follows it, so it has
+// nothing to download.
+const ARTIFACT_KIND_LINK = "link";
 const ARTIFACT_KIND_HTML = "html";
 const ARTIFACT_KIND_MARKDOWN = "markdown";
 const ARTIFACT_KIND_JSON = "json";
@@ -1895,7 +1904,7 @@ async function openArtifactBrowser(runId) {
         ]));
         continue;
       }
-      list.appendChild(h("div", { class: "artifact-row" }, [
+      const row = h("div", { class: "artifact-row" }, [
         h("button", {
           type: "button", class: "artifact-row-open", "data-file": path,
           title: String(e.title || ""),
@@ -1904,9 +1913,12 @@ async function openArtifactBrowser(runId) {
           h("span", { class: "artifact-path" }, [st.q || !st.dir ? path : String(e.name || path)]),
           h("span", { class: "muted artifact-size" }, [" " + String(e.sizeDisplay || "")]),
         ]),
-        h("a", { class: "artifact-download", href: artifactDownloadPath(runId, path),
-                 download: String(e.name || path) }, ["download"]),
-      ]));
+      ]);
+      if (e.kind !== ARTIFACT_KIND_LINK) {
+        row.appendChild(h("a", { class: "artifact-download", href: artifactDownloadPath(runId, path),
+                                 download: String(e.name || path) }, ["download"]));
+      }
+      list.appendChild(row);
     }
     const first = total === 0 ? 0 : body.offset + 1;
     const last = body.offset + entries.length;
@@ -1943,9 +1955,11 @@ async function openArtifactBrowser(runId) {
   const previewFile = async (entry) => {
     preview.innerHTML = "";
     preview.appendChild(h("h4", { class: "artifact-preview-title" }, [String(entry.path || "")]));
-    preview.appendChild(h("a", { class: "artifact-download",
-      href: artifactDownloadPath(runId, String(entry.path || "")),
-      download: String(entry.name || entry.path || "") }, ["download"]));
+    if (entry.kind !== ARTIFACT_KIND_LINK) {
+      preview.appendChild(h("a", { class: "artifact-download",
+        href: artifactDownloadPath(runId, String(entry.path || "")),
+        download: String(entry.name || entry.path || "") }, ["download"]));
+    }
     const { ok, body } = await getJSON(
       `/api/runs/${encodeURIComponent(runId)}/artifacts/` +
       encodeURIComponent(String(entry.path || "")));
@@ -2403,8 +2417,8 @@ async function renderRunList(myGen) {
       // Task 024 (#8): a run recorded non-terminal whose API no longer
       // answers (`containerGone`, ui_server.py) must not look exactly like a
       // healthy running one -- it is over, it just never got to say so.
-      const gone = r.containerGone === true;
-      tbody.appendChild(h("tr", { class: gone ? "row-warning" : "" }, [
+      const flagged = r.containerGone === true || !!r.endpointReason;
+      tbody.appendChild(h("tr", { class: flagged ? "row-warning" : "" }, [
         h("td", {}, [h("a", { href: "#/run/" + encodeURIComponent(r.runId) }, [r.runId])]),
         h("td", {}, runRowStateChildren(r)),
         h("td", {}, [pill(r.verdict)]),
@@ -3491,6 +3505,10 @@ function renderSummary(el, detail) {
 // `ralphctl repair` for the authoritative docker-side diagnosis -- the hub
 // only knows the API stopped answering. textContent only (via `h()`).
 function renderContainerGone(el, detail) {
+  if (detail.endpointReason) {
+    renderEndpointReason(el, detail);
+    return;
+  }
   if (detail.containerGone !== true) return;
   const s = detail.status || {};
   el.classList.add("warning");
@@ -3502,6 +3520,22 @@ function renderContainerGone(el, detail) {
     h("div", {}, [
       "this run stopped without recording a terminal state \u2014 diagnose " +
       "with `ralphctl repair " + String(detail.runId || "") + "`",
+    ]),
+  ]));
+}
+
+// The run-detail card's words for a run without an endpoint record
+// (`detail.endpointReason`), in place of the gone block, with the way out. textContent only (via `h()`).
+function renderEndpointReason(el, detail) {
+  el.classList.add("warning");
+  el.appendChild(h("div", { class: "endpoint-reason" }, [
+    h("div", {}, [
+      "\u26A0 the run's engine is not asked: its endpoint record is " +
+      detail.endpointReason,
+    ]),
+    h("div", {}, [
+      "to record the address: `ralphctl repair " + String(detail.runId || "") +
+      " --record-address`",
     ]),
   ]));
 }

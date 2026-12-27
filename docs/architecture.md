@@ -1038,6 +1038,42 @@ backoff itself doubles each additional consecutive re-poll, capped at
 30 minutes: count `2` -> 600s, `3` -> 1200s, `4` and every later one ->
 1800s (`min(600 * 2 ** (count - 2), 1800)`).
 
+**Waits that need the operator (v0.45 D.1, D.2).** A `deferred` report may
+carry `needsOperator: true`. `LoopSupervisor._note_operator_needed` runs at the
+top of `_sleep_until_earliest_deferred`, the one place the loop waits for a
+deferred task, and emits `deferred_wait.operator_needed` (`taskId`, `reason`,
+`since`) for a declared wait, or for an `until.cmd` that names one of the
+operator's directories (`deferral_poll.names_operator_files`). With neither, a
+run idle in the wait for 6 hours raises it with `long_wait`
+(`LONG_WAIT_S`): at the next wait, or from the middle of one sleep, where the
+wait's own timer stops at that moment and then sleeps the rest, so the race with
+the wake bell, its bound and its `deferred_wait` record are unchanged. While the
+loop waits for a running condition poll instead, `_poll_deferral_conditions`
+wakes for that moment, and `_poll_one_condition` looks once more before the
+poll's result can release the task. `_say_long_wait` asks the scheduler first
+(`_selectable_by`): a task that another check, its own time or the operator
+releases by the 6 hours keeps the event silent, also at that very moment when
+another task is deferred beside it. Only in such a wait, with other deferred
+work, do the checks go first: a poll that returns at that moment is recorded
+before the question is asked, and one that is due then (`_check_due_by`) is
+started before it. For the only deferred task the event need not come after its
+own check. The
+start of that idle time is kept in `status.json` and only an iteration ends it.
+`operatorNeeded` in `status.json` is an object: `waits` is a list with an entry
+for each task and condition, and `idle`, when present, holds the start of the
+present idle time and, once `long_wait` was raised, its task. The `waits`
+entries keep the first two reasons to once per task and condition, so neither
+another condition in between nor a resume repeats them; new operator input, an
+undefer and another task's iteration clear them. The method only reads the plan and
+writes the event and that key: it touches no poll or budget, and a
+fault in it is logged and leaves the wait as it was (SPEC §4.5).
+
+Who hears it (D.3): `_say_operator_needed` follows each event with one
+escalation message, sent from a thread of the loop's executor
+(`_send_beside_the_wait`) so that a slow notifier moves no condition check;
+`callbacks_reader` maps the event to `input_needed`; and `cmd_status` prints the
+going waits from `operatorNeeded`.
+
 **Requirement A.3: a backed-off re-poll touches neither the stagnation
 counter nor `tasks.json`'s own `before`/`after` diff -- it `continue`s
 before either is ever computed, the same carve-out shape the petition-
@@ -1848,7 +1884,7 @@ container and lets the CLI read state even when the container is dead.
 ├── vigilant-verified.json # task ids that have passed a verify iteration
 ├── debt.json           # per-run debt ledger: verify/petition notes recorded in form but not substance (task 006, requirement A.3, #155)
 ├── debt.md             # debt.json rendered for a human, served by `ralphctl docs`/the hub document panel via state.RUN_DOCUMENTS
-├── operator-termination.json # what the operator asked for (abort/interrupt)
+├── operator-termination.json # who told the run to stop: an operator (abort/stop) or a signal
 ├── .lock               # the engine's exclusive flock (self-protection, below)
 ├── steering/           # steering inbox: 001-*.md, 002-*.md …
 │   └── .consumed.json  # which of them an iteration has already been given
@@ -4311,9 +4347,11 @@ TUI: the host side ships no curses/TUI framework at all.
 `ralphctl ui [--port N]` (PRD reqs 21-22) serves the same registry over a
 stdlib-only HTTP server (`http.server`; no `fastapi`/`uvicorn` on this path).
 Its JSON surface is a family of `GET /api/runs[/<id>[/…]]` reads — run list,
-run detail, log tail, PRD, steering history, state documents, artifacts, one
-iteration, the fault explanation, the cost breakdown — plus two proxies
-(`POST .../steer`, `POST .../retry`) and one mutation (`DELETE /api/runs/<id>`,
+run detail, log tail, PRD, steering history, state documents, artifacts, router
+calls, approaches, one iteration, the fault explanation, the cost breakdown —
+plus the proxies that pass a request on to the engine (`POST .../steer`,
+`.../retry`, `.../tasks/<task>/undefer`, `.../unpause`, `.../rule` and
+`.../answer`) and one mutation (`DELETE /api/runs/<id>`,
 terminal runs only). Every endpoint is enumerated with its exact payload in
 [cli.md](cli.md#ralphctl-ui---port-n---bind-addr); the rule they share is that
 the four live-answer reads (run detail, log tail, PRD, steering history) proxy
@@ -4324,7 +4362,21 @@ saying which side answered), while the rest — the run list, one iteration, the
 state documents, the artifacts, the fault explanation and the cost breakdown —
 are on-disk by design (the files they read are the engine's own atomic writes,
 so there is nothing better a live container could say; the run list only ever
-*probes* liveness, with a loopback TCP connect, never an HTTP round trip).
+*probes* liveness, with a TCP connect, never an HTTP round trip).
+The address of a run's container API, for the proxies and for the probe, comes
+from the host's endpoint record `configs/<run-id>/endpoint.json`, read by the
+same function `ralphctl` uses (`SPEC.md` §3.2), and not from the `apiUrl` of the
+run's `host.json`. The hub follows no redirect, and for a run without a usable
+record it sends no request and reads no token: its reads answer as for an
+unreachable API, and the routes that pass a request on to the engine say why.
+The run list and the run view carry two fields about this. `containerGone` is
+true for a run whose recorded state is non-terminal (the `timed_out` of a 0.35
+run directory included), that has a usable endpoint
+record and whose engine there does not answer (the list tries a TCP connect,
+the view its `GET /status`). `endpointReason` is `missing`, `invalid` or
+`stale` for a non-terminal run without a usable record, else null; nothing was
+asked of such a run, so its `containerGone` is false, and the web page shows the
+reason where the container-gone marker would be.
 Before a live answer is used, the `runId` of the container's `GET /status` is
 compared with the run asked for, so that another run's engine on a dead run's
 recorded port counts as no answer (`SPEC.md`).
@@ -4336,11 +4388,17 @@ wheel, no build step) landed in v0.3 task 034.
 (v0.19.1 tasks 003-005, requirement A).** `GET /api/runs/<id>` answers with
 an `ETag` derived from the run's own on-disk timestamps -- the max `mtime`
 across `status.json`, `tasks.json`, `events.jsonl` and the newest iteration's
-`meta.json` (`run_detail_etag` in `ui_server.py`) -- so the tag changes
-exactly when the payload it would compute would change. A request that
-sends that tag back as `If-None-Match` gets a `304` with the same `ETag` and
-no body, rather than the server recomputing and resending a payload the
-client already has. Two per-run, in-memory caches sit behind that route so a
+`meta.json`, and a tag of the run's `endpoint.json` and `namespace.json`
+when it has either (`run_detail_etag` in `ui_server.py`). The tag stands for
+those files and not for the payload. A write to one of them can move it while
+the payload stays the same (a record replaced by the same bytes, for example).
+What the payload takes from anywhere else moves no tag: above all whether the
+engine answers just now, and so `live`, `containerGone` and an answer proxied
+from the engine. A request that
+sends the current tag back as `If-None-Match` gets a `304` with the same `ETag`
+and no body, and no engine is asked, so an open page shows such a change with
+the next write to one of these files or when it is loaded again; the run list
+has no tag and probes on every request. Two per-run, in-memory caches sit behind that route so a
 miss is cheap too: an iteration-row cache keyed on `(meta.json mtime,
 transcript size)` per iteration number, and a `tasks.json`-shaping cache and
 a `status.json`-shaping cache each keyed on their own file's `mtime`
@@ -4350,8 +4408,8 @@ never answers for any run but the one it was keyed on. `app.js`'s run-detail
 poll sends the last `ETag` back as `If-None-Match` on every tick; two
 consecutive `304`s, or the run leaving `state: "running"`, widen its polling
 interval from 4 s (`REFRESH_MS`) to a fixed 20 s (`BACKOFF_POLL_MS`, inside
-the PRD's 15-30s band), snapping back to 4 s the moment a poll's payload
-actually differs again. Every view arms its refresh timer through one
+the PRD's 15-30s band), snapping back to 4 s the moment a poll of a running
+run is answered `200` again. Every view arms its refresh timer through one
 shared `scheduleRefresh()`, which will not arm one at all while
 `document.hidden`; a single page-level `visibilitychange` listener stops
 whichever timer is running the moment the tab is hidden and restarts it, at
@@ -4394,7 +4452,7 @@ backwards from the newest `ralphd.iteration` boundary in growing chunks
 slicing, byte-identical to the old output across a many-delta thinking
 flood (task 044/H.2, `tests/component/cli/test_log_render_bounded_tail.py`); the route
 itself is `ETag`-conditional and cache-keyed on the newest iteration's
-number and transcript size (task 045/H.3); a LIVE run's fetch from the
+number and transcript size and on the endpoint records (task 045/H.3); a LIVE run's fetch from the
 container asks `GET /logs?tail=N` for a bound derived from the requested
 rendered-line count and re-asks with a doubled bound when the render comes
 up short (task 046/H.4, `ui_server.rendered_log_lines`'s nested
@@ -5218,7 +5276,18 @@ the specification in SPEC.md and the operator surface in docs/cli.md.
 - **A.7 a form remedy is re-verified, not failed.** A refuted petition with a `form` remedy leaves the
   task `petitioned` with an engine-only pending re-verification (`formReverify`), which one engine-run
   verify turns into `validated` or `failed` before holds, phase dispatch or success
-  (`transitions.ENGINE_FORM_REVERIFY_EXITS`).
+  (`transitions.ENGINE_FORM_REVERIFY_EXITS`). The remedy is advice to that verify, never a criterion.
+- **E.3 (v0.45) what is settled binds the verifier.** The verify prompt lists the task's CONFIRMED and
+  REFUTED petitions and the operator amendments that bind it. A CONFIRMED petition and a binding
+  amendment settle the clause they name, and only that; a REFUTED one means the clause stands. This
+  holds in the re-check of a `form` remedy too, and after a cure it comes before the demand for a fresh
+  case of the finding's rule.
+- **F (v0.45) the non-negotiables reach two judges.** When the PRD has a `Non-negotiables` heading
+  (found like the materiality rubric), the task verifier and the phase review get the section word for
+  word and one exception to their narrower rules: reject when the change under review itself breaks a
+  non-negotiable, naming it and the changed line; an older or unattributable breach is only a note. A
+  binding amendment, then a CONFIRMED petition, then the criteria in force come before it. The engine
+  only quotes; the judge decides. The final review and both peer gates are unchanged.
 - **A.8 the operator can be asked before the last cure round.** `confirm_last_cure_pass` adds the
   `last_cure_pass` park trigger at phase or final review and peer-gate scope when exactly one round of the
   shared allowance is left; an otherwise-curing answer with no number of rounds, or the timeout,

@@ -79,6 +79,7 @@ from ralphd.engine.api import create_app
 from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.state import RunDir, read_events, utc_from_epoch
 from tests.conftest import ScriptedRunner, make_supervisor
+from tests.endpoint_seed import seed_endpoint
 from tests.event_wait import scaled, wait_scale
 
 # Captured at IMPORT time, before tests/conftest.py's autouse class-level
@@ -260,6 +261,7 @@ def _seed(c: Ctl, run_id: str, eng: _StubInterruptEngine) -> None:
     meta["port"] = eng.port
     meta["apiUrl"] = f"http://127.0.0.1:{eng.port}"
     (rdir / "host.json").write_text(json.dumps(meta))
+    seed_endpoint(rdir.parents[1], run_id, eng.port)
     (rdir / "status.json").write_text(json.dumps({"state": "running"}))
 
 

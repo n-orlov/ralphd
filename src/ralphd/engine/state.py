@@ -7,7 +7,9 @@ import contextlib
 import contextvars
 import errno
 import fcntl
+import fnmatch
 import hashlib
+import io
 import json
 import logging
 import math
@@ -21,18 +23,16 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Any, TextIO
+from typing import Any, BinaryIO, Callable, Iterator, NamedTuple, TextIO
 
 from ..siblings import DEFAULT_LABEL_PREFIX, valid_label_prefix
 from ..log_merge import (
     ITERATION_ATTEMPTS_DIR,
+    ITERATIONS_DIR,
     OUTPUT_FILENAME,
     PROMPT_FILENAME,
-    iteration_attempt_dirs,
-    iteration_dir,
     iteration_numbers,
     iteration_output_path,
-    iteration_prompt_path,
 )
 from . import contract_enforcement
 from . import plan_ingestion
@@ -334,7 +334,7 @@ def first_event_ts(run_root: Path) -> str | None:
     the whole file (a long run's events file is megabytes). None when the
     file is missing/empty/unparseable or the line carries no `ts`."""
     try:
-        with open(Path(run_root) / "events.jsonl", "rb") as fh:
+        with open_in_run_dir(run_root, "events.jsonl") as fh:
             line = fh.readline()
         ts = json.loads(line.decode("utf-8")).get("ts") if line.strip() else None
     except (OSError, ValueError, AttributeError):
@@ -718,6 +718,190 @@ def atomic_write(path: Path, data: str) -> None:
     os.replace(tmp, path)
 
 
+# Host code opens, lists, tests and sizes a path below a run directory only
+# through `write_in_run_dir` and the helpers beside it (B.1): the job writes
+# that directory, so no link below it is followed. The run directory itself is
+# opened as given. A `name` is a relative path with `/` between its components;
+# one with an empty, `.` or `..` component is a `ValueError`. What cannot be had
+# that way is an `OSError`: `FileNotFoundError` for nothing there, `ELOOP` for a
+# link on the way or at the end.
+
+# The kinds `run_dir_kind` and `list_run_dir` answer with.
+RUN_DIR_FILE = "file"
+RUN_DIR_DIR = "dir"
+RUN_DIR_LINK = "link"
+RUN_DIR_OTHER = "other"
+
+
+class RunDirEntry(NamedTuple):
+    """One entry of a directory below a run directory."""
+
+    name: str
+    kind: str
+
+
+def _run_dir_parts(name: str) -> list[str]:
+    parts = str(name).split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError(f"not a path below the run directory: {name!r}")
+    return parts
+
+
+def _link_refused(name: str) -> OSError:
+    return OSError(errno.ELOOP, "it is a symbolic link", str(name))
+
+
+def _not_regular(name: str) -> OSError:
+    return OSError(errno.EINVAL, "it is not a regular file", str(name))
+
+
+@contextlib.contextmanager
+def _run_dir_fd(run_dir: Path, parts: list[str]):
+    """A descriptor of the directory `parts` name below `run_dir`."""
+    at = os.open(run_dir, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts:
+            try:
+                below = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                                dir_fd=at)
+            except NotADirectoryError:
+                # what Linux answers for a link here, too
+                if stat.S_ISLNK(os.stat(part, dir_fd=at, follow_symlinks=False).st_mode):
+                    raise _link_refused(part) from None
+                raise
+            os.close(at)
+            at = below
+        yield at
+    finally:
+        os.close(at)
+
+
+def _kind(mode: int) -> str:
+    if stat.S_ISREG(mode):
+        return RUN_DIR_FILE
+    if stat.S_ISDIR(mode):
+        return RUN_DIR_DIR
+    return RUN_DIR_LINK if stat.S_ISLNK(mode) else RUN_DIR_OTHER
+
+
+def open_in_run_dir(run_dir: Path, name: str, *, append: bool = False) -> BinaryIO:
+    """The regular file `run_dir/name`, open for reading; with `append` for
+    reading and appending, and made when it is not there. Anything but a regular
+    file is refused without waiting for it. Its size is `os.fstat` of the
+    returned file, so that size and content are of the same file."""
+    *parents, leaf = _run_dir_parts(name)
+    # O_NONBLOCK: a FIFO or device in the file's place must not hang the caller
+    flags = os.O_NOFOLLOW | os.O_NONBLOCK
+    flags |= os.O_RDWR | os.O_APPEND | os.O_CREAT if append else os.O_RDONLY
+    with _run_dir_fd(run_dir, parents) as at:
+        fd = os.open(leaf, flags, 0o666, dir_fd=at)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise _not_regular(name)
+        return os.fdopen(fd, "a+b" if append else "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def read_in_run_dir(run_dir: Path, name: str) -> bytes:
+    """The content of the regular file `run_dir/name`."""
+    with open_in_run_dir(run_dir, name) as opened:
+        return opened.read()
+
+
+def list_run_dir(run_dir: Path, name: str = "") -> list[RunDirEntry]:
+    """The entries of the directory `run_dir/name` (of `run_dir` itself without
+    a name), sorted by name. A link is listed as a link."""
+    parts = _run_dir_parts(name) if name else []
+    with _run_dir_fd(run_dir, parts) as at, os.scandir(at) as entries:
+        return sorted(
+            RunDirEntry(entry.name,
+                        RUN_DIR_LINK if entry.is_symlink()
+                        else RUN_DIR_DIR if entry.is_dir(follow_symlinks=False)
+                        else RUN_DIR_FILE if entry.is_file(follow_symlinks=False)
+                        else RUN_DIR_OTHER)
+            for entry in entries)
+
+
+def run_dir_kind(run_dir: Path, name: str) -> str | None:
+    """What `run_dir/name` is: one of the `RUN_DIR_*` kinds, `RUN_DIR_LINK`
+    also for a link on the way there, and None for nothing there."""
+    *parents, leaf = _run_dir_parts(name)
+    try:
+        with _run_dir_fd(run_dir, parents) as at:
+            return _kind(os.stat(leaf, dir_fd=at, follow_symlinks=False).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return RUN_DIR_LINK
+        raise
+
+
+def stat_in_run_dir(run_dir: Path, name: str) -> os.stat_result:
+    """The size and times of the regular file `run_dir/name`, without opening it.
+    A caller that also reads it takes them from the file `open_in_run_dir` gave."""
+    *parents, leaf = _run_dir_parts(name)
+    with _run_dir_fd(run_dir, parents) as at:
+        found = os.stat(leaf, dir_fd=at, follow_symlinks=False)
+    if stat.S_ISLNK(found.st_mode):
+        raise _link_refused(name)
+    if not stat.S_ISREG(found.st_mode):
+        raise _not_regular(name)
+    return found
+
+
+def remove_in_run_dir(run_dir: Path, name: str) -> None:
+    """Remove `run_dir/name`, following no link below `run_dir`: a link in the
+    file's place is removed itself. A directory there is refused."""
+    *parents, leaf = _run_dir_parts(name)
+    with _run_dir_fd(run_dir, parents) as at:
+        os.unlink(leaf, dir_fd=at)
+
+
+# `walk_run_dir` goes no deeper than a path of this length: each directory is
+# reached from the run directory down, so a tree of unbounded depth would cost
+# the square of its depth.
+RUN_DIR_WALK_PATH_MAX = 4096
+
+
+def walk_run_dir(run_dir: Path, name: str, *,
+                 onerror: Callable[[str, OSError], None] | None = None) -> Iterator[tuple[str, str]]:
+    """`(path below name, kind)` of everything below the directory `run_dir/name`,
+    a directory before what it holds. No link is followed: it is yielded as a
+    link. A directory that cannot be listed holds nothing, as does one whose path
+    is `RUN_DIR_WALK_PATH_MAX` long; `onerror` hears of one that is there."""
+    below = [""]
+    while below:
+        parent = below.pop()
+        try:
+            entries = list_run_dir(run_dir, f"{name}/{parent}" if parent else name)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            if onerror is not None:
+                onerror(parent, exc)
+            continue
+        for entry in entries:
+            path = f"{parent}/{entry.name}" if parent else entry.name
+            yield path, entry.kind
+            if entry.kind != RUN_DIR_DIR:
+                continue
+            if len(path) < RUN_DIR_WALK_PATH_MAX:
+                below.append(path)
+            elif onerror is not None:
+                onerror(path, OSError(errno.ENAMETOOLONG, "its path is too long"))
+
+
+def stat_dir_in_run_dir(run_dir: Path, name: str = "") -> os.stat_result:
+    """The times of the directory `run_dir/name` (of `run_dir` itself without
+    a name)."""
+    parts = _run_dir_parts(name) if name else []
+    with _run_dir_fd(run_dir, parts) as at:
+        return os.fstat(at)
+
+
 def write_in_run_dir(run_dir: Path, name: str, data: str, *, mode: int | None = None) -> None:
     """Replace `run_dir/name` with `data`, following no symlink below `run_dir` (H.4).
 
@@ -728,15 +912,8 @@ def write_in_run_dir(run_dir: Path, name: str, data: str, *, mode: int | None = 
     the target: a link planted as the target is replaced, never followed. `mode`
     sets the file's permissions exactly; without it the umask decides, as for
     any new file."""
-    *parents, leaf = str(name).split("/")
-    if any(part in ("", ".", "..") for part in (*parents, leaf)):
-        raise ValueError(f"not a path below the run directory: {name!r}")
-    at = os.open(run_dir, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        for part in parents:
-            below = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=at)
-            os.close(at)
-            at = below
+    *parents, leaf = _run_dir_parts(name)
+    with _run_dir_fd(run_dir, parents) as at:
         tmp = f".{leaf}.{secrets.token_hex(16)}.tmp"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o666, dir_fd=at)
         try:
@@ -755,8 +932,6 @@ def write_in_run_dir(run_dir: Path, name: str, data: str, *, mode: int | None = 
             with contextlib.suppress(OSError):
                 os.unlink(tmp, dir_fd=at)
             raise
-    finally:
-        os.close(at)
 
 
 def atomic_write_json(path: Path, obj: Any, *, any_depth: bool = False) -> None:
@@ -877,6 +1052,45 @@ def read_json(path: Path, default: Any = None) -> Any:
         return json.loads(path.read_text())
     except (FileNotFoundError, json.JSONDecodeError):
         return default
+
+
+# What the helpers above answer where a reader finds nothing of its kind to
+# read: nothing there, a link, or something else than the file or directory
+# asked for. Any other error is the caller's, as from a plain read.
+NOTHING_THERE = frozenset({errno.ENOENT, errno.ENOTDIR, errno.ELOOP,
+                            errno.EINVAL, errno.ENXIO})
+
+
+def read_run_text(run_root: Path, name: str, *, errors: str = "strict") -> str:
+    """`Path.read_text` of the regular file `run_root/name`, through
+    `open_in_run_dir`."""
+    with io.TextIOWrapper(open_in_run_dir(run_root, name), errors=errors) as text:
+        return text.read()
+
+
+def read_run_json(run_root: Path, name: str, default: Any = None) -> Any:
+    """`read_json` of the regular file `run_root/name`; `default` also for a
+    link and for anything else that is not a regular file."""
+    try:
+        return json.loads(read_run_text(run_root, name))
+    except OSError as exc:
+        if exc.errno not in NOTHING_THERE:
+            raise
+    except ValueError:
+        pass
+    return default
+
+
+def run_dir_names(run_root: Path, name: str, kind: str) -> list[str]:
+    """The names of the entries of one `kind` in the directory `run_root/name`,
+    sorted; none when that is no directory reached without a link."""
+    try:
+        entries = list_run_dir(run_root, name)
+    except OSError as exc:
+        if exc.errno not in NOTHING_THERE:
+            raise
+        return []
+    return [entry.name for entry in entries if entry.kind == kind]
 
 
 # Task 024 (#8): THE set of recorded `state` values that mean "a live engine
@@ -1601,7 +1815,7 @@ def parked_question(run_root: Path, status: dict) -> dict | None:
         if bucket:
             cost_text = format_cost(bucket)
             tokens = bucket.get("totalTokens")
-    raw_findings = read_json(Path(run_root) / FINDINGS_JSON_FILE, [])
+    raw_findings = read_run_json(run_root, FINDINGS_JSON_FILE, [])
     residual = []
     if isinstance(raw_findings, list):
         residual = [f for f in raw_findings
@@ -1759,7 +1973,9 @@ def record_operator_termination(run_root: Path, action: str,
         doc["evidence"] = evidence
     if not run_root.is_dir():
         return doc
-    atomic_write_json(run_root / OPERATOR_TERMINATION_FILE, doc)
+    # the host calls this for a run directory the job can write (B.2)
+    write_in_run_dir(run_root, OPERATOR_TERMINATION_FILE,
+                     json.dumps(doc, indent=2) + "\n")
     return doc
 
 
@@ -1810,14 +2026,17 @@ def archive_operator_termination(run_root: Path, index: int) -> Path | None:
     dest_dir = run_root / PREVIOUS_ENDINGS_DIR
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest = dest_dir / f"{index:02d}-{OPERATOR_TERMINATION_FILE}"
-    shutil.move(str(src), str(dest))
+    try:
+        shutil.move(str(src), str(dest))
+    except FileNotFoundError:  # `ralphctl resume` removes it on the host meanwhile
+        return None
     return dest
 
 
 def read_operator_termination(run_root: Path) -> dict | None:
     """The recorded operator-initiated termination for a run dir, or None.
     Malformed/absent -> None (never raises: every caller is diagnostic)."""
-    doc = read_json(run_root / OPERATOR_TERMINATION_FILE, None)
+    doc = read_run_json(run_root, OPERATOR_TERMINATION_FILE)
     if not isinstance(doc, dict) or not doc.get("action"):
         return None
     return doc
@@ -2129,7 +2348,7 @@ def image_record_from(host_doc) -> dict:
 def image_record(run_root: Path) -> dict:
     """`image_record_from` over a run dir's host.json (absent/unreadable ->
     all-None record, never an exception)."""
-    return image_record_from(read_json(Path(run_root) / HOST_FILE, None))
+    return image_record_from(read_run_json(run_root, HOST_FILE))
 
 
 # Issue #297: whether a run's job container gets the host docker socket is a
@@ -2825,19 +3044,17 @@ def prd_path(run_root: Path, original: bool = False) -> Path | None:
     live-first/on-disk shape as the log merge in tasks 038/039), so the two
     readers can never disagree about which file a reader is shown. Returns
     None when the requested PRD is not there at all (caller -> 404 / the
-    "no PRD" message).
+    "no PRD" message). A link in the file's place is not there.
 
     Deliberately a plain function over a path, not a `RunDir` method: the
     host side must be able to read a registry run dir WITHOUT constructing a
     `RunDir` (whose `__post_init__` creates directories -- a read-only
     viewer must never write into a run dir).
     """
-    root = Path(run_root)
-    composite = root / COMPOSITE_PRD_FILE
-    if not original and composite.exists():
-        return composite
-    plain = root / PRD_FILE
-    return plain if plain.exists() else None
+    for name in ((PRD_FILE,) if original else (COMPOSITE_PRD_FILE, PRD_FILE)):
+        if run_dir_kind(run_root, name) == RUN_DIR_FILE:
+            return Path(run_root) / name
+    return None
 
 
 # Task 016 (#17): the shape of a run's steering directory, in ONE place.
@@ -2877,7 +3094,7 @@ STEERING_OUTSTANDING = "outstanding"
 
 def steering_consumed_names(run_root: Path) -> set[str]:
     """The set of steering file names an iteration has already consumed."""
-    names = read_json(Path(run_root) / "steering" / STEERING_CONSUMED_FILE, [])
+    names = read_run_json(run_root, f"steering/{STEERING_CONSUMED_FILE}", [])
     return {n for n in names if isinstance(n, str)} if isinstance(names, list) else set()
 
 
@@ -2920,26 +3137,29 @@ def steering_entries(run_root: Path, *, bodies: bool = True) -> list[dict]:
     else's run dir). Returns `[]` when there is no `steering/` dir at all --
     an operator who never steered, which is not an error.
     """
-    sdir = Path(run_root) / "steering"
     try:
-        files = sorted(sdir.glob(STEERING_GLOB))
+        files = [name for name in run_dir_names(run_root, "steering", RUN_DIR_FILE)
+                 if fnmatch.fnmatchcase(name, STEERING_GLOB)]
     except OSError:
         return []
     consumed = steering_consumed_names(run_root)
     ledger_records = steering_ledger_records(run_root)
     out = []
-    for p in files:
+    for filename in files:
         try:
-            st = p.stat()
-            text = p.read_text(errors="replace")
+            with io.TextIOWrapper(
+                    open_in_run_dir(run_root, f"steering/{filename}"),
+                    errors="replace") as message:
+                st = os.fstat(message.fileno())
+                text = message.read()
         except OSError:
             continue
-        stem = p.name.removesuffix(".md")
+        stem = filename.removesuffix(".md")
         m = re.match(r"^(\d{3})-(.*)$", stem)
         seq = int(m.group(1)) if m else None
         name = (m.group(2) if m else stem) or stem
-        applied = p.name in consumed
-        record = ledger_records.get(p.name) or {}
+        applied = filename in consumed
+        record = ledger_records.get(filename) or {}
         if applied:
             entry_state = STEERING_APPLIED
         else:
@@ -2948,7 +3168,7 @@ def steering_entries(run_root: Path, *, bodies: bool = True) -> list[dict]:
             else:
                 entry_state = STEERING_PENDING
         entry = {
-            "file": p.name,
+            "file": filename,
             "seq": seq,
             "name": name,
             "ts": utc_from_epoch(st.st_mtime),
@@ -3017,7 +3237,7 @@ def steering_ledger_records(run_root: Path) -> dict:
     the steering files themselves (`steering_ledger` below), so losing this
     record degrades the join to "nothing applied yet", never to a crash.
     """
-    raw = read_json(steering_ledger_path(run_root), {})
+    raw = read_run_json(run_root, f"steering/{STEERING_LEDGER_FILE}", {})
     if not isinstance(raw, dict):
         return {}
     return {k: v for k, v in raw.items()
@@ -4219,14 +4439,17 @@ def waiver_entries(run_root: Path) -> list[dict]:
     file that is unreadable, is not a JSON object or lacks a clause or
     finding is skipped rather than raised over, so one damaged file never
     hides the others from a judge."""
-    wdir = waivers_dir(Path(run_root))
-    if not wdir.is_dir():
+    try:
+        names = run_dir_names(run_root, WAIVER_DIRNAME, RUN_DIR_FILE)
+    except OSError:
         return []
     out: list[dict] = []
-    for p in sorted(wdir.glob(WAIVER_GLOB)):
+    for name in names:
+        if not fnmatch.fnmatchcase(name, WAIVER_GLOB):
+            continue
         try:
-            seq = int(p.name[:3])
-            rec = json.loads(p.read_text())
+            seq = int(name[:3])
+            rec = json.loads(read_run_text(run_root, f"{WAIVER_DIRNAME}/{name}"))
         except (OSError, ValueError):
             continue
         if not isinstance(rec, dict):
@@ -4234,7 +4457,7 @@ def waiver_entries(run_root: Path) -> list[dict]:
         if not str(rec.get("clause") or "").strip() \
                 or not str(rec.get("finding") or "").strip():
             continue
-        out.append({"seq": seq, "file": p.name,
+        out.append({"seq": seq, "file": name,
                     "clause": str(rec["clause"]),
                     "finding": str(rec["finding"]),
                     "judge": str(rec.get("judge") or ""),
@@ -5400,8 +5623,7 @@ def iteration_detail(run_root: Path, number: int) -> dict | None:
                          nobody knows renders `unavailable`, never `$0.0000`,
       `costStatus`       `cost_status`' verdict (None/derived/partial/unknown),
       `hasTranscript`/`transcriptBytes`  whether this iteration wrote any
-                         transcript at all (via `log_merge.
-                         iteration_output_path`, which owns the file name; the
+                         transcript at all (`log_merge` owns the file name; the
                          log itself is rendered by the caller through
                          `log_merge`/`cli.log_render`, where transcript
                          rendering lives),
@@ -5438,10 +5660,10 @@ def iteration_detail(run_root: Path, number: int) -> dict | None:
     that only wants the header (a hub timeline row, `--no-log`) must not pay
     for reading a 20 MB transcript.
     """
-    d = iteration_dir(Path(run_root), number)
-    if not d.is_dir():
+    below = f"{ITERATIONS_DIR}/{number:04d}"
+    if run_dir_kind(run_root, below) != RUN_DIR_DIR:
         return None
-    raw = read_json(d / "meta.json")
+    raw = read_run_json(run_root, f"{below}/meta.json")
     has_meta = isinstance(raw, dict)
     meta = raw if has_meta else {}
     detail = {k: v for k, v in meta.items() if k not in ITERATION_DERIVED_KEYS}
@@ -5476,7 +5698,7 @@ def iteration_detail(run_root: Path, number: int) -> dict | None:
     detail["costDisplay"] = format_cost(usage, decimals=4) or USAGE_NONE
     detail["costStatus"] = cost_status(usage)
     try:
-        size = iteration_output_path(run_root, number).stat().st_size
+        size = stat_in_run_dir(run_root, f"{below}/{OUTPUT_FILENAME}").st_size
     except OSError:
         size = 0
     detail["transcriptBytes"] = size
@@ -5485,12 +5707,14 @@ def iteration_detail(run_root: Path, number: int) -> dict | None:
     # `hasTranscript`/`transcriptBytes` just above) -- a stat, never a read, so
     # a caller that only wants the timeline row does not pay for it.
     try:
-        psize = iteration_prompt_path(run_root, number).stat().st_size
+        psize = stat_in_run_dir(run_root, f"{below}/{PROMPT_FILENAME}").st_size
     except OSError:
         psize = 0
     detail["promptBytes"] = psize
     detail["hasPrompt"] = psize > 0
-    detail["archivedAttempts"] = len(iteration_attempt_dirs(run_root, number))
+    attempts = f"{below}/{ITERATION_ATTEMPTS_DIR}"
+    detail["archivedAttempts"] = sum(
+        name.isdigit() for name in run_dir_names(run_root, attempts, RUN_DIR_DIR))
     # v0.13 task 012 (#92): the contract violation(s) this iteration itself
     # recorded, if any -- joined from events.jsonl, never a new persisted
     # field (see `contract_fault_for_iteration`'s own module note).
@@ -5545,17 +5769,17 @@ def read_iteration_prompt(run_root: Path, number: int) -> str:
     ENGINE writes once at the start of the iteration
     (`engine.loop._run_iteration_once`), not a JSONL stream, so none of
     `log_merge`/`log_render`'s shaping applies -- this is the ONE place that
-    reads it back, the `iteration_prompt_path` name-owning discipline applied
-    to the read side too.
+    reads it back, under the name `log_merge.PROMPT_FILENAME` owns.
 
     An iteration dir with no `prompt.md` (or a blank one) answers with
     `ITERATION_NO_PROMPT_NOTICE` -- the `NO_TRANSCRIPT`/`RUN_DOCUMENT_ABSENT`
     discipline applied a third time, so the region says *why* it is empty
     instead of looking broken.
     """
-    path = iteration_prompt_path(Path(run_root), number)
     try:
-        text = path.read_text(errors="replace")
+        text = read_run_text(
+            run_root, f"{ITERATIONS_DIR}/{number:04d}/{PROMPT_FILENAME}",
+            errors="replace")
     except OSError:
         return ITERATION_NO_PROMPT_NOTICE
     return text if text.strip() else ITERATION_NO_PROMPT_NOTICE
@@ -5877,12 +6101,15 @@ def read_tasks_doc(
     attempts: int = TASKS_READ_ATTEMPTS,
     delay: float = TASKS_READ_DELAY,
     persist: bool = True,
+    below: str = "",
 ) -> TasksRead:
     """Read `<run_root>/tasks.json` without ever inventing an empty plan.
 
     See the block comment above for the semantics. `persist=False` makes the
     read strictly side-effect free (no `.tasks-last-good.json` write) -- what a
-    read-only viewer of somebody else's run dir passes.
+    read-only viewer of somebody else's run dir passes. `below` names the
+    directory of the run dir to read in, for an archived approach's plan. A
+    link in the file's place, or on the way there, reads as an unreadable file.
 
     Deliberately a plain function over a path, like `prd_path()`: the
     host-side CLI and hub server must be able to read a registry run dir
@@ -5890,12 +6117,13 @@ def read_tasks_doc(
     directories).
     """
     root = Path(run_root)
-    path = root / "tasks.json"
-    key = os.path.abspath(path)
+    prefix = f"{below}/" if below else ""
+    name = f"{prefix}tasks.json"
+    key = os.path.abspath(root / name)
     last_error: str | None = None
     for attempt in range(max(1, attempts)):
         try:
-            raw = path.read_bytes()
+            raw = read_in_run_dir(root, name)
         except FileNotFoundError:
             return TasksRead(doc={}, source="absent", stale=False)
         except OSError as exc:  # unreadable for some other reason
@@ -5918,8 +6146,9 @@ def read_tasks_doc(
         if attempt + 1 < max(1, attempts):
             time.sleep(delay)
     good = _remembered_tasks(key)
+    cache = prefix + TASKS_LAST_GOOD_NAME
     if good is None:
-        good = read_json(root / TASKS_LAST_GOOD_NAME, None)
+        good = read_run_json(root, cache)
         if isinstance(good, dict):
             _remember_tasks(key, good)
         else:
@@ -5930,9 +6159,8 @@ def read_tasks_doc(
         # Only ever written on the sad path, so the cache can never become a
         # second source of truth the happy path also maintains.
         try:
-            cache = root / TASKS_LAST_GOOD_NAME
-            if read_json(cache, None) != good:
-                atomic_write_json(cache, good)
+            if read_run_json(root, cache) != good:
+                write_in_run_dir(root, cache, json.dumps(good, indent=2) + "\n")
         except OSError:
             pass  # read-only/vanished run dir: the in-memory fallback still works
     return TasksRead(doc=good, source="last-good", stale=True, error=last_error)
@@ -6465,7 +6693,7 @@ def settled_petitioned_task_ids_on_disk(run_root: Path, tasks, *,
     if not petitioned:
         return frozenset()
     root = Path(run_root)
-    status = read_json(root / "status.json", {})
+    status = read_run_json(root, "status.json", {})
     try:
         approach = int((status if isinstance(status, dict) else {})
                        .get("approach") or 1)
@@ -9627,8 +9855,28 @@ def _document_body(path: Path, redact_config_dir: Path | None) -> tuple[str, boo
     return redact_job_yaml(text, config_dir=redact_config_dir), True
 
 
+def _read_run_document(run_root: Path, name: str, entry: dict, *,
+                       bodies: bool) -> None:
+    """Fill a `run_documents` entry from `run_root/name`: its size, and with
+    `bodies` its text, both of the one file opened."""
+    try:
+        entry["bytes"] = stat_in_run_dir(run_root, name).st_size
+    except OSError:
+        return
+    entry["exists"] = True
+    if not bodies:
+        return
+    try:
+        with io.TextIOWrapper(open_in_run_dir(run_root, name),
+                              errors="replace") as document:
+            entry["bytes"] = os.fstat(document.fileno()).st_size
+            entry["body"] = document.read()
+    except OSError:
+        entry["body"] = RUN_DOCUMENT_UNREADABLE
+
+
 def run_documents(run_root: Path, config_dir: Path | None = None, *,
-                  bodies: bool = True) -> list[dict]:
+                  bodies: bool = True, below: str = "") -> list[dict]:
     """Every known state document of a run, in `RUN_DOCUMENTS` order.
 
     One entry per document, present or not -- *which* documents exist is
@@ -9655,39 +9903,50 @@ def run_documents(run_root: Path, config_dir: Path | None = None, *,
     host-side, `/config` inside the container). Optional, so a caller holding
     only a run dir still gets the three run-dir documents.
 
+    A document in the run dir is read through the run directory helpers: one
+    that is a link, or behind one, does not exist. `below` names the directory
+    of the run dir that holds them, for an archived approach's copies.
+
     A plain function over paths, like `prd_path`/`steering_entries`: a
     read-only viewer must never construct a `RunDir` (whose `__post_init__`
     creates directories in somebody else's run dir).
     """
-    root = Path(run_root)
+    root = Path(run_root) / below
     cdir = Path(config_dir) if config_dir is not None else None
     out = []
     for key, filename, where, title in RUN_DOCUMENTS:
+        # `name` is set for a document below the run dir, which the job writes
+        name = None
         if where == DOC_IN_RUN:
-            base = root
+            base, name = root, filename
         elif where == DOC_IN_ARTIFACTS:
             base = root / ARTIFACTS_DIR_NAME
+            name = f"{ARTIFACTS_DIR_NAME}/{filename}"
         else:
             base = cdir
+        if name is not None and below:
+            name = f"{below}/{name}"
         entry = {"key": key, "name": filename, "where": where, "title": title,
                  "available": base is not None, "exists": False, "bytes": 0,
                  "redacted": False}
         path = (base / filename) if base is not None else None
         if path is not None:
             entry["path"] = str(path)
+        if name is not None:
+            _read_run_document(Path(run_root), name, entry, bodies=bodies)
+        elif path is not None:
             try:
                 entry["exists"] = path.is_file()
                 entry["bytes"] = path.stat().st_size if entry["exists"] else 0
             except OSError:
                 entry["exists"] = False
-        if entry["exists"] and bodies and path is not None:
+        if name is None and entry["exists"] and bodies and path is not None:
             # The config dir is BOTH where `job.yaml` lives and where this
             # run's own secret values are staged, so it is exactly what the
             # redactor needs. A run-dir document is prose the agent wrote and
             # is served verbatim (transcript bytes were already scrubbed at
             # write time -- see docs/architecture.md's redaction section).
-            body, redacted = _document_body(
-                path, cdir if where == DOC_IN_CONFIG else None)
+            body, redacted = _document_body(path, cdir)
             entry["body"] = body
             entry["redacted"] = redacted
         out.append(entry)
@@ -9957,20 +10216,27 @@ def archived_approach_dir(run_root: Path, approach: int) -> Path:
 
 def archived_approach_numbers(run_root: Path) -> list[int]:
     """Every archived approach for a run, sorted numerically -- a directory
-    name that is not a plain integer (nothing `_archive_approach` ever
-    writes) is skipped rather than raising."""
-    adir = archived_approaches_dir(run_root)
-    if not adir.is_dir():
-        return []
+    whose name is not the one `archived_approach_dir` gives its number (nothing
+    `_archive_approach` ever writes) is skipped rather than raising. So is a
+    link."""
     numbers = []
-    for p in adir.iterdir():
-        if not p.is_dir():
-            continue
+    for name in run_dir_names(run_root, APPROACHES_DIR_NAME, RUN_DIR_DIR):
         try:
-            numbers.append(int(p.name))
+            number = int(name)
         except ValueError:
             continue
+        if name == archived_approach_dir(run_root, number).name:
+            numbers.append(number)
     return sorted(numbers)
+
+
+def read_archived_tasks(run_root: Path, approach: int) -> "TasksRead | None":
+    """The archived `tasks.json` of `approach`, or None when this approach was
+    never archived: a link at its directory or at the file is none."""
+    below = f"{APPROACHES_DIR_NAME}/{approach:02d}"
+    if run_dir_kind(run_root, f"{below}/tasks.json") != RUN_DIR_FILE:
+        return None
+    return read_tasks_doc(run_root, persist=False, below=below)
 
 
 def archived_approach_summary(run_root: Path, approach: int) -> dict | None:
@@ -9978,10 +10244,9 @@ def archived_approach_summary(run_root: Path, approach: int) -> dict | None:
     `tasks.json` -- never recomputed from the live plan. None when this
     approach was never archived (caller -> a clean error/404, not a
     fabricated zero-count row)."""
-    adir = archived_approach_dir(run_root, approach)
-    if not (adir / "tasks.json").is_file():
+    res = read_archived_tasks(run_root, approach)
+    if res is None:
         return None
-    res = read_tasks_doc(adir, persist=False)
     counts = res.counts
     return {"approach": approach, "counts": counts,
             "summary": format_task_counts(counts), **res.contract}
@@ -10310,11 +10575,11 @@ def archived_approach_view(run_root: Path, approach: int) -> dict | None:
     always-absent entry with no `config_dir` to blame; a caller that wants
     those still has the live document endpoints.
     """
-    adir = archived_approach_dir(run_root, approach)
-    if not (adir / "tasks.json").is_file():
+    res = read_archived_tasks(run_root, approach)
+    if res is None:
         return None
-    res = read_tasks_doc(adir, persist=False)
-    docs = {d["key"]: d for d in run_documents(adir, None, bodies=True)
+    below = f"{APPROACHES_DIR_NAME}/{approach:02d}"
+    docs = {d["key"]: d for d in run_documents(run_root, None, below=below)
             if d["key"] in ("notes", "findings")}
     return {"approach": approach, "tasks": res.payload,
             "notice": res.notice or "",
@@ -10370,6 +10635,10 @@ ARTIFACT_SNIFF_BYTES = 8192
 ARTIFACT_KIND_TEXT = "text"
 ARTIFACT_KIND_IMAGE = "image"
 ARTIFACT_KIND_BINARY = "binary"
+# A link the job left in `artifacts/` (B.3): listed by name, never followed.
+ARTIFACT_KIND_LINK = "link"
+ARTIFACT_LINK = "(a symbolic link: not followed)"
+ARTIFACT_LINK_SIZE = "(link)"
 
 # The four raster signatures ralphd is willing to call "previewable" -- the
 # same allow-list the raw byte route (task 023) will serve a `Content-Type`
@@ -10467,7 +10736,7 @@ def artifact_key(name) -> str | None:
     """The well-known key for a name -- the key itself or the path it stands
     for (`report`, `reflection/report.md`), case-insensitively -- or None for
     any other artifact (which is addressed by its path and has no key)."""
-    wanted = str(name or "").strip().replace("\\", "/").lower()
+    wanted = str(name or "").lower()
     wanted = wanted.removeprefix(f"{ARTIFACTS_DIR_NAME}/")
     for key, path, _ in ARTIFACT_ALIASES:
         if wanted in (key, path.lower()):
@@ -10494,13 +10763,15 @@ def artifact_relpath(name) -> str | None:
     (`artifacts/reflection/report.md`), so every spelling a listing shows also
     works as an argument.
 
+    A backslash is a character of a name like any other.
+
     None for anything that is not addressing an artifact: an empty name, an
     absolute path, or one containing `..`. That last one is the traversal
     guard, and it lives HERE rather than in each caller precisely because the
     hub (task 024) puts this string in a URL -- one resolver, one guard.
     """
-    raw = str(name or "").strip().replace("\\", "/")
-    if "\x00" in raw or raw.startswith("/"):
+    raw = str(name or "")
+    if not raw.strip() or "\x00" in raw or raw.startswith("/"):
         return None
     for key, path, _ in ARTIFACT_ALIASES:
         if raw.lower() == key:
@@ -10542,11 +10813,13 @@ def artifact_entry(run_root: Path, rel_path: str, *,
                   `job.yaml` can be) -- kept so the shared size/absence
                   wordings apply unchanged,
       `exists`    whether the file is there,
-      `bytes`     its size on disk (0 when absent),
+      `bytes`     its size on disk (0 when absent, None for a link),
       `isText`    whether it can be printed at all (`ARTIFACT_BINARY` if not),
       `imageMime` the sniffed `Content-Type` (task 023's allow-list) when
                   `kind` is `ARTIFACT_KIND_IMAGE`, else None,
-      `kind`      `ARTIFACT_KIND_TEXT`/`_IMAGE`/`_BINARY` -- the ONE
+      `kind`      `ARTIFACT_KIND_LINK` for a link, or for a file behind one
+                  (B.3): `exists` is False then and nothing is read; else
+                  `ARTIFACT_KIND_TEXT`/`_IMAGE`/`_BINARY` -- the ONE
                   server-decided answer (task 022, #54) both `ralphctl
                   artifacts ls` and the hub's artifacts panel show, sniffed
                   from magic bytes and never from the extension,
@@ -10557,27 +10830,22 @@ def artifact_entry(run_root: Path, rel_path: str, *,
                   string would read like an empty file (`artifact_body` turns
                   each of those into its own wording).
     """
-    rel = str(rel_path).replace("\\", "/")
+    rel = str(rel_path)
     path = Path(run_root) / ARTIFACTS_DIR_NAME / rel
+    name = f"{ARTIFACTS_DIR_NAME}/{rel}"
     entry = {"path": rel, "key": artifact_key(rel), "title": artifact_title(rel),
              "file": str(path), "available": True, "exists": False,
              "bytes": 0, "isText": True, "imageMime": None,
              "kind": ARTIFACT_KIND_TEXT}
-    try:
-        entry["exists"] = path.is_file()
-        if entry["exists"]:
-            entry["bytes"] = path.stat().st_size
-    except OSError:
-        entry["exists"] = False
-        return entry
-    if not entry["exists"]:
-        return entry
     # ONE open, and at most `ARTIFACT_PREVIEW_MAX_BYTES` read in total: the
     # sniff head is the body's own first bytes, and the rest of the body
     # continues from where the sniff stopped. Truncation is decided from the
     # size on disk, never by reading a byte past the cap to see if one exists.
     try:
-        with path.open("rb") as fh:
+        entry["bytes"] = stat_in_run_dir(run_root, name).st_size
+        entry["exists"] = True
+        with open_in_run_dir(run_root, name) as fh:
+            entry["bytes"] = os.fstat(fh.fileno()).st_size
             head = fh.read(ARTIFACT_SNIFF_BYTES)
             entry["isText"] = _artifact_is_text(head)
             entry["imageMime"] = _sniff_image_mime(head)
@@ -10588,8 +10856,13 @@ def artifact_entry(run_root: Path, rel_path: str, *,
                 data = head
                 if len(head) == ARTIFACT_SNIFF_BYTES:
                     data += fh.read(ARTIFACT_PREVIEW_MAX_BYTES - len(head))
-    except OSError:
-        entry["body"] = RUN_DOCUMENT_UNREADABLE
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            entry.update(exists=False, bytes=None, kind=ARTIFACT_KIND_LINK)
+        elif entry["exists"]:
+            entry["body"] = RUN_DOCUMENT_UNREADABLE
+        return entry
+    except ValueError:
         return entry
     if data is not None:
         if (len(data) >= ARTIFACT_PREVIEW_MAX_BYTES
@@ -10609,27 +10882,36 @@ def artifact_entry(run_root: Path, rel_path: str, *,
     return entry
 
 
+def _artifacts_dir_is_link(run_root: Path) -> bool:
+    """Whether `artifacts/` itself is a link: a listing then shows that one link,
+    under the name `ARTIFACTS_DIR_NAME`, and nothing of where it leads."""
+    try:
+        return run_dir_kind(run_root, ARTIFACTS_DIR_NAME) == RUN_DIR_LINK
+    except OSError:
+        return False
+
+
 def artifact_entries(run_root: Path, *, bodies: bool = False) -> list[dict]:
     """Every file under a run's `artifacts/`, in path order, as `artifact_entry`
     dicts. Bodies are off by default: a listing of a run's artifacts must not
     ship the artifacts themselves (the hub polls it).
 
-    Only regular files: the directories are structure, not answers, and an
-    empty `artifacts/` (or none at all) is simply an empty list, which the
-    caller pairs with `NO_ARTIFACTS`.
+    Regular files and links, the latter of kind `ARTIFACT_KIND_LINK`: the
+    directories are structure, not answers, and an empty `artifacts/` (or none
+    at all) is simply an empty list, which the caller pairs with `NO_ARTIFACTS`.
+    A link in the place of `artifacts/` is the one entry `artifacts`.
 
     A plain function over paths, like `run_documents`/`steering_entries`: a
     read-only viewer must never construct a `RunDir` (whose `__post_init__`
     creates directories in somebody else's run dir).
     """
-    root = Path(run_root) / ARTIFACTS_DIR_NAME
-    try:
-        found = sorted(p for p in root.rglob("*") if p.is_file())
-    except OSError:
-        return []
-    return [artifact_entry(run_root, p.relative_to(root).as_posix(),
-                           bodies=bodies)
-            for p in found]
+    if _artifacts_dir_is_link(run_root):
+        return [{**artifact_entry(run_root, ARTIFACTS_DIR_NAME, bodies=False),
+                 "file": str(Path(run_root) / ARTIFACTS_DIR_NAME)}]
+    found = [rel for rel, kind in walk_run_dir(run_root, ARTIFACTS_DIR_NAME)
+             if kind in (RUN_DIR_FILE, RUN_DIR_LINK)]
+    return [artifact_entry(run_root, rel, bodies=bodies)
+            for rel in sorted(found, key=lambda rel: rel.split("/"))]
 
 
 def artifact_kind_for_name(name) -> str:
@@ -10654,8 +10936,8 @@ def _clamp_page(offset, limit) -> tuple[int, int]:
     return offset, max(1, min(limit, ARTIFACT_LIST_MAX_LIMIT))
 
 
-def _count_files(directory: str) -> int:
-    return sum(len(files) for _, _, files in os.walk(directory))
+def _count_files(run_root: Path, name: str) -> int:
+    return sum(kind == RUN_DIR_FILE for _, kind in walk_run_dir(run_root, name))
 
 
 def artifact_listing(run_root: Path, *, offset=0, limit=None, q: str = "",
@@ -10668,7 +10950,9 @@ def artifact_listing(run_root: Path, *, offset=0, limit=None, q: str = "",
     resolver, no second guard here). Each entry is `{path, name, size, mtime,
     kind}`: `path` is relative to `artifacts/` (what the view/download routes
     take back), `kind` comes from the extension alone, and the page's files
-    are `stat`ed, never read.
+    are `stat`ed, never read. A link has kind `ARTIFACT_KIND_LINK` and neither
+    `size` nor `mtime` (both None). When `artifacts/` itself is a link, the
+    listing of its root, flat or `top`, is that one link, named `artifacts`.
 
     Without `dir` the listing is every file under the tree, flat, in path
     order. With `dir` it is that directory's direct children only: its
@@ -10684,7 +10968,6 @@ def artifact_listing(run_root: Path, *, offset=0, limit=None, q: str = "",
     tree costs a directory walk plus 200 stats.
     """
     offset, limit = _clamp_page(offset, limit)
-    base = Path(run_root) / ARTIFACTS_DIR_NAME
     rel_dir = ""
     if str(dir or "") != "":
         resolved = artifact_relpath(dir)
@@ -10692,42 +10975,44 @@ def artifact_listing(run_root: Path, *, offset=0, limit=None, q: str = "",
             return None
         rel_dir = resolved
     needle = str(q or "").lower()
-    found: list[tuple[int, str, str]] = []  # (sort group, rel path, abs path)
-    try:
-        if rel_dir or top:
-            with os.scandir(base / rel_dir if rel_dir else base) as it:
-                children = list(it)
-            for child in children:
-                rel = f"{rel_dir}/{child.name}" if rel_dir else child.name
-                try:
-                    if child.is_dir(follow_symlinks=False):
-                        found.append((0, rel, child.path))
-                    elif child.is_file():
-                        found.append((1, rel, child.path))
-                except OSError:
-                    continue
-        else:
-            for root, dirs, files in os.walk(base):
-                prefix = os.path.relpath(root, base).replace(os.sep, "/")
-                prefix = "" if prefix == "." else prefix + "/"
-                for name in files:
-                    found.append((1, prefix + name, os.path.join(root, name)))
-    except OSError:
-        found = []
+    found: list[tuple[int, str, str]] = []  # (sort group, rel path, kind)
+    if not rel_dir and _artifacts_dir_is_link(run_root):
+        found = [(1, ARTIFACTS_DIR_NAME, RUN_DIR_LINK)]
+    elif rel_dir or top:
+        try:
+            children = list_run_dir(run_root, f"{ARTIFACTS_DIR_NAME}/{rel_dir}"
+                                    if rel_dir else ARTIFACTS_DIR_NAME)
+        except OSError:
+            children = []
+        for child in children:
+            rel = f"{rel_dir}/{child.name}" if rel_dir else child.name
+            if child.kind != RUN_DIR_OTHER:
+                found.append((0 if child.kind == RUN_DIR_DIR else 1, rel,
+                              child.kind))
+    else:
+        found = [(1, rel, kind)
+                 for rel, kind in walk_run_dir(run_root, ARTIFACTS_DIR_NAME)
+                 if kind in (RUN_DIR_FILE, RUN_DIR_LINK)]
     if needle:
         found = [f for f in found if needle in f[1].lower()]
     found.sort(key=lambda f: (f[0], f[1]))
     entries = []
-    for group, rel, absolute in found[offset:offset + limit]:
+    for _group, rel, kind in found[offset:offset + limit]:
         name = rel.rsplit("/", 1)[-1]
+        below = f"{ARTIFACTS_DIR_NAME}/{rel}"
+        if kind == RUN_DIR_LINK:
+            entries.append({"path": rel, "name": name, "mtime": None,
+                            "size": None, "kind": ARTIFACT_KIND_LINK})
+            continue
         try:
-            st = os.stat(absolute)
+            st = (stat_dir_in_run_dir if kind == RUN_DIR_DIR
+                  else stat_in_run_dir)(run_root, below)
         except OSError:
             continue
         entry = {"path": rel, "name": name, "mtime": round(st.st_mtime, 3)}
-        if group == 0:
+        if kind == RUN_DIR_DIR:
             entry.update(size=0, kind=ARTIFACT_KIND_DIR,
-                         fileCount=_count_files(absolute))
+                         fileCount=_count_files(run_root, below))
         else:
             entry.update(size=st.st_size, kind=artifact_kind_for_name(name))
         entries.append(entry)
@@ -10752,24 +11037,21 @@ def artifact_summary(run_root: Path) -> dict:
     by `stat`ing those few paths, never by listing the tree. No file is read
     or sniffed.
     """
-    base = Path(run_root) / ARTIFACTS_DIR_NAME
     count = 0
     capped = False
-    try:
-        for _root, _dirs, files in os.walk(base):
-            count += len(files)
-            if count >= ARTIFACT_SUMMARY_COUNT_CAP:
-                count = ARTIFACT_SUMMARY_COUNT_CAP
-                capped = True
-                break
-    except OSError:
-        pass
+    for _rel, kind in walk_run_dir(run_root, ARTIFACTS_DIR_NAME):
+        if kind != RUN_DIR_FILE:
+            continue
+        count += 1
+        if count >= ARTIFACT_SUMMARY_COUNT_CAP:
+            count = ARTIFACT_SUMMARY_COUNT_CAP
+            capped = True
+            break
     aliases = []
     for key, rel, title in ARTIFACT_ALIASES:
         try:
-            if not (base / rel).is_file():
-                continue
-            size = (base / rel).stat().st_size
+            size = stat_in_run_dir(run_root,
+                                   f"{ARTIFACTS_DIR_NAME}/{rel}").st_size
         except OSError:
             continue
         aliases.append({"key": key, "path": rel, "title": title,
@@ -10778,21 +11060,33 @@ def artifact_summary(run_root: Path) -> dict:
 
 
 def artifact_download(run_root: Path, name) -> dict | None:
-    """What the download route streams for `name`: `{file, size, filename}`
-    (`file` a Path to open, never read whole here), or None when `name` cannot
-    address an artifact (`artifact_relpath`'s guard -- the one resolver) or
-    names no regular file. Any kind, any size: the caller streams it."""
+    """What the download route streams for `name`: `{name, size, filename}`
+    (`name` the file's path below the run directory, to open with
+    `open_in_run_dir`), or None when `name` cannot address an artifact
+    (`artifact_relpath`'s guard -- the one resolver) or names no regular file
+    reached without a link. Any kind, any size: the caller streams it."""
     rel = artifact_relpath(name)
     if rel is None:
         return None
-    path = Path(run_root) / ARTIFACTS_DIR_NAME / rel
+    below = f"{ARTIFACTS_DIR_NAME}/{rel}"
     try:
-        if not path.is_file():
-            return None
-        size = path.stat().st_size
-    except OSError:
+        with open_in_run_dir(run_root, below) as opened:
+            size = os.fstat(opened.fileno()).st_size
+    except (OSError, ValueError):
         return None
-    return {"file": path, "size": size, "filename": path.name}
+    return {"name": below, "size": size, "filename": rel.rsplit("/", 1)[-1]}
+
+
+def artifact_is_link(run_root: Path, name) -> bool:
+    """Whether `name` addresses a link, or a path behind one (B.3)."""
+    rel = artifact_relpath(name)
+    if rel is None:
+        return False
+    try:
+        return run_dir_kind(run_root,
+                            f"{ARTIFACTS_DIR_NAME}/{rel}") == RUN_DIR_LINK
+    except OSError:
+        return False
 
 
 def artifact(run_root: Path, name, *, bodies: bool = True) -> dict | None:
@@ -10818,13 +11112,13 @@ def artifact_raw(run_root: Path, name) -> dict | None:
 
     For a name that DOES resolve, this never guesses a `Content-Type` from
     the URL or the extension -- only a file whose SNIFFED kind is
-    `ARTIFACT_KIND_IMAGE` (the same sniff `artifact_entry` already runs) and
+    `ARTIFACT_KIND_IMAGE` (the same magic-byte sniff `artifact_entry` runs) and
     whose size is at or under `ARTIFACT_INLINE_MAX_BYTES` is ever answered
     with its real bytes and a `Content-Type` drawn from
     `ARTIFACT_IMAGE_MIME_TYPES`. Everything else -- text, opaque binary, a
     file that was never written, or an image over the cap -- answers with
     `contentType=None` and today's `pull` wording (`ARTIFACT_BINARY`) as
-    `body`, so a browser is never handed a stream of bytes it cannot make
+    `body` (`ARTIFACT_LINK` for a link, which is not followed), so a browser is never handed a stream of bytes it cannot make
     sense of; it gets the exact sentence a terminal already prints instead.
 
     Returns a dict with:
@@ -10835,22 +11129,29 @@ def artifact_raw(run_root: Path, name) -> dict | None:
     rel = artifact_relpath(name)
     if rel is None:
         return None
-    entry = artifact_entry(run_root, rel, bodies=False)
-    if (not entry["exists"] or entry["kind"] != ARTIFACT_KIND_IMAGE
-            or entry["bytes"] > ARTIFACT_INLINE_MAX_BYTES):
-        return {"contentType": None, "body": ARTIFACT_BINARY.encode()}
-    path = Path(run_root) / ARTIFACTS_DIR_NAME / rel
+    wording = ARTIFACT_BINARY
     try:
-        data = path.read_bytes()
-    except OSError:
-        return {"contentType": None, "body": ARTIFACT_BINARY.encode()}
-    return {"contentType": entry["imageMime"], "body": data}
+        with open_in_run_dir(run_root,
+                             f"{ARTIFACTS_DIR_NAME}/{rel}") as opened:
+            if os.fstat(opened.fileno()).st_size <= ARTIFACT_INLINE_MAX_BYTES:
+                data = opened.read(ARTIFACT_INLINE_MAX_BYTES + 1)
+                mime = _sniff_image_mime(data)
+                if mime and len(data) <= ARTIFACT_INLINE_MAX_BYTES:
+                    return {"contentType": mime, "body": data}
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            wording = ARTIFACT_LINK
+    except ValueError:
+        pass
+    return {"contentType": None, "body": wording.encode()}
 
 
 def format_artifact_size(entry: dict) -> str:
     """One artifact's size cell -- the document rule
     (`format_run_document_size`) applied to artifacts, so a file's size and its
     absence are worded identically wherever ralphd shows a file."""
+    if entry.get("kind") == ARTIFACT_KIND_LINK:
+        return ARTIFACT_LINK_SIZE
     return format_run_document_size(entry)
 
 
@@ -10888,7 +11189,9 @@ def artifact_summary_lines(entry: dict) -> list[str]:
 
 def artifact_body(entry: dict) -> str:
     """An artifact's body as something always printable: the text itself, or
-    the one wording for blank / never-written / unreadable / binary."""
+    the one wording for blank / never-written / unreadable / binary / link."""
+    if isinstance(entry, dict) and entry.get("kind") == ARTIFACT_KIND_LINK:
+        return ARTIFACT_LINK
     if not isinstance(entry, dict) or not entry.get("exists"):
         return RUN_DOCUMENT_ABSENT
     if entry.get("kind", ARTIFACT_KIND_TEXT) != ARTIFACT_KIND_TEXT:
@@ -11090,9 +11393,9 @@ def router_call_entries(run_root: Path) -> list[dict]:
     decisions.jsonl line number, which is the same thing for a file without
     blank lines).
     """
-    path = Path(run_root) / ARTIFACTS_DIR_NAME / "router" / ROUTER_DECISIONS_FILENAME
+    name = f"{ARTIFACTS_DIR_NAME}/router/{ROUTER_DECISIONS_FILENAME}"
     try:
-        lines = path.read_text().splitlines()
+        lines = read_run_text(run_root, name).splitlines()
     except OSError:
         lines = []
     shaped: list[tuple[str, dict]] = []
@@ -11400,7 +11703,7 @@ def read_events(run_root: Path, types=None, limit: int | None = None) -> list[di
     wanted = set(types) if types else None
     out: list[dict] = []
     try:
-        with open(Path(run_root) / "events.jsonl") as f:
+        with io.TextIOWrapper(open_in_run_dir(run_root, "events.jsonl")) as f:
             for line in f:
                 line = line.strip()
                 if not line:
@@ -11443,7 +11746,9 @@ def _last_fault_iteration(run_root: Path) -> dict | None:
     fault" is the one an operator is asking about, and a finished run's
     earlier faults are still readable through `ralphctl iteration`.
     """
-    for number in reversed(iteration_numbers(Path(run_root))):
+    numbers = [int(name) for name in run_dir_names(run_root, ITERATIONS_DIR, RUN_DIR_DIR)
+               if name.isdecimal()]
+    for number in sorted(numbers, reverse=True):
         detail = iteration_detail(Path(run_root), number)
         if not isinstance(detail, dict):
             continue
@@ -11589,7 +11894,7 @@ def fault_explanation(run_root: Path) -> dict:
     recorded `abortReason` verbatim rather than attributing it to anyone.
     """
     root = Path(run_root)
-    status = read_json(root / "status.json", {}) or {}
+    status = read_run_json(root, "status.json", {}) or {}
     if not isinstance(status, dict):
         status = {}
     events = read_events(root, FAULT_EVENT_TYPES)
@@ -12625,7 +12930,7 @@ def cost_breakdown(run_root: Path, spend_caps: list | None = None) -> dict:
     `ralphctl status` and the hub's usage card show -- so a breakdown can never
     disagree with the number next to it.
     """
-    status = read_json(run_root / "status.json", {})
+    status = read_run_json(run_root, "status.json", {})
     if not isinstance(status, dict):
         status = {}
     usage = status.get("usage")
@@ -12933,13 +13238,10 @@ def rebuild_spend(run_root: Path, *, exclude: int | None = None) -> dict:
     nothing. `exclude` leaves one iteration number out: the iteration
     `record_spend` is about to add, whose record is already on disk."""
     doc: dict = {"overall": {}, "byApproach": {}}
-    itdir = Path(run_root) / "iterations"
-    if not itdir.is_dir():
-        return doc
-    for d in sorted(itdir.iterdir()):
-        if not (d.is_dir() and d.name.isdigit()) or int(d.name) == exclude:
+    for name in run_dir_names(run_root, ITERATIONS_DIR, RUN_DIR_DIR):
+        if not name.isdigit() or int(name) == exclude:
             continue
-        meta = read_json(d / "meta.json", {})
+        meta = read_run_json(run_root, f"{ITERATIONS_DIR}/{name}/meta.json", {})
         if not isinstance(meta, dict) or not meta.get("endedAt"):
             continue
         doc = add_spend(doc, meta.get("approach"), meta.get("phase"),

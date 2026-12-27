@@ -56,6 +56,7 @@ from __future__ import annotations
 
 import contextvars
 import dataclasses
+import hashlib
 import http.client
 import json
 import mimetypes
@@ -64,6 +65,7 @@ import socket
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -73,6 +75,7 @@ from .. import __version__, collapse_index, render_index
 from ..engine.config import MUTATING_METHODS, JobConfig
 from ..engine import spend_caps as spend_caps_mod
 from ..engine.state import (
+    NAMESPACE_FILE,
     CORRELATION_HEADER,
     valid_correlation_id,
     names_another_run,
@@ -131,7 +134,11 @@ from ..engine.state import (
     parse_utc,
     prd_path,
     read_iteration_prompt,
+    read_run_json,
+    read_run_text,
     read_tasks_doc,
+    stat_dir_in_run_dir,
+    stat_in_run_dir,
     settled_petitioned_task_ids_on_disk,
     router_call_entries,
     run_document,
@@ -146,6 +153,9 @@ from ..engine.state import (
     task_totals_zero,
     task_transition_history,
     tasks_read_notice,
+    ARTIFACT_LINK,
+    artifact_is_link,
+    open_in_run_dir,
 )
 from ..log_merge import (
     NO_TRANSCRIPT,
@@ -154,8 +164,10 @@ from ..log_merge import (
     iteration_numbers,
     iteration_output_path,
     merged_lines,
+    stat_run_path,
 )
 from . import llm_profiles
+from .endpoint import ENDPOINT_FILE, no_endpoint_message, open_engine, run_endpoint
 from .versions import compare_versions
 from .log_render import new_render_state, render_tail_lines, render_to_lines
 
@@ -281,8 +293,9 @@ DELETE_TERMINATION_REASON = "stopped by operator (hub delete)"
 
 
 def _read_json(path: Path, default=None):
-    """Read one small JSON document off disk, defaulting when it is absent or
-    mid-write.
+    """Read one small JSON document of a run directory (`path` is the run
+    directory plus the file's name), defaulting when it is absent, a link,
+    unreadable or mid-write.
 
     Deliberately NOT for `tasks.json` (task 004, #15): collapsing a
     `JSONDecodeError` into `{"tasks": []}` is exactly how "the plan vanished
@@ -298,20 +311,22 @@ def _read_json(path: Path, default=None):
             "read tasks.json through engine.state.read_tasks_doc(persist=False), "
             "not _read_json: an unparseable plan must not become an empty one")
     try:
-        return json.loads(path.read_text())
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return read_run_json(path.parent, path.name, default)
+    except OSError:
         return default
 
 
-def host_meta(reg: Path, run_id: str) -> dict:
-    return _read_json(reg / "runs" / run_id / "host.json", {}) or {}
+def _is_run_name(run_id: str) -> bool:
+    """Whether the run id of a request can name a directory below `runs/`: `.`,
+    `..` and a name with a separator are no run, however they are encoded."""
+    name = unquote(run_id)
+    return name not in ("", ".", "..") and "/" not in name and "\\" not in name
 
 
 # Task 003 (requirement A, #201): the same host-only, never-mounted-into-
 # any-container path `cli.main.control_creds_dir` builds -- kept as a small
-# duplicate rather than an import from `cli.main` (which this module never
-# imports from, mirroring `host_meta`'s own pre-existing duplication of the
-# host-side path convention) so the hub's control sends (#155's flow) read
+# duplicate rather than an import from `cli.main` (which this module does not
+# import at load time) so the hub's control sends (#155's flow) read
 # `.api-token`/`.control-token` from the same place `ralphctl` itself does.
 def _control_creds_dir(reg: Path, run_id: str) -> Path:
     return reg / "control" / run_id
@@ -320,8 +335,8 @@ def _control_creds_dir(reg: Path, run_id: str) -> Path:
 def _api_reachable(reg: Path, run_id: str, timeout: float = API_PROBE_TIMEOUT_S) -> bool:
     """Task 024 (#8): does the run's container API accept a connection?
 
-    A bare TCP connect (no HTTP request, no auth) to the port `host.json`
-    records -- the cheapest possible "is the engine still there" question,
+    A bare TCP connect (no HTTP request, no auth) to the address of the host's
+    endpoint record -- the cheapest possible "is the engine still there" question,
     which is all the run list needs in order to tell a healthy running run
     from one whose container died without recording a terminal state.
 
@@ -330,16 +345,11 @@ def _api_reachable(reg: Path, run_id: str, timeout: float = API_PROBE_TIMEOUT_S)
     tests/test_cli_ui.py), and "the API answers" is exactly the fact the
     run-detail proxy already reports as `live`.
     """
-    api_url = host_meta(reg, run_id).get("apiUrl")
-    if not api_url:
+    endpoint, _ = run_endpoint(reg, run_id)
+    if endpoint is None:
         return False
-    parts = urlsplit(api_url)
-    host = parts.hostname
-    if not host:
-        return False
-    port = parts.port or (443 if parts.scheme == "https" else 80)
     try:
-        with socket.create_connection((host, port), timeout=timeout):
+        with socket.create_connection((endpoint.bind, endpoint.port), timeout=timeout):
             return True
     except OSError:
         return False
@@ -358,6 +368,33 @@ def container_gone(status: dict, api_reachable: bool) -> bool:
     the authoritative diagnosis instead of claiming certainty it lacks.
     """
     return not api_reachable and status.get("state") in LOADABLE_NONTERMINAL_STATES
+
+
+def _endpoint_reason(reg: Path, run_id: str, recorded_status: dict) -> str | None:
+    """PRD A.3: why a run recorded non-terminal has no endpoint; None for one
+    that has, and for a finished run, which has no engine to reach. With a
+    reason, the run list and the run view do not say the container is gone:
+    nothing was asked."""
+    if recorded_status.get("state") not in LOADABLE_NONTERMINAL_STATES:
+        return None
+    return run_endpoint(reg, run_id)[1]
+
+
+def _endpoint_records_tag(reg: Path, run_id: str) -> str:
+    """A tag of the two records `run_endpoint` reads, for what the hub caches
+    about a run: either can change while no run file does. Empty for a run
+    that has neither."""
+    seen = []
+    for name in (ENDPOINT_FILE, NAMESPACE_FILE):
+        try:
+            st = (_config_dir(reg, run_id) / name).lstat()
+        except OSError:
+            seen.append("")
+            continue
+        seen.append(f"{st.st_ino}.{st.st_size}.{st.st_mtime_ns}.{st.st_ctime_ns}")
+    if not any(seen):
+        return ""
+    return hashlib.sha256("/".join(seen).encode()).hexdigest()[:12]
 
 
 def _row_tasks(run_dir: Path) -> dict:
@@ -396,7 +433,8 @@ def run_list(reg: Path) -> list[dict]:
     (would make listing N runs take N round trips).
 
     Task 024 (#8) adds `containerGone` per row, which does need to know
-    whether the API answers. That stays within the spirit of the rule above:
+    whether the API answers. A run without an endpoint record gets
+    `endpointReason` instead (`_endpoint_reason`) and is not probed. That stays within the spirit of the rule above:
     only runs whose *recorded* state is non-terminal are probed (a finished
     run cannot be a zombie), the probe is a loopback TCP connect rather than
     an HTTP round trip, and the probes run concurrently -- so the sweep costs
@@ -456,6 +494,7 @@ def run_list(reg: Path) -> list[dict]:
                 # from this row's status.json alone.
                 **run_cost_fields(status),
                 "containerGone": False,
+                "endpointReason": _endpoint_reason(reg, d.name, status),
                 # Task 031 (#19): what this row's delete control may promise,
                 # decided by the delete endpoint's OWN gate over the same
                 # on-disk status doc -- see `deletion_fields`.
@@ -464,7 +503,8 @@ def run_list(reg: Path) -> list[dict]:
                 # read each -- see `_row_tasks`.
                 **_row_tasks(d),
             })
-    maybe_zombies = [r for r in rows if r["state"] in LOADABLE_NONTERMINAL_STATES]
+    maybe_zombies = [r for r in rows if r["state"] in LOADABLE_NONTERMINAL_STATES
+                     and r["endpointReason"] is None]
     if maybe_zombies:
         with ThreadPoolExecutor(max_workers=min(8, len(maybe_zombies))) as pool:
             for row, reachable in zip(
@@ -524,17 +564,15 @@ def add_correlation_header(req: urllib.request.Request) -> None:
         req.add_header(CORRELATION_HEADER, value)
 
 
-def _proxy_json(reg: Path, run_id: str, method: str, path: str,
-                 body: bytes | None = None, timeout: float = 5.0):
-    """Forward a request to the run's live container API, expecting a JSON
-    response. Returns (ok, status_code, obj). Never raises -- a dead/gone
-    run degrades to (False, 0, None) so callers can fall back to on-disk
-    state instead of the hub crashing."""
-    meta = host_meta(reg, run_id)
-    api_url = meta.get("apiUrl")
-    if not api_url:
-        return False, 0, None
-    req = urllib.request.Request(api_url + path, method=method, data=body)
+def _engine_request(reg: Path, run_id: str, method: str, path: str,
+                    body: bytes | None = None) -> urllib.request.Request | None:
+    """A request to the run's live API at the address of the host's endpoint
+    record (`SPEC.md` §3.2), with the run's tokens; None for a run without a
+    record, and then no token is read."""
+    endpoint, _ = run_endpoint(reg, run_id)
+    if endpoint is None:
+        return None
+    req = urllib.request.Request(endpoint.url + path, method=method, data=body)
     add_correlation_header(req)
     token_file = _control_creds_dir(reg, run_id) / ".api-token"
     if token_file.exists():
@@ -555,8 +593,21 @@ def _proxy_json(reg: Path, run_id: str, method: str, path: str,
                           control_file.read_text().strip())
     if body is not None:
         req.add_header("Content-Type", "application/json")
+    return req
+
+
+def _proxy_json(reg: Path, run_id: str, method: str, path: str,
+                 body: bytes | None = None, timeout: float = 5.0):
+    """Forward a request to the run's live container API, expecting a JSON
+    response. Returns (ok, status_code, obj). Never raises -- a dead/gone
+    run, or one without an endpoint record, degrades to (False, 0, None) so
+    callers can fall back to on-disk state instead of the hub crashing. No
+    redirect is followed."""
+    req = _engine_request(reg, run_id, method, path, body)
+    if req is None:
+        return False, 0, None
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with open_engine(req, timeout) as resp:
             data = resp.read()
             return True, resp.status, (json.loads(data) if data else {})
     except urllib.error.HTTPError as e:
@@ -569,41 +620,37 @@ def _proxy_json(reg: Path, run_id: str, method: str, path: str,
         return False, 0, None
 
 
+def _unanswered(reg: Path, run_id: str, code: int, message: str) -> str:
+    """The error of a route whose request the engine did not take: `message`,
+    and for a run without an endpoint record why no engine was asked."""
+    if code:
+        return message
+    _, reason = run_endpoint(reg, run_id)
+    return message if reason is None else f"{message} ({no_endpoint_message(run_id, reason)})"
+
+
 def _proxy_text(reg: Path, run_id: str, path: str, timeout: float = 5.0):
     """Same as `_proxy_json` but for the (text/plain NDJSON) `/logs`
     endpoint. Returns (ok, text)."""
-    req = _get_request(reg, run_id, path)
+    req = _engine_request(reg, run_id, "GET", path)
     if req is None:
         return False, ""
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with open_engine(req, timeout) as resp:
             return True, resp.read().decode(errors="replace")
     except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError):
         return False, ""
 
 
-def _get_request(reg: Path, run_id: str, path: str) -> urllib.request.Request | None:
-    """A `GET` of the run's live API, or None for a run with no recorded one."""
-    api_url = host_meta(reg, run_id).get("apiUrl")
-    if not api_url:
-        return None
-    req = urllib.request.Request(api_url + path, method="GET")
-    add_correlation_header(req)
-    token_file = _control_creds_dir(reg, run_id) / ".api-token"
-    if token_file.exists():
-        req.add_header("Authorization", f"Bearer {token_file.read_text().strip()}")
-    return req
-
-
 def _other_run_on_port(reg: Path, run_id: str, timeout: float = 5.0) -> bool:
-    """F.5: whether the engine on the run's recorded port names another run,
+    """F.5: whether the engine at the run's recorded address names another run,
     asked after a read was answered. A probe, not a view: nothing of its
     answer is served. A `/status` that fails says nothing."""
-    req = _get_request(reg, run_id, "/status")
+    req = _engine_request(reg, run_id, "GET", "/status")
     if req is None:
         return False
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with open_engine(req, timeout) as resp:
             status = json.loads(resp.read())
     except (OSError, ValueError, http.client.HTTPException):
         return False
@@ -1133,7 +1180,8 @@ def _artifact_page_entry(entry: dict) -> dict:
         display = f"{n:,} file" + ("" if n == 1 else "s")
     else:
         display = format_artifact_size(
-            {"exists": True, "bytes": entry.get("size", 0)})
+            {"exists": True, "bytes": entry.get("size", 0),
+             "kind": entry.get("kind")})
     return {**entry, "key": artifact_key(entry.get("path")),
             "title": artifact_title(entry.get("path")),
             "sizeDisplay": display}
@@ -1169,15 +1217,17 @@ def artifact_summary_view(reg: Path, run_id: str) -> dict:
     """What the run page's artifacts section needs and nothing more (#294):
     `state.artifact_summary` -- the bounded file count and the aliased artifacts
     that exist -- with `sizeDisplay` added to each alias and
-    `state.NO_ARTIFACTS` as `notice` when the run left nothing. It lists no
-    page, opens no file and never walks past `ARTIFACT_SUMMARY_COUNT_CAP`, so
+    `state.NO_ARTIFACTS` as `notice` when the run left nothing, not even a link.
+    It opens no file and never walks past `ARTIFACT_SUMMARY_COUNT_CAP` files, so
     the run-detail poll can call it every refresh. Purely on-disk, like
     `artifact_list`."""
     summary = artifact_summary(reg / "runs" / run_id)
+    empty = summary["count"] == 0 and not artifact_listing(
+        reg / "runs" / run_id, limit=1)["total"]
     aliases = [{**a, "sizeDisplay": format_artifact_size(
         {"exists": True, "bytes": a["size"]})} for a in summary["aliases"]]
     return {"runId": run_id, **summary, "aliases": aliases,
-            "notice": NO_ARTIFACTS if summary["count"] == 0 else ""}
+            "notice": NO_ARTIFACTS if empty else ""}
 
 
 def router_calls_view(reg: Path, run_id: str) -> dict:
@@ -1320,14 +1370,16 @@ def prd_text(reg: Path, run_id: str) -> tuple[bool, str]:
     if not ok:
         f = prd_path(reg / "runs" / run_id)
         try:
-            text = f.read_text(errors="replace") if f is not None else ""
+            text = read_run_text(reg / "runs" / run_id, f.name,
+                                 errors="replace") if f is not None else ""
         except OSError:
             text = ""
     return ok, text if text.strip() else NO_PRD
 
 
 def steering_list(reg: Path, run_id: str, *, bodies: bool = True,
-                  check_run: bool = True) -> tuple[bool, list[dict]]:
+                  check_run: bool = True,
+                  ask: Callable[[], object] | None = None) -> tuple[bool, list[dict]]:
     """A run's steering messages for the hub (task 016, #17).
 
     The shape the log tail (tasks 038/039) and the PRD dialog (task 056)
@@ -1347,7 +1399,9 @@ def steering_list(reg: Path, run_id: str, *, bodies: bool = True,
     body of a file the live answer already named.
 
     Returns `(live, entries)`; `entries` is `[]` for a run nobody ever
-    steered (the caller pairs that with `NO_STEERING`).
+    steered (the caller pairs that with `NO_STEERING`). `ask`, when given,
+    makes the request in the hub's place and returns the engine's answer, or
+    None when there is none (`ralphctl`'s own road to an engine).
 
     Task 017 (#17): every entry also carries `tsLocal`, its arrival time
     rendered by the ONE shared absolute-timestamp formatter
@@ -1356,7 +1410,11 @@ def steering_list(reg: Path, run_id: str, *, bodies: bool = True,
     """
     run_dir = reg / "runs" / run_id
     disk = {e["file"]: e for e in steering_entries(run_dir, bodies=bodies)}
-    ok, _, resp = _proxy_json(reg, run_id, "GET", "/steering")
+    if ask is None:
+        ok, _, resp = _proxy_json(reg, run_id, "GET", "/steering")
+    else:
+        resp = ask()
+        ok = resp is not None
     if ok and check_run and _other_run_on_port(reg, run_id):
         ok = False
     if not (ok and isinstance(resp, list)):
@@ -2031,7 +2089,7 @@ def _absent_index_cache_get(run_root: Path, run_id: str, number: int) -> dict | 
     already-finished iteration's cache. Returns `None` on a miss; never
     raises."""
     try:
-        st = iteration_output_path(run_root, number).stat()
+        st = stat_run_path(iteration_output_path(run_root, number))
     except OSError:
         return None
     run_cache = _ABSENT_INDEX_CACHE.get(run_id)
@@ -2066,7 +2124,9 @@ def _absent_index_cache_put(run_root: Path, run_id: str, number: int) -> dict | 
     so a failed build costs nothing beyond the scan the caller already
     has to fall back to)."""
     out_path = iteration_output_path(run_root, number)
-    if not out_path.exists():
+    try:
+        stat_run_path(out_path)
+    except OSError:
         return None
     index = render_index.compute_render_index(out_path)
     inode = index.get("transcriptInode")
@@ -2139,8 +2199,11 @@ def _absent_index_cache_lookup_or_rebuild_refused(run_root: Path, run_id: str):
         cached = _absent_index_cache_get(run_root, run_id, number)
         if cached is not None:
             return cached
-        itdir = iteration_dir(run_root, number)
-        if (itdir / render_index.INDEX_FILENAME).exists():
+        try:
+            stat_run_path(iteration_dir(run_root, number) / render_index.INDEX_FILENAME)
+        except OSError:
+            pass
+        else:
             return _absent_index_cache_put(run_root, run_id, number)
         run_cache = _ABSENT_INDEX_CACHE.get(run_id) or {}
         has_other_valid = any(
@@ -2213,11 +2276,11 @@ def _cached_iteration_row(run_dir: Path, run_id: str, number: int) -> dict | Non
     run with hundreds of iterations must not pay again on every poll.
     """
     try:
-        meta_mtime = (iteration_dir(run_dir, number) / "meta.json").stat().st_mtime
+        meta_mtime = stat_run_path(iteration_dir(run_dir, number) / "meta.json").st_mtime
     except OSError:
         meta_mtime = None
     try:
-        transcript_size = iteration_output_path(run_dir, number).stat().st_size
+        transcript_size = stat_run_path(iteration_output_path(run_dir, number)).st_size
     except OSError:
         transcript_size = 0
     key = (meta_mtime, transcript_size)
@@ -2239,12 +2302,13 @@ def _settled_inputs_key(run_dir: Path, run_id: str) -> tuple:
     events.jsonl and status.json are left out on purpose: both move on
     every poll of a live run, the adjudication record moves together with
     its witness event, and an approach change rewrites tasks.json."""
-    paths = (run_dir / "waivers", run_dir.parent.parent / "configs" / run_id
-             / "amendments", run_dir / "petition-adjudications.json")
+    amendments = run_dir.parent.parent / "configs" / run_id / "amendments"
+    stats = (lambda: stat_dir_in_run_dir(run_dir, "waivers"), amendments.stat,
+             lambda: stat_in_run_dir(run_dir, "petition-adjudications.json"))
     out = []
-    for p in paths:
+    for stat in stats:
         try:
-            st = p.stat()
+            st = stat()
             out.append((st.st_mtime_ns, st.st_size))
         except OSError:
             out.append(None)
@@ -2263,9 +2327,8 @@ def _cached_disk_tasks_block(run_dir: Path, run_id: str) -> dict:
     no live `/tasks` answer -- a live payload is somebody else's process
     answering right now and is shaped fresh every time, never cached here.
     """
-    path = run_dir / "tasks.json"
     try:
-        mtime = path.stat().st_mtime
+        mtime = stat_in_run_dir(run_dir, "tasks.json").st_mtime
     except OSError:
         mtime = 0.0
     mtime = (mtime, *_settled_inputs_key(run_dir, run_id))
@@ -2289,28 +2352,30 @@ def _cached_disk_tasks_block(run_dir: Path, run_id: str) -> dict:
     return tasks
 
 
-def _log_tail_cache_key(run_dir: Path, tail: int | None) -> tuple:
+def _log_tail_cache_key(reg: Path, run_dir: Path, run_id: str, tail: int | None) -> tuple:
     """Task 045 (H.3): the key `_cached_rendered_log_lines` stores its result
     under -- the newest iteration's own number and its own on-disk transcript
     size, plus the `tail` this particular request asked for (a `tail=200`
     request and a `tail=0` full-render request over the identical transcript
-    render different output and must never collide in the same slot).
-    `(None, 0, tail)` for a run with no iterations yet, rather than raising."""
+    render different output and must never collide in the same slot), and the
+    endpoint records (`_endpoint_records_tag`): they say which engine a live
+    render asks. A run with no iterations yet has `(None, 0)` for the first
+    two, rather than raising."""
     numbers = iteration_numbers(run_dir)
     newest = max(numbers) if numbers else None
     try:
-        size = (iteration_output_path(run_dir, newest).stat().st_size
+        size = (stat_run_path(iteration_output_path(run_dir, newest)).st_size
                 if newest is not None else 0)
     except OSError:
         size = 0
-    return (newest, size, tail)
+    return (newest, size, tail, _endpoint_records_tag(reg, run_id))
 
 
 def _cached_rendered_log_lines(reg: Path, run_dir: Path, run_id: str,
                                tail: int | None) -> tuple[bool, list[str]]:
     """Task 045 (H.3): the route-level cache in front of `rendered_log_lines`
     -- a repeated `GET /api/runs/<id>/logs` for the SAME tail, while the
-    newest iteration's number and transcript size have not moved, is
+    newest iteration's number and transcript size and the endpoint records have not moved, is
     answered from this cache instead of paying for another live-container
     fetch (or on-disk merge) and another render pass.
 
@@ -2324,7 +2389,7 @@ def _cached_rendered_log_lines(reg: Path, run_dir: Path, run_id: str,
     bound module-level name (never a private alias) keeps it monkeypatchable
     by those same tests and by a caller that wants to count real renders.
     """
-    key = _log_tail_cache_key(run_dir, tail)
+    key = _log_tail_cache_key(reg, run_dir, run_id, tail)
     cached = _LOG_TAIL_CACHE.get(run_id)
     if cached is not None and cached[0] == key:
         return cached[1]
@@ -2351,7 +2416,7 @@ def _cached_disk_status_block(reg: Path, run_dir: Path, run_id: str,
     or a miss.
     """
     try:
-        mtime = (run_dir / "status.json").stat().st_mtime
+        mtime = stat_in_run_dir(run_dir, "status.json").st_mtime
     except OSError:
         mtime = 0.0
     cached = _STATUS_BLOCK_CACHE.get(run_id)
@@ -2532,20 +2597,25 @@ def run_detail_etag(reg: Path, run_id: str) -> str:
     Missing files (a run dir before its first iteration writes anything, or
     an events.jsonl not yet created) contribute nothing rather than raising
     -- the tag is simply built from whichever of the four exist.
+
+    A run with an endpoint or namespace record has their tag appended
+    (`_endpoint_records_tag`): they change which engine answers, and
+    `endpointReason`, without any run file changing.
     """
     run_dir = reg / "runs" / run_id
-    candidates = [run_dir / "status.json", run_dir / "tasks.json",
-                  run_dir / "events.jsonl"]
+    candidates = ["status.json", "tasks.json", "events.jsonl"]
     numbers = iteration_numbers(run_dir)
     if numbers:
-        candidates.append(iteration_dir(run_dir, max(numbers)) / "meta.json")
+        meta = iteration_dir(run_dir, max(numbers)) / "meta.json"
+        candidates.append(meta.relative_to(run_dir).as_posix())
     mtime = 0.0
-    for path in candidates:
+    for name in candidates:
         try:
-            mtime = max(mtime, path.stat().st_mtime)
+            mtime = max(mtime, stat_in_run_dir(run_dir, name).st_mtime)
         except OSError:
             continue
-    return f'"{run_id}-{mtime:.6f}"'
+    records = _endpoint_records_tag(reg, run_id)
+    return f'"{run_id}-{mtime:.6f}{"-" + records if records else ""}"'
 
 
 def log_tail_etag(reg: Path, run_id: str) -> str:
@@ -2574,10 +2644,10 @@ def log_tail_etag(reg: Path, run_id: str) -> str:
     size = 0
     if numbers:
         try:
-            size = iteration_output_path(run_dir, max(numbers)).stat().st_size
+            size = stat_run_path(iteration_output_path(run_dir, max(numbers))).st_size
         except OSError:
             size = 0
-    # `base` is `'"{run_id}-{mtime:.6f}"'` -- splice the size in before the
+    # `base` is `run_detail_etag`'s quoted tag -- splice the size in before the
     # closing quote rather than re-deriving the mtime here, so this tag and
     # `run_detail_etag`'s own never drift apart on the shared half.
     return f'{base[:-1]}-{size}"'
@@ -2622,8 +2692,9 @@ def run_detail(reg: Path, run_id: str) -> dict | None:
     # run dir RECORDS, so the affordance -- and `container_gone` below --
     # decide from this SAME on-disk read, never from a live proxied answer
     # (which task 004's cache below shapes separately, into `shaped_status`).
+    endpoint_reason = _endpoint_reason(reg, run_id, recorded_status)
     ok_s, _, live_status = _proxy_json(reg, run_id, "GET", "/status")
-    # F.5: another run's engine on the recorded port is not this run's.
+    # F.5: another run's engine at the recorded address is not this run's.
     other_run = ok_s and names_another_run(live_status, run_id)
     if other_run:
         ok_s, live_status = False, None
@@ -2729,7 +2800,8 @@ def run_detail(reg: Path, run_id: str) -> dict | None:
         # run is unreachable by design. Paired with a non-terminal recorded
         # state it means the container died without recording a terminal
         # state, which the card renders with the warning treatment.
-        "containerGone": container_gone(recorded_status, ok_s),
+        "containerGone": endpoint_reason is None and container_gone(recorded_status, ok_s),
+        "endpointReason": endpoint_reason,
         # Task 031 (#19): `deletable` + `deleteRefusal` (the server's own
         # wording) for the detail page's delete control. Top level, not inside
         # `status`: it is a fact about this run's removability, not a rendering
@@ -2946,18 +3018,20 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def _send_attachment(self, file: Path, size: int, filename: str) -> None:
-        """Stream `file` (`size` bytes) as `Content-Disposition: attachment`.
-        The filename is ASCII-quoted with an RFC 5987 `filename*` for the
-        real name, so no run-written name can inject a header."""
+    def _send_attachment(self, run_dir: Path, name: str, filename: str) -> None:
+        """Stream the regular file `run_dir/name` as `Content-Disposition:
+        attachment`, following no link below `run_dir`. The filename is
+        ASCII-quoted with an RFC 5987 `filename*` for the real name, so no
+        run-written name can inject a header."""
         try:
-            fh = file.open("rb")
-        except OSError:
+            fh = open_in_run_dir(run_dir, name)
+        except (OSError, ValueError):
             self._send_bytes(b"not found\n", 404, "text/plain", nosniff=True)
             return
         ascii_name = "".join(c if c.isascii() and c.isprintable()
                              and c not in '"\\;' else "_" for c in filename)
         with fh:
+            size = os.fstat(fh.fileno()).st_size
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
             self.send_header("Content-Length", str(size))
@@ -2988,6 +3062,9 @@ class Handler(BaseHTTPRequestHandler):
         qs = parse_qs(parts.query)
         reg = self.registry
         try:
+            if segs[:2] == ["api", "runs"] and len(segs) > 2 and not _is_run_name(segs[2]):
+                self._send_json({"error": f"run {segs[2]} not found"}, 404)
+                return
             if segs == ["api", "version"]:
                 # Task 033 (G.1): the hub's OWN package version, served
                 # from `ralphd.__version__` rather than hard-coded into
@@ -3112,7 +3189,7 @@ class Handler(BaseHTTPRequestHandler):
                 # The name is resolved by the ONE resolver
                 # (`state.artifact_relpath`, via `artifact_download`); a name it
                 # refuses (traversal, absolute, NUL) and a file that is not
-                # there both answer 404. The bytes are streamed in chunks, never
+                # there both answer 404, and so does a link, saying so. The bytes are streamed in chunks, never
                 # read whole, and are never served inline (`attachment` +
                 # `nosniff` + an opaque content type).
                 run_id = segs[2]
@@ -3123,10 +3200,13 @@ class Handler(BaseHTTPRequestHandler):
                 name = "/".join(unquote(s) for s in segs[4:])
                 dl = artifact_download(reg / "runs" / run_id, name)
                 if dl is None:
-                    self._send_bytes(b"not found\n", 404, "text/plain",
-                                     nosniff=True)
+                    why = (f": {ARTIFACT_LINK}" if artifact_is_link(
+                        reg / "runs" / run_id, name) else "")
+                    self._send_bytes(f"not found{why}\n".encode(), 404,
+                                     "text/plain", nosniff=True)
                     return
-                self._send_attachment(dl["file"], dl["size"], dl["filename"])
+                self._send_attachment(reg / "runs" / run_id, dl["name"],
+                                      dl["filename"])
                 return
             if (len(segs) == 4 and segs[:2] == ["api", "runs"]
                     and segs[3] == "artifacts-summary"):
@@ -3294,6 +3374,9 @@ class Handler(BaseHTTPRequestHandler):
         segs = [s for s in parts.path.split("/") if s]
         reg = self.registry
         try:
+            if segs[:2] == ["api", "runs"] and len(segs) > 2 and not _is_run_name(segs[2]):
+                self._send_json({"error": f"run {segs[2]} not found"}, 404)
+                return
             if len(segs) == 4 and segs[:2] == ["api", "runs"] and segs[3] == "steer":
                 run_id = segs[2]
                 if not (reg / "runs" / run_id).is_dir():
@@ -3325,7 +3408,9 @@ class Handler(BaseHTTPRequestHandler):
                                                   body=json.dumps(payload).encode())
                     if not ok and not code:
                         self._send_json(
-                            {"error": "run's API unreachable -- cannot interrupt now"}, 503)
+                            {"error": _unanswered(reg, run_id, code,
+                                                  "run's API unreachable -- cannot interrupt now")},
+                            503)
                         return
                     # The engine ANSWERED -- a 200 or a rejection (409 job
                     # finished, 400 bad body, 401, ...) alike: its status
@@ -3338,7 +3423,8 @@ class Handler(BaseHTTPRequestHandler):
                                                   body=json.dumps(body).encode())
                 if not ok:
                     self._send_json(
-                        {"error": "run's API unreachable or rejected the request",
+                        {"error": _unanswered(reg, run_id, code,
+                                              "run's API unreachable or rejected the request"),
                          "detail": resp}, code or 503)
                     return
                 self._send_json(resp, code)
@@ -3360,7 +3446,8 @@ class Handler(BaseHTTPRequestHandler):
                 ok, code, resp = _proxy_json(reg, run_id, "POST", "/retry", body=b"")
                 if not ok and not code:
                     self._send_json(
-                        {"error": "run's API is unreachable — cannot retry now"}, 503)
+                        {"error": _unanswered(reg, run_id, code,
+                                              "run's API is unreachable — cannot retry now")}, 503)
                     return
                 self._send_json(resp if isinstance(resp, dict) else {"detail": str(resp)},
                                 code)
@@ -3384,7 +3471,8 @@ class Handler(BaseHTTPRequestHandler):
                     f"/tasks/{quote(task_id, safe='')}/undefer", body=b"")
                 if not ok and not code:
                     self._send_json(
-                        {"error": "run's API is unreachable — cannot undefer now"}, 503)
+                        {"error": _unanswered(reg, run_id, code,
+                                              "run's API is unreachable — cannot undefer now")}, 503)
                     return
                 if code == 404 and _is_missing_route_body(resp):
                     # The engine has no such ROUTE (its framework's bare
@@ -3424,7 +3512,8 @@ class Handler(BaseHTTPRequestHandler):
                 ok, code, resp = _proxy_json(reg, run_id, "POST", "/resume", body=b"")
                 if not ok and not code:
                     self._send_json(
-                        {"error": "run's API is unreachable — cannot unpause"}, 503)
+                        {"error": _unanswered(reg, run_id, code,
+                                              "run's API is unreachable — cannot unpause")}, 503)
                     return
                 self._send_json(resp if isinstance(resp, dict) else {"detail": str(resp)},
                                 code)
@@ -3450,7 +3539,8 @@ class Handler(BaseHTTPRequestHandler):
                                               body=json.dumps(body).encode())
                 if not ok:
                     self._send_json(
-                        {"error": "run's API unreachable or rejected the request",
+                        {"error": _unanswered(reg, run_id, code,
+                                              "run's API unreachable or rejected the request"),
                          "detail": resp}, code or 503)
                     return
                 self._send_json(resp, code)
@@ -3474,7 +3564,8 @@ class Handler(BaseHTTPRequestHandler):
                                               body=json.dumps(body).encode())
                 if not ok:
                     self._send_json(
-                        {"error": "run's API unreachable or rejected the request",
+                        {"error": _unanswered(reg, run_id, code,
+                                              "run's API unreachable or rejected the request"),
                          "detail": resp}, code or 503)
                     return
                 self._send_json(resp, code)

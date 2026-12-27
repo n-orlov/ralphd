@@ -29,11 +29,13 @@ from pathlib import Path
 
 import pytest
 
+from ralphd.cli import ui_server
 from ralphd.engine.api import create_app
 from ralphd.engine.config import JobConfig
 from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.state import RunDir
 from tests.component.hub.test_cli_ui import StubEngineApi, _write_dead_run, _write_run_with_api
+from tests.endpoint_seed import seed_endpoint
 from tests.event_wait import wait_bound
 
 
@@ -134,6 +136,7 @@ def test_unpause_proxy_releases_a_real_operator_pause(tmp_path, hub_in_process):
         (run_dir / "host.json").write_text(json.dumps({
             "runId": run_id, "port": engine.port,
             "apiUrl": f"http://127.0.0.1:{engine.port}"}))
+        seed_endpoint(registry, run_id, engine.port)
 
         server = hub_in_process(registry)
         code, body = server.post(f"/api/runs/{run_id}/unpause", {})
@@ -157,17 +160,17 @@ def test_an_in_process_hub_waits_for_a_runs_engine_as_long_as_a_test_waits_for_a
     engine = StubEngineApi()
     engine.prd_body = "the PRD"
     bounds: dict[str, float] = {}
-    urlopen = urllib.request.urlopen
+    open_engine = ui_server.open_engine
 
-    def recorded(req, *args, timeout=None, **kw):
-        if isinstance(req, urllib.request.Request) and f":{engine.port}/" in req.full_url:
+    def recorded(req, timeout):
+        if f":{engine.port}/" in req.full_url:
             bounds[f"{req.get_method()} {req.selector}"] = timeout
-        return urlopen(req, *args, timeout=timeout, **kw)
+        return open_engine(req, timeout)
 
     try:
         _write_run_with_api(registry, "run-slow", engine, state="paused")
         server = request.getfixturevalue(hub)(registry)
-        monkeypatch.setattr(urllib.request, "urlopen", recorded)
+        monkeypatch.setattr(ui_server, "open_engine", recorded)
         assert server.post("/api/runs/run-slow/unpause", {}) == (200, {"resumed": True})
         code, _body = server.get("/api/runs/run-slow/prd")
         assert code == 200

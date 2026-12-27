@@ -31,6 +31,7 @@ from pathlib import Path
 import pytest
 
 from ralphd.engine import state
+from ralphd.engine.loop import LoopSupervisor
 from tests.conftest import supervisor_factory
 
 _supervisor = supervisor_factory(run_id="cure-verify-prompt", run_root="run",
@@ -87,6 +88,21 @@ def test_review_cure_task_verify_prompt_carries_the_rule_check_step(tmp_path):
     assert "NOT taken from the finding" in prompt
     assert "NOT taken from any test the worker added" in prompt
     assert "reject" in prompt
+
+
+@pytest.mark.parametrize("ruling", [
+    pytest.param(None, id="cured-when"),
+    pytest.param({"waived": False}, id="operator-ruling"),
+])
+def test_what_is_settled_comes_before_the_demand_for_a_fresh_case(ruling):
+    text = " ".join(LoopSupervisor._cure_verify_directive(ruling).split())
+
+    settled = text.index("A binding amendment or a CONFIRMED petition on the "
+                         "clause comes before the demand below")
+    demand = text.index("try at least one case")
+    assert settled < demand
+    assert ("construct no such case and never reject on it"
+            in text[settled:demand])
 
 
 @pytest.mark.parametrize("make_task", [

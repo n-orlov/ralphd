@@ -48,6 +48,10 @@ There is no global `--registry`, `--quiet` or `--yes`: point ralphctl at another
 registry with the `RALPHD_REGISTRY` environment variable, and see `rm --yes`
 for the one confirmation prompt.
 
+A run id that is absolute or has a `..` component is a usage error, refused
+before a path of a run is opened (`on-event` exits `3`, as for any name that is
+no run).
+
 Global exit codes: `0` success · `1` generic error · `2` usage error ·
 `3` run not found · `4` container/API unreachable · `5` operation invalid in
 current job state · `130` follow interrupted by Ctrl+C (see `logs -f` below).
@@ -92,6 +96,40 @@ anything new:
 - **Amendment.** Each ruling [`amend`](#ralphctl-amend-run-id-task-id-text)
   records (a replacement, `--waive`, `--status`, `--wave`, `--reopen`) has a
   `principal:` header line, which `--repoint` keeps.
+
+## Reaching a run's engine
+
+`ralphctl` takes the address of a run's engine from the run's
+[endpoint record](#the-endpoint-record), which the host writes and the job
+cannot. It does not use the `apiUrl` of the run's `host.json`, which is there
+for people and for older tools. It follows no redirect: a `3xx` answer is an
+error answer. Your proxy settings apply as usual.
+
+A run can be without a usable record. The reason is **missing** (there is none:
+a run from before the record that was not resumed since, or a launch that could
+not write it), **invalid** (the record or the run's `namespace.json` cannot be
+used) or **stale** (`namespace.json` does not name the record's container, as
+after a `resume` by an older `ralphctl`). Then no request is made and no token is
+read, and each command does what its kind does:
+
+| command | without a usable endpoint record |
+|---|---|
+| changes the run (`abort`, `pause`, `budget`, `steer`, `answer`, ...) | exits `4`. The message gives the reason and `ralphctl repair <run-id> --record-address` |
+| reads and can fall back to the run's files (`status`, `tasks`, `logs`, `steer --list`) | shows what the files say, and gives the reason in one line on stderr |
+| reads and cannot (`skills ls`, `creds ls`, `prompts ls`, ...) | exits `4` with the same message |
+| follows (`logs -f`, `watch`) | as when nothing answers, with the reason: `logs -f` prints the [on-disk snapshot](#ralphctl-logs-run-id--nf--ralphctl-logsf-run-id) and `watch` exits `4` |
+| `stop`, `rm --force` | keep their checks, send neither the abort nor the shutdown request, and remove the container |
+| records on disk and then tells the engine (`amend`) | records the ruling as ever; only the call is left out |
+
+[`ralphctl repair <run-id> --record-address`](#record-address) writes the record
+of a running job.
+
+[`ralphctl ui`](#ralphctl-ui---port-n---bind-addr) takes the address from the
+same record and follows no redirect either. For a run without a usable record it
+sends no request and reads no token: its reads answer as for an unreachable API,
+and a route that passes a request on to the engine (`steer`, `retry`, `undefer`,
+`unpause`, `rule`, `answer`) gives its answer for an unreachable API, with the
+reason and the `repair` command in the message.
 
 ## Installations and the label prefix
 
@@ -347,13 +385,13 @@ ralphctl start --prd <file|-> [options]
 | `--timeout <dur>` | 8h | job wall-clock limit (`45m`, `8h`, `2d`) for `planning`/`worker`/`review`/`verify` -- the post-terminal `reflect` iteration (`--reflect`) is exempt from being squeezed down once this limit is already behind the run; see the `--reflect` row |
 | `--iteration-timeout <dur>` | 45m | per-iteration limit |
 | `--infra-outage-budget <seconds>` | 14400 (4h) | wall-clock budget for riding out one LLM-endpoint outage: infra-classified faults (connection errors, 429/529, overloaded, throttling — see [architecture.md](architecture.md)) keep being retried while one episode's accumulated backoff wait stays under this budget. Waiting costs no iterations and no approaches. Written to the run's `job.yaml` as `infra_outage_budget_s` and visible in `GET /config` (`budgets.infraOutageBudgetS`) |
-| `--auto-resume` / `--no-auto-resume` | on | opt this run in to (or explicitly out of) self-recovery: `ralphctl doctor --fix` resumes a run recorded non-terminal whose container has vanished (the dangling-container condition `doctor`/`repair`/`status` report). Host-side setting — recorded with the run's other start-time wiring in `<registry>/configs/<run-id>/auto-resume.json`, never passed into the container, so it survives every later `resume` (the container is replaced, the config dir is not). Falls back to the registry's `auto_resume` (`ralphctl config`) if set; `--no-auto-resume` overrides a template/registry opt-in. The default is **on** since v0.7 — a dangling unattended run is worth more resumed than left until someone notices, and the crash-loop guard bounds the cost of a run that cannot start (see `doctor --fix` below). To keep a run out of the sweep, start it with `--no-auto-resume`; to opt the whole registry out, `ralphctl config set auto_resume false`. The default lives in exactly one place in the source (`AUTO_RESUME_DEFAULT` in `src/ralphd/cli/main.py`) |
+| `--auto-resume` / `--no-auto-resume` | on | opt this run in to (or explicitly out of) self-recovery: `ralphctl doctor --fix` resumes a run recorded non-terminal whose container has vanished or exited (the dangling-container condition `doctor`/`repair`/`status` report). Host-side setting — recorded with the run's other start-time wiring in `<registry>/configs/<run-id>/auto-resume.json`, never passed into the container, so it survives every later `resume` (the container is replaced, the config dir is not). Falls back to the registry's `auto_resume` (`ralphctl config`) if set; `--no-auto-resume` overrides a template/registry opt-in. The default is **on** since v0.7 — a dangling unattended run is worth more resumed than left until someone notices, and the crash-loop guard bounds the cost of a run that cannot start (see `doctor --fix` below). To keep a run out of the sweep, start it with `--no-auto-resume`; to opt the whole registry out, `ralphctl config set auto_resume false`. The default lives in exactly one place in the source (`AUTO_RESUME_DEFAULT` in `src/ralphd/cli/main.py`) |
 | `--port <n>` | auto | host port for the API. When ralphctl picks the port and docker reports it already allocated (another container took it between the probe and the publish), `start`/`resume` retry on a fresh port, up to five tries; an explicit `--port` is never replaced. |
 | `--api-bind <addr>` | 127.0.0.1 | host interface to publish on |
 | `--network <net>` | docker default (bridge) | docker network for the job container. `host` shares the host network namespace so the job can reach host-only / VPN / tailnet services; with `host` there is no port publishing — the engine itself listens on `--port` bound to `--api-bind` (via `RALPHD_PORT`/`RALPHD_BIND`). Any other value is passed to `docker run --network` with normal `-p` publishing. Recorded in `host.json` and the [launch record](#the-launch-record); `resume` reuses the latter's. Falls back to the registry's `network` (`ralphctl config`) if set. |
 | `--api-token <t\|auto>` | none | require bearer auth on **every** route (`auto` generates + stores); a **network control** (who on the network the operator exposed the port to may call the API at all) — it was **never a container boundary** and is orthogonal to the mutating-only control token `start` always provisions regardless of this flag (task 005/#62, requirement A — see `docs/api.md`'s "container boundary" section for the code-derived detail) |
 | `--env KEY=VAL` | — | extra container env (repeatable) |
-| `--no-detach` | detached | stream events until completion instead of returning at launch; the exit code says the supervisor finished: `0` for any final verdict (`verified`, `unverified`, `unreviewed`), the verdict itself being in the streamed events and the run's status (`ralphctl status`). The verdict is read from the engine API and, whenever the API stops answering at container exit (refused, reset, an error status, truncated or unparseable reply), from the run's persisted `status.json`, so a final verdict exits `0` whatever the API does at exit. A source the CLI cannot read reports no verdict rather than failing: a `status.json` that is missing, not UTF-8, not JSON or not a file, and an event stream that breaks mid-line, all fall under the same rule. When neither the API nor a readable `status.json` reports a verdict there is nothing to read (a run held `exhausted` has none yet; a run whose API and status are both gone or unreadable has none to read): the command exits `1` and names the run directory, never with a traceback. `resume --no-detach` follows the same rule. An engine API that binds slowly (a loaded host) does not end the stream early: while the job container is still running the follower keeps retrying the connection, and it falls back to the run's status only once the container is gone |
+| `--no-detach` | detached | stream events until completion instead of returning at launch; the exit code says the supervisor finished: `0` for any final verdict (`verified`, `unverified`, `unreviewed`), the verdict itself being in the streamed events and the run's status (`ralphctl status`). The verdict is read from the engine API and, whenever the API stops answering at container exit (refused, reset, an error status, truncated or unparseable reply), from the run's persisted `status.json`, so a final verdict exits `0` whatever the API does at exit. A source the CLI cannot read reports no verdict rather than failing: a `status.json` that is missing, not UTF-8, not JSON or not a file, and an event stream that breaks mid-line, all fall under the same rule. When neither the API nor a readable `status.json` reports a verdict there is nothing to read (a run held `exhausted` has none yet; a run whose API and status are both gone or unreadable has none to read): the command exits `1` and names the run directory, never with a traceback. `resume --no-detach` follows the same rule. A launch that could not write the [endpoint record](#the-endpoint-record) is not followed: the command exits `1` and leaves the run running. An engine API that binds slowly (a loaded host) does not end the stream early: while the job container is still running the follower keeps retrying the connection, and it falls back to the run's status only once the container is gone |
 | `--on-event <cmd>` | none | register `CMD` as a [run callback](#run-callbacks-what-wakes-one-and-what-it-receives) of the new run; repeatable. The registration is stored before `docker run` and starts at the beginning of the record, so no event is missed, even when the run ends before `start` returns. With `--json`, `start` then also prints `"callbacks": ["cb-…"]`, one id per distinct command. The command is visible in the argument list of this `ralphctl` process and in the shell's history, so keep a secret in a file that the command reads; a usage error of `start` does not repeat its arguments when one of them begins with `--on-event` or an accepted abbreviation of it (see [the limit of this](#ralphctl-on-event-run-id---exec-cmd----remove-id)). An empty command or one longer than 8 KiB exits `2` before anything is created; a registration that cannot be stored exits `1` before `docker run`, after removing what `start` had created; a start that fails later, up to its container being up, removes the registration with the run's directories, its control directory included, and the container it made; a callback process that cannot be started changes no exit code and stderr says why. See [`ralphctl on-event`](#ralphctl-on-event-run-id---exec-cmd----remove-id) |
 
 Credentials (`--creds <dir>`) — **env-file convention**: prepare every credential
@@ -901,7 +939,9 @@ failure; an inspect answer that is not valid UTF-8 is malformed and reads as
 `startupFailure` (`{"exitCode", "logTail", "recordedAt"}`, an empty log and a
 `null` exit code when none exists). A `status.json` that exists but cannot be
 read, decoded as UTF-8 or parsed is a different error (exit `3`: "unreadable or malformed") from a
-run dir that does not exist ("not found").
+run dir that does not exist ("not found"). No link in the run directory is followed, so a link in
+place of `status.json` cannot be read: `status` answers from it that way, and `rm` refuses with
+exit `5`.
 
 The `state:` line names up to two markers, space-separated after the raw
 state word, whenever they apply (issue #269). The first is the pause
@@ -916,6 +956,18 @@ as `pauseMarker` (the pause marker string, `""` when none applies),
 `escalationUndelivered` (boolean) and `escalationUndeliveredMarker` (the
 marker string, `""` when it does not apply), on the live and on-disk
 fallback paths alike.
+
+While a run waits for a deferred task that needs the operator, or has [been idle in such a
+wait for 6 hours](#a-wait-that-is-not-a-park), a `waiting:` line names each such task,
+the reason and since when, from the `operatorNeeded` key of `status.json`:
+
+```
+waiting:   task 004 (declared) since <time>
+```
+
+This is not a parked run: `ralphctl answer` has nothing to answer, and a steer, a ruling,
+an amendment or `ralphctl undefer` moves it. The line is shown while the recorded state is
+`running` or `paused`, and left out when the run's container is gone.
 
 The `phase:` line carries the approach counter against its limit (task 007,
 issue #16): `phase:     worker  approach 2/3`. With no `maxApproaches`
@@ -1067,7 +1119,7 @@ fields (nothing existing is removed or renamed): a top-level `durationSeconds`
 (elapsed-so-far or total, numeric seconds, same rule as the human line above),
 and, when `currentIteration` is present, an `elapsedSeconds` field nested
 inside it for that iteration's own elapsed time. Task 022 adds
-`containerGone` and, for such a run, a `sinceLastUpdateSeconds` field;
+`containerGone` and, for a dangling run (below), a `sinceLastUpdateSeconds` field;
 `durationSeconds` and `currentIteration.elapsedSeconds` are then measured to
 the last `status.json` write instead of to *now*, so they stop growing for a
 run that stopped. Task 021 (issue #31) adds the two fields the widened
@@ -1315,9 +1367,10 @@ Human output also renders (task 003):
   whose post-mortem broke. `reflect: null`, and `ok: null` with no reason
   recorded (a pre-v0.7 run dir), still print nothing.
 - `container:` (task 022, issue #8) -- shown only for an **unreachable** run
-  whose status.json still records a non-terminal state (`starting`/`running`)
-  while **no container is running** for it: the zombie condition
-  `ralphctl doctor`/`repair` report. Printed right under the `state:` line
+  whose status.json still records a non-terminal state (`starting`, `running`,
+  `paused`, `awaiting_input`, `finishing`, `exhausted`, or the state in which
+  0.35 left a run held at its deadline) while **no container
+  is running** for it: the zombie condition `ralphctl doctor`/`repair` report. Printed right under the `state:` line
   (bold red on a TTY) so the operator does not have to join `state: running`
   with `(live api: False)` themselves:
 
@@ -1405,6 +1458,10 @@ so watching a resumed run blocks until that run's real terminus instead of
 exiting on the historical marker (a finished run whose engine is gone or
 idling still ends immediately).
 
+For a run without a usable [endpoint record](#reaching-a-runs-engine), `watch`
+asks no engine and exits `4` at once: the message says that it could not connect
+to the event stream, and gives the reason.
+
 ### `ralphctl logs <run-id> [-N[f]]` / `ralphctl logsf <run-id>`
 
 The **whole-job console** (backed by `GET /logs`): all iterations merged in
@@ -1447,6 +1504,10 @@ real terminus — the same liveness contract `ralphctl watch` follows. Unlike
 was never subject to the stale-terminal early close (#13); the behaviour is
 pinned by `tests/component/cli/test_cli_logs_resumed_run.py`.
 
+For a run without a usable [endpoint record](#reaching-a-runs-engine) there is
+no engine to follow: `logs -f` prints the on-disk snapshot, gives the reason on
+stderr and exits `0`, as it does when nothing listens.
+
 A follow also exits `0` when the engine ends the stream itself for another
 reason: an iteration's stream (`--iteration n`) ends with its iteration, and a
 held run that can be resumed (`exhausted`) ends the whole log. When the stream
@@ -1460,6 +1521,12 @@ holds for the followed stream and for the backlog a pretty follow fetches
 first. A connection that breaks after the `0` of the last chunk, inside the line
 breaks that follow it, counts as a normal end, because every byte of the output
 has arrived by then.
+
+A cut answer for a run that is over exits `0`, in every mode. Every complete
+line that arrived is processed once: `--raw` prints it, and pretty mode renders
+it by its usual rules, `-N`/`--tail` included, and leaves out an unfinished last
+line. When the cut answer is the backlog a pretty follow fetches first, the
+command shows it and does not follow further.
 
 Interactive exit from `-f`/`--follow` (task 002):
 - On a TTY, press **`q`** to stop following and return — no error, no
@@ -1623,7 +1690,8 @@ ralphctl: on-disk snapshot: the run's API is not reachable, showing the transcri
 - `-f`/`--follow` (and `logsf`) print that snapshot and return cleanly with
   `… (nothing to follow)` appended to the notice, instead of dying on
   connection-refused. They do so only when nothing listens at the run's API
-  (connection refused, or no API address recorded) or the run is over (its
+  (connection refused), the run has no
+  [usable endpoint record](#reaching-a-runs-engine) or the run is over (its
   `status.json` has a terminal state). An API that is only slow to answer
   `GET /status`, or that fails it in another way, while the run is not over is
   followed, so a follow never exits `0` with a snapshot of a run that goes on
@@ -2239,7 +2307,8 @@ plain command above only ever shows the CURRENT approach.
   traceback.
 - `ralphctl tasks <run-id> --all` lists every archived approach with its own
   `completed/total` summary, each counted from THAT approach's own archived
-  file (never the live plan's counts repeated under a different label).
+  file (never the live plan's counts repeated under a different label). An
+  approach is listed exactly when `--approach N` can open it.
   `--json` carries one entry per approach with its raw `counts` dict plus
   the same `tasksStale`/`tasksSource` contract as any other read. A run with
   no archived approaches yet (including one still on its first attempt)
@@ -2565,6 +2634,12 @@ Text comes from the trailing positional argument, `--file <f>`, or stdin — the
 same three-way choice as `steer`. For a criteria ruling (the default, or
 `--waive`), that text is required and non-empty.
 
+A ruling is recorded on the host, so it needs no engine. For a run without a
+usable [endpoint record](#reaching-a-runs-engine) it is recorded and the command
+exits `0`; only the call that tells the engine at once (`--reopen`) is left out.
+A `--status` or `--reopen` check that has to ask the engine, because the host
+cannot read the task record, still records nothing and exits `4`.
+
 **Before writing anything** (task 036, #168, closing the mis-addressed-ruling
 gap #168 diagnosed), the command reads (never writes) `tasks.json` under the
 run's OWN run dir and echoes `task-id`'s current title and status to stderr —
@@ -2773,7 +2848,7 @@ status to check against, so it asks the live engine
 (`GET /tasks/<id>/status-ruling`, read-only): the engine reads its own record,
 applies the same legality check, and an illegal ruling exits `2` with the
 engine's reason and no ruling file, exactly as when the host reads the record.
-If the engine cannot supply that decision (no API recorded, unreachable, an
+If the engine cannot supply that decision (no usable endpoint record, unreachable, an
 older engine without the route, an engine that cannot read its own record
 current and answers `503`, or an answer not marked `authoritative`) `amend` fails with a
 non-zero exit (`4` unreachable) and records **nothing**. A task the record holds
@@ -3216,6 +3291,10 @@ otherwise). For an id the registry does not hold, `stop` behaves the same if
 the container passes, exits `5` if it does not and `3` if there is no
 container; neither removes anything.
 
+For a run without a usable [endpoint record](#reaching-a-runs-engine), `stop`
+keeps all of these checks, sends neither the `abort` nor the `/shutdown` request,
+and removes the container it inspected, by its id.
+
 ### `ralphctl rm <run-id> [--force]`
 
 Delete a run's registry dir (history, artifacts, workspace-if-internal) and its
@@ -3223,6 +3302,9 @@ persisted config dir, and [reap the containers](#reap-check) still labeled `ralp
 (under the run's recorded prefix).
 Asks confirmation unless `--yes`. A job container under the run's name must
 pass the [owner check](#owner-check) first (exit `5`, nothing removed).
+For a run without a usable [endpoint record](#reaching-a-runs-engine),
+`rm --force` and the hub's delete keep every check, send no request to the
+engine, and remove the container they inspected, by its id.
 
 It goes in the [order of a removal](#removal-order): the containers go before any
 directory, and only once the run directory is gone does `rm` remove the run's
@@ -3275,8 +3357,9 @@ exits `5` with "container still exists — `stop` first (or `rm --force`)".
 `--force` (task 029, #19) stops that container first and then deletes, so
 disposing of a finished run is one command instead of `stop` + `rm`. It runs
 exactly `stop`'s teardown (`/shutdown`, `docker rm -f` the job container, reap
-the run's siblings, record the operator-termination marker), so the sibling and
-label discipline is the same one `stop` uses.
+the run's siblings, record the operator-termination marker and the host's
+`operator-stop.json`), so the sibling and label discipline is the same one `stop`
+uses.
 
 `--force` is a shortcut past a **stale** container, not a way to kill live work:
 it deletes only when the run's recorded state is terminal (`succeeded`,
@@ -3284,7 +3367,8 @@ it deletes only when the run's recorded state is terminal (`succeeded`,
 (v0.36 requirement G — the budget hold has no iteration in flight at all,
 so it is accepted like a stopped run; plain `rm` gives it no refusal of its own
 either, only the generic container-still-exists one). Anything else —
-`starting`/`running` or an unrecognized state — exits `5` with
+`starting`, `running`, `paused`, `awaiting_input` or an unrecognized state —
+exits `5` with
 "job still running (state: …) — `abort` first, then `rm --force`" and touches
 nothing at all: no container is removed and neither directory is deleted.
 Killing a live job stays explicit (`abort`, or `stop --force`).
@@ -3427,9 +3511,10 @@ container: the diagnosis lists the missing record, and `--set-state` and
 `--env` exit `5`.
 
 It also checks the **dangling-container condition** (task 021): a run whose
-`status.json` records a non-terminal state (`starting`/`running`) while no
-container is running for it -- either none exists at all, or one exists and
-has **exited** (issue #31: liveness has three states, and the exited one is
+`status.json` records a non-terminal state (`starting`, `running`, `paused`,
+`awaiting_input`, `finishing`, `exhausted`, or the state in which
+0.35 left a run held at its deadline) while no container is running for
+it -- either none exists at all, or one exists and has **exited** (issue #31: liveness has three states, and the exited one is
 what an engine death leaves behind). This is the same check `doctor` reports
 globally as `danglingRegistryEntries` (one implementation, shared), so the
 two can never disagree; the *remedy* is shared too (task 025, one string in
@@ -3445,14 +3530,15 @@ one place), so both commands tell **one story** for the same run:
 
 `repair` prints that remedy as part of the issue text, plus a `dangling`
 field (`{runId, container, liveness}` or `null`) in `--json`, where
-`liveness` is `"absent"` (no such container) or `"exited"` (it is still
-there, stopped) -- the issue text is worded per shape, since where to look
-for the cause differs even though the remedy does not.
+`liveness` is `"absent"` (no such container), `"exited"` (it is still
+there, stopped) or `"unknown"` (docker could not be asked or did not answer) --
+the issue text is worded per shape, since where to look for the cause differs even though the remedy does not.
 
 - Refuses to touch a run whose container is currently running (a live
   engine already owns that run dir's on-disk state) -- exit `5`, nothing
-  written, same as `resume`'s refusal.
-- Every invocation appends a `type: repair` audit line to the run's
+  written, same as `resume`'s refusal. `--record-address` (below) is the
+  exception: it is for a running job and does not touch the run dir.
+- Every invocation but `--record-address` appends a `type: repair` audit line to the run's
   `events.jsonl` (`action`, what was `checked`, the issue count/
   list) -- never a secret value, since diagnosis only ever names files,
   fields, and task ids.
@@ -3462,15 +3548,24 @@ for the cause differs even though the remedy does not.
   issues were found, `1` otherwise (mirrors `doctor`'s `ok`-based exit
   code).
 
+No link in the run directory is followed: a link, or anything else that is not
+a regular file, in place of `status.json`, `tasks.json` or `host.json` is
+reported as unreadable, not as missing. `--set-state` reads nothing through a
+link: it writes a new `status.json` in the link's place.
+
 Exit codes: `3` unknown run, `5` container still running, or another
-installation's container under the run's name.
+installation's container under the run's name, and `2` when `events.jsonl`
+exists and is not a regular file (a symlink, say): the audit line would have
+nowhere to go, so a diagnosis, `--set-state` and `--env` stop before they
+change the state or the wiring. `--record-address` has
+[its own](#record-address).
 
 **`--set-state <state>`** (task 009) is a guarded escape hatch for a run
 whose container died without the engine ever writing a terminal state to
 `status.json`. It skips diagnosis and directly overwrites `status.json`'s
 `state` field, after validating the requested value against the same
-recognized-state list diagnosis checks (`starting`, `running`, `succeeded`,
-`failed`, `aborted`) and after the same refuse-while-running check. Every
+recognized-state list diagnosis checks (`starting`, `running`, `paused`,
+`awaiting_input`, `finishing`, `exhausted`, `succeeded`, `failed`, `aborted`) and after the same refuse-while-running check. Every
 other field in `status.json` is left untouched -- except that when the run
 was in fact a zombie (the dangling-container condition above), a `reason`
 is written alongside the new state naming the container and what happened to
@@ -3499,6 +3594,28 @@ other recorded env wiring. `--json` prints `{"runId", "action": "env",
 (`type: repair`, `action: "env"`) records the same `keys` list. Exit `2`
 for a malformed `KEY=VAL` argument (no `=`; no write, no audit event),
 `5` if the container is running.
+
+<a id="record-address"></a>**`--record-address`** records where a running
+job's API is, in the run's [endpoint record](#the-endpoint-record). Use it for a
+job that has none: every job that was running when `ralphctl` was upgraded from a
+version without the record, and a launch that warned that it could not write it.
+It takes the run's launch lock without waiting and requires a running container
+that passes the [owner check](#owner-check). The address is taken from that same
+`docker inspect` answer: the published binding of the engine's port 7777, or, on
+the host network, `RALPHD_BIND` and `RALPHD_PORT` of the container's configured
+environment. It first makes `namespace.json` in the config directory hold the
+container's full id, then writes `endpoint.json`. It neither reads nor writes the
+run directory: it appends no audit line and needs no `events.jsonl`. It cannot be
+combined with `--set-state` or `--env`. `--json` prints `{"runId", "action":
+"record-address", "container", "apiUrl"}`.
+
+| exit | when |
+|------|------|
+| `0` | the address is recorded |
+| `2` | combined with `--set-state` or `--env`; the container is not running (`ralphctl resume <run-id>` writes the record); docker's answer holds no single usable address. Nothing is written |
+| `2` | a write failed: the message names the file, and running the command again is safe |
+| `3` | unknown run |
+| `5` | another launch holds the run's launch lock, or the owner check refuses (also when docker does not answer). Nothing is written |
 
 ### `ralphctl artifacts <run-id> [ls|show <artifact>|pull <dest>]`
 
@@ -3561,6 +3678,19 @@ until then, well-known ones (`run-record`/`run-record-json`) once written.
   containing `..` — is a usage error (`2`), decided once in
   `ralphd.engine.state.artifact_relpath` because the hub (task 024) puts that
   string in a URL.
+- **No link is followed**, in any component of the path below the run directory.
+  `ls` shows a link by name with `(link)` in the size column (`--json`: `kind`
+  `link`, `exists` `false`, `bytes` `null`) and never its target; a linked
+  directory is listed as one link and its content is not. `show` on a link, or
+  on a path behind one, exits `1` as for a file that is not there and says it is
+  a symbolic link. `pull` copies the regular files and directories, names each
+  link it skips on stderr and exits `0`. When `artifacts/` itself is a link,
+  `ls` shows that one link, named `artifacts`, `show` answers for every name as
+  for a path behind a link, and `pull` names `artifacts` as skipped. A FIFO or
+  device is left out. `pull` exits `1` when a file cannot be copied, for example
+  when the destination is the run's own `artifacts/`.
+- **A name is used as it is**: a backslash is a character of a file name like
+  any other.
 - **A binary artifact is described, never printed**: `show` on a screenshot
   prints `(binary file -- copy it out with ralphctl artifacts <run> pull)`
   instead of spraying the terminal. A file that exists but is blank prints
@@ -3569,13 +3699,14 @@ until then, well-known ones (`run-record`/`run-record-json`) once written.
 - **Purely on-disk, no container needed and no snapshot notice**, like
   `ralphctl docs`/`iteration`: the agent writes these files into a directory the
   host holds, so a live run and one whose container is long gone read
-  identically. `pull` has always worked that way and still does.
+  identically. `pull` works that way too.
 - `--json` on the listing prints `{runId, artifacts: [...]}` with
   `path`/`key`/`title`/`file`/`available`/`exists`/`bytes`/`isText` and **no
   bodies** (a listing must not ship the artifacts themselves — the hub polls
   it); `--json show <artifact>` adds `body` and `text`, the complete rendering
   the human view prints; `--json pull` prints `{pulled}`.
-- Exit codes: `0` · `1` the named artifact is not there · `2` not an artifact
+- Exit codes: `0` · `1` the named artifact is not there, is a link, or a file
+  could not be pulled · `2` not an artifact
   name (the message lists the well-known ones) · `3` run not found. Pinned by
   `tests/component/cli/test_cli_artifacts.py`.
 - The listing and the header block are worded ONCE, by
@@ -3682,6 +3813,14 @@ image:     5adb7924fa1b -> 63644df115a2  (the next `start` builds and runs it)
   position is ambiguous`, a missing file) — exit `1`, and **not one byte** of
   even the hunks that did apply is written. `show` refuses the same way, so the
   check is scriptable with no write path involved.
+- **Every path stays inside the target tree.** A diff in which the path of either
+  header side (`---` or `+++`, after the `a/`/`b/` prefix is stripped) is
+  absolute or has a `..` component is refused as a whole, its other files
+  included: `show` and `apply` exit `1`, the message names the path, and nothing
+  in the target is read or written. `/dev/null` keeps its meaning (the file is
+  created or deleted). As another run's diff it counts as one that does not
+  apply, so it is never a conflict. Links inside the target tree are yours and
+  are followed as before.
 - Re-running `apply --yes` on a diff that already landed is refused as `the
   change is already present in the file` rather than applied twice.
 - **Never mid-flight** (requirement P part 2). An `apply` is refused, exit `1`,
@@ -3757,7 +3896,8 @@ image:     5adb7924fa1b -> 63644df115a2  (the next `start` builds and runs it)
   — including both refusal conditions and any `--only` selection — can be
   inspected programmatically before an operator decides.
 - Exit codes: `0` shown or applied · `1` no `suggestions.diff` in that run, an
-  unreadable diff (the message names the offending line), a diff that does not
+  unreadable diff (the message names the offending line), a diff naming an
+  absolute or `..` path (the message names the path), a diff that does not
   apply, a live run tied to the target tree, or an unresolved conflict with
   another run's diff · `2` `apply` without `--yes`, a `--target` that is not a
   directory, a `--only` path the diff does not touch, or no checkout to default
@@ -3780,6 +3920,11 @@ ralphctl skills <run-id> rm <name>
 
 `add` validates locally that `<dir>/SKILL.md` exists before tarring/uploading
 (exit `2` otherwise, naming the dir); the skill's name is `<dir>`'s basename.
+`get` adds to a `<dest>` that exists and keeps its other files. It refuses the
+whole archive (exit `1`, naming the member, nothing written) when a member's name
+is absolute or has a `..` component, wherever it leads, or when a member, or what
+a link member leads to, would not stay inside `<dest>`, also through a link that
+is already there. The engine applies the same check to an upload.
 `--json` on `ls` emits the raw `GET /config/skills` list. Exit `3` if `<run-id>`
 has no run dir at all; exit `4` if the run exists but its container/API is
 unreachable.
@@ -4025,6 +4170,13 @@ rate-limit waiting from zero again. A run that ended `failed` with the refusal
 (`PUT /config/llm`); one that ended `failed` on a judge fault resumes at the
 point the engine computes for it.
 
+Once the new container runs, `resume` ends an earlier `abort` or `stop`: it
+removes the host's record `operator-stop.json` and the run directory's
+`operator-termination.json` (see
+[`doctor --fix`](#ralphctl-doctor---fix-self-recovery-sweep)). A `resume` that
+fails keeps both. A file that cannot be removed is a warning that names it; while
+a record or an operator's marker stays, automatic resume stays off for this run.
+
 Start a fresh container against an existing run dir (PRD req 16). The engine
 detects pre-existing `tasks.json`/completed iterations on startup and
 continues the job instead of re-planning; `resume` just has to reproduce
@@ -4205,10 +4357,16 @@ checked is the one the resume runs; a `base_image` derivative that is not built
 yet counts as one with the proxy and is not pulled. An image that cannot be
 pulled or inspected for this check, or whose labels docker does not answer
 readably, also exits `2`, before anything changes. So does a failed inspection
-of the recorded image, unless docker says that it has no such image, an answer
+of the recorded image, unless the client says that it has no such image, an answer
 for its id that is not an image id (`sha256:` and 64 hexadecimal digits, or the
 digits alone, as Podman answers), and a
-`base_image` derivative that this install has no source to build.
+`base_image` derivative that this install has no source to build. "No such
+image" is docker's sentence (`No such image: <ref>` or `No such object: <ref>`,
+with or without `Error: ` or `Error response from daemon: ` before it) or
+podman's `Error: <ref>: image not known`; lines that begin with `WARNING`,
+`time=… level=warning …` lines and podman-docker's "Emulate Docker CLI using
+podman" notice are ignored beside it, and any other line leaves the question
+open, which is the failed inspection above.
 
 If the old container cannot be removed, `resume` exits `1` and starts nothing;
 the docker access record and the launch record stay as they were.
@@ -4292,6 +4450,21 @@ established run whose run directory was emptied keeps its checks: `5` when its
 label prefix is not known or the container is another installation's, and only
 then `2` when its launch record is not intact either. A lock still held after ten
 minutes exits `5`, with a message to try again when that launch ends.
+
+<a id="the-endpoint-record"></a>**The endpoint record.** `start` and `resume`
+record where the run's API is in `<registry>/configs/<run>/endpoint.json`, which
+the job cannot write: the run id, the full id of the job container and the
+`--api-bind` address and port. `start` writes it once the container is up.
+`resume` removes the old record before it replaces the container and writes the
+new one once the new container is up; when the old one cannot be removed it exits
+`2` and starts no container. A record that cannot be written (or a container
+whose full id docker did not give) does not fail the launch: the container keeps
+running, there is no record, the exit code is that of the launch, and one warning
+on stderr names the `ralphctl repair <run-id>
+--record-address` call that [records the address](#record-address). With `--no-detach` the
+command then says that it cannot follow the run, leaves it running and exits
+`1`; it reports no verdict, since the one on disk may be an earlier launch's. A
+run from before the record has one after its next `resume`.
 
 `--image`, `--port`, `--api-bind`, `--network` (defaults
 to the launch record's network), `--no-detach` mirror
@@ -4814,7 +4987,8 @@ of them, exit code `0`/`1` accordingly):
 - `registry_schema` — no malformed registry entries: every
   `<registry>/llm-profiles/*.yaml` parses as YAML, and every run's
   `status.json` parses as JSON with a `schemaVersion` this build recognizes
-  (not newer than the engine's own, PRD req 18). Failures are listed in
+  (not newer than the engine's own, PRD req 18). A link in place of a
+  `status.json` is not followed and is listed as unreadable. Failures are listed in
   `--json`'s `registryIssues` (also the human report, under `! registry
   schema issues:`).
 
@@ -4858,11 +5032,13 @@ Two dangling-container checks, in both directions — always **non-fatal**
   are no stray, count as no problem, and no removal is suggested. A container
   is never listed for lacking a label.
 - `danglingRegistryEntries` — the reverse: a run dir whose `status.json`
-  records a non-terminal state (`starting`/`running`) while no container is
+  records a non-terminal state (`starting`, `running`, `paused`,
+  `awaiting_input`, `finishing`, `exhausted`, or the state in which
+  0.35 left a run held at its deadline) while no container is
   running for it — either none exists at all (killed or `docker rm`'d outside
   `ralphctl`) or one exists that has **exited** (issue #31).
-  Reported as `{runId, container, liveness}` (`liveness`: `"absent"` or
-  `"exited"`); the human report prints the **shared
+  Reported as `{runId, container, liveness}` (`liveness`: `"absent"`,
+  `"exited"` or `"unknown"`, as for `repair`); the human report prints the **shared
   remedy line** described under `repair` below (task 025) — resume first,
   `repair --set-state aborted` as the alternative — naming the actual run
   id, so `doctor` and `repair` can never recommend different next commands
@@ -5002,7 +5178,7 @@ operator who never wanted notifications configured is not broken.
 #### `ralphctl doctor --fix` (self-recovery sweep)
 
 `--fix` turns the `danglingRegistryEntries` report into an action: every run
-recorded non-terminal whose container has vanished **and** which is opted in
+recorded non-terminal whose container has vanished or exited **and** which is opted in
 to `auto_resume` (the **default since v0.7**, or explicitly via `start
 --auto-resume`, a template's `auto_resume: true`, or `ralphctl config set
 auto_resume true`) is resumed through
@@ -5056,6 +5232,12 @@ whose container *vanished on its own*. Two carve-outs make that true:
   registry scan and the restart is reported as `recovered` and left alone, and
   one whose container came back is left alone as a refused run (exit `5`, it is
   still running);
+* `ralphctl abort` and `ralphctl stop` also write the host's own record of the
+  stop, `operator-stop.json` in the run's control directory
+  (`~/.ralphd/control/<run-id>/`), which the job cannot write; so do `rm --force`
+  and the hub's delete, and a successful removal takes it with the run. A run
+  with a valid record of its own is reported under `operatorTerminated` and left
+  alone, whatever became of the marker below.
 * `ralphctl abort` and `ralphctl stop` record the operator's intent in the run
   dir as `operator-termination.json` (`{action, at, reason, source, class}`; the
   engine writes the same file the moment `POST /abort` arrives, so an abort
@@ -5066,6 +5248,22 @@ whose container *vanished on its own*. Two carve-outs make that true:
   is the sharp case it exists for: it removes the container while `status.json`
   may still say `running`, which on disk is otherwise indistinguishable from a
   crash.
+
+Either one is enough, and the stop lasts until a
+[`resume`](#ralphctl-resume-run-id---iterations-n---rate-limit-wait-n) starts a
+new container: that removes both, so a later crash is recovered. While the
+host's record is there, a job that deletes its marker cannot have itself started
+again; one that forges the marker only stays down. Limits:
+
+- An ending that the run's own event log reports is still reported as the log
+  has it.
+- A `POST /abort` sent without `ralphctl` leaves no host record: when that engine
+  dies before it records its ending, the callbacks read `container_died`.
+- So does a run that an older `ralphctl` stopped, when the callbacks look at it
+  only after the upgrade.
+- A run that 0.45.0 stopped and an older `ralphctl` resumed keeps the host's
+  record, so `doctor --fix` leaves it down after a crash until a `resume` by
+  0.45.0 or later.
 
 **But a self-inflicted kill IS resumed** (task 015, #46). A `SIGTERM`/`SIGINT`
 that reaches the engine with no `POST /abort` behind it is recorded with
@@ -5217,7 +5415,10 @@ back to a browser at the operator's own origin, and this is the barrier
 that stops one of those files turning into script that acts against that
 origin.
 
-JSON endpoints served under `/api/`:
+JSON endpoints served under `/api/`. Under `/api/runs/<id>`, a run id that is
+`.`, `..` or holds a separator, as written or percent-encoded, is an unknown
+run (`404`). The hub follows no link below a run directory: a linked file, or a
+linked iteration directory, answers as an absent one does.
 
 - `GET /api/version` — the hub's OWN package version (task 033, requirement
   G.1): `{"version": "<ralphd.__version__>"}`. Read straight from the
@@ -5229,20 +5430,29 @@ JSON endpoints served under `/api/`:
   by this task): one says which package is running the hub, the other says
   which wire shape it speaks.
 - `GET /api/runs` — run list (PRD req 21): `{"runs": [{runId, state,
-  verdict, phase, approach, maxApproaches, approachDisplay, iterationsUsed,
-  iterationsBudget, startedAt, containerGone, tasksTotal, tasksCompleted,
-  tasksInProgress, tasksValidationFailed, tasksFailed,
-  tasksFailedValidationExhausted, tasksFailedRequirementUnmet, tasksDisplay,
+  verdict, phase, pauseReason, pauseMarker, escalationUndelivered,
+  escalationUndeliveredMarker, exhaustedBudget, stateDisplay, approach,
+  maxApproaches, approachDisplay, iterationsUsed, iterationsBudget, startedAt,
+  costDisplay, costUSD, containerGone, endpointReason, tasksTotal,
+  tasksCompleted, tasksInProgress, tasksValidationFailed, tasksFailed,
+  tasksFailedValidationExhausted, tasksFailedRequirementUnmet, tasksBlocked,
+  tasksValidated, tasksAwaitingValidation, taskEffectiveTier, tasksDisplay,
   tasksSummary, tasksTrouble, tasksColumn, tasksStale, tasksSource, deletable,
   deleteRefusal}, ...]}`, read straight from every
   `runs/*/status.json` (no
   live proxy calls, so listing stays cheap regardless of how many runs are
   dead). `containerGone` (task 024) is `true` only for a run whose recorded
-  state is non-terminal (`starting`/`running`) while its API port does not
-  accept a connection — i.e. the container died without recording a terminal
-  state. Only those runs are probed, with a concurrent loopback TCP connect
+  state is non-terminal (`starting`, `running`, `paused`, `awaiting_input`,
+  `finishing`, `exhausted`, or the state in which 0.35 left a run held at its
+  deadline, `SPEC.md` §5.2) and that has a usable [endpoint
+  record](#the-endpoint-record) whose address does not accept a connection —
+  i.e. the container appears gone and no terminal state is recorded. Only those runs
+  are probed, with a concurrent TCP connect
   (~0.3s worst case for the whole sweep, no docker CLI involved); a terminal
-  run is unreachable by design and always reports `false`. Task 008 (issue
+  run is unreachable by design and always reports `false`. `endpointReason` is
+  `missing`, `invalid` or `stale` for a non-terminal run without a usable
+  [endpoint record](#the-endpoint-record), else `null`. Such a run is not
+  probed and its `containerGone` is `false`. Task 008 (issue
   #16) adds `approachDisplay` — the counter rendered as `2/3` by the one shared
   formatter `ralphctl runs`/`status` print through
   (`ralphd.engine.state.format_approach`) — next to (never replacing) the raw
@@ -5287,14 +5497,16 @@ JSON endpoints served under `/api/`:
   invented in the browser. `deleteRefusal` is `null` exactly when `deletable`
   is `true`; a forged `deletable` in somebody's `status.json` is ignored (the
   row is built from the gate, like `approachDisplay`).
-- `GET /api/runs/<id>` — run detail: `{runId, live, containerGone, deletable,
-  deleteRefusal, status, tasks, iterations, parkedQuestion}`. On a run with spend caps `status` also carries `spendCaps` (the entries `GET /status` serves, derived from `job.yaml` and `status.json` when no engine answers) and `spendBars` (one `{hat, kind, level, label, cap, spend, percent, notional, text}` per cap, a capped provider's bars carrying `kind: provider`, which the hub draws as one bar each; notional spend is marked); neither key is present on a run with no caps. `status`/`tasks` are proxied live from the run's
-  container API (`GET /status`/`GET /tasks`) when its `apiUrl` (recorded in
-  `host.json`) answers; otherwise falls back to the on-disk
+- `GET /api/runs/<id>` — run detail: `{runId, live, undeferAvailable,
+  containerGone, endpointReason, deletable, deleteRefusal, status,
+  parkedQuestion, tasks, iterations, currentIteration}`. On a run with spend caps `status` also carries `spendCaps` (the entries `GET /status` serves, derived from `job.yaml` and `status.json` when no engine answers) and `spendBars` (one `{hat, kind, level, label, cap, spend, percent, notional, text}` per cap, a capped provider's bars carrying `kind: provider`, which the hub draws as one bar each; notional spend is marked); neither key is present on a run with no caps. `status`/`tasks` are proxied live from the run's
+  container API (`GET /status`/`GET /tasks`) when the address of its [endpoint
+  record](#the-endpoint-record) answers; otherwise falls back to the on-disk
   `status.json`/`tasks.json` snapshot with `live: false` — a dead run never
   produces an error, just stale-but-valid data. `containerGone` is the same
-  condition as in the run list, decided here by the real proxy call rather
-  than a port probe. `iterations` is always read from disk
+  condition as in the run list, decided here by the real proxy call (`GET
+  /status`, where an answer that names another run counts as none) rather
+  than a port probe, and `endpointReason` is the run list's. `iterations` is always read from disk
   (`iterations/*/meta.json`). `404` for an unknown run id. Task 007 (v0.26,
   #269) adds `parkedQuestion` — `null`/absent unless the run's `state` is `awaiting_input` (a ruling never answers a park; `ralphctl answer` does); built entirely on disk (`ralphd.engine.state.parked_question`, off
   the most recent matching `operator_escalation` event NOT YET ANSWERED by a
@@ -5571,7 +5783,8 @@ JSON endpoints served under `/api/`:
   matches no known document.
 - `GET /api/runs/<id>/artifacts-summary` — the run page's **Artifacts**
   section: `{runId, count, capped, aliases, notice}`, the bounded file count
-  (a walk that stops at 5000 files) and the well-known artifacts that exist.
+  (a walk that stops at 5000 files; links are not counted) and the well-known
+  artifacts that exist. `notice` is `(no artifacts)` when the listing is empty.
   It opens no file, and it is the only artifact call the run-detail poll makes;
   the section's "Browse artifacts" button opens a modal over the listing below
   (directory navigation, a name search backed by `q`, paging, a preview pane
@@ -5603,8 +5816,10 @@ JSON endpoints served under `/api/`:
   root). The listing stats files and never opens one, so a poll never ships or
   sniffs a body. `notice` is `(no artifacts)` —
   `state.NO_ARTIFACTS`, the line `ralphctl artifacts <run> ls` prints — for a
-  run that produced nothing, else `""`. `GET .../artifacts/<path>` is the text
-  view: it reads at most `state.ARTIFACT_PREVIEW_MAX_BYTES` (1 MiB) and adds
+  run that produced nothing, else `""`. A link is an entry of kind `link` with
+  `size` and `mtime` `null`, `sizeDisplay` `(link)` and no target; when
+  `artifacts/` itself is a link, the listing is that one entry, named
+  `artifacts`. `GET .../artifacts/<path>` is the text view: it reads at most `state.ARTIFACT_PREVIEW_MAX_BYTES` (1 MiB) and adds
   `content` (the text), `truncated` (`true` when the file is larger; `bytes` is
   always the full size), `summaryLines` and `text` — the dialog body, what
   `ralphctl artifacts <run> show <name>` prints. A file no preview handles
@@ -5618,14 +5833,17 @@ JSON endpoints served under `/api/`:
   never a file from elsewhere on the host. On-disk only, with no `live` flag
   (the agent writes these files into a directory this host holds); a binary
   artifact answers with the `(binary file …)` wording, and one that is no
-  longer there with `(not written)` rather than a `404`. `404` for an unknown
+  longer there with `(not written)` rather than a `404`. A link, or a path
+  behind one, answers like a file that is not there, with `kind` `link`,
+  `bytes` `null` and `(a symbolic link: not followed)` as its body. `404` for an unknown
   run id or a name that cannot address an artifact at all.
 - `GET /api/runs/<id>/artifacts-download/<path...>` — the whole file, of any
   size or kind, streamed as `Content-Disposition: attachment` with
   `Content-Type: application/octet-stream` and `X-Content-Type-Options:
   nosniff`. The name goes through `state.artifact_relpath` (via
   `state.artifact_download`), like every artifact route; a refused name, a
-  missing file or an unknown run id is a `404`.
+  missing file, a link or an unknown run id is a `404`, and for a link the
+  answer says that it is one.
 - `GET /api/runs/<id>/artifacts-raw/<path>` — the raw byte route (task 023,
   issue #54) an `<img src>` can point at directly, since a dialog cannot embed
   an image from a JSON endpoint. Same name shape as `artifacts` above (one
@@ -5641,8 +5859,8 @@ JSON endpoints served under `/api/`:
   `image/webp`); every answer carries `X-Content-Type-Options: nosniff`.
   Anything else — text, opaque binary, a name that was never written, or an
   image over the size cap — answers `200` with today's `pull` wording
-  (`state.ARTIFACT_BINARY`) as plain text instead of a stream of bytes a
-  browser cannot make sense of; only a name `state.artifact_relpath` refuses
+  (`state.ARTIFACT_BINARY`, or `state.ARTIFACT_LINK` for a link) as plain
+  text instead of a stream of bytes a browser cannot make sense of; only a name `state.artifact_relpath` refuses
   outright (traversal, an absolute path) or an unknown run id gets a `404`.
 - `GET /api/runs/<id>/approaches` and `GET /api/runs/<id>/approaches/<n>` —
   the run's **archived approach history** for the hub's approach-history panel
@@ -6077,14 +6295,19 @@ The bundle itself (open `http://<bind>:<port>/` in a browser):
   wording `ralphctl status` prints -- since the failure deliberately leaves
   `state`/`verdict`/`reason` untouched; a successful or absent reflection
   adds nothing.
-  A run flagged **`containerGone`** (task 024: recorded `starting`/`running`,
-  API gone) gets the same warning treatment as a degraded card
+  A run flagged **`containerGone`** (task 024: recorded in any
+  non-terminal state, with a usable endpoint record whose API does not answer)
+  gets the same warning treatment as a degraded card
   (`.card.warning`, sharing one CSS rule with `.card.degraded`) plus a
   `.container-gone` block saying the container appears gone and pointing at
   `ralphctl repair <run-id>` for the authoritative docker-side diagnosis —
   the hub only knows the API stopped answering. Without it the only hint was
   the `live: no (on-disk snapshot)` row, which reads identically for a
   finished run that is unreachable by design.
+  A run with an **`endpointReason`** is not called gone: its row is
+  highlighted and reads `⚠ endpoint record <reason>` where the gone marker
+  would be, and its card says the same and names `ralphctl repair <run-id>
+  --record-address`.
   A **delete** control (task 031, issue #19) sits in the run-detail action bar
   next to **view PRD**, and in every run-list row: a `<button
   class="delete-run" data-delete-run="<id>">` that opens a confirmation naming
@@ -6133,6 +6356,7 @@ nothing.
 |---|---|---|---|
 | `input_needed` | from the park, below | `input.parked` | the run waits for an answer. Not when `timeoutAtPark` is true |
 | `input_needed` | `no_selectable_tasks`, `stagnation` | `dead_end.detected`, by `kind` (`no_selectable`, `stagnation`) | each detection, also when the engine goes on by itself |
+| `input_needed` | `declared`, `operator_files`, `long_wait` | `deferred_wait.operator_needed`, by `reason` (`declared`, `operator_files`, `long_wait`) | each such event. The run is not parked, see [below](#a-wait-that-is-not-a-park) |
 | `task_failed` | none; `task` names it | `task` with `newStatus: "failed"` | each such event |
 | `plan_rejected` | `peer_plan_review` | `plan_review.rejected` | each such event |
 | `review_rejected` | `final_review`, `peer_gate` | `approach.verdict_recorded` with `verdict: "rejected"`, by `channel` (`review`, `verdictGate`) | each such event |
@@ -6151,12 +6375,26 @@ nothing.
 - **`other`** is the reason when an event meets its row but its value for the reason is not
   listed. The value itself is never delivered. A `state` or `dead_end.detected` event with a
   value the table does not name meets no row.
+- <a id="a-wait-that-is-not-a-park"></a>**A wait for a deferred task is not a parked run.** The reasons `declared` (the worker
+  said the task waits for a person), `operator_files` (its condition looks for a steer, a
+  ruling or an amendment) and `long_wait` (idle for 6 hours, which need not mean that you
+  are needed) ask no question, so `ralphctl answer` has nothing to answer. What moves the
+  run is a steer (`ralphctl steer`), a ruling (`ralphctl rule`), an amendment
+  (`ralphctl amend`), or taking the deferral back ([`ralphctl undefer`](#ralphctl-undefer-run-id-task-id)).
+  `ralphctl status <run>` shows the task and since when, and a configured `notifier_url`
+  is sent one message for each such event.
 - A **launch** is one job container of a run: `start` makes the first, each `resume`
   another. A launch has one ending. `exhausted` means a budget ran out and the run is held,
   resumable with a top-up; it is an ending because the container ends.
-- **A container that is gone without an ending in the record** is `stopped` when an operator
-  stopped or aborted the run after that launch began, else `container_died`. A `resume`
-  notes it for the launch it replaces. Otherwise docker is asked: it takes two answers of
+- **A container that is gone without an ending in the record** is `stopped` when the host's
+  record of an operator's stop, `operator-stop.json` in the run's control directory, names
+  the launch's container. `ralphctl abort`, `stop`, `rm --force` and the hub's delete write
+  it. Otherwise it is `container_died`, also for a launch whose container is not known:
+  nothing the job writes makes an ending `stopped`. The limits of an operator's stop under
+  [`doctor --fix`](#ralphctl-doctor---fix-self-recovery-sweep) apply. For a run that was
+  there before its subscription, the container of the first launch is the one that the
+  run's `namespace.json` records, never one named in `host.json`. A `resume`
+  notes the ending for the launch it replaces. Otherwise docker is asked: it takes two answers of
   exited or absent, at least 60 seconds apart, with nothing added to the record in between.
   A docker that does not answer decides nothing.
   It is asked about the launch's container id, and while that is not known about the job

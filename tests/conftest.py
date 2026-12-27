@@ -1315,6 +1315,9 @@ class LiveRun:
                 "runId": self.run_id, "container": "f" * 12, "port": port,
                 "apiUrl": f"http://127.0.0.1:{port}", "image": "n/a",
             }))
+            if port:  # no address without a bound engine
+                from tests.endpoint_seed import seed_endpoint
+                seed_endpoint(self.registry, self.run_id, port, container="f" * 64)
 
     @property
     def port(self) -> int:

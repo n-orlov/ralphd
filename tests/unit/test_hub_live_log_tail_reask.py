@@ -69,8 +69,6 @@ def test_live_tail_fetch_reasks_with_a_larger_bound_when_the_render_falls_short(
     render is long enough, and the final result must still match a full
     render's own tail exactly."""
     (tmp_path / "runs" / "live-run").mkdir(parents=True)
-    monkeypatch.setattr(ui_server, "host_meta",
-                         lambda reg, run_id: {"apiUrl": "http://stub"})
 
     full_blob = _fixture_blob_with_thinking_flood(8, flood_iteration=8, deltas=500)
     calls: list[int] = []
@@ -108,8 +106,6 @@ def test_live_tail_fetch_asks_once_when_the_first_bound_already_renders_enough(
     render to (at least) 10 lines, so the fetch must stop after its first
     ask -- never re-ask when the render already satisfies the request."""
     (tmp_path / "runs" / "live-run").mkdir(parents=True)
-    monkeypatch.setattr(ui_server, "host_meta",
-                         lambda reg, run_id: {"apiUrl": "http://stub"})
 
     parts = []
     for n in range(1, 9):

@@ -49,18 +49,18 @@ LAYER_MARKERS = ("unit", "component", "e2e")
 # may be lowered to the measured count freely; raising one needs the tests that earned the room named
 # in the commit message that moves it.
 TIER_CEILINGS: dict[str, dict[str, int]] = {
-    "unit": {"tests": 2762, "modules": 100},
-    "component": {"tests": 20983, "modules": 804},
+    "unit": {"tests": 2765, "modules": 100},
+    "component": {"tests": 22449, "modules": 837},
     "e2e": {"tests": 510, "modules": 129},
-    "engine": {"tests": 5533, "modules": 285},
-    "judges": {"tests": 1502, "modules": 89},
+    "engine": {"tests": 5676, "modules": 288},
+    "judges": {"tests": 1913, "modules": 92},
     "spend": {"tests": 839, "modules": 38},
-    "cli": {"tests": 3217, "modules": 106},
-    "hub": {"tests": 920, "modules": 48},
+    "cli": {"tests": 3877, "modules": 124},
+    "hub": {"tests": 1124, "modules": 56},
     "container": {"tests": 75, "modules": 6},
     "distributed": {"tests": 5675, "modules": 150},
-    "docs": {"tests": 2925, "modules": 66},
-    "install": {"tests": 297, "modules": 16},
+    "docs": {"tests": 2945, "modules": 67},
+    "install": {"tests": 325, "modules": 16},
 }
 
 # What the "Budgets" section of docs/testing.md must state about the sweep timing targets. Each clause

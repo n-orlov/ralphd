@@ -6,11 +6,13 @@ from __future__ import annotations
 
 import json
 import shutil
+import socket
 from pathlib import Path
 
 import pytest
 
 from ralphd.cli import callbacks_process
+from ralphd.cli import image as cli_image
 from ralphd.cli import main as cli_main
 from ralphd.cli.callbacks_store import ENV_DIR
 from tests.docker_boundary import InProcessCtl, fake_docker_installed
@@ -211,6 +213,92 @@ def test_a_refused_resume_changes_nothing(ctl, refused):
     assert _state(ctl) == before
     assert planted.exists()
     assert not ctl.of("run") and not ctl.of("rm")
+
+
+# -- a client that says in podman's words that an image is missing (G.3) ------
+
+def _answers_as_podman(ctl, monkeypatch) -> None:
+    """A missing image is reported as podman-docker reports it."""
+    answer = ctl.fake._answer
+
+    def podman(argv):
+        out, rc, err = answer(argv)
+        if argv[:2] == ["image", "inspect"] and rc:
+            rc, err = 125, ("Emulate Docker CLI using podman. Create /etc/containers/nodocker "
+                            f"to quiet msg.\nError: {argv[-1]}: image not known\n")
+        return out, rc, err
+
+    monkeypatch.setattr(ctl.fake, "_answer", podman)
+
+
+@pytest.fixture
+def access(ctl, monkeypatch, request) -> list[str]:
+    """The options of a `resume` without docker access, or with it."""
+    if not request.param:
+        yield []
+        return
+    path = ctl.tmp / "docker.sock"
+    with socket.socket(socket.AF_UNIX) as listening:
+        listening.bind(str(path))
+        monkeypatch.setenv("RALPHD_DOCKER_SOCK", str(path))
+        yield ["--allow-docker"]
+
+
+WITH_AND_WITHOUT_ACCESS = pytest.mark.parametrize(
+    "access", [False, True], ids=["no-access", "docker-access"], indirect=True)
+
+
+@WITH_AND_WITHOUT_ACCESS
+def test_on_podmans_answer_the_recorded_id_is_tried(ctl, monkeypatch, access):
+    _started(ctl, "--image", "job:1")
+    recorded = _record(ctl)["image"]["imageId"]
+    ctl.fake.images = {recorded}
+    _answers_as_podman(ctl, monkeypatch)
+
+    res = _resume(ctl, *access)
+
+    assert res.returncode == 0, res.stderr
+    assert _launched(ctl)[-1] == recorded
+    assert not ctl.of("build")
+
+
+@WITH_AND_WITHOUT_ACCESS
+def test_on_podmans_answer_a_base_image_recipe_is_rebuilt(ctl, monkeypatch, access):
+    _started(ctl, "--image", "job:1")
+    with (ctl.config_dir(RUN) / "job.yaml").open("a") as job:
+        job.write('base_image: "base:1"\n')
+    ctl.fake.images = set()
+    tag = cli_image.derive(cli_image.find_inputs(None).root, "base:1").tag
+    _answers_as_podman(ctl, monkeypatch)
+
+    res = _resume(ctl, *access)
+
+    assert res.returncode == 0, res.stderr
+    assert [argv[argv.index("-t") + 1] for argv in ctl.of("build")] == [tag]
+    assert _launched(ctl)[-1] == tag
+
+
+@WITH_AND_WITHOUT_ACCESS
+@pytest.mark.parametrize("recipe, why", [
+    ('dockerfile: "/ci/Dockerfile"\n', "resume never rebuilds a `dockerfile` recipe"),
+    ("", "job.yaml holds no `base_image` recipe"),
+], ids=["dockerfile", "no-recipe"])
+def test_on_podmans_answer_what_may_not_be_rebuilt_is_refused(ctl, monkeypatch, access,
+                                                              recipe, why):
+    _started(ctl, "--image", "job:1")
+    with (ctl.config_dir(RUN) / "job.yaml").open("a") as job:
+        job.write(recipe)
+    ctl.fake.images = set()
+    _answers_as_podman(ctl, monkeypatch)
+    before = _state(ctl)
+
+    res = _resume(ctl, *access)
+
+    assert res.returncode == 2, res.stderr
+    assert "job:1, is gone from this daemon" in res.stderr and why in res.stderr
+    assert "docker image inspect" not in res.stderr, "the image is known to be missing"
+    assert _state(ctl) == before
+    assert not ctl.of("run") and not ctl.of("rm") and not ctl.of("build")
 
 
 # -- when the record is written -----------------------------------------------

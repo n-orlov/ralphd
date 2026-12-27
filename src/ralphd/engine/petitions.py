@@ -121,6 +121,11 @@ _FIELD_RE = re.compile(
     r"^[ \t]*(?:[-*][ \t]+)?\*\*(Obligation|Type|Evidence|Adjudication)\*\*"
     r"[ \t]*:?[ \t]*(.*)$",
     re.IGNORECASE | re.MULTILINE)
+# PRD v0.45 E.3: the task that filed a petition, as the engine's own writer
+# states it. It counts only above the section's first field, where no field's
+# own text stands.
+_FILED_BY_RE = re.compile(r"^\*\*Filed by task\*\*:[ \t]*(\S+)[ \t]*$",
+                          re.MULTILINE)
 
 
 def _sections(text: str) -> list[str]:
@@ -264,6 +269,11 @@ def parse_petitions(text: str, *, run=None, source: str | None = None) -> list[d
             "adjudication": adjudication,
             "remedy": remedy,
         })
+        first_field = _FIELD_RE.search(section)
+        filed_by = _FILED_BY_RE.search(
+            section, 0, first_field.start() if first_field else len(section))
+        if filed_by:
+            petitions[-1]["task"] = filed_by.group(1)
     if not petitions and not type_refused and _looks_like_a_petition(text):
         first_section = _first_unparsed_section_heading(text)
         where = f"{source}" if source else "<text given with no source>"
@@ -769,17 +779,22 @@ def open_petitions_in_workspace(
     return found
 
 
-def format_petition_section(obligation: str, ptype: str, evidence: str) -> str:
+def format_petition_section(obligation: str, ptype: str, evidence: str,
+                            task_id: str | None = None) -> str:
     """Render one petition section in `docs/petition-format.md`'s exact
     field shape -- a heading naming the obligation, then bolded
     `**Obligation**`/`**Type**`/`**Evidence**` fields, one per line, the
     same syntax `_FIELD_RE`/`parse_petitions` above already read back.
     This is the engine's own WRITER for a format this module has, until
     task 004 (requirement A.1, #114), only ever parsed.
+
+    `task_id`, when given, is the task that filed it (PRD v0.45 E.3).
     """
     heading = " ".join(obligation.split()).strip() or "Untitled obligation"
+    filed_by = f"**Filed by task**: {task_id}\n" if task_id else ""
     return (
         f"\n## Petition: {heading}\n\n"
+        f"{filed_by}"
         f"**Obligation**: {obligation.strip()}\n"
         f"**Type**: {ptype.strip()}\n"
         f"**Evidence**: {evidence.strip()}\n"
@@ -836,7 +851,8 @@ def duplicate_petition_error(existing: dict) -> str:
 
 
 def file_worker_petition(workspace: Path, obligation: str, ptype: str,
-                          evidence: str, *, run=None) -> list[str]:
+                          evidence: str, *, run=None,
+                          task_id: str | None = None) -> list[str]:
     """The ENGINE's own write path for a worker's structured impossibility
     declaration (task 004, requirement A.1, #114) -- never the worker
     itself: a worker's final-line payload only ever carries the three
@@ -871,6 +887,8 @@ def file_worker_petition(workspace: Path, obligation: str, ptype: str,
     its own run handle (task 065), so this is a no-op for them; it only
     changes the return value for a caller that has none.
 
+    `task_id` is the task that files it, when a task does.
+
     Returns a list of error strings; empty means the petition was written.
     A non-empty return means nothing was written to disk -- the caller (an
     `extra_validate` hook, the same shape every other worker semantic
@@ -898,7 +916,7 @@ def file_worker_petition(workspace: Path, obligation: str, ptype: str,
         existing = write_target.read_text()
     except OSError:
         existing = ""
-    section = format_petition_section(obligation, ptype, evidence)
+    section = format_petition_section(obligation, ptype, evidence, task_id)
     if existing and not existing.endswith("\n"):
         section = "\n" + section
     with write_target.open("a", encoding="utf-8") as f:
@@ -996,7 +1014,7 @@ def file_exhaustion_petition(workspace: Path, task: dict,
         ]
     return file_worker_petition(
         workspace, obligation, PETITION_TYPE_EXHAUSTION_DEFAULT,
-        evidence, run=run)
+        evidence, run=run, task_id=task.get("id"))
 
 
 def _adjudication_line(adjudication: str, remedy: str = "") -> str:
@@ -1291,9 +1309,23 @@ _TASK_NAMED_RE = re.compile(r"^task\s+([^\s:]+)(?::|\s|$)")
 def _task_named_by(norm: str) -> "str | None":
     """The task id a normalised obligation opens with -- `task <id>: <title>`,
     the shape `task_petition_obligation` files under -- or `None` for one that
-    names no task (a requirement or a clause)."""
+    names no task (a requirement or a clause). Punctuation around the id
+    (`task 1, ...`, `task 1's ...`) is no part of it. Given the text as
+    `_as_written` returns it, the id keeps its own capitals."""
     match = _TASK_NAMED_RE.match(norm)
-    return match.group(1) if match else None
+    if match is None:
+        return None
+    name = re.sub(r"['\u2019]s$", "", match.group(1).rstrip(".,;)]"),
+                  flags=re.IGNORECASE)
+    return name.strip("`*\"'()[]") or None
+
+
+def _as_written(text: str) -> str:
+    """`text` with the word `task` at its opening in lower case and the rest
+    as it stands, for reading a task id: two ids of one plan may differ in
+    nothing but their capitals, which `_normalize_obligation` drops."""
+    text = text.strip()
+    return re.sub(r"^task(?=\s)", "task", text, flags=re.IGNORECASE)
 
 
 def _name_different_tasks(a: "str | None", b: "str | None") -> bool:
@@ -1427,6 +1459,14 @@ REMEDY_SHAPE_RULE = (
     "starts after the one before, and hands the failed task's dependents "
     "to the last of them. A marker with nothing after it is refused.")
 
+# PRD v0.45 E.3: what a judge is asked to say on a CONFIRMED entry, in the
+# words of `prompts/review.md`; every prompt built for a petition adjudication
+# states it. It is advice: an entry without the text settles all the same.
+CONFIRMED_REASON_RULE = (
+    "On every `CONFIRMED` entry, write `reason`: one or two sentences that "
+    "say why the obligation cannot be met as written and exactly what your "
+    "ruling settles. The verifier of the petition's task is shown that text.")
+
 # The delimiters of a shipped template's adjudication-only block. Text
 # between them reaches a rendered prompt only when that prompt is built for
 # a petition adjudication (its extra block carries `REMEDY_SHAPE_RULE`);
@@ -1502,11 +1542,13 @@ def petitions_review_context(workspace: Path, run=None, *,
          "for the rest of the run, and every later approach inherits the "
          "adjudication) or `REFUTED` (state CONCRETELY what would satisfy "
          "the obligation -- a vague or missing remedy is not a valid "
-         "REFUTED adjudication). " + REMEDY_SHAPE_RULE + " Carry "
+         "REFUTED adjudication). " + CONFIRMED_REASON_RULE + " "
+         + REMEDY_SHAPE_RULE + " Carry "
          "your adjudications in your verdict "
          "payload's `petition_adjudications` field, one entry per "
          "petition, each naming the obligation and your CONFIRMED/REFUTED "
-         "call (and, for REFUTED, the remedy). A duplicate filing against "
+         "call (and, for CONFIRMED, the reason; for REFUTED, the remedy). "
+         "A duplicate filing against "
          "an obligation that already has one, or a re-filed petition whose "
          "earlier filing was REFUTED, is itself a BLOCKING finding, not a "
          "second hearing.\n"),
@@ -1924,6 +1966,36 @@ def _flag_tampered(run, reason: str) -> bool:
     return True
 
 
+def _judge_text(item: dict) -> str:
+    """What the judge wrote on a CONFIRMED entry about its ruling, `''` when
+    nothing: the entry's `reason` (`CONFIRMED_REASON_RULE`), else its
+    `remedy`."""
+    for name in ("reason", "remedy"):
+        text = item.get(name)
+        if isinstance(text, str) and text.strip():
+            return text.strip()
+    return ""
+
+
+def settled_petitions_for_task(run, task_id) -> list[dict]:
+    """PRD v0.45 E.3: the adjudicated entries that belong to the task
+    `task_id`: the ones it filed, and the ones whose obligation names it
+    (`_task_named_by`), which is all a record without a filing task can say.
+    The id counts as it is written, capitals included. A tampered record has
+    none."""
+    entries, tampered = read_adjudications(run)
+    wanted = str(task_id or "")
+    if tampered or not wanted:
+        return []
+    return [
+        e for e in entries
+        if isinstance(e, dict) and isinstance(e.get("obligation"), str)
+        and e.get("adjudication") in ("CONFIRMED", "REFUTED")
+        and wanted in (
+            str(e.get("task") or ""),
+            _task_named_by(_as_written(e["obligation"])))]
+
+
 def record_confirmed_adjudications(run, adjudications) -> None:
     """Persist every ADJUDICATED entry in `adjudications` (review's own
     `petition_adjudications` verdict field -- a list of
@@ -1931,7 +2003,10 @@ def record_confirmed_adjudications(run, adjudications) -> None:
     dicts, already schema-checked by `contracts.validate_payload`) into
     `run.petition_adjudications_file` -- CONFIRMED and REFUTED alike, the
     REFUTED ones carrying review's `remedy` text, all under the ONE keyed
-    MAC this module has always written. Anything not shaped like a valid
+    MAC this module has always written. Under the same MAC, an entry says
+    which task filed the petition (`task`) and, when CONFIRMED, what the
+    judge wrote about it (`judgeText`); both are optional (PRD v0.45 E.3).
+    Anything not shaped like a valid
     entry (no `obligation` string, an `adjudication` that is neither
     value) is silently skipped: this function is not a second schema
     validator -- fact 16/#65 -- it is a filter over an already-validated
@@ -2003,6 +2078,9 @@ def record_confirmed_adjudications(run, adjudications) -> None:
         existing = []
     by_key = {_normalize_obligation(e["obligation"]): e for e in existing
               if isinstance(e, dict) and isinstance(e.get("obligation"), str)}
+    filed_by = {_normalize_obligation(p["obligation"]): p["task"]
+                for p in parse_petitions(_read_run_petitions_text(run))
+                if p.get("task")}
     changed = False
     for item in adjudications:
         if not isinstance(item, dict):
@@ -2016,15 +2094,23 @@ def record_confirmed_adjudications(run, adjudications) -> None:
         key = _normalize_obligation(obligation)
         entry = {"obligation": obligation.strip(),
                  "adjudication": adjudication}
+        prior = by_key.get(key) or {}
+        task = filed_by.get(key) or prior.get("task")
+        if task:
+            entry["task"] = task
         if adjudication == "REFUTED":
             remedy = item.get("remedy")
             entry["remedy"] = remedy.strip() if isinstance(remedy, str) else ""
-            prior = by_key.get(key)
-            if isinstance(prior, dict) and \
-                    prior.get("adjudication") == "CONFIRMED":
+            if prior.get("adjudication") == "CONFIRMED":
                 # A CONFIRMED exemption is never downgraded by a later or
                 # duplicate REFUTED entry for the same obligation.
                 continue
+        else:
+            text = _judge_text(item) or (
+                prior.get("judgeText")
+                if prior.get("adjudication") == "CONFIRMED" else None)
+            if text:
+                entry["judgeText"] = text
         if by_key.get(key) != entry:
             by_key[key] = entry
             changed = True
@@ -2197,11 +2283,11 @@ def confirmed_obligations_on_disk(run_root) -> set[str]:
     announced writing (`ADJUDICATIONS_RECORDED_EVENT`). This feeds the
     blocked-by DISPLAY only; the engine's own decisions (scheduler,
     holds, plan completion) go through `confirmed_obligations`, keyed."""
-    from ralphd.engine.state import read_events, read_json
+    from ralphd.engine.state import read_events, read_run_json
     root = Path(run_root)
     if read_events(root, (ADJUDICATIONS_TAMPERED_EVENT,)):
         return set()
-    doc = read_json(root / "petition-adjudications.json", default=None)
+    doc = read_run_json(root, "petition-adjudications.json")
     if not isinstance(doc, dict):
         return set()
     entries = doc.get("entries")
@@ -3074,6 +3160,385 @@ def refuted_remedy_cure_findings(adjudications, open_petitions,
 # what a judge's `replacement_criteria` field says.
 CRITERIA_AMENDMENT_TYPES = ("contradictory-clauses", "self-referential")
 
+# PRD v0.45 E.1: the rule the judge is held to. `prompts/review.md` carries
+# the same words in "Criteria amendment authority" and in its verdict
+# description; the mid-run episode and the one further question say it from
+# here.
+REPLACEMENT_CRITERIA_RULE = (
+    "When you CONFIRM a petition of type `contradictory-clauses` or "
+    "`self-referential` that is about a task's own criteria, one clause of "
+    "them included, write `task_id` (that task's id) and "
+    "`replacement_criteria` (the full new text of its `successCriteria`) on "
+    "that entry.")
+
+
+# Quotes, brackets and Markdown around a task id, or before the word `task`.
+_ID_MARKS = "`*_#\"'()[]<>\u201c\u201d\u2018\u2019"
+
+
+def _plan_task_named_by(obligation: str,
+                        task_ids: set[str]) -> "set[str] | None":
+    """The task of the plan (`task_ids`) that an obligation names at its
+    opening: its id alone, the empty set for a name that the plan does not
+    hold, or `None` when it names no task. An id is compared as it is written:
+    `Publish` and `publish` are two tasks, and the name of one is never read
+    as the other. The form `task <id>:` names a task whatever the id looks
+    like. Without the colon (`_task_named_by`: `task 1, ...`) only an id of
+    the plan or a name with a digit in it does: a clause that opens with the
+    word ("Task runner output ...") names none."""
+    marks = f"[{re.escape(_ID_MARKS)}]*"
+
+    def opens_on(task_id: str, text: str) -> bool:
+        return re.match(rf"task\s+{marks}{re.escape(task_id)}{marks}\s*:",
+                        text) is not None
+
+    opening = _as_written(obligation.strip().lstrip(_ID_MARKS + " "))
+    # An id may itself hold a space or a colon: the longest that the text
+    # opens on is the name, and of the ids that differ from it in capitals or
+    # spaces alone, the one the text spells out (a line break is a space).
+    folded = _normalize_obligation(opening)
+    found = [i for i in task_ids if opens_on(_normalize_obligation(i), folded)]
+    if found:
+        length = max(len(_normalize_obligation(i)) for i in found)
+        alike = [i for i in found if len(_normalize_obligation(i)) == length]
+        return set([i for text in (opening, " ".join(opening.split()))
+                    for i in alike if opens_on(i, text)][:1])
+    named = _task_named_by(opening)
+    if named is None:
+        return None
+    if named in task_ids:
+        return {named}
+    if (named.lower() in {i.lower() for i in task_ids}
+            or any(c.isdigit() for c in named)
+            or re.match(r"task\s+[^\s:]+\s*:", opening)):
+        return set()
+    return None
+
+
+def _tasks_the_question_reads(obligation: str,
+                              task_ids: set[str]) -> "set[str] | None":
+    """What an obligation names for the further question of E.1
+    (`replacement_criteria_questions`), as `_plan_task_named_by` says it: the
+    text starts with `task` and an id of the plan, in whatever capitals, or a
+    name with a digit in it (`_task_named_by`). Any other opening names none
+    there, so the judge is asked about the task whose criteria the text
+    matches. The answer is held to `_plan_task_named_by`, as every replacement
+    is."""
+    named = _task_named_by(_normalize_obligation(obligation))
+    if named is None:
+        return None
+    ids = {i for i in task_ids if i.lower() == named}
+    return ids if ids or any(c.isdigit() for c in named) else None
+
+
+def _petition_on_file(open_petitions, obligation) -> "dict | None":
+    """The filed petition that an entry's `obligation` rules on: the first
+    with the same text under `_normalize_obligation`, or, of several such, the
+    first that also has its capitals."""
+    if not isinstance(obligation, str) or not obligation.strip():
+        return None
+    norm = _normalize_obligation(obligation)
+    same = [p for p in open_petitions or []
+            if isinstance(p, dict) and isinstance(p.get("obligation"), str)
+            and _normalize_obligation(p["obligation"]) == norm]
+    return next((p for p in same
+                 if p["obligation"].split() == obligation.split()),
+                same[0] if same else None)
+
+
+def _obligation_is_about(obligation: str, task: dict,
+                         named: "set[str] | None") -> bool:
+    """Whether `obligation` is about `task`'s own `successCriteria`. One
+    that names a task (`named`, as the caller reads its opening) is about
+    that task and no other, whatever its text contains. One that names none
+    is matched by its text: the criteria or a part of them, or more than
+    them, under `_normalize_obligation`."""
+    current = task.get("successCriteria")
+    if not isinstance(current, str) or not current.strip():
+        return False
+    norm_obligation = _normalize_obligation(obligation)
+    if named is not None:
+        return str(task.get("id")) in named
+    norm_current = _normalize_obligation(current)
+    return (norm_current in norm_obligation
+            or norm_obligation in norm_current)
+
+
+# How a text refers to a part of the PRD: `requirement A.1`, `PRD A.1`,
+# `Definition of Done item 3`, `non-negotiable 2`, or the id alone (`A.1`,
+# `R-7`, `B:`). An id alone counts only when a line of the PRD opens with it
+# (`_opens_on_the_prd`), and never when it reads as a version (`v0.45`).
+_PRD_ID = r"[a-z]{0,5}[-_.]?\d+(?:[._-]\w+)*"
+_PRD_REFERENCE_RE = re.compile(
+    r"\W*(?:the\s+)?(?:"
+    r"(?:(?:prd(?:['\u2019]s)?\s+)?requirements?|prd(?:['\u2019]s)?(?:\s+section)?)"
+    # "requirement a report must meet" names no requirement A.
+    rf"\s+(?:{_PRD_ID}|[b-z]|a(?=\s*(?:[^\w\s]|$)))"
+    r"|(?:prd(?:['\u2019]s)?\s+)?(?:(?:definition\s+of\s+done|dod)"
+    r"(?:\s+(?:item\s+)?\d+)?|non-negotiable\s+\d+)"
+    rf"|(?:section\s+)?(?!v\d)(?P<id>(?=[a-z]|\d+\.\d){_PRD_ID}"
+    r"|[a-z](?=\s*[:.)\u2013\u2014]))"
+    r")(?!\w)")
+_TRAILING_PARENTHESIS_RE = re.compile(r"\s*[(\[](?:see\s+)?([^()\[\]]*)[)\]]\W*$")
+
+
+def _opens_on_the_prd(norm: str, contract_text: str) -> "re.Match | None":
+    """The reference to a part of the PRD that a normalised text opens with,
+    or `None`."""
+    match = _PRD_REFERENCE_RE.match(norm)
+    if match is None or match.group("id") is None:
+        return match
+    # A line of prose may open with a one-letter word: a letter is an id only
+    # in a heading.
+    opening = r"\W*" if len(match.group("id")) > 1 else r"#+\W*"
+    return (match if re.search(
+        rf"^{opening}{re.escape(match.group('id'))}(?!\w|[.-]\w)",
+        contract_text, re.MULTILINE | re.IGNORECASE) else None)
+
+
+def _is_about_the_prd(norm: str, norm_criteria: str,
+                      contract_text: str) -> bool:
+    """Whether a normalised obligation that names no task is about a part of
+    the PRD (`contract_text`), though its text and some task's criteria
+    (`norm_criteria`) hold the same words: criteria often quote the
+    requirement they serve. It is when it opens with a reference to that part
+    (unless the reference is only how the task's whole criteria open, which
+    the obligation then opens with), or when the words the two share are the
+    PRD's own, with or without such a reference around them."""
+    if (_opens_on_the_prd(norm, contract_text)
+            and not norm.startswith(norm_criteria)):
+        return True
+    shared = norm_criteria if norm_criteria in norm else norm
+    tail = _TRAILING_PARENTHESIS_RE.search(shared)
+    if tail and _opens_on_the_prd(tail.group(1), contract_text):
+        shared = shared[:tail.start()]
+    head = _opens_on_the_prd(shared, contract_text)
+    if head:
+        shared = shared[head.end():]
+
+    def words(text: str) -> str:
+        return " ".join(["", *re.findall(r"\w+", text.lower()), ""])
+
+    return words(shared) in words(contract_text)
+
+
+def replacement_criteria_questions(adjudications, open_petitions,
+                                   tasks: list[dict],
+                                   contract_text: str = "") -> list[dict]:
+    """PRD v0.45 E.1: the CONFIRMED entries of `adjudications` the judge is
+    asked about once more -- those without `replacement_criteria` whose FILED
+    petition (`open_petitions`, matched as `criteria_amendment_candidates`
+    matches it) is of a `CRITERIA_AMENDMENT_TYPES` type and is about the own
+    criteria of a task that can still be worked on (its status is not in
+    `state.TASK_TERMINAL_STATUSES`). An obligation that names no task
+    (`_tasks_the_question_reads`) is about one only when it holds that task's
+    whole criteria, or quotes at least `_MIN_CRITERION_CLAUSE_ANCHOR`
+    characters of them: a bare requirement reference that some criteria
+    mention is not a clause of theirs, and neither is a part of the PRD
+    (`contract_text`) that they quote (`_is_about_the_prd`).
+
+    One dict per such entry: `{"index": <position in `adjudications`>,
+    "entry": <that entry>, "petition": <the filed petition>,
+    "tasks": <the tasks it is about>}`."""
+    from ralphd.engine.state import task_is_terminal
+
+    if not isinstance(adjudications, list):
+        return []
+    tasks = [t for t in tasks or [] if isinstance(t, dict)]
+    task_ids = {str(t.get("id")) for t in tasks}
+    out: list[dict] = []
+    for index, item in enumerate(adjudications):
+        if not isinstance(item, dict) or item.get("adjudication") != "CONFIRMED":
+            continue
+        replacement = item.get("replacement_criteria")
+        if isinstance(replacement, str) and replacement.strip():
+            continue
+        obligation = item.get("obligation")
+        if not isinstance(obligation, str) or not obligation.strip():
+            continue
+        norm = _normalize_obligation(obligation)
+        petition = _petition_on_file(open_petitions, obligation)
+        if petition is None or petition.get("type") not in CRITERIA_AMENDMENT_TYPES:
+            continue
+        named = _tasks_the_question_reads(obligation, task_ids)
+        about = [
+            t for t in tasks
+            if _obligation_is_about(obligation, t, named)
+            and (named
+                 or ((len(norm) >= _MIN_CRITERION_CLAUSE_ANCHOR
+                      or _normalize_obligation(t["successCriteria"]) in norm)
+                     and not _is_about_the_prd(
+                         norm, _normalize_obligation(t["successCriteria"]),
+                         contract_text)))]
+        named_by_entry = [t for t in about
+                          if t.get("id") == item.get("task_id")]
+        about = [t for t in named_by_entry or about if not task_is_terminal(t)]
+        if about:
+            out.append({"index": index, "entry": item, "petition": petition,
+                        "tasks": about})
+    return out
+
+
+def replacement_question_prompt(questions: list[dict], ruling: str,
+                                contract_text: str) -> str:
+    """PRD v0.45 E.1: the one further question, for every entry of
+    `replacement_criteria_questions` at once. The call has no tools, so the
+    prompt carries what the answer needs: the petitions, the tasks' criteria,
+    the judge's own reply (`ruling`) and the contract."""
+    parts = [
+        "You are the judge of this run and you have just ruled on its "
+        "impossibility petitions. One question before your ruling settles.\n\n"
+        + REPLACEMENT_CRITERIA_RULE + "\n\n"
+        "You CONFIRMED each petition below and wrote no "
+        "`replacement_criteria`, so its task keeps the criteria as they are. "
+        "Write the replacement now, or say that none is needed. The question "
+        "is advice: your verdict and your rulings stay as they are.\n"]
+    for number, question in enumerate(questions, start=1):
+        petition = question["petition"]
+        parts.append(
+            f"\n## Petition {number}\n\n"
+            f"- **Obligation**: {petition.get('obligation')}\n"
+            f"- **Type**: {petition.get('type')}\n"
+            f"- **Evidence**: {petition.get('evidence')}\n")
+        for task in question["tasks"]:
+            parts.append(
+                f"\n### Task `{task.get('id')}`: {task.get('title', '')}\n\n"
+                "Current `successCriteria`:\n\n"
+                f"{task.get('successCriteria')}\n")
+    parts.append(f"\n## Your reply with the ruling\n\n{ruling}\n")
+    if contract_text:
+        parts.append(f"\n## The contract (PRD)\n\n{contract_text}\n")
+    parts.append(
+        "\n## Your answer\n\n"
+        "Reply with ONLY one JSON object, one item per task you re-scope:\n\n"
+        '{"replacements": [{"task_id": "<the task\'s id>", '
+        '"replacement_criteria": "<the full new text of its '
+        'successCriteria>"}]}\n\n'
+        'If no replacement is needed, reply {"replacements": []}.\n')
+    return "".join(parts)
+
+
+def replacement_answers(text: str, questions: list[dict],
+                        tasks: list[dict]) -> "tuple[dict[int, dict], list[dict]]":
+    """The judge's answer to `replacement_question_prompt`, as `(answers,
+    refused)`. `answers` is `{<entry's position>: {"task_id": str,
+    "replacement_criteria": str}}`: an item counts when it names a task its
+    question was about, carries a non-empty text and E.2 applies it
+    (`criteria_amendment_refusals`); each question takes one, and each task
+    takes the first text it is given. `refused` holds one refusal, as that
+    function says it, for every other task the answer has a text for, and for
+    every text without a task (`NO_TASK_ID`). It is
+    `OTHER_TASK` also where E.2 would apply the text to a petition that was
+    not asked about the task, or that has taken the text for another one.
+    A missing or unreadable answer gives nothing."""
+    body = (text or "").strip()
+    fenced = re.search(r"```(?:json)?\s*\n(.*?)\n\s*```", body, re.DOTALL)
+    lines = body.splitlines()
+    parsed = None
+    for candidate in (body, fenced.group(1) if fenced else "",
+                      lines[-1] if lines else ""):
+        try:
+            parsed = json.loads(candidate)
+            break
+        except (ValueError, RecursionError):
+            continue
+    items = parsed.get("replacements") if isinstance(parsed, dict) else None
+    if not isinstance(items, list):
+        return {}, []
+    out: dict[int, dict] = {}
+    refused: list[dict] = []
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        task_id = item.get("task_id")
+        replacement = item.get("replacement_criteria")
+        if not isinstance(replacement, str) or not replacement.strip():
+            continue
+        if isinstance(task_id, str) and task_id.strip():
+            if task_id in seen:
+                continue
+            seen.add(task_id)
+        answer = {"task_id": task_id,
+                  "replacement_criteria": replacement.strip()}
+        best = None
+        for question in questions:
+            entry = {**question["entry"], **answer}
+            shown = any(t.get("id") == task_id for t in question["tasks"])
+            said = criteria_amendment_refusals(
+                [entry], [question["petition"]], tasks)
+            if shown and not said and question["index"] not in out:
+                out[question["index"]] = answer
+                break
+            if said:
+                refusal = said[0]
+                rank = 0 if refusal["reason"] == OTHER_TASK else 2
+            else:
+                # Its petition was not asked about this task, or it has
+                # re-scoped another one already.
+                refusal = {"target": task_id, "reason": OTHER_TASK,
+                           "obligation": entry.get("obligation"),
+                           "adjudication": entry}
+                rank = 1
+            # One refusal per item: the word of a petition that was asked
+            # about the task goes first, then of one that names another.
+            if best is None or (not shown, rank) < best[0]:
+                best = ((not shown, rank), refusal)
+        else:
+            if best is not None:
+                refused.append(best[1])
+    return out, refused
+
+
+# PRD v0.45 E.2: why a replacement was not applied, as
+# `task.criteria_amendment_refused` says it. The first that holds, in this order.
+NO_TASK_ID = "no `task_id`"
+NO_SUCH_TASK = "no such task"
+NO_SUCH_PETITION = "no such petition"
+OTHER_PETITION_TYPE = "another petition type"
+OTHER_TASK = "another task than the petition's"
+NO_TEXT_MATCH = "a petition that names no task and does not match"
+
+
+def _amendment_decisions(adjudications, open_petitions, tasks: list[dict]):
+    """`(item, task, reason)` for every CONFIRMED entry of `adjudications`
+    that carries replacement text, in order: `reason` is `None` when the
+    replacement applies to `task`, and otherwise says why it does not. The one
+    decision behind `criteria_amendment_candidates` and
+    `criteria_amendment_refusals`."""
+    if not adjudications:
+        return
+    tasks_by_id = {t.get("id"): t for t in tasks or [] if isinstance(t, dict)}
+    task_ids = {str(i) for i in tasks_by_id}
+    for item in adjudications:
+        if not isinstance(item, dict) or item.get("adjudication") != "CONFIRMED":
+            continue
+        replacement = item.get("replacement_criteria")
+        if not isinstance(replacement, str) or not replacement.strip():
+            continue
+        task_id = item.get("task_id")
+        obligation = item.get("obligation")
+        petition = _petition_on_file(open_petitions, obligation)
+        task = None
+        if not isinstance(task_id, str) or not task_id.strip():
+            reason = NO_TASK_ID
+        elif (task := tasks_by_id.get(task_id)) is None:
+            reason = NO_SUCH_TASK
+        elif petition is None:
+            reason = NO_SUCH_PETITION
+        elif petition.get("type") not in CRITERIA_AMENDMENT_TYPES:
+            reason = OTHER_PETITION_TYPE
+        elif _obligation_is_about(
+                obligation, task,
+                # The petition's own word, not the entry's copy of it.
+                named := _plan_task_named_by(petition["obligation"],
+                                             task_ids)):
+            reason = None
+        else:
+            reason = (NO_TEXT_MATCH if named is None or task_id in named
+                      else OTHER_TASK)
+        yield item, task, reason
+
 
 def criteria_amendment_candidates(adjudications, open_petitions,
                                    tasks: list[dict]) -> list[dict]:
@@ -3104,8 +3569,8 @@ def criteria_amendment_candidates(adjudications, open_petitions,
        all, per B.3 -- 'no text is rewritten anywhere' for that case).
     3. `item['task_id']` names a task actually present in `tasks` -- the
        judge's own claim of WHICH task; an amendment naming a task id
-       that does not exist in the CURRENT plan is silently dropped (never
-       applied to some other task by guesswork).
+       that does not exist in the CURRENT plan is never applied to some
+       other task by guesswork.
     4. `item['obligation']` matches (by normalised obligation text) an
        entry in `open_petitions` whose own `type` field is one of
        `CRITERIA_AMENDMENT_TYPES` -- the type comes from the FILED
@@ -3113,15 +3578,20 @@ def criteria_amendment_candidates(adjudications, open_petitions,
        adjudication entry itself, exactly the same 'decide from the
        filed fact, not the claim about it' discipline
        `duplicate_petition_obligations` already applies structurally.
-    5. The named task's OWN, CURRENT `successCriteria` text fuzzy-matches
-       (`_normalize_obligation`, substring either direction -- the same
-       rule `_obligation_confirmed` already applies for the identical
-       reason: two free-text channels rarely agree on exact wording) the
-       petition's `obligation` text -- this is the 'subject is the
-       task's own successCriteria' gate the PRD's B.1 draws: a CONFIRMED,
-       correctly-typed petition about something ELSE (a PRD requirement
-       letter, another task's criteria) is never eligible here, however
-       its `task_id`/`replacement_criteria` fields read.
+    5. The petition's `obligation` is about the named task's OWN, CURRENT
+       `successCriteria` (`_obligation_is_about`, the 'subject is the task's
+       own successCriteria' gate the PRD's B.1 draws). One that opens with
+       `task <id>:` is eligible for that task only, and for none when the
+       plan does not hold that id, capitals included. One that names no
+       task is eligible exactly when its normalised text contains the task's
+       whole criteria or is contained in them; a reference to the PRD in
+       either text changes nothing. The caller therefore passes every open
+       filing, also one that `_obligation_is_history` keeps from the
+       review's prompt. (`_is_about_the_prd` belongs to the further
+       question, `replacement_criteria_questions`, alone.)
+
+    A CONFIRMED entry with replacement text that fails one of these is
+    reported by `criteria_amendment_refusals`, from the same decision.
 
     Returns one dict per valid amendment, in `adjudications` order:
     `{"task": <the matching dict from `tasks`, the SAME object -- a
@@ -3132,99 +3602,39 @@ def criteria_amendment_candidates(adjudications, open_petitions,
     overwhelming common case (most CONFIRMED petitions are about PRD
     obligations, per B.3, never a task's own criteria).
     """
-    if not adjudications:
-        return []
-    petitions_by_obligation: dict[str, dict] = {}
-    for p in open_petitions or []:
-        if isinstance(p, dict) and isinstance(p.get("obligation"), str):
-            key = _normalize_obligation(p["obligation"])
-            petitions_by_obligation.setdefault(key, p)
-    tasks_by_id = {t.get("id"): t for t in tasks or [] if isinstance(t, dict)}
     out: list[dict] = []
-    for item in adjudications:
-        if not isinstance(item, dict) or item.get("adjudication") != "CONFIRMED":
-            continue
-        replacement = item.get("replacement_criteria")
-        if not isinstance(replacement, str) or not replacement.strip():
-            continue
-        task_id = item.get("task_id")
-        if not isinstance(task_id, str) or not task_id.strip():
-            continue
-        task = tasks_by_id.get(task_id)
-        if task is None:
-            continue
-        obligation = item.get("obligation")
-        if not isinstance(obligation, str) or not obligation.strip():
-            continue
-        petition = petitions_by_obligation.get(_normalize_obligation(obligation))
-        if petition is None or petition.get("type") not in CRITERIA_AMENDMENT_TYPES:
-            continue
-        current = task.get("successCriteria")
-        if not isinstance(current, str) or not current.strip():
-            continue
-        norm_current = _normalize_obligation(current)
-        norm_obligation = _normalize_obligation(obligation)
-        if not (norm_current in norm_obligation or norm_obligation in norm_current):
+    for item, task, reason in _amendment_decisions(
+            adjudications, open_petitions, tasks):
+        if reason is not None:
             continue
         out.append({
             "task": task,
-            "old_criteria": current,
-            "new_criteria": replacement.strip(),
-            "obligation": obligation,
+            "old_criteria": task["successCriteria"],
+            "new_criteria": item["replacement_criteria"].strip(),
+            "obligation": item["obligation"],
             "adjudication": dict(item),
         })
     return out
 
 
-def criteria_amendment_refusals(adjudications, tasks: list[dict]) -> list[dict]:
-    """Task 008 (requirement B.2, #114): the authority-boundary sibling of
-    `criteria_amendment_candidates` -- every CONFIRMED entry in
-    `adjudications` that carries a non-empty `replacement_criteria` (a
-    genuine attempted amendment, not an ordinary PRD-obligation
-    adjudication with no rewrite intent at all) whose `task_id` names
-    something that is NOT an id present in the CURRENT plan's `tasks`.
+def criteria_amendment_refusals(adjudications, open_petitions,
+                                tasks: list[dict]) -> list[dict]:
+    """PRD v0.45 E.2: no replacement is dropped in silence. Every CONFIRMED
+    entry of `adjudications` that carries replacement text and is not a
+    `criteria_amendment_candidates` amendment, with the reason why.
 
-    This is exactly the shape a judge amendment would take if it tried to
-    rewrite the PRD text, a Definition-of-done item, or any path under
-    `/config` -- none of those is ever a key in `tasks_by_id`, because
-    `tasks` is the plan's own task table and nothing else. Rather than the
-    silent drop `criteria_amendment_candidates` gives an ordinary
-    'task exists but is not the obligation's own subject' mismatch (that
-    case -- a judge naming a DIFFERENT real task's id -- stays silently
-    refused, per B.2's own text; only 'not a task at all' gets a named
-    refusal here), this function surfaces the OFFENDING TARGET verbatim
-    (`item['task_id']`, whatever string it is -- 'PRD', 'DoD item 6',
-    '/config/policy.md', or a bogus id) so the caller can record a
-    refusal that NAMES what was attempted, instead of the attempt simply
-    vanishing.
-
-    Returns one dict per refused attempt, in `adjudications` order:
-    `{"target": item['task_id'], "obligation": item.get('obligation'),
-    "adjudication": dict(item)}`. Empty when every CONFIRMED
-    replacement-bearing entry names a real task id (the common case) or
-    there is nothing to refuse at all.
-    """
-    if not adjudications:
-        return []
-    task_ids = {t.get("id") for t in tasks or [] if isinstance(t, dict)}
-    out: list[dict] = []
-    for item in adjudications:
-        if not isinstance(item, dict) or item.get("adjudication") != "CONFIRMED":
-            continue
-        replacement = item.get("replacement_criteria")
-        if not isinstance(replacement, str) or not replacement.strip():
-            continue
-        task_id = item.get("task_id")
-        if not isinstance(task_id, str) or not task_id.strip():
-            continue
-        if task_id in task_ids:
-            continue
-        out.append({
-            "target": task_id,
-            "obligation": item.get("obligation"),
-            "adjudication": dict(item),
-        })
-    return out
+    Returns one dict per such entry, in `adjudications` order: `{"target":
+    item.get('task_id'), "reason": str,
+    "obligation": item.get('obligation'), "adjudication": dict(item)}`.
+    `target` is the judge's own word verbatim, so that an attempt to rewrite
+    the PRD, a Definition-of-done item or a path under `/config` (none of
+    them a task of the plan) is named (requirement B.2, #114)."""
+    return [
+        {"target": item.get("task_id"), "reason": reason,
+         "obligation": item.get("obligation"), "adjudication": dict(item)}
+        for item, _task, reason in _amendment_decisions(
+            adjudications, open_petitions, tasks)
+        if reason is not None]
 
 
 def downgrade_confirmed_findings(findings_list: list[dict],

@@ -1,11 +1,12 @@
 """worker.md steers a deferral toward what is observable (PRD E.7, #329/#335).
 
-Two passages, each its own named test so deleting one fails a test that says
+Three passages, each its own named test so deleting one fails a test that says
 which guidance went missing:
 
 * prefer an object-valued `until` condition over a guessed ISO-8601 time when
   the thing waited on is observable;
-* prefer `untilTasks` over fixing inline when a measuring task goes red.
+* prefer `untilTasks` over fixing inline when a measuring task goes red;
+* set `needsOperator` when waiting for a person, not for a build.
 """
 
 from __future__ import annotations
@@ -39,3 +40,10 @@ def test_worker_md_prefers_until_tasks_over_inline_fixing_when_a_measure_goes_re
     assert re.search(r"measuring task goes red", body)
     assert re.search(r"prefer\s+`untilTasks`\s+over\s+fixing\s+the\s+problem\s+"
                      r"inline", body)
+
+
+def test_worker_md_sets_needs_operator_for_a_person_and_not_for_a_build():
+    body = _section("Waiting for a person: `needsOperator`")
+    assert re.search(r"wait for is a person", body)
+    assert '"needsOperator": true' in body
+    assert re.search(r"Do\s+not\s+set\s+it\s+for\s+a\s+build", body)

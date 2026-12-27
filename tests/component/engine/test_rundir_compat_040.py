@@ -138,8 +138,12 @@ def test_a_run_killed_mid_worker_with_a_time_deferred_task_continues_on_0_41(
                            "003": "completed"}
     # the persisted time deferral was waited out and released as on 0.40:
     # the record cleared, no `task.deferral_released`
+    # a wait of two days also says `long_wait`, once, before it ends
     waits = _events(sup, "deferred_wait")
-    assert [(w["taskId"], w["boundedBy"]) for w in waits] == [("003", "until")]
+    assert [(w["type"], w["taskId"], w.get("reason"), w.get("boundedBy"))
+            for w in waits] == [
+        ("deferred_wait.operator_needed", "003", "long_wait", None),
+        ("deferred_wait", "003", None, "until")]
     assert _events(sup, "task.deferral_released") == []
     deferred = [t for t in sup.run.read_tasks()["tasks"] if t["id"] == "003"][0]
     assert "deferredUntil" not in deferred and "deferredReason" not in deferred

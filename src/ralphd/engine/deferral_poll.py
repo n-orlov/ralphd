@@ -14,6 +14,7 @@ callable); the default is `run_poll`. Tests script that seam, and drive
 from __future__ import annotations
 
 import asyncio
+import re
 import signal
 from dataclasses import dataclass
 from pathlib import Path
@@ -112,3 +113,20 @@ async def run_poll(cmd: str, *, cwd: Path, bound_s: float,
                           bytes(kept).decode("utf-8", errors="replace"))
     return PollResult(proc.returncode, False,
                       bytes(kept).decode("utf-8", errors="replace"))
+
+
+# v0.45 D.1: the directories only an operator writes into. The match is on
+# these three spellings, as text in a condition command: a relative name or a
+# longer path that ends the same way does not count, because conditions run in
+# the workspace.
+_OPERATOR_PATH = re.compile(
+    r"""(?:\A|(?<=[\s'"=;|&(]))"""
+    r"(?:/run/ralphd/steering|/run/ralphd/rulings|/config/amendments)"
+    r"""(?=\Z|[/\s'";|&)])""")
+
+
+def names_operator_files(cmd: object) -> bool:
+    """True when the condition command `cmd` names one of the directories an
+    operator writes into."""
+    return isinstance(cmd, str) and _OPERATOR_PATH.search(cmd) is not None
+

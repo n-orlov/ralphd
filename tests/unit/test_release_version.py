@@ -1,4 +1,4 @@
-"""v0.39 G, v0.40 G, v0.41 G, v0.44 G: the package version is the one this wave ships, in both places a
+"""v0.39 G, v0.40 G, v0.41 G, v0.44 G, v0.45 H: the package version is the one this wave ships, in both places a
 build reads it (`pyproject.toml` and `ralphd.__version__`), and the version
 `docs/api.md` shows for `GET /version` is the same one."""
 
@@ -13,7 +13,7 @@ import pytest
 import ralphd
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-RELEASE = "0.44.0"
+RELEASE = "0.45.0"
 
 
 def test_pyproject_and_the_package_name_the_same_release(capsys):
@@ -45,6 +45,10 @@ def test_the_api_doc_shows_the_released_version():
         for hit in re.findall(r'(?:__version__ = |^version = |"ralphd": )"([^"]+)"',
                               (ROOT / rel).read_text(), re.MULTILINE):
             assert hit == RELEASE, (rel, hit)
+    # The two documents that introduce the package name this release too.
+    assert f"`ralphd` (version {RELEASE}, " in (ROOT / "README.md").read_text()
+    assert (f"**Implementation snapshot:** `{RELEASE}`."
+            in (ROOT / "docs" / "solution-tech-spec.md").read_text())
     # The roadmap's newest shipped entry is this release; the superseded 0.40.1 spelling is gone everywhere
     # the release is reported (operator ruling: main already shipped v0.40.2, so 0.40.1 would go backwards).
     roadmap = (ROOT / "docs" / "roadmap.md").read_text()

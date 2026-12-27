@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from ralphd.engine.state import CORRELATION_HEADER
+from tests.endpoint_seed import seed_endpoint
 
 ASKED = "r-asked"
 OTHER = "r-other"
@@ -98,6 +99,7 @@ def engine_on_recorded_port(rdir: Path, status_run_id: str | None = OTHER, *, st
     port = httpd.server_address[1]
     (rdir / "host.json").write_text(json.dumps(
         {"runId": rdir.name, "port": port, "apiUrl": f"http://127.0.0.1:{port}"}))
+    seed_endpoint(rdir.parents[1], rdir.name, port)
     try:
         yield asked
     finally:
