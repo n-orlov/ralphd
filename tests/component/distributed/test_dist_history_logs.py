@@ -26,7 +26,7 @@ from ralphd.dist.worker import history, serving
 from ralphd.dist.worker.reading import CHANGED, Refused
 from ralphd.log_merge import ITERATIONS_DIR, OUTPUT_FILENAME
 from ralphd.testing.distfake.clock import FakeClock
-from ralphd.testing.distfake.history import History, Shape
+from ralphd.testing.distfake.history import META_FILE, History, Shape
 from ralphd.testing.distfake.proxy import of_type
 from tests.component.distributed.test_dist_history_acceptance import around, resumed  # noqa: F401 - a fixture
 from tests.component.distributed.test_dist_history_reads import Turns, raw, reading, world  # noqa: F401
@@ -281,12 +281,14 @@ async def test_a_window_that_cannot_be_asked_for(world, node, query: str, status
 # --- what is missing, and what is none of the logs ------------------------------------------------------
 
 
-@pytest.mark.parametrize("gone", ["the_iteration", "its_log"])
+@pytest.mark.parametrize("gone", ["the_iteration", "its_log", "its_record"])
 async def test_an_iteration_missing_before_a_later_one_is_named(world, node, gone: str) -> None:
     async with reading(world, node) as api_:
         finished(api_.run_dir, iterations=3, log_bytes=100)
         if gone == "its_log":
             log(api_.run_dir, 2).unlink()
+        elif gone == "its_record":
+            log(api_.run_dir, 2).with_name(META_FILE).unlink()
         else:
             shutil.rmtree(log(api_.run_dir, 2).parent)
 

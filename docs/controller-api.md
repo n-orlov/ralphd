@@ -323,8 +323,8 @@ same cursor gives what has been written since. A cursor is opaque and belongs to
 another run's and one that names no place of the stream asked for, past its end included, are `400`
 `bad_cursor`.
 
-An iteration whose log is missing while a later one exists is `502` `history_incomplete`, named in
-`iteration`, never an empty log. An `iteration` that the run has not is `404` `not_found`.
+An iteration whose log or record is missing while a later one exists is `502` `history_incomplete`, named
+in `iteration`, never an empty log. An `iteration` that the run has not is `404` `not_found`.
 
 The token is judged again in the step that admits the call, so a token revoked before it is `401` and the
 worker is sent nothing. A run that neither a job nor a run row names is `404` `run_not_found`, and one never

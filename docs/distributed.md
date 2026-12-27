@@ -2299,9 +2299,10 @@ forward to a line start, which follows a newline or begins an iteration's log. T
 `size` of the stream, the `start` of the window in it, `next`, the cursor of the place after it, and `end`,
 whether the window reaches the size.
 
-A log that is missing while a later iteration exists, or whose record is, ends the call with
-`history_incomplete:<number>`; the latest one's may not be written yet, and is then empty or not yet of the
-stream. It is never read as an empty one. The worker sizes a few logs in each turn of a thread, holds one
+An iteration whose log or record is missing while a later one exists ends the call with
+`history_incomplete:<number>`, whether the stream or that iteration alone is asked for. The latest one's
+may not be written yet: without its log it is empty, and without its record not yet of the stream. A
+missing one is never read as an empty one. The worker sizes a few logs in each turn of a thread, holds one
 file at a time, and checks each after its last read of it: replaced or shorter than it was sized, the call
 ends with `changed`.
 

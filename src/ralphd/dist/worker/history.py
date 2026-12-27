@@ -24,9 +24,9 @@ the engines' sources in ``events/`` say whether there can be a later epoch's.
 ``logs`` is one byte stream, the iterations' logs in the order of their numbers, or one iteration's. A
 place in it is an iteration and an offset in its log (``ralphd.dist.protocol.cursors``). A window covers
 the bytes there when it was opened: from a place, at most ``limit`` of them, or the last ``tail``, moved
-forward to a line start, which the start of an iteration's log is one of. A log that is not there while a
-later iteration exists is ``history_incomplete:<number>``; the latest one's may not be written yet, and
-is then empty. A place the stream has not is ``bad_cursor``.
+forward to a line start, which the start of an iteration's log is one of. An iteration whose log or
+record is not there while a later one exists is ``history_incomplete:<number>``; the latest one's log may
+not be written yet, and is then empty. A place the stream has not is ``bad_cursor``.
 """
 
 from __future__ import annotations
@@ -61,8 +61,8 @@ NOT_FOUND = "not_found"
 NOT_RECORDED = "not_recorded"
 HISTORY_INCOMPLETE = "history_incomplete"
 BAD_CURSOR = "bad_cursor"
-# how many logs are sized in one turn of a thread
-_SIZED_IN_A_TURN = 32
+# how many iterations are sized in one turn of a thread, each with its record and its log to open
+_SIZED_IN_A_TURN = 16
 
 
 # a body's pieces, in order
@@ -387,9 +387,21 @@ def _log_file(run: Run, log: Log) -> int:
     return fd
 
 
+def _found(run: Run, name: str, own: confine.Own) -> os.stat_result | None:
+    """The file `name` of an iteration as it is now, None when it is not there."""
+    try:
+        fd, found = run.open(name, own)
+    except FileNotFoundError:
+        return None
+    except (confine.Outside, UnreadableRecord):
+        raise reading.Refused(NOT_FOUND) from None
+    run.fs.close(fd)
+    return found
+
+
 def _sized(run: Run, wanted: int | None) -> Generator[bytes, None, list[Log]]:
     """The logs of the stream, in order: those of the iterations up to the latest of the accepted epochs,
-    or of iteration `wanted` alone."""
+    or of iteration `wanted` alone. Each below the latest has to have its record and its log."""
     latest = yield from _latest(run)
     yield b""
     last = latest
@@ -404,15 +416,12 @@ def _sized(run: Run, wanted: int | None) -> Generator[bytes, None, list[Log]]:
         if not count % _SIZED_IN_A_TURN:
             yield b""
         log = Log(number, base, 0, None)
-        try:
-            fd, found = run.open(log.name, log.own)
-        except FileNotFoundError:
-            if number < latest:
-                raise reading.Refused(f"{HISTORY_INCOMPLETE}:{number}") from None
-        except (confine.Outside, UnreadableRecord):
-            raise reading.Refused(NOT_FOUND) from None
-        else:
-            run.fs.close(fd)
+        record = (ITERATIONS_DIR, f"{number:04d}", META_FILE)
+        recorded = _found(run, "/".join(record), lambda place, own=record: place == own)
+        found = _found(run, log.name, log.own)
+        if number < latest and (recorded is None or found is None):
+            raise reading.Refused(f"{HISTORY_INCOMPLETE}:{number}")
+        if found is not None:
             log = Log(number, base, found.st_size, _identity(found))
         logs.append(log)
         base += log.size
