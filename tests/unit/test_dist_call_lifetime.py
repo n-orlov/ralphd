@@ -12,6 +12,7 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
+from ralphd.dist import admin
 from ralphd.dist.controller import calling, credit, service
 from ralphd.dist.controller.controller import Controller, NodeLink
 from ralphd.dist.protocol import calls, frames
@@ -121,6 +122,7 @@ def test_an_open_not_handed_over_within_the_limit_is_worker_silent_with_no_id() 
     wire.clock.advance(1)
 
     assert call.outcome == calling.WORKER_SILENT and call.changed.is_set()
+    assert admin.refusal(call.outcome) == {"ok": False, "status": 503, "reason": "worker_silent"}
     assert call.id is None and wire.link.calls.issued == 1 and call.hand() is None
     assert wire.sent == [("open", 1), ("grant", 1)] and wire.overdue == []
     wire.balanced(other)
@@ -308,18 +310,20 @@ def test_a_live_call_given_up_gets_one_cancel_and_keeps_its_place_until_the_endi
 
 def test_a_call_given_up_after_its_ending_drops_its_buffer_with_no_cancel() -> None:
     wire = Wire()
+    other = other_call(wire)
     call = wire.started(3)
     wire.send(call, b"one")
     wire.served[call.id].end()
     wire.flush(call)
     assert list(call.data) == [b"one"] and call.charge.held == 1
-    wire.balanced(call)
+    wire.balanced(call, other)
 
     call.leave()
 
     assert not call.data and not call.ready and wire.clock.next_deadline() is None
     assert call.outcome == "end"
-    wire.balanced()
+    wire.balanced(other)
+    undisturbed(wire, other)
 
 
 def test_the_loss_of_the_link_does_what_is_outstanding_once() -> None:
@@ -480,7 +484,5 @@ def test_10_000_short_calls_on_one_link_leave_the_exact_balance() -> None:
             wire.balanced(other)
     wire.balanced(other)
     assert wire.link.calls.issued == 10_001
-    wire.served.clear()
-    undisturbed_after = wire.account.free
-    wire.clock.advance(100 * LIMIT)
-    assert wire.account.free == undisturbed_after and wire.overdue == [] and other.outcome is None
+    assert wire.clock.next_deadline() is None
+    undisturbed(wire, other)
