@@ -1,6 +1,7 @@
 """TLS on the worker listener (PRD Decision 8): the listener serves its own certificate, a worker that
 has the CA enrols and runs a job over ``wss://``, one that has another sends nothing, and files that
-cannot be loaded refuse the start before anything is opened.
+cannot be loaded refuse the start before anything is opened. Off loopback (C.7), with TLS or behind a
+declared proxy, only a worker that proves its node's current key is welcomed.
 
 The processes are the shipped commands. The count and the deadline of the connections without a
 welcome (PRD C.2), which start at the TCP accept, before the handshake, run the listener in this
@@ -14,6 +15,7 @@ import functools
 import os
 import signal
 import socket
+import sqlite3
 import ssl
 import subprocess
 import sys
@@ -26,15 +28,19 @@ from ralphd.testing.distfake import needs
 needs.require_websockets()
 
 from websockets.asyncio.client import connect as websocket
+from websockets.exceptions import ConnectionClosed
 
 from ralphd.dist.controller import links, opening, start, tls
 from ralphd.dist.protocol import codec, transport
+from ralphd.dist.protocol import line as wire
+from ralphd.dist.worker import keys
+from ralphd.testing.distfake import manifests
+from ralphd.testing.distfake import opening as played
 from tests.component.distributed.test_dist_admin import short  # noqa: F401 - fixtures
 from tests.component.distributed.test_dist_api_listener import API, command, running  # noqa: F401 - fixtures
 from tests.component.distributed.test_dist_api_writes import ENROLMENT, post
 from tests.component.distributed.test_dist_opening import DEADLINE, counted, world  # noqa: F401 - fixtures
 from tests.component.distributed.test_dist_tls import certificates, openssl  # noqa: F401 - fixtures
-from tests.component.distributed.test_dist_worker_listener import REFUSED
 from tests.event_wait import wait_bound, wait_for_event, wait_for_event_async
 
 pytestmark = pytest.mark.component
@@ -182,14 +188,118 @@ def test_worker_tls_files_that_cannot_be_used_are_refused_before_anything_opens(
     command.refused("controller: bad config: tls_cert_file and tls_key_file cannot be used: ", start.EXIT_BAD_CONFIG)
 
 
-@pytest.mark.parametrize("host", ["0.0.0.0", "::"], ids=["wildcard_v4", "wildcard_v6"])
-def test_a_certificate_opens_no_worker_listener_off_loopback(command, certificates, host) -> None:  # noqa: F811
-    command.configure(
-        **files(certificates), listen_host=host, auth="token", node_auth="key",
-        first_admin_file=str(command.data / "first-admin"),
-    )
+# ---- off loopback, only a proof of the current key is welcomed (C.7) -----------------------------------
 
-    command.refused(REFUSED, start.EXIT_REFUSED)
+
+def own_address() -> str:
+    """This machine's address towards other machines, or 127.0.0.1 where it has none. Nothing is sent."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        try:
+            probe.connect(("192.0.2.1", 9))
+        except OSError:
+            return "127.0.0.1"
+        return probe.getsockname()[0]
+
+
+def tables(catalogue: Path) -> dict[str, list]:
+    """Every table's rows, but the audit log's, and the catalogue's own row without its generation."""
+    with contextlib.closing(sqlite3.connect(f"{catalogue.as_uri()}?mode=ro", uri=True)) as conn:
+        names = [name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
+        found = {
+            name: sorted(map(repr, conn.execute(f"SELECT * FROM {name}")))
+            for name in names if name not in ("audit_log", "catalogue_meta")
+        }
+        found["catalogue_meta"] = list(conn.execute("SELECT catalogue_id, schema_version FROM catalogue_meta"))
+    return found
+
+
+def audit_rows(catalogue: Path) -> list[tuple]:
+    with contextlib.closing(sqlite3.connect(f"{catalogue.as_uri()}?mode=ro", uri=True)) as conn:
+        return list(conn.execute("SELECT interface, action, reason, principal FROM audit_log ORDER BY number"))
+
+
+async def answered(dial, catalogue: str, name: str, identity: str, *, key=None, prover=None) -> str:
+    """What a worker is told that opens as `name` with `key`, proves with `prover` when it is given
+    and then sends its `hello`: the reason of the close, or the frame the `hello` got."""
+    stage1 = played.connect(name, identity, key=key)
+    async with dial() as connection:
+        try:
+            await connection.send(stage1, text=True)
+            if prover is not None:
+                asked = await asyncio.wait_for(connection.recv(), wait_bound())
+                await connection.send(played.proof(asked, stage1, prover), text=True)
+                proceeded = await asyncio.wait_for(connection.recv(), wait_bound())
+                assert codec.decode(proceeded)["type"] == "proceed", proceeded
+            with contextlib.suppress(ConnectionClosed):
+                await connection.send(manifests.hello(name=name, identity=identity, catalogue=catalogue, generation=1))
+            return await asyncio.wait_for(connection.recv(), wait_bound())
+        except ConnectionClosed as closed:
+            return "" if closed.rcvd is None else closed.rcvd.reason
+
+
+@pytest.mark.parametrize("transported", ["tls", "proxy"])
+def test_off_loopback_only_a_proof_of_the_current_key_is_welcomed(
+    command, certificates, transported  # noqa: F811
+) -> None:
+    """A keyless node, a keyed node that names no key, a replaced key and a proof by another key each
+    get no `welcome`, and nothing but their counted refusals is written."""
+    owned = {"first_admin_file": str(command.data / "first-admin"), "auth": "token"}
+    command.configure(**API | owned, node_auth="none")  # node-k can only be registered keyless under this
+    with running(command):
+        bearer = (command.data / "first-admin").read_text().strip()
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(wait_bound())
+            client.connect(str(command.admin_socket))
+            line = wire.encode_line(
+                "register", {"node": "node-k", "identity": "inst-k"}, request_id="r-1", token=bearer
+            )
+            client.sendall(line + b"\n")
+            with client.makefile("rb") as answers:
+                registered = codec.decode(answers.readline())
+        assert registered["ok"], registered
+
+    proxied = {"plaintext_behind_tls_proxy": True}
+    command.configure(
+        **API | owned | (proxied if transported == "proxy" else files(certificates)),
+        listen_host="0.0.0.0", node_auth="key",
+    )
+    dead, current, other = keys.generate(), keys.generate(), keys.generate()
+
+    async def judged(api_port: int, url: str) -> None:
+        secured = {} if transported == "proxy" else {"ssl": trusting(certificates), "server_hostname": "localhost"}
+
+        def dial():
+            return websocket(url, proxy=None, **secured)
+
+        for key in (dead, current):  # the second enrolment replaces the first one's key
+            status, said = await post(api_port, ENROLMENT, {"node": NODE}, bearer=bearer)
+            assert status == 200, said
+            async with dial() as connection:
+                assert await played.enrol(connection, NODE, "inst-a", key=key, token=said["token"]) == "enrolled"
+
+        before, audited = tables(command.catalogue), len(audit_rows(command.catalogue))
+        [(catalogue, _)] = before["catalogue_meta"]
+        said = functools.partial(answered, dial, catalogue)
+        assert await said("node-k", "inst-k") == "node_key_missing"
+        assert await said(NODE, "inst-a") == "node_key_not_current"
+        assert await said(NODE, "inst-a", key=dead) == "node_key_not_current"
+        assert await said(NODE, "inst-a", key=current, prover=other) == "bad_proof"
+
+        assert tables(command.catalogue) == before
+        written = audit_rows(command.catalogue)[audited:]
+        assert {row for row in written} == {
+            ("worker", "connect", reason, None)
+            for reason in ("node_key_missing", "node_key_not_current", "bad_proof")
+        }
+
+        welcome = await said(NODE, "inst-a", key=current, prover=current)
+        assert codec.decode(welcome)["type"] == "welcome", welcome
+
+    with running(command) as one:
+        warned = "plaintext_behind_tls_proxy is set for the worker listener at 0.0.0.0:" in command.errors.read_text()
+        assert warned == (transported == "proxy")
+        scheme = "ws" if transported == "proxy" else "wss"
+        asyncio.run(judged(one.port(1), f"{scheme}://{own_address()}:{one.port(0)}"))
 
 
 # ---- the connections without a welcome, from the TCP accept ------------------------------------------

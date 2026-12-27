@@ -301,9 +301,9 @@ the certificates in that file are the only ones trusted; without it the system s
 turns verification off: the configuration refuses any key it does not name, and the adapter accepts a TLS
 context only for `wss://` and only if it verifies both, refusing any other as `unverified_tls`. A link
 that fails verification, like any failed dial, is printed and redialled after the backoff; nothing is sent
-on it. The controller's own listener is on loopback only, `wss://` when its configuration names a
-certificate and `ws://` when it names none, and no TLS proxy may be declared in front of it (see [The
-worker listener](#the-worker-listener)).
+on it. The controller's own listener is `wss://` when its configuration names a certificate and `ws://`
+when it names none. It leaves loopback, or has a TLS proxy declared in front of it, only with node keys
+(see [The worker listener](#the-worker-listener)).
 
 ## The admin interface
 
@@ -735,21 +735,31 @@ token in the file is then usable as it is. A new path always makes another token
 ### The worker listener
 
 A node that never had a key proves nothing about which node it is: under `node_auth` `none` the
-controller believes the node name and the installation identity it says. No other machine may reach the worker listener [`offloopback_needs_node_key`]. An ordinary start is refused
-`worker_listener_needs_keys` when `listen_host` lies outside `127.0.0.0/8` and `::1`, the wildcard
-addresses included, and when `plaintext_behind_tls_proxy` is `true`, at any address, since a proxy would
-let other machines reach a loopback listener. The refusal names the key that makes
-[the configuration](#the-controllers-configuration) a forbidden one, and `listen_host` or
-`plaintext_behind_tls_proxy` when none does. It comes before anything else the start does: no lock file, catalogue, listener or admin
-socket is opened. The controller cannot see a forwarder that nobody declared, so none may carry other
-machines' connections to this listener.
+controller believes the node name and the installation identity it says. No other machine may reach such a
+listener [`offloopback_needs_node_key`]. Under `node_auth` `key` the listener may leave loopback, with
+`auth` `token` and either its certificate and key or `plaintext_behind_tls_proxy`; a node without a key is
+then refused at its [opening](#the-opening). An ordinary start is refused
+`worker_listener_needs_keys` when:
+
+- `listen_host` lies outside `127.0.0.0/8` and `::1`, the wildcard addresses included, and `node_auth` or
+  `auth` is `none`, or there is neither a certificate and key nor the proxy option;
+- `plaintext_behind_tls_proxy` is `true` and `node_auth` is `none`, at any address, since a proxy would let
+  other machines reach a loopback listener.
+
+The refusal names the key that makes [the configuration](#the-controllers-configuration) a forbidden one.
+It comes before anything else the start does: no lock file, catalogue, listener or admin socket is opened.
+With `plaintext_behind_tls_proxy` every start warns on standard error, naming the key, the worker listener
+and its address. The path from the proxy to the listener must be one that no untrusted process can read,
+change or inject into, because a worker's frames after its opening are protected by the transport alone.
+The controller cannot see a forwarder that nobody declared, so none may carry other machines' connections
+to a `node_auth` `none` listener.
 
 With `tls_cert_file` and `tls_key_file` the listener serves TLS with that certificate and key, its own,
 apart from the API listener's, and a worker dials it as `wss://`; without them it is plain `ws://`. The
 files are loaded before anything is opened: ones that cannot be loaded, a key that asks for a passphrase
-among them, exit 2 as a bad configuration naming both keys. They change nothing of the rule above: a
-certificate opens no listener off loopback. A worker is verified by no client certificate, only by [its
-node key](#node-keys-and-the-opening).
+among them, exit 2 as a bad configuration naming both keys. A certificate alone does not take the
+listener off loopback: that needs node keys, as above. A worker is verified by no client certificate, only
+by [its node key](#the-opening).
 
 ### Classifying a supplied file
 
@@ -2454,7 +2464,7 @@ The worker listener's refusal is judged before all of these, and creates not eve
 
 | Situation | Refusal |
 |---|---|
-| `listen_host` outside loopback, or `plaintext_behind_tls_proxy` set (see [The worker listener](#the-worker-listener)) | `worker_listener_needs_keys` |
+| `listen_host` outside loopback without node keys, API tokens and TLS or the proxy option, or `plaintext_behind_tls_proxy` with `node_auth` `none` (see [The worker listener](#the-worker-listener)) | `worker_listener_needs_keys` |
 
 ### Opening refusals
 

@@ -5,11 +5,13 @@
 
 The configuration is one JSON object (``ralphd.dist.controller.config``).
 
-An ordinary start refuses, before it opens anything, a worker listener outside loopback
-(``127.0.0.0/8``, ``::1``) or one declared behind a TLS proxy: nothing authenticates a worker yet.
-Either `auth` mode and either `node_auth` mode start. A configuration that names the worker listener's
-certificate and key has it serve TLS with them; they are loaded before anything is opened, as the API
-listener's are. Both it and ``--init`` refuse a directory of the catalogue or of the admin socket that is not the
+An ordinary start refuses, before it opens anything, a worker listener that another machine could
+reach without proving which node it is: outside loopback (``127.0.0.0/8``, ``::1``) it needs node
+keys, API tokens, and TLS or the declared proxy, and it is declared behind a TLS proxy only with node
+keys. A declared proxy is warned about at every start. Either `auth` mode and either `node_auth` mode
+start on loopback. A configuration that names the worker listener's certificate and key has it serve
+TLS with them; they are loaded before anything is opened, as the API listener's are. Both it and
+``--init`` refuse a directory of the catalogue or of the admin socket that is not the
 service's user's alone (``ralphd.dist.protocol.private``).
 
 A configuration that names an API address also opens the API listener, over TLS when it names the
@@ -63,7 +65,6 @@ from ralphd.dist.controller.config import (
     check_api_combinations,
     check_combinations,
     check_worker_combinations,
-    is_loopback,
     load_config,
 )
 from ralphd.dist.controller.controller import Controller
@@ -121,26 +122,13 @@ def check_actions() -> None:
 
 
 def check_worker_listener(config: dict[str, Any]) -> None:
-    """Refuse a worker endpoint that another machine could reach: no worker proves who it is.
-
-    The refusal names the key that Decisions 6-8 forbid. A listener they allow is refused all the same,
-    naming what takes it off this machine.
-    """
+    """Refuse a worker endpoint that another machine could reach without node authentication, naming
+    the key that Decisions 6-8 forbid."""
     if seam.enabled("offloopback_needs_node_key"):
         try:
             check_worker_combinations(config)
         except BadConfig as exc:
             raise StartRefused(WORKER_LISTENER_NEEDS_KEYS, str(exc)) from None
-        if config[PROXY_KEY]:
-            raise StartRefused(
-                WORKER_LISTENER_NEEDS_KEYS,
-                f"{PROXY_KEY} puts the worker listener behind a proxy, and no worker is authenticated",
-            )
-        if not is_loopback(config["listen_host"]):
-            raise StartRefused(
-                WORKER_LISTENER_NEEDS_KEYS,
-                f"listen_host {config['listen_host']} is not on loopback, and no worker is authenticated",
-            )
 
 
 def check_directories(config: dict[str, Any]) -> None:
@@ -259,13 +247,19 @@ async def serve_forever(controller: Controller, config: dict[str, Any], ledger: 
         handler, config["listen_host"], config["listen_port"], ssl=context, open_timeout=deadline,
         watcher=opening.Openings(controller, ledger, deadline),
     ) as listener:
+        host, port = next(iter(listener.sockets)).getsockname()[:2]
+        if config.get(PROXY_KEY):  # a composition of its own may name none
+            _LOG.warning(
+                "controller: warning: %s is set for the worker listener at %s:%s: a proxy is declared to terminate"
+                " TLS in front of it, and no untrusted process may read, change or inject into the path from it",
+                PROXY_KEY, host, port,
+            )
         opened = admin = None
         try:
             if config.get("api_host") is not None:  # a composition of its own may name none
                 opened = await _open_api(controller, ledger, config)
             served = admin_server.Admin(controller, ledger, catalogue=config["catalogue"])
             admin = await admin_server.serve(served, config["admin_socket"])
-            host, port = next(iter(listener.sockets)).getsockname()[:2]
             print(f"controller: listening on {host}:{port}", flush=True)
             serving = {"worker listener": listener.is_serving, "admin socket": admin.is_serving}
             if opened is not None:

@@ -160,22 +160,6 @@ def test_a_forbidden_worker_listener_is_refused_by_start_and_init(command, capsy
     assert capsys.readouterr().err.startswith(f"controller: bad config: {key} ")
 
 
-@pytest.mark.parametrize(
-    "change, key",
-    [
-        (CERT | {"listen_host": AWAY}, "listen_host"),
-        ({"listen_host": AWAY, "plaintext_behind_tls_proxy": True}, "plaintext_behind_tls_proxy"),
-        ({"plaintext_behind_tls_proxy": True}, "plaintext_behind_tls_proxy"),
-    ],
-    ids=["private_with_tls", "private_behind_a_proxy", "loopback_behind_a_proxy"],
-)
-def test_a_worker_listener_the_decisions_allow_is_refused_naming_what_opens_it(command, change, key) -> None:  # noqa: F811
-    """No combination is wrong here: the address or the proxy option is all there is to name (A.1)."""
-    command.configure(**TOKEN | KEY | change)
-
-    command.refused(f"controller: worker_listener_needs_keys: {key} ", start.EXIT_REFUSED)
-
-
 # --- the mode that needs a file of its own ---------------------------------------------------------------
 
 
@@ -333,7 +317,8 @@ def test_the_call_limit_left_out_is_the_longer_of_ten_seconds_and_the_heartbeat_
     ],
 )
 def test_the_decisions_allow_these(tmp_path, change) -> None:
-    """The combinations alone: a start refuses some for what this build lacks."""
+    """The combinations alone, with TLS files that are not there; the worker listener's real start is
+    ``test_dist_worker_listener``'s."""
     path = tmp_path / "controller.json"
     base = {
         "listen_host": "127.0.0.1",
