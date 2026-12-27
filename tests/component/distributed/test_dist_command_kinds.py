@@ -25,7 +25,7 @@ from tests.component.distributed.test_dist_api_writes import (
     post,
     socket_says,
 )
-from tests.component.distributed.test_dist_closed_socket import forbid_binding, running, state
+from tests.component.distributed.test_dist_closed_socket import running, state
 from tests.component.distributed.test_dist_commands import (
     BOUND,
     answered,
@@ -91,18 +91,20 @@ async def test_local_is_accepted_over_the_socket_and_over_the_api(world, monkeyp
 
 
 @pytest.mark.parametrize("kind", FIVE)
-async def test_a_token_is_told_command_unavailable_after_the_policy_on_both(
-    world, monkeypatch, kind: str  # noqa: F811
-) -> None:
+async def test_a_token_s_role_decides_each_on_both_interfaces(world, monkeypatch, kind: str) -> None:  # noqa: F811
     in_the_loop(world)
     link = running(world)
     operator, viewer = token(world, "operator"), token(world, "viewer")
-    forbid_binding(monkeypatch)  # no id of a command is looked up or bound from here on
     while not link.outbox.empty():
         link.outbox.get_nowait()
     before = state(world)
     line = {"run": "run-1", "kind": kind, "arguments": ARGUMENTS}
     path = f"{RUNS}/run-1/commands/{kind}"
+
+    async def none_yet(controller, ledger, command, principal):
+        return ledger.read(lambda view: commands._answer(view, command))
+
+    monkeypatch.setattr(commands, "answered", none_yet)
 
     async def by_socket(presented: str) -> dict:
         return await world.admin.handle(
@@ -110,17 +112,20 @@ async def test_a_token_is_told_command_unavailable_after_the_policy_on_both(
         )
 
     async with listening(world) as port:
-        for presented, reason, status in ((viewer, "not_allowed", 403), (operator, "command_unavailable", 503)):
-            assert await by_socket(presented) == refused(reason, status)
-            said = await post(port, path, {"arguments": ARGUMENTS}, bearer=presented, ident="c-1")
-            assert said == refusal(reason, status)
+        assert await by_socket(viewer) == refused("not_allowed", 403)
+        said = await post(port, path, {"arguments": ARGUMENTS}, bearer=viewer, ident="c-1")
+        assert said == refusal("not_allowed", 403)
+        assert state(world) == before and link.outbox.empty()
 
-    assert state(world) == before and link.outbox.empty()
+        assert await by_socket(operator) == pending("c-1")
+        said = await post(port, path, {"arguments": ARGUMENTS}, bearer=operator, ident="c-1")
+        assert said == (202, {"id": "c-1", "state": "pending"})
+
+    assert world.rows(BINDINGS) == [("c-1", kind, '{"text":"x"}', operator.split("_")[3])]
     rows = world.rows("SELECT interface, action, outcome, reason FROM audit_log ORDER BY number DESC LIMIT 4")
     assert rows == [
-        (interface, kind, "refused", reason)
-        for reason in ("command_unavailable", "not_allowed")
-        for interface in ("api", "socket")
+        ("api", kind, "replayed", None), ("socket", kind, "accepted", None),
+        ("api", kind, "refused", "not_allowed"), ("socket", kind, "refused", "not_allowed"),
     ]
 
 

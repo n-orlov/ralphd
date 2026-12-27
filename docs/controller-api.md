@@ -200,10 +200,7 @@ A retry of a write, under its own request id, is judged in this order too: a pri
 right to the action is refused at step 2 and not told the outcome, and what it had bound is still carried
 out.
 
-Under `auth` `token` no principal may `abort` or send a command yet: every `abort` and `command`, a retry
-included, is `503` `command_unavailable` right after step 2 and before the shape, on every interface. It
-has its audit row; no id is looked up, and nothing is bound or sent. `local`, under `auth` `none`, sends
-both. At step 5 a bound id of another principal is refused before anything else of the request is compared.
+At step 5 a bound id of another principal is refused before anything else of the request is compared.
 
 A run exists if a job or a run row of the catalogue names it. A listing filtered by a run that does not
 exist is an empty page, and reads answer under the stop and a hold. `backup` commits under the stop.
@@ -260,9 +257,6 @@ under the same id waits the same way and collects the answer. An answer that cam
 known, and no success. The principal a command records is that of the request's credential: a member of the
 body that claims one is refused `bad_request` like any unknown member, and one inside `arguments` is only
 part of the arguments.
-
-Under `auth` `token` `abort` and every command answer `command_unavailable`
-([the order of judgement](#the-order-of-judgement)).
 
 ### Catalogue reads
 

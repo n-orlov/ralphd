@@ -1,18 +1,16 @@
 """D.3: the controller is killed on either side of the commit that binds a token's `command` or `abort`,
 asked on the API or on the admin socket and retried on either.
 
-The controller, the worker, the launcher and the fake engine are real processes. No principal may ask
-either verb under ``auth: token`` yet, so every controller here is this module run as a script, which
-goes around that one check (``policy.unavailable``) and then is the controller: an ordinary one, or one
-that stops for good before or after the ``COMMIT`` that binds the request id and is killed there. No
-reply reaches the client, and the same request sent again to an ordinary controller is carried out once.
+The controller, the worker, the launcher and the fake engine are real processes. The controller under the
+write is trapped: it stops for good before or after the ``COMMIT`` that binds the request id and is killed
+there. No reply reaches the client, and the same request sent again to an ordinary controller is carried
+out once.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-import sys
 from collections.abc import AsyncIterator
 
 import pytest
@@ -21,7 +19,6 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
-from ralphd.dist.controller import policy, start
 from ralphd.testing.distfake.engine import read_counter
 from tests.component.distributed.test_dist_admin import AFTER_COMMIT
 from tests.component.distributed.test_dist_api_ids import PAIR_IDS, PAIRS, Asked, id_of, line_write
@@ -29,42 +26,18 @@ from tests.component.distributed.test_dist_api_ids_crashes import ID, Tokened
 from tests.component.distributed.test_dist_loopback import HELD, NODE, RUN, Loopback, loopback
 from tests.component.distributed.test_dist_version2_crashes import (
     BARRIERS,
-    BOUND,
     _rows,
-    _trapped_controller,
     _verdicts,
 )
 from tests.event_wait import wait_bound
 
 pytestmark = pytest.mark.component
 
-SELF = [sys.executable, "-m", "tests.component.distributed.test_dist_command_principal_crashes"]
-ORDINARY = "ordinary"
 FAMILY = ("command", "abort")
 
 
-def _controller(directory: str, barrier: str, ident: str, config: str) -> int:
-    """A controller that offers `abort` and `command` to tokens, trapped at `barrier` unless ordinary."""
-    policy.unavailable = lambda action, *, auth: False
-    if barrier == ORDINARY:
-        return start.main([config])
-    return _trapped_controller(directory, barrier, BOUND, ident, config)
-
-
 class Offering(Tokened):
-    """`Tokened` whose controllers, the trapped one too, are this module's."""
-
-    def __init__(self, one: Loopback) -> None:
-        super().__init__(one)
-        others = one.command_line
-        one.command_line = lambda role, *options: (
-            self.trapped(ORDINARY, str(one.directory / "controller.json"))
-            if role == "controller"
-            else others(role, *options)
-        )
-
-    def trapped(self, barrier: str, config: str) -> list[str]:
-        return [*SELF, str(self.one.directory), barrier, ID, config]
+    """`Tokened` with a command's wait for its answer."""
 
     async def answered(self, interface: str, asked: Asked) -> tuple[dict, int]:
         """The reply to the request sent again, once it has its answer, which one more retry repeats,
@@ -136,7 +109,3 @@ async def test_a_command_or_an_abort_across_a_controller_kill_is_carried_out_onc
         else:
             assert served.rows() == [(then, who, action, "accepted", None), *replays]
         await served.starts_again()
-
-
-if __name__ == "__main__":
-    sys.exit(_controller(*sys.argv[1:]))

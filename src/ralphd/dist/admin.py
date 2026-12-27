@@ -74,7 +74,6 @@ STATUS: dict[str, int] = {
     "abort_unavailable_offline": 503,
     "backup_failed": 500,
     "stopped": 503,
-    "command_unavailable": 503,
     # the token writes' and the node revocation's, which only the API offers
     "token_not_found": 404,
     "token_name_taken": 409,

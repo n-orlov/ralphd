@@ -30,7 +30,7 @@ from tests.component.distributed.test_dist_api_reads import at_once
 from tests.component.distributed.test_dist_assignment import (  # noqa: F401  (`world` there is `working` here)
     world as working,
 )
-from tests.component.distributed.test_dist_closed_socket import FAMILY, forbid_binding, running, state
+from tests.component.distributed.test_dist_closed_socket import FAMILY, running, state
 from tests.component.distributed.test_dist_resume import FAILS, driven, verdict_of_epoch
 from tests.event_wait import wait_for_event_async
 
@@ -286,14 +286,22 @@ async def test_the_path_s_members_and_two_ids_are_bad_requests(world) -> None:  
 
 # -- (3): abort and commands -------------------------------------------------------------------------------
 
-CASES = [
-    "new", "repeated", "conflicting_command", "conflicting_write", "malformed", "no_id", "absent_run", "stopped", "held",
-]
+# case -> the refusal of an operator's `abort` and `command` in it; the other cases are accepted
+REFUSALS = {
+    "conflicting_command": ("command_id_reused", 409),
+    "conflicting_write": ("command_id_reused", 409),
+    "malformed": ("bad_request", 400),
+    "no_id": ("request_id_required", 400),
+    "absent_run": ("run_not_found", 404),
+    "stopped": ("stopped", 503),
+    "held": ("held", 409),
+}
+CASES = ["new", "repeated", *REFUSALS]
 
 
 @pytest.mark.parametrize("case", CASES)
 @pytest.mark.parametrize("name", list(FAMILY))
-async def test_under_token_auth_an_abort_and_a_command_are_unavailable_right_after_the_policy(
+async def test_under_token_auth_an_operator_s_abort_and_command_are_answered(
     world, monkeypatch, name: str, case: str  # noqa: F811
 ) -> None:
     in_the_loop(world)
@@ -301,19 +309,21 @@ async def test_under_token_auth_an_abort_and_a_command_are_unavailable_right_aft
     verb, args = FAMILY[name]
     action = "abort" if verb == "abort" else args["kind"]
     ident: str | None = None if case == "no_id" else "c-1"
-    world.controller.auth = "none"
+    operator = token(world, "operator")
 
-    async def none_yet(*_: object) -> None:
-        return None
+    async def none_yet(controller, ledger, command, principal):
+        return ledger.read(lambda view: commands._answer(view, command))
 
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(commands, "answered", none_yet)
-        if case == "conflicting_command":
-            assert (await socket_says(world, "command", ident, FAMILY["note"][1] | {"arguments": {"t": 1}}))["ok"]
-        elif case == "conflicting_write":
-            assert (await socket_says(world, "submit", ident, {"run": "run-2", "payload": {}}))["ok"]
-    world.controller.auth = "token"
-    if case == "malformed":
+    monkeypatch.setattr(commands, "answered", none_yet)
+
+    async def by_socket(verb: str, args: dict) -> dict:
+        return await world.admin.handle(wire.encode_line(verb, args, token=operator, request_id=ident))
+
+    if case == "conflicting_command":
+        assert (await by_socket("command", FAMILY["note"][1] | {"arguments": {"t": 1}}))["ok"]
+    elif case == "conflicting_write":
+        assert (await by_socket("submit", {"run": "run-2", "payload": {}}))["ok"]
+    elif case == "malformed":
         args = args | ({"extra": 1} if verb == "abort" else {"arguments": "text"})
     elif case == "absent_run":
         args = args | {"run": "run-7"}
@@ -321,37 +331,51 @@ async def test_under_token_auth_an_abort_and_a_command_are_unavailable_right_aft
         world.stop()
     elif case == "held":
         world.hold("run-1")
-    operator = token(world, "operator")
     while not link.outbox.empty():
         link.outbox.get_nowait()
-    forbid_binding(monkeypatch)
     before, rows = state(world), audited(world)
     path, body = of_the_line(verb, args)
 
     times = 2 if case == "repeated" else 1
+    refused = case in REFUSALS
     async with listening(world) as port:
         for _ in range(times):
-            assert await post(port, path, body, bearer=operator, ident=ident) == refusal("command_unavailable", 503)
+            answer = await post(port, path, body, bearer=operator, ident=ident)
+            if refused:
+                assert answer == refusal(*REFUSALS[case])
+            else:
+                assert answer == (202, {"id": "c-1", "state": "pending"})
 
     given = None if verb == "abort" else codec.canonical_dumps(args["arguments"])
     digest = (NO_ARGUMENTS, 2) if given is None else (audit.digest(given), len(given))
-    assert rows_by(world, "api", rows) == [
-        (operator.split("_")[3], action, args["run"], ident, "refused", "command_unavailable", *digest)
-    ] * times
-    assert state(world) == before and link.outbox.empty()
+    who = (operator.split("_")[3], action, args["run"], ident)
+    if refused:
+        assert rows_by(world, "api", rows) == [(*who, "refused", REFUSALS[case][0], *digest)]
+        assert state(world) == before and link.outbox.empty()
+    else:
+        assert rows_by(world, "api", rows) == [
+            (*who, "accepted", None, *digest), (*who, "replayed", None, *digest)
+        ][:times]
+        assert world.rows("SELECT command_id, principal FROM command_bindings") == [("c-1", who[0])]
+        assert not link.outbox.empty()
 
 
 @pytest.mark.parametrize("name", list(FAMILY))
-async def test_the_credential_and_the_policy_come_before_unavailable(world, name: str) -> None:  # noqa: F811
+async def test_a_bad_credential_and_a_weak_role_are_refused_an_abort_and_a_command(
+    world, name: str  # noqa: F811
+) -> None:
     in_the_loop(world)
-    running(world)
+    link = running(world)
     verb, args = FAMILY[name]
     path, body = of_the_line(verb, args)
     viewer, operator = token(world, "viewer"), token(world, "operator")
+    while not link.outbox.empty():
+        link.outbox.get_nowait()
     async with listening(world) as port:
         assert await post(port, path, body) == refusal("credential_required", 401)
         assert await post(port, path, body, bearer=operator[:-4] + "0000") == refusal("invalid", 401)
         assert await post(port, path, body, bearer=viewer) == refusal("not_allowed", 403)
+    assert world.rows("SELECT * FROM command_bindings") == [] and link.outbox.empty()
 
 
 # what is no command kind -> its refusal

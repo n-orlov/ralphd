@@ -1,6 +1,6 @@
 """The closed admin socket (PRD D.1): under `auth` `token` every line carries its token.
 
-The roles, the codec, the command family's refusal and the command line's two places for a token are
+The roles, the codec, the command family's answers and the command line's two places for a token are
 asked of the interface in this process, on a real catalogue and ledger. The tests between two principals
 run a real ``python -m ralphd.dist.controller`` child over its socket: this module run as a script is
 that controller, which revokes the asking token between a line's authentication and its transition while
@@ -135,7 +135,7 @@ def test_register_backup_and_the_reads_follow_their_roles(served, role: str, ver
     assert (served.directory / "copy.db").exists() == (verb == "backup" and role == "admin")
 
 
-# -- (3) the command family is offered to nobody ----------------------------------------------------------
+# -- (3) the command family under a token -----------------------------------------------------------------
 
 FAMILY = {
     "note": ("command", {"run": "run-1", "kind": "note", "arguments": {"text": "x"}}),
@@ -154,13 +154,18 @@ def running(world) -> NodeLink:
     return link
 
 
-def as_local(world, monkeypatch, verb: str, ident: str, args: dict) -> dict:
-    """`local`'s own request on the same catalogue, not waiting for the answer."""
+def not_waiting(monkeypatch) -> None:
+    """An accepted `abort` or `command` is answered at once: no worker is there to answer it."""
 
     async def none_yet(*_: object) -> None:
         return None
 
     monkeypatch.setattr(commands, "answered", none_yet)
+
+
+def as_local(world, monkeypatch, verb: str, ident: str, args: dict) -> dict:
+    """`local`'s own request on the same catalogue, not waiting for the answer."""
+    not_waiting(monkeypatch)
     world.controller.auth = "none"
     reply = ask(world, None, verb, ident, **args)
     world.controller.auth = "token"
@@ -178,23 +183,31 @@ def forbid_binding(monkeypatch) -> None:
 CASES = [
     "new", "repeated", "conflicting_command", "conflicting_write", "malformed", "no_id", "absent_run", "stopped", "held",
 ]
+# case -> the refusal of an operator's `abort` and `command` in it; the other cases are accepted
+REFUSALS = {
+    "conflicting_command": ("command_id_reused", 409),
+    "conflicting_write": ("command_id_reused", 409),
+    "malformed": ("bad_request", 400),
+    "no_id": ("request_id_required", 400),
+    "absent_run": ("run_not_found", 404),
+    "stopped": ("stopped", 503),
+    "held": ("held", 409),
+}
 
 
 @pytest.mark.parametrize("case", CASES)
 @pytest.mark.parametrize("name", list(FAMILY))
-def test_an_abort_and_a_command_are_unavailable_right_after_the_policy(
-    served, monkeypatch, name: str, case: str
-) -> None:
+def test_an_operator_s_abort_and_command_are_answered(served, monkeypatch, name: str, case: str) -> None:
     link = running(served)
+    not_waiting(monkeypatch)
     verb, args = FAMILY[name]
     action = "abort" if verb == "abort" else args["kind"]
     ident: str | None = "c-1"
+    made = token(served, "operator")
     if case == "conflicting_command":
-        assert as_local(served, monkeypatch, "command", ident, FAMILY["note"][1] | {"arguments": {"text": "y"}})["ok"]
+        assert ask(served, made, "command", ident, **FAMILY["note"][1] | {"arguments": {"text": "y"}})["ok"]
     elif case == "conflicting_write":
-        served.controller.auth = "none"
-        assert ask(served, None, "submit", ident, run="run-2", payload={})["ok"]
-        served.controller.auth = "token"
+        assert ask(served, made, "submit", ident, run="run-2", payload={})["ok"]
     elif case == "malformed":
         args = args | {"extra": 1} if verb == "abort" else args | {"arguments": "text", "run": 7}
     elif case == "absent_run":
@@ -203,34 +216,50 @@ def test_an_abort_and_a_command_are_unavailable_right_after_the_policy(
         served.stop()
     elif case == "held":
         served.hold("run-1")
-    made = token(served, "operator")
     while not link.outbox.empty():
         link.outbox.get_nowait()
-    forbid_binding(monkeypatch)
     before, rows = state(served), audited(served)
 
-    for _ in range(2 if case == "repeated" else 1):
+    times = 2 if case == "repeated" else 1
+    for _ in range(times):
         if case == "no_id":
             reply = served.raw(wire.encode_line(verb, args, token=made))
             ident = None
         else:
             reply = ask(served, made, verb, ident, **args)
-        assert reply == refused("command_unavailable", 503)
+        if case in REFUSALS:
+            assert reply == refused(*REFUSALS[case])
+        else:
+            assert reply == {"ok": True, "id": "c-1", "state": "pending"}
 
-    times = 2 if case == "repeated" else 1
-    assert rows_of(served, rows) == [
-        (id_of(made), "operator", action, ident, "refused", "command_unavailable")
-    ] * times
-    assert state(served) == before and link.outbox.empty()
+    who = (id_of(made), "operator", action, ident)
+    if case in REFUSALS:
+        assert rows_of(served, rows) == [(*who, "refused", REFUSALS[case][0])]
+        assert state(served) == before and link.outbox.empty()
+    else:
+        assert rows_of(served, rows) == [(*who, "accepted", None), (*who, "replayed", None)][:times]
+        assert served.rows("SELECT command_id, principal FROM command_bindings") == [("c-1", id_of(made))]
+        assert not link.outbox.empty()
 
 
 @pytest.mark.parametrize("name", list(FAMILY))
-def test_the_credential_and_the_policy_come_before_unavailable(served, name: str) -> None:
-    running(served)
+def test_a_bad_credential_and_a_weak_role_are_refused_an_abort_and_a_command(served, name: str) -> None:
+    link = running(served)
     verb, args = FAMILY[name]
+    action = "abort" if verb == "abort" else args["kind"]
+    viewer, wrong = token(served, "viewer"), wrong_secret(token(served))
+    while not link.outbox.empty():
+        link.outbox.get_nowait()
+    before = state(served)
+
     assert ask(served, None, verb, **args) == refused("credential_required", 401)
-    assert ask(served, wrong_secret(token(served)), verb, **args) == refused("invalid", 401)
-    assert ask(served, token(served, "viewer"), verb, **args) == refused("not_allowed", 403)
+    assert ask(served, wrong, verb, **args) == refused("invalid", 401)
+    rows = audited(served)
+    assert ask(served, viewer, verb, "c-1", **args) == refused("not_allowed", 403)
+
+    assert rows_of(served, rows) == [(id_of(viewer), "viewer", action, "c-1", "refused", "not_allowed")]
+    assert served.rows("SELECT * FROM command_bindings") == [] and link.outbox.empty()
+    assert state(served) == before
 
 
 def test_a_kind_that_is_none_is_refused_by_the_policy(served) -> None:
@@ -238,20 +267,6 @@ def test_a_kind_that_is_none_is_refused_by_the_policy(served) -> None:
     for kind, reason in (("shout", "unknown_command_kind"), ("abort", "bad_request"), ("", "bad_request")):
         reply = ask(served, made, "command", run="run-1", kind=kind, arguments={})
         assert reply == refused(reason, 400), kind
-
-
-@pytest.mark.parametrize("name", list(FAMILY))
-def test_local_binds_and_sends_beside_it(served, monkeypatch, name: str) -> None:
-    link = running(served)
-    verb, args = FAMILY[name]
-    while not link.outbox.empty():
-        link.outbox.get_nowait()
-    assert ask(served, token(served), verb, "c-1", **args) == refused("command_unavailable", 503)
-    assert link.outbox.empty()
-
-    assert as_local(served, monkeypatch, verb, "c-1", args) == {"ok": True, "id": "c-1", "state": "pending"}
-    assert served.rows("SELECT command_id, principal FROM command_bindings") == [("c-1", "local")]
-    assert not link.outbox.empty()
 
 
 # -- the command line's token -----------------------------------------------------------------------------

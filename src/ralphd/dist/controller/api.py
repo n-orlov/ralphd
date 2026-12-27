@@ -369,8 +369,6 @@ class Gate:
                 wire.check_kind(str(kind), policy.KINDS)
             if principal is not None and not policy.allowed(principal, str(action)):
                 raise admin.Refused("not_allowed")
-            if policy.unavailable(str(action), auth=self.controller.auth):
-                raise admin.Refused("command_unavailable")
             body = await self._body(request)
             query, arguments = self._shape(route, writing, request, body)
             if writing:

@@ -269,16 +269,8 @@ def test_a_new_write_whose_token_ended_commits_its_refusal_alone(served, monkeyp
 
     reply = ask(served, made, verb, **arguments_of(served, verb, WRITES))
 
-    if verb in ("command", "abort"):  # offered to nobody under `auth` `token`: refused right after the policy
-        assert reply == refused("command_unavailable", 503)
-        before, rows = stood
-        assert contents(served) == before
-        assert served.rows(
-            f"SELECT principal, outcome, reason FROM audit_log WHERE number > {rows}"
-        ) == [(id_of(made), "refused", "command_unavailable")]
-    else:
-        assert reply == refused(how, 401)
-        assert_refused_with_its_row_alone(served, stood, made, verb, how)
+    assert reply == refused(how, 401)
+    assert_refused_with_its_row_alone(served, stood, made, "note" if verb == "command" else verb, how)
     assert link.outbox.empty() and not (served.directory / "copy.db").exists()
 
 

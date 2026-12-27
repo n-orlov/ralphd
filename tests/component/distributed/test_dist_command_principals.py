@@ -1,8 +1,8 @@
-"""D.3-D.6, B.4: `abort` and `command` of a token's principal, below the temporary refusal.
+"""D.3-D.6, B.4: `abort` and `command` of a token's principal.
 
-No principal may ask either under ``auth: token`` yet, so each test here goes around that one check:
-the principal cases call the layer under it, the typing of a line or of a route's body and
-``Admin.perform``; the others run the two real interfaces with ``policy.unavailable`` answering no.
+The principal cases call the layer under the interfaces, the typing of a line or of a route's body and
+``Admin.perform``; the others run the two real interfaces. The last one runs real processes, up to the
+engine.
 
 The principal cases run the real worker records and command handling against the fake engine, over the
 `Rig` of ``test_dist_events_faults``. The waits and the retries run over the real socket and the real
@@ -22,11 +22,12 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
-from ralphd.dist.controller import admin_server, api, audit, commands, credentials, policy
-from ralphd.dist.protocol import command_records, engine_records, equality, frames, seam
+from ralphd.dist.controller import admin_server, api, audit, commands, credentials
+from ralphd.dist.protocol import codec, command_records, engine_records, equality, frames, seam
 from ralphd.dist.protocol import line as wire
 from ralphd.dist.protocol.durable import Filesystem
 from ralphd.testing.distfake import manifests
+from ralphd.testing.distfake.engine import read_oracle
 from tests.component.distributed import test_dist_api_gate as gate
 from tests.component.distributed.test_dist_admin import short  # noqa: F401 - fixture
 from tests.component.distributed.test_dist_api_ids import (
@@ -47,10 +48,14 @@ from tests.component.distributed.test_dist_api_ids import (
     revoking_during,
     written,
 )
-from tests.component.distributed.test_dist_api_writes import post
+from tests.component.distributed.test_dist_api_ids_crashes import Tokened
+from tests.component.distributed.test_dist_api_writes import RUNS, post
 from tests.component.distributed.test_dist_command_kinds import applied
 from tests.component.distributed.test_dist_commands import given, settle_at_the_controller
 from tests.component.distributed.test_dist_events_faults import Rig, commandable, turns
+from tests.component.distributed.test_dist_loopback import HELD, NODE, RUN, loopback
+from tests.component.distributed.test_dist_version2_crashes import _rows, _verdicts
+from tests.event_wait import wait_bound, wait_for_event_async
 
 pytestmark = pytest.mark.component
 
@@ -81,12 +86,6 @@ def answer_of(verb: str) -> dict:
 PENDING = {"ok": True, "id": ID, "state": "pending"}
 
 
-@pytest.fixture
-def offered(monkeypatch) -> None:
-    """The temporary refusal of the two verbs under ``auth: token``, gone around for both interfaces."""
-    monkeypatch.setattr(policy, "unavailable", lambda action, *, auth: False)
-
-
 # ---- (1): the principal, from the request to the engine ---------------------------------------------------
 
 
@@ -110,7 +109,7 @@ async def an_operator(rig: Rig) -> dict[str, str]:
 
 
 def below(interface: str, principal: audit.Principal, action: str, arguments: dict) -> audit.Request:
-    """The request that the layer under the refusal types: a line's, or a route's body."""
+    """The request that the layer under the interfaces types: a line's, or a route's body."""
     if action == "abort":
         verb, body = "abort", {}
     else:
@@ -223,7 +222,7 @@ async def test_a_principal_that_is_a_member_of_the_body_is_no_part_of_the_reques
     assert bound_principals(rig) == ([], [])
 
 
-# ---- the two interfaces, the refusal gone around --------------------------------------------------------
+# ---- the two interfaces ---------------------------------------------------------------------------------
 
 
 @contextlib.asynccontextmanager
@@ -273,7 +272,7 @@ def audit_rows(one: Both) -> int:
 
 
 @pytest.mark.parametrize("verb", FAMILY)
-async def test_the_api_answers_202_pending_once_the_request_timeout_passed(checked, offered, verb) -> None:
+async def test_the_api_answers_202_pending_once_the_request_timeout_passed(checked, verb) -> None:
     async with serving(checked) as one:
         controller = one.world.controller
         controller.request_timeout = 3.0
@@ -296,7 +295,7 @@ async def test_the_api_answers_202_pending_once_the_request_timeout_passed(check
 @pytest.mark.parametrize("interface", INTERFACES)
 @pytest.mark.parametrize("verb", FAMILY)
 async def test_a_token_ended_during_the_wait_is_401_and_the_binding_stays(
-    checked, offered, verb, interface, attempt, ends, how
+    checked, verb, interface, attempt, ends, how
 ) -> None:
     async with serving(checked) as one:
         bearer, asked = one.token("operator"), family(verb)
@@ -325,7 +324,7 @@ async def test_a_token_ended_during_the_wait_is_401_and_the_binding_stays(
 @pytest.mark.parametrize("interface", INTERFACES)
 @pytest.mark.parametrize("verb", FAMILY)
 async def test_a_token_ended_before_a_recorded_answer_is_read_is_401(
-    checked, offered, monkeypatch, verb, interface, how
+    checked, monkeypatch, verb, interface, how
 ) -> None:
     async with serving(checked) as one:
         bearer, asked = one.token("operator"), family(verb)
@@ -351,7 +350,7 @@ async def test_a_token_ended_before_a_recorded_answer_is_read_is_401(
 
 @pytest.mark.parametrize(("first", "then"), PAIRS, ids=PAIR_IDS)
 @pytest.mark.parametrize("verb", FAMILY)
-async def test_a_retry_after_a_lost_response_answers_the_outcome(checked, offered, verb, first, then) -> None:
+async def test_a_retry_after_a_lost_response_answers_the_outcome(checked, verb, first, then) -> None:
     async with serving(checked) as one:
         bearer, asked = one.token("operator"), family(verb)
         await one.lost(first, asked, bearer)
@@ -367,7 +366,7 @@ async def test_a_retry_after_a_lost_response_answers_the_outcome(checked, offere
 
 @pytest.mark.parametrize(("first", "then"), PAIRS, ids=PAIR_IDS)
 @pytest.mark.parametrize("verb", FAMILY)
-async def test_two_concurrent_retries_get_the_one_answer(checked, offered, verb, first, then) -> None:
+async def test_two_concurrent_retries_get_the_one_answer(checked, verb, first, then) -> None:
     async with serving(checked) as one:
         bearer, asked = one.token("operator"), family(verb)
         await one.lost(first, asked, bearer)
@@ -382,7 +381,7 @@ async def test_two_concurrent_retries_get_the_one_answer(checked, offered, verb,
 
 @pytest.mark.parametrize(("first", "then"), PAIRS, ids=PAIR_IDS)
 @pytest.mark.parametrize("verb", FAMILY)
-async def test_a_retry_while_pending_waits_and_one_after_has_the_answer(checked, offered, verb, first, then) -> None:
+async def test_a_retry_while_pending_waits_and_one_after_has_the_answer(checked, verb, first, then) -> None:
     async with serving(checked) as one:
         bearer, asked = one.token("operator"), family(verb)
         for interface in (first, then):
@@ -424,7 +423,7 @@ REUSES = [
 
 @pytest.mark.parametrize(("first", "then"), PAIRS, ids=PAIR_IDS)
 @pytest.mark.parametrize(("verb", "case"), REUSES, ids=[f"{verb}-{case}" for verb, case in REUSES])
-async def test_another_principal_or_other_content_is_refused(checked, offered, verb, case, first, then) -> None:
+async def test_another_principal_or_other_content_is_refused(checked, verb, case, first, then) -> None:
     async with serving(checked) as one:
         bearer = one.token("operator")
         second = one.token("operator") if case == "another_principal" else bearer
@@ -441,7 +440,7 @@ async def test_another_principal_or_other_content_is_refused(checked, offered, v
 
 @pytest.mark.parametrize(("first", "then"), PAIRS, ids=PAIR_IDS)
 @pytest.mark.parametrize("verb", FAMILY)
-async def test_a_legacy_id_is_refused(checked, offered, verb, first, then) -> None:
+async def test_a_legacy_id_is_refused(checked, verb, first, then) -> None:
     async with serving(checked) as one:
         bearer = one.token("operator")
         one.world.write(
@@ -460,7 +459,7 @@ async def test_a_legacy_id_is_refused(checked, offered, verb, first, then) -> No
 @pytest.mark.parametrize(("first", "then"), PAIRS, ids=PAIR_IDS)
 @pytest.mark.parametrize("verb", FAMILY)
 async def test_a_retry_after_the_run_was_resumed_never_reaches_the_new_epoch(
-    checked, offered, verb, first, then, answered
+    checked, verb, first, then, answered
 ) -> None:
     async with serving(checked) as one:
         bearer, asked = one.token("operator"), family(verb)
@@ -485,7 +484,7 @@ async def test_a_retry_after_the_run_was_resumed_never_reaches_the_new_epoch(
 
 @pytest.mark.parametrize(("first", "then"), PAIRS, ids=PAIR_IDS)
 @pytest.mark.parametrize("verb", FAMILY)
-async def test_a_token_revoked_before_the_retry_learns_nothing(checked, offered, verb, first, then) -> None:
+async def test_a_token_revoked_before_the_retry_learns_nothing(checked, verb, first, then) -> None:
     async with serving(checked) as one:
         bearer, asked = one.token("operator"), family(verb)
         await one.lost(first, asked, bearer)
@@ -503,7 +502,7 @@ async def test_a_token_revoked_before_the_retry_learns_nothing(checked, offered,
 @pytest.mark.parametrize(("first", "then"), PAIRS, ids=PAIR_IDS)
 @pytest.mark.parametrize("verb", FAMILY)
 async def test_a_token_revoked_during_the_retry_gets_no_answer(
-    checked, offered, monkeypatch, verb, first, then, during
+    checked, monkeypatch, verb, first, then, during
 ) -> None:
     async with serving(checked) as one:
         bearer, asked = one.token("operator"), family(verb)
@@ -532,7 +531,7 @@ OFFLINE = {"command": "node_unreachable", "abort": "abort_unavailable_offline"}
 
 @pytest.mark.parametrize("interface", INTERFACES)
 @pytest.mark.parametrize("verb", FAMILY)
-async def test_with_the_node_absent_nothing_is_bound_or_delivered(checked, offered, verb, interface) -> None:
+async def test_with_the_node_absent_nothing_is_bound_or_delivered(checked, verb, interface) -> None:
     async with serving(checked) as one:
         bearer = one.token("operator")
         one.world.disconnect()
@@ -548,7 +547,7 @@ async def test_with_the_node_absent_nothing_is_bound_or_delivered(checked, offer
 
 @pytest.mark.parametrize("interface", INTERFACES)
 @pytest.mark.parametrize("verb", FAMILY)
-async def test_an_indeterminate_answer_is_reported_as_such(checked, offered, verb, interface) -> None:
+async def test_an_indeterminate_answer_is_reported_as_such(checked, verb, interface) -> None:
     said = {"ok": True, "id": ID, "state": "answered", "answer": "indeterminate", "result": None}
     async with serving(checked) as one:
         bearer, asked = one.token("operator"), family(verb)
@@ -558,3 +557,80 @@ async def test_an_indeterminate_answer_is_reported_as_such(checked, offered, ver
 
         assert await replied(interface, reader) == said
         assert await one.call(interface, asked, bearer) == said
+
+
+# ---- real processes, from the API to the engine ---------------------------------------------------------
+
+
+async def test_an_operator_s_steer_release_and_abort_reach_a_real_engine() -> None:
+    async with loopback() as one:
+        await one.join()
+        await one.linked()
+        await one.ask("submit", id="seed", run=RUN, payload=HELD, node=NODE)
+        await one.held()
+        served = Tokened(one)
+        await served.switch()
+        await served.welcomed()
+        status, made = await post(
+            served.port, "/api/v1/tokens", {"name": "operator-a", "role": "operator"}, bearer=served.bearer
+        )
+        assert status == 200, made
+        operator, who = made["token"], {"id": made["id"], "name": "operator-a"}
+
+        async def answered(path: str, body: dict, ident: str) -> dict:
+            """What the write answers once the worker has answered: `pending` is asked again under its id."""
+
+            async def final() -> dict:
+                while True:
+                    status, said = await post(served.port, path, body, bearer=operator, ident=ident)
+                    if status != 202:
+                        assert status == 200, said
+                        return said
+
+            return await asyncio.wait_for(final(), wait_bound())
+
+        def of_the_engine(run: str) -> list[tuple]:
+            return [
+                (record["command"], record["kind"], record.get("principal"))
+                for record in read_oracle(one.root / run)
+                if record["record"] == "command"
+            ]
+
+        said = await answered(f"{RUNS}/{RUN}/commands/steer", {"arguments": {"text": "x"}}, "c-steer")
+        assert said["answer"] == "ok", said
+        said = await answered(f"{RUNS}/{RUN}/commands/release", {"arguments": {}}, "c-release")
+        assert said["answer"] == "ok", said
+        await _verdicts(one, 1)
+        assert of_the_engine(RUN) == [("c-steer", "steer", who), ("c-release", "release", who)]
+
+        status, said = await post(
+            served.port, RUNS, {"run": "run-2", "payload": HELD, "node": NODE}, bearer=operator
+        )
+        assert status == 200, said
+        await wait_for_event_async(
+            lambda: (one.root / "run-2" / "oracle.jsonl").exists() and _rows(
+                one, "SELECT 1 FROM events JOIN runs USING (run_id) WHERE run_id = 'run-2' LIMIT 1"
+            ) or None,
+            what="the second run's engine to emit",
+        )
+        said = await answered(f"{RUNS}/run-2/abort", {}, "c-abort")
+        assert said["answer"] == "stopped", said
+        await _verdicts(one, 2)
+
+        assert _rows(one, "SELECT assignments.run_id, outcome FROM verdicts JOIN assignments USING (assignment_id) ORDER BY 1") == [
+            (RUN, "succeeded"), ("run-2", "aborted")
+        ]
+        steered = codec.canonical_dumps({"text": "x"})
+        assert _rows(
+            one,
+            "SELECT principal, action, target, request_id, outcome, kind, arguments_sha256, arguments_length"
+            " FROM audit_log WHERE request_id IN ('c-steer', 'c-release', 'c-abort') AND outcome = 'accepted'"
+            " ORDER BY number",
+        ) == [
+            (who["id"], kind, run, ident, "accepted", kind, audit.digest(given), len(given))
+            for kind, run, ident, given in (
+                ("steer", RUN, "c-steer", steered),
+                ("release", RUN, "c-release", b"{}"),
+                ("abort", "run-2", "c-abort", b"{}"),
+            )
+        ]

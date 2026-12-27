@@ -312,11 +312,6 @@ without one is `credential_required` (`socket_needs_principal`). The policy and 
 every interface. A line with two `token` members is refused by the codec (`bad_request`). With `auth:
 none` there is no authentication: whoever can open the socket is the principal `local`, role admin.
 
-**Commands under `auth: token`.** Every `abort` and every `command` of a listed kind, a retry included, is
-refused `503` `command_unavailable` right after the policy. It is audited, and no id of it is looked up,
-nothing is bound and nothing is sent. A bad credential, a role without the action and a kind that is none
-are refused first, by the steps before.
-
 A request is one line holding one JSON
 object, `{"token", "id", "verb", "args"}`, decoded by the codec (`ralphd.dist.protocol.line`): `verb` and
 the object `args` of the verb's arguments are always there, `id` is the request id, which every write
@@ -464,7 +459,7 @@ under it, and nothing that the stop bars becomes possible through them.
 | 413 | `body_too_large` |
 | 415 | `content_type_not_json` |
 | 500 | `backup_failed` |
-| 503 | `stopped`, `command_unavailable`, `node_absent`, `node_unreachable`, `abort_unavailable_offline` |
+| 503 | `stopped`, `node_absent`, `node_unreachable`, `abort_unavailable_offline` |
 
 `token_not_found` and `token_name_taken` are refusals of the writes of [API
 tokens](controller-api.md#api-tokens), and `node_not_found` of a [revocation](#revocation), which no verb

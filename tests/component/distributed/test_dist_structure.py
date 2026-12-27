@@ -692,9 +692,8 @@ CALLS: dict[str, str] = {
     "controller.admin_server.Admin._register.register": "_refuse_under_stop controller.enrolment.close_open"
     " !key_change_closes_tokens",
     "controller.admin_server._refuse_under_stop": "!stop_admission",
-    "controller.admin_server.Admin._written": "Admin._authorize Admin._offered typed controller.writes.refused",
+    "controller.admin_server.Admin._written": "Admin._authorize typed controller.writes.refused",
     "controller.admin_server.typed": "_request",
-    "controller.admin_server.Admin._offered": "controller.policy.action_of controller.policy.unavailable",
     "controller.admin_server._request": "protocol.names.too_long*3",
     "controller.writes.refused": "&refused.row controller.ledger.Ledger.transition",
     "controller.writes.refused.row": "controller.audit.refusal_rows",
