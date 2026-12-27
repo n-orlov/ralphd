@@ -69,6 +69,11 @@ of a read (`authority_at_commit`): a write falls wholly before or wholly after a
 refused there commits its refusal row and nothing else. A command bound before a revocation is still
 delivered.
 
+A request that waits for a command's answer is judged once more when the wait ends, by the answer or by the
+request timeout, in the one read that takes the outcome: a token revoked or expired by then is `401`. That
+goes for an original request and for a retry. The request has its one audit row already, committed before
+the wait, so this refusal adds none; the binding stands, and what was bound is still carried out.
+
 ### Browsers
 
 A browser is not a client of the API, in either mode of `auth`: otherwise a web page could drive a
@@ -229,7 +234,8 @@ exist is an empty page, and reads answer under the stop and a hold. `backup` com
 | `POST /api/v1/nodes/enrolment-tokens` | `admin` | [an enrolment token](#enrolment-tokens): `id`, `node`, `expires_at` and, the first time only, `token`. The body is `node` and, optionally, `expires_hours` |
 | `DELETE /api/v1/nodes/{name}/key` | `admin` | [a node's revocation](#node-revocation): `node`. The body is empty or `{}`; a slash in the name is written `%2F` |
 
-An answer is `200` with one JSON object. A route that needs no role needs no credential; one that is
+An answer is `200` with one JSON object, or `202` for an `abort` or a command whose answer has not come
+([runs and commands](#runs-and-commands)). A route that needs no role needs no credential; one that is
 presented there is judged all the same, so an invalid one is refused and none is taken under `auth` `none`.
 `{kind}` is the whole rest of its path: an empty kind, or one with a slash in it, is refused as any other
 text that is no kind is ([the order of judgement](#the-order-of-judgement)). Every other path, one with an
@@ -246,8 +252,14 @@ another one, one given twice or a body is `400` `bad_request`, and a body over `
 request as the verb types its line and performs it by the same ledger transition, so the refusals, their
 order and the answer are the verb's. The path gives the run, and a command's kind, which the body may not
 repeat (`bad_request`). The request id is the header `Idempotency-Key` ([writes](#writes)); for `abort` and
-a command it is the command's id, the `id` of the answer. `abort` and a command wait for the answer as
-[the admin interface](distributed.md#the-admin-interface) says.
+a command it is the command's id, the `id` of the answer. `abort` and a command wait for the answer outside every
+ledger transition, up to the controller's request timeout (`request_timeout`, 30 seconds unless
+configured). When no answer has come by then the response is `202` with `id` and `state` `pending`; a retry
+under the same id waits the same way and collects the answer. An answer that came is `200` with `id`,
+`state` `answered`, `answer` and `result`; `indeterminate` is the `answer` of a command whose effect is not
+known, and no success. The principal a command records is that of the request's credential: a member of the
+body that claims one is refused `bad_request` like any unknown member, and one inside `arguments` is only
+part of the arguments.
 
 Under `auth` `token` `abort` and every command answer `command_unavailable`
 ([the order of judgement](#the-order-of-judgement)).

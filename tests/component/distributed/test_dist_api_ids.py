@@ -124,7 +124,7 @@ async def replied(interface: str, reader: asyncio.StreamReader) -> dict:
         return json.loads(await asyncio.wait_for(reader.readline(), wait_bound()))
     head, _, said = (await asyncio.wait_for(reader.read(), wait_bound())).partition(b"\r\n\r\n")
     status, document = int(head.split()[1]), codec.decode(said)
-    if status == 200:
+    if status in (200, 202):  # 202: a command or an abort still pending
         return {"ok": True, **document}
     assert document["status"] == status
     return document

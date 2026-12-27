@@ -317,10 +317,10 @@ class Admin:
     async def _bound(self, request: audit.Request) -> Arguments:
         """A command or an abort: bind the id, or find it bound, send it, and answer with what it gets
         in time."""
-        command = request.request_id
-        assert command is not None
+        command, principal = request.request_id, request.principal
+        assert command is not None and principal is not None
         commands.bind(self.controller, self.ledger, request)
-        return commands.reply(command, await commands.answered(self.controller, self.ledger, command))
+        return commands.reply(command, await commands.answered(self.controller, self.ledger, command, principal))
 
     async def _list(self, kind: str, asked: wire.Line, principal: audit.Principal) -> Arguments:
         arguments = self._asked(asked, principal)

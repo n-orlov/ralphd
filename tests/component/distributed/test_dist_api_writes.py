@@ -74,7 +74,8 @@ def of_the_line(verb: str, args: dict) -> tuple[str, dict]:
 def answered_as(reply: dict) -> tuple[int, dict]:
     """What the API says where the socket says `reply`."""
     if reply["ok"]:
-        return 200, {name: value for name, value in reply.items() if name != "ok"}
+        status = 202 if reply.get("state") == "pending" else 200
+        return status, {name: value for name, value in reply.items() if name != "ok"}
     return reply["status"], reply
 
 
@@ -405,7 +406,7 @@ async def test_under_auth_none_an_abort_and_a_command_answer_as_the_socket_does(
     world.controller.auth = "none"
     verb, args = FAMILY[name]
 
-    async def none_yet(controller, ledger, command):
+    async def none_yet(controller, ledger, command, principal):
         return ledger.read(lambda view: commands._answer(view, command))
 
     monkeypatch.setattr(commands, "answered", none_yet)
@@ -442,7 +443,7 @@ async def test_under_auth_none_an_abort_and_a_command_answer_as_the_socket_does(
     accepted = case in ("new", "repeated", "answered")
     assert by_socket["ok"] is accepted, by_socket
     if case == "new":
-        assert by_api == (200, {"id": "c-1", "state": "pending"}) and not link.outbox.empty()
+        assert by_api == (202, {"id": "c-1", "state": "pending"}) and not link.outbox.empty()
         assert world.rows("SELECT command_id, principal FROM command_bindings") == [("c-1", "local")]
     if case == "answered":
         assert by_api == (200, {"id": "c-1", "state": "answered", "answer": "ok", "result": {"seen": 1}})

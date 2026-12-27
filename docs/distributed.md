@@ -431,7 +431,9 @@ shape is judged or the id looked up. An empty
 arguments of over 256 KiB together are `bad_request`. A write with no `id` is `request_id_required`. A new id of a run with no assignment is
 `not_assigned`, one whose node has no welcomed link `node_unreachable`, and a bound id asked for
 anything else `command_id_reused`. The reply waits for the answer up to the controller's request timeout,
-30 seconds; other connections are served meanwhile.
+30 seconds; other connections are served meanwhile. A reply that has no answer by then is `state`
+`pending`. However the wait ends, the token is judged once more in the read that takes the answer: revoked
+or expired by then is `revoked` or `expired` (status 401), and the binding stands.
 
 `abort` ends a run's current assignment, under an id of the same kind ("Commands" below), and answers as
 `command` does. An empty `id` is `bad_request`. A new id is refused `already_finished` when that

@@ -393,7 +393,8 @@ class Gate:
         auth = self.controller.auth
         try:
             if writing:  # its transition judges the credential again and writes its rows, a refusal's too
-                return 200, await route.answer(Call(asked, auth, arguments=arguments, gate=self))
+                answer = await route.answer(Call(asked, auth, arguments=arguments, gate=self))
+                return _accepted(str(asked.action), answer), answer
 
             def look(view: View) -> Any:
                 authority.still_holds(view, principal, now=self.controller.clock.time())
@@ -471,6 +472,12 @@ def _object(body: bytes) -> dict[str, Any] | None:
     except codec.CodecError:
         return None
     return document if isinstance(document, dict) else None
+
+
+def _accepted(action: str, answer: Mapping[str, Any]) -> int:
+    """The status of a write's answer: ``202`` for an abort or a command whose answer has not come
+    (D.4), else ``200``."""
+    return 202 if action in schema2.COMMAND_ACTIONS and answer["state"] == "pending" else 200
 
 
 def _refusal(reason: str) -> tuple[int, dict[str, Any]]:

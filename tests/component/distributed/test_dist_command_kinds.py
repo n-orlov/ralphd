@@ -70,7 +70,7 @@ async def test_local_is_accepted_over_the_socket_and_over_the_api(world, monkeyp
     link = running(world)
     world.controller.auth = "none"
 
-    async def none_yet(controller, ledger, command):
+    async def none_yet(controller, ledger, command, principal):
         return ledger.read(lambda view: commands._answer(view, command))
 
     monkeypatch.setattr(commands, "answered", none_yet)
@@ -82,7 +82,7 @@ async def test_local_is_accepted_over_the_socket_and_over_the_api(world, monkeyp
     async with listening(world) as port:
         by_api = await post(port, f"{RUNS}/run-1/commands/{kind}", {"arguments": ARGUMENTS}, ident="c-api")
 
-    assert by_api == (200, {"id": "c-api", "state": "pending"})
+    assert by_api == (202, {"id": "c-api", "state": "pending"})
     assert world.rows(BINDINGS) == [("c-socket", kind, '{"text":"x"}', "local"), ("c-api", kind, '{"text":"x"}', "local")]
     sent = [codec.decode(link.outbox.get_nowait()) for _ in range(link.outbox.qsize())]
     assert [(one["type"], one["command"], one["kind"], one["principal"]) for one in sent] == [

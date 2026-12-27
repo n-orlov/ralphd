@@ -23,8 +23,9 @@ that has ended. Either carries the generation of the binding's own commit, howev
 `hand_out` sends a binding when it is made and, for every unanswered one of an installation
 (`deliveries`), at each welcome of it. A frame is retransmitted only while it would still be chosen.
 
-A request waits for its binding's answer for the controller's request timeout (`answered`), and
-`wake` releases those whose answer a transition has committed.
+A request waits for its binding's answer for the controller's request timeout (`answered`), outside
+every transition, and `wake` releases those whose answer a transition has committed. The one read that
+then takes the outcome judges the asking token again (``ralphd.dist.controller.authority``).
 
 The log (stderr) says which way an answer came: one line for each frame queued for a binding, with its
 type and link, and one for each request that found the answer already recorded.
@@ -39,7 +40,7 @@ from functools import partial
 from typing import Any
 
 from ralphd.dist import admin
-from ralphd.dist.controller import assignments, audit, delivery, writes
+from ralphd.dist.controller import assignments, audit, authority, delivery, writes
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Decision, Ledger, View, Write
 from ralphd.dist.controller.stop_holds import held_causes, stop_causes
@@ -244,13 +245,18 @@ def _release(waiter: asyncio.Future[None]) -> None:
         waiter.set_result(None)
 
 
-async def answered(controller: Controller, ledger: Ledger, command: str) -> str | None:
+async def answered(controller: Controller, ledger: Ledger, command: str, principal: audit.Principal) -> str | None:
     """The answer record of a bound id, waiting for it within the request timeout; ``None`` when none
-    has come."""
-    found = ledger.read(partial(_answer, command=command))
-    if found is not None:
+    has come. However the wait ends, one read judges `principal` again and takes the outcome (B.4,
+    D.4): a token revoked or expired by then is `admin.Refused`, and the binding stands as it is."""
+
+    def taken(view: View) -> str | None:
+        authority.still_holds(view, principal, now=controller.clock.time())
+        return _answer(view, command)
+
+    if ledger.read(partial(_answer, command=command)) is not None:
         print(f"controller: command {command!r} is answered from the catalogue", file=sys.stderr, flush=True)
-        return found
+        return ledger.read(taken)
     waiter: asyncio.Future[None] = asyncio.get_running_loop().create_future()
     waiters = controller.awaited.setdefault(command, [])
     waiters.append(waiter)
@@ -263,7 +269,7 @@ async def answered(controller: Controller, ledger: Ledger, command: str) -> str 
             waiters.remove(waiter)
         if not waiters and controller.awaited.get(command) is waiters:
             del controller.awaited[command]
-    return ledger.read(partial(_answer, command=command))
+    return ledger.read(taken)
 
 
 def wake(controller: Controller, ledger: Ledger) -> None:

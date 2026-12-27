@@ -115,6 +115,10 @@ class Tokened:
 
         await wait_for_event_async(eligible, what="node-a to be welcomed")
 
+    def trapped(self, barrier: str, config: str) -> list[str]:
+        """The command line of a controller that stops for good at `barrier` of the binding's commit."""
+        return [*SELF, str(self.one.directory), barrier, BOUND, ID, config]
+
     async def killed_at(self, barrier: str, interface: str, asked: Asked) -> None:
         """Restart the controller trapped, ask `asked` on `interface`, kill it at the barrier and start
         an ordinary one. The client hears nothing."""
@@ -122,11 +126,15 @@ class Tokened:
         one.kill("controller")
         os.mkfifo(one.directory / fake.RELEASE_FIFO)
         config = str(one.directory / "controller.json")
-        one.command_line = lambda role, *options: [*SELF, str(one.directory), barrier, BOUND, ID, config]
+        before = one.__dict__.get("command_line")  # a subclass's own, put back once it has started
+        one.command_line = lambda role, *options: self.trapped(barrier, config)
         try:
             await self.start()
         finally:
-            del one.command_line
+            if before is None:
+                del one.command_line
+            else:
+                one.command_line = before
         if "worker" in one.processes:
             await self.welcomed()
         reader, writer = await written(one.admin, self.port, interface, asked, ID, self.bearer)
