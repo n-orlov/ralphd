@@ -2351,7 +2351,7 @@ buffered for it. While the client's socket is full, the call is lent no more cre
 
 ### Following the logs
 
-A follower is one stream of a run's logs that goes on as they grow. No route offers it yet. The controller
+A follower is one stream of a run's logs that goes on as they grow. The controller
 follows for it (`ralphd.dist.controller.following`) with one call of the operation `follow` after another,
 and the worker answers each (`ralphd.dist.worker.following`). A follower's head announces no length. `open`'s
 arguments are `run`, `assignments`, `epoch`, the epoch whose end the call follows, and where to start: `place`,
@@ -2360,8 +2360,9 @@ a cursor's iteration and offset, or `tail`, or neither, which is the run's start
 
 **Each data frame holds a header and then bytes of one iteration's log**, all within the frame's 16 KiB: the
 header is canonical JSON and a newline, with the `iteration`, the `offset` of the first byte in its log,
-`next`, the cursor after the last one, and `part`: `line`, the bytes end a line; `piece`, they are part of a
-line that no frame holds whole; or `last`, they are the last of their iteration. An unfinished line waits
+`next`, the cursor after the last one, `inside`, whether they begin after a line's start, by the byte before
+them in the log, and `part`: `line`, the bytes end a line; `piece`, they are part of a line that no frame
+holds whole; or `last`, they are the last of their iteration. An unfinished line waits
 for its newline or for the end of its iteration, which has ended when a later one exists, its record gives
 its end, or the followed epoch's engine is over: so an iteration's last bytes always come marked `last`, or
 end a line. A place the logs have not is `bad_cursor`, a missing iteration below the latest, or a lost log or
@@ -2412,7 +2413,9 @@ reads of the catalogue judges the client's token again.
 **The log stream** of the API (`ralphd.dist.controller.streaming`; [its messages](controller-api.md#streaming))
 passes a follower's records on to one client. A record makes one or more messages of at most 8 KiB of the
 log, each whole lines or a part of one line: a line that no message holds is cut between characters, and the
-start of a character that a `piece` ends in waits for the next record. **A message's `id` is the cursor after
+start of a character that a `piece` ends in waits for the next record. Each part is marked `unfinished`, the
+one that ends the line too, which holds no other line; a record's `inside` says so of the first message
+after a restart within a line. **A message's `id` is the cursor after
 its own bytes** ([`stream_resumes_exactly`]), inside a record too, so a client that starts again from any
 `id` it was given gets exactly the rest. The controller keeps no viewer: the cursor is all there is of one.
 

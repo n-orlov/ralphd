@@ -6,9 +6,10 @@ two places) or, with ``?tail=N`` and no ``Last-Event-ID``, near the end. It is a
 and refused as any request before the head; after it the answer is a stream of these events:
 
 * ``log``: ``{"iteration", "unfinished", "text" | "base64"}``, bytes of one iteration's log, whose ``id`` is
-  the cursor after them. The bytes of all of them, joined, are the log's. A message holds whole lines, or a
-  part of one that ``unfinished`` marks: a piece of a line that no message holds whole, cut between
-  characters, or a last line that ended without a newline [``stream_resumes_exactly``].
+  the cursor after them [``stream_resumes_exactly``]. The bytes of all of them, joined, are the log's. A
+  message holds whole lines, or a part of one that ``unfinished`` marks: a piece of a line that no message
+  holds whole, cut between characters, the piece with the line's newline too, or a last line that ended
+  without a newline.
 * ``source``: ``{"state"}``, ``offline`` or ``waiting`` while nothing can come, and ``online`` once before
   what comes again.
 * ``end``: ``{"epoch", "verdict"}``, once the catalogue has the verdict of the epoch whose final mark was
@@ -165,14 +166,14 @@ class _Viewer:
         assert isinstance(item, frames.Record)
         offset = item.offset - len(self.held)
         data = self.held + item.data
-        messages = _cut(data, item.part)
-        self.held = data[sum(map(len, messages)) :]
-        for message in messages:
+        messages = _cut(data, item.part, item.inside)
+        self.held = data[sum(len(message) for message, _ in messages) :]
+        for message, unfinished in messages:
             offset += len(message)
             after = cursors.in_log(self.run_id, item.iteration, offset)
             if not seam.enabled("stream_resumes_exactly"):
                 after = item.next
-            said = {"iteration": item.iteration, "unfinished": not message.endswith(b"\n")}
+            said = {"iteration": item.iteration, "unfinished": unfinished}
             try:
                 said["text"] = message.decode("utf-8")
             except UnicodeDecodeError:
@@ -197,21 +198,24 @@ class _Viewer:
         self.sent = self.clock.monotonic()
 
 
-def _cut(data: bytes, part: str) -> list[bytes]:
-    """The messages that `data`, which ends where a record of the kind `part` does, makes now: each whole
-    lines, or a part of one line. What no message takes of a piece of a line, the start of its last
-    character, waits for the next record."""
-    made: list[bytes] = []
+def _cut(data: bytes, part: str, inside: bool) -> list[tuple[bytes, bool]]:
+    """The messages that `data` makes now, each whole lines, or a part of one line, for which it says True.
+    `data` begins `inside` a line, or at one's start, and ends where a record of the kind `part` does. What
+    no message takes of a piece of a line, the start of its last character, waits for the next record."""
+    made: list[tuple[bytes, bool]] = []
     at = 0
     while at < len(data):
         window = data[at : at + MESSAGE_BYTES]
-        size = window.rfind(b"\n") + 1
+        # what is left of a line that began before is a message of its own
+        size = (window.find(b"\n") if inside else window.rfind(b"\n")) + 1
+        unfinished = inside or not size
+        inside = not size
         if not size:
             more = at + len(window) < len(data) or part == frames.PIECE
             size = len(window) - (_begun(window) if more else 0)
         if not size:
             break
-        made.append(data[at : at + size])
+        made.append((data[at : at + size], unfinished))
         at += size
     return made
 

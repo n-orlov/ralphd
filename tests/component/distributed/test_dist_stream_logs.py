@@ -230,15 +230,17 @@ def places(found: Logs) -> list[tuple[int, int]]:
 
 def checked(api_, found: Logs) -> None:
     """Each message's id is the place after its bytes, which are the file's there, and each is a whole
-    number of lines or a marked part of one."""
+    number of lines or a part of one, and marked as `unfinished` when it is a part."""
     for message, (iteration, end) in zip(found.messages, places(found), strict=True):
         data = message.bytes
         assert message.data["iteration"] == iteration and data
-        assert log(api_.run_dir, iteration).read_bytes()[end - len(data) : end] == data
+        logged = log(api_.run_dir, iteration).read_bytes()
+        assert logged[end - len(data) : end] == data
         assert len(data) <= LIMIT
-        assert message.data["unfinished"] is not data.endswith(b"\n")
+        whole_lines = (b"\n" + logged)[end - len(data)] == ord("\n") and data.endswith(b"\n")
+        assert message.data["unfinished"] is not whole_lines, message
         if message.data["unfinished"]:
-            assert b"\n" not in data
+            assert b"\n" not in data[:-1]
 
 
 # short lines, then one of characters of three bytes each that no message and no data frame holds, then
@@ -267,11 +269,11 @@ async def test_the_messages_joined_are_the_log_cut_between_lines_and_characters(
         ]
         said = [one.data for one in found.messages]
         assert said[0] == {"iteration": 1, "unfinished": False, "text": "one\ntwo\n"}
-        # the long line: pieces cut between characters, each with its own id
-        pieces = [n for n, one in enumerate(found.messages) if set(one.data.get("text", "")) == {"€"}]
-        assert len(pieces) > 1 and all(found.messages[n].data["unfinished"] for n in pieces)
-        ends = found.messages[pieces[-1] + 1]  # with the lines that follow it
-        assert ends.bytes.lstrip("€".encode()).startswith(b"\n") and not ends.data["unfinished"]
+        # the long line: pieces cut between characters, each marked, the one that ends the line too, which
+        # holds none of the lines that follow it, and each with its own id
+        pieces = [one for one in found.messages if "€" in one.data.get("text", "")]
+        assert len(pieces) > 2 and all(one.data["unfinished"] is True for one in pieces)
+        assert b"".join(one.bytes for one in pieces) == "€".encode() * 20_000 + b"\n"
         assert len({one.id for one in found.messages}) == len(found.messages)
         # only what is no UTF-8 is sent as base64
         assert [b"\xff\xfe" in one.bytes for one in found.messages] == ["base64" in one.data for one in found.messages]
@@ -281,21 +283,35 @@ async def test_the_messages_joined_are_the_log_cut_between_lines_and_characters(
         await api_.freed()
 
 
-@pytest.mark.parametrize("data, part, expected", [
-    (b"a\nb\n", frames.LINE, [b"a\nb\n"]),
-    (b"a\nb", frames.LAST, [b"a\n", b"b"]),
-    (b"a" * LIMIT + b"\n", frames.LINE, [b"a" * LIMIT, b"\n"]),
-    (b"a" * (LIMIT - 1) + b"\n" + b"b\n", frames.LINE, [b"a" * (LIMIT - 1) + b"\n", b"b\n"]),
-    (b"a\n" + b"b" * LIMIT, frames.PIECE, [b"a\n", b"b" * LIMIT]),
-    (b"ab\xe2\x82", frames.PIECE, [b"ab"]),  # the character's end is in the next record
-    (b"ab\xe2\x82", frames.LAST, [b"ab\xe2\x82"]),  # there is none
-    (b"\xf0\x9f\x98", frames.PIECE, []),
-    (b"a" * (LIMIT - 2) + "\U0001f600".encode() + b"c\n", frames.LINE,
-     [b"a" * (LIMIT - 2), "\U0001f600".encode() + b"c\n"]),
-    (b"\x80" * (LIMIT + 1), frames.LAST, [b"\x80" * LIMIT, b"\x80"]),  # no UTF-8 is cut anywhere
+WHOLE, PART = False, True  # whether a message is marked as unfinished
+
+
+@pytest.mark.parametrize("data, part, inside, expected", [
+    (b"a\nb\n", frames.LINE, False, [(b"a\nb\n", WHOLE)]),
+    (b"a\nb", frames.LAST, False, [(b"a\n", WHOLE), (b"b", PART)]),
+    # each piece of a line that no message holds, the one with its newline too, which holds no other line
+    (b"a" * LIMIT + b"\n", frames.LINE, False, [(b"a" * LIMIT, PART), (b"\n", PART)]),
+    (b"a" * 12_000 + b"\nb\nc\n", frames.LINE, False,
+     [(b"a" * LIMIT, PART), (b"a" * (12_000 - LIMIT) + b"\n", PART), (b"b\nc\n", WHOLE)]),
+    (b"a" * (LIMIT - 1) + b"\n" + b"b\n", frames.LINE, False, [(b"a" * (LIMIT - 1) + b"\n", WHOLE), (b"b\n", WHOLE)]),
+    (b"a\n" + b"b" * LIMIT, frames.PIECE, False, [(b"a\n", WHOLE), (b"b" * LIMIT, PART)]),
+    # the rest of a line that began in an earlier record, or before the place of a restart
+    (b"a\nb\n", frames.LINE, True, [(b"a\n", PART), (b"b\n", WHOLE)]),
+    (b"\nb\n", frames.LINE, True, [(b"\n", PART), (b"b\n", WHOLE)]),
+    (b"a", frames.LAST, True, [(b"a", PART)]),
+    (b"a" * LIMIT + b"b\nc\n", frames.LINE, True, [(b"a" * LIMIT, PART), (b"b\n", PART), (b"c\n", WHOLE)]),
+    (b"ab\xe2\x82", frames.PIECE, False, [(b"ab", PART)]),  # the character's end is in the next record
+    (b"ab\xe2\x82", frames.LAST, False, [(b"ab\xe2\x82", PART)]),  # there is none
+    (b"\xf0\x9f\x98", frames.PIECE, True, []),
+    (b"a" * (LIMIT - 2) + "\U0001f600".encode() + b"c\n", frames.LINE, False,
+     [(b"a" * (LIMIT - 2), PART), ("\U0001f600".encode() + b"c\n", PART)]),
+    # no UTF-8 is cut anywhere
+    (b"\x80" * (LIMIT + 1), frames.LAST, False, [(b"\x80" * LIMIT, PART), (b"\x80", PART)]),
 ])
-def test_a_record_is_cut_into_messages(data: bytes, part: str, expected: list[bytes]) -> None:
-    assert streaming._cut(data, part) == expected
+def test_a_record_is_cut_into_messages(
+    data: bytes, part: str, inside: bool, expected: list[tuple[bytes, bool]]
+) -> None:
+    assert streaming._cut(data, part, inside) == expected
 
 
 async def test_a_stream_starts_where_the_request_says(world, node, clocks) -> None:
@@ -372,6 +388,7 @@ async def test_a_restart_from_each_id_of_a_stream_gives_exactly_the_rest(world, 
             )
 
             assert found.data == everything[given:], places(first).index(cursors.log_place(message.id, "run-1"))
+            checked(api_, found)  # what is left of a long line is marked as its pieces were
             assert found.ending.name == "end"
         await api_.freed()
 

@@ -285,8 +285,10 @@ class Following:
             return b""
         # the header is counted in the frame: no header of this frame is longer than this one
         longest = cursors.in_log(self.run.run, self.number, offset + limit)
-        room = limit - len(frames.encode_record(self.number, offset, longest, frames.PIECE, b""))
-        data = self.run.fs.read_range(fd, offset, min(offset + room, size))
+        room = limit - len(frames.encode_record(self.number, offset, longest, frames.PIECE, False, b""))
+        before = min(offset, 1)  # the byte before the place says whether a line starts there
+        data = self.run.fs.read_range(fd, offset - before, min(offset + room, size))
+        inside, data = data[:before] not in (b"", b"\n"), data[before:]
         if not data:
             raise reading.Refused(reading.CHANGED)
         if ended and offset + len(data) == size:
@@ -300,7 +302,7 @@ class Following:
         self.offset = offset + len(data)
         self.told = self.number, self.offset
         after = cursors.in_log(self.run.run, *self.told)
-        return frames.encode_record(self.number, offset, after, part, data)
+        return frames.encode_record(self.number, offset, after, part, inside, data)
 
     def _over(self) -> Generator[bytes, None, bool]:
         """Whether the followed epoch's engine is over, or never started, by the record of its

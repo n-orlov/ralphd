@@ -201,6 +201,7 @@ def checked(run_dir, records: list[frames.Record], run: str = "run-1") -> None:
         end = record.offset + len(record.data)
         assert data[record.offset : end] == record.data and record.data
         assert cursors.log_place(record.next, run) == (record.iteration, end)
+        assert record.inside is (record.offset > 0 and data[record.offset - 1 : record.offset] != b"\n")
         assert len(frames.encode_record(*record)) <= FRAME
         if record.part == frames.LINE:
             assert record.data.endswith(b"\n")
@@ -231,6 +232,9 @@ async def test_the_records_say_where_their_bytes_are(world, node, growing, monke
         checked(api_.run_dir, followed.records)
         parts = {record.part for record in followed.records}
         assert parts == {frames.LINE, frames.PIECE, frames.LAST}
+        assert {(record.part, record.inside) for record in followed.records} >= {
+            (frames.PIECE, False), (frames.PIECE, True), (frames.LINE, True)
+        }
         assert [record.iteration for record in followed.records if record.part == frames.LAST] == [1, 2, 3]
         assert cursors.log_place(mark.cursor, "run-1") == (3, 50_000)
         assert turns.bounded() >= len(whole)
@@ -329,7 +333,12 @@ def test_a_mark_that_data_followed_is_not_the_client_s() -> None:
 
 
 @pytest.mark.parametrize(
-    "body", [b"", b"{}", b"{}\nx", b'{"iteration":1,"next":"c","offset":0,"part":"line"}\n', b"\nx"]
+    "body",
+    [
+        b"", b"{}", b"{}\nx", b'{"inside":false,"iteration":1,"next":"c","offset":0,"part":"line"}\n', b"\nx",
+        b'{"inside":0,"iteration":1,"next":"c","offset":0,"part":"line"}\nx',
+        b'{"iteration":1,"next":"c","offset":0,"part":"line"}\nx',
+    ],
 )
 def test_bytes_that_are_no_record_are_refused(body: bytes) -> None:
     with pytest.raises(codec.CodecError):

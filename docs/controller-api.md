@@ -511,15 +511,17 @@ has a name and one line of `data`, a JSON object:
 
 | Event | `data` | What it says |
 |---|---|---|
-| `log` | `iteration`, `unfinished`, and `text` or `base64` | bytes of one iteration's log; `text` when they are valid UTF-8 |
+| `log` | `iteration`, `unfinished`, and `text` or `base64` | bytes of one iteration's log; `text` when they are valid UTF-8; `unfinished` when they are a part of a line |
 | `source` | `state` | `offline`: the node has no welcomed link; `waiting`: the run has no assignment yet, or its latest one is not accepted; `online`: what was missing is there again |
 | `end` | `epoch`, `verdict` | the epoch's log was sent whole and the run has its verdict |
 | `error` | `reason`, and `iteration` for `history_incomplete` | the stream cannot go on |
 
 - **The bytes of all the `log` events, joined, are the log's bytes.** An event holds whole lines, several
-  short ones together, at most 8 KiB. A longer line comes in pieces cut between characters, and a last line
-  without a newline comes once its iteration has ended: `unfinished` is `true` on both, and on no event that
-  ends with a newline. An empty iteration sends nothing.
+  short ones together, at most 8 KiB. A longer line comes in pieces cut between characters, the last of
+  which ends with the line's newline and holds nothing of the next line. A last line without a newline
+  comes once its iteration has ended. `unfinished` is `true` on every such piece, the last one and those
+  after a reconnect too, and on such a last line; it is `false` on whole lines. An empty iteration sends
+  nothing.
 - **Only a `log` event has an `id`**, the cursor after its bytes. From any `id` the rest follows with no gap
   and no duplicate, after a restart of the client, the worker or the controller too
   ([`stream_resumes_exactly`]).

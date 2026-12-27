@@ -404,6 +404,12 @@ def _str_field(value: Any) -> str:
     return value
 
 
+def _bool_field(value: Any) -> bool:
+    if not isinstance(value, bool):
+        raise CodecError("not_boolean", type(value).__name__)
+    return value
+
+
 def _any_field(value: Any) -> Any:
     return value
 
@@ -411,6 +417,7 @@ def _any_field(value: Any) -> Any:
 UINT = Field("uint", _int_field(0))  # positions, offsets, counts: 0 means none
 POS = Field("pos", _int_field(1))  # epoch, seq, generation, link number, attempt
 STR = Field("str", _str_field)
+BOOL = Field("bool", _bool_field)
 ANY = Field("any", _any_field)  # opaque here; judged by its own rule (P.9) later
 
 

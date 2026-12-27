@@ -51,7 +51,7 @@ from dataclasses import dataclass
 from typing import Any, NamedTuple
 
 from ralphd.dist.protocol import codec, seam
-from ralphd.dist.protocol.codec import ANY, POS, STR, UINT, CodecError, Field, nullable
+from ralphd.dist.protocol.codec import ANY, BOOL, POS, STR, UINT, CodecError, Field, nullable
 
 PROTOCOL_VERSION = 2
 SUPPORTED_VERSIONS: tuple[int, ...] = (PROTOCOL_VERSION,)
@@ -511,9 +511,11 @@ def decode_data(message: bytes) -> tuple[int, bytes]:
 
 # a follower's data frame (PRD E.4): its header, canonical JSON and a newline, then the log's bytes, all of
 # them within the frame's body. The bytes end a line, or are a piece of one, or are the last of their
-# iteration
+# iteration; `inside` when they begin after a line's start
 LINE, PIECE, LAST = "line", "piece", "last"
-_RECORD: dict[str, Field] = {"iteration": POS, "offset": UINT, "next": STR, "part": one_of((LINE, PIECE, LAST))}
+_RECORD: dict[str, Field] = {
+    "iteration": POS, "offset": UINT, "next": STR, "part": one_of((LINE, PIECE, LAST)), "inside": BOOL,
+}
 
 
 class Record(NamedTuple):
@@ -524,11 +526,12 @@ class Record(NamedTuple):
     offset: int
     next: str
     part: str
+    inside: bool
     data: bytes
 
 
-def encode_record(iteration: int, offset: int, after: str, part: str, data: bytes) -> bytes:
-    said = {"iteration": iteration, "offset": offset, "next": after, "part": part}
+def encode_record(iteration: int, offset: int, after: str, part: str, inside: bool, data: bytes) -> bytes:
+    said = {"iteration": iteration, "offset": offset, "next": after, "part": part, "inside": inside}
     return codec.canonical_dumps(said) + b"\n" + data
 
 
