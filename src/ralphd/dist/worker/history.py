@@ -11,7 +11,10 @@ The last check of a file finds it at its place again, the same one and no shorte
 ``iterations`` and ``cost`` answer from the ``meta.json`` of each iteration, numbered from 1: a page
 reads its own iterations' and no other. One whose record is not there while a later iteration exists is
 ``history_incomplete:<number>``; the latest one's may not be written yet, and it is then left out. The
-records are read before the head, whose length they make, one data frame's worth in each turn of a thread.
+records are read before the head, whose length they make.
+
+**Whatever a head needs is read one data frame's worth in each turn of a thread**, the iterations' records
+and the worker's own assignment records alike, which hold their jobs' payloads.
 
 **An iteration of an epoch later than the assignments asked for is not listed**: numbers grow with the
 epochs, so the first one ends the list. Its record says the epoch; for one that does not, as 0.x's own,
@@ -70,10 +73,17 @@ class Run:
         self.fs = fs
         self.records: list[Mapping[str, Any]] = []  # the assignments', once `recording` has read them
 
-    def recording(self) -> bool:
-        """Whether an engine of the assignments asked for records history. Each has to have its record."""
-        self.records = [one for name in self.assignments if (one := self.store.assignment(name)) is not None]
-        if not self.records or len(self.records) < len(self.assignments):
+    def recording(self) -> Generator[bytes, None, bool]:
+        """Whether an engine of the assignments asked for records history. Each has to have its record.
+        One data frame's worth of them is read at a time, with an empty piece between two."""
+        for name in self.assignments:
+            if self.records:
+                yield b""
+            record = yield from self.store.assignment_in_turns(name, frames.MAX_DATA_BYTES)
+            if record is None:
+                raise reading.Refused(HISTORY_INCOMPLETE)
+            self.records.append(record)
+        if not self.records:
             raise reading.Refused(HISTORY_INCOMPLETE)
         if any(one["run"] != self.run for one in self.records):
             raise reading.Refused(HISTORY_INCOMPLETE)
@@ -100,9 +110,14 @@ class File:
         self.fd: int | None = None
         self.found: os.stat_result | None = None
         self.offset = 0
+        self.recording = run.recording()
 
-    def head(self) -> tuple[int, dict[str, Any]]:
-        recording = self.run.recording()
+    def head(self) -> tuple[int, dict[str, Any]] | None:
+        try:
+            next(self.recording)
+            return None
+        except StopIteration as done:
+            recording = done.value
         try:
             self.fd, self.found = self.run.open(self.name, self.own)
         except FileNotFoundError:
@@ -133,6 +148,7 @@ class File:
         raise AssertionError("a finite body does not grow")
 
     def close(self) -> None:
+        self.recording.close()  # and the record it was in the middle of
         if self.fd is not None:
             self.run.fs.close(self.fd)
 
@@ -178,7 +194,7 @@ def _encoded(value: Any) -> bytes:
 
 def _listing(run: Run) -> Pieces:
     """The state documents the run directory holds, each with its size."""
-    recording = run.recording()
+    recording = yield from run.recording()
     items = []
     for name in DOCUMENTS:
         try:
@@ -192,9 +208,9 @@ def _listing(run: Run) -> Pieces:
     yield _encoded({"items": items})
 
 
-def _latest(run: Run) -> int:
+def _latest(run: Run) -> Generator[bytes, None, int]:
     """The number of the run's latest iteration, 0 when it has none."""
-    recording = run.recording()
+    recording = yield from run.recording()
     try:
         names = confine.list_confined(run.run_root, run.run, ITERATIONS_DIR, run.fs)
     except FileNotFoundError:
@@ -272,7 +288,7 @@ def _last_epoch(run: Run) -> int:
 
 def _page(run: Run, after: int, limit: int) -> Pieces:
     """The records of the iterations after `after`, at most `limit`, and the next page's cursor."""
-    latest = _latest(run)
+    latest = yield from _latest(run)
     last = min(latest, after + limit)
     yield b'{"items":['
     for number in range(after + 1, last + 1):
@@ -305,7 +321,7 @@ def _summed(values: list[Mapping[str, Any]]) -> dict[str, Any]:
 
 def _cost(run: Run) -> Pieces:
     """Each iteration's recorded usage, null where its record holds none, and their total."""
-    latest = _latest(run)
+    latest = yield from _latest(run)
     usages = []
     yield b'{"items":['
     for number in range(1, latest + 1):

@@ -384,7 +384,7 @@ async def test_a_link_lost_before_the_head_is_said(world, node, around, monkeypa
     def hung(run):
         waiting.append(run)
         gate.wait(wait_bound())
-        return recording(run)
+        return (yield from recording(run))
 
     async with around() as api_:
         run = await brought_to(api_, state)

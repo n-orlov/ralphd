@@ -30,7 +30,7 @@ import contextlib
 import hashlib
 import os
 import re
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
@@ -41,6 +41,7 @@ from ralphd.dist.protocol.durable import (
     UnreadableRecord,
     is_temporary,
     read_record,
+    read_record_in_turns,
     replace,
     write_record,
 )
@@ -375,10 +376,19 @@ class WorkerRecords:
     def assignment(self, assignment: str) -> dict[str, Any] | None:
         return self._assignment_at(self._assignment_path(assignment))
 
+    def assignment_in_turns(self, assignment: str, limit: int) -> Generator[bytes, None, dict[str, Any] | None]:
+        """`assignment`, with at most `limit` bytes read between two empty pieces: a record holds its job's
+        payload, so it may be long."""
+        path = self._assignment_path(assignment)
+        record = yield from read_record_in_turns(path, limit, self.fs)
+        return None if record is None else self._judged(path, record)
+
     def _assignment_at(self, path: str) -> dict[str, Any] | None:
         record = read_record(path, None, self.fs)
-        if record is None:
-            return None
+        return None if record is None else self._judged(path, record)
+
+    def _judged(self, path: str, record: dict[str, Any]) -> dict[str, Any]:
+        """The record read at `path`, when it is the assignment record that belongs there."""
         try:
             record = codec.decode_object({"history": False, **record}, ASSIGNMENT_FIELDS)
         except codec.CodecError as exc:

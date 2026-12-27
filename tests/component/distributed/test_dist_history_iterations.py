@@ -28,7 +28,7 @@ from ralphd.dist.worker import history
 from ralphd.testing.distfake.clock import FakeClock
 from ralphd.testing.distfake.history import History, Shape
 from tests.component.distributed.test_dist_api_gate import revoke, token
-from tests.component.distributed.test_dist_history_reads import Reading, reading, world  # noqa: F401
+from tests.component.distributed.test_dist_history_reads import Reading, Turns, reading, world  # noqa: F401
 from tests.component.distributed.test_dist_worker_start import node  # noqa: F401 - a fixture
 
 pytestmark = pytest.mark.component
@@ -156,18 +156,6 @@ async def test_a_page_that_names_none_is_refused_before_any_call(world, node, qu
 ])
 @pytest.mark.parametrize("path", ["iterations", "cost"])
 async def test_a_turn_reads_one_data_frame_s_worth_at_most(world, node, monkeypatch, path: str, size: int) -> None:
-    turns: list[list[int]] = []  # of each turn, what each of its reads asked for and got
-    head, pread = history.Made.head, os.pread
-
-    def turn(body):
-        turns.append([])
-        return head(body)
-
-    def traced(fd, asked, offset):
-        got = pread(fd, asked, offset)
-        turns[-1].append((asked, len(got)))
-        return got
-
     async with reading(world, node) as api_:
         run_dir = written(node, 3)
         for number in (1, 2, 3):
@@ -175,15 +163,13 @@ async def test_a_turn_reads_one_data_frame_s_worth_at_most(world, node, monkeypa
             padded["note"] = "x" * (size - len(json.dumps(padded)))
             meta_of(run_dir, number).write_text(json.dumps(padded))
             assert meta_of(run_dir, number).stat().st_size == size
-        monkeypatch.setattr(history.Made, "head", turn)
-        monkeypatch.setattr(os, "pread", traced)
+        turns = Turns(monkeypatch)
 
         answered = await said(api_, path)
 
         assert [one["number"] for one in answered["items"]] == [1, 2, 3]
-        assert sum(got for one in turns for _, got in one) == 3 * size
-        assert max(asked for one in turns for asked, _ in one) <= frames.MAX_DATA_BYTES
-        assert max(sum(got for _, got in one) for one in turns) <= frames.MAX_DATA_BYTES
+        assigned = os.path.getsize(node.records._assignment_path("a-1"))
+        assert turns.bounded() == assigned + 3 * size
         await api_.freed()
 
 

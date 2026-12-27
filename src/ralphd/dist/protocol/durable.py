@@ -25,7 +25,7 @@ import errno
 import os
 import stat
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Generator, Mapping
 from typing import Any
 
 from ralphd.dist.lock import RunLock, try_lock
@@ -232,12 +232,44 @@ def read_record(
     name = os.fspath(path)
     try:
         data = fs.read(name)
-    except FileNotFoundError as exc:
-        if os.path.islink(name):  # something is there, pointing nowhere
-            raise UnreadableRecord(name, "io_error", str(exc)) from None
-        return None
     except OSError as exc:
+        _raise_unless_absent(name, exc)
+        return None
+    return _record_of(name, data, fields)
+
+
+def read_record_in_turns(
+    path: str | os.PathLike[str], limit: int, fs: Filesystem = REAL
+) -> Generator[bytes, None, dict[str, Any] | None]:
+    """`read_record` for a reader that may not read a whole record at once: at most `limit` bytes of it
+    are read between two yields, each of an empty piece. The file is opened once, so what replaces it
+    meanwhile does not mix in."""
+    name = os.fspath(path)
+    data = bytearray()
+    try:
+        fd, _ = fs.open_read(name)
+        try:
+            while piece := fs.read_range(fd, len(data), len(data) + limit):
+                data += piece
+                if len(piece) < limit:
+                    break
+                yield b""
+        finally:
+            fs.close(fd)
+    except OSError as exc:
+        _raise_unless_absent(name, exc)
+        return None
+    return _record_of(name, bytes(data), None)
+
+
+def _raise_unless_absent(name: str, exc: OSError) -> None:
+    """`UnreadableRecord` for a read that failed, unless `exc` says that nothing is at `name`."""
+    # a link there that points nowhere is something
+    if not isinstance(exc, FileNotFoundError) or os.path.islink(name):
         raise UnreadableRecord(name, "io_error", str(exc)) from None
+
+
+def _record_of(name: str, data: bytes, fields: Mapping[str, codec.Field] | None) -> dict[str, Any]:
     try:
         record = codec.decode_canonical(data)
         if not isinstance(record, dict):

@@ -71,7 +71,8 @@ class RecordingFilesystem(Filesystem):
 
     def close(self, fd: int) -> None:
         super().close(fd)
-        self.ops.append(Op("close", self._open.pop(fd)))
+        if (path := self._open.pop(fd, None)) is not None:  # one open for reading is no write's
+            self.ops.append(Op("close", path))
 
     def rename(self, source: str, target: str) -> None:
         super().rename(source, target)

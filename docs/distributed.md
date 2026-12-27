@@ -2212,9 +2212,12 @@ may take is judged by the deadlines of the [link](#links) alone. Three things fo
 The worker reads the files of its calls (`ralphd.dist.worker.reading`) in one pool of `read_threads`
 threads (4) with stacks of 256 KiB, never on its event loop, one data frame's worth at a time, however
 many calls there are. A head that needs more reading than that takes a thread once for each frame's worth
-and gives it back in between, and all of its turns are one step under one deadline. A call reads the next frame only when it has credit and no data frame of it waits
-to be sent, so it has at most one read waiting or running; while it waits for its turn on the link, for
-credit or for its file to grow it holds no thread. A `cancel` and a lost link remove a read that waits.
+and gives it back in between, and all of its turns are one step under one deadline. That holds for the
+worker's own assignment records too, which every call reads first and which hold their jobs' payloads; only
+the names in a directory are listed in one turn. A call reads the next frame only when it has credit and no
+data frame of it waits to be sent, so it has at most one read waiting or running; while it waits for its
+turn on the link, for credit or for its file to grow it holds no thread. A `cancel` and a lost link remove a
+read that waits.
 **A read that hangs keeps its thread until it returns, cancelled or not**
 ([`hung_read_keeps_its_thread`]), so new calls cannot pile up more threads.
 

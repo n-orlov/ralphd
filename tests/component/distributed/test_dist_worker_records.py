@@ -360,6 +360,7 @@ READS = {
     "binding": (),
     "attempt": (),
     "assignment": ("a-1",),
+    "assignment_in_turns": ("a-1", 8),
     "assignments": (),
     "command": ("c-1",),
     "commands": (),
@@ -413,7 +414,9 @@ async def test_no_write_runs_while_a_scan_is_open(tmp_path, write: str) -> None:
 @pytest.mark.parametrize("read", READS)
 async def test_a_read_writes_nothing(tmp_path, read: str) -> None:
     records, fs = await prepare(tmp_path)
-    getattr(records, read)(*READS[read])
+    found = getattr(records, read)(*READS[read])
+    if inspect.isgenerator(found):
+        assert list(found)  # to its end
     assert fs.ops == []
 
 

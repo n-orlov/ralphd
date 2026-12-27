@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import threading
 from typing import Any
 
@@ -23,6 +24,7 @@ from ralphd.dist.controller import api
 from ralphd.dist.controller.ledger import Decision, Write
 from ralphd.dist.protocol.durable import Filesystem, write_record
 from ralphd.dist.worker import history
+from ralphd.dist.worker.reading import Pool
 from ralphd.engine.state import DOC_IN_RUN, RUN_DOCUMENTS
 from ralphd.testing.distfake import manifests
 from ralphd.testing.distfake.clock import FakeClock
@@ -145,6 +147,56 @@ class Hung:
 
     def release(self) -> None:
         self._open.set()
+
+
+class Turns:
+    """What each turn of a thread for the worker's calls reads, whatever method it reads with: of each
+    read, the most it asked for and what it got."""
+
+    def __init__(self, monkeypatch) -> None:
+        self.taken: list[list[tuple[int, int]]] = []
+        self._here = threading.local()
+        submit, pread, whole = Pool.submit, os.pread, Filesystem.read
+
+        def submitted(pool, work, loop, done):
+            def turn():
+                with self.turn():
+                    return work()
+
+            return submit(pool, turn, loop, done)
+
+        def traced(fd, asked, offset):
+            got = pread(fd, asked, offset)
+            self._add(asked, len(got))
+            return got
+
+        def traced_whole(fs, path):
+            got = whole(fs, path)
+            self._add(len(got), len(got))
+            return got
+
+        monkeypatch.setattr(Pool, "submit", submitted)
+        monkeypatch.setattr(os, "pread", traced)
+        monkeypatch.setattr(Filesystem, "read", traced_whole)
+
+    def _add(self, asked: int, got: int) -> None:
+        if (reads := getattr(self._here, "reads", None)) is not None:  # the event loop's are no turn's
+            reads.append((asked, got))
+
+    @contextlib.contextmanager
+    def turn(self):
+        self._here.reads = []
+        self.taken.append(self._here.reads)
+        try:
+            yield
+        finally:
+            self._here.reads = None
+
+    def bounded(self) -> int:
+        """All that the turns read, none of them more than one data frame's worth."""
+        assert max(asked for turn in self.taken for asked, _ in turn) <= frames.MAX_DATA_BYTES
+        assert max(sum(got for _, got in turn) for turn in self.taken) <= frames.MAX_DATA_BYTES
+        return sum(got for turn in self.taken for _, got in turn)
 
 
 def settle(world) -> None:

@@ -3,6 +3,7 @@ directory it and the confinement's tests are made of."""
 
 from __future__ import annotations
 
+from collections.abc import Generator
 from pathlib import Path
 
 import pytest
@@ -22,7 +23,8 @@ class Records:
     def __init__(self, *, records_history: bool = True) -> None:
         self.records_history = records_history
 
-    def assignment(self, assignment: str) -> dict | None:
+    def assignment_in_turns(self, assignment: str, limit: int) -> Generator[bytes, None, dict | None]:
+        yield from ()  # read in its first turn
         return {"run": "run-1", "history": self.records_history} if assignment == "a-1" else None
 
 
