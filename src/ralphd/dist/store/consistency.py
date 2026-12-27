@@ -405,7 +405,9 @@ def _check(conn: sqlite3.Connection) -> list[Finding]:
     generations = {**_GENERATIONS, **schema2.GENERATIONS} if version == 2 else _GENERATIONS
     _check_generations(data, top, out, generations)
     if version == 2:
-        _check_generations(data, top, out, schema2.MARKS)
+        for table, columns in schema2.MARKS.items():
+            for column in columns:
+                _check_generations(data, top, out, {table: column})
     nodes = {r["name"]: r for r in data["nodes"]}
     _check_registrations(data, nodes, out)
     jobs = {r["job_id"]: r for r in data["jobs"]}

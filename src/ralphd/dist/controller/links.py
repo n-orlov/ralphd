@@ -86,14 +86,15 @@ async def welcome(controller: Controller, admission: Admission, link: int, conne
 async def admit(
     controller: Controller, ledger: Ledger, admission: Admission, link: int, connection: Any
 ) -> asyncio.Queue[str] | None:
-    """Welcome an admitted hello, then queue the ack of each evidence entry its manifest carried, the
-    launch resends it calls for, the command or lookup of
-    each unanswered binding of its installation and whatever queued work the node can take. The link's
-    queue to send from, None when the link is no longer the node's."""
+    """Welcome an admitted hello, whose sending ends the refusal of an earlier manifest over the limit,
+    then queue the ack of each evidence entry its manifest carried, the launch resends it calls for, the
+    command or lookup of each unanswered binding of its installation and whatever queued work the node
+    can take. The link's queue to send from, None when the link is no longer the node's."""
     manifest = admission.manifest
     # chosen with the welcome, and checked again as each is queued after it
     resends = ledger.read(lambda view: assignments.resends_for(view, manifest))
     await welcome(controller, admission, link, connection)
+    manifest_transition.welcomed(ledger, admission)
     current = controller.links.get(manifest["name"])
     if current is None or current.link != link:
         return None

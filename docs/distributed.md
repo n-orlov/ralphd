@@ -543,8 +543,8 @@ its principal, action, target, argument digest, state and recorded outcome) and 
 rows, which triggers keep from being updated, deleted or replaced). It gives `command_bindings` the
 columns `principal`, `principal_name` and `legacy`: only the migration sets `legacy`, on every row it
 finds, and a row has a principal exactly when it is not legacy. It gives `nodes` the columns
-`revoked_generation`, `manifest_bytes`, `manifest_limit` and `manifest_refused`
-([the manifest's limit](#the-manifests-limit)). It indexes `node_disconnects` by node
+`revoked_generation`, `manifest_bytes`, `manifest_limit` and `manifest_refused`, the generation of the
+refusal the node stands under ([the manifest's limit](#the-manifests-limit)). It indexes `node_disconnects` by node
 and time. An audit row holds its time, principal,
 name and role, interface, peer, action, target, request id, outcome, reason, state and, for a command, its
 kind and the digest and length of its canonical arguments; it never holds a credential or an argument's
@@ -1804,7 +1804,7 @@ A `hello` is one frame, so it is at most 1 MiB (1,048,576 bytes), the most the c
 No record is ever deleted, so an installation that works long enough reaches it. `nodes` shows the size
 of each node's last manifest and the limit and warns from half of it (`manifest_bytes`,
 `manifest_limit`, `manifest_warning`); the worker logs the same warning. The size is that of the last
-`hello` that was admitted, or the one a notice reports.
+`hello` that was admitted, or the one a notice reports, which stays until a later `hello` is welcomed.
 
 **A worker whose `hello` would not fit sends a notice in its place** [`oversize_notice_is_fixed_size`], a
 failed scan's header that would not fit too. It is a `hello` of `version`, `attempt`, `name`, `identity`,
@@ -1818,6 +1818,8 @@ catalogue id and the generation alone, which can still commit the stop. Else it 
 `manifest_too_large`: no run is settled, held or moved, no evidence is acknowledged and the node is not
 eligible. The refusal is counted, and the catalogue keeps it: `nodes` shows the node `refused`
 `manifest_too_large`, with both numbers, after a controller restart too, until the node is welcomed. A
+later `hello` that is admitted does not end it before its `welcome` is sent: when the link is lost before
+that, or a newer notice comes first, the node stays refused. A
 run whose queued job names the node, or whose latest assignment is on it without a verdict, says so in
 the `runs` and `jobs` listings: `waiting_on`, with the `node` and `refused`.
 

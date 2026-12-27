@@ -72,7 +72,8 @@ _BINDING_COLUMNS = "command_id, run_id, epoch, assignment_id, kind, arguments, b
 STATEMENTS: tuple[str, ...] = (
     "ALTER TABLE catalogue_meta ADD COLUMN first_admin_generation INTEGER",
     "ALTER TABLE nodes ADD COLUMN revoked_generation INTEGER",
-    # of the node's last manifest (C.3): its size and the limit, and whether it was refused as too large
+    # of the node's last manifest (C.3): its size and the limit, and the generation that refused it as
+    # too large
     "ALTER TABLE nodes ADD COLUMN manifest_bytes INTEGER",
     "ALTER TABLE nodes ADD COLUMN manifest_limit INTEGER",
     "ALTER TABLE nodes ADD COLUMN manifest_refused INTEGER",
@@ -219,4 +220,7 @@ GENERATIONS: Mapping[str, str] = {
     "request_bindings": "bound_generation",
 }
 # the generations a row may have beside its own
-MARKS: Mapping[str, str] = {"catalogue_meta": "first_admin_generation", "nodes": "revoked_generation"}
+MARKS: Mapping[str, tuple[str, ...]] = {
+    "catalogue_meta": ("first_admin_generation",),
+    "nodes": ("revoked_generation", "manifest_refused"),
+}

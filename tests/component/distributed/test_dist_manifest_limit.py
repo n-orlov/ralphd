@@ -23,8 +23,7 @@ from ralphd.testing.distfake import needs
 needs.require_websockets()
 
 from ralphd.dist.controller import links, reads
-from ralphd.dist.controller.controller import Controller
-from ralphd.dist.controller.ledger import Decision, Ledger, Write
+from ralphd.dist.controller.ledger import Decision, Write
 from ralphd.dist.protocol import codec, frames, manifest, transport
 from ralphd.dist.protocol.causes import STOP_CAUSES
 from ralphd.dist.store import catalogue as store
@@ -403,34 +402,125 @@ async def test_the_first_hello_that_fits_carries_what_the_notices_left_out(world
 # --- the refusal the catalogue keeps ----------------------------------------------------------------------
 
 
-def test_the_refusal_stays_until_the_node_is_welcomed_after_a_restart_too(tmp_path) -> None:
-    refused = {
-        "manifest_bytes": 2 * LIMIT, "manifest_limit": LIMIT, "manifest_warning": True,
-        "refused": "manifest_too_large",
+REFUSED = {
+    "manifest_bytes": 2 * LIMIT, "manifest_limit": LIMIT, "manifest_warning": True, "refused": "manifest_too_large",
+}
+
+
+def admitted(message: str) -> dict:
+    """What `nodes` shows once `message` is the node's last manifest."""
+    return {
+        "manifest_bytes": len(message.encode()), "manifest_limit": LIMIT, "manifest_warning": False, "refused": None,
     }
+
+
+@contextlib.contextmanager
+def restarted(path: Path):
+    """Another controller on the catalogue of a `World` that is closed."""
+    assert consistency.classify_with_consistency(path).ok  # a start accepts it
+    one = World(path)
+    try:
+        yield one
+    finally:
+        one.conn.close()
+
+
+class Sending(Connection):
+    """A connection on which `during` happens while a frame is being sent."""
+
+    def __init__(self, during=lambda: None) -> None:
+        super().__init__()
+        self.during = during
+
+    async def send(self, message: str, text: bool | None = None) -> None:
+        self.during()
+
+
+async def welcomed(world, message: str, during=lambda: None) -> None:
+    """`message` admitted and its welcome sent, `during` happening before the sending is over."""
+    connection = Sending(during)
+    admission, link = links.accept_hello(world.controller, world.ledger, message, connection)
+    assert admission.outcome == "admitted"
+    await links.admit(world.controller, world.ledger, admission, link, connection)
+
+
+async def test_the_refusal_stays_until_the_node_is_welcomed_after_a_restart_too(tmp_path) -> None:
     with a_world(tmp_path) as world:
         assert world.send(notice(size=2 * LIMIT)).reason == "manifest_too_large"
-        assert shown(world) == refused
-    path = tmp_path / "catalogue.db"
-    assert consistency.classify_with_consistency(path).ok  # a start accepts it
-    conn = store.open_connection(path)
-    with contextlib.closing(conn):
-        ledger = Ledger(conn, die=pytest.fail)
-        controller = Controller(clock=FakeClock(), node_auth="none")
-        restarted = World.__new__(World)
-        restarted.ledger, restarted.controller = ledger, controller
-        assert shown(restarted) == refused
-        restarted.send(hello(attempt=2, scan="failed"))  # withdrawn: not welcomed
-        assert shown(restarted) == refused
+        assert shown(world) == REFUSED
+    with restarted(world.path) as world:
+        assert shown(world) == REFUSED
+        world.send(hello(attempt=2, scan="failed"))  # withdrawn: not welcomed
+        assert shown(world) == REFUSED
+        assert world.send(hello(attempt=3)).outcome == "admitted"  # and its controller ends here
+        assert shown(world) == REFUSED
+    with restarted(world.path) as world:
+        assert shown(world) == REFUSED
+        fitting = hello(attempt=4)
+        await welcomed(world, fitting, lambda: shown(world) == REFUSED or pytest.fail("ended before it was sent"))
+        assert shown(world) == admitted(fitting)
+    with restarted(world.path) as world:
+        assert shown(world) == admitted(fitting)
+
+
+async def test_a_link_lost_before_its_welcome_leaves_the_refusal(tmp_path, monkeypatch) -> None:
+    send_text = transport.send_text
+    lost: list[str] = []
+
+    async def losing(connection, message: str) -> None:
+        if codec.decode(message)["type"] == "welcome" and not lost:
+            lost.append(message)
+            transport.abort(connection)
+            await connection.wait_closed()
+        await send_text(connection, message)
+
+    monkeypatch.setattr(transport, "send_text", losing)
+    with a_world(tmp_path) as world:
+        assert await over_the_listener(world, notice(size=2 * LIMIT)) == "manifest_too_large"
+        answer = await over_the_listener(world, hello(attempt=2))
+        assert lost and not isinstance(answer, frames.Frame)
+        assert world.controller.links == {}
+        assert shown(world) == REFUSED
+    with restarted(world.path) as world:
+        assert shown(world) == REFUSED
         fitting = hello(attempt=3)
-        assert restarted.send(fitting).outcome == "admitted"
-        assert shown(restarted) == {
-            "manifest_bytes": len(fitting.encode()), "manifest_limit": LIMIT, "manifest_warning": False,
-            "refused": None,
-        }
+        answer = await over_the_listener(world, fitting)
+        assert isinstance(answer, frames.Frame) and answer.type == "welcome"
+        assert shown(world) == admitted(fitting)
 
 
-def test_a_run_that_waits_for_a_refused_node_says_so(world) -> None:
+async def test_a_notice_that_comes_while_an_older_hello_is_welcomed_stands(world) -> None:
+    world.send(notice(attempt=1))
+
+    await welcomed(world, hello(attempt=2), lambda: world.send(notice(attempt=3, size=2 * LIMIT)))
+
+    assert shown(world) == REFUSED
+
+
+@pytest.mark.parametrize("newer_first", [False, True], ids=["in-order", "the-newer-first"])
+async def test_two_welcomes_leave_the_size_of_the_newer_hello(world, newer_first: bool) -> None:
+    older, newer = hello(attempt=2), hello(attempt=10)
+    assert len(older) != len(newer)
+    world.send(notice(attempt=1))
+    connection = Sending()
+    found = [links.accept_hello(world.controller, world.ledger, one, connection) for one in (older, newer)]
+    assert shown(world)["refused"] == "manifest_too_large"
+
+    for admission, link in reversed(found) if newer_first else found:
+        await links.admit(world.controller, world.ledger, admission, link, connection)
+
+    assert shown(world) == admitted(newer)
+
+
+def test_a_refusal_above_the_catalogue_s_generation_is_no_catalogue_of_ours(tmp_path) -> None:
+    with a_world(tmp_path) as world:
+        world.send(notice())
+        world.write("UPDATE nodes SET manifest_refused = 1000 WHERE name = 'node-a'")
+    found = consistency.classify_with_consistency(world.path)
+    assert not found.ok and "manifest_refused 1000 is above" in str(found)
+
+
+async def test_a_run_that_waits_for_a_refused_node_says_so(world) -> None:
     world.write("INSERT INTO jobs VALUES ('job-q', x'7b7d', ?, 'node-a', 'run-q', 6)", (manifests.SHA,))
     world.write("INSERT INTO queue (job_id, node) VALUES ('job-q', 'node-a')")
     assert world.send(hello(attempt=1)).outcome == "admitted"
@@ -447,7 +537,7 @@ def test_a_run_that_waits_for_a_refused_node_says_so(world) -> None:
     assert waiting("jobs", "job_id") == dict.fromkeys(["job-1", "job-2", "job-3", "job-q"], said)
     assert world.ledger.read(lambda view: reads.run(view, "run-q"))["waiting_on"] == said
 
-    assert world.send(hello(attempt=3)).outcome == "admitted"
+    await welcomed(world, hello(attempt=3))
     assert waiting("runs", "run_id") == waiting("jobs", "job_id") == {}
 
 

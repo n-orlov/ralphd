@@ -25,7 +25,8 @@
 
 A notice sent in place of a `hello` over the limit (``manifest_too_large``) is judged by step 1
 whole and by step 2's catalogue id and generation, has no digest, and ends the link as at step 3,
-refused ``manifest_too_large``; `nodes` keeps its two numbers until the node is welcomed.
+refused ``manifest_too_large``; `nodes` keeps its two numbers until a later hello's welcome is sent
+(`welcomed`), which its admission alone does not say.
 
 Steps 6-11, the entries against the catalogue, are ``ralphd.dist.controller.manifest_entries``. An
 admitted hello's holds and ordinary entries commit in this one transition, and its welcome
@@ -82,6 +83,9 @@ class Admission:
     manifest: Mapping[str, Any] | None = None
     # of an admitted one: the welcome's catalogue, generation and positions
     welcome: Mapping[str, Any] | None = None
+    # an admitted hello's size, when the node still stands refused ``manifest_too_large``: `welcomed`
+    # writes it. None when the admission did
+    unshown: int | None = None
 
     @property
     def supersedes(self) -> bool:
@@ -117,12 +121,16 @@ def apply_hello(ledger: Ledger, message: str | bytes, proven: Proven = KEYLESS) 
     size = len(message.encode("utf-8"))
 
     def decide(view: View) -> Decision:
-        outcome, reason, writes = _judge(view, frame.fields, manifest, proven, size)
-        welcome = None
+        outcome, reason, writes = _judge(view, frame.fields, manifest, proven)
+        welcome = unshown = None
         if outcome == "admitted":
+            if _refused_at(view, manifest["name"]) is None:
+                writes.append(_manifest_size(manifest["name"], size, transport.MAX_FRAME_BYTES))
+            else:
+                unshown = size
             # nothing this transition writes moves a committed position
             welcome = {"catalogue": view.catalogue_id, "positions": welcome_positions(view, manifest)}
-        found.append(Admission(outcome, reason, manifest, welcome))
+        found.append(Admission(outcome, reason, manifest, welcome, unshown))
         return Decision(writes)
 
     committed = ledger.transition(decide)
@@ -144,16 +152,42 @@ def _still_proven(view: View, node: str, proven: Proven) -> bool:
     return current is not None and current[0] == proven.key
 
 
-def _manifest_size(node: str, size: int, limit: int, *, refused: bool) -> Write:
-    """What `nodes` shows of the node's last manifest (C.3)."""
+def welcomed(ledger: Ledger, admission: Admission) -> None:
+    """The welcome of an admitted hello was sent: its node stands refused ``manifest_too_large`` no
+    more, unless a notice came after the hello, and its size is the one `nodes` shows (C.3)."""
+    if admission.unshown is None:
+        return
+    manifest = admission.manifest
+
+    def decide(view: View) -> Decision:
+        refused = _refused_at(view, manifest["name"])
+        if refused is None:  # an earlier hello's welcome ended it: the newest one's size stays
+            newest = view.one("SELECT attempt FROM connection_attempts WHERE installation = ?", (manifest["identity"],))
+            superseded = newest is not None and newest[0] > manifest["attempt"]
+        else:
+            superseded = refused > admission.welcome["generation"]
+        if superseded:
+            return Decision()
+        return Decision([_manifest_size(manifest["name"], admission.unshown, transport.MAX_FRAME_BYTES)])
+
+    ledger.transition(decide)
+
+
+def _refused_at(view: View, node: str) -> int | None:
+    """The generation of the notice `node` stands refused for, None when it does not."""
+    return view.one("SELECT manifest_refused FROM nodes WHERE name = ?", (node,))[0]
+
+
+def _manifest_size(node: str, size: int, limit: int, *, refused: int | None = None) -> Write:
+    """What `nodes` shows of the node's last manifest (C.3); `refused` is a notice's generation."""
     return Write(
         "UPDATE nodes SET manifest_bytes = ?, manifest_limit = ?, manifest_refused = ? WHERE name = ?",
-        (size, limit, 1 if refused else None, node),
+        (size, limit, refused, node),
     )
 
 
 def _judge(
-    view: View, hello: Mapping[str, Any], manifest: Mapping[str, Any], proven: Proven, size: int
+    view: View, hello: Mapping[str, Any], manifest: Mapping[str, Any], proven: Proven
 ) -> tuple[str, str, list[Write]]:
     # 1. admission
     row = view.one("SELECT installation FROM nodes WHERE name = ?", (manifest["name"],))
@@ -192,7 +226,9 @@ def _judge(
     withdrawn = "launcher_mismatch" if manifest["scan"] == "launcher_mismatch" else "failed_scan"
     if notice:
         withdrawn = MANIFEST_TOO_LARGE
-        writes.append(_manifest_size(manifest["name"], manifest["size"], manifest["limit"], refused=True))
+        writes.append(
+            _manifest_size(manifest["name"], manifest["size"], manifest["limit"], refused=view.next_generation)
+        )
     if failed and not seam.enabled("header_before_withdrawal"):
         return "withdrawn", withdrawn, writes
     stops = header_stop_causes(view, manifest)  # 2
@@ -208,7 +244,6 @@ def _judge(
     holds: list[HoldCause] = []
     if seam.enabled("manifest_self_consistent"):
         holds = self_conflicts(manifest, installation)  # 5
-    writes.append(_manifest_size(manifest["name"], size, transport.MAX_FRAME_BYTES, refused=False))
     return "admitted", "", writes + judge_entries(view, manifest, holds)  # 6-11
 
 

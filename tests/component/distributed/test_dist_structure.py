@@ -627,7 +627,8 @@ CALLS: dict[str, str] = {
     " !first_tuple_final",
     "controller.events.contradiction": "protocol.equality.same_event !seq_gap_is_contradiction !nothing_above_final",
     # -- the controller: the welcome, dispatch and sends --
-    "controller.links.admit": "welcome controller.assignments.resends_for controller.assignments.hand_out"
+    "controller.links.admit": "welcome controller.manifest_transition.welcomed controller.assignments.resends_for"
+    " controller.assignments.hand_out"
     " controller.commands.hand_out controller.assignments.dispatch controller.ledger.Ledger.read*2",
     "controller.assignments.dispatch": "_assign hand_out controller.ledger.Ledger.transition",
     "controller.assignments._assign": "!stop_admission !hold_admission !owner_check",
@@ -1059,6 +1060,7 @@ HANDED: dict[str, str] = {
     "controller.enrolment.enrol.decide": "controller.enrolment.enrol",
     "controller.first_admin._commit.record": "controller.first_admin._commit",
     "controller.manifest_transition.apply_hello.decide": "controller.manifest_transition.apply_hello",
+    "controller.manifest_transition.welcomed.decide": "controller.manifest_transition.welcomed",
     "controller.refusals.Refusals._commit.decide": "controller.refusals.Refusals._commit",
     "controller.start.recover_backups.record": "controller.start.recover_backups",
     "controller.writes.commit.decide": "controller.writes.commit",
@@ -1072,7 +1074,8 @@ CALLERS: dict[str, str] = {
     "controller.manifest_entries._Entries.apply": "_Entries.judge_records judge_entries",
     "controller.manifest_entries._Entries.judge_records": "judge_entries",
     "controller.stop_holds.stop_writes": "controller.classification.classify controller.manifest_transition._judge",
-    "controller.manifest_transition._manifest_size": "controller.manifest_transition._judge",
+    "controller.manifest_transition._manifest_size": "controller.manifest_transition._judge apply_hello.decide"
+    " welcomed.decide",
     "controller.stop_holds.hold_writes": "controller.classification.classify"
     " controller.manifest_entries.judge_entries",
     "controller.completion.advertise_writes": "controller.manifest_entries._Entries.apply",

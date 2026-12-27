@@ -30,6 +30,7 @@ TRANSITIONS: dict[str, str] = {
     "controller.admin_server.Admin._copy": OUTCOME,
     "controller.classification.receive": FRAME,
     "controller.manifest_transition.apply_hello": FRAME,
+    "controller.manifest_transition.welcomed": FRAME,
     "controller.enrolment.enrol": FRAME,  # its principal is the node's own
     "controller.delivery.record_disconnect": FRAME,
     "controller.assignments.dispatch": FRAME,
