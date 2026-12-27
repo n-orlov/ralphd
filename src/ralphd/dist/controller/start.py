@@ -351,6 +351,7 @@ def _start(catalogue: str, config: dict[str, Any], serve: Serve, seams: dict[str
                 link_max_calls=config["link_max_calls"],
                 link_credit_frames=config["link_credit_frames"],
                 max_clients=config["max_clients"],
+                call_limit=config["call_limit"],
             )
             ledger = Ledger(conn)
             recover_backups(controller, ledger)

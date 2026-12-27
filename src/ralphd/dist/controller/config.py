@@ -20,7 +20,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from ralphd.dist.protocol import codec
+from ralphd.dist.protocol import codec, seam
 from ralphd.dist.protocol.loopback import is_loopback
 
 # the keys every configuration holds
@@ -212,6 +212,10 @@ def load_config(path: str) -> dict[str, Any]:
         raise BadConfig("admin_socket is an absolute path")
     if config["heartbeat_deadline"] <= config["heartbeat_interval"]:
         raise BadConfig("heartbeat_deadline is longer than heartbeat_interval")
+    if config[CALL_LIMIT] < config["heartbeat_deadline"] and seam.enabled("call_limit_covers_heartbeat"):
+        raise BadConfig(
+            f"{CALL_LIMIT} {config[CALL_LIMIT]} is shorter than heartbeat_deadline {config['heartbeat_deadline']}"
+        )
     if config["link_credit_frames"] < 2 * config["link_max_calls"]:
         raise BadConfig("link_credit_frames is at least twice link_max_calls")
     return config

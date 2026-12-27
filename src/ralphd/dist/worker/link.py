@@ -39,6 +39,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, Protocol
 
 from ralphd.dist.protocol import calls, codec, frames, seam, transport
+from ralphd.dist.worker import serving
 from ralphd.dist.protocol.clock import Clock
 from ralphd.dist.protocol.durable import UnreadableRecord
 from ralphd.dist.worker.keys import NodeKey
@@ -57,8 +58,8 @@ Opener = Callable[[frames.Frame], calls.Take]
 
 
 def _unserved(opening: frames.Frame) -> calls.Take:
-    """No operation is served yet: a call's frames are taken and nothing is answered."""
-    return lambda frame: None
+    """No operation is served yet: a call takes its grants and its cancel, and nothing sends its answer."""
+    return serving.ServedCall(opening["call"]).take
 
 
 class OtherCatalogue(Exception):

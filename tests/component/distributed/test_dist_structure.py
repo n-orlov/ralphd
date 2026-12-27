@@ -536,7 +536,7 @@ def package_sources() -> dict[str, str]:
 # table itself, `_name[1]` the second column of one whose values are tuples
 CALLS: dict[str, str] = {
     # -- the controller: a worker's connection, its hello --
-    "controller.start.main": "&serve_forever _start _recover",
+    "controller.start.main": "&serve_forever _start _recover controller.config.load_config",
     "controller.start._start": "check_actions check_worker_listener check_directories open_catalogue .serve"
     " controller.first_admin.start_step controller.refusals.Refusals.write_counts",
     "controller.start._recover": "check_directories open_for_recovery controller.first_admin.recover",
@@ -554,8 +554,6 @@ CALLS: dict[str, str] = {
     " protocol.transport.listen",
     "protocol.transport.listen": "&.handler &listen.refuse_browser",
     "controller.links.serve_link": "controller.opening.Openings.accepted _serve controller.opening.Openings.lost",
-    "controller.links.accept_hello": "controller.delivery.record_disconnect controller.delivery.drop_link"
-    " controller.manifest_transition.apply_hello",
     "controller.manifest_transition.apply_hello": "&apply_hello.decide controller.ledger.Ledger.transition"
     " protocol.frames.decode_frame",
     "controller.manifest_transition.apply_hello.decide": "_judge controller.manifest_entries.welcome_positions",
@@ -890,6 +888,19 @@ CALLS: dict[str, str] = {
     "controller.credit.Account._end": "Account._release !credit_freed_when_consumed",
     "controller.credit.Account._lend": "Account._grant_one !credit_reserved_per_call",
     "worker.link.SocketLink._read": "SocketLink._serve_call !service_passes_the_backlog",
+    # -- the run service's calls: their deadlines, disposal and one ending (E.1, E.2) --
+    "controller.links.accept_hello": "controller.delivery.record_disconnect controller.delivery.drop_link"
+    " controller.manifest_transition.apply_hello &_call_overdue",
+    "controller.links._call_overdue": "controller.delivery.end_link",
+    "controller.calling.LinkCalls.open": "Call._arm",
+    "controller.calling.Call._arm": "&Call._due protocol.clock.SystemClock.call_later",
+    "controller.calling.Call._due": "Call._dispose !cancel_is_bounded !unsent_open_is_bounded",
+    "controller.calling.Call.leave": "Call._dispose",
+    "controller.calling.Call._dispose": "!abandoned_call_is_disposed",
+    "controller.config.load_config": "!call_limit_covers_heartbeat",
+    "worker.serving.ServedCall.take": "ServedCall.cancel",
+    "worker.serving.ServedCall.cancel": "ServedCall._decide",
+    "worker.serving.ServedCall._decide": "!call_ends_once",
     "controller.opening.Openings.accepted": "count",
     "controller.opening.count": "controller.refusals.Refusals.tally",
     "controller.opening.hear": "_stages count",
@@ -922,7 +933,7 @@ ENTRIES: dict[str, str] = {
     # the controller process
     "controller.start.main":
         "abort_bars_launch abort_needs_live_link audit_with_write authority_at_commit authorized_is_performed causes_before_apply "
-        "codec_before_compare command_refused_offline credit_bounds_sender credit_conserved credit_freed_when_consumed credit_reserved_per_call "
+        "call_limit_covers_heartbeat codec_before_compare command_refused_offline credit_bounds_sender credit_conserved credit_freed_when_consumed credit_reserved_per_call "
         "dead_key_stays_dead enrol_atomic key_change_closes_tokens key_change_ends_link "
         "command_state_at_send dispose_refused_frames drop_superseded_hello end_link_on_dead_frame "
         "entry_agrees_with_launcher epoch_check every_entry_cause failed_scan_counts_attempt final_not_below_buffered "
@@ -1004,6 +1015,10 @@ ENTRIES: dict[str, str] = {
     # the retransmission timer
     "controller.delivery._interval":
         "end_link_on_dead_frame",
+    # the run service's calls, which no route makes yet: a call, its client leaving, and a controller's frame
+    "controller.calling.LinkCalls.open": "abandoned_call_is_disposed cancel_is_bounded unsent_open_is_bounded",
+    "controller.calling.Call.leave": "abandoned_call_is_disposed",
+    "worker.serving.ServedCall.take": "call_ends_once",
     # the worker process
     "worker.start.main":
         "abort_reissued_at_start abort_request_retried ack_range_check ack_refusal_reported answer_from_evidence "

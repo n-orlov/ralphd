@@ -17,6 +17,7 @@ from ralphd.dist.controller.ledger import Decision
 from ralphd.dist.protocol import frames, transport
 from ralphd.dist.worker import link as worker_link
 from ralphd.testing.distfake import opening
+from ralphd.testing.distfake.clock import FakeClock
 from tests.component.distributed.test_dist_worker_start import controller, node  # noqa: F401 - fixtures
 from tests.event_wait import wait_bound, wait_for_event_async
 
@@ -294,3 +295,31 @@ async def test_a_text_frame_of_the_link_that_does_not_decode_ends_it(
         await (ends.up if end == "controller" else ends.down)(bad)
 
         await ends.ended()
+
+
+# --- a missed ending or cancel ends the link ----------------------------------------------------------
+
+
+@pytest.mark.parametrize("missed", ["ending_overdue", "cancel_unanswered"])
+async def test_a_missed_ending_or_cancel_ends_the_link_naming_the_reason(
+    node, controller, monkeypatch, capsys, missed: str
+) -> None:
+    async with linked(node, controller, monkeypatch) as ends:
+        service, clock = ends.link.service, FakeClock()
+        service.clock = clock
+        call = service.open("status", {})
+        await ends.down(call.hand())
+        if missed == "ending_overdue":
+            await ends.up(ends.text("head", call=1, length=0, about={}))
+            await wait_for_event_async(lambda: call.head, what="the head")
+        else:
+            call.leave()
+            await ends.down(call.hand())
+        number = ends.link.link
+        capsys.readouterr()
+
+        clock.advance(service.limit)
+
+        await ends.ended()
+        assert f"controller: link {number} of node-a ended: {missed}\n" in capsys.readouterr().err
+        assert call.outcome == ("link_lost" if missed == "ending_overdue" else "left")

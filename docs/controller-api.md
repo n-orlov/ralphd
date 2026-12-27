@@ -338,6 +338,7 @@ with the reasons of its verb; the table lists those the API's routes add or shar
 | 413 | `body_too_large` | a body over `max_body_bytes`; the connection is closed after it |
 | 415 | `content_type_not_json` | a write whose content type is not `application/json` |
 | 503 | `busy` | [the run service's limits](distributed.md#the-run-services-credit): every call of the node's link is taken, or the controller has its limit of clients |
+| 503 | `worker_silent` | the node's worker did not take up a call of the run service within [the call limit](distributed.md#the-run-services-calls) |
 
 A refused read, and a failure to authenticate, is recorded in the audit log at a bounded rate
 ([counted refusals](distributed.md#counted-refusals)); an authenticated principal's refused write has its

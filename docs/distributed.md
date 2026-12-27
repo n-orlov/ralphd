@@ -473,13 +473,14 @@ under it, and nothing that the stop bars becomes possible through them.
 | 413 | `body_too_large` |
 | 415 | `content_type_not_json` |
 | 500 | `backup_failed` |
-| 503 | `stopped`, `node_absent`, `node_unreachable`, `abort_unavailable_offline`, `busy` |
+| 503 | `stopped`, `node_absent`, `node_unreachable`, `abort_unavailable_offline`, `busy`, `worker_silent` |
 
 `token_not_found` and `token_name_taken` are refusals of the writes of [API
 tokens](controller-api.md#api-tokens), and `node_not_found` of a [revocation](#revocation), which no verb
 of this socket makes. `browser_request_refused`, `body_too_large` and `content_type_not_json` are refusals
 of [the API's judgement](controller-api.md#refusals), which no line of this socket meets. `busy` is the
-refusal of [the run service's limits](#the-run-services-credit).
+refusal of [the run service's limits](#the-run-services-credit), and `worker_silent` of
+[a call no worker took up](#the-run-services-calls).
 
 ### Counted refusals
 
@@ -606,7 +607,7 @@ otherwise, and a key left out takes its default.
 | `token_default_days`, `token_max_days` | the days an API token created without a life has, and the longest one it may be given, at most 36500 | 90 (`token_max_days` when that is less), 365 |
 | `max_unwelcomed_connections` | worker connections without a `welcome` | 64 |
 | `request_timeout` | seconds a `command` or `abort` waits for its answer | 30 |
-| `call_limit` | seconds a call of the run service may take to be answered | the longer of 10 and `heartbeat_deadline` |
+| `call_limit` | seconds of each [deadline of a run service call](#the-run-services-calls), at least `heartbeat_deadline` | the longer of 10 and `heartbeat_deadline` |
 | `link_max_calls`, `link_credit_frames` | the [run service's calls, and its pool of data frames](#the-run-services-credit), on one link; the pool at least twice the calls | 32, 64 |
 | `max_clients` | the run service's clients on one controller | 256 |
 | `download_stall_timeout`, `viewer_stall_timeout` | seconds a download's or a stream's client may take nothing | 30, 5 |
@@ -622,8 +623,9 @@ refused, the message naming the key:
   since a proxy would make a loopback listener public;
 - a listener off loopback without its certificate and key, unless its proxy option is set.
 
-A `token_default_days` over `token_max_days`, a `token_max_days` over 36500, and a `link_credit_frames`
-under twice `link_max_calls`, are refused the same way.
+A `token_default_days` over `token_max_days`, a `token_max_days` over 36500, a `link_credit_frames`
+under twice `link_max_calls`, and a `call_limit` shorter than `heartbeat_deadline`, are refused the same
+way.
 
 #### Closed directories and bounded names
 
@@ -2134,6 +2136,44 @@ A call that is given up has its buffered data and its grants not yet sent droppe
 worker may still send, its place and the credit sent stay charged, and what comes is counted against them
 and dropped, until the call's ending or the loss of the link.
 
+### The run service's calls
+
+**The call limit** (`call_limit`, seconds) is the length of every deadline of a call. Left out, it is the
+longer of 10 and `heartbeat_deadline`; one that is set and shorter than `heartbeat_deadline` refuses the
+start, naming both keys and values ([`call_limit_covers_heartbeat`]).
+
+The controller keeps each call (`ralphd.dist.controller.calling`) under at most one deadline at a time, on
+its own clock:
+
+| Deadline | Starts | Stops | Missed |
+|---|---|---|---|
+| the `open` | the call takes its place | the `open` is handed to the socket | the client is told `503` `worker_silent`; no id was used and no frame sent, and the link is left alone ([`unsent_open_is_bounded`]) |
+| the head | the `open` is handed to the socket | the head | the client is told `worker_silent`; the call is given up |
+| silence in a body of announced length | while credit that was sent is outstanding: anew at each data frame, and when the credit sent goes from none to some, never at a top-up | the last announced byte, or no credit sent outstanding | the same |
+| the ending | the last announced byte, or the head of an empty body, is received | `end` or `error` | the link ends, `ending_overdue` ([`cancel_is_bounded`]) |
+| the cancel | the `cancel` is handed to the socket | `end` or `error` | the link ends, `cancel_unanswered` ([`cancel_is_bounded`]) |
+
+A follower's head announces no length, so it has no deadline after its head, however long it is idle. A
+`cancel` that waits for the writer has no deadline: its client was answered already, and its place stays
+taken until the cancel is answered or the link ends. A link ended for a missed ending or cancel says so in
+the controller's log, and [the disconnect history](#the-disconnect-history-of-refused-dials) records it as
+`error`.
+
+**A call that is given up is disposed of in one step** ([`abandoned_call_is_disposed`]), whether its client
+left or a head or body deadline passed. *Its `open` not yet handed over:* the open and any waiting grant
+are removed, and its place and credit are free at once, with no id, frame or timer. *Open, without an
+ending, the link live:* buffered data and marks are dropped, grants not yet sent are withdrawn and one
+`cancel` is sent; data on its way is counted against the grants sent and dropped. The place stays taken
+until the first ending or the loss of the link; either ending answers the cancel and neither changes what
+the client was told. *Its ending received:* what is left in the buffer is dropped and its charges freed,
+with no `cancel` and no deadline. The loss of the link does whatever is outstanding, once: every call
+without its ending has failed, and one with its ending keeps what it received for its client.
+
+**A call ends once, by one answer** ([`call_ends_once`]). At the worker (`ralphd.dist.worker.serving`) the
+first of `end`, `error` and the answer to a `cancel` that is decided wins. A `cancel` throws away the data
+and marks not yet sent; the ending already decided, if there is one, is the answer, and there is no
+second. The answer to a `cancel` with none decided is `error` with the reason `cancelled`.
+
 ### Dispatch and launch resends
 
 **Dispatch** (`ralphd.dist.controller.assignments`) gives a queued job its run's first assignment: at
@@ -2459,7 +2499,7 @@ A guard whose kill is none of those has a category named for what breaks:
 | key: a worker took as current a key that no controller had accepted | [`promote_only_proven`] |
 | drain: a node could not get back in, so what waits for it never ends | [`dead_candidate_replaced`] |
 | (J7) stop and holds | [`judged_in_one_step`], [`mismatch_reaches_the_stop`], [`oversize_evidence_kept`] |
-| service: a rule of the run service did not hold: a frame of it reached the ledger or waited behind the worker's handler, or a link's credit account did not balance, bound its sender or keep a frame for every call | [`service_changes_nothing`], [`service_passes_the_backlog`], [`credit_conserved`], [`credit_bounds_sender`], [`credit_reserved_per_call`], [`credit_freed_when_consumed`] |
+| service: a rule of the run service did not hold: a frame of it reached the ledger or waited behind the worker's handler, a call's deadline, disposal or single ending did not apply, or a link's credit account did not balance, bound its sender or keep a frame for every call | [`service_changes_nothing`], [`service_passes_the_backlog`], [`credit_conserved`], [`credit_bounds_sender`], [`credit_reserved_per_call`], [`credit_freed_when_consumed`], [`unsent_open_is_bounded`], [`cancel_is_bounded`], [`call_limit_covers_heartbeat`], [`abandoned_call_is_disposed`], [`call_ends_once`] |
 
 A structural test reads the package's source and holds two things of it: each required entry point
 (a worker's connection, an admin request, the launcher's and the worker's own work) comes to its

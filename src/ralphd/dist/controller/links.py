@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import sys
+from functools import partial
 from typing import Any
 
 from websockets.exceptions import ConnectionClosed, ConnectionClosedOK
@@ -28,6 +29,7 @@ from websockets.exceptions import ConnectionClosed, ConnectionClosedOK
 from ralphd.dist.controller import (
     assignments,
     audit,
+    calling,
     commands,
     credit,
     delivery,
@@ -68,11 +70,27 @@ def accept_hello(
     if admission.outcome != "admitted":
         record_disconnect(controller, ledger, node, link, "closed")
         return admission, None
-    controller.links[node] = NodeLink(
+    current = controller.links[node] = NodeLink(
         link, eligible=False, attempt=admission.manifest["attempt"], connection=connection,
         credit=credit.Account(controller.link_max_calls, controller.link_credit_frames),
     )
+    current.service = calling.LinkCalls(
+        current, clock=controller.clock, limit=controller.call_limit,
+        overdue=partial(_call_overdue, controller, ledger, node, current),
+    )
     return admission, link
+
+
+def _call_overdue(controller: Controller, ledger: Ledger, node: str, link: NodeLink, reason: str) -> None:
+    """An ending or a cancel's answer did not come in the call limit: the link ends (E.2), the reason
+    logged. The disconnect history records it as ``error``."""
+    if controller.links.get(node) is not link:
+        return
+    print(f"controller: link {link.link} of {node} ended: {reason}", file=sys.stderr, flush=True)
+    connection = link.connection
+    end_link(controller, ledger, node, link.link, "error")
+    if connection is not None:
+        transport.abort(connection)
 
 
 async def welcome(controller: Controller, admission: Admission, link: int, connection: Any) -> None:

@@ -256,6 +256,16 @@ NOMINATED_WAVE: dict[tuple[str, str], str] = {
         "service: a new call found no frame of its own with every other call full",
     ("credit_freed_when_consumed", "an_end_ahead_of_a_slow_client"):
         "service: an ending ahead of a slow client did not leave what it holds charged",
+    ("unsent_open_is_bounded", "a_writer_that_never_takes_the_open"):
+        "service: an open no writer took was not disposed of at the call limit",
+    ("cancel_is_bounded", "a_cancel_never_answered"):
+        "service: a cancel not answered within the call limit did not end the link",
+    ("call_limit_covers_heartbeat", "a_limit_under_the_deadline"):
+        "service: a call limit shorter than heartbeat_deadline did not refuse the start",
+    ("abandoned_call_is_disposed", "a_client_that_leaves_a_stream"):
+        "service: a stream its client left was not given one cancel with its buffer freed",
+    ("call_ends_once", "a_cancel_behind_a_queued_end"):
+        "service: a cancel behind a queued end got a second answer",
 }
 
 

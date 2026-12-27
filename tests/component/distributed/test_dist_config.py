@@ -306,6 +306,29 @@ def test_the_call_limit_left_out_is_the_longer_of_ten_seconds_and_the_heartbeat_
     assert start.load_config(str(path))["call_limit"] == limit
 
 
+@pytest.mark.parametrize("deadline", [5, 15, 60])
+def test_a_call_limit_set_equal_to_the_heartbeat_deadline_starts_and_a_shorter_one_is_refused(
+    tmp_path, deadline
+) -> None:
+    path = tmp_path / "controller.json"
+    config = {
+        "listen_host": "127.0.0.1",
+        "listen_port": 0,
+        "catalogue": str(tmp_path / "catalogue.db"),
+        "admin_socket": str(tmp_path / "admin.sock"),
+        "heartbeat_interval": 1,
+        "heartbeat_deadline": deadline,
+    }
+    path.write_bytes(codec.canonical_dumps(config | {"call_limit": deadline}))
+    assert start.load_config(str(path))["call_limit"] == deadline
+
+    path.write_bytes(codec.canonical_dumps(config | {"call_limit": deadline - 1}))
+    with pytest.raises(configuration.BadConfig) as refused:
+        start.load_config(str(path))
+
+    assert str(refused.value) == f"call_limit {deadline - 1} is shorter than heartbeat_deadline {deadline}"
+
+
 @pytest.mark.parametrize(
     "change",
     [

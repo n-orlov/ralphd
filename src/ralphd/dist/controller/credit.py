@@ -81,6 +81,10 @@ class Account:
         """Frames received and not yet taken by a client's socket."""
         return sum(charge.held for charge in self._charges)
 
+    def holds(self, charge: Charge) -> bool:
+        """Whether `charge`'s call still has its place."""
+        return charge in self._charges
+
     def open(self) -> Charge:
         """A place for one more call, its first grant waiting; refused when every place is taken."""
         if len(self._charges) >= self.places:

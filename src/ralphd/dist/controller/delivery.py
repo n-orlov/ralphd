@@ -71,6 +71,8 @@ def forget(link: NodeLink) -> None:
         link.timer.cancel()
         link.timer = None
     link.unacked.clear()
+    if link.service is not None:
+        link.service.lose()
     link.credit.lose()
 
 
