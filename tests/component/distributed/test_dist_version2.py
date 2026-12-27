@@ -201,9 +201,8 @@ def test_a_legacy_commands_id_is_taken_for_every_write(short):
 
 @pytest.mark.parametrize(
     ("kind", "reason"),
-    [("steer", "unknown_command_kind"), ("made-up", "unknown_command_kind"), ("", "bad_request"),
-     ("abort", "bad_request")],
-    ids=["a-later-kind", "no-kind", "empty", "abort"],
+    [("made-up", "unknown_command_kind"), ("", "bad_request"), ("abort", "bad_request")],
+    ids=["no-kind", "empty", "abort"],
 )
 def test_a_kind_is_judged_before_the_id_is_looked_up(short, kind, reason):
     served = Served(short)

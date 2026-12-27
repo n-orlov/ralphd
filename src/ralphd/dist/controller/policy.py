@@ -16,7 +16,7 @@ from collections.abc import Collection, Iterable, Mapping
 
 from ralphd.dist.controller import audit
 from ralphd.dist.protocol import line as wire
-from ralphd.dist.protocol.command_records import A1_KINDS, FURTHER_KINDS
+from ralphd.dist.protocol.command_records import COMMAND_KINDS
 from ralphd.dist.protocol.frames import ABORT_KIND
 from ralphd.dist.store import schema2
 
@@ -24,7 +24,7 @@ _NONE: tuple[str, ...] = ("healthz", "meta")
 _VIEWER: tuple[str, ...] = (
     "runs", "jobs", "assignments", "events", "commands", "history", "logs", "nodes", "catalogue", "whoami",
 )
-_OPERATOR: tuple[str, ...] = ("submit", "resume", ABORT_KIND, *A1_KINDS, *FURTHER_KINDS)
+_OPERATOR: tuple[str, ...] = ("submit", "resume", ABORT_KIND, *COMMAND_KINDS)
 _ADMIN: tuple[str, ...] = (
     "token_create", "token_list", "token_revoke", "enrolment_token", "register", "node_revoke", "audit", "backup",
     "delete",
@@ -37,10 +37,10 @@ ACTIONS: Mapping[str, str | None] = {
     **dict.fromkeys(_ADMIN, "admin"),
 }
 RESERVED: frozenset[str] = frozenset({"delete"})
-UNOFFERED: frozenset[str] = frozenset({"history", "logs", *FURTHER_KINDS})
+UNOFFERED: frozenset[str] = frozenset({"history", "logs"})
 
 # the command kinds a client may send
-KINDS: tuple[str, ...] = A1_KINDS
+KINDS: tuple[str, ...] = COMMAND_KINDS
 # each verb's action; `command`'s is its kind
 VERB_ACTIONS: dict[str, str] = {
     "register": "register",

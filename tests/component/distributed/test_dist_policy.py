@@ -66,7 +66,7 @@ def differences(verbs, kinds, routes=None) -> list[str]:
 def test_the_live_tables_and_the_policy_table_agree_in_both_directions(served):
     verbs = served.admin._verbs
     assert set(verbs) == set(wire.VERB_ARGS) == set(policy.VERB_ACTIONS) | {"command"}
-    assert policy.KINDS == ("note", "release")
+    assert policy.KINDS == ("note", "release", "steer", "budget", "answer", "rule", "amend")
     assert differences(verbs, policy.KINDS) == []
     assert policy.UNOFFERED < set(policy.ACTIONS)
 
@@ -103,9 +103,7 @@ def test_an_action_no_live_table_offers_is_reported(served):
 
 
 @pytest.mark.parametrize(("kind", "reason"), [
-    ("abort", "bad_request"), ("", "bad_request"),
-    ("steer", "unknown_command_kind"), ("budget", "unknown_command_kind"), ("answer", "unknown_command_kind"),
-    ("rule", "unknown_command_kind"), ("amend", "unknown_command_kind"), ("shout", "unknown_command_kind"),
+    ("abort", "bad_request"), ("", "bad_request"), ("shout", "unknown_command_kind"),
 ])
 def test_a_kind_outside_the_list_is_refused_and_binds_nothing(served, kind, reason):
     served.register()

@@ -425,7 +425,8 @@ file: while the backup runs it answers `pending`. A start that finds one unfinis
 token was revoked meanwhile; a retry with that token is then `401` `revoked`.
 
 `command` sends a command to a run's engine under the request's id ("Commands" below). The kinds are
-`note` and `release`; any other is `unknown_command_kind`, before the shape is judged or the id looked up. An empty
+`note`, `release`, `steer`, `budget`, `answer`, `rule` and `amend`; any other is `unknown_command_kind`, before the
+shape is judged or the id looked up. An empty
 `id` or `kind`, the kind `abort`, arguments that are not an object, or an id, kind and canonical
 arguments of over 256 KiB together are `bad_request`. A write with no `id` is `request_id_required`. A new id of a run with no assignment is
 `not_assigned`, one whose node has no welcomed link `node_unreachable`, and a bound id asked for
@@ -989,7 +990,10 @@ or may not have been applied.
 The engine of this package is the test support's `ralphd.testing.distfake.engine`, driven by a JSON
 script in its payload: the number of events, an optional hold point with an optional number of events
 emitted while holding, an optional timeout on its clock that releases the hold, an optional response
-barrier and the outcome its exit record gives. A `release` command ends the hold. A `note` command
+barrier and the outcome its exit record gives. It applies `steer`, `budget`, `answer`, `rule` and `amend` once
+each: one durable line holds the command's id, kind, arguments and principal, and the reply's result is `null`.
+Every engine that takes its inbox entries with a principal knows these five, one started before the controller
+offered them included, so offering them restarts no engine. A `release` command ends the hold. A `note` command
 adds one to a durable counter in the run dir and replies with the new count; one durable line holds the
 count and the command's id, so a kill never leaves one without the other. With the barrier set, the
 engine writes a durable reached marker once a `note` has taken effect, and does nothing further, the

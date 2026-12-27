@@ -167,7 +167,8 @@ table, and a narrowed token those of them it names.
 
 The admin socket offers `register`, `submit`, `resume`, `abort`, `runs`, `jobs`, `assignments`, `events`,
 `commands`, `nodes`, `catalogue` and `backup`, each the action its verb names, and `command`, whose action is its kind.
-The kinds a client may send are `note` and `release`; `abort` is an action of its own and no kind. The API
+The kinds a client may send are `note`, `release`, `steer`, `budget`, `answer`, `rule` and `amend`; `abort` is
+an action of its own and no kind. The API
 offers `healthz`, `meta`, `whoami`, `runs`, `jobs`, `assignments`, `events`, `commands`, `nodes`,
 `catalogue`, `audit`, `token_list`, `token_create`, `token_revoke`, `submit`, `resume`, `abort`, each
 command kind a client may send, `enrolment_token` and `node_revoke`. The other actions of the table have
