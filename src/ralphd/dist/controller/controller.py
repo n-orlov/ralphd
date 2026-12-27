@@ -12,6 +12,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from ralphd.dist.controller.config import LIMITS
+from ralphd.dist.controller.credit import Account, Clients
 from ralphd.dist.controller.refusals import Refusals
 from ralphd.dist.protocol.calls import Calls
 from ralphd.dist.protocol.clock import Clock, Timer
@@ -52,6 +54,8 @@ class NodeLink:
     timer: Timer | None = None  # of the next retransmission
     inbound: Inbound = field(default_factory=Inbound)  # the worker's numbered frames
     calls: Calls = field(default_factory=Calls)  # the run service's on this link
+    # the run service's credit on this link: its frames and places
+    credit: Account = field(default_factory=lambda: Account(LIMITS["link_max_calls"], LIMITS["link_credit_frames"]))
 
 
 class Controller:
@@ -66,6 +70,9 @@ class Controller:
         node_auth: str = "key",
         auth: str = "none",
         max_unwelcomed: int = MAX_UNWELCOMED,
+        link_max_calls: int = LIMITS["link_max_calls"],
+        link_credit_frames: int = LIMITS["link_credit_frames"],
+        max_clients: int = LIMITS["max_clients"],
     ) -> None:
         """`clock` times every deadline and interval of this controller and dates its link history.
         It has no default, so a composition that forgets it fails instead of running on real time.
@@ -74,7 +81,8 @@ class Controller:
         life of an API token created without one, `token_max_days` the longest it may be given. `node_auth`
         is the worker listener's mode: only under ``none`` does a node without a key open a link.
         `auth` is the mode of a client's credential (B.3): the start gives it from the configuration.
-        `max_unwelcomed` bounds the worker connections that have no welcome yet."""
+        `max_unwelcomed` bounds the worker connections that have no welcome yet. `link_max_calls`,
+        `link_credit_frames` and `max_clients` are the run service's limits."""
         self.clock = clock
         self.retransmit_interval = retransmit_interval
         self.request_timeout = request_timeout
@@ -83,6 +91,10 @@ class Controller:
         self.node_auth = node_auth
         self.auth = auth
         self.max_unwelcomed = max_unwelcomed
+        # the run service's limits (E.2): each link's account, and the controller's clients
+        self.link_max_calls = link_max_calls
+        self.link_credit_frames = link_credit_frames
+        self.clients = Clients(max_clients)
         # each worker connection that has no welcome yet, with its deadline
         self.unwelcomed: dict[Any, Any] = {}
         # connection without a welcome -> the id of the key its opening proved, when it proved one

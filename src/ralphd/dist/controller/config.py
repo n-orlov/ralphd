@@ -212,6 +212,8 @@ def load_config(path: str) -> dict[str, Any]:
         raise BadConfig("admin_socket is an absolute path")
     if config["heartbeat_deadline"] <= config["heartbeat_interval"]:
         raise BadConfig("heartbeat_deadline is longer than heartbeat_interval")
+    if config["link_credit_frames"] < 2 * config["link_max_calls"]:
+        raise BadConfig("link_credit_frames is at least twice link_max_calls")
     return config
 
 

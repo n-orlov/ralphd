@@ -473,12 +473,13 @@ under it, and nothing that the stop bars becomes possible through them.
 | 413 | `body_too_large` |
 | 415 | `content_type_not_json` |
 | 500 | `backup_failed` |
-| 503 | `stopped`, `node_absent`, `node_unreachable`, `abort_unavailable_offline` |
+| 503 | `stopped`, `node_absent`, `node_unreachable`, `abort_unavailable_offline`, `busy` |
 
 `token_not_found` and `token_name_taken` are refusals of the writes of [API
 tokens](controller-api.md#api-tokens), and `node_not_found` of a [revocation](#revocation), which no verb
 of this socket makes. `browser_request_refused`, `body_too_large` and `content_type_not_json` are refusals
-of [the API's judgement](controller-api.md#refusals), which no line of this socket meets.
+of [the API's judgement](controller-api.md#refusals), which no line of this socket meets. `busy` is the
+refusal of [the run service's limits](#the-run-services-credit).
 
 ### Counted refusals
 
@@ -606,7 +607,7 @@ otherwise, and a key left out takes its default.
 | `max_unwelcomed_connections` | worker connections without a `welcome` | 64 |
 | `request_timeout` | seconds a `command` or `abort` waits for its answer | 30 |
 | `call_limit` | seconds a call of the run service may take to be answered | the longer of 10 and `heartbeat_deadline` |
-| `link_max_calls`, `link_credit_frames` | the run service's calls, and its pool of data frames, on one link | 32, 64 |
+| `link_max_calls`, `link_credit_frames` | the [run service's calls, and its pool of data frames](#the-run-services-credit), on one link; the pool at least twice the calls | 32, 64 |
 | `max_clients` | the run service's clients on one controller | 256 |
 | `download_stall_timeout`, `viewer_stall_timeout` | seconds a download's or a stream's client may take nothing | 30, 5 |
 
@@ -621,7 +622,8 @@ refused, the message naming the key:
   since a proxy would make a loopback listener public;
 - a listener off loopback without its certificate and key, unless its proxy option is set.
 
-A `token_default_days` over `token_max_days`, and a `token_max_days` over 36500, are refused the same way.
+A `token_default_days` over `token_max_days`, a `token_max_days` over 36500, and a `link_credit_frames`
+under twice `link_max_calls`, are refused the same way.
 
 #### Closed directories and bounded names
 
@@ -2104,6 +2106,33 @@ handed to the socket, so the highest one tells a call that is over from one that
 a call that is over is dropped; one for an id never opened on the link, or an `open` that is not the next
 id, ends the link. A link's calls die with it.
 
+### The run service's credit
+
+Credit is counted in whole data frames, and the controller keeps one account for each link
+(`ralphd.dist.controller.credit`). A link has at most `link_max_calls` calls and streams (32) and a pool of
+`link_credit_frames` frames (64, which is 1 MiB), never less than twice the calls; one controller has at
+most `max_clients` clients of the run service (256). Past the calls of a link, or past the clients, the
+answer is `503` `busy`. A worker sends nothing it has no credit for.
+
+**One frame of the pool is set aside for each place, open or not** ([`credit_reserved_per_call`]), so a
+new call always finds its own. Only the rest is lent, in equal shares to the calls whose client is taking
+data. When more calls come, or fewer frames are left to lend, a share shrinks only as frames return:
+nothing granted is taken back.
+
+**The account balances at every step** ([`credit_conserved`]): free, plus granted and not yet received,
+plus received and not yet taken by the client's socket, is the pool. A frame's credit is free again only
+when the client has taken the frame, so a slow client keeps at most what it holds. A data frame beyond its
+call's credit ends the link ([`credit_bounds_sender`]).
+
+**A call ends in two steps** ([`credit_freed_when_consumed`]). Its `end` or `error` says that no more data
+comes and takes back at once the credit it has not used. The frames already received stay charged, and
+the call keeps its place, until the client has taken them or the controller drops them. A lost link takes
+this first step for every call.
+
+A call that is given up has its buffered data and its grants not yet sent dropped at once. While its
+worker may still send, its place and the credit sent stay charged, and what comes is counted against them
+and dropped, until the call's ending or the loss of the link.
+
 ### Dispatch and launch resends
 
 **Dispatch** (`ralphd.dist.controller.assignments`) gives a queued job its run's first assignment: at
@@ -2429,7 +2458,7 @@ A guard whose kill is none of those has a category named for what breaks:
 | key: a worker took as current a key that no controller had accepted | [`promote_only_proven`] |
 | drain: a node could not get back in, so what waits for it never ends | [`dead_candidate_replaced`] |
 | (J7) stop and holds | [`judged_in_one_step`], [`mismatch_reaches_the_stop`], [`oversize_evidence_kept`] |
-| service: a frame of the run service reached the ledger, or waited behind the worker's handler | [`service_changes_nothing`], [`service_passes_the_backlog`] |
+| service: a rule of the run service did not hold: a frame of it reached the ledger or waited behind the worker's handler, or a link's credit account did not balance, bound its sender or keep a frame for every call | [`service_changes_nothing`], [`service_passes_the_backlog`], [`credit_conserved`], [`credit_bounds_sender`], [`credit_reserved_per_call`], [`credit_freed_when_consumed`] |
 
 A structural test reads the package's source and holds two things of it: each required entry point
 (a worker's connection, an admin request, the launcher's and the worker's own work) comes to its

@@ -881,7 +881,15 @@ CALLS: dict[str, str] = {
     " controller.opening.count*3 controller.opening.Openings.welcomed controller.service.take_data",
     # -- the run service's frames (PRD E.1) --
     "controller.links.receive": "_take controller.service.take_text",
-    "controller.service.take_text": "controller.assignments.receive_frame !service_changes_nothing",
+    "controller.service.take_text": "controller.assignments.receive_frame !service_changes_nothing"
+    " controller.credit.Account.ended",
+    # -- the run service's credit (PRD E.2) --
+    "controller.service.take_data": "controller.credit.Account.received",
+    "controller.credit.Account.received": "Account._lend !credit_bounds_sender !credit_conserved",
+    "controller.credit.Account.ended": "Account._end Account._lend",
+    "controller.credit.Account._end": "Account._release !credit_freed_when_consumed",
+    "controller.credit.Account._lend": "Account._top_up",
+    "controller.credit.Account._top_up": "!credit_reserved_per_call",
     "worker.link.SocketLink._read": "SocketLink._serve_call !service_passes_the_backlog",
     "controller.opening.Openings.accepted": "count",
     "controller.opening.count": "controller.refusals.Refusals.tally",
@@ -915,7 +923,7 @@ ENTRIES: dict[str, str] = {
     # the controller process
     "controller.start.main":
         "abort_bars_launch abort_needs_live_link audit_with_write authority_at_commit authorized_is_performed causes_before_apply "
-        "codec_before_compare command_refused_offline "
+        "codec_before_compare command_refused_offline credit_bounds_sender credit_conserved credit_freed_when_consumed credit_reserved_per_call "
         "dead_key_stays_dead enrol_atomic key_change_closes_tokens key_change_ends_link "
         "command_state_at_send dispose_refused_frames drop_superseded_hello end_link_on_dead_frame "
         "entry_agrees_with_launcher epoch_check every_entry_cause failed_scan_counts_attempt final_not_below_buffered "
@@ -934,7 +942,7 @@ ENTRIES: dict[str, str] = {
         "withdraw_on_failed_scan",
     # a worker's connection
     "controller.links.serve_link":
-        "abort_bars_launch causes_before_apply codec_before_compare command_state_at_send dispose_refused_frames "
+        "abort_bars_launch causes_before_apply codec_before_compare command_state_at_send dispose_refused_frames credit_bounds_sender credit_conserved credit_freed_when_consumed credit_reserved_per_call "
         "dead_key_stays_dead enrol_atomic key_change_closes_tokens key_change_ends_link stop_admission "
         "drop_superseded_hello end_link_on_dead_frame entry_agrees_with_launcher epoch_check every_entry_cause "
         "failed_scan_counts_attempt final_not_below_buffered first_binding_needs_empty_manifest first_tuple_final "

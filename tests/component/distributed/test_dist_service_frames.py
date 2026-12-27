@@ -166,6 +166,26 @@ async def test_a_data_frame_off_the_welcomed_link_is_dropped(node, controller, m
         assert not ends.disconnects()
 
 
+async def test_a_data_frame_past_its_call_s_credit_ends_the_link(node, controller, monkeypatch) -> None:
+    """The link's account has the controller's limits, and loses its calls with the link."""
+    controller.controller.link_max_calls, controller.controller.link_credit_frames = 3, 7
+    async with linked(node, controller, monkeypatch) as ends:
+        account = ends.link.credit
+        charge = account.open()
+        account.opened(charge, ends.link.calls.issue(lambda what: None))
+        granted = account.grant(charge)
+        assert (account.places, account.pool, granted) == (3, 7, 5)
+
+        for _ in range(granted):
+            await ends.up(frames.encode_data(1, b"body"))
+        await wait_for_event_async(lambda: account.untaken == granted or None, what="the frames it had credit for")
+        assert not ends.disconnects()
+        await ends.up(frames.encode_data(1, b"one too many"))
+
+        await ends.ended()
+        assert (account.free, account.unreceived, account.untaken) == (7 - granted, 0, granted)
+
+
 @pytest.mark.parametrize(
     "message",
     [b"\0" * 7, b"", (1).to_bytes(8, "big") + bytes(16 * 1024 + 1)],

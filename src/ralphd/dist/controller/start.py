@@ -348,6 +348,9 @@ def _start(catalogue: str, config: dict[str, Any], serve: Serve, seams: dict[str
                 node_auth=config["node_auth"],
                 auth=config["auth"],
                 max_unwelcomed=config["max_unwelcomed_connections"],
+                link_max_calls=config["link_max_calls"],
+                link_credit_frames=config["link_credit_frames"],
+                max_clients=config["max_clients"],
             )
             ledger = Ledger(conn)
             recover_backups(controller, ledger)

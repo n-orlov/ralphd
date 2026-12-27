@@ -248,6 +248,14 @@ NOMINATED_WAVE: dict[tuple[str, str], str] = {
         "service: a frame of the run service took the ledger lock",
     ("service_passes_the_backlog", "two_grants_and_a_cancel"):
         "service: two equal grants and a cancel were not each applied once behind a blocked handler",
+    ("credit_conserved", "a_frame_its_client_has_not_taken"):
+        "service: the credit account does not balance with a frame its client has not taken",
+    ("credit_bounds_sender", "a_frame_past_its_credit"):
+        "service: a data frame past its call's credit did not end the link",
+    ("credit_reserved_per_call", "every_other_call_full"):
+        "service: a new call found no frame of its own with every other call full",
+    ("credit_freed_when_consumed", "an_end_ahead_of_a_slow_client"):
+        "service: an ending ahead of a slow client did not leave what it holds charged",
 }
 
 

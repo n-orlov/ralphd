@@ -29,6 +29,7 @@ from ralphd.dist.controller import (
     assignments,
     audit,
     commands,
+    credit,
     delivery,
     manifest_transition,
     opening,
@@ -67,7 +68,10 @@ def accept_hello(
     if admission.outcome != "admitted":
         record_disconnect(controller, ledger, node, link, "closed")
         return admission, None
-    controller.links[node] = NodeLink(link, eligible=False, attempt=admission.manifest["attempt"], connection=connection)
+    controller.links[node] = NodeLink(
+        link, eligible=False, attempt=admission.manifest["attempt"], connection=connection,
+        credit=credit.Account(controller.link_max_calls, controller.link_credit_frames),
+    )
     return admission, link
 
 

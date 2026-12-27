@@ -65,11 +65,13 @@ def _dial_is_due(view: View, node: str, at: str) -> bool:
 
 
 def forget(link: NodeLink) -> None:
-    """Retransmit nothing more on a link that is no longer the node's."""
+    """Retransmit nothing more on a link that is no longer the node's, and count its run service's calls
+    as lost with it."""
     if link.timer is not None:
         link.timer.cancel()
         link.timer = None
     link.unacked.clear()
+    link.credit.lose()
 
 
 def end_link(controller: Controller, ledger: Ledger, node: str, link: int, cause: str) -> None:

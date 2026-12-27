@@ -82,6 +82,8 @@ STATUS: dict[str, int] = {
     "browser_request_refused": 403,
     "body_too_large": 413,
     "content_type_not_json": 415,
+    # the run service's limits (E.2), of the API alone
+    "busy": 503,
 }
 
 REFUSAL_REASONS: tuple[str, ...] = tuple(STATUS)

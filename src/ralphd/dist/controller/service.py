@@ -7,7 +7,9 @@ acknowledged, evidence or subject to the stop or a hold, takes the ledger lock o
 [``service_changes_nothing``].
 
 Each goes to the call it names (``ralphd.dist.protocol.calls``): one for a call that is over is dropped,
-and one for a call never opened on the link, or that does not decode, ends the link.
+and one for a call never opened on the link, or that does not decode, ends the link. A data frame and an
+ending are entered in the link's credit account first (``ralphd.dist.controller.credit``), where a data
+frame past its call's credit ends the link too.
 """
 
 from __future__ import annotations
@@ -35,6 +37,8 @@ def take_text(controller: Controller, ledger: Ledger, node: str, installation: s
         return True
     try:
         frame = frames.decode_frame(message, sender=frames.WORKER)
+        if frame.type in ("end", "error"):
+            link.credit.ended(frame["call"])
         link.calls.take(frame["call"], frame)
     except (codec.CodecError, frames.FrameRefusal, calls.CallError):
         return False
@@ -45,8 +49,11 @@ def take_data(controller: Controller, node: str, connection: Any, message: bytes
     """One data frame that came on `connection`; false when the link has to end."""
     if not is_welcomed(controller, node, connection):
         return True
+    link = controller.links[node]
     try:
-        controller.links[node].calls.take(*frames.decode_data(message))
+        call, body = frames.decode_data(message)
+        if link.credit.received(call):
+            link.calls.take(call, body)
     except (codec.CodecError, calls.CallError):
         return False
     return True

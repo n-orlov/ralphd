@@ -108,6 +108,9 @@ async def _never(controller, config, ledger) -> None:
         # a missing certificate off loopback
         (API | TOKEN | {"api_host": AWAY}, "api_tls_cert_file"),
         (API | TOKEN | {"api_host": "::"}, "api_tls_cert_file"),
+        # a link's pool of frames under twice its calls
+        ({"link_credit_frames": 63}, "link_credit_frames"),
+        ({"link_max_calls": 33}, "link_credit_frames"),
     ],
     ids=[
         "unknown_key",
@@ -126,6 +129,8 @@ async def _never(controller, config, ledger) -> None:
         "auth_none_behind_a_proxy",
         "api_private_without_certificate",
         "api_wildcard_without_certificate",
+        "pool_under_twice_the_default_calls",
+        "calls_over_half_the_default_pool",
     ],
 )
 def test_a_forbidden_configuration_is_refused_before_anything_opens(command, change, key) -> None:  # noqa: F811
@@ -212,11 +217,14 @@ def test_a_configuration_without_an_api_address_has_no_api_listener(command) -> 
 
 def test_every_key_is_taken_and_the_request_timeout_reaches_the_controller(command, certificates) -> None:  # noqa: F811
     seen: list[tuple[float, dict]] = []
+    limits: list[tuple[int, int, int]] = []
 
     async def serve(controller, config, ledger) -> None:
         seen.append((controller.request_timeout, config))
+        limits.append((controller.link_max_calls, controller.link_credit_frames, controller.clients.limit))
 
     every = API | CERT | API_CERT | {name: 7 for name in configuration.LIMITS}
+    every["link_credit_frames"] = 14  # the pool is at least twice the calls
     every |= {"plaintext_behind_tls_proxy": False, "api_plaintext_behind_tls_proxy": False}
     every |= {"call_limit": 40, "first_admin_file": "/var/lib/dist/admin.token"}
     every |= {"api_host_names": ["controller.example", "::1", "10.0.0.1"]}
@@ -230,6 +238,7 @@ def test_every_key_is_taken_and_the_request_timeout_reaches_the_controller(comma
 
     ((timeout, config),) = seen
     assert timeout == 7
+    assert limits == [(7, 14, 7)]
     assert {name: config[name] for name in every} == every
     assert set(config) == set(configuration.CONFIG_FIELDS) | set(configuration.OPTIONAL)
 

@@ -12,8 +12,9 @@ id to one `Witness` per deterministic scenario:
 A `category` is what a kill of the guard shows: an invariant ``J1`` to ``J8``, ``drain`` for the
 drain contract, ``audit`` for a write without its audit row or under one that names another
 action, ``mint`` for a start that makes a credential it must not, ``key`` for a worker that takes a
-key no controller has accepted, ``service`` for a frame of the run service that reaches the ledger or
-waits behind the worker's handler, or ``refusal``, whose `codes` are the refusals the guard gives (``codec`` is the
+key no controller has accepted, ``service`` for a rule of the run service that does not hold (a frame of
+it reaches the ledger or waits behind the worker's handler, or a link's credit account does not balance,
+bound its sender or keep a frame for every call), or ``refusal``, whose `codes` are the refusals the guard gives (``codec`` is the
 classification of a frame the codec refuses, ``stale`` that of a frame of a link that is no longer
 the node's).
 
@@ -32,7 +33,8 @@ DRAIN = "drain"
 AUDIT = "audit"  # a write took effect without its audit row, or under another action's (PRD B.1, B.7)
 MINT = "mint"  # a start made a credential that it must not (PRD B.6)
 KEY = "key"  # a worker took as current a key that the controller had not accepted (PRD C.1)
-# a frame of the run service took a1's path: it reached the ledger, or waited behind the handler (PRD E.1)
+# a rule of the run service did not hold: a frame of it took a1's path (E.1), or a link's credit account
+# did not (E.2)
 SERVICE = "service"
 CATEGORIES: tuple[str, ...] = (
     "J1", "J2", "J3", "J4", "J5", "J6", "J7", "J8", DRAIN, REFUSAL, AUDIT, MINT, KEY, SERVICE
@@ -276,6 +278,18 @@ GUARDS: dict[str, tuple[Witness, ...]] = {
     ),
     "service_passes_the_backlog": (
         _row("service", "service_passes_the_backlog", "two_grants_and_a_cancel", SERVICE),
+    ),
+    "credit_conserved": (
+        _row("credit", "credit_conserved", "a_frame_its_client_has_not_taken", SERVICE),
+    ),
+    "credit_bounds_sender": (
+        _row("credit", "credit_bounds_sender", "a_frame_past_its_credit", SERVICE),
+    ),
+    "credit_reserved_per_call": (
+        _row("credit", "credit_reserved_per_call", "every_other_call_full", SERVICE),
+    ),
+    "credit_freed_when_consumed": (
+        _row("credit", "credit_freed_when_consumed", "an_end_ahead_of_a_slow_client", SERVICE),
     ),
     "no_plaintext_off_loopback": (
         _row(
