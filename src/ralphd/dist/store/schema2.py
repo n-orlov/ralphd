@@ -3,10 +3,11 @@
 :data:`STATEMENTS` are migration 2 of ``catalogue.MIGRATIONS``, which every start and ``--init`` apply.
 
 Command bindings gain ``principal``, ``principal_name`` and ``legacy``, which the migration sets on
-every row it finds; a row has a principal exactly when it is not legacy. A node gains
-``revoked_generation`` and the catalogue's one row ``first_admin_generation`` (B.6's mark). An audit
-row is never updated or deleted: triggers abort both, and a ``REPLACE`` of a number that is there.
-The disconnect history is indexed by name.
+every row it finds; a row has a principal exactly when it is not legacy. The catalogue's one row gains
+``first_admin_generation`` (B.6's mark) and ``upgraded_generation``, the generation a catalogue with
+any history was migrated at: a run created no later is a1's (C.8). A node gains
+``revoked_generation``. An audit row is never updated or deleted: triggers abort both, and a
+``REPLACE`` of a number that is there. The disconnect history is indexed by name.
 """
 
 from __future__ import annotations
@@ -70,7 +71,21 @@ def _words(words: tuple[str, ...]) -> str:
 _BINDING_COLUMNS = "command_id, run_id, epoch, assignment_id, kind, arguments, bound_generation, answer"
 
 STATEMENTS: tuple[str, ...] = (
-    "ALTER TABLE catalogue_meta ADD COLUMN first_admin_generation INTEGER",
+    # rebuilt, as `command_bindings` below, so that the copy sets the mark of an upgraded catalogue
+    """CREATE TABLE catalogue_meta_2 (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        catalogue_id TEXT NOT NULL,
+        schema_version INTEGER NOT NULL CHECK (schema_version >= 0),
+        generation INTEGER NOT NULL CHECK (generation >= 0),
+        first_admin_generation INTEGER,
+        upgraded_generation INTEGER
+    ) STRICT""",
+    (
+        "INSERT INTO catalogue_meta_2 (id, catalogue_id, schema_version, generation, upgraded_generation)"
+        " SELECT id, catalogue_id, schema_version, generation, NULLIF(generation, 0) FROM catalogue_meta"
+    ),
+    "DROP TABLE catalogue_meta",
+    "ALTER TABLE catalogue_meta_2 RENAME TO catalogue_meta",
     "ALTER TABLE nodes ADD COLUMN revoked_generation INTEGER",
     # of the node's last manifest (C.3): its size and the limit, and the generation that refused it as
     # too large
@@ -179,7 +194,9 @@ _TIME, _MAYBE_TIME = (_I, False, 0), (_I, True, 0)
 
 # the columns the migration adds to version 1's tables
 ADDED_TYPES: Mapping[str, Mapping[str, tuple[type, bool, int]]] = {
-    "catalogue_meta": {"first_admin_generation": _MAYBE_GENERATION},
+    "catalogue_meta": {
+        "first_admin_generation": _MAYBE_GENERATION, "upgraded_generation": _MAYBE_GENERATION,
+    },
     "nodes": {
         "revoked_generation": _MAYBE_GENERATION, "manifest_bytes": _MAYBE_GENERATION,
         "manifest_limit": _MAYBE_GENERATION, "manifest_refused": _MAYBE_GENERATION,
@@ -221,6 +238,6 @@ GENERATIONS: Mapping[str, str] = {
 }
 # the generations a row may have beside its own
 MARKS: Mapping[str, tuple[str, ...]] = {
-    "catalogue_meta": ("first_admin_generation",),
+    "catalogue_meta": ("first_admin_generation", "upgraded_generation"),
     "nodes": ("revoked_generation", "manifest_refused"),
 }

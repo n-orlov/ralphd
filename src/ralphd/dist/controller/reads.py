@@ -42,6 +42,8 @@ def page(
     """One page of the listing `kind` (``ralphd.dist.store.listing``)."""
     found = listing.list_page(view, kind, limit=limit, cursor=cursor, run_id=run, where=where, newest=newest)
     items = [_command(row) for row in found.items] if kind == "commands" else list(found.items)
+    if kind == "runs":
+        items = _told_legacy(view, items)
     if kind in ("runs", "jobs"):
         items = _told_waiting(view, items, "run_id" if kind == "runs" else "job_id")
     return {"items": items, "cursor": found.next_cursor}
@@ -54,7 +56,18 @@ def run(view: View, run_id: str) -> dict[str, Any]:
     columns = listing.LISTINGS["runs"].columns
     row = view.one(f"SELECT {', '.join(columns)} FROM runs WHERE run_id = ?", (run_id,))
     found = dict.fromkeys(columns) | {"run_id": run_id} if row is None else dict(zip(columns, row, strict=True))
-    return _told_waiting(view, [found], "run_id")[0]
+    return _told_waiting(view, _told_legacy(view, [found]), "run_id")[0]
+
+
+def _told_legacy(view: View, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """`items`, the runs, each saying in `legacy` whether it was made before the upgrade (C.8): no
+    later than the generation the catalogue was migrated at. ``null`` for a run that has no row."""
+    [upgraded] = view.one("SELECT upgraded_generation FROM catalogue_meta")
+    return [
+        {**item, "legacy": None if (made := item["created_generation"]) is None
+         else upgraded is not None and made <= upgraded}
+        for item in items
+    ]
 
 
 def _told_waiting(view: View, items: list[dict[str, Any]], key: str) -> list[dict[str, Any]]:

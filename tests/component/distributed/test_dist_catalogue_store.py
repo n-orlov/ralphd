@@ -308,7 +308,7 @@ def test_the_meta_record_is_one_row_and_reopens_with_the_same_id(path):
         assert conn.execute("SELECT count(*) FROM catalogue_meta").fetchone()[0] == 1
         assert store.catalogue_id(conn) == CATALOGUE_ID
         with pytest.raises(sqlite3.IntegrityError):
-            conn.execute("INSERT INTO catalogue_meta VALUES (2, 'other', 1, 0, NULL)")
+            conn.execute("INSERT INTO catalogue_meta VALUES (2, 'other', 1, 0, NULL, NULL)")
     finally:
         conn.close()
 

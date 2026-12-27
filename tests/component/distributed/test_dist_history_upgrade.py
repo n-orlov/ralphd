@@ -1,5 +1,11 @@
 """C.8, E.4: a failed a1 run, its installation upgraded, records history from the epoch it is resumed
-into on, and none for the epoch it ran under a1."""
+into on, and none for the epoch it ran under a1.
+
+`as_a1` turns a stopped installation of this build into what a1 would have left. a1 wrote the same
+files in an older shape: a catalogue of version 1, no format marks, no principal in any record of a
+command, no history field in an assignment's record and nothing of a run's history but what its
+engine's source holds.
+"""
 
 from __future__ import annotations
 
@@ -7,6 +13,7 @@ import json
 import shutil
 import sqlite3
 from contextlib import closing
+from pathlib import Path
 
 import pytest
 
@@ -25,35 +32,54 @@ pytestmark = pytest.mark.component
 FAILS = {"events": 2, "outcome": "failed"}
 
 
-def _as_a1(one: Loopback) -> None:
-    """Make the stopped installation a1's: a catalogue of version 1 with its rows, no format mark, no
-    history field in an assignment's record and no history in the run directory."""
-    path = one.directory / "catalogue.db"
-    with closing(sqlite3.connect(path)) as conn:  # the killed controller's log goes into the file
+def _catalogue(path: Path) -> None:
+    """The catalogue at `path` as one of version 1 with the rows its version 1 tables hold."""
+    with closing(sqlite3.connect(path)) as conn:  # a killed controller's log goes into the file
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         [(cid,)] = conn.execute("SELECT catalogue_id FROM catalogue_meta").fetchall()
-    new = path.rename(one.directory / "version2.db")
+    newer = path.rename(path.with_name("newer.db"))
     path.touch(mode=0o600)
     store.create_catalogue(path, cid, store.MIGRATIONS[:1]).close()
     with closing(sqlite3.connect(path, isolation_level=None)) as conn:
-        conn.execute("ATTACH ? AS new", (str(new),))
+        conn.execute("ATTACH ? AS newer", (str(newer),))
         for table in store.V1_TABLES:
             columns = ", ".join(row[1] for row in conn.execute(f"PRAGMA main.table_info({table})"))
             conn.execute(f"DELETE FROM main.{table}")
-            conn.execute(f"INSERT INTO main.{table} ({columns}) SELECT {columns} FROM new.{table}")
+            conn.execute(f"INSERT INTO main.{table} ({columns}) SELECT {columns} FROM newer.{table}")
         conn.execute("UPDATE main.catalogue_meta SET schema_version = 1")
-    new.unlink()
+    newer.unlink()
 
-    (one.directory / "state" / upgrade.STATE_MARK).unlink()
-    (one.root / upgrade.RUN_ROOT_MARK).unlink()
-    [record] = (one.directory / "state" / "assignments").glob("*.json")
-    held = read_record(record, None)
-    assert held.pop("history") is True
-    write_record(record, held)
-    for name in ("iterations", "artifacts"):
-        shutil.rmtree(one.run_dir / name)
-    for name in ("status.json", "tasks.json", "notes.md"):
-        (one.run_dir / name).unlink()
+
+def _drop(path: Path, *members: str) -> None:
+    """Rewrite the record at `path` without the member `members` leads to, if it has it."""
+    record = read_record(path, None)
+    holder = record
+    for name in members[:-1]:
+        holder = holder[name]
+    if holder.pop(members[-1], None) is not None:
+        write_record(path, record)
+
+
+def as_a1(catalogue: Path, state_dir: Path, run_root: Path) -> None:
+    """Turn the stopped installation of `catalogue`, `state_dir` and `run_root` into a1's."""
+    _catalogue(catalogue)
+
+    (state_dir / upgrade.STATE_MARK).unlink()
+    for record in (state_dir / "assignments").glob("*.json"):
+        _drop(record, "history")
+    for log in (state_dir / "commands").glob("*.json"):
+        _drop(log, "binding", "principal")
+
+    (run_root / upgrade.RUN_ROOT_MARK).unlink()
+    for run_dir in run_root.iterdir():
+        if run_dir.name.startswith("."):
+            continue
+        for entry in run_dir.glob("inbox/*/*.json"):
+            _drop(entry, "principal")
+        for name in ("iterations", "artifacts"):
+            shutil.rmtree(run_dir / name, ignore_errors=True)
+        for name in ("status.json", "tasks.json", "notes.md"):
+            (run_dir / name).unlink(missing_ok=True)
 
 
 def _records(one: Loopback) -> dict[int, dict]:
@@ -89,7 +115,7 @@ async def test_a_failed_a1_run_upgraded_and_resumed_records_history_from_that_ep
         await _failed(one, 1)
         for role in ("worker", "launcher", "controller"):
             one.kill(role)
-        _as_a1(one)
+        as_a1(one.directory / "catalogue.db", one.directory / "state", one.root)
         [old] = (one.directory / "state" / "assignments").glob("*.json")
         a1_record = old.read_bytes()
 

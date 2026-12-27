@@ -542,7 +542,9 @@ Migration 2 adds `api_tokens`, `enrolment_tokens`, `node_keys`, `request_binding
 its principal, action, target, argument digest, state and recorded outcome) and `audit_log` (numbered
 rows, which triggers keep from being updated, deleted or replaced). It gives `command_bindings` the
 columns `principal`, `principal_name` and `legacy`: only the migration sets `legacy`, on every row it
-finds, and a row has a principal exactly when it is not legacy. It gives `nodes` the columns
+finds, and a row has a principal exactly when it is not legacy. It gives `catalogue_meta`
+`first_admin_generation` and `upgraded_generation`, the generation a catalogue with any history was
+migrated at: a run created no later is a1's. It gives `nodes` the columns
 `revoked_generation`, `manifest_bytes`, `manifest_limit` and `manifest_refused`, the generation of the
 refusal the node stands under ([the manifest's limit](#the-manifests-limit)). It indexes `node_disconnects` by node
 and time. An audit row holds its time, principal,
@@ -1349,18 +1351,45 @@ it exits 1, names each cause (`assignment <id> of run <run> is <state>`) and say
 again, let each run finish or abort it, then upgrade, and that a held run can never be drained. A refused
 start changes nothing in the directory, so the old version starts again over the same files.
 
-The upgrade's steps are: drain; stop the workers, launchers and controller; close the directories of the
-catalogue and the sockets, the state directories and the run roots to others
-([closed directories](#closed-directories-and-bounded-names)); upgrade all; start. An a1 `--init` made the
-state directory `0700` but the run root with whatever the umask gave.
+#### The upgrade from a1
+
+The protocol version changed, so this one upgrade needs a drain. A later upgrade that keeps the protocol
+version needs none. The steps are:
+
+1. **Drain.** Submit nothing more, and let each run finish or abort it.
+2. **Stop** the workers, the launchers and the controller.
+3. **Close the directories** of the catalogue and the sockets, the state directories and the run roots to
+   others (`chmod 700`, [closed directories](#closed-directories-and-bounded-names)). An a1 `--init` made
+   the state directory `0700` but the run root with whatever the umask gave.
+4. **Upgrade all** of them.
+5. **Start the controller.** An a1 config has no `auth` and no `node_auth`, which now mean `token` and
+   `key`. Give it first `first_admin_file`, where the first admin's token is written, and an API listener
+   (`api_host` and `api_port`, [the API](controller-api.md)), over which enrolment tokens are issued.
+6. **Issue an enrolment token** for each node, under its existing name, with the admin token
+   ([enrolment tokens](controller-api.md#enrolment-tokens)).
+7. **`join`** each node with its token ([join](#enrolment)): `python -m ralphd.dist.worker join <config>
+   --token-file <file>`.
+8. **Start** the launchers and the workers.
+
+Each installation keeps its identity, the catalogue id it is bound to and its records, and the catalogue
+keeps its settled runs. Until a node has joined, an a1 worker is refused `unsupported_version` and an
+upgraded one `node_key_missing`. A completion or an event that an a1 worker had not seen acknowledged is no
+reason to wait: the first complete `hello` that is admitted settles it.
+
+**Runs from before the upgrade** stay readable. `runs` shows each with `legacy` `true`, and `commands` shows
+its commands with `legacy` `true` and the author `unknown`, never a name. One that a1 let be resumed is
+resumed as any other. Its engine records history from that epoch on, not for the epochs before.
+
+**An installation that cannot be drained** (one with the stop or a hold, a node name or identity over the
+bound, or a run that waits for a node that never returns) stays on the old version. A new installation
+beside it starts with a new catalogue and new worker state directories, and the old one is retired as the
+[known limits](#known-limits-f3) say.
 
 The controller refuses the same way (`upgrade_needs_drain`) to migrate a version 1 catalogue that is not
 drained: one with the stop, a hold, a queued run, an assignment without its verdict, an unanswered command,
 or a node name or identity over the bound. It names every cause and leaves the catalogue's files as they
 were. A version 1 catalogue whose id is not 32 hexadecimal characters is `catalogue_unsupported`. A drained
 one is migrated on the start path and keeps every row, and the result is checked before the migration commits.
-
-The upgrade of this protocol version needs that drain. A later upgrade that keeps the version needs none.
 
 A directory that passes the check is marked at once. From then on every start over it, over live engines
 too, follows the ordinary rules of this page and does not repeat the check. An a1 directory with

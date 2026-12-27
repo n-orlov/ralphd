@@ -209,7 +209,7 @@ exist is an empty page, and reads answer under the stop and a hold. `backup` com
 | `GET /healthz` | none needed | `{}`: the process is alive |
 | `GET /api/v1/meta` | none needed | `controller_id` (the catalogue's id), `api_version` (`1`) and `auth` (`token` or `none`) |
 | `GET /api/v1/whoami` | `viewer` | the principal's `id`, `name` and `role`: a token's, or `local` under `auth` `none` |
-| `GET /api/v1/runs` | `viewer` | a [page](#pages) of the runs: each one's `run_id`, `owner_job`, `node`, `installation` and `created_generation`. `node` narrows it to the runs of one node |
+| `GET /api/v1/runs` | `viewer` | a [page](#pages) of the runs: each one's `run_id`, `owner_job`, `node`, `installation`, `created_generation` and `legacy`. `node` narrows it to the runs of one node |
 | `GET /api/v1/runs/{id}` | `viewer` | [one run](#catalogue-reads), as `runs` lists it |
 | `GET /api/v1/jobs` | `viewer` | a page of the jobs; `run` narrows it to one run's |
 | `GET /api/v1/assignments` | `viewer` | a page of the assignments; `run` narrows it to one run's |
@@ -261,6 +261,8 @@ snapshot in which the token is judged again. They answer under the stop and a ho
   names has no row until its first assignment: all but its `run_id` is `null`. A run that neither a job nor
   a run row names is `404` `run_not_found`. A filtered listing of such a run, or of a node with no run, is
   an empty page.
+- **A run from before the upgrade** is `legacy` `true` in `runs` and in one run
+  ([the upgrade from a1](distributed.md#the-upgrade-from-a1)).
 - **A node's manifest.** `nodes` shows each node's `manifest_bytes`, `manifest_limit`, `manifest_warning`
   and `refused` ([the manifest's limit](distributed.md#the-manifests-limit)). A run or a job that waits for
   a node refused `manifest_too_large` has `waiting_on`, with the `node` and `refused`, in `runs`, `jobs`
