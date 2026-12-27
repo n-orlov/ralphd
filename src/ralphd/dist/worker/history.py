@@ -249,15 +249,13 @@ def _entity_tag(found: os.stat_result) -> str:
 
 def _range(wanted: list[int | None] | None, size: int) -> tuple[int, int, bool]:
     """Where the body of a download of `size` bytes starts and ends, and whether it is a part of them.
-    `wanted` is the one range asked for, its first and last byte, or ``None`` and a suffix's length. A
-    suffix of an empty file is the whole of it, as no part of it can be named."""
+    `wanted` is the one range asked for, its first and last byte, or ``None`` and a suffix's length. No
+    range holds a byte of an empty file."""
     if wanted is None:
         return 0, size, False
     first, last = wanted
     if first is None:
         assert last is not None
-        if last and not size:
-            return 0, 0, False
         start, end = max(0, size - last), size
     else:
         start = first

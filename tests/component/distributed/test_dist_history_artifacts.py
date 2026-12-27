@@ -295,6 +295,7 @@ async def test_two_range_headers_get_the_whole_file(world, node) -> None:
 
 @pytest.mark.parametrize(("content", "asked"), [
     (CONTENT, f"bytes={SIZE}-"), (CONTENT, f"bytes={SIZE + 5}-{SIZE + 9}"), (CONTENT, "bytes=-0"), (b"", "bytes=0-"),
+    (b"", "bytes=-5"),
 ])
 async def test_a_range_with_no_byte_of_the_file_is_416(world, node, content: bytes, asked: str) -> None:
     async with reading(world, node) as api_:
@@ -308,14 +309,14 @@ async def test_a_range_with_no_byte_of_the_file_is_416(world, node, content: byt
         await api_.freed()
 
 
-async def test_an_empty_file_is_whole_with_a_suffix_or_without(world, node) -> None:
+async def test_an_empty_file_is_downloaded_whole(world, node) -> None:
     async with reading(world, node) as api_:
         written(node)
         put(api_, "a", b"")
 
-        for headers in ((), ("Range: bytes=-5",)):
-            status, said, body = await whole(api_, "a", *headers)
-            assert (status, body, said["content-length"]) == (200, b"", "0") and said["etag"]
+        status, said, body = await whole(api_, "a")
+
+        assert (status, body, said["content-length"]) == (200, b"", "0") and said["etag"]
 
 
 async def test_if_range_gives_the_part_only_for_the_file_s_own_tag(world, node) -> None:

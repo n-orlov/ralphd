@@ -368,9 +368,9 @@ credential file and anything that is no regular file are `404` `not_found`. A cr
 with a leading dot or without.
 
 **One range** (`Range: bytes=a-b`, `bytes=a-` or `bytes=-n`) is answered `206` with `Content-Range`, and one
-that holds no byte of the file `416` `range_not_satisfiable` with `Content-Range: bytes */<size>`. Several
-ranges, and a `Range` that is no range of bytes, get the whole file, `200`, and so does a suffix of an empty
-one. With `If-Range` the part is answered only when it is the file's own entity tag; any other value, a weak
+that holds no byte of the file, any range of an empty one, `416` `range_not_satisfiable` with
+`Content-Range: bytes */<size>`. Several ranges, and a `Range` that is no range of bytes, get the whole file,
+`200`. With `If-Range` the part is answered only when it is the file's own entity tag; any other value, a weak
 tag or a date gets the whole file.
 
 A file that is replaced, written or shortened while it is read ends the answer short of its length.
