@@ -1,5 +1,8 @@
 """The API listener (PRD Decisions 4 and 8): ``uvicorn``, embedded in the controller's event loop.
 
+The application finds in each request's scope, as ``ralphd.abort``, what drops its client's connection
+with whatever is buffered for it: an answer that is cut must not wait for a client that takes nothing.
+
 Its signal handlers are off: a signal does to the controller what it does without an API. It writes no
 access log, so that no request's query string or headers are logged (B.7), takes nothing from a
 proxy's forwarding headers, serves no websocket and names no server software. The socket is bound here,
@@ -13,6 +16,7 @@ import contextlib
 import socket
 import ssl as _ssl
 from collections.abc import Iterator
+from functools import partial
 from typing import Any
 
 import uvicorn
@@ -55,13 +59,27 @@ class ApiListener:
             self._task.exception()  # read, so that the loop does not log it again
 
 
+def _abort(server: _Server, client: Any) -> None:
+    """Drop the connection of `client`, the address a request's scope gives, without sending what waits."""
+    for connection in list(server.server_state.connections):
+        if getattr(connection, "client", None) == client:
+            connection.transport.abort()
+
+
 async def open_listener(app: Any, host: str, port: int, *, ssl: _ssl.SSLContext | None) -> ApiListener:
     """Serve `app` at the address literal `host`, over TLS when `ssl` is given; `OSError` when it cannot."""
     ipv6 = ":" in host
     sock = socket.create_server((host, port), family=socket.AF_INET6 if ipv6 else socket.AF_INET)
     try:
+        server: _Server
+
+        async def serving(scope: Any, receive: Any, send: Any) -> None:
+            if scope["type"] == "http":
+                scope["ralphd.abort"] = partial(_abort, server, scope["client"])
+            await app(scope, receive, send)
+
         config = uvicorn.Config(
-            app,
+            serving,
             access_log=False,
             http="h11",
             lifespan="off",

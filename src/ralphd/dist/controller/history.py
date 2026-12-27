@@ -18,7 +18,13 @@ body the whole response, waits for the worker's `end`** [``last_byte_waits_for_e
 lost link or a wrong length the client's connection is dropped without a clean end.
 
 A window of the logs says in its head's headers the size of the stream, where it starts, the cursor after
-it and whether it reaches the end.
+it and whether it reaches the end. An artifact is answered as an attachment, with its entity tag, and the
+one range a request asks for as `206`, unless its `If-Range` names another tag.
+
+**An answer is cut** (B.4, E.2) when the token that asked for it is revoked or expires, looked at again
+every `AUTHORITY_EVERY` seconds, and when its client has taken nothing for the download stall time since the
+head: the call is disposed of, and the client's connection is dropped without a clean end. Before the
+head, an end of the token is answered `401`.
 """
 
 from __future__ import annotations
@@ -27,28 +33,37 @@ import asyncio
 import re
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
+from urllib.parse import quote
 
 from ralphd.dist import admin
 from ralphd.dist.controller import assignments, audit, authority, calling
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Ledger, View
 from ralphd.dist.protocol import codec, seam
+from ralphd.dist.protocol.clock import Timer
 
 # a history read's refusals whose status is not the one of the other writes and reads
 STATUS: Mapping[str, int] = {"not_assigned": 404}
 # a worker that could not read the file, or one that answered what no finite read is
 UNREADABLE = "history_unreadable"
+UNSATISFIABLE = "range_not_satisfiable"
+AUTHORITY_EVERY = 2.0  # seconds; an answer ends within 5 of its token's end (B.4)
 # the reasons a worker, or the call itself, may end a call with before its head
 ENDED: frozenset[str] = frozenset(
     {
         "not_found", "not_recorded", "history_incomplete", "bad_cursor", "busy", calling.WORKER_SILENT,
-        calling.LINK_LOST,
+        calling.LINK_LOST, UNSATISFIABLE,
     }
 )
 _CURSOR = re.compile(r"[A-Za-z0-9_-]{1,1024}\Z")
+_ENTITY_TAG = re.compile(r'"[0-9a-f]{32}"\Z')
+# one range of bytes: a first and perhaps a last, or a suffix's length
+_RANGE = re.compile(r"[Bb][Yy][Tt][Ee][Ss]=[ \t]*(?:([0-9]+)-([0-9]*)|-([0-9]+))[ \t]*\Z")
+_FAR = codec.INT_LIMIT - 1  # past any file's end, and the most a frame carries
 
 JSON = b"application/json"
 TEXT = b"text/plain; charset=utf-8"
+BYTES = b"application/octet-stream"
 
 Send = Callable[[dict[str, Any]], Awaitable[None]]
 Receive = Callable[[], Awaitable[Mapping[str, Any]]]
@@ -73,15 +88,19 @@ class Read:
         self.arguments = arguments
 
     async def __call__(self, scope: Mapping[str, Any], receive: Receive, send: Send) -> None:
+        if self.operation == "artifact":
+            self.arguments = {**self.arguments, **_range_asked(scope["headers"])}
         try:
             call = self._admit()
         except admin.Refused as refused:
             await self._refuse(send, refused.reason)
             return
         leaving = asyncio.ensure_future(_leaving(receive, call))
+        watch = _Watch(self, call, scope.get("ralphd.abort"))
         try:
-            await self._answer(call, send)
+            await self._answer(call, watch, send)
         finally:
+            watch.stop()
             leaving.cancel()
             call.leave()
             self.controller.clients.leave()
@@ -114,42 +133,46 @@ class Read:
             self.controller.clients.leave()
             raise
 
-    async def _answer(self, call: calling.Call, send: Send) -> None:
+    async def _answer(self, call: calling.Call, watch: _Watch, send: Send) -> None:
         """The response of `call`. Returning with it unfinished drops the client's connection."""
         await _until(call, lambda: call.head is not None or call.outcome is not None)
+        if watch.ended is not None:
+            await self._refuse(send, watch.ended)
+            return
         if call.head is None:
-            reason, _, missing = str(call.outcome).partition(":")  # `history_incomplete:<iteration>`
+            reason, _, detail = str(call.outcome).partition(":")  # `history_incomplete:<iteration>`
             if reason not in ENDED:
                 reason = UNREADABLE
             if call.outcome != calling.LEFT:
-                await self._refuse(send, reason, missing)
+                await self._refuse(send, reason, detail)
             return
         length = call.head["length"]
         if length is None:  # no finite body is a follower's
             await self._refuse(send, UNREADABLE)
             return
-        content = TEXT if "name" in self.arguments or self.operation == "logs" else JSON
-        said: list[tuple[bytes, bytes]] | None = []
-        if self.operation == "logs":
-            said = _window_headers(call.head["about"], length)
-            if said is None:
-                await self._refuse(send, UNREADABLE)
-                return
+        answer = self._headed(call.head["about"], length)
+        if answer is None:
+            await self._refuse(send, UNREADABLE)
+            return
+        status, content, said = answer
         held = seam.enabled("last_byte_waits_for_end")
         if not length:
             if held:
                 await _until(call, lambda: call.outcome is not None)
-                if call.outcome != calling.END:  # a head that announces what never comes: no end is clean
-                    await send(_start(200, content, 1, said))
+                if watch.ended is not None:
+                    await self._refuse(send, watch.ended)
                     return
-            await send(_start(200, content, 0, said))
-            await send({"type": "http.response.body", "body": b""})
+                if call.outcome != calling.END:  # a head that announces what never comes: no end is clean
+                    await send(_start(status, content, 1, said))
+                    return
+            await watch.send(send, _start(status, content, 0, said))
+            await watch.send(send, {"type": "http.response.body", "body": b""})
             return
-        await send(_start(200, content, length, said))
+        await watch.send(send, _start(status, content, length, said))
         sent, last = 0, b""
         while True:
             await _until(call, lambda: bool(call.data) or call.outcome is not None)
-            if not call.data:
+            if watch.cut or not call.data:
                 break
             body = call.data[0]
             if sent + len(last) + len(body) > length:
@@ -157,22 +180,165 @@ class Read:
             if held and sent + len(body) == length:
                 body, last = body[:-1], body[-1:]
             if body:
-                await send({"type": "http.response.body", "body": body, "more_body": True})
+                await watch.send(send, {"type": "http.response.body", "body": body, "more_body": True})
                 sent += len(body)
             call.take()
-        if call.outcome == calling.END and sent + len(last) == length:
-            await send({"type": "http.response.body", "body": last})
+        if not watch.cut and call.outcome == calling.END and sent + len(last) == length:
+            await watch.send(send, {"type": "http.response.body", "body": last})
 
-    async def _refuse(self, send: Send, reason: str, missing: str = "") -> None:
-        """Say the refusal, with the iteration whose record is `missing` when the worker named one."""
+    def _headed(
+        self, about: Mapping[str, Any], length: int
+    ) -> tuple[int, bytes, list[tuple[bytes, bytes]]] | None:
+        """The status, the content type and the further headers of the answer whose head the worker
+        sent; None when that head is none of this operation's."""
+        if self.operation == "logs":
+            said = _window_headers(about, length)
+            return None if said is None else (200, TEXT, said)
+        if self.operation == "artifact":
+            found = _download_headers(about, length, str(self.arguments["name"]))
+            return None if found is None else (found[0], BYTES, found[1])
+        return 200, TEXT if "name" in self.arguments else JSON, []
+
+    async def _refuse(self, send: Send, reason: str, detail: str = "") -> None:
+        """Say the refusal, with what the worker named beside its reason: the iteration whose record is
+        missing, or the size that no part of the range asked for lies in."""
         self.controller.refusals.tally(self.ledger, self.asked, reason)
         status = STATUS.get(reason, admin.STATUS[reason])
-        named = {}
-        if reason == "history_incomplete" and missing.isascii() and missing.isdigit() and len(missing) < 10:
-            named["iteration"] = int(missing)
+        named, more = {}, []
+        number = int(detail) if detail.isascii() and detail.isdigit() and len(detail) < 19 else None
+        if number is not None and reason == "history_incomplete":
+            named["iteration"] = number
+        if number is not None and reason == UNSATISFIABLE:
+            more.append((b"content-range", f"bytes */{number}".encode("ascii")))
         said = codec.canonical_dumps({**admin.refusal(reason), **named, "status": status})
-        await send(_start(status, JSON, len(said)))
+        await send(_start(status, JSON, len(said), more))
         await send({"type": "http.response.body", "body": said})
+
+
+class _Watch:
+    """What cuts the answer of one read: the end of the token that asked, and a client that takes nothing
+    of an answer it has the head of."""
+
+    def __init__(self, read: Read, call: calling.Call, abort: Callable[[], None] | None) -> None:
+        """`abort` drops the client's connection with what is buffered for it."""
+        self.read = read
+        self.call = call
+        self.abort = abort
+        self.clock = read.controller.clock
+        self.cut = False
+        self.ended: str | None = None  # why the token is no good any more
+        self._started = False  # the head is given to the client's socket
+        self._authority: Timer | None = None
+        self._stall: Timer | None = None
+        if read.asked.principal is not None and read.asked.principal.by_token:
+            self._look_later()
+
+    async def send(self, send: Send, message: dict[str, Any]) -> None:
+        """Give the client's socket `message`. While it takes none of it, the call is lent no more
+        credit."""
+        if not self._started:
+            self._started = True
+            self._progress()
+        waiting = False
+
+        def blocked() -> None:
+            nonlocal waiting
+            waiting = True
+            self.call.takes(False)
+
+        handle = asyncio.get_running_loop().call_soon(blocked)  # runs only if the send does not return
+        try:
+            await send(message)
+        finally:
+            handle.cancel()
+            if waiting:
+                self.call.takes(True)
+        self._progress()
+
+    def stop(self) -> None:
+        for timer in (self._authority, self._stall):
+            if timer is not None:
+                timer.cancel()
+
+    def _progress(self) -> None:
+        if self.cut:
+            return
+        if self._stall is not None:
+            self._stall.cancel()
+        self._stall = self.clock.call_later(self.read.controller.download_stall, self._cut)
+
+    def _look_later(self) -> None:
+        self._authority = self.clock.call_later(AUTHORITY_EVERY, self._look)
+
+    def _look(self) -> None:
+        def look(view: View) -> None:
+            authority.still_holds(view, self.read.asked.principal, now=self.clock.time())
+
+        try:
+            self.read.ledger.read(look)
+        except admin.Refused as refused:
+            self.ended = refused.reason
+            self._cut()
+            return
+        self._look_later()
+
+    def _cut(self) -> None:
+        self.cut = True
+        self.stop()
+        self.call.leave()  # disposed of, whatever the client still waits for
+        if self._started and self.abort is not None:
+            self.abort()
+
+
+def _range_asked(headers: list[tuple[bytes, bytes]]) -> dict[str, Any]:
+    """The one range that the request asks for, and its `If-Range`. Nothing of a request with no range or
+    several, or one that is no range of bytes: it gets the whole file."""
+    ranges = [value.decode("latin-1").strip() for name, value in headers if name == b"range"]
+    found = _RANGE.match(ranges[0]) if len(ranges) == 1 else None
+    if found is None:
+        return {}
+    first, last, suffix = (None if one in (None, "") else min(int(one[:20]), _FAR) for one in found.groups())
+    if suffix is not None:
+        wanted = [None, suffix]
+    elif last is not None and last < int(first or 0):
+        return {}
+    else:
+        wanted = [first, last]
+    asked: dict[str, Any] = {"range": wanted}
+    conditions = [value.decode("latin-1").strip() for name, value in headers if name == b"if-range"]
+    if conditions:  # a weak tag, a date and two of them are no tag of a file's: the whole file then
+        asked["if_range"] = conditions[0] if len(conditions) == 1 and len(conditions[0]) <= 64 else ""
+    return asked
+
+
+def _download_headers(
+    about: Mapping[str, Any], length: int, name: str
+) -> tuple[int, list[tuple[bytes, bytes]]] | None:
+    """The status and headers of the download of the artifact `name` whose head the worker sent; None for
+    what is none."""
+    tag, size, start, partial = (about.get(one) for one in ("etag", "size", "start", "partial"))
+    if type(tag) is not str or not _ENTITY_TAG.match(tag) or type(size) is not int or type(start) is not int:
+        return None
+    if type(partial) is not bool or not 0 <= start <= size - length:
+        return None
+    if partial and not length or not partial and (start or length != size):
+        return None
+    headers = [
+        (b"accept-ranges", b"bytes"),
+        (b"etag", tag.encode("ascii")),
+        (b"content-disposition", _attachment(name.rsplit("/", 1)[-1])),
+    ]
+    if partial:
+        headers.append((b"content-range", f"bytes {start}-{start + length - 1}/{size}".encode("ascii")))
+    return 206 if partial else 200, headers
+
+
+def _attachment(name: str) -> bytes:
+    """``Content-Disposition`` of a download named `name`: the name percent-encoded, and beside it, for a
+    client that reads no other, one of the printable ASCII characters that need no escape."""
+    plain = "".join(one if " " <= one <= "~" and one not in '"\\%' else "_" for one in name)
+    said = f"attachment; filename=\"{plain}\"; filename*=UTF-8''{quote(name, safe='')}"
+    return said.encode("ascii")
 
 
 def _window_headers(about: Mapping[str, Any], length: int) -> list[tuple[bytes, bytes]] | None:

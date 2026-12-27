@@ -90,6 +90,7 @@ STATUS: dict[str, int] = {
     "not_recorded": 404,
     "history_incomplete": 502,
     "history_unreadable": 502,
+    "range_not_satisfiable": 416,
     "link_lost": 503,
 }
 

@@ -108,7 +108,7 @@ def _limit(value: str | None) -> Any:
 
 
 PAGED = frozenset({"limit", "cursor"})
-# a page of a run's iterations: how many it holds when the request says none, and the most
+# a page of a run's iterations or artifacts: how many it holds when the request says none, and the most
 ITERATIONS = 100
 MAX_ITERATIONS = 500
 # how many bytes of the logs a window holds when the request says neither a limit nor a tail
@@ -165,6 +165,19 @@ def _page_asked(call: Call) -> dict[str, Any]:
         if found is None:
             raise admin.Refused("bad_cursor")
         after = found
+    return {"after": after, "limit": limit}
+
+
+def _artifacts_asked(call: Call) -> dict[str, Any]:
+    """What a page of artifacts asks: the name it follows and how many it may hold."""
+    limit = _limit(call.query.get("limit", str(ITERATIONS)))
+    if not isinstance(limit, int) or not 1 <= limit <= MAX_ITERATIONS:
+        raise admin.Refused("bad_limit")
+    after = None
+    if (cursor := call.query.get("cursor")) is not None:
+        after = cursors.artifact_of(cursor, str(call.asked.target))
+        if after is None:
+            raise admin.Refused("bad_cursor")
     return {"after": after, "limit": limit}
 
 
@@ -309,6 +322,11 @@ ROUTES: tuple[Route, ...] = (
         history=True,
     ),
     Route(READ, "/api/v1/runs/{id}/cost", "history", _history("cost"), history=True),
+    Route(
+        READ, "/api/v1/runs/{id}/artifacts", "history", _history("artifacts", _artifacts_asked), query=PAGED,
+        history=True,
+    ),
+    Route(READ, "/api/v1/runs/{id}/artifacts/{name:any}", "history", _history("artifact"), history=True),
     Route(
         READ, "/api/v1/runs/{id}/logs", "logs", _history("logs", _window_asked),
         query=frozenset({"cursor", "limit", "tail", "iteration"}), history=True,

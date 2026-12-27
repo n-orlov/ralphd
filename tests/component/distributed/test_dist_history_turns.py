@@ -52,10 +52,15 @@ async def test_no_read_of_a_history_takes_more_than_a_frame_s_worth_in_a_turn(wo
 
 def body_of(node, operation: str, assignments: list[str]) -> worker_reading.Body:
     make = history.operations(str(node.run_root), node.records)[operation]
-    return make({"run": "run-1", "assignments": assignments, "after": 0, "limit": 100})
+    arguments: dict[str, Any] = {"run": "run-1", "assignments": assignments, "after": 0, "limit": 100}
+    if operation.startswith("artifact"):
+        arguments.update(after=None, name="report.txt")
+    return make(arguments)
 
 
-@pytest.mark.parametrize("operation", ["status", "tasks", "documents", "iterations", "cost", "logs"])
+@pytest.mark.parametrize(
+    "operation", ["status", "tasks", "documents", "iterations", "cost", "logs", "artifacts", "artifact"]
+)
 async def test_the_records_of_several_assignments_are_not_read_in_one_turn(node, monkeypatch, operation: str) -> None:
     await node.take_assignments()
     written(node, finished=True)
@@ -73,7 +78,9 @@ async def test_the_records_of_several_assignments_are_not_read_in_one_turn(node,
     assert turns.bounded() >= 3 * (FRAME - 1)
 
 
-@pytest.mark.parametrize("operation", ["status", "tasks", "documents", "iterations", "cost", "logs"])
+@pytest.mark.parametrize(
+    "operation", ["status", "tasks", "documents", "iterations", "cost", "logs", "artifacts", "artifact"]
+)
 async def test_a_read_given_up_in_the_middle_of_an_assignment_record_holds_no_file(node, operation: str) -> None:
     await node.take_assignments()
     assigned(node, 3 * FRAME)

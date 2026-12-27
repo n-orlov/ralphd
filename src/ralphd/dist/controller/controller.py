@@ -76,6 +76,7 @@ class Controller:
         link_max_calls: int = LIMITS["link_max_calls"],
         link_credit_frames: int = LIMITS["link_credit_frames"],
         max_clients: int = LIMITS["max_clients"],
+        download_stall: float = LIMITS["download_stall_timeout"],
         call_limit: float = CALL_LIMIT_FLOOR,
     ) -> None:
         """`clock` times every deadline and interval of this controller and dates its link history.
@@ -87,7 +88,7 @@ class Controller:
         `auth` is the mode of a client's credential (B.3): the start gives it from the configuration.
         `max_unwelcomed` bounds the worker connections that have no welcome yet. `link_max_calls`,
         `link_credit_frames` and `max_clients` are the run service's limits, and `call_limit` the seconds of each
-        deadline of its calls."""
+        deadline of its calls. A download whose client takes nothing for `download_stall` seconds is cut."""
         self.clock = clock
         self.retransmit_interval = retransmit_interval
         self.request_timeout = request_timeout
@@ -101,6 +102,7 @@ class Controller:
         self.link_credit_frames = link_credit_frames
         self.clients = Clients(max_clients)
         self.call_limit = call_limit
+        self.download_stall = download_stall
         # each worker connection that has no welcome yet, with its deadline
         self.unwelcomed: dict[Any, Any] = {}
         # connection without a welcome -> the id of the key its opening proved, when it proved one

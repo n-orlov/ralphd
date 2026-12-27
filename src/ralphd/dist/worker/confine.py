@@ -17,7 +17,7 @@ import errno
 import os
 import stat
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 
 from ralphd.dist.protocol import seam
 from ralphd.dist.protocol.durable import REAL, Filesystem
@@ -72,6 +72,52 @@ def list_confined(run_root: str, run: str, name: str, fs: Filesystem = REAL) -> 
             return fs.names_in(directory)
         finally:
             os.close(directory)
+    finally:
+        os.close(top)
+
+
+def tree_confined(
+    run_root: str, run: str, name: str, fs: Filesystem = REAL, *, turn: int = 64
+) -> Generator[str | None, None, None]:
+    """The names below the directory `name` of the run `run` that are no directory, each relative to it:
+    files, links and special files alike, which `open_confined` judges. No link is followed, to a
+    directory either. ``None`` after every `turn` entries, and after each directory: the reader's turn
+    may end there. Nothing when `name` is not there, `Outside` when something else is at its place."""
+    top = os.open(os.path.join(run_root, run), _DIRECTORY)
+    try:
+        waiting: list[tuple[str, ...]] = [()]  # the directories still to list, as their parts below `name`
+        while waiting:
+            parts = waiting.pop()
+            directory = os.dup(top)
+            try:
+                for part in (name, *parts):  # one component at a time, none of them a link
+                    try:
+                        within = fs.open_at(part, _DIRECTORY, directory)
+                    except FileNotFoundError:
+                        break
+                    except OSError as exc:
+                        if exc.errno not in (errno.ELOOP, errno.ENOTDIR, errno.ENAMETOOLONG):
+                            raise
+                        if not parts:
+                            raise Outside(name) from None
+                        break  # swapped since it was listed
+                    os.close(directory)
+                    directory = within
+                else:
+                    for count, entry in enumerate(fs.names_in(directory), 1):
+                        if not count % turn:
+                            yield None
+                        try:
+                            found = fs.stat_at(entry, directory)
+                        except FileNotFoundError:
+                            continue
+                        if stat.S_ISDIR(found.st_mode):
+                            waiting.append((*parts, entry))
+                        else:
+                            yield "/".join((*parts, entry))
+            finally:
+                os.close(directory)
+            yield None
     finally:
         os.close(top)
 

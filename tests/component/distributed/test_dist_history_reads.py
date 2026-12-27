@@ -59,7 +59,7 @@ def written(node, run: str = "run-1", *, finished: bool = False) -> None:
     """What the engine of `run`'s first epoch writes of its history."""
     engine = History(
         node.run_root / run, assignment=run.replace("run", "a"), epoch=1, clock=FakeClock(), fs=Filesystem(),
-        shape=Shape(events=3, iterations=2, log_bytes=64, documents=DOCUMENTS),
+        shape=Shape(events=3, iterations=2, log_bytes=64, documents=DOCUMENTS, artifacts={"report.txt": 100}),
     )
     engine.start()
     if finished:

@@ -51,6 +51,8 @@ OPERATIONS = {
     "/api/v1/runs/{id}/iterations": "iterations",
     "/api/v1/runs/{id}/cost": "cost",
     "/api/v1/runs/{id}/logs": "logs",
+    "/api/v1/runs/{id}/artifacts": "artifacts",
+    "/api/v1/runs/{id}/artifacts/{name:any}": "artifacts/report.txt",
 }
 SEEDED = ("a-1", "a-2", "a-3")
 REAL_RESENDS = assignments.resends_for  # `world` puts its own in place
@@ -97,6 +99,10 @@ class Around(Reading):
             elif asked == "logs":
                 logs = [(run_dir / "iterations" / f"{n:04d}" / OUTPUT_FILENAME) for n in self.iterations(run, epochs)]
                 assert body == b"".join(log.read_bytes() for log in logs)
+            elif asked == "artifacts":
+                assert "report.txt" in [one["name"] for one in codec.decode(body)["items"]]
+            elif asked.startswith("artifacts/"):
+                assert body == (run_dir / asked).read_bytes()
             elif asked in ("iterations", "cost"):
                 assert [one["number"] for one in json.loads(body)["items"]] == self.iterations(run, epochs), path
             else:

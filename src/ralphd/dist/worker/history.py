@@ -1,6 +1,6 @@
 """What the worker answers of a run's history, from its run directory (PRD E.4): ``status``, ``tasks``,
-the state ``documents``, listed or one by its name, a page of its ``iterations``, its ``cost`` and a
-window of its ``logs``.
+the state ``documents``, listed or one by its name, a page of its ``iterations``, its ``cost``, a
+window of its ``logs``, a page of its ``artifacts`` and one ``artifact``, whole or a range of it.
 
 Each is a body of the run service (``ralphd.dist.worker.reading``), so its disk work runs in the
 readers' pool under the call's budget. Its file is opened through ``ralphd.dist.worker.confine``. The
@@ -27,10 +27,17 @@ the bytes there when it was opened: from a place, at most ``limit`` of them, or 
 forward to a line start, which the start of an iteration's log is one of. An iteration whose log or
 record is not there while a later one exists is ``history_incomplete:<number>``; the latest one's log may
 not be written yet, and is then empty. A place the stream has not is ``bad_cursor``.
+
+``artifacts`` are the files under the run's ``artifacts/``, in the order of their names; a name that no
+request could ask for, with a control character or not UTF-8, is not listed, and neither is a credential
+file. An ``artifact`` has a strong entity tag, made of what the file system says of the file, and its last
+check refuses one that was replaced or written since its head, not only one that was shortened.
 """
 
 from __future__ import annotations
 
+import bisect
+import hashlib
 import json
 import math
 import os
@@ -52,6 +59,7 @@ TASKS_FILE = "tasks.json"
 _PRD = "prd.md"
 DOCUMENTS: tuple[str, ...] = ("notes.md", "review-findings.md", f"composite-{_PRD}", "debt.md")
 ITERATIONS_DIR = "iterations"
+ARTIFACTS_DIR = "artifacts"
 META_FILE = "meta.json"
 META_BYTES = 256 * 1024  # the most an iteration's record may hold to be read
 _SOURCE = re.compile(r"([1-9][0-9]{0,17})\.jsonl\Z")
@@ -61,6 +69,13 @@ NOT_FOUND = "not_found"
 NOT_RECORDED = "not_recorded"
 HISTORY_INCOMPLETE = "history_incomplete"
 BAD_CURSOR = "bad_cursor"
+UNSATISFIABLE = "range_not_satisfiable"
+# the credential files of 0.x, which no artifact is: by name, by ending, and by the directory they are in
+_CREDENTIAL_NAMES = ("gitconfig", ".gitconfig", "git-credentials", ".git-credentials", "netrc", ".netrc")
+_CREDENTIAL_ENDINGS = (".env", ".vars")
+_CREDENTIALS_DIR = ".creds"
+# how many artifacts of a page are looked at in one turn of a thread
+_LOOKED_AT_IN_A_TURN = 16
 # how many iterations are sized in one turn of a thread, each with its record and its log to open
 _SIZED_IN_A_TURN = 16
 
@@ -71,6 +86,27 @@ Pieces = Generator[bytes, None, None]
 
 def _document(place: tuple[str, ...]) -> bool:
     return len(place) == 1 and place[0] in DOCUMENTS
+
+
+def _nameable(name: str) -> bool:
+    """Whether a request can ask for `name`: it is text, with no control character."""
+    if any(ord(one) < 0x20 or 0x7F <= ord(one) < 0xA0 for one in name):
+        return False
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _artifact(place: tuple[str, ...]) -> bool:
+    """Whether the file at `place` is an artifact: under ``artifacts/``, and no credential file."""
+    if len(place) < 2 or place[0] != ARTIFACTS_DIR or not all(map(_nameable, place)):
+        return False
+    name = place[-1].lower()
+    if name in _CREDENTIAL_NAMES or name.endswith(_CREDENTIAL_ENDINGS):
+        return False
+    return _CREDENTIALS_DIR not in place
 
 
 class Run:
@@ -161,6 +197,74 @@ class File:
         self.recording.close()  # and the record it was in the middle of
         if self.fd is not None:
             self.run.fs.close(self.fd)
+
+
+class Artifact(File):
+    """The body that is one artifact, or the one range of it that was asked for."""
+
+    def __init__(self, run: Run, arguments: Mapping[str, Any]) -> None:
+        super().__init__(run, f"{ARTIFACTS_DIR}/{arguments['name']}", _artifact)
+        self.asked: list[int | None] | None = arguments.get("range")
+        self.if_range: str | None = arguments.get("if_range")
+        self.end = 0  # where the body ends in the file
+
+    def head(self) -> tuple[int, dict[str, Any]] | None:
+        if not _nameable(self.name):
+            raise reading.Refused(NOT_FOUND)
+        if (said := super().head()) is None:
+            return None
+        size = said[0]
+        assert self.found is not None
+        tag = _entity_tag(self.found)
+        wanted = self.asked if self.if_range in (None, tag) else None
+        start, self.end, partial = _range(wanted, size)
+        self.offset = start
+        return self.end - start, {"etag": tag, "size": size, "start": start, "partial": partial}
+
+    def read(self, limit: int) -> bytes:
+        assert self.fd is not None
+        data = self.run.fs.read_range(self.fd, self.offset, min(self.offset + limit, self.end))
+        self.offset += len(data)
+        return data
+
+    def check(self) -> None:
+        assert self.fd is not None and self.found is not None
+        if _stamp(os.fstat(self.fd)) != _stamp(self.found):
+            raise reading.Refused(reading.CHANGED)
+        again, now = _again(self.run, self.name, self.own)
+        self.run.fs.close(again)
+        if _stamp(now) != _stamp(self.found):
+            raise reading.Refused(reading.CHANGED)
+
+
+def _stamp(found: os.stat_result) -> tuple[int, ...]:
+    """What changes when a file is replaced or written: its change time is the one no writer can set."""
+    return found.st_dev, found.st_ino, found.st_size, found.st_mtime_ns, found.st_ctime_ns
+
+
+def _entity_tag(found: os.stat_result) -> str:
+    said = ":".join(map(str, _stamp(found))).encode("ascii")
+    return f'"{hashlib.sha256(said).hexdigest()[:32]}"'
+
+
+def _range(wanted: list[int | None] | None, size: int) -> tuple[int, int, bool]:
+    """Where the body of a download of `size` bytes starts and ends, and whether it is a part of them.
+    `wanted` is the one range asked for, its first and last byte, or ``None`` and a suffix's length. A
+    suffix of an empty file is the whole of it, as no part of it can be named."""
+    if wanted is None:
+        return 0, size, False
+    first, last = wanted
+    if first is None:
+        assert last is not None
+        if last and not size:
+            return 0, 0, False
+        start, end = max(0, size - last), size
+    else:
+        start = first
+        end = size if last is None else min(last + 1, size)
+    if start >= end:
+        raise reading.Refused(f"{UNSATISFIABLE}:{size}")
+    return start, end, True
 
 
 def _identity(found: os.stat_result) -> tuple[int, int]:
@@ -367,6 +471,45 @@ def _cost(run: Run) -> Pieces:
     yield b'],"total":' + _encoded(total) + b"}"
 
 
+def _artifacts(run: Run, after: str | None, limit: int) -> Pieces:
+    """The artifacts whose names follow `after`, at most `limit`, each with its size, and the next page's
+    cursor."""
+    recording = yield from run.recording()
+    names = []
+    try:
+        for name in confine.tree_confined(run.run_root, run.run, ARTIFACTS_DIR, run.fs):
+            if name is None:
+                yield b""
+            else:
+                names.append(name)
+    except FileNotFoundError:
+        pass  # the run directory is gone
+    except confine.Outside:
+        raise reading.Refused(NOT_FOUND) from None
+    names = [name for name in names if _artifact((ARTIFACTS_DIR, *name.split("/")))]
+    if not names and not recording:
+        raise reading.Refused(NOT_RECORDED)
+    names.sort()
+    left = names if after is None else names[bisect.bisect_right(names, after) :]
+    yield b'{"items":['
+    listed = looked = 0
+    for name in left:
+        if listed == limit:
+            break
+        looked += 1
+        if not looked % _LOOKED_AT_IN_A_TURN:
+            yield b""
+        try:
+            fd, found = run.open(f"{ARTIFACTS_DIR}/{name}", _artifact)
+        except (confine.Outside, FileNotFoundError, UnreadableRecord):
+            continue  # a link that leads to no artifact, or a file gone since
+        run.fs.close(fd)
+        yield (b"," if listed else b"") + _encoded({"name": name, "size": found.st_size})
+        listed += 1
+    more = looked < len(left)
+    yield b'],"cursor":' + _encoded(cursors.after_artifact(run.run, left[looked - 1]) if more else None) + b"}"
+
+
 class Log(NamedTuple):
     """One iteration's log as it was when the window was opened."""
 
@@ -565,7 +708,14 @@ def operations(run_root: str, store: WorkerRecords, fs: Filesystem = REAL) -> di
     def logs(arguments: Mapping[str, Any]) -> reading.Body:
         return Window(Run(run_root, store, arguments, fs), arguments)
 
+    def artifacts(arguments: Mapping[str, Any]) -> reading.Body:
+        run = Run(run_root, store, arguments, fs)
+        return Made(lambda: _artifacts(run, arguments.get("after"), arguments["limit"]))
+
+    def artifact(arguments: Mapping[str, Any]) -> reading.Body:
+        return Artifact(Run(run_root, store, arguments, fs), arguments)
+
     return {
         "status": one(STATUS_FILE), "tasks": one(TASKS_FILE), "documents": documents,
-        "iterations": iterations, "cost": cost, "logs": logs,
+        "iterations": iterations, "cost": cost, "logs": logs, "artifacts": artifacts, "artifact": artifact,
     }

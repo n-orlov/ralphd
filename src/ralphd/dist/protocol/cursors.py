@@ -1,7 +1,8 @@
 """The cursors of a run's history (PRD E.4), opaque to clients: of a page of its iterations, the run and the
 iteration it stands after; of its logs, the run, an iteration and a byte offset in that iteration's log,
-``(0, 0)`` for the run's start, before its first iteration. The worker makes them, and the controller
-reads them back before it opens a call."""
+``(0, 0)`` for the run's start, before its first iteration; of a page of its artifacts, the run and the
+name it stands after. The worker makes them, and the controller reads them back before it opens a
+call."""
 
 from __future__ import annotations
 
@@ -14,6 +15,7 @@ from ralphd.dist.protocol import codec
 
 _PAGE = {"run": codec.STR, "after": codec.POS}
 _LOG = {"run": codec.STR, "iteration": codec.UINT, "offset": codec.UINT}
+_ARTIFACTS = {"run": codec.STR, "after": codec.STR}
 
 
 def after_iteration(run: str, number: int) -> str:
@@ -24,6 +26,17 @@ def after_iteration(run: str, number: int) -> str:
 def iteration_of(cursor: str, run: str) -> int | None:
     """The iteration that `cursor` stands after, None for what is no cursor of `run`'s."""
     said = _read(cursor, _PAGE, run)
+    return None if said is None else said["after"]
+
+
+def after_artifact(run: str, name: str) -> str:
+    """The cursor of the page that follows the artifact `name` of `run`."""
+    return _made({"run": run, "after": name})
+
+
+def artifact_of(cursor: str, run: str) -> str | None:
+    """The name that `cursor` stands after, None for what is no cursor of `run`'s artifacts."""
+    said = _read(cursor, _ARTIFACTS, run)
     return None if said is None else said["after"]
 
 

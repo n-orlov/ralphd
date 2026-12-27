@@ -231,6 +231,8 @@ exist is an empty page, and reads answer under the stop and a hold. `backup` com
 | `GET /api/v1/runs/{id}/iterations` | `viewer` | a [page](#history-reads) of the run's iterations: `items`, each iteration's record, and `cursor` |
 | `GET /api/v1/runs/{id}/cost` | `viewer` | [the recorded usage](#history-reads) of each iteration, `items`, and their `total` |
 | `GET /api/v1/runs/{id}/logs` | `viewer` | [a window](#logs) of the iterations' logs, as bytes |
+| `GET /api/v1/runs/{id}/artifacts` | `viewer` | a [page](#artifacts) of the files under the run's `artifacts/`: `items`, each a `name` and `size`, and `cursor` |
+| `GET /api/v1/runs/{id}/artifacts/{name}` | `viewer` | [one of them](#artifacts), whole or one range of it, as an attachment |
 | `GET /api/v1/jobs` | `viewer` | a page of the jobs; `run` narrows it to one run's |
 | `GET /api/v1/assignments` | `viewer` | a page of the assignments; `run` narrows it to one run's |
 | `GET /api/v1/events` | `viewer` | a page of one run's events; `run` names it (else `run_required`) |
@@ -277,7 +279,7 @@ part of the arguments.
 
 ### History reads
 
-`status`, `tasks`, `documents`, `iterations`, `cost` and `logs` are read from the run directory of the worker
+`status`, `tasks`, `documents`, `iterations`, `cost`, `logs` and `artifacts` are read from the run directory of the worker
 that has the run, as [the history reads](distributed.md#the-history-reads) say; the action of `logs` is `logs`,
 and of the others `history`. `status` and `tasks`
 are the file's bytes as `application/json`, a document's `text/plain; charset=utf-8`, each with
@@ -341,6 +343,47 @@ The answer has the exact length of the body. **A cut body is never passed off as
 for an empty one the whole answer, waits for the worker's last check. When that fails, the file having
 been replaced or shortened, the link is lost or the length is wrong, the connection is closed short of the
 announced length.
+
+#### Artifacts
+
+`artifacts` answers `{"items": [{"name", "size"}], "cursor": ...}`: the files under the run's `artifacts/`,
+each named by its path below it, in the order of the names' characters. `limit` is 1 to 500 files (100 when
+left out, else `bad_limit`) and `cursor` the value that the page before answered, `null` on the last page;
+a cursor belongs to its run, any other value is `bad_cursor`. A file added before the cursor is not in the
+pages that follow. A name that has a control character or is not UTF-8 is not listed, nor is a credential
+file or a link that leads to no artifact. A run with no artifact has an empty list, or is `404`
+`not_recorded` when none of its engines records history.
+
+`artifacts/{name}` answers one file, its `/` written as it is or as `%2F`, with:
+
+- `Content-Type: application/octet-stream` and `X-Content-Type-Options: nosniff`, whatever the file holds;
+- `Content-Disposition: attachment`, with the last part of the name percent-encoded in `filename*` and
+  beside it a `filename` of printable ASCII;
+- `Content-Length`, `Accept-Ranges: bytes` and a strong `ETag`, which changes when the file is replaced or
+  written.
+
+A name with an empty, `.` or `..` part or a control character, a link that leads out of `artifacts/`, a
+credential file and anything that is no regular file are `404` `not_found`. A credential file is one in a
+`.creds` directory, one whose name ends in `.env` or `.vars`, and `gitconfig`, `git-credentials` and `netrc`,
+with a leading dot or without.
+
+**One range** (`Range: bytes=a-b`, `bytes=a-` or `bytes=-n`) is answered `206` with `Content-Range`, and one
+that holds no byte of the file `416` `range_not_satisfiable` with `Content-Range: bytes */<size>`. Several
+ranges, and a `Range` that is no range of bytes, get the whole file, `200`, and so does a suffix of an empty
+one. With `If-Range` the part is answered only when it is the file's own entity tag; any other value, a weak
+tag or a date gets the whole file.
+
+A file that is replaced, written or shortened while it is read ends the answer short of its length.
+
+#### A cut answer
+
+Every history read, a download above all, is cut in two cases, its call disposed of and the connection
+dropped short of the announced length:
+
+- the token that asked is revoked or expires: it is looked at again every 2 seconds, so the answer ends
+  within 5. Before the answer's head this is `401` `revoked` or `expired`;
+- after the head, the client takes nothing for `download_stall_timeout` seconds (30 unless configured),
+  whatever the answer waits for. A part counts as taken once the connection's send buffer has room for it.
 
 ### Catalogue reads
 
@@ -414,6 +457,7 @@ with the reasons of its verb; the table lists those the API's routes add or shar
 | 409 | `token_name_taken` | a creation under the name of an unrevoked token |
 | 413 | `body_too_large` | a body over `max_body_bytes`; the connection is closed after it |
 | 415 | `content_type_not_json` | a write whose content type is not `application/json` |
+| 416 | `range_not_satisfiable` | a [download](#artifacts) of a range that holds no byte of the artifact |
 | 502 | `history_incomplete` | the node's worker lacks the record of an accepted assignment, or an iteration's record or log before a later one |
 | 502 | `history_unreadable` | the node's worker could not read the file |
 | 503 | `node_unreachable` | a history read of a run whose node has no welcomed link |

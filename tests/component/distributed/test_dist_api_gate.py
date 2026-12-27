@@ -392,7 +392,10 @@ def test_the_application_serves_the_table_s_routes_and_no_other(world) -> None:
         )),
         ("GET", "/api/v1/runs/{id}", "runs"),
         *(("GET", f"/api/v1/runs/{{id}}/{path}", "history")
-          for path in ("status", "tasks", "documents", "documents/{name:any}", "iterations", "cost")),
+          for path in (
+                  "status", "tasks", "documents", "documents/{name:any}", "iterations", "cost", "artifacts",
+                  "artifacts/{name:any}",
+              )),
         ("GET", "/api/v1/runs/{id}/logs", "logs"),
         ("POST", "/api/v1/runs", "submit"), ("POST", "/api/v1/runs/{id}/resume", "resume"),
         ("POST", "/api/v1/runs/{id}/abort", "abort"), ("POST", "/api/v1/runs/{id}/commands/{kind:any}", None),

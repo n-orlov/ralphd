@@ -472,6 +472,7 @@ under it, and nothing that the stop bars becomes possible through them.
 | 409 | `node_registered`, `identity_registered`, `key_not_acceptable`, `run_owned`, `held`, `command_id_reused`, `not_assigned`, `abort_not_accepted`, `already_finished`, `not_settled`, `succeeded`, `token_name_taken` |
 | 413 | `body_too_large` |
 | 415 | `content_type_not_json` |
+| 416 | `range_not_satisfiable` |
 | 500 | `backup_failed` |
 | 502 | `history_incomplete`, `history_unreadable` |
 | 503 | `stopped`, `node_absent`, `node_unreachable`, `abort_unavailable_offline`, `busy`, `worker_silent`, `link_lost` |
@@ -482,8 +483,8 @@ of this socket makes. `browser_request_refused`, `body_too_large` and `content_t
 of [the API's judgement](controller-api.md#refusals), which no line of this socket meets. `busy` is the
 refusal of [the run service's limits](#the-run-services-credit), and `worker_silent` of
 [a call no worker took up](#the-run-services-calls). `not_found`, `not_recorded`, `history_incomplete`,
-`history_unreadable` and `link_lost` are refusals of [the history reads](controller-api.md#history-reads), which
-answer `not_assigned` `404`.
+`history_unreadable`, `link_lost` and `range_not_satisfiable` are refusals of
+[the history reads](controller-api.md#history-reads), which answer `not_assigned` `404`.
 
 ### Counted refusals
 
@@ -2249,10 +2250,13 @@ of it.
 | `iterations` | the directory `iterations/` and `iterations/NNNN/meta.json` | a page: `{"items", "cursor"}` of the records after `after`, at most `limit` |
 | `cost` | the same | `{"items": [{"number", "usage"}], "total"}` of every iteration |
 | `logs` | the same, and each iteration's log | [a window of the logs](#the-logs) |
+| `artifacts` | the files under `artifacts/` | a page of `{"items": [{"name", "size"}], "cursor"}` |
+| `artifact` | one file under `artifacts/` | [the file, or a range of it](#the-artifacts) |
 
 `open`'s arguments are `run`, `assignments`, the ids of the run's accepted assignments on the node, a
-document's `name`, a page's `after`, an iteration's number, and `limit`, and a window's `iteration`, `place`,
-`limit` and `tail`. Which are accepted the catalogue alone says, whether the worker's `accepted` or an
+document's `name`, a page's `after`, an iteration's number, and `limit`, a window's `iteration`, `place`,
+`limit` and `tail`, a page of artifacts' `after`, a name, and `limit`, and a download's `name`, `range` and
+`if_range`. Which are accepted the catalogue alone says, whether the worker's `accepted` or an
 admitted manifest recorded it: an assignment committed and not yet accepted is named by no call, and a run
 with no other is `not_assigned`, its node linked. A worker that lacks the record of one of those
 assignments answers `history_incomplete`. A file that is not there is `not_found`, and `not_recorded` when none of the
@@ -2311,6 +2315,26 @@ ends with `changed`.
 last byte of a history read's body, and for an empty body the whole answer, until the worker's `end` has
 come. On an `error`, a lost link or a length other than the head's, it drops the client's connection without
 a clean end.
+
+#### The artifacts
+
+`artifacts` and `artifact` serve the regular files under the run's `artifacts/`, confined as every history
+file is, but for credential files ([the API's rules](controller-api.md#artifacts)). The listing walks the
+directories one component at a time and follows no link to one; a link to a file is listed when what it
+leads to is an artifact. It answers a page in the order of the names, with a cursor that holds the run and
+the last name looked at (`ralphd.dist.protocol.cursors`). The worker reads the whole tree for each page, with
+its turns ending between directories and every so many entries, under the call's disk budget.
+
+A download's entity tag is made of the file's device, inode, size, modification time and change time, so a
+file that is replaced or written has another. The worker resolves the range against the size the file has
+when it is opened; an unsatisfiable one ends the call with `range_not_satisfiable:<size>`. The head's `about`
+holds the `etag`, the file's `size`, the `start` of the body in it and `partial`. The last check refuses a file
+whose tag's parts differ from those at its head, at its open descriptor or at its place, so one that was
+written, even without a change of length, is `changed`.
+
+**The controller cuts an answer** whose token ends or whose client takes nothing
+([a cut answer](controller-api.md#a-cut-answer)): it gives the call up and drops the connection with what is
+buffered for it. While the client's socket is full, the call is lent no more credit.
 
 ### Following the logs
 
