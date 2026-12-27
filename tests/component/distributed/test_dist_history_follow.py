@@ -838,10 +838,12 @@ async def test_records_that_an_earlier_recording_epoch_lost_are_not_passed_over(
         _, second = resumed(world)
         await api_.accepted(second)
         wrote(api_.run_dir, epoch=2, assignment=second, iterations=2, log_bytes=30)
-        await ran(api_, second, 2)
         world.ledger.transition(lambda view: verdict("run-1", 2, second, "failed"))
         _, third = resumed(world, 3)
         await api_.accepted(third)
+        # only now: the worker reports the end, which holds the run over the verdict committed above, and a
+        # report that overtook the third acceptance would leave that unrecorded
+        await ran(api_, second, 2)
         wrote(api_.run_dir, epoch=3, assignment=third, iterations=1, log_bytes=30)
         await ran(api_, third, 3)
         unrecorded(api_.run_dir, 1, 2)
