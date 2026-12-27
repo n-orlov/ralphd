@@ -50,6 +50,8 @@ class NodeLink:
     connection: Any = None
     heard: float | None = None  # when the last frame came after the hello, on the clock
     heard_at: float | None = None  # the same moment as the clock's time of day
+    contact: int = 0  # the second of the last contact with the node that the catalogue holds from this link
+    contact_timer: Timer | None = None  # of recording what the run service's frames leave to be recorded
     numbered: int = 0  # the link number of the last numbered frame queued
     # the frames handed to this link, sent in the order they were queued
     outbox: Outbox = field(default_factory=Outbox)

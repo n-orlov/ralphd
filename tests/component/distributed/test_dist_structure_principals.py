@@ -32,6 +32,7 @@ TRANSITIONS: dict[str, str] = {
     "controller.manifest_transition.apply_hello": FRAME,
     "controller.manifest_transition.welcomed": FRAME,
     "controller.enrolment.enrol": FRAME,  # its principal is the node's own
+    "controller.delivery.commit_contact": FRAME,
     "controller.delivery.record_disconnect": FRAME,
     "controller.assignments.dispatch": FRAME,
     "controller.start.recover_backups": START,

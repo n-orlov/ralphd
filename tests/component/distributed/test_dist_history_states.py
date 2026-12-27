@@ -7,7 +7,10 @@ The controller, its API, node-a's worker and the link are real, as in ``test_dis
 from __future__ import annotations
 
 import asyncio
+import functools
 import shutil
+import sqlite3
+from datetime import datetime
 from typing import Any
 
 import pytest
@@ -16,18 +19,23 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
-from ralphd.dist.controller import audit, calling, enrolment
+from websockets.exceptions import ConnectionClosed
+
+from ralphd.dist.controller import audit, calling, enrolment, links, reads
 from ralphd.dist.controller.admin_server import Admin
+from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.delivery import stamp
 from ralphd.dist.controller.ledger import Decision, Write
-from ralphd.dist.protocol import codec, frames, line as wire
-from ralphd.testing.distfake import manifests
+from ralphd.dist.protocol import codec, frames, line as wire, transport
+from ralphd.testing.distfake import manifests, opening
+from ralphd.testing.distfake.clock import FakeClock
 from tests.component.distributed.test_dist_api_gate import listening, token
 from tests.component.distributed.test_dist_history_acceptance import OPERATIONS, around  # noqa: F401 - a fixture
 from tests.component.distributed.test_dist_history_reads import Hung, raw, reading, world, written  # noqa: F401
+from tests.component.distributed.test_dist_loopback import NODE, RUN, loopback
 from tests.component.distributed.test_dist_service_frames import hold_and_stop
 from tests.component.distributed.test_dist_worker_start import node  # noqa: F401 - a fixture
-from tests.event_wait import scaled, wait_for_event_async
+from tests.event_wait import scaled, wait_bound, wait_for_event_async
 
 pytestmark = pytest.mark.component
 
@@ -168,12 +176,112 @@ async def test_a_run_whose_node_has_no_welcomed_link_reads_stale(world, node, ar
         assert summaries(await of_the_run(world, api_.port, api_.bearer)) == [("node-a", False, None)] * 3
 
 
-async def test_the_last_contact_of_a_node_is_in_the_catalogue(world, node) -> None:  # noqa: F811
-    """A controller that has not heard of the node since its start says the admission of its last hello."""
-    async with reading(world, node):
-        admitted = now(world)
-        [found] = world.ledger.read(lambda view: view.one("SELECT contact_at FROM nodes WHERE name = 'node-a'"))
-    assert found == admitted
+@pytest.fixture
+def recording(monkeypatch) -> None:
+    """The listener of `world` records contacts, as the process start has it."""
+    monkeypatch.setattr(links, "serve_link", functools.partial(links.serve_link, record_contacts=True))
+
+
+def after_a_kill(world) -> tuple:  # noqa: F811
+    """What another controller over the same catalogue says of run-1, this one's link ends unseen."""
+    other = Controller(clock=FakeClock())
+    said = world.ledger.read(lambda view: reads.run(view, "run-1", other.links))
+    return said["stale"], said["last_contact"]
+
+
+async def test_a_killed_controller_leaves_the_last_frame_s_time(world, node, recording) -> None:  # noqa: F811
+    async with reading(world, node) as api_:
+        assert after_a_kill(world) == (True, now(world))  # the hello's
+        for _ in range(2):
+            world.controller.clock.advance(5)
+            node.clock.advance(1000)  # the worker's heartbeat, which commits nothing else
+            await wait_for_event_async(
+                lambda: api_.link.heard_at == world.controller.clock.time() or None, what="the heartbeat"
+            )
+            assert after_a_kill(world) == (True, now(world))
+
+
+async def test_a_killed_controller_leaves_the_time_of_a_history_answer(world, node, recording) -> None:  # noqa: F811
+    """The answer's own frames commit nothing; the link records the contact a second later, once."""
+    async with reading(world, node) as api_:
+        written(node)
+        world.controller.clock.advance(5)
+        heard, before = now(world), world.ledger.read(lambda view: view.generation)
+        for _ in range(2):
+            assert (await api_.get("status"))[0] == 200
+        assert world.ledger.read(lambda view: view.generation) == before
+
+        world.controller.clock.advance(1)
+
+        assert after_a_kill(world) == (True, heard)
+        assert world.ledger.read(lambda view: view.generation) == before + 1
+
+
+async def test_frames_of_one_second_record_one_contact(world, node, recording) -> None:  # noqa: F811
+    async with reading(world, node) as api_:
+        world.controller.clock.advance(5)
+        before = world.ledger.read(lambda view: view.generation)
+        for _ in range(2):
+            api_.link.heard = None
+            node.clock.advance(1000)
+            await wait_for_event_async(lambda: api_.link.heard, what="the heartbeat")
+            world.controller.clock.advance(0.25)
+        assert world.ledger.read(lambda view: view.generation) == before + 1
+
+
+async def test_a_controller_process_killed_during_a_link_says_the_last_heartbeat() -> None:
+    """Real processes: the worker is heard for seconds after its hello, then the controller is killed
+    with ``SIGKILL`` and the next one never sees the worker."""
+    async with loopback() as one:
+        await one.join()
+        await one.linked()
+        assert (await one.ask("submit", run=RUN, payload={"events": 1}, node=NODE))["ok"]
+        await one.completed(final=1)
+
+        def contact() -> str:
+            with sqlite3.connect(f"file:{one.directory / 'catalogue.db'}?mode=ro", uri=True) as conn:
+                [(found,)] = conn.execute("SELECT contact_at FROM nodes WHERE name = ?", (NODE,))
+            conn.close()
+            return found
+
+        first = contact()  # nothing but heartbeats is left to come
+        for _ in range(2):
+            earlier = contact()
+            await wait_for_event_async(lambda: contact() > earlier or None, what="a later heartbeat")
+        one.kill("controller")
+        last = contact()
+        one.kill("worker")
+        await one.start_controller()
+
+        [run] = one.items("runs")
+        assert (run["stale"], run["last_contact"]) == (True, last)
+        assert (datetime.fromisoformat(last) - datetime.fromisoformat(first)).total_seconds() >= 2
+
+
+@pytest.mark.parametrize("answer", ["bad_digest", "stopped", "stopped_before", "dropped"])
+async def test_a_hello_that_gets_no_link_is_a_contact(world, node, around, recording, answer: str) -> None:  # noqa: F811
+    """The registered worker said it, whatever it came to; one of another installation is no contact."""
+    async with around() as api_:
+        await api_.cut()
+        last = world.hellos[-1]["attempt"]
+        hellos = {
+            "bad_digest": manifests.hello([], attempt=last + 1, digest="0" * 64),
+            "stopped": manifests.hello([], attempt=last + 1, generation=10**6),  # of a later catalogue
+            "stopped_before": manifests.hello([], attempt=last + 1),
+            "dropped": manifests.hello([], attempt=last),
+        }
+        if answer == "stopped_before":
+            hold_and_stop(world)
+        said = []
+        for changes in ({}, {"identity": "inst-z"}):
+            world.controller.clock.advance(7)
+            said.append(now(world))
+            hello = codec.canonical_dumps({**codec.decode(hellos[answer]), **changes}).decode()
+            async with world.listening() as url, transport.dial(url) as worker:
+                await opening.say_hello(worker, hello)
+                with pytest.raises(ConnectionClosed):
+                    await asyncio.wait_for(worker.recv(), wait_bound())
+        assert after_a_kill(world) == (True, said[0])
 
 
 async def test_a_node_without_a_welcomed_link_in_a_history_read(world, node, around) -> None:  # noqa: F811

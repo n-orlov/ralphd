@@ -39,7 +39,7 @@ from ralphd.dist.controller import (
 )
 from ralphd.dist.controller.classification import Classified
 from ralphd.dist.controller.controller import Controller, NodeLink
-from ralphd.dist.controller.delivery import end_link, record_disconnect, stamp
+from ralphd.dist.controller.delivery import end_link, record_disconnect
 from ralphd.dist.controller.events import committed_position
 from ralphd.dist.controller.ledger import Ledger, View
 from ralphd.dist.controller.manifest_transition import Admission
@@ -56,7 +56,8 @@ def accept_hello(
     not eligible: that is the welcome's to grant.
     """
     proven = manifest_transition.Proven(controller.proven.get(connection), controller.node_auth)
-    admission = manifest_transition.apply_hello(ledger, message, proven, stamp(controller.clock.time()))
+    at = controller.clock.time()
+    admission = manifest_transition.apply_hello(ledger, message, proven, at)
     commands.wake(controller, ledger)  # a manifest may have brought answers
     # a name no row may hold leaves none
     if admission.reason == manifest_transition.NODE_UNKNOWN and audit.is_node_name(admission.manifest["name"]):
@@ -72,6 +73,7 @@ def accept_hello(
         return admission, None
     current = controller.links[node] = NodeLink(
         link, eligible=False, attempt=admission.manifest["attempt"], connection=connection,
+        contact=int(at),
         credit=credit.Account(controller.link_max_calls, controller.link_credit_frames),
     )
     current.service = calling.LinkCalls(
@@ -247,6 +249,14 @@ async def _beat(controller: Controller, node: str, link: int, interval: float) -
         delivery.send(current, "heartbeat")
 
 
+def _record_contact(controller: Controller, ledger: Ledger, node: str, link: NodeLink, message: str | bytes) -> None:
+    """The link was heard, by `message`: at once, or soon for the run service's frames."""
+    if isinstance(message, str) and frames.service_type(message) is None:
+        delivery.record_contact(ledger, node, link)
+    else:
+        delivery.record_contact_soon(controller, ledger, node, link)
+
+
 async def serve_link(
     controller: Controller,
     ledger: Ledger,
@@ -254,6 +264,7 @@ async def serve_link(
     connection: Any,
     *,
     interval: float | None = None,
+    record_contacts: bool = False,
 ) -> None:
     """One worker connection, from its opening (``ralphd.dist.controller.opening``) to its end.
 
@@ -265,13 +276,17 @@ async def serve_link(
     (unavailable history, a refused position, a refused resumed assignment) and the link's own
     unnumbered ones are handled (``assignments.handles``), and the run service's text and data frames
     (``ralphd.dist.controller.service``): any other ends the link.
+
+    With `record_contacts`, which the process start gives, each second in which the link is heard is
+    committed as the node's last contact (E.5), before the frame heard is handled, and so is a `hello`
+    of the node's own that gets no link; without it, only an admitted `hello` and the link's end are.
     """
     openings = opening.Openings(controller, ledger, deadline)
     watch = openings.accepted(connection)
     if watch is None:
         return
     try:
-        await _serve(controller, ledger, openings, watch, connection, interval)
+        await _serve(controller, ledger, openings, watch, connection, interval, record_contacts)
     finally:
         watch.cancel()
         openings.lost(connection)
@@ -284,6 +299,7 @@ async def _serve(
     watch: transport.Deadline,
     connection: Any,
     interval: float | None,
+    record_contacts: bool,
 ) -> None:
     deadline = openings.deadline
     try:
@@ -298,6 +314,8 @@ async def _serve(
     if message is None:
         return
     admission, link = accept_hello(controller, ledger, message, connection)
+    if record_contacts and link is None and admission.contact:  # heard, by a hello that got no link
+        delivery.commit_contact(ledger, admission.manifest["name"], controller.clock.time())
     too_large = (admission.outcome, admission.reason) == ("withdrawn", manifest_transition.MANIFEST_TOO_LARGE)
     if too_large or admission.outcome in ("unreadable", "refused", "dropped"):
         name = None if admission.manifest is None else admission.manifest["name"]
@@ -342,6 +360,8 @@ async def _serve(
                 if current is not None and current.link == link:
                     current.heard = controller.clock.monotonic()
                     current.heard_at = controller.clock.time()
+                    if record_contacts:
+                        _record_contact(controller, ledger, node, current, message)
             if isinstance(message, str):
                 kept = receive(controller, ledger, node, installation, message)
             else:

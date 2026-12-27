@@ -22,6 +22,7 @@ from ralphd.dist.controller.controller import Controller, NodeLink, Sent
 from ralphd.dist.controller.ledger import Decision, Ledger, View, Write
 from ralphd.dist.protocol import frames, seam, transport
 
+CONTACT_DELAY = 1  # seconds until a link records the contact that a frame of the run service was
 MAX_UNREGISTERED_NAMES = 100  # past which a refused dial brings no new name into the history
 
 # the distinct names of the history that are not registered, stepping the index from name to name
@@ -47,7 +48,7 @@ def record_disconnect(
             Write("INSERT INTO node_disconnects (node, link, cause, at) VALUES (?, ?, ?, ?)", (node, link, cause, at))
         ]
         if heard is not None:
-            writes.append(contacted(node, stamp(heard)))
+            writes.append(contacted(node, heard))
         return Decision(writes)
 
     ledger.transition(decide)
@@ -58,9 +59,45 @@ def stamp(at: float) -> str:
     return datetime.fromtimestamp(at, UTC).isoformat()
 
 
-def contacted(node: str, at: str) -> Write:
-    """The controller had contact with `node` at `at`; an earlier time than it holds changes nothing."""
-    return Write("UPDATE nodes SET contact_at = MAX(COALESCE(contact_at, ''), ?) WHERE name = ?", (at, node))
+def contacted(node: str, at: float) -> Write:
+    """The controller had contact with `node` at `at`, which the catalogue holds in whole seconds; an
+    earlier time than it holds changes nothing."""
+    return Write(
+        "UPDATE nodes SET contact_at = MAX(COALESCE(contact_at, ''), ?) WHERE name = ?", (stamp(int(at)), node)
+    )
+
+
+def record_contact(ledger: Ledger, node: str, link: NodeLink) -> None:
+    """Commit when `link` was last heard, if that is a later second than the catalogue holds, so that a
+    controller killed before the link's end leaves the time (E.5)."""
+    if link.heard_at is None or int(link.heard_at) <= link.contact:
+        return
+    link.contact = int(link.heard_at)
+    commit_contact(ledger, node, link.heard_at)
+
+
+def commit_contact(ledger: Ledger, node: str, at: float) -> None:
+    """Commit that `node` was heard at `at`, and nothing else."""
+
+    def record(view: View) -> Decision:
+        return Decision([contacted(node, at)])
+
+    ledger.transition(record)
+
+
+def record_contact_soon(controller: Controller, ledger: Ledger, node: str, link: NodeLink) -> None:
+    """The same for a frame of the run service, which takes no ledger lock and changes nothing durable
+    (E.1): the link records the contact itself, `CONTACT_DELAY` later, once for all that came by then."""
+    if link.contact_timer is None and int(link.heard_at) > link.contact:
+        link.contact_timer = controller.clock.call_later(
+            CONTACT_DELAY, partial(_contact_due, controller, ledger, node, link)
+        )
+
+
+def _contact_due(controller: Controller, ledger: Ledger, node: str, link: NodeLink) -> None:
+    link.contact_timer = None
+    if controller.links.get(node) is link:
+        record_contact(ledger, node, link)
 
 
 def _dial_is_due(view: View, node: str, at: str) -> bool:
@@ -80,11 +117,14 @@ def _dial_is_due(view: View, node: str, at: str) -> bool:
 
 
 def forget(link: NodeLink) -> None:
-    """Retransmit nothing more on a link that is no longer the node's, and count its run service's calls
+    """Time nothing more of a link that is no longer the node's, and count its run service's calls
     as lost with it."""
     if link.timer is not None:
         link.timer.cancel()
         link.timer = None
+    if link.contact_timer is not None:
+        link.contact_timer.cancel()
+        link.contact_timer = None
     link.unacked.clear()
     if link.service is not None:
         link.service.lose()

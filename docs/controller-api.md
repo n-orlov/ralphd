@@ -390,9 +390,9 @@ dropped short of the announced length:
 `runs` and `GET /api/v1/runs/{id}`, and the socket's `runs`, always answer from the catalogue. Each run says:
 
 - `stale` `true` when its node has no welcomed link, with `last_contact`, the time of the last contact with
-  the node; else `stale` `false` and `last_contact` `null`, a run that no node has yet too. A controller
-  that stopped without seeing a link end says the time that link's `hello` was admitted. It is `null` for a
-  node that never had a link;
+  the node, in whole seconds; else `stale` `false` and `last_contact` `null`, a run that no node has yet too.
+  It is the same whether the controller saw the link end or was killed during it, since
+  [each contact is recorded](distributed.md#links) as it is made. It is `null` for a node that was never heard;
 - `held`, the causes of its holds, when it has any, and `stopped`, the causes of the stop, when the
   controller is stopped.
 

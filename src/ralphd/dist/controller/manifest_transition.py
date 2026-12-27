@@ -73,6 +73,8 @@ MANIFEST_TOO_LARGE = frames.MANIFEST_TOO_LARGE
 REFUSAL_REASONS: tuple[str, ...] = (
     NODE_UNKNOWN, IDENTITY_MISMATCH, UNBOUND_MANIFEST, NODE_KEY_NOT_CURRENT, MANIFEST_TOO_LARGE,
 )
+# those of them that are judged once the hello is known to be the node's own
+_REFUSED_THE_NODE = frozenset({UNBOUND_MANIFEST, STOPPED})
 
 
 @dataclass(frozen=True)
@@ -92,6 +94,11 @@ class Admission:
     def supersedes(self) -> bool:
         return self.outcome in _SUPERSEDING
 
+    @property
+    def contact(self) -> bool:
+        """Whether the node itself said it, by its installation and key, whatever it came to."""
+        return self.outcome in (*_SUPERSEDING, "dropped") or self.reason in _REFUSED_THE_NODE
+
 
 @dataclass(frozen=True)
 class Proven:
@@ -106,10 +113,10 @@ KEYLESS = Proven()
 
 
 def apply_hello(
-    ledger: Ledger, message: str | bytes, proven: Proven = KEYLESS, at: str | None = None
+    ledger: Ledger, message: str | bytes, proven: Proven = KEYLESS, at: float | None = None
 ) -> Admission:
-    """Judge one `hello` and commit, in one transition, all it calls for. An admitted one, of the time
-    `at`, is a contact with its node (E.5)."""
+    """Judge one `hello` and commit, in one transition, all it calls for. An admitted one is a contact
+    with its node at the time `at` (E.5)."""
     try:
         if not isinstance(message, str):
             return Admission("unreadable")

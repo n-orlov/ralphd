@@ -239,7 +239,7 @@ async def serve_forever(controller: Controller, config: dict[str, Any], ledger: 
     (mode ``0600``), and serve until cancelled, or until one of them stops serving (`ListenerDied`)."""
     deadline = config["heartbeat_deadline"]
     handler = functools.partial(
-        links.serve_link, controller, ledger, deadline, interval=config["heartbeat_interval"]
+        links.serve_link, controller, ledger, deadline, interval=config["heartbeat_interval"], record_contacts=True
     )
     context = tls.server_context(config, *WORKER_TLS)
     # the listener's own bound ends a connection that never finishes its upgrade

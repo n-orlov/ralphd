@@ -605,6 +605,12 @@ CALLS: dict[str, str] = {
     " protocol.ordering.Inbound.offer protocol.ordering.Inbound.next !dispose_refused_frames",
     "controller.links._decoded": "protocol.frames.decode_frame",
     "controller.links._control": "controller.delivery.retransmit",
+    "controller.links._record_contact": "controller.delivery.record_contact controller.delivery.record_contact_soon",
+    "controller.delivery.commit_contact.record": "contacted",
+    "controller.delivery.commit_contact": "&commit_contact.record controller.ledger.Ledger.transition",
+    "controller.delivery.record_contact": "commit_contact",
+    "controller.delivery.record_contact_soon": "&_contact_due protocol.clock.SystemClock.call_later",
+    "controller.delivery._contact_due": "record_contact",
     "controller.assignments.receive_frame": "&receive_frame.stops &receive_frame.holds &receive_frame.duplicate"
     " &receive_frame.ordinary controller.classification.receive",
     "controller.classification.receive": "&receive.decide controller.ledger.Ledger.transition",
@@ -877,7 +883,8 @@ CALLS: dict[str, str] = {
     "launcher.launcher.Launcher._decide_never_started": "!lock_held_across_decision",
     # -- the opening of a link (PRD C.2), at both ends --
     "controller.links._serve": "controller.opening.hear accept_hello admit receive controller.delivery.end_link"
-    " controller.opening.count*3 controller.opening.Openings.welcomed controller.service.take_data _deliver",
+    " controller.opening.count*3 controller.opening.Openings.welcomed controller.service.take_data _deliver"
+    " _record_contact controller.delivery.commit_contact",
     # -- the run service's frames (PRD E.1) --
     "controller.links.receive": "_take controller.service.take_text",
     "controller.service.take_text": "controller.assignments.receive_frame !service_changes_nothing"
@@ -1178,6 +1185,7 @@ HANDED: dict[str, str] = {
     "controller.admin_server.Admin._copy.finish": "controller.admin_server.Admin._copy",
     "controller.assignments._assign": "controller.assignments.dispatch",
     "controller.classification.receive.decide": "controller.classification.receive",
+    "controller.delivery.commit_contact.record": "controller.delivery.commit_contact",
     "controller.delivery.record_disconnect.decide": "controller.delivery.record_disconnect",
     "controller.enrolment.enrol.decide": "controller.enrolment.enrol",
     "controller.first_admin._commit.record": "controller.first_admin._commit",
@@ -1191,7 +1199,8 @@ HANDED: dict[str, str] = {
 # called only by the writers named
 CALLERS: dict[str, str] = {
     "controller.classification.classify": "receive.decide",
-    "controller.delivery.contacted": "record_disconnect.decide controller.manifest_transition.apply_hello.decide",
+    "controller.delivery.contacted": "commit_contact.record record_disconnect.decide"
+    " controller.manifest_transition.apply_hello.decide",
     "controller.manifest_transition._judge": "apply_hello.decide",
     "controller.manifest_entries.judge_entries": "controller.manifest_transition._judge",
     "controller.manifest_entries._Entries.apply": "_Entries.judge_records judge_entries",

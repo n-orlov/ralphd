@@ -566,8 +566,7 @@ finds, and a row has a principal exactly when it is not legacy. It gives `catalo
 migrated at: a run created no later is a1's. It gives `nodes` the columns
 `revoked_generation`, `manifest_bytes`, `manifest_limit` and `manifest_refused`, the generation of the
 refusal the node stands under ([the manifest's limit](#the-manifests-limit)), and `contact_at`, the time of
-the last contact with the node: written as its `hello` is admitted, and as its link ends the time of the
-last frame heard on it. It indexes `node_disconnects` by node
+[the last contact](#links) with the node, in whole seconds. It indexes `node_disconnects` by node
 and time. An audit row holds its time, principal,
 name and role, interface, peer, action, target, request id, outcome, reason, state and, for a command, its
 kind and the digest and length of its canonical arguments; it never holds a credential or an argument's
@@ -1209,7 +1208,8 @@ is judged, recorded and acknowledged with its delivery; what else follows from i
 waits for its place in the order. Every node the controller does not refuse is let through. Each move is a transition,
 and J1 to J8 are asked after it.
 
-A heartbeat is no transition, nor is a timer, a worker's step or an answer that changes nothing, a reconnect
+The drain's controller records a node's [last contact](#links) only as a `hello` is admitted and as a link
+ends. A heartbeat is no transition, nor is a timer, a worker's step or an answer that changes nothing, a reconnect
 under the stop, or a reconnect of a refused installation whose run root holds what it did when it last
 said `hello`. A retry the protocol has enabled counts. An engine that holds ends its hold when the clocks
 reach the time its script gives. A state in which no such hold is left and a minute of the clocks does
@@ -2026,6 +2026,14 @@ frame), `error`, `heartbeat_timeout` or `handshake_timeout`. Nothing but the `he
 `accepted`, `live`, `events`, `finished`, `result`, an `evidence` report of unavailable history, of a refused
 position or of a refused resumed assignment, `link_ack`, `nack`, `position_query`, `heartbeat` and
 [the run service's](#the-run-services-frames) are handled; any other ends the link.
+
+**The last contact.** Whenever the controller hears a node, it commits the second of it in `nodes.contact_at`,
+once for all of one second: a frame's before the frame is handled, a `hello`'s as it is judged. A controller
+killed during a link so leaves the time to the next one. A contact is any frame of the node's link, a heartbeat too, and a `hello` that
+is the node's own by its installation and key, also one that gets no link: withdrawn, dropped, refused as
+unbound or under the stop, or stopping the controller. A frame of [the run service](#the-run-services-frames)
+commits nothing itself: the link records that contact at its next other frame, at its end, or one second
+later, whichever is first.
 
 **Heartbeats and the handshake timeout.** Each end queues a `heartbeat` on the link every
 `heartbeat_interval` seconds from the welcome on. It is not numbered or answered. Each end gives the other
