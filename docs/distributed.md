@@ -2215,7 +2215,8 @@ many calls there are. A head that needs more reading than that takes a thread on
 and gives it back in between, and all of its turns are one step under one deadline. That holds for the
 worker's own assignment records too, which every call reads first and which hold their jobs' payloads; only
 the names in a directory are listed in one turn. A call reads the next frame only when it has credit and no
-data frame of it waits to be sent, so it has at most one read waiting or running; while it waits for its
+data frame of it waits to be sent, so it has at most one read waiting or running (a [follower](#following-the-logs)
+reads its one frame ahead without credit too, so that it can say that there is nothing more); while it waits for its
 turn on the link, for credit or for its file to grow it holds no thread. A `cancel` and a lost link remove a
 read that waits.
 **A read that hangs keeps its thread until it returns, cancelled or not**
@@ -2310,6 +2311,47 @@ ends with `changed`.
 last byte of a history read's body, and for an empty body the whole answer, until the worker's `end` has
 come. On an `error`, a lost link or a length other than the head's, it drops the client's connection without
 a clean end.
+
+### Following the logs
+
+A follower is one stream of a run's logs that goes on as they grow. No route offers it yet. The controller
+follows for it (`ralphd.dist.controller.following`) with one call of the operation `follow` after another,
+and the worker answers each (`ralphd.dist.worker.following`). A follower's head announces no length. `open`'s
+arguments are `run`, `assignments`, `epoch`, the epoch whose end the call follows, and where to start: `place`,
+a cursor's iteration and offset, or `tail`, or neither, which is the run's start. The head's `about` holds
+`start`, the cursor there.
+
+**Each data frame holds a header and then bytes of one iteration's log**, all within the frame's 16 KiB: the
+header is canonical JSON and a newline, with the `iteration`, the `offset` of the first byte in its log,
+`next`, the cursor after the last one, and `part`: `line`, the bytes end a line; `piece`, they are part of a
+line that no frame holds whole; or `last`, they are the last of their iteration. An unfinished line waits
+for its newline or for the end of its iteration, which has ended when a later one exists, its record gives
+its end, or the followed epoch's engine is over: so an iteration's last bytes always come marked `last`, or
+end a line. A place the logs have not is `bad_cursor`, a missing iteration below the latest is
+`history_incomplete:<number>`, and a log that was replaced or shrank ends the call with `changed`.
+
+A `mark` says that all there is for now has been sent, with the cursor of the place after it; it ends
+nothing, at most one waits in a call, and the same one is not sent twice. The worker then looks again every
+quarter of a second, holding no thread in between. **A `mark` that names the epoch says that its log is
+complete** ([`log_end_is_proven`]). It is sent only when the worker's record of that epoch's assignment says
+that its engine is over (`finished`) or never started (`never_started`): a verdict, or a file that is not
+there, never stands in for that. The record is read before the logs are looked at, so what they hold then is
+all the engine wrote. Every open and re-open gets this mark once it holds, at the end of the logs and for an
+epoch that logged nothing. Its cursor is the place after the last byte logged, so an empty iteration or
+epoch moves it nowhere, and with no byte at all it is the run's start. After it the call sends nothing more
+and waits for its `cancel`. An epoch of an engine that records no history answers `not_recorded` and gets no
+mark, but for one that never started, which logged nothing.
+
+**The controller opens a call only for an accepted latest epoch**, and names the accepted epochs up to it.
+While the run has no assignment or the latest one's acceptance is not in the catalogue, the follower says
+that it waits, and no mark of an earlier epoch ends it; with no welcomed link it says that it is offline,
+and a lost link drops what was not yet given, the mark included, which the next call asks for again from the
+last cursor given. A worker that lacks a named assignment's record answers `history_incomplete`, the
+follower's last word. **Every mark of an end and every `not_recorded` is read for the call's epoch**
+([`late_error_is_for_its_epoch`]): when a resume has committed a later one, the old call is
+[disposed of](#the-run-services-calls) and the follower goes on into the new epoch, from the same cursor,
+once its place is free. It does so too after a mark that named what was then the latest epoch. Each of its
+reads of the catalogue judges the client's token again.
 
 ### The shared connection
 
@@ -2667,7 +2709,7 @@ A guard whose kill is none of those has a category named for what breaks:
 | key: a worker took as current a key that no controller had accepted | [`promote_only_proven`] |
 | drain: a node could not get back in, so what waits for it never ends | [`dead_candidate_replaced`] |
 | (J7) stop and holds | [`judged_in_one_step`], [`mismatch_reaches_the_stop`], [`oversize_evidence_kept`] |
-| service: a rule of the run service did not hold: a frame of it reached the ledger or waited behind the worker's handler, a call's deadline, disposal or single ending did not apply, a link's credit account did not balance, bound its sender or keep a frame for every call, the writer's order on the shared connection did not hold, the worker's disk had no bound, or a history read served a file that is not one of its operation's own or passed off a cut body as whole | [`service_changes_nothing`], [`service_passes_the_backlog`], [`credit_conserved`], [`credit_bounds_sender`], [`credit_reserved_per_call`], [`credit_freed_when_consumed`], [`unsent_open_is_bounded`], [`cancel_is_bounded`], [`call_limit_covers_heartbeat`], [`abandoned_call_is_disposed`], [`call_ends_once`], [`control_before_bulk`], [`bulk_not_starved`], [`endings_do_not_queue`], [`hung_read_keeps_its_thread`], [`disk_read_is_bounded`], [`path_confined`], [`last_byte_waits_for_end`] |
+| service: a rule of the run service did not hold: a frame of it reached the ledger or waited behind the worker's handler, a call's deadline, disposal or single ending did not apply, a link's credit account did not balance, bound its sender or keep a frame for every call, the writer's order on the shared connection did not hold, the worker's disk had no bound, a history read served a file that is not one of its operation's own or passed off a cut body as whole, a follower was told that an epoch's log is complete without proof, or an earlier epoch's end ended it | [`service_changes_nothing`], [`service_passes_the_backlog`], [`credit_conserved`], [`credit_bounds_sender`], [`credit_reserved_per_call`], [`credit_freed_when_consumed`], [`unsent_open_is_bounded`], [`cancel_is_bounded`], [`call_limit_covers_heartbeat`], [`abandoned_call_is_disposed`], [`call_ends_once`], [`control_before_bulk`], [`bulk_not_starved`], [`endings_do_not_queue`], [`hung_read_keeps_its_thread`], [`disk_read_is_bounded`], [`path_confined`], [`last_byte_waits_for_end`], [`log_end_is_proven`], [`late_error_is_for_its_epoch`] |
 
 A structural test reads the package's source and holds two things of it: each required entry point
 (a worker's connection, an admin request, the launcher's and the worker's own work) comes to its

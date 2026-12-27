@@ -79,6 +79,7 @@ from ralphd.dist.protocol.durable import (
 )
 from ralphd.dist.store import schema2
 from ralphd.dist.worker import (
+    following,
     history,
     keys,  # loaded at the start: without the `dist` extra it exits first
     reading,
@@ -459,7 +460,10 @@ async def serve_forever(worker: Worker, config: dict[str, Any], installation: In
     # a hand-built configuration may leave the key out
     readers = reading.Readers(
         reading.Pool(config.get("read_threads", reading.THREADS)), worker.clock,
-        history.operations(config["run_root"], worker.store),
+        {
+            **history.operations(config["run_root"], worker.store),
+            **following.operations(config["run_root"], worker.store, worker.clock),
+        },
     )
 
     try:

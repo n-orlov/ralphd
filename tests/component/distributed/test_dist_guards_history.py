@@ -1,8 +1,11 @@
 """The witnesses of the guards of the history reads: ``path_confined``, with the run directory it and the
-confinement's tests are made of, and ``last_byte_waits_for_end`` (PRD E.4)."""
+confinement's tests are made of, ``last_byte_waits_for_end``, and a follower's ``log_end_is_proven`` and
+``late_error_is_for_its_epoch`` (PRD E.4)."""
 
 from __future__ import annotations
 
+import asyncio
+import json
 from collections.abc import Generator
 from pathlib import Path
 
@@ -12,9 +15,17 @@ from ralphd.testing.distfake import needs, nominated
 
 needs.require_websockets()
 
+from ralphd.dist.controller import audit, following
+from ralphd.dist.protocol import frames
 from ralphd.dist.worker import confine, history, reading
+from ralphd.dist.worker import following as worker_following
+from ralphd.testing.distfake.clock import FakeClock
+from ralphd.testing.distfake.proxy import of_type
+from tests.component.distributed.test_dist_history_acceptance import around, resumed  # noqa: F401 - a fixture
+from tests.component.distributed.test_dist_history_follow import ran_as_legacy
 from tests.component.distributed.test_dist_history_reads import raw, reading as api_reading, world, written  # noqa: F401
 from tests.component.distributed.test_dist_worker_start import node  # noqa: F401 - a fixture
+from tests.event_wait import wait_bound, wait_for_event_async
 
 pytestmark = pytest.mark.component
 
@@ -97,6 +108,69 @@ async def test_guard_last_byte_waits_for_end(world, node, monkeypatch, variant: 
         assert status == 200 and len(body) < int(headers["content-length"]), (
             "service: a cut body was passed off as whole"
         )
+        await api_.freed()
+
+
+class LiveRecord:
+    """A worker's records, as far as a follower asks them: assignment ``a-1`` of run-1, its engine live."""
+
+    record = {"assignment": "a-1", "run": "run-1", "epoch": 1, "history": True, "state": "live"}
+
+    def assignment_in_turns(self, assignment: str, limit: int) -> Generator[bytes, None, dict]:
+        yield from ()
+        return self.record
+
+    def assignment_stamp(self, assignment: str) -> tuple[int, int, int]:
+        return 1, 1, 1
+
+
+@pytest.mark.parametrize("variant", ["files_that_look_whole_under_a_live_record"])
+def test_guard_log_end_is_proven(tmp_path, variant: str) -> None:
+    runs = Runs(tmp_path)
+    iteration = runs.run / "iterations" / "0001"
+    iteration.mkdir(parents=True)
+    (iteration / "output.jsonl").write_bytes(b"one\n")
+    (iteration / "meta.json").write_text(json.dumps({"epoch": 1, "endedAt": 1.0}))
+    operations = worker_following.operations(str(runs.root), LiveRecord(), FakeClock())
+    body = operations["follow"]({"run": "run-1", "assignments": ["a-1"], "epoch": 1})
+
+    with nominated.transition():
+        while body.head() is None:
+            pass
+        said = []
+        while (data := body.read(frames.MAX_DATA_BYTES)) != b"":
+            said += [] if data is None else [frames.decode_record(data).data]
+        _, complete = body.mark()
+    body.close()
+
+    assert complete is None, "service: an epoch's log was said to be complete without proof"
+    assert said == [b"one\n"]
+
+
+@pytest.mark.parametrize("variant", ["not_recorded_behind_a_resume"])
+async def test_guard_late_error_is_for_its_epoch(world, node, around, variant: str) -> None:
+    async with around() as api_:
+        ran_as_legacy(node, "a-1")
+        for held in ("error", "accepted"):
+            api_.proxy.set_mode("delay", sender=frames.WORKER, match=of_type(held), seconds=3600)
+        follower = following.Follower(
+            world.controller, world.ledger, audit.Request(audit.LOCAL, "api", "run_read", "run-1")
+        )
+        waits = asyncio.ensure_future(follower.next())
+        await wait_for_event_async(lambda: api_.proxy.held() or None, what="the error in transit")
+        resumed(world)
+        await wait_for_event_async(lambda: len(api_.proxy.held()) == 2 or None, what="the acceptance in transit")
+        api_.proxy.set_mode("pass", sender=frames.WORKER)
+        late, _ = api_.proxy.held()
+
+        with nominated.transition():
+            api_.proxy.release(late)
+            said = await asyncio.wait_for(waits, wait_bound())
+
+        assert said == following.Source(following.WAITING), (
+            "service: an earlier epoch's not_recorded ended the follower"
+        )
+        follower.close()
         await api_.freed()
 
 

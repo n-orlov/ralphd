@@ -25,6 +25,7 @@ import sys
 import threading
 from collections import deque
 from collections.abc import Callable, Mapping
+from functools import partial
 from typing import Any, Protocol, TypeVar
 
 from ralphd.dist.protocol import frames, seam
@@ -56,8 +57,13 @@ class Body(Protocol):
         """The body's exact length, None for a follower's, and what its head says of it. None alone when
         one frame's worth was read and the head needs more: it is asked again, in the same step."""
 
-    def read(self, limit: int) -> bytes:
-        """The next bytes, at most `limit`; none when there is no more for now."""
+    def read(self, limit: int) -> bytes | None:
+        """The next bytes, at most `limit`; none when there is no more for now. None, a follower's alone,
+        when one frame's worth was read and it is asked again, in the same step."""
+
+    def mark(self) -> tuple[str, int | None] | None:
+        """A follower's alone, after `read` gave none: the cursor up to which all was given, and the
+        epoch whose log is complete, after which nothing more comes. Called on the loop."""
 
     def check(self) -> None:
         """The last check of the file, after its last read; raises `Refused`."""
@@ -260,24 +266,24 @@ class _Reading:
             pass
         length, about, failed = opened
         self.call.head(length, about)
+        if length is None:
+            await self._follow(body)
+            return
         sent = 0
-        while length is None or sent < length:
+        while sent < length:
             while not self.call.wants:  # one frame ahead at most, and only with credit for it
                 self.moved.clear()
                 await self.moved.wait()
-            limit = frames.MAX_DATA_BYTES if length is None else min(frames.MAX_DATA_BYTES, length - sent)
+            limit = min(frames.MAX_DATA_BYTES, length - sent)
 
             def frame() -> tuple[bytes, str | None]:
                 data = body.read(limit)
-                last = length is not None and sent + len(data) >= length
-                return data, _checked(body) if last else None
+                assert data is not None  # only a follower's read takes more turns than one
+                return data, _checked(body) if sent + len(data) >= length else None
 
             data, failed = await self._step(frame)
             if not data:
-                if length is not None:
-                    raise Refused(CHANGED)
-                await body.grown()
-                continue
+                raise Refused(CHANGED)
             sent += len(data)
             self.call.data(data)
         # nothing is awaited since the last data frame or the head of an empty body: one turn
@@ -285,6 +291,30 @@ class _Reading:
             self.call.end()
         else:
             self.call.error(failed)
+
+    async def _follow(self, body: Body) -> None:
+        """What a follower's body gives, one frame read ahead at most: data, which waits for its credit,
+        and a mark when there is no more for now, which waits for none. Returns once the mark names an
+        epoch: nothing more is to be read, and the call stays until its `cancel`."""
+        clock = self.readers.clock
+        said = None  # the latest mark, so that the same is not said again
+        while True:
+            while self.call.holds_data:
+                self.moved.clear()
+                await self.moved.wait()
+            deadline = clock.monotonic() + self.budget
+            while (data := await self._step(partial(body.read, frames.MAX_DATA_BYTES), deadline)) is None:
+                pass
+            if data:
+                self.call.data(data)
+                continue
+            if (mark := body.mark()) is not None:
+                if mark != said:
+                    self.call.mark(*mark)
+                    said = mark
+                if mark[1] is not None:
+                    return
+            await body.grown()
 
     async def _step(self, work: Callable[[], Result], deadline: float | None = None) -> Result:
         """One step with the disk, `work` in a thread of the pool, under one deadline from now, or what

@@ -85,6 +85,9 @@ class Body:
         if self.fails is not None:
             raise reading.Refused(self.fails)
 
+    def mark(self) -> None:
+        return None
+
     async def grown(self) -> None:
         while len(self.data) <= self.at:
             self.more.clear()

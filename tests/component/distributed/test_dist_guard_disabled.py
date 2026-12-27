@@ -280,6 +280,10 @@ NOMINATED_WAVE: dict[tuple[str, str], str] = {
         "service: a file outside the operation's own was served",
     ("last_byte_waits_for_end", "an_error_after_the_last_data_frame"):
         "service: a cut body was passed off as whole",
+    ("log_end_is_proven", "files_that_look_whole_under_a_live_record"):
+        "service: an epoch's log was said to be complete without proof",
+    ("late_error_is_for_its_epoch", "not_recorded_behind_a_resume"):
+        "service: an earlier epoch's not_recorded ended the follower",
 }
 
 

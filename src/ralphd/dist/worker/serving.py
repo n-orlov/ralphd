@@ -66,6 +66,8 @@ class ServedCall:
         self._add("data", body)
 
     def mark(self, cursor: str, complete: int | None) -> None:
+        """At most one mark of a call waits: this one takes the place of an earlier one."""
+        self._queue = deque(one for one in self._queue if one[0] != "mark")
         self._add("mark", {"cursor": cursor, "complete": complete})
 
     def end(self) -> None:
@@ -101,9 +103,14 @@ class ServedCall:
         return kind, what
 
     @property
+    def holds_data(self) -> bool:
+        """Whether a data frame waits to be sent."""
+        return any(kind == "data" for kind, _ in self._queue)
+
+    @property
     def wants(self) -> bool:
         """Whether the call has credit for a data frame and none waits to be sent."""
-        return self.credit > 0 and not any(kind == "data" for kind, _ in self._queue)
+        return self.credit > 0 and not self.holds_data
 
     @property
     def ready(self) -> bool:

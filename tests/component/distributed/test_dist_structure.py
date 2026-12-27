@@ -926,11 +926,35 @@ CALLS: dict[str, str] = {
     "worker.history._listing": "Run.open",
     "worker.history._page": "_latest _record",
     "worker.history._cost": "_latest _record",
-    "worker.history._latest": "worker.confine.list_confined",
+    "worker.history._latest": "_numbered",
+    "worker.history._numbered": "worker.confine.list_confined",
     "worker.history._record": "_content _last_epoch",
     "worker.history._last_epoch": "worker.confine.list_confined",
     "worker.history._content": "Run.open",
     "worker.history.Run.open": "worker.confine.open_confined",
+    # the follower of a run's logs, at both ends
+    "worker.following.Following._open": "worker.history._numbered worker.history._sized worker.history._line_start"
+    " Following._placed Following._before",
+    "worker.following.Following._placed":
+        "worker.history._numbered worker.history._record worker.history._found",
+    "worker.following.Following._before": "worker.history._found",
+    "worker.following.Following.read": "Following._look",
+    "worker.following.Following._look":
+        "worker.history._numbered worker.history._record Following._frame Following._over",
+    "worker.following.Following._frame": "worker.history.Run.open Following._cut",
+    "worker.following.Following._over": "!log_end_is_proven",
+    "controller.following.Follower.__init__": "Follower._look",
+    "controller.following.Follower.next": "Follower._step controller.calling.Call.take",
+    "controller.following.Follower.close": "controller.calling.Call.leave",
+    "controller.following.Follower._step":
+        "Follower._open Follower._over Follower._moved_on Follower._give_up Follower._wait",
+    "controller.following.Follower._over": "Follower._moved_on Follower._give_up",
+    "controller.following.Follower._moved_on": "Follower._look !late_error_is_for_its_epoch",
+    "controller.following.Follower._open": "Follower._look Follower._say controller.calling.LinkCalls.open",
+    "controller.following.Follower._give_up": "controller.calling.Call.leave",
+    "controller.following.Follower._look":
+        "&Follower._look.look controller.ledger.Ledger.read",
+    "controller.following.Follower._look.look": "controller.authority.still_holds",
     "worker.confine.open_confined": "_walk !path_confined",
     "worker.confine.list_confined": "!path_confined",
     # -- the one writer of each side (E.3) --
@@ -1063,6 +1087,14 @@ ENTRIES: dict[str, str] = {
         "end_link_on_dead_frame",
     # the run service's calls, which no route makes yet: a call, its client leaving, and a controller's frame
     # a history read of the API, and the operations of a worker that answer it
+    # a follower of a run's logs, which no route makes yet, and the worker's body that answers it
+    "controller.following.Follower.__init__": "authority_at_commit",
+    "controller.following.Follower.next":
+        "abandoned_call_is_disposed authority_at_commit cancel_is_bounded late_error_is_for_its_epoch "
+        "unsent_open_is_bounded",
+    "controller.following.Follower.close": "abandoned_call_is_disposed",
+    "worker.following.Following._open": "path_confined",
+    "worker.following.Following.read": "log_end_is_proven path_confined",
     "controller.history.Read.__call__":
         "abandoned_call_is_disposed authority_at_commit cancel_is_bounded last_byte_waits_for_end "
         "unsent_open_is_bounded",

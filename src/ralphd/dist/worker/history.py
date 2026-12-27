@@ -89,7 +89,7 @@ class Run:
     def recording(self) -> Generator[bytes, None, bool]:
         """Whether an engine of the assignments asked for records history. Each has to have its record.
         One data frame's worth of them is read at a time, with an empty piece between two."""
-        for name in self.assignments:
+        for name in self.assignments[len(self.records) :]:  # each record is read once
             if self.records:
                 yield b""
             record = yield from self.store.assignment_in_turns(name, frames.MAX_DATA_BYTES)
@@ -233,6 +233,14 @@ def _listing(run: Run) -> Pieces:
 def _latest(run: Run) -> Generator[bytes, None, int]:
     """The number of the run's latest iteration, 0 when it has none."""
     recording = yield from run.recording()
+    latest = _numbered(run)
+    if not latest and not recording:
+        raise reading.Refused(NOT_RECORDED)
+    return latest
+
+
+def _numbered(run: Run) -> int:
+    """The highest number of the iteration directories there now, 0 without one."""
     try:
         names = confine.list_confined(run.run_root, run.run, ITERATIONS_DIR, run.fs)
     except FileNotFoundError:
@@ -240,10 +248,7 @@ def _latest(run: Run) -> Generator[bytes, None, int]:
     except confine.Outside:
         raise reading.Refused(NOT_FOUND) from None
     numbers = (int(name) for name in names if _NUMBERED.match(name))
-    latest = max((number for number in numbers if f"{number:04d}" in names), default=0)
-    if not latest and not recording:
-        raise reading.Refused(NOT_RECORDED)
-    return latest
+    return max((number for number in numbers if f"{number:04d}" in names), default=0)
 
 
 def _finite(token: str) -> float:
@@ -538,7 +543,7 @@ class Window:
 
 
 def operations(run_root: str, store: WorkerRecords, fs: Filesystem = REAL) -> dict[str, reading.Operation]:
-    """The operations of a worker whose run root is `run_root`, by the names a call's `open` gives."""
+    """The finite reads of a worker whose run root is `run_root`, by the names a call's `open` gives."""
 
     def one(name: str) -> reading.Operation:
         return lambda arguments: File(Run(run_root, store, arguments, fs), name, lambda place: place == (name,))

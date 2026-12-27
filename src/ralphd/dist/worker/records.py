@@ -383,6 +383,15 @@ class WorkerRecords:
         record = yield from read_record_in_turns(path, limit, self.fs)
         return None if record is None else self._judged(path, record)
 
+    def assignment_stamp(self, assignment: str) -> tuple[int, int, int] | None:
+        """What changes when the record of `assignment` is written anew, None when there is none: a
+        follower reads the record again only then."""
+        try:
+            found = os.stat(self._assignment_path(assignment))
+        except FileNotFoundError:
+            return None
+        return found.st_ino, found.st_mtime_ns, found.st_size
+
     def _assignment_at(self, path: str) -> dict[str, Any] | None:
         record = read_record(path, None, self.fs)
         return None if record is None else self._judged(path, record)

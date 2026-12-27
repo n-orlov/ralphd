@@ -48,7 +48,7 @@ import json
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NamedTuple
 
 from ralphd.dist.protocol import codec, seam
 from ralphd.dist.protocol.codec import ANY, POS, STR, UINT, CodecError, Field, nullable
@@ -507,6 +507,37 @@ def decode_data(message: bytes) -> tuple[int, bytes]:
     if len(message) > CALL_ID_BYTES + MAX_DATA_BYTES:
         raise CodecError("data_frame_too_long", f"{len(message)} bytes")
     return int.from_bytes(message[:CALL_ID_BYTES], "big"), message[CALL_ID_BYTES:]
+
+
+# a follower's data frame (PRD E.4): its header, canonical JSON and a newline, then the log's bytes, all of
+# them within the frame's body. The bytes end a line, or are a piece of one, or are the last of their
+# iteration
+LINE, PIECE, LAST = "line", "piece", "last"
+_RECORD: dict[str, Field] = {"iteration": POS, "offset": UINT, "next": STR, "part": one_of((LINE, PIECE, LAST))}
+
+
+class Record(NamedTuple):
+    """One data frame of a follower: bytes of the log of iteration `iteration` from `offset`, `next` the
+    cursor of the place after them."""
+
+    iteration: int
+    offset: int
+    next: str
+    part: str
+    data: bytes
+
+
+def encode_record(iteration: int, offset: int, after: str, part: str, data: bytes) -> bytes:
+    said = {"iteration": iteration, "offset": offset, "next": after, "part": part}
+    return codec.canonical_dumps(said) + b"\n" + data
+
+
+def decode_record(body: bytes) -> Record:
+    """The record in a follower's data frame's body; raises `CodecError` for any other bytes."""
+    header, newline, data = body.partition(b"\n")
+    if not newline or not data:
+        raise CodecError("not_a_record", f"{len(body)} bytes")
+    return Record(**codec.decode_object(header, _RECORD), data=data)
 
 
 def encode_frame(frame_type: str, **fields: Any) -> bytes:
