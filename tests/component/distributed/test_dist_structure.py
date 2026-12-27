@@ -786,7 +786,7 @@ CALLS: dict[str, str] = {
     "worker.link.stay_linked": "worker.scan.greet &stay_linked.dial .session SocketLink.serve &worker.session.Session.handle",
     "worker.link.stay_linked.dial": "SocketLink.open SocketLink.authenticate",
     "worker.link.SocketLink.open": "protocol.transport.dial",
-    "worker.link.SocketLink.serve": ".handle SocketLink._read SocketLink._serve_call",
+    "worker.link.SocketLink.serve": ".handle SocketLink._read SocketLink._serve_call SocketLink._start_writer",
     "worker.scan.greet": "Scanner.hello",
     "worker.scan.Scanner.hello": "Scanner._scan",
     "worker.scan.Scanner._scan": ".bind Scanner._until_stable Scanner._entries !failed_scan_header_only"
@@ -876,7 +876,7 @@ CALLS: dict[str, str] = {
     "launcher.launcher.Launcher._decide_never_started": "!lock_held_across_decision",
     # -- the opening of a link (PRD C.2), at both ends --
     "controller.links._serve": "controller.opening.hear accept_hello admit receive controller.delivery.end_link"
-    " controller.opening.count*3 controller.opening.Openings.welcomed controller.service.take_data",
+    " controller.opening.count*3 controller.opening.Openings.welcomed controller.service.take_data _deliver",
     # -- the run service's frames (PRD E.1) --
     "controller.links.receive": "_take controller.service.take_text",
     "controller.service.take_text": "controller.assignments.receive_frame !service_changes_nothing"
@@ -898,6 +898,17 @@ CALLS: dict[str, str] = {
     "controller.calling.Call.leave": "Call._dispose",
     "controller.calling.Call._dispose": "!abandoned_call_is_disposed",
     "controller.config.load_config": "!call_limit_covers_heartbeat",
+    # -- the one writer of each side (E.3) --
+    "controller.links._deliver": "protocol.writer.Writer.run",
+    "worker.link.SocketLink._start_writer": "SocketLink._write",
+    "worker.link.SocketLink._write": "protocol.writer.Writer.run",
+    "protocol.writer.Writer.run": "Writer.next",
+    "protocol.writer.Writer.next": "!control_before_bulk !bulk_not_starved",
+    "controller.calling.LinkCalls.urgent": "Call.hand !endings_do_not_queue",
+    "worker.serving.ServedCalls.urgent": "ServedCall.turn ServedCalls._hand !endings_do_not_queue",
+    "worker.serving.ServedCalls.turn": "ServedCall.turn ServedCalls._hand",
+    "worker.serving.ServedCall.turn": "ServedCall.pop*2 !endings_do_not_queue",
+    "worker.serving.ServedCall.ready": "!endings_do_not_queue",
     "worker.serving.ServedCall.take": "ServedCall.cancel",
     "worker.serving.ServedCall.cancel": "ServedCall._decide",
     "worker.serving.ServedCall._decide": "!call_ends_once",
@@ -932,7 +943,7 @@ CALLS: dict[str, str] = {
 ENTRIES: dict[str, str] = {
     # the controller process
     "controller.start.main":
-        "abort_bars_launch abort_needs_live_link audit_with_write authority_at_commit authorized_is_performed causes_before_apply "
+        "abort_bars_launch abort_needs_live_link audit_with_write authority_at_commit authorized_is_performed bulk_not_starved control_before_bulk causes_before_apply "
         "call_limit_covers_heartbeat codec_before_compare command_refused_offline credit_bounds_sender credit_conserved credit_freed_when_consumed credit_reserved_per_call "
         "dead_key_stays_dead enrol_atomic key_change_closes_tokens key_change_ends_link "
         "command_state_at_send dispose_refused_frames drop_superseded_hello end_link_on_dead_frame "
@@ -1019,6 +1030,11 @@ ENTRIES: dict[str, str] = {
     "controller.calling.LinkCalls.open": "abandoned_call_is_disposed cancel_is_bounded unsent_open_is_bounded",
     "controller.calling.Call.leave": "abandoned_call_is_disposed",
     "worker.serving.ServedCall.take": "call_ends_once",
+    # what each side's writer takes the run service's frames from
+    "controller.calling.LinkCalls.urgent": "endings_do_not_queue",
+    "worker.serving.ServedCalls.urgent": "endings_do_not_queue",
+    "worker.serving.ServedCalls.turn": "endings_do_not_queue",
+    "worker.serving.ServedCall.ready": "endings_do_not_queue",
     # the worker process
     "worker.start.main":
         "abort_reissued_at_start abort_request_retried ack_range_check ack_refusal_reported answer_from_evidence "
@@ -1030,7 +1046,7 @@ ENTRIES: dict[str, str] = {
         "payload_digest_check private_directories promote_only_proven "
         "dead_candidate_replaced token_withheld_on_mismatch "
         "prefix_verified_before_send record_equality reissue_every_start run_root_binding scan_until_stable "
-        "service_passes_the_backlog "
+        "service_passes_the_backlog control_before_bulk bulk_not_starved "
         "unfinished_is_final welcome_binding welcome_catalogue_check worker_locked worker_refuses_live_predecessor",
     # a dial
     "worker.scan.Scanner.hello":

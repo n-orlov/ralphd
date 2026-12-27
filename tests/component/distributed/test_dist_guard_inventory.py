@@ -211,6 +211,9 @@ cancel_is_bounded service calls a_cancel_never_answered
 call_limit_covers_heartbeat service calls a_limit_under_the_deadline
 abandoned_call_is_disposed service calls a_client_that_leaves_a_stream
 call_ends_once service calls a_cancel_behind_a_queued_end
+control_before_bulk service writer a1_frames_beside_a_waiting_call
+bulk_not_starved service writer a_call_behind_a_long_row
+endings_do_not_queue service writer a_cancel_behind_a_waiting_queue
 no_token_per_restart mint writes a_restart_after_the_mark
 """
 

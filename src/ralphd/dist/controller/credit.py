@@ -20,6 +20,8 @@ Past the places of a link, or past the clients of a controller, a request is ref
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from ralphd.dist import admin
 from ralphd.dist.protocol import calls, seam
 
@@ -66,6 +68,7 @@ class Account:
         self.free = pool
         self._charges: dict[Charge, None] = {}  # those that hold a place, in the order they took it
         self._by_id: dict[int, Charge] = {}
+        self.granted: Callable[[], None] = lambda: None  # told when a grant is left to be handed over
 
     @property
     def taken_places(self) -> int:
@@ -221,6 +224,7 @@ class Account:
     def _grant_one(self, charge: Charge) -> None:
         charge.unsent += 1
         self.free -= 1
+        self.granted()
 
 
 class Clients:

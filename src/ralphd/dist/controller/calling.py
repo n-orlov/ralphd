@@ -1,9 +1,10 @@
 """The run service's calls at the controller (PRD E.1, E.2): each one's lifetime, its deadlines and its
 disposal.
 
-A call takes a place in its link's account (``ralphd.dist.controller.credit``) and waits for the writer:
-`LinkCalls.ready` names the calls with a frame to send, and `Call.hand` gives the frame as it goes
-to the socket. Its id is given then, and so its `open` waiting there is disposed of without one.
+A call takes a place in its link's account (``ralphd.dist.controller.credit``) and waits for the writer
+(``ralphd.dist.protocol.writer``): the calls with a frame to send take turns (`LinkCalls.turn`), a
+waiting cancel ahead of them (`LinkCalls.urgent`), and `Call.hand` gives the frame as it goes to the
+socket. Its id is given then, and so its `open` waiting there is disposed of without one.
 
 At most one deadline of a call runs at a time, on the controller's clock, each of them the call limit
 long:
@@ -224,6 +225,8 @@ class Call:
             return
         self.cancel_waits = self.service.credit.give_up(self.charge)
         self.service.settle(self)
+        if self.cancel_waits:
+            self.service.cancelling(self)
 
     def lost(self) -> None:
         """The link is lost. A call with its ending keeps what it received for its client; any other
@@ -252,7 +255,10 @@ class LinkCalls:
         self.clock = clock
         self.limit = limit
         self.overdue = overdue
-        self._calls: dict[Call, None] = {}  # in the order they took their places
+        self._calls: dict[Call, None] = {}  # in the order of their turns
+        self._cancels: deque[Call] = deque()  # those given up with a `cancel` to send, in that order
+        self.wake: Callable[[], None] = lambda: None  # the writer's: a frame may have become ready
+        link.credit.granted = lambda: self.wake()
 
     @property
     def credit(self) -> credit.Account:
@@ -266,11 +272,37 @@ class LinkCalls:
         call = Call(self, self.credit.open(), operation, arguments)
         self._calls[call] = None
         call._arm("open")
+        self.wake()
         return call
 
     def ready(self) -> list[Call]:
-        """The calls with a frame that waits for the writer, in the order they took their places."""
+        """The calls with a frame that waits for the writer, in the order of their turns."""
         return [call for call in self._calls if call.ready]
+
+    def cancelling(self, call: Call) -> None:
+        """A `cancel` of `call` waits for the writer."""
+        self._cancels.append(call)
+        self.wake()
+
+    def urgent(self) -> list[str] | None:
+        """The next waiting `cancel`, which goes ahead of every queue [``endings_do_not_queue``]."""
+        if not seam.enabled("endings_do_not_queue"):
+            return None
+        while self._cancels:
+            call = self._cancels.popleft()
+            if call.cancel_waits:  # else its ending came, and nothing is left to cancel
+                return [call.hand()]
+        return None
+
+    def turn(self) -> list[str] | None:
+        """One frame of the call whose turn it is, which then waits behind the others."""
+        for call in self._calls:
+            if call.ready:
+                break
+        else:
+            return None
+        self._calls[call] = self._calls.pop(call)
+        return [call.hand()]
 
     def settle(self, call: Call) -> None:
         """Forget `call` once it holds no place: its client keeps what it needs."""

@@ -43,7 +43,7 @@ from ralphd.dist.controller.delivery import end_link, record_disconnect
 from ralphd.dist.controller.events import committed_position
 from ralphd.dist.controller.ledger import Ledger, View
 from ralphd.dist.controller.manifest_transition import Admission
-from ralphd.dist.protocol import codec, frames, seam, transport
+from ralphd.dist.protocol import codec, frames, seam, transport, writer
 from ralphd.dist.protocol.ordering import LinkOrderBroken
 
 
@@ -108,11 +108,11 @@ async def welcome(controller: Controller, admission: Admission, link: int, conne
 
 async def admit(
     controller: Controller, ledger: Ledger, admission: Admission, link: int, connection: Any
-) -> asyncio.Queue[str] | None:
+) -> NodeLink | None:
     """Welcome an admitted hello, whose sending ends the refusal of an earlier manifest over the limit,
     then queue the ack of each evidence entry its manifest carried, the launch resends it calls for, the
     command or lookup of each unanswered binding of its installation and whatever queued work the node
-    can take. The link's queue to send from, None when the link is no longer the node's."""
+    can take. The link whose writer is to start, None when it is no longer the node's."""
     manifest = admission.manifest
     # chosen with the welcome, and checked again as each is queued after it
     resends = ledger.read(lambda view: assignments.resends_for(view, manifest))
@@ -129,7 +129,7 @@ async def admit(
     for command in ledger.read(lambda view: commands.deliveries(view, manifest["identity"])):
         commands.hand_out(controller, ledger, command)
     assignments.dispatch(controller, ledger)
-    return current.outbox
+    return current
 
 
 def _decoded(message: str) -> frames.Frame | None:
@@ -229,11 +229,12 @@ def _control(
         _event_ack(ledger, link, installation, frame["run"], frame["epoch"])
 
 
-async def _deliver(connection: Any, outbox: asyncio.Queue[str]) -> None:
-    """Send what is queued on a link, in order, until the link ends."""
+async def _deliver(connection: Any, link: NodeLink) -> None:
+    """The link's writer (``ralphd.dist.protocol.writer``): send what is queued on the link and what
+    its run service's calls have waiting, until the link ends."""
     with contextlib.suppress(ConnectionClosed):
-        while True:
-            await transport.send_text(connection, await outbox.get())
+        writing = writer.Writer(transport.Wire(connection), link.outbox, link.service)
+        await writing.run()
 
 
 async def _beat(controller: Controller, node: str, link: int, interval: float) -> None:
@@ -320,11 +321,11 @@ async def _serve(
     heard = False
     tasks: list[asyncio.Task[None]] = []
     try:
-        outbox = await admit(controller, ledger, admission, link, connection)
+        linked = await admit(controller, ledger, admission, link, connection)
         openings.welcomed(connection)
         transport.take_data_frames(connection)
-        if outbox is not None:
-            tasks.append(asyncio.ensure_future(_deliver(connection, outbox)))
+        if linked is not None:
+            tasks.append(asyncio.ensure_future(_deliver(connection, linked)))
             if interval is not None:
                 tasks.append(asyncio.ensure_future(_beat(controller, node, link, interval)))
         watch.arm()

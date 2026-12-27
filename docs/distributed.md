@@ -2174,6 +2174,33 @@ first of `end`, `error` and the answer to a `cancel` that is decided wins. A `ca
 and marks not yet sent; the ending already decided, if there is one, is the answer, and there is no
 second. The answer to a `cancel` with none decided is `error` with the reason `cancelled`.
 
+### The shared connection
+
+Each side has **one writer** (`ralphd.dist.protocol.writer`). It hands frames to the socket one at a time,
+each only when the connection's own send buffer is below 64 KiB, and chooses a frame only then, so a frame
+never waits in the process behind more than that and one frame. At the worker it runs from the `welcome`
+on; the frames before that, the opening and the `hello`, are sent one by one.
+
+Two queues wait for it: the protocol's frames, in the order they were queued, and the run service's. **The
+protocol's go first** ([`control_before_bulk`]); after 32 of them, or 256 KiB of them, in a row, one
+waiting service frame goes ([`bulk_not_starved`]), so neither queue starves the other.
+
+In the service's queue the calls that have a frame ready **take turns**, one frame each, and a call that
+waits for credit or has nothing to send is passed over. At the worker a call's head, data, marks and
+ending keep their order and use its turns; only data needs credit. At the controller each call has at
+most one `open`, one merged `grant` and one `cancel` waiting.
+
+**Two exceptions to the turns** ([`endings_do_not_queue`]). The data frame that completes the length a head
+announced and the call's `end` or `error`, or the head of an empty body and its ending, are one turn: such
+a frame waits until the ending is decided, the ending is the next frame on the connection once the send
+buffer allows it, and nothing comes between the two. At the first boundary outside such a pair, waiting
+cancels, and the worker's answers to them, go ahead of both queues, in the order they came. An ending
+already sent is never sent again, and neither an ending nor a cancel waits for credit.
+
+The controller's reader of a worker's connection never waits for a client: a data frame is put in its
+call's buffer, which credit bounds, and the next frame is read. So a client that takes nothing holds back
+no event of the worker's.
+
 ### Dispatch and launch resends
 
 **Dispatch** (`ralphd.dist.controller.assignments`) gives a queued job its run's first assignment: at
@@ -2499,7 +2526,7 @@ A guard whose kill is none of those has a category named for what breaks:
 | key: a worker took as current a key that no controller had accepted | [`promote_only_proven`] |
 | drain: a node could not get back in, so what waits for it never ends | [`dead_candidate_replaced`] |
 | (J7) stop and holds | [`judged_in_one_step`], [`mismatch_reaches_the_stop`], [`oversize_evidence_kept`] |
-| service: a rule of the run service did not hold: a frame of it reached the ledger or waited behind the worker's handler, a call's deadline, disposal or single ending did not apply, or a link's credit account did not balance, bound its sender or keep a frame for every call | [`service_changes_nothing`], [`service_passes_the_backlog`], [`credit_conserved`], [`credit_bounds_sender`], [`credit_reserved_per_call`], [`credit_freed_when_consumed`], [`unsent_open_is_bounded`], [`cancel_is_bounded`], [`call_limit_covers_heartbeat`], [`abandoned_call_is_disposed`], [`call_ends_once`] |
+| service: a rule of the run service did not hold: a frame of it reached the ledger or waited behind the worker's handler, a call's deadline, disposal or single ending did not apply, a link's credit account did not balance, bound its sender or keep a frame for every call, or the writer's order on the shared connection did not hold | [`service_changes_nothing`], [`service_passes_the_backlog`], [`credit_conserved`], [`credit_bounds_sender`], [`credit_reserved_per_call`], [`credit_freed_when_consumed`], [`unsent_open_is_bounded`], [`cancel_is_bounded`], [`call_limit_covers_heartbeat`], [`abandoned_call_is_disposed`], [`call_ends_once`], [`control_before_bulk`], [`bulk_not_starved`], [`endings_do_not_queue`] |
 
 A structural test reads the package's source and holds two things of it: each required entry point
 (a worker's connection, an admin request, the launcher's and the worker's own work) comes to its

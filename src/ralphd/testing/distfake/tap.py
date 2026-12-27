@@ -38,6 +38,7 @@ from ralphd.dist.lock import RunLock
 from ralphd.dist.protocol import codec, engine_records
 from ralphd.dist.protocol.clock import Clock
 from ralphd.dist.protocol.durable import REAL, Filesystem
+from ralphd.dist.protocol.writer import Outbox
 from ralphd.testing.distfake.proxy import of_opening
 
 EVENTS: tuple[str, ...] = (
@@ -315,7 +316,7 @@ class _Links(dict):
         return link
 
 
-class _Queue(asyncio.Queue):
+class _Queue(Outbox):
     """A link's queue: a frame is sent when it is queued, under the ledger lock where that matters."""
 
     def __init__(self, tap: Tap) -> None:

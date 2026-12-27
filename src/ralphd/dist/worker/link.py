@@ -35,10 +35,11 @@ from __future__ import annotations
 import asyncio
 import ssl
 import sys
+from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, Protocol
 
-from ralphd.dist.protocol import calls, codec, frames, seam, transport
+from ralphd.dist.protocol import calls, codec, frames, seam, transport, writer
 from ralphd.dist.worker import serving
 from ralphd.dist.protocol.clock import Clock
 from ralphd.dist.protocol.durable import UnreadableRecord
@@ -55,11 +56,6 @@ INBOX = 16
 Handle = Callable[[str], Awaitable[None]]
 # `opener(frame)`: what takes the grants and the cancel of the call an `open` frame starts
 Opener = Callable[[frames.Frame], calls.Take]
-
-
-def _unserved(opening: frames.Frame) -> calls.Take:
-    """No operation is served yet: a call takes its grants and its cancel, and nothing sends its answer."""
-    return serving.ServedCall(opening["call"]).take
 
 
 class OtherCatalogue(Exception):
@@ -119,7 +115,11 @@ class SocketLink:
         self.cause: str | None = None  # why this end aborted it for silence
         self.heard: float | None = None  # when its last frame came, from the welcome on, on the clock
         self.calls = calls.Calls()  # the run service's on this link
-        self.opener: Opener = _unserved
+        self.served = serving.ServedCalls(self.calls, lambda: {"link": self.number, "attempt": self.attempt})
+        self.opener: Opener = self._unserved
+        # a1's frames while the writer runs, and who waits for each to be handed over
+        self._outbox: writer.Outbox | None = None
+        self._sending: deque[asyncio.Future[None]] = deque()
         self._dialling: asyncio.Future[Any] | None = None
 
     async def open(self, url: str) -> None:
@@ -151,7 +151,48 @@ class SocketLink:
             self._dialling.cancel()
 
     async def send(self, message: str) -> None:
-        await transport.send_text(self.connection, message)
+        """Send one of a1's frames, and return once it is handed to the socket: through the link's
+        writer while that runs, and at once before (the opening and the `hello`) and after."""
+        if self._outbox is None:
+            await transport.send_text(self.connection, message)
+            return
+        handed = asyncio.get_running_loop().create_future()
+        self._sending.append(handed)
+        self._outbox.put_nowait(message)
+        await handed
+
+    def _unserved(self, opening: frames.Frame) -> calls.Take:
+        """No operation is served yet: a call takes its grants and its cancel, and sends only the
+        answer to that."""
+        return self.served.add(opening["call"]).take
+
+    def _handed(self) -> None:
+        handed = self._sending.popleft()
+        if not handed.done():
+            handed.set_result(None)
+
+    def _start_writer(self) -> asyncio.Task[None]:
+        """The link's writer (``ralphd.dist.protocol.writer``), from here until it is cancelled."""
+        self._outbox = writer.Outbox()
+        writing = writer.Writer(transport.Wire(self.connection), self._outbox, self.served, sent=self._handed)
+        return asyncio.ensure_future(self._write(writing))
+
+    async def _write(self, writing: writer.Writer) -> None:
+        try:
+            await writing.run()
+        except transport.LINK_ERRORS as exc:
+            self._drop_writer(exc)
+        except Exception:
+            self._drop_writer()
+            self.abort()
+            raise
+
+    def _drop_writer(self, lost: Exception | None = None) -> None:
+        """No writer runs: what still waits to be handed over fails with `lost`."""
+        self._outbox = None
+        while self._sending:
+            if not (handed := self._sending.popleft()).done():
+                handed.set_exception(lost or ConnectionResetError("the link is over"))
 
     async def authenticate(
         self, *, node: str, identity: str, key: NodeKey | None, bound: str | None = None
@@ -291,6 +332,7 @@ class SocketLink:
         for message in first:
             inbox.put_nowait(message)
         heard = False
+        writing = self._start_writer()
         reading = asyncio.ensure_future(self._read(inbox, waiting))
         try:
             while True:
@@ -313,6 +355,8 @@ class SocketLink:
             return heard
         finally:
             reading.cancel()
+            writing.cancel()
+            self._drop_writer()  # here, for a writer cancelled before it ran too
             self.watch.cancel()
 
     async def _read(self, inbox: asyncio.Queue[str | Exception], waiting: set[str]) -> None:

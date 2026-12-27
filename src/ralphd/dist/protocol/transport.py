@@ -16,6 +16,7 @@ through.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import socket as _socket
@@ -29,7 +30,7 @@ from websockets.asyncio.client import ClientConnection, connect
 from websockets.asyncio.server import Server, ServerConnection, serve
 from websockets.exceptions import ConnectionClosed, WebSocketException
 
-from ralphd.dist.protocol import seam
+from ralphd.dist.protocol import seam, writer
 from ralphd.dist.protocol.clock import Clock, Timer
 from ralphd.dist.protocol.loopback import NAME as LOOPBACK_NAME
 from ralphd.dist.protocol.loopback import is_loopback_literal
@@ -391,8 +392,30 @@ async def send_text(connection: ClientConnection | ServerConnection, text: str) 
     await connection.send(text, text=True)
 
 
+class Wire:
+    """A connection as its writer writes to it (``ralphd.dist.protocol.writer.Wire``)."""
+
+    def __init__(self, connection: ClientConnection | ServerConnection) -> None:
+        self.connection = connection
+
+    async def writable(self) -> None:
+        # a connection in memory has no send buffer to ask
+        buffered = getattr(self.connection.transport, "get_write_buffer_size", lambda: 0)
+        while buffered() >= writer.BUFFER_LIMIT:
+            if self.connection.transport.is_closing():
+                return  # the send raises
+            await self.connection.drain()
+            await asyncio.sleep(0)
+
+    async def send(self, frame: writer.Frame) -> None:
+        if isinstance(frame, str):
+            await send_text(self.connection, frame)
+        else:
+            await self.connection.send(frame)
+
+
 __all__ = [
     "HANDSHAKE_TIMEOUT", "HEARTBEAT_TIMEOUT", "LINK_ERRORS", "MAX_FRAME_BYTES", "SCHEMES", "REFUSAL_REASONS",
-    "Deadline", "Server", "TransportRefusal", "abort", "check_context", "check_url", "dial", "finish", "listen",
+    "Deadline", "Server", "TransportRefusal", "Wire", "abort", "check_context", "check_url", "dial", "finish", "listen",
     "recv_text", "refusal_reason", "refuse", "send_text", "take_data_frames", "tls_context",
 ]

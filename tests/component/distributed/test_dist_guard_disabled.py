@@ -266,6 +266,12 @@ NOMINATED_WAVE: dict[tuple[str, str], str] = {
         "service: a stream its client left was not given one cancel with its buffer freed",
     ("call_ends_once", "a_cancel_behind_a_queued_end"):
         "service: a cancel behind a queued end got a second answer",
+    ("control_before_bulk", "a1_frames_beside_a_waiting_call"):
+        "service: a waiting call's frame did not wait behind a1's frames",
+    ("bulk_not_starved", "a_call_behind_a_long_row"):
+        "service: a waiting call's frame did not go after a row of a1's frames",
+    ("endings_do_not_queue", "a_cancel_behind_a_waiting_queue"):
+        "service: the answer to a cancel or the pair of an ending waited behind the queues",
 }
 
 

@@ -19,6 +19,7 @@ from ralphd.dist.controller.refusals import Refusals
 from ralphd.dist.protocol.calls import Calls
 from ralphd.dist.protocol.clock import Clock, Timer
 from ralphd.dist.protocol.ordering import Inbound
+from ralphd.dist.protocol.writer import Outbox
 
 # seconds between retransmissions when the composition names no interval
 RETRANSMIT_INTERVAL = 5
@@ -50,7 +51,7 @@ class NodeLink:
     heard: float | None = None  # when the last frame came after the hello, on the clock
     numbered: int = 0  # the link number of the last numbered frame queued
     # the frames handed to this link, sent in the order they were queued
-    outbox: asyncio.Queue[str] = field(default_factory=asyncio.Queue)
+    outbox: Outbox = field(default_factory=Outbox)
     unacked: dict[int, Sent] = field(default_factory=dict)  # by link number
     timer: Timer | None = None  # of the next retransmission
     inbound: Inbound = field(default_factory=Inbound)  # the worker's numbered frames
