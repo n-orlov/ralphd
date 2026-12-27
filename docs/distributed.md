@@ -2342,6 +2342,13 @@ epoch moves it nowhere, and with no byte at all it is the run's start. After it 
 and waits for its `cancel`. An epoch of an engine that records no history answers `not_recorded` and gets no
 mark, but for one that never started, which logged nothing.
 
+**A resumed legacy run is followed from its first epoch whose engine records history**, and the follower
+waits there as for any run. Whatever the run directory holds of the epochs before is not given: the run's
+start, a `tail` and a cursor in one of those epochs' iterations all reach no further back than that epoch's
+first iteration. An iteration's `meta.json` says its epoch, and one that names none counts as an earlier
+engine's. A mark's cursor is still the place after the last byte that the run directory holds, theirs
+included.
+
 **The controller opens a call only for an accepted latest epoch**, and names the accepted epochs up to it.
 While the run has no assignment or the latest one's acceptance is not in the catalogue, the follower says
 that it waits, and no mark of an earlier epoch ends it; with no welcomed link it says that it is offline,

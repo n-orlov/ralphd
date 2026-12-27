@@ -404,20 +404,20 @@ def _found(run: Run, name: str, own: confine.Own) -> os.stat_result | None:
     return found
 
 
-def _sized(run: Run, wanted: int | None) -> Generator[bytes, None, list[Log]]:
-    """The logs of the stream, in order: those of the iterations up to the latest of the accepted epochs,
-    or of iteration `wanted` alone. Each below the latest has to have its record and its log."""
+def _sized(run: Run, wanted: int | None, first: int = 1) -> Generator[bytes, None, list[Log]]:
+    """The logs of the stream, in order: those of the iterations from `first` up to the latest of the
+    accepted epochs, or of iteration `wanted` alone. Each below the latest has to have its record and its log."""
     latest = yield from _latest(run)
     yield b""
     last = latest
-    while last and (yield from _record(run, last, latest)) is None:
+    while last >= first and (yield from _record(run, last, latest)) is None:
         last -= 1  # a later epoch's, or one whose record is not written yet
         yield b""
     if wanted is not None and wanted > last:
         raise reading.Refused(NOT_FOUND)
     logs: list[Log] = []
     base = 0
-    for count, number in enumerate(range(1, last + 1) if wanted is None else (wanted,), 1):
+    for count, number in enumerate(range(first, last + 1) if wanted is None else (wanted,), 1):
         if not count % _SIZED_IN_A_TURN:
             yield b""
         log = Log(number, base, 0, None)

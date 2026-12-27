@@ -10,6 +10,11 @@ is all the engine wrote. The mark's cursor is the place after the last byte logg
 or epoch moves it nowhere. An epoch of an engine that recorded no history answers ``not_recorded``, but
 for one that never started, which logged nothing.
 
+**A resumed legacy run is followed from its first epoch whose engine records history** (C.8), whatever its
+run directory holds of the epochs before: a place in one of those is the stream's start, and none of their
+bytes are given. An iteration's record says its epoch; one that names none is an earlier engine's, since
+each engine that records history names its own.
+
 A frame ends a line, or is a piece of one that no frame holds whole, or is the last of its iteration. An
 unfinished line is kept back until its newline is there or its iteration has ended, so that the last
 bytes of an iteration always come in a frame that says so. An iteration has ended when a later one
@@ -48,7 +53,8 @@ class Following:
         self.clock = clock
         self.epoch: int = arguments["epoch"]
         self.assignment = ""  # of the followed epoch, once its record is read
-        self.number = 0  # the iteration that is read, and the offset in its log
+        self.first = 1  # the iteration the stream begins with
+        self.number = 0  # the one that is read, 0 before the first, and the offset in its log
         self.offset = 0
         self.told = (0, 0)  # the place after the last byte before that
         self.over = False  # the followed epoch's engine is over, or never started
@@ -76,9 +82,11 @@ class Following:
         if not own[-1]["history"] and own[-1]["state"] != "never_started":
             raise reading.Refused(history.NOT_RECORDED)
         yield b""
+        self.first = yield from self._first()
+        yield b""
         if (tail := self.arguments.get("tail")) is not None:
             if history._numbered(self.run):
-                logs = yield from history._sized(self.run, None)
+                logs = yield from history._sized(self.run, None, self.first)
                 size = logs[-1].base + logs[-1].size if logs else 0
                 start = yield from history._line_start(self.run, logs, max(0, size - tail))
                 self.number, self.offset = history._after(logs, start, None)
@@ -87,32 +95,62 @@ class Following:
         if self.offset:
             self.told = (self.number, self.offset)
         else:
-            self.told = yield from self._before(self.number)
+            self.told = yield from self._before(self.number or self.first)
         return cursors.in_log(self.run.run, self.number, self.offset)
 
+    def _first(self) -> Generator[bytes, None, int]:
+        """The iteration the stream begins with: the run's first, but for a legacy run the first of an epoch
+        whose engine records history, and while there is none the one after those there are now."""
+        recorded = [one["epoch"] for one in self.run.records if one["history"]]
+        if len(recorded) == len(self.run.records):
+            return 1
+        latest = history._numbered(self.run)
+        untold = 0  # the first of the iterations just before this one that have no record
+        for number in range(1, latest + 1):
+            yield b""
+            try:
+                record = yield from history._content(
+                    self.run, history.ITERATIONS_DIR, f"{number:04d}", history.META_FILE
+                )
+            except FileNotFoundError:
+                untold = untold or number
+                continue
+            except (confine.Outside, UnreadableRecord):
+                raise reading.Refused(history.NOT_FOUND) from None
+            epoch = record.get("epoch")
+            if recorded and type(epoch) is int and epoch >= min(recorded):
+                return untold or number  # one without a record may be this epoch's: reading it says so
+            untold = 0
+        return untold or latest + 1
+
     def _placed(self, number: int, offset: int) -> Generator[bytes, None, None]:
-        """Start at `offset` of iteration `number`, which the logs have to hold."""
+        """Start at `offset` of iteration `number`, which the logs have to hold; at the stream's start for
+        one before it."""
         latest = history._numbered(self.run)
         if not 0 < number <= latest:
             raise reading.Refused(history.BAD_CURSOR)
-        if (yield from history._record(self.run, number, latest)) is None:
+        if number >= self.first and (yield from history._record(self.run, number, latest)) is None:
             raise reading.Refused(history.BAD_CURSOR)
         yield b""
         log = _log(number)
         found = history._found(self.run, log.name, log.own)
-        if found is None and number < latest:
+        if found is None and self.first <= number < latest:
             raise reading.Refused(f"{history.HISTORY_INCOMPLETE}:{number}")
         if offset > (0 if found is None else found.st_size):
             raise reading.Refused(history.BAD_CURSOR)
-        self.number, self.offset = number, offset
+        if number >= self.first:
+            self.number, self.offset = number, offset
 
     def _before(self, number: int) -> Generator[bytes, None, tuple[int, int]]:
-        """The place after the last byte of the iterations before `number`, the run's start without one."""
+        """The place after the last byte of the iterations before `number`, the run's start without one.
+        Those before the stream's first may lack their logs."""
         for count, earlier in enumerate(range(number - 1, 0, -1), 1):
             if not count % history._SIZED_IN_A_TURN:
                 yield b""
             log = _log(earlier)
             if (found := history._found(self.run, log.name, log.own)) is None:
+                if earlier < self.first:
+                    continue
                 raise reading.Refused(f"{history.HISTORY_INCOMPLETE}:{earlier}")
             if found.st_size:
                 return earlier, found.st_size
@@ -149,8 +187,8 @@ class Following:
         for now."""
         while True:
             latest = history._numbered(self.run)
-            if not self.number and latest:
-                self.number = 1
+            if not self.number and latest >= self.first:
+                self.number = self.first
             if 0 < self.number <= latest:
                 record = yield from history._record(self.run, self.number, latest)
                 if record is not None:
