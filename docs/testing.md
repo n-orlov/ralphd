@@ -1428,6 +1428,13 @@ and runs `--init`; and `register(name, token_file=FIRST_ADMIN)` enrols the worke
 on the controller's admin socket. `tests/component/distributed/test_dist_l2_stack.py` runs these steps
 without docker, as processes, up to a job run over `wss://`.
 
+Both e2e scenario modules run with `auth: token` and node keys. In `test_dist_l2_docker.py` the worker listener
+serves TLS from the scenario's certificate; in `test_dist_l2_tls_proxy_docker.py` it takes the proxy's plaintext
+under `plaintext_behind_tls_proxy`, and the worker trusts the proxy's root certificate. Each reads what `identity`
+prints before the worker starts, because `identity` takes the worker's lock, and registers the node from that. The
+catalogue-loss scenario registers the same installation a second time, with its key, in a fresh catalogue that
+writes its first admin's token to a path of its own.
+
 Records name placement keys, never hosts. Logs (the `ralphd.l2` logger) and records
 (`RALPHD_L2_RECORDS`, a JSON-lines file) map endpoint URLs to `endpoint:<name>`, published addresses to
 `reach:<role>` and the registry to `<registry>`, in every command, event and error.
