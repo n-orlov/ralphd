@@ -30,8 +30,8 @@ from tests.component.distributed.test_dist_history_acceptance import around, res
 from tests.component.distributed.test_dist_history_follow import (
     engine_of, growing, log, logs_of, ran, ran_as_legacy,  # noqa: F401 - a fixture
 )
-from tests.component.distributed.test_dist_history_reads import Hung, reading, world  # noqa: F401
-from tests.component.distributed.test_dist_history_states import queued
+from tests.component.distributed.test_dist_history_reads import reading, world, written  # noqa: F401
+from tests.component.distributed.test_dist_history_states import queued, silent
 from tests.component.distributed.test_dist_service_frames import hold_and_stop
 from tests.component.distributed.test_dist_stream_events import (
     commit, opened, positions, served, settled, stepping, told,
@@ -455,16 +455,25 @@ async def test_no_such_run_in_an_event_stream(world) -> None:  # noqa: F811
 
 
 @pytest.mark.parametrize("link", ["not_welcomed", "lost_while_it_is_open"])
-async def test_a_node_without_a_welcomed_link_in_an_event_stream(world, node, around, link: str) -> None:  # noqa: F811
+async def test_a_node_without_a_welcomed_link_in_an_event_stream(
+    world, node, around, monkeypatch, link: str  # noqa: F811
+) -> None:
+    """The link that is lost while the stream is open is lost before the head of another read of the run."""
     async with around() as api_:
         await the_epoch(world, api_)
+        written(node)
         commit(world, 2, epoch=2)
         if link == "not_welcomed":
             await api_.cut()
         stream = await opened(api_.port, api_.bearer)
         first = await told(stream, 2)
         if link == "lost_while_it_is_open":
+            hung, read = silent(api_, monkeypatch, "no_head")
+            await wait_for_event_async(lambda: hung.entered or None, what="the read at the worker")
             await api_.cut()
+            status, _, said = await read
+            assert (status, said["reason"]) == (503, calling.LINK_LOST)
+            hung.release()
         commit(world, 1, epoch=2)
 
         more = await told(stream, 1, stepping(world))
@@ -476,16 +485,39 @@ async def test_a_node_without_a_welcomed_link_in_an_event_stream(world, node, ar
 
 @pytest.mark.parametrize("missed", ["the_open_not_sent", "no_head"])
 async def test_a_worker_that_gives_no_head_in_an_event_stream(world, node, monkeypatch, missed: str) -> None:  # noqa: F811
-    """The worker is as silent as it can be to any call, and the stream asks it nothing."""
+    """A read of the same run has no head yet, its `open` never handed to the socket or the worker's thread
+    hung: the stream opens and goes on while it waits and once it has failed, and asks the worker nothing."""
     commit(world, 2)
-    hung = Hung(monkeypatch)
-    if missed == "the_open_not_sent":
-        monkeypatch.setattr(calling.LinkCalls, "turn", lambda calls: None)
     async with reading(world, node) as api_:
-        stream = await opened(api_.port, api_.bearer)
+        written(node)
+        hung, read = silent(api_, monkeypatch, missed)
+        await wait_for_event_async(
+            lambda: (hung.entered if missed == "no_head" else len(api_.link.service)) or None, what="the call"
+        )
+        clock, limit = world.controller.clock, world.controller.call_limit
+        failing = clock.monotonic() + limit
+        issued = 1 if missed == "no_head" else 0
 
-        assert positions(await told(stream, 2)) == [(1, 1), (1, 2)]
-        assert (api_.link.calls.issued, len(api_.link.service), hung.entered) == (0, 0, 0)
+        def the_read_waits() -> None:
+            assert (api_.link.calls.issued, len(api_.link.service), read.done()) == (issued, 1, False)
+
+        the_read_waits()
+        stream = await opened(api_.port, api_.bearer)
+        found = await told(stream, 2)
+        the_read_waits()
+        commit(world, 1)
+        found += await told(stream, 1, stepping(world, until=failing - 1))
+        the_read_waits()
+
+        clock.advance(failing - clock.monotonic())
+        status, _, said = await read
+        assert (status, said["reason"]) == (503, calling.WORKER_SILENT)
+        commit(world, 1)
+        found += await told(stream, 1, stepping(world))
+
+        assert positions(found) == [(1, 1), (1, 2), (1, 3), (1, 4)]
+        assert api_.link.calls.issued == issued
+        hung.release()
         stream.close()
         await api_.freed()
 
