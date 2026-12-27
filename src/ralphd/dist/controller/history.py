@@ -297,18 +297,22 @@ def _range_asked(headers: list[tuple[bytes, bytes]]) -> dict[str, Any]:
     found = _RANGE.match(ranges[0]) if len(ranges) == 1 else None
     if found is None:
         return {}
-    first, last, suffix = (None if one in (None, "") else min(int(one[:20]), _FAR) for one in found.groups())
-    if suffix is not None:
-        wanted = [None, suffix]
-    elif last is not None and last < int(first or 0):
+    first, last, suffix = (one and (one.lstrip("0") or "0") for one in found.groups())
+    if first and last and (len(last), last) < (len(first), first):  # as numbers, however many digits
         return {}
-    else:
-        wanted = [first, last]
+    wanted = [None, _place(suffix)] if suffix else [_place(first), _place(last)]
     asked: dict[str, Any] = {"range": wanted}
     conditions = [value.decode("latin-1").strip() for name, value in headers if name == b"if-range"]
     if conditions:  # a weak tag, a date and two of them are no tag of a file's: the whole file then
         asked["if_range"] = conditions[0] if len(conditions) == 1 and len(conditions[0]) <= 64 else ""
     return asked
+
+
+def _place(digits: str | None) -> int | None:
+    """The number that `digits`, without leading zeros, say, or one past any file's end for a greater one."""
+    if not digits:
+        return None
+    return min(int(digits), _FAR) if len(digits) <= len(str(_FAR)) else _FAR
 
 
 def _download_headers(

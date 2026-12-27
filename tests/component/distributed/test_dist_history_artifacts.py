@@ -258,6 +258,12 @@ SIZE = len(CONTENT)
     (f"bytes=-{SIZE + 9}", 0, SIZE),
     (f"bytes=0-{10**30}", 0, SIZE),
     (f"Bytes={SIZE - 1}-{SIZE}", SIZE - 1, SIZE),
+    pytest.param(f"bytes={'0' * 20}5-9", 5, 10, id="zeros_before_the_first"),
+    pytest.param(f"bytes=5-{'0' * 5000}9", 5, 10, id="zeros_before_the_last"),
+    pytest.param(f"bytes=-{'0' * 20}5", SIZE - 5, SIZE, id="zeros_before_a_suffix"),
+    pytest.param(f"bytes={'0' * 30}-{'0' * 30}", 0, 1, id="zeros_alone"),
+    pytest.param(f"bytes=5-{'9' * 5000}", 5, SIZE, id="a_last_of_5000_digits"),
+    pytest.param(f"bytes=-{'9' * 5000}", 0, SIZE, id="a_suffix_of_5000_digits"),
 ])
 async def test_one_range_is_answered_as_that_part(world, node, asked: str, start: int, end: int) -> None:
     async with reading(world, node) as api_:
@@ -274,6 +280,7 @@ async def test_one_range_is_answered_as_that_part(world, node, asked: str, start
 
 @pytest.mark.parametrize("asked", [
     "bytes=0-1,3-4", "bytes=9-5", "bytes=-", "bytes=a-b", "items=0-1", "bytes 0-1", "bytes=0-1,",
+    "bytes=0009-5", f"bytes={10**30 + 1}-{10**30}",
 ])
 async def test_several_ranges_and_what_is_none_get_the_whole_file(world, node, asked: str) -> None:
     async with reading(world, node) as api_:
@@ -295,7 +302,7 @@ async def test_two_range_headers_get_the_whole_file(world, node) -> None:
 
 @pytest.mark.parametrize(("content", "asked"), [
     (CONTENT, f"bytes={SIZE}-"), (CONTENT, f"bytes={SIZE + 5}-{SIZE + 9}"), (CONTENT, "bytes=-0"), (b"", "bytes=0-"),
-    (b"", "bytes=-5"),
+    (b"", "bytes=-5"), (CONTENT, f"bytes={10**30}-{10**30 + 1}"), (CONTENT, "bytes=-" + "0" * 30),
 ])
 async def test_a_range_with_no_byte_of_the_file_is_416(world, node, content: bytes, asked: str) -> None:
     async with reading(world, node) as api_:
