@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
 
 import pytest
 
@@ -412,9 +413,9 @@ async def test_only_a1_s_evidence_names_an_epoch_in_a_mark(world, node, growing,
         await followed.freed()
 
 
-def verdict(run: str, epoch: int, assignment: str) -> Decision:
+def verdict(run: str, epoch: int, assignment: str, outcome: str = "succeeded") -> Decision:
     return Decision([Write(
-        "INSERT INTO verdicts VALUES (?, ?, ?, 'succeeded', '{}', 0, 5)", (run, epoch, assignment)
+        "INSERT INTO verdicts VALUES (?, ?, ?, ?, '{}', 0, 5)", (run, epoch, assignment, outcome)
     )])
 
 
@@ -614,7 +615,12 @@ def forgets_its_epoch(run_dir, number: int) -> None:
     path.write_text(json.dumps({"number": number, "startedAt": 1.5, "endedAt": 2.5, "note": "n" * 40_000}))
 
 
-@pytest.mark.parametrize("left", ["named", "no_epoch", "no_record", "no_log"])
+def unrecorded(run_dir, *numbers: int) -> None:
+    for number in numbers:
+        (run_dir / ITERATIONS_DIR / f"{number:04d}" / "meta.json").unlink()
+
+
+@pytest.mark.parametrize("left", ["named", "no_epoch", "no_record", "no_records", "no_log"])
 async def test_a_resumed_legacy_run_s_old_bytes_are_not_followed(
     world, node, around, growing, monkeypatch, left: str
 ) -> None:
@@ -626,7 +632,9 @@ async def test_a_resumed_legacy_run_s_old_bytes_are_not_followed(
             forgets_its_epoch(api_.run_dir, 1)
             forgets_its_epoch(api_.run_dir, 2)
         elif left == "no_record":
-            (api_.run_dir / ITERATIONS_DIR / "0001" / "meta.json").unlink()
+            unrecorded(api_.run_dir, 1)
+        elif left == "no_records":
+            unrecorded(api_.run_dir, 1, 2)
         elif left == "no_log":
             log(api_.run_dir, 1).unlink()
         ran_as_legacy(node, "a-1")
@@ -661,40 +669,129 @@ async def test_a_resumed_legacy_run_s_old_bytes_are_not_followed(
         assert turns.bounded() >= len(recorded) * len(starts)
 
 
-async def test_an_iteration_without_a_record_before_the_recording_epoch_s_is_history_incomplete(
-    world, node, around, growing
+@pytest.mark.parametrize("legacy", ["recorded", "unrecorded", "logged_nothing"])
+@pytest.mark.parametrize("lost", [(0,), (1,), (0, 1)])
+async def test_an_iteration_of_the_recording_epoch_without_its_record_is_history_incomplete(
+    world, node, around, growing, legacy: str, lost: tuple[int, ...]
 ) -> None:
-    """It may be the recording epoch's own, so it is not passed over as a legacy one."""
+    """It is not passed over as a legacy one, whatever those before it have; nor is the latest one's taken
+    for one that is not written yet, once the engine is over."""
     async with around() as api_:
-        wrote(api_.run_dir, log_bytes=100)
+        first = 1
+        if legacy != "logged_nothing":
+            wrote(api_.run_dir, iterations=2, log_bytes=100)
+            first = 3
+        if legacy == "unrecorded":
+            unrecorded(api_.run_dir, 1, 2)
         ran_as_legacy(node, "a-1")
         _, assignment = resumed(world)
         await api_.accepted(assignment)
         wrote(api_.run_dir, epoch=2, assignment=assignment, iterations=2, log_bytes=30)
         await ran(api_, assignment, 2)
-        (api_.run_dir / ITERATIONS_DIR / "0002" / "meta.json").unlink()
+        unrecorded(api_.run_dir, *(first + one for one in lost))
 
         followed = Followed(api_, growing)
-        assert await followed.until(lambda item: True) == following.Failed("history_incomplete", 2)
-        assert not followed.records
+        failed = await followed.until(lambda item: not isinstance(item, following.Mark) or item.epoch)
+        assert failed == following.Failed("history_incomplete", first + lost[-1])
+        assert {record.iteration for record in followed.records} == ({first} if lost == (1,) else set())
         await followed.freed()
 
 
-async def test_the_latest_of_epochs_that_are_all_legacy_decides(world, node, around, growing) -> None:
-    """One that never started gets its mark, with nothing of the one before it that ran."""
+async def test_a_first_iteration_whose_record_is_still_to_come_is_followed(world, node, around, growing) -> None:
+    """The recording epoch's first iteration beside legacy ones without a record: until its own is written
+    the follower waits, and passes over no byte of it."""
     async with around() as api_:
-        wrote(api_.run_dir, log_bytes=100)
+        wrote(api_.run_dir, iterations=2, log_bytes=100)
+        unrecorded(api_.run_dir, 1, 2)
         ran_as_legacy(node, "a-1")
         _, assignment = resumed(world)
         await api_.accepted(assignment)
-        rewritten(node, assignment, history=False)
-        done = manifests.completion(2, outcome="aborted", evidence="cancelled")
-        await node.records.never_start(assignment, {**done, "assignment": assignment, "epoch": 2})
+        engine = engine_of(api_.run_dir, epoch=2, assignment=assignment, events=1, log_bytes=30)
+        engine.start()
+        meta = log(api_.run_dir, 3).parent / "meta.json"
+        record = meta.read_bytes()
+        meta.unlink()
 
         followed = Followed(api_, growing)
-        assert cursors.log_place((await followed.complete(2)).cursor, "run-1") == (1, 100)
+        assert cursors.log_place((await followed.caught_up()).cursor, "run-1") == (2, 100)
+        await followed.silent()
+        meta.write_bytes(record)
+        engine.event(1)
+        engine.finish("succeeded")
+        await ran(api_, assignment, 2)
+
+        await followed.complete(2)
+        assert followed.data() == log(api_.run_dir, 3).read_bytes()
+        checked(api_.run_dir, followed.records)
+        await followed.freed()
+
+
+async def test_records_that_an_earlier_recording_epoch_lost_are_not_passed_over(
+    world, node, around, growing
+) -> None:
+    """Of iterations without a record nothing says which epoch's they are, when all of one's are lost."""
+    async with around() as api_:
+        ran_as_legacy(node, "a-1")
+        _, second = resumed(world)
+        await api_.accepted(second)
+        wrote(api_.run_dir, epoch=2, assignment=second, iterations=2, log_bytes=30)
+        await ran(api_, second, 2)
+        world.ledger.transition(lambda view: verdict("run-1", 2, second, "failed"))
+        _, third = resumed(world, 3)
+        await api_.accepted(third)
+        wrote(api_.run_dir, epoch=3, assignment=third, iterations=1, log_bytes=30)
+        await ran(api_, third, 3)
+        unrecorded(api_.run_dir, 1, 2)
+
+        followed = Followed(api_, growing)
+        assert await followed.until(lambda item: True) == following.Failed("history_incomplete", 1)
         assert not followed.records
         await followed.freed()
+
+
+@pytest.mark.parametrize("left", ["named", "no_epoch", "no_record", "no_records", "no_log", "no_files"])
+@pytest.mark.parametrize("latest", ["never_started", "ran"])
+async def test_the_latest_of_epochs_that_are_all_legacy_decides(
+    world, node, around, growing, left: str, latest: str
+) -> None:
+    """One that never started gets its mark, one that ran ``not_recorded``, whatever the run directory holds
+    or lacks of the one before it, and with nothing of that one."""
+    async with around() as api_:
+        wrote(api_.run_dir, iterations=2, log_bytes=100)
+        if left == "no_epoch":
+            forgets_its_epoch(api_.run_dir, 1)
+        elif left == "no_record":
+            unrecorded(api_.run_dir, 1)
+        elif left == "no_records":
+            unrecorded(api_.run_dir, 1, 2)
+            (api_.run_dir / "status.json").write_bytes(b"no JSON")
+        elif left == "no_log":
+            log(api_.run_dir, 1).unlink()
+        elif left == "no_files":
+            shutil.rmtree(api_.run_dir / ITERATIONS_DIR)
+        ran_as_legacy(node, "a-1")
+        _, assignment = resumed(world)
+        await api_.accepted(assignment)
+        if latest == "ran":
+            await ran(api_, assignment, 2)
+            rewritten(node, assignment, history=False)
+        else:
+            rewritten(node, assignment, history=False)
+            done = manifests.completion(2, outcome="aborted", evidence="cancelled")
+            await node.records.never_start(assignment, {**done, "assignment": assignment, "epoch": 2})
+
+        starts = [{}, {"tail": 50}]
+        if left != "no_files":
+            starts.append({"cursor": cursors.in_log("run-1", 2, 40)})
+        for start in starts:
+            followed = Followed(api_, growing, **start)
+            if latest == "ran":
+                assert await followed.until(lambda item: True) == following.Failed("not_recorded")
+            else:
+                place = cursors.log_place((await followed.complete(2)).cursor, "run-1")
+                assert place == ((0, 0) if left == "no_files" else (2, 100))
+            assert not followed.records
+            await followed.freed()
 
 
 async def test_not_recorded_that_arrives_after_a_resume_goes_on_into_the_new_epoch(

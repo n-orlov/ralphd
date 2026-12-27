@@ -4,7 +4,8 @@
 * ``tasks.json``: its one task;
 * ``notes.md``, ``review-findings.md``, ``composite-prd.md``, ``debt.md``: the state documents;
 * ``iterations/NNNN/``: its log, under 0.x's name;
-* ``iterations/NNNN/meta.json``: the iteration's number, epoch, times and recorded usage;
+* ``iterations/NNNN/meta.json``: the iteration's number, epoch, times and recorded usage, and
+  ``firstIteration``, the number of its engine's first one;
 * ``artifacts/``: the run's artifacts.
 
 A `Shape`, which the engine takes from its script, sets how many iterations an engine writes, how long
@@ -242,6 +243,7 @@ class History:
         self._document(os.path.join(iteration_dir(self.run_dir, self.number), META_FILE), {
             "number": self.number,
             "epoch": self.epoch,
+            "firstIteration": self._first,
             "assignment": self.assignment,
             "startedAt": self._started,
             "endedAt": ended,

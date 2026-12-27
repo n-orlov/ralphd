@@ -2345,9 +2345,17 @@ mark, but for one that never started, which logged nothing.
 **A resumed legacy run is followed from its first epoch whose engine records history**, and the follower
 waits there as for any run. Whatever the run directory holds of the epochs before is not given: the run's
 start, a `tail` and a cursor in one of those epochs' iterations all reach no further back than that epoch's
-first iteration. An iteration's `meta.json` says its epoch, and one that names none counts as an earlier
-engine's. A mark's cursor is still the place after the last byte that the run directory holds, theirs
-included.
+first iteration. An iteration's `meta.json` says its `epoch` and `firstIteration`, the number of the first
+one its engine made; one that names no epoch counts as an earlier engine's. So an iteration without a record
+is passed over when it is from before the recording epoch, and is `history_incomplete:<number>` when it is of
+that epoch, or may be: when an earlier recording epoch's records are all missing. A mark's cursor is still the
+place after the last byte that the run directory holds, theirs included. **When all the epochs are legacy, the
+latest alone decides** between the mark of one that never started and `not_recorded`, whatever the run
+directory holds or lacks of the others.
+
+**A lost record is never taken for one that was not written yet.** An engine writes `status.json` after the
+record of the iteration it names. Before a mark names the epoch, the worker looks for that record, if the
+iteration is of a recording epoch the call names, and answers `history_incomplete:<number>` without it.
 
 **The controller opens a call only for an accepted latest epoch**, and names the accepted epochs up to it.
 While the run has no assignment or the latest one's acceptance is not in the catalogue, the follower says
