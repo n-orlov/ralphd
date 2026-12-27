@@ -361,6 +361,7 @@ READS = {
     "attempt": (),
     "assignment": ("a-1",),
     "assignment_in_turns": ("a-1", 8),
+    "assignment_stamp": ("a-1",),
     "assignments": (),
     "command": ("c-1",),
     "commands": (),

@@ -19,7 +19,7 @@ from ralphd.testing.distfake import needs
 needs.require_websockets()
 
 from ralphd.dist import admin
-from ralphd.dist.controller import assignments, audit, credentials, following
+from ralphd.dist.controller import assignments, audit, calling, credentials, following
 from ralphd.dist.controller.ledger import Decision, Write
 from ralphd.dist.protocol.durable import Filesystem
 from ralphd.dist.worker import following as worker_following
@@ -312,6 +312,19 @@ def test_at_most_one_mark_waits_in_a_call() -> None:
     assert sent == [
         ("head", {"length": None, "about": {}}), ("data", b"x"), ("mark", {"cursor": "c", "complete": 1}),
     ]
+
+
+def test_a_mark_that_data_followed_is_not_the_client_s() -> None:
+    """A client takes the data before the mark, so a mark that data came after would be told too late."""
+    call = calling.Call(None, None, following.OPERATION, {})
+    said = frames.encode_frame("mark", link=1, attempt=1, call=1, cursor="c", complete=None)
+    mark = frames.decode_frame(said, sender=frames.WORKER)
+
+    call.receive(mark)
+    assert call.mark == mark
+    call.receive(b"x")
+
+    assert call.mark is None and list(call.data) == [b"x"]
 
 
 @pytest.mark.parametrize(

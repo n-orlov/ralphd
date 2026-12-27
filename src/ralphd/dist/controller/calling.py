@@ -121,6 +121,7 @@ class Call:
         if self.given_up:
             return
         self.data.append(body)
+        self.mark = None  # data came after it, so there was more: a later mark says when there is none
         self.received += len(body)
         self._progress()
         self.changed.set()
