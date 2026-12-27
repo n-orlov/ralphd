@@ -100,6 +100,35 @@ def test_shares_are_equal_and_shrink_only_as_frames_return() -> None:
     assert (first.holding, second.holding) == (17, 17)
 
 
+@pytest.mark.parametrize("unused, takers", [(2, 2), (3, 2), (6, 3), (20, 3), (32, 5)])
+def test_what_an_ended_call_did_not_use_goes_in_equal_shares_to_the_others(unused: int, takers: int) -> None:
+    account = credit.Account(PLACES, POOL)
+    slow = opened(account, 1)
+    receive(account, 1, 33 - unused)  # its client takes none of them
+    others = [opened(account, call) for call in range(2, 2 + takers)]
+    assert [other.holding for other in others] == [1] * takers
+
+    account.ended(1)
+
+    assert [account.grant(other) for other in others] == [unused // takers] * takers
+    assert slow.held == 33 - unused
+
+
+def test_frames_that_return_one_at_a_time_go_to_the_calls_that_hold_least() -> None:
+    account = credit.Account(PLACES, POOL)
+    first = opened(account, 1)
+    others = [opened(account, call) for call in (2, 3)]
+    receive(account, 1, 33)
+
+    for returned in range(1, 21):
+        account.taken(first)
+        assert first.holding == 33 - returned
+        assert sorted(other.holding - 1 for other in others) == [returned // 2, (returned + 1) // 2]
+    account.taken(first)  # 32 frames, 3 calls: 10 each, and 2 stay free beside those set aside
+    account.taken(first)
+    assert [charge.lent for charge in (first, *others)] == [10, 10, 10]
+
+
 def test_a_call_whose_client_takes_nothing_is_lent_nothing() -> None:
     account = credit.Account(PLACES, POOL)
     slow = account.open()
@@ -204,6 +233,7 @@ class Link:
         self.controller = SimpleNamespace(links={"node-a": self.node})
         self.calls: list[Call] = []
         self.lost = False
+        self.unsent: dict[Call, int] = {}  # each call's waiting grant after the step before
 
     def data(self, call: int) -> bool:
         """One data frame of `call` comes; false when it ends the link."""
@@ -322,6 +352,23 @@ class Link:
         # a place that holds nothing, open or not, has its frame free
         holding = sum(1 for one in here if one.charge.unsent + one.unreceived + one.queue)
         assert account.free >= account.places - holding
+        if not self.lost:
+            self.check_shares(here, account.free - (account.places - holding))
+
+    def check_shares(self, here: list[Call], left: int) -> None:
+        """What is lent is in equal shares to the calls whose client takes data, `left` frames being free
+        to lend: a call is below its share only while there is none, and one that was just granted credit
+        is level with the call that holds least."""
+        lent = {one: max(0, one.charge.unsent + one.unreceived + one.queue - 1) for one in here}
+        takers = [one for one in here if one.charge.taking and not (one.ended or one.cancelled)]
+        for one in here:
+            if one in takers and one.charge.unsent > self.unsent.get(one, 0) and lent[one]:
+                assert lent[one] - min(lent[other] for other in takers) <= (0 if left else 1)
+        if takers:
+            others = sum(count for one, count in lent.items() if one not in takers)
+            share = (self.account.pool - self.account.places - others) // len(takers)
+            assert left == 0 or min(lent[one] for one in takers) >= share
+        self.unsent = {one: one.charge.unsent for one in here}
 
 
 @pytest.mark.parametrize("places, pool", [(3, 6), (4, 13), (PLACES, POOL)])

@@ -2116,8 +2116,9 @@ answer is `503` `busy`. A worker sends nothing it has no credit for.
 
 **One frame of the pool is set aside for each place, open or not** ([`credit_reserved_per_call`]), so a
 new call always finds its own. Only the rest is lent, in equal shares to the calls whose client is taking
-data. When more calls come, or fewer frames are left to lend, a share shrinks only as frames return:
-nothing granted is taken back.
+data. A share is counted in whole frames of what the other calls leave to lend, and what does not divide
+stays free. When more calls come, or fewer frames are left to lend, a share shrinks only as frames
+return: nothing granted is taken back, and each frame that returns goes to the call that holds least.
 
 **The account balances at every step** ([`credit_conserved`]): free, plus granted and not yet received,
 plus received and not yet taken by the client's socket, is the pool. A frame's credit is free again only

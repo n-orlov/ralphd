@@ -47,6 +47,11 @@ class Charge:
         return self.unsent + self.sent + self.held
 
     @property
+    def lent(self) -> int:
+        """What it holds beside its own frame."""
+        return max(0, self.holding - 1)
+
+    @property
     def live(self) -> bool:
         """Whether it may be granted more."""
         return not (self.ended or self.cancelled)
@@ -188,24 +193,30 @@ class Account:
             del self._by_id[charge.call]
 
     def _lend(self) -> None:
-        """Top each call that may be granted more up to its share, those that hold least first."""
+        """Each call that may be granted more gets its own frame of the pool, and those whose client takes
+        data equal shares of what the other calls leave to lend. The frames go out one at a time, each to
+        the call that holds least, so while some call still holds more than its share the rest stay level."""
         live = [charge for charge in self._charges if charge.live]
-        takers = sum(charge.taking for charge in live)
-        share = (self.pool - self.places) // takers if takers else 0
-        for charge in sorted(live, key=lambda charge: charge.holding):
-            self._top_up(charge, share)
-
-    def _top_up(self, charge: Charge, share: int) -> None:
-        """Its own frame of the pool, and while its client takes data its share of what is lent."""
-        wanted = 1 + (share if charge.taking else 0) - charge.holding
-        room = self.free
+        for charge in live:
+            if not charge.holding and self.free:
+                self._grant_one(charge)
+        takers = [charge for charge in live if charge.taking]
+        if not takers:
+            return
+        lendable = self.pool
         if seam.enabled("credit_reserved_per_call"):
-            lent = sum(max(0, other.holding - 1) for other in self._charges)
-            # what is left to lend, and the call's own frame if it holds none
-            room = min(room, self.pool - self.places - lent + (charge.holding == 0))
-        granted = max(0, min(wanted, room))
-        charge.unsent += granted
-        self.free -= granted
+            lendable -= self.places
+        lent = sum(charge.lent for charge in self._charges)
+        share = (lendable - lent + sum(charge.lent for charge in takers)) // len(takers)
+        for _ in range(min(self.free, lendable - lent)):
+            least = min(takers, key=lambda charge: charge.lent)
+            if least.lent >= share:
+                return
+            self._grant_one(least)
+
+    def _grant_one(self, charge: Charge) -> None:
+        charge.unsent += 1
+        self.free -= 1
 
 
 class Clients:
