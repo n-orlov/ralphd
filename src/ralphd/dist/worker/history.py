@@ -10,7 +10,12 @@ The last check of a file finds it at its place again, the same one and no shorte
 
 ``iterations`` and ``cost`` answer from the ``meta.json`` of each iteration, numbered from 1: a page
 reads its own iterations' and no other. One whose record is not there while a later iteration exists is
-``history_incomplete:<number>``; the latest one's may not be written yet, and it is then left out.
+``history_incomplete:<number>``; the latest one's may not be written yet, and it is then left out. The
+records are read before the head, whose length they make, one data frame's worth in each turn of a thread.
+
+**An iteration of an epoch later than the assignments asked for is not listed**: numbers grow with the
+epochs, so the first one ends the list. Its record says the epoch; for one that does not, as 0.x's own,
+the engines' sources in ``events/`` say whether there can be a later epoch's.
 """
 
 from __future__ import annotations
@@ -19,10 +24,10 @@ import json
 import math
 import os
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Generator, Mapping
 from typing import Any
 
-from ralphd.dist.protocol import codec, cursors, engine_records
+from ralphd.dist.protocol import codec, cursors, engine_records, frames
 from ralphd.dist.protocol.durable import REAL, Filesystem, UnreadableRecord
 from ralphd.dist.worker import confine, reading
 from ralphd.dist.worker.records import WorkerRecords
@@ -36,11 +41,16 @@ DOCUMENTS: tuple[str, ...] = ("notes.md", "review-findings.md", f"composite-{_PR
 ITERATIONS_DIR = "iterations"
 META_FILE = "meta.json"
 META_BYTES = 256 * 1024  # the most an iteration's record may hold to be read
+_SOURCE = re.compile(r"([1-9][0-9]{0,17})\.jsonl\Z")
 _NUMBERED = re.compile(r"[0-9]{4,9}\Z")
 
 NOT_FOUND = "not_found"
 NOT_RECORDED = "not_recorded"
 HISTORY_INCOMPLETE = "history_incomplete"
+
+
+# a body's pieces, in order
+Pieces = Generator[bytes, None, None]
 
 
 def _document(place: tuple[str, ...]) -> bool:
@@ -58,15 +68,23 @@ class Run:
         self.run: str = arguments["run"]
         self.assignments: list[str] = arguments["assignments"]
         self.fs = fs
+        self.records: list[Mapping[str, Any]] = []  # the assignments', once `recording` has read them
 
     def recording(self) -> bool:
         """Whether an engine of the assignments asked for records history. Each has to have its record."""
-        records = [self.store.assignment(one) for one in self.assignments]
-        if not records or any(one is None or one["run"] != self.run for one in records):
+        self.records = [one for name in self.assignments if (one := self.store.assignment(name)) is not None]
+        if not self.records or len(self.records) < len(self.assignments):
+            raise reading.Refused(HISTORY_INCOMPLETE)
+        if any(one["run"] != self.run for one in self.records):
             raise reading.Refused(HISTORY_INCOMPLETE)
         if not engine_records.is_run_id(self.run):
             raise reading.Refused(NOT_FOUND)
-        return any(one["history"] for one in records if one is not None)
+        return any(one["history"] for one in self.records)
+
+    @property
+    def epoch(self) -> int:
+        """The latest epoch of the assignments asked for."""
+        return max(one["epoch"] for one in self.records)
 
     def open(self, name: str, own: confine.Own) -> tuple[int, os.stat_result]:
         return confine.open_confined(self.run_root, self.run, name, own, self.fs)
@@ -120,24 +138,23 @@ class File:
 
 
 class Made:
-    """A body the worker makes from what it reads of the run directory, whole, as its head is asked."""
+    """A body the worker makes from what it reads of the run directory, complete before its head, which
+    announces its length. `make()` gives its pieces in order, each after at most one data frame's worth
+    of reading; an empty piece says only that more is to be read."""
 
-    def __init__(self, make: Callable[[], Any]) -> None:
-        self.make = make
-        self.said = b""
+    def __init__(self, make: Callable[[], Pieces]) -> None:
+        self.pieces = make()
+        self.said = bytearray()
         self.offset = 0
 
-    def head(self) -> tuple[int, dict[str, Any]]:
-        value = self.make()
-        try:
-            # not the codec's: an iteration's record holds times and costs, which are no integers
-            self.said = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("ascii")
-        except (ValueError, RecursionError):
-            raise reading.Refused(reading.UNREADABLE) from None
-        return len(self.said), {}
+    def head(self) -> tuple[int, dict[str, Any]] | None:
+        if (piece := next(self.pieces, None)) is None:
+            return len(self.said), {}
+        self.said += piece
+        return None
 
     def read(self, limit: int) -> bytes:
-        data = self.said[self.offset : self.offset + limit]
+        data = bytes(self.said[self.offset : self.offset + limit])
         self.offset += len(data)
         return data
 
@@ -148,10 +165,18 @@ class Made:
         raise AssertionError("a finite body does not grow")
 
     def close(self) -> None:
-        pass
+        self.pieces.close()  # and the file it was in the middle of
 
 
-def _listing(run: Run) -> dict[str, Any]:
+def _encoded(value: Any) -> bytes:
+    """`value` as JSON. Not the codec's: an iteration's record holds times and costs, no integers."""
+    try:
+        return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("ascii")
+    except (ValueError, RecursionError):
+        raise reading.Refused(reading.UNREADABLE) from None
+
+
+def _listing(run: Run) -> Pieces:
     """The state documents the run directory holds, each with its size."""
     recording = run.recording()
     items = []
@@ -164,7 +189,7 @@ def _listing(run: Run) -> dict[str, Any]:
         items.append({"name": name, "size": found.st_size})
     if not items and not recording:
         raise reading.Refused(NOT_RECORDED)
-    return {"items": items}
+    yield _encoded({"items": items})
 
 
 def _latest(run: Run) -> int:
@@ -190,41 +215,72 @@ def _finite(token: str) -> float:
     return value
 
 
-def _record(run: Run, number: int, latest: int) -> dict[str, Any] | None:
-    """Iteration `number`'s record, None when it is the latest one's and not written yet."""
-    place = (ITERATIONS_DIR, f"{number:04d}", META_FILE)
+def _content(run: Run, *place: str) -> Generator[bytes, None, dict[str, Any]]:
+    """The JSON object in the file at `place`, read one data frame's worth at a time with an empty piece
+    between two of them."""
+    fd, _ = run.open("/".join(place), lambda found: found == place)
     try:
-        fd, _ = run.open("/".join(place), lambda found: found == place)
+        data = b""
+        while more := run.fs.read_range(fd, len(data), len(data) + frames.MAX_DATA_BYTES):
+            data += more
+            if len(data) > META_BYTES:
+                raise reading.Refused(reading.UNREADABLE)
+            if len(more) < frames.MAX_DATA_BYTES:
+                break
+            yield b""
+    finally:
+        run.fs.close(fd)
+    try:
+        said = json.loads(data, parse_float=_finite, parse_constant=_finite)
+    except (ValueError, RecursionError):
+        raise reading.Refused(reading.UNREADABLE) from None
+    if not isinstance(said, dict):
+        raise reading.Refused(reading.UNREADABLE)
+    return said
+
+
+def _record(run: Run, number: int, latest: int) -> Generator[bytes, None, dict[str, Any] | None]:
+    """Iteration `number`'s record; None when it is of a later epoch than those asked for, or is the
+    latest one's and not written yet, so that the list ends before it."""
+    try:
+        record = yield from _content(run, ITERATIONS_DIR, f"{number:04d}", META_FILE)
     except FileNotFoundError:
         if number < latest:
             raise reading.Refused(f"{HISTORY_INCOMPLETE}:{number}") from None
         return None
     except (confine.Outside, UnreadableRecord):
         raise reading.Refused(NOT_FOUND) from None
+    epoch = record.get("epoch")
+    if type(epoch) is not int:
+        # looked at after the record is read: an engine creates its source before its first iteration
+        if _last_epoch(run) > run.epoch:
+            raise reading.Refused(reading.UNREADABLE)  # whose it is cannot be told
+        return record
+    return record if epoch <= run.epoch else None
+
+
+def _last_epoch(run: Run) -> int:
+    """The latest epoch whose engine created its source, 0 when none did."""
     try:
-        data = run.fs.read_range(fd, 0, META_BYTES + 1)
-    finally:
-        run.fs.close(fd)
-    if len(data) > META_BYTES:
-        raise reading.Refused(reading.UNREADABLE)
-    try:
-        record = json.loads(data, parse_float=_finite, parse_constant=_finite)
-    except (ValueError, RecursionError):
+        names = confine.list_confined(run.run_root, run.run, engine_records.EVENTS_DIR, run.fs)
+    except FileNotFoundError:
+        return 0
+    except confine.Outside:
         raise reading.Refused(reading.UNREADABLE) from None
-    if not isinstance(record, dict):
-        raise reading.Refused(reading.UNREADABLE)
-    return record
+    return max((int(found[1]) for name in names if (found := _SOURCE.match(name))), default=0)
 
 
-def _page(run: Run, after: int, limit: int) -> dict[str, Any]:
+def _page(run: Run, after: int, limit: int) -> Pieces:
     """The records of the iterations after `after`, at most `limit`, and the next page's cursor."""
     latest = _latest(run)
     last = min(latest, after + limit)
-    items = []
+    yield b'{"items":['
     for number in range(after + 1, last + 1):
-        if (record := _record(run, number, latest)) is not None:
-            items.append({**record, "number": number})
-    return {"items": items, "cursor": cursors.after_iteration(run.run, last) if last < latest else None}
+        if (record := (yield from _record(run, number, latest))) is None:
+            last = latest  # nothing is left to list
+            break
+        yield (b"," if number > after + 1 else b"") + _encoded({**record, "number": number})
+    yield b'],"cursor":' + _encoded(cursors.after_iteration(run.run, last) if last < latest else None) + b"}"
 
 
 def _summed(values: list[Mapping[str, Any]]) -> dict[str, Any]:
@@ -247,19 +303,25 @@ def _summed(values: list[Mapping[str, Any]]) -> dict[str, Any]:
     return total
 
 
-def _cost(run: Run) -> dict[str, Any]:
+def _cost(run: Run) -> Pieces:
     """Each iteration's recorded usage, null where its record holds none, and their total."""
     latest = _latest(run)
-    items = []
+    usages = []
+    yield b'{"items":['
     for number in range(1, latest + 1):
-        if (record := _record(run, number, latest)) is not None:
-            usage = record.get("usage")
-            items.append({"number": number, "usage": usage if isinstance(usage, dict) else None})
+        if (record := (yield from _record(run, number, latest))) is None:
+            break
+        usage = record.get("usage")
+        if isinstance(usage, dict):
+            usages.append(usage)
+        else:
+            usage = None
+        yield (b"," if number > 1 else b"") + _encoded({"number": number, "usage": usage})
     try:
-        total = _summed([one["usage"] for one in items if one["usage"] is not None])
+        total = _summed(usages)
     except (OverflowError, RecursionError):
         raise reading.Refused(reading.UNREADABLE) from None
-    return {"items": items, "total": total}
+    yield b'],"total":' + _encoded(total) + b"}"
 
 
 def operations(run_root: str, store: WorkerRecords, fs: Filesystem = REAL) -> dict[str, reading.Operation]:

@@ -295,7 +295,9 @@ What is no number, such as a flag or a basis, is not summed.
 Iterations are numbered from 1. One whose record is missing while a later iteration exists is `502`
 `history_incomplete`, and the refusal names it in `iteration`; a page answers so for the iterations it
 holds, `cost` for any. The latest iteration's record may not be written yet, and it is then not listed. A
-record that is no JSON object, or over 256 KiB, is `502` `history_unreadable`. A run with no iteration has an
+record that is no JSON object, or over 256 KiB, is `502` `history_unreadable`. An iteration of a resumed
+epoch is in neither answer until the catalogue has that epoch's assignment accepted (below): the list ends
+before it, also when the engine wrote it already. The last page's `cursor` may so lead to an empty page. A run with no iteration has an
 empty list and an empty total, or is `404` `not_recorded` when none of its engines records history.
 
 The token is judged again in the step that admits the call, so a token revoked before it is `401` and the

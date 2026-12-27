@@ -2,17 +2,19 @@
 small stacks, and the disk budget of each call.
 
 A call's files are a `Body`, one for each `open`. All its disk work runs in a thread of the worker's one
-`Pool`, one frame's worth at a time, and never on the event loop. A call has one task of its own, so at
-most one read of it waits or runs; while it waits for its turn on the link, for credit or for growth it
-holds no thread. A `cancel` and the loss of the link stop the task and remove a read that still waits.
+`Pool`, one frame's worth at a time, and never on the event loop. A head that needs more reading than
+that takes as many turns of a thread. A call has one task of its own, so at most one read of it waits or
+runs; while it waits for its turn on the link, for credit or for growth it holds no thread. A `cancel`
+and the loss of the link stop the task and remove a read that still waits.
 **A read that hangs keeps its thread until it returns, cancelled or not**
 [``hung_read_keeps_its_thread``], so new calls cannot pile up more.
 
 **Each step with the disk has a budget** [``disk_read_is_bounded``], which the call's `open` carries:
 one deadline, from the moment the step could begin, over waiting for a thread, reading and the last
-check of the file. A step that passes it ends its call with `busy`, and what the thread brings later is
-dropped. **The last check is made in the step of the last data frame** (of the head, for an empty
-body), so that frame is handed over only once the check is done, with `end` or `error` right behind it.
+check of the file; all the turns of a head are one step. A step that passes it ends its call with
+`busy`, and what the thread brings later is dropped. **The last check is made in the step of the last
+data frame** (of the head, for an empty body), so that frame is handed over only once the check is done,
+with `end` or `error` right behind it.
 """
 
 from __future__ import annotations
@@ -50,8 +52,9 @@ class Refused(Exception):
 class Body(Protocol):
     """What one call reads. `head`, `read` and `check` run in a thread of the pool, one at a time."""
 
-    def head(self) -> tuple[int | None, dict[str, Any]]:
-        """The body's exact length, None for a follower's, and what its head says of it."""
+    def head(self) -> tuple[int | None, dict[str, Any]] | None:
+        """The body's exact length, None for a follower's, and what its head says of it. None alone when
+        one frame's worth was read and the head needs more: it is asked again, in the same step."""
 
     def read(self, limit: int) -> bytes:
         """The next bytes, at most `limit`; none when there is no more for now."""
@@ -245,11 +248,17 @@ class _Reading:
                 self.readers.pool.release(self.job, body.close)
 
     async def _send(self, body: Body) -> None:
-        def opening() -> tuple[int | None, dict[str, Any], str | None]:
-            length, about = body.head()
+        def opening() -> tuple[int | None, dict[str, Any], str | None] | None:
+            if (said := body.head()) is None:
+                return None
+            length, about = said
             return length, about, _checked(body) if length == 0 else None
 
-        length, about, failed = await self._step(opening)
+        # one step under one deadline, however many turns of a thread the head needs
+        deadline = self.readers.clock.monotonic() + self.budget
+        while (opened := await self._step(opening, deadline)) is None:
+            pass
+        length, about, failed = opened
         self.call.head(length, about)
         sent = 0
         while length is None or sent < length:
@@ -277,14 +286,15 @@ class _Reading:
         else:
             self.call.error(failed)
 
-    async def _step(self, work: Callable[[], Result]) -> Result:
-        """One step with the disk, `work` in a thread of the pool, under one deadline from now
-        [``disk_read_is_bounded``]."""
+    async def _step(self, work: Callable[[], Result], deadline: float | None = None) -> Result:
+        """One step with the disk, `work` in a thread of the pool, under one deadline from now, or what
+        is left of a longer one's until `deadline` [``disk_read_is_bounded``]."""
         loop = asyncio.get_running_loop()
         clock, pool = self.readers.clock, self.readers.pool
         answer: asyncio.Future[Result] = loop.create_future()
         bounded = seam.enabled("disk_read_is_bounded")
-        deadline = clock.monotonic() + self.budget
+        now = clock.monotonic()
+        until = now + self.budget if deadline is None else deadline
 
         def expire() -> None:
             if not answer.done():
@@ -293,14 +303,14 @@ class _Reading:
         def done(result: Result, error: BaseException | None) -> None:
             if answer.done():  # after `busy` or a `cancel`: dropped
                 return
-            if bounded and clock.monotonic() >= deadline:
+            if bounded and clock.monotonic() >= until:
                 expire()
             elif error is not None:
                 answer.set_exception(error)
             else:
                 answer.set_result(result)
 
-        timer = clock.call_later(self.budget, expire) if bounded else None
+        timer = clock.call_later(max(until - now, 0), expire) if bounded else None
         self.job = pool.submit(work, loop, done)
         try:
             return await answer

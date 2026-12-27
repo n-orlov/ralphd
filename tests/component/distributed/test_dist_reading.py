@@ -255,6 +255,73 @@ async def test_a_step_waiting_while_others_get_threads_is_busy() -> None:
         assert "error 1 busy" not in one.served.said and "error 2 busy" not in one.served.said
 
 
+class Slow(Body):
+    """A body whose head takes a turn of a thread for each of `turns`, a gate each, before it is known."""
+
+    def __init__(self, data: bytes, turns: list[Gate]) -> None:
+        super().__init__(data)
+        self.turns = turns
+        self.taken = 0
+
+    def head(self):
+        if self.taken == len(self.turns):
+            return super().head()
+        self.taken += 1
+        self.turns[self.taken - 1].wait()
+        return None
+
+
+async def test_a_head_of_several_turns_gives_its_thread_to_others_between_them() -> None:
+    with disk(threads=1) as one:
+        turns = [one.gate() for _ in range(2)]
+        slow = one.served.open(Slow(b"slow", turns), BUDGET, credit=1)
+        await one.until(lambda: turns[0].entered, "its first turn")
+        other = one.served.open(Body(b"other"), BUDGET, credit=1)
+        await one.until(lambda: one.pool._jobs, "the other call to wait")
+        turns[0].release()
+        await one.until(lambda: turns[1].entered, "its second turn")
+
+        await one.until(lambda: one.pool._jobs or other.ending, "the other call's next step")
+        assert other.length == len(b"other") and slow.length is None
+
+        turns[1].release()
+        await one.said(f"end {slow.call}")
+
+
+async def test_the_turns_of_a_head_share_one_deadline() -> None:
+    with disk() as one:
+        turns = [one.gate() for _ in range(3)]
+        body = Slow(b"data", turns)
+        call = one.served.open(body, BUDGET, credit=1)
+        for gate in turns[:2]:
+            await one.until(lambda: gate.entered, "the next turn")
+            one.clock.advance(BUDGET * 0.4 / 1000)
+            gate.release()
+        await one.until(lambda: turns[2].entered, "the last turn")
+        one.clock.advance(BUDGET * 0.2 / 1000 - 0.001)
+        assert call.ending is None
+        one.clock.advance(0.002)
+
+        await one.said(f"error {call.call} busy")
+        turns[2].release()
+        await one.until(lambda: body.closed, "the body closed")
+        assert one.served.said == [f"error {call.call} busy"]
+
+
+async def test_a_cancel_between_the_turns_of_a_head_asks_for_no_more() -> None:
+    with disk() as one:
+        turns = [one.gate() for _ in range(2)]
+        body = Slow(b"data", turns)
+        call = one.served.open(body, BUDGET, credit=1)
+        await one.until(lambda: turns[0].entered, "its first turn")
+        one.served.cancel(call)
+        turns[0].release()
+
+        await one.until(lambda: body.closed, "the body closed")
+        assert body.taken == 1
+        await one.said(f"error {call.call} cancelled")
+
+
 @pytest.mark.parametrize("body", [b"", b"last"], ids=["an_empty_body_s_head", "the_last_data_frame"])
 async def test_a_late_last_check_is_busy_and_hands_nothing_over(body: bytes) -> None:
     with disk() as one:

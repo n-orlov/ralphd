@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import math
 import os
 import threading
 from typing import Any
@@ -26,9 +27,11 @@ needs.require_websockets()
 from ralphd.dist.controller import api, assignments
 from ralphd.dist.controller.ledger import Decision, Write
 from ralphd.dist.protocol import frames
+from ralphd.dist.protocol.durable import Filesystem
 from ralphd.dist.worker import history, launch, session
 from ralphd.testing.distfake import manifests
 from ralphd.testing.distfake.clock import FakeClock
+from ralphd.testing.distfake.history import History, Shape
 from ralphd.testing.distfake.proxy import FrameProxy, of_type
 from ralphd.testing.distfake.relay import FrameRelay
 from tests.component.distributed.test_dist_api_gate import listening
@@ -90,12 +93,16 @@ class Around(Reading):
             if asked == "documents":
                 assert "notes.md" in [one["name"] for one in codec.decode(body)["items"]]
             elif asked in ("iterations", "cost"):
-                numbers = sorted(int(one.name) for one in (run_dir / "iterations").iterdir())
-                assert [one["number"] for one in json.loads(body)["items"]] == numbers, path
+                assert [one["number"] for one in json.loads(body)["items"]] == self.iterations(run, epochs), path
             else:
                 file = asked.removeprefix("documents/") if "/" in asked else f"{asked}.json"
                 assert body == (run_dir / file).read_bytes(), path
             assert self.named == [epochs], path
+
+    def iterations(self, run: str, epochs: list[str]) -> list[int]:
+        """The numbers of the iterations that the run directory holds of `epochs`."""
+        records = [json.loads(one.read_bytes()) for one in (self.node.run_root / run).glob("iterations/*/meta.json")]
+        return sorted(one["number"] for one in records if one["assignment"] in epochs)
 
     async def all_refused(self, run: str, status: int, reason: str) -> None:
         for asked in OPERATIONS.values():
@@ -251,6 +258,62 @@ async def test_the_catalogue_s_acceptance_names_the_new_epoch(world, node, aroun
         assert node.records.assignment("a-1") is not None
         await api_.all_refused(run, 502, "history_incomplete")
         await api_.freed()
+
+
+async def test_iterations_the_new_epoch_wrote_are_listed_once_it_is_accepted(world, node, around) -> None:
+    """The engine of the resumed epoch may write before the controller knows of the acceptance."""
+    async with around() as api_:
+        written(node, finished=True)
+        api_.proxy.set_mode("delay", sender=frames.WORKER, match=of_type("accepted"), seconds=3600)
+        run, assignment = resumed(world)
+        await wait_for_event_async(lambda: node.records.assignment(assignment), what="the worker's record")
+        engine = History(
+            api_.run_dir, assignment=assignment, epoch=2, clock=FakeClock(), fs=Filesystem(),
+            shape=Shape(events=2, iterations=2),
+        )
+        engine.start()
+        engine.event(1)
+        engine.event(2)
+        engine.close()
+        assert (api_.iterations(run, ["a-1"]), api_.iterations(run, [assignment])) == ([1, 2], [3, 4])
+
+        assert api_.delivery(assignment) == "sent"
+        await api_.answers(run, ["a-1"])
+        listed, cost, (first, second) = await _listed(api_)
+        assert [one["epoch"] for one in listed] == [1, 1]
+        assert cost["total"] == _tokens([one["usage"] for one in listed])
+        # a page that ends with the epoch cannot tell, so the next one is empty
+        assert ([one["number"] for one in first["items"]], second) == ([1, 2], {"items": [], "cursor": None})
+
+        [held] = api_.proxy.held()
+        api_.proxy.release(held)
+        await api_.accepted(assignment)
+
+        await api_.answers(run, ["a-1", assignment])
+        listed, cost, (_, second) = await _listed(api_)
+        assert [one["epoch"] for one in listed] == [1, 1, 2, 2]
+        assert cost["total"] == _tokens([one["usage"] for one in listed])
+        assert ([one["number"] for one in second["items"]], second["cursor"]) == ([3, 4], None)
+        await api_.freed()
+
+
+async def _listed(api_: Around) -> tuple[list, dict, tuple[dict, dict]]:
+    """Run-1's iterations, its cost, and its first two pages of two iterations."""
+    async def said(path: str) -> dict:
+        status, _, body = await api_.get(path)
+        assert status == 200, body
+        return json.loads(body)
+
+    first = await said("iterations?limit=2")
+    second = await said(f"iterations?limit=2&cursor={first['cursor']}")
+    return (await said("iterations"))["items"], await said("cost"), (first, second)
+
+
+def _tokens(usages: list[dict]) -> dict:
+    return {
+        "input": sum(one["input"] for one in usages), "output": sum(one["output"] for one in usages),
+        "cost": {"total": math.fsum(one["cost"]["total"] for one in usages)},
+    }
 
 
 # --- accepted, and the record lost ----------------------------------------------------------------------

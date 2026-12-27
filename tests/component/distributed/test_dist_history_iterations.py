@@ -22,7 +22,7 @@ from ralphd.testing.distfake import needs
 needs.require_websockets()
 
 from ralphd.dist.controller import api
-from ralphd.dist.protocol import cursors
+from ralphd.dist.protocol import cursors, engine_records, frames
 from ralphd.dist.protocol.durable import Filesystem, write_record
 from ralphd.dist.worker import history
 from ralphd.testing.distfake.clock import FakeClock
@@ -145,6 +145,87 @@ async def test_a_page_that_names_none_is_refused_before_any_call(world, node, qu
 
         assert await api_.refused(f"iterations?{query}") == (400, reason)
         assert api_.link.calls.issued == 0
+
+
+# --- what one turn of a thread reads -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("size", [
+    frames.MAX_DATA_BYTES - 1, frames.MAX_DATA_BYTES, frames.MAX_DATA_BYTES + 1, 2 * frames.MAX_DATA_BYTES,
+    history.META_BYTES,
+])
+@pytest.mark.parametrize("path", ["iterations", "cost"])
+async def test_a_turn_reads_one_data_frame_s_worth_at_most(world, node, monkeypatch, path: str, size: int) -> None:
+    turns: list[list[int]] = []  # of each turn, what each of its reads asked for and got
+    head, pread = history.Made.head, os.pread
+
+    def turn(body):
+        turns.append([])
+        return head(body)
+
+    def traced(fd, asked, offset):
+        got = pread(fd, asked, offset)
+        turns[-1].append((asked, len(got)))
+        return got
+
+    async with reading(world, node) as api_:
+        run_dir = written(node, 3)
+        for number in (1, 2, 3):
+            padded = {**recorded(run_dir, number), "note": ""}
+            padded["note"] = "x" * (size - len(json.dumps(padded)))
+            meta_of(run_dir, number).write_text(json.dumps(padded))
+            assert meta_of(run_dir, number).stat().st_size == size
+        monkeypatch.setattr(history.Made, "head", turn)
+        monkeypatch.setattr(os, "pread", traced)
+
+        answered = await said(api_, path)
+
+        assert [one["number"] for one in answered["items"]] == [1, 2, 3]
+        assert sum(got for one in turns for _, got in one) == 3 * size
+        assert max(asked for one in turns for asked, _ in one) <= frames.MAX_DATA_BYTES
+        assert max(sum(got for _, got in one) for one in turns) <= frames.MAX_DATA_BYTES
+        await api_.freed()
+
+
+# --- the epochs asked for ------------------------------------------------------------------------------
+
+
+async def test_the_list_ends_before_an_iteration_of_an_epoch_not_asked_for(world, node) -> None:
+    async with reading(world, node) as api_:
+        run_dir = written(node, 5)
+        for number in (3, 4, 5):
+            rewrite(run_dir, number, epoch=2)
+
+        assert await said(api_, "iterations") == {"items": [recorded(run_dir, n) for n in (1, 2)], "cursor": None}
+        after = cursors.after_iteration("run-1", 3)
+        assert await said(api_, f"iterations?cursor={after}") == {"items": [], "cursor": None}
+        cost = await said(api_, "cost")
+        assert [one["number"] for one in cost["items"]] == [1, 2]
+        assert cost["total"]["input"] == 20
+        await api_.freed()
+
+
+@pytest.mark.parametrize("last", [None, 1, 2], ids=["no_engine", "the_epoch_asked_for", "a_later_epoch"])
+async def test_records_without_an_epoch_are_those_asked_for_unless_a_later_engine_came(
+    world, node, last: int | None
+) -> None:
+    """A record of 0.x's layout says no epoch. An engine creates its source before its first iteration."""
+    async with reading(world, node) as api_:
+        run_dir = written(node, 2)
+        for number in (1, 2):
+            rewrite(run_dir, number, epoch=...)
+        if last is not None:
+            for epoch in range(1, last + 1):
+                source = Path(engine_records.source_path(run_dir, epoch))
+                source.parent.mkdir(exist_ok=True)
+                source.touch()
+
+        for path in ("iterations", "cost"):
+            if last == 2:
+                assert await api_.refused(path) == (502, "history_unreadable")
+            else:
+                assert [one["number"] for one in (await said(api_, path))["items"]] == [1, 2]
+        await api_.freed()
 
 
 # --- the cost ------------------------------------------------------------------------------------------

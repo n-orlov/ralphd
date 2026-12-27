@@ -2211,7 +2211,8 @@ may take is judged by the deadlines of the [link](#links) alone. Three things fo
 
 The worker reads the files of its calls (`ralphd.dist.worker.reading`) in one pool of `read_threads`
 threads (4) with stacks of 256 KiB, never on its event loop, one data frame's worth at a time, however
-many calls there are. A call reads the next frame only when it has credit and no data frame of it waits
+many calls there are. A head that needs more reading than that takes a thread once for each frame's worth
+and gives it back in between, and all of its turns are one step under one deadline. A call reads the next frame only when it has credit and no data frame of it waits
 to be sent, so it has at most one read waiting or running; while it waits for its turn on the link, for
 credit or for its file to grow it holds no thread. A `cancel` and a lost link remove a read that waits.
 **A read that hangs keeps its thread until it returns, cancelled or not**
@@ -2255,7 +2256,14 @@ run with no document is `not_recorded` too.
 The worker lists `iterations/`, which must be a directory of the run and no link, to find the latest number,
 and opens only the records it answers from: a page's own, or all for `cost`. A record that is missing below
 the latest number ends the call with `history_incomplete:<number>`, from which the controller takes the
-refusal's `iteration`; the latest one's may not be written yet. A run with no iteration and no engine that
+refusal's `iteration`; the latest one's may not be written yet. The records are read before the head,
+which announces the length of the answer made from them.
+
+The numbers grow with the epochs, and **an iteration of an epoch later than the assignments named ends the
+list**, so what a resumed epoch's engine wrote is not told before the catalogue has its acceptance. The
+epoch is the record's own `epoch`. For a record that has none, as 0.x writes them, the worker
+looks for the sources in `events/`, which each engine creates before its first iteration: with none of a
+later epoch the iteration is listed, else the call ends with `unreadable`, for whose it is cannot be told. A run with no iteration and no engine that
 records history is `not_recorded`.
 
 **A file is served only when the place it is reached at is one of its operation's own**
