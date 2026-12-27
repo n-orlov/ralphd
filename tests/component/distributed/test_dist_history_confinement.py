@@ -32,7 +32,7 @@ A1_FILES = (
     f"{engine_records.EVENTS_DIR}/1.jsonl", f"{engine_records.EVENTS_DIR}/1.mark",
     f"{engine_records.INBOX_DIR}/1/command.json", f"{engine_records.REPLIES_DIR}/1/command.json",
     engine.ORACLE_FILE, f"{engine.BARRIER_DIR}/1/command.reached", f"{engine.BARRIER_DIR}/1/command.release",
-    ".creds/github.env", "node.key",
+    ".creds/any.env", "node.key",
 )
 
 
