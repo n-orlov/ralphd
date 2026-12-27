@@ -89,9 +89,15 @@ class Reading:
         return status, headers, body
 
     async def refused(self, path: str, **more: Any) -> tuple[int, str]:
-        status, _, body = await self.get(path, **more)
+        status, headers, body = await self.get(path, **more)
         said = codec.decode(body)
-        assert said == {"ok": False, "status": status, "reason": said["reason"]}
+        plain = {"ok": False, "status": status, "reason": said["reason"]}
+        if status == 503:  # which says of whom it is (E.5)
+            assert headers["x-history"] == "unavailable"
+            assert (said.pop("history"), said.pop("run")) == ("unavailable", more.get("run", "run-1"))
+            assert set(said) - set(plain) == {"node", "stale", "last_contact"}
+            said = {name: said[name] for name in plain}
+        assert said == plain
         return status, said["reason"]
 
     async def freed(self) -> None:

@@ -12,6 +12,11 @@ acceptance; with one and no accepted assignment it is `not_assigned`.
 
 A worker that lacks an iteration's record or log before a later one names it, and the refusal says which.
 
+**A `503` says that the history is unavailable** (E.5) [``history_unavailable_is_said``]: it has the
+header ``X-History: unavailable`` and a body with ``"history": "unavailable"``, the reason, the node, the run
+and the stale summary. Without a welcomed link, or with one lost before the head, the reason is the refusal
+the node stands under when there is one.
+
 The answer's head is sent once the worker's has come, with the exact length it announces. The body is
 passed on as the client takes it, a frame's credit free only then. **The last byte, or for an empty
 body the whole response, waits for the worker's `end`** [``last_byte_waits_for_end``]: on an `error`, a
@@ -36,7 +41,7 @@ from typing import Any
 from urllib.parse import quote
 
 from ralphd.dist import admin
-from ralphd.dist.controller import assignments, audit, authority, calling
+from ralphd.dist.controller import assignments, audit, authority, calling, reads
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Ledger, View
 from ralphd.dist.protocol import codec, seam
@@ -44,6 +49,8 @@ from ralphd.dist.protocol.clock import Timer
 
 # a history read's refusals whose status is not the one of the other writes and reads
 STATUS: Mapping[str, int] = {"not_assigned": 404}
+# the refusals for want of a link to the node, which the refusal the node stands under takes the place of
+ABSENT: frozenset[str] = frozenset({"node_unreachable", calling.LINK_LOST})
 # a worker that could not read the file, or one that answered what no finite read is
 UNREADABLE = "history_unreadable"
 UNSATISFIABLE = "range_not_satisfiable"
@@ -86,6 +93,7 @@ class Read:
         self.asked = asked
         self.operation = operation
         self.arguments = arguments
+        self.node: str | None = None  # the run's, once the catalogue has said it
 
     async def __call__(self, scope: Mapping[str, Any], receive: Receive, send: Send) -> None:
         if self.operation == "artifact":
@@ -121,6 +129,7 @@ class Read:
             return node, [one for one, held_by, delivery in made if delivery == "accepted" and held_by == node]
 
         node, named = self.ledger.read(look)
+        self.node = node
         link = self.controller.links.get(node)
         if link is None or not link.eligible or link.service is None:
             raise admin.Refused("node_unreachable")
@@ -201,7 +210,11 @@ class Read:
 
     async def _refuse(self, send: Send, reason: str, detail: str = "") -> None:
         """Say the refusal, with what the worker named beside its reason: the iteration whose record is
-        missing, or the size that no part of the range asked for lies in."""
+        missing, or the size that no part of the range asked for lies in. One with the status `503` says
+        too that the history is unavailable, and of which node and run."""
+        if reason in ABSENT and self.node is not None:
+            node = self.node
+            reason = self.ledger.read(lambda view: reads.refusal_of(view, node)) or reason
         self.controller.refusals.tally(self.ledger, self.asked, reason)
         status = STATUS.get(reason, admin.STATUS[reason])
         named, more = {}, []
@@ -210,6 +223,13 @@ class Read:
             named["iteration"] = number
         if number is not None and reason == UNSATISFIABLE:
             more.append((b"content-range", f"bytes */{number}".encode("ascii")))
+        if status == 503 and seam.enabled("history_unavailable_is_said"):
+            node = self.node
+            named |= {
+                "history": "unavailable", "node": node, "run": str(self.asked.target),
+                **self.ledger.read(lambda view: reads.stale(view, node, self.controller.links)),
+            }
+            more.append((b"x-history", b"unavailable"))
         said = codec.canonical_dumps({**admin.refusal(reason), **named, "status": status})
         await send(_start(status, JSON, len(said), more))
         await send({"type": "http.response.body", "body": said})

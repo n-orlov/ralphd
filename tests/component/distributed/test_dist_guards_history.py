@@ -1,6 +1,6 @@
 """The witnesses of the guards of the history reads: ``path_confined``, with the run directory it and the
-confinement's tests are made of, ``last_byte_waits_for_end``, and a follower's ``log_end_is_proven`` and
-``late_error_is_for_its_epoch`` (PRD E.4)."""
+confinement's tests are made of, ``last_byte_waits_for_end``, a follower's ``log_end_is_proven`` and
+``late_error_is_for_its_epoch`` (PRD E.4), and ``history_unavailable_is_said`` (E.5)."""
 
 from __future__ import annotations
 
@@ -16,16 +16,17 @@ from ralphd.testing.distfake import needs, nominated
 needs.require_websockets()
 
 from ralphd.dist.controller import audit, following
-from ralphd.dist.protocol import frames
+from ralphd.dist.protocol import codec, frames
 from ralphd.dist.worker import confine, history, reading
 from ralphd.dist.worker import following as worker_following
 from ralphd.testing.distfake.clock import FakeClock
 from ralphd.testing.distfake.proxy import of_type
+from tests.component.distributed.test_dist_api_gate import listening, token
 from tests.component.distributed.test_dist_history_acceptance import around, resumed  # noqa: F401 - a fixture
 from tests.component.distributed.test_dist_history_follow import ran_as_legacy
 from tests.component.distributed.test_dist_history_reads import raw, reading as api_reading, world, written  # noqa: F401
 from tests.component.distributed.test_dist_worker_start import node  # noqa: F401 - a fixture
-from tests.event_wait import wait_bound, wait_for_event_async
+from tests.event_wait import scaled, wait_bound, wait_for_event_async
 
 pytestmark = pytest.mark.component
 
@@ -172,6 +173,24 @@ async def test_guard_late_error_is_for_its_epoch(world, node, around, variant: s
         )
         follower.close()
         await api_.freed()
+
+
+@pytest.mark.parametrize("variant", ["a_read_of_a_run_whose_node_is_away"])
+async def test_guard_history_unavailable_is_said(world, node, variant: str) -> None:
+    async with node.launching(), listening(world) as port:
+        bearer = token(world, "viewer")
+
+        with nominated.transition():
+            status, headers, body = await asyncio.wait_for(
+                raw(port, "/api/v1/runs/run-1/status", bearer), scaled(2.0)
+            )
+
+        said = codec.decode(body)
+        assert status == 503 and said["reason"] == "node_unreachable"
+        assert headers.get("x-history") == "unavailable" and said.get("history") == "unavailable", (
+            "service: a history read's 503 did not say that the history is unavailable"
+        )
+        assert (said["node"], said["run"], said["stale"], said["last_contact"]) == ("node-a", "run-1", True, None)
 
 
 def test_a_refusal_of_the_confinement_is_of_no_file(tmp_path) -> None:

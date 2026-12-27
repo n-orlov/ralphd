@@ -526,7 +526,7 @@ async def test_a_run_that_waits_for_a_refused_node_says_so(world) -> None:
     assert world.send(hello(attempt=1)).outcome == "admitted"
 
     def waiting(kind: str, key: str) -> dict:
-        found = world.ledger.read(lambda view: reads.page(view, kind))
+        found = world.ledger.read(lambda view: reads.page(view, kind, links={}))
         return {item[key]: item["waiting_on"] for item in found["items"] if "waiting_on" in item}
 
     assert waiting("runs", "run_id") == waiting("jobs", "job_id") == {}
@@ -535,7 +535,7 @@ async def test_a_run_that_waits_for_a_refused_node_says_so(world) -> None:
     said = {"node": "node-a", "refused": "manifest_too_large"}
     assert waiting("runs", "run_id") == dict.fromkeys(["run-1", "run-2", "run-3"], said)
     assert waiting("jobs", "job_id") == dict.fromkeys(["job-1", "job-2", "job-3", "job-q"], said)
-    assert world.ledger.read(lambda view: reads.run(view, "run-q"))["waiting_on"] == said
+    assert world.ledger.read(lambda view: reads.run(view, "run-q", {}))["waiting_on"] == said
 
     await welcomed(world, hello(attempt=3))
     assert waiting("runs", "run_id") == waiting("jobs", "job_id") == {}

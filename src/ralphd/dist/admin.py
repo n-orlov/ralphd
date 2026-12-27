@@ -92,6 +92,9 @@ STATUS: dict[str, int] = {
     "history_unreadable": 502,
     "range_not_satisfiable": 416,
     "link_lost": 503,
+    # the refusal an absent node stands under, which a history read names (E.5)
+    "node_revoked": 503,
+    "manifest_too_large": 503,
 }
 
 REFUSAL_REASONS: tuple[str, ...] = tuple(STATUS)

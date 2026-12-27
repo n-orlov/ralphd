@@ -220,6 +220,7 @@ path_confined service history links_and_names_out_of_an_operation_s_files
 last_byte_waits_for_end service history an_error_after_the_last_data_frame
 log_end_is_proven service history files_that_look_whole_under_a_live_record
 late_error_is_for_its_epoch service history not_recorded_behind_a_resume
+history_unavailable_is_said service history a_read_of_a_run_whose_node_is_away
 no_token_per_restart mint writes a_restart_after_the_mark
 """
 

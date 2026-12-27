@@ -39,7 +39,7 @@ from ralphd.dist.controller import (
 )
 from ralphd.dist.controller.classification import Classified
 from ralphd.dist.controller.controller import Controller, NodeLink
-from ralphd.dist.controller.delivery import end_link, record_disconnect
+from ralphd.dist.controller.delivery import end_link, record_disconnect, stamp
 from ralphd.dist.controller.events import committed_position
 from ralphd.dist.controller.ledger import Ledger, View
 from ralphd.dist.controller.manifest_transition import Admission
@@ -56,7 +56,7 @@ def accept_hello(
     not eligible: that is the welcome's to grant.
     """
     proven = manifest_transition.Proven(controller.proven.get(connection), controller.node_auth)
-    admission = manifest_transition.apply_hello(ledger, message, proven)
+    admission = manifest_transition.apply_hello(ledger, message, proven, stamp(controller.clock.time()))
     commands.wake(controller, ledger)  # a manifest may have brought answers
     # a name no row may hold leaves none
     if admission.reason == manifest_transition.NODE_UNKNOWN and audit.is_node_name(admission.manifest["name"]):
@@ -341,6 +341,7 @@ async def _serve(
                 current = controller.links.get(node)
                 if current is not None and current.link == link:
                     current.heard = controller.clock.monotonic()
+                    current.heard_at = controller.clock.time()
             if isinstance(message, str):
                 kept = receive(controller, ledger, node, installation, message)
             else:

@@ -318,7 +318,8 @@ class Admin:
         return self._snapshot(
             principal,
             lambda view: reads.page(
-                view, kind, limit=arguments.get("limit"), cursor=arguments.get("cursor"), run=arguments.get("run")
+                view, kind, limit=arguments.get("limit"), cursor=arguments.get("cursor"), run=arguments.get("run"),
+                links=self.controller.links,
             )
         )
 

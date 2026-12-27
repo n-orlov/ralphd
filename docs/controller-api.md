@@ -330,8 +330,8 @@ in `iteration`, never an empty log. An `iteration` that the run has not is `404`
 
 The token is judged again in the step that admits the call, so a token revoked before it is `401` and the
 worker is sent nothing. A run that neither a job nor a run row names is `404` `run_not_found`, and one never
-assigned `404` `not_assigned`. An assigned run whose node has no welcomed link is `503` `node_unreachable`,
-whatever else holds.
+assigned `404` `not_assigned`. An assigned run whose node has no welcomed link is `503`, whatever else
+holds ([when the worker is not there](#when-the-worker-is-not-there)).
 
 **An assignment is read once the catalogue has it accepted**, which the worker's `accepted` or an admitted
 manifest records. Until then a run's first assignment is `404` `not_assigned`, and a resumed run answers
@@ -385,6 +385,27 @@ dropped short of the announced length:
 - after the head, the client takes nothing for `download_stall_timeout` seconds (30 unless configured),
   whatever the answer waits for. A part counts as taken once the connection's send buffer has room for it.
 
+### When the worker is not there
+
+`runs` and `GET /api/v1/runs/{id}`, and the socket's `runs`, always answer from the catalogue. Each run says:
+
+- `stale` `true` when its node has no welcomed link, with `last_contact`, the time of the last contact with
+  the node; else `stale` `false` and `last_contact` `null`, a run that no node has yet too. A controller
+  that stopped without seeing a link end says the time that link's `hello` was admitted. It is `null` for a
+  node that never had a link;
+- `held`, the causes of its holds, when it has any, and `stopped`, the causes of the stop, when the
+  controller is stopped.
+
+History reads answer under a hold and the stop while the node's link lasts. **A history read's `503` says
+that the history is unavailable** ([`history_unavailable_is_said`]): it has the header
+`X-History: unavailable`, and its body has `"history": "unavailable"`, the `reason`, the `node`, the `run`,
+`stale` and `last_contact`. The reason is `node_unreachable` when the node has no welcomed link and
+`link_lost` when the link is lost before the answer's head, or in place of either the refusal the node
+stands under: `node_revoked` ([revocation](distributed.md#revocation)) or `manifest_too_large`
+([the manifest's limit](distributed.md#the-manifests-limit)). It is `worker_silent` when the worker took up
+no call, and `busy` past the limits. The controller answers for an absent node without waiting for it, and
+after the node's reconnect the same request answers from the run directory.
+
 ### Catalogue reads
 
 The reads of the catalogue answer what [the admin socket's verbs](distributed.md#the-admin-interface) of the
@@ -392,7 +413,7 @@ same names answer: the same functions make both (`ralphd.dist.controller.reads`)
 snapshot in which the token is judged again. They answer under the stop and a hold.
 
 - **One run.** `GET /api/v1/runs/{id}` answers the run's row as `runs` lists it. A run that only a job
-  names has no row until its first assignment: all but its `run_id` is `null`. A run that neither a job nor
+  names has no row until its first assignment: all but its `run_id` is `null`, and it is not `stale`. A run that neither a job nor
   a run row names is `404` `run_not_found`. A filtered listing of such a run, or of a node with no run, is
   an empty page.
 - **A run from before the upgrade** is `legacy` `true` in `runs` and in one run
@@ -461,6 +482,8 @@ with the reasons of its verb; the table lists those the API's routes add or shar
 | 502 | `history_incomplete` | the node's worker lacks the record of an accepted assignment, or an iteration's record or log before a later one |
 | 502 | `history_unreadable` | the node's worker could not read the file |
 | 503 | `node_unreachable` | a history read of a run whose node has no welcomed link |
+| 503 | `node_revoked` | such a read of a run whose node is revoked |
+| 503 | `manifest_too_large` | such a read of a run whose node is refused its manifest |
 | 503 | `link_lost` | the link was lost before the answer's head |
 | 503 | `busy` | [the run service's limits](distributed.md#the-run-services-credit): every call of the node's link is taken, or the controller has its limit of clients |
 | 503 | `worker_silent` | the node's worker did not take up a call of the run service within [the call limit](distributed.md#the-run-services-calls) |

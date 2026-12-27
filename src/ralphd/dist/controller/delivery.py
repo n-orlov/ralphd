@@ -33,19 +33,34 @@ _UNREGISTERED_NAMES = (
 
 
 def record_disconnect(
-    controller: Controller, ledger: Ledger, node: str, link: int, cause: str, *, refused_dial: bool = False
+    controller: Controller, ledger: Ledger, node: str, link: int, cause: str, *, refused_dial: bool = False,
+    heard: float | None = None,
 ) -> None:
-    """A row of `node`'s disconnect history. That of a `refused_dial` is written only if it is due."""
-    at = datetime.fromtimestamp(controller.clock.time(), UTC).isoformat()
+    """A row of `node`'s disconnect history. That of a `refused_dial` is written only if it is due. With
+    `heard`, when the last frame came on the link, that is the node's last contact from here (E.5)."""
+    at = stamp(controller.clock.time())
 
     def decide(view: View) -> Decision:
         if refused_dial and seam.enabled("refused_dials_are_bounded") and not _dial_is_due(view, node, at):
             return Decision()
-        return Decision([
+        writes = [
             Write("INSERT INTO node_disconnects (node, link, cause, at) VALUES (?, ?, ?, ?)", (node, link, cause, at))
-        ])
+        ]
+        if heard is not None:
+            writes.append(contacted(node, stamp(heard)))
+        return Decision(writes)
 
     ledger.transition(decide)
+
+
+def stamp(at: float) -> str:
+    """A time of the controller's clock as the catalogue holds it."""
+    return datetime.fromtimestamp(at, UTC).isoformat()
+
+
+def contacted(node: str, at: str) -> Write:
+    """The controller had contact with `node` at `at`; an earlier time than it holds changes nothing."""
+    return Write("UPDATE nodes SET contact_at = MAX(COALESCE(contact_at, ''), ?) WHERE name = ?", (at, node))
 
 
 def _dial_is_due(view: View, node: str, at: str) -> bool:
@@ -83,7 +98,7 @@ def end_link(controller: Controller, ledger: Ledger, node: str, link: int, cause
         return
     del controller.links[node]
     forget(current)
-    record_disconnect(controller, ledger, node, link, cause)
+    record_disconnect(controller, ledger, node, link, cause, heard=current.heard_at)
 
 
 def drop_link(controller: Controller, ledger: Ledger, node: str) -> None:
@@ -95,7 +110,7 @@ def drop_link(controller: Controller, ledger: Ledger, node: str) -> None:
     forget(old)
     if old.connection is not None:
         transport.abort(old.connection)
-    record_disconnect(controller, ledger, node, old.link, "closed")
+    record_disconnect(controller, ledger, node, old.link, "closed", heard=old.heard_at)
 
 
 def key_changed(controller: Controller, ledger: Ledger, node: str) -> None:

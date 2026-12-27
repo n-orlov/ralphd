@@ -130,7 +130,7 @@ async def test_one_run_and_the_runs_of_a_node_are_as_the_socket_lists_them(world
     async with listening(world) as port:
         for run in ("run-1", "run-3", "run-held"):
             assert await ask(port, f"{API}runs/{run}") == (200, listed[run])
-        nothing = dict.fromkeys(listed["run-1"]) | {"run_id": "run-waiting"}
+        nothing = dict.fromkeys(listed["run-1"]) | {"run_id": "run-waiting", "stale": False}
         assert "run-waiting" not in listed  # only a job names it
         assert await ask(port, f"{API}runs/run-waiting") == (200, nothing)
         for node, runs in (("node-a", ["run-1", "run-2"]), ("node-b", ["run-3"]), ("node-z", [])):

@@ -92,6 +92,9 @@ STATEMENTS: tuple[str, ...] = (
     "ALTER TABLE nodes ADD COLUMN manifest_bytes INTEGER",
     "ALTER TABLE nodes ADD COLUMN manifest_limit INTEGER",
     "ALTER TABLE nodes ADD COLUMN manifest_refused INTEGER",
+    # when the controller last had contact with the node (E.5): written as its hello is admitted and as
+    # its link ends
+    "ALTER TABLE nodes ADD COLUMN contact_at TEXT",
     # rebuilt, not altered: the two checks are across columns. The rowids, which order deliveries, stay
     """CREATE TABLE command_bindings_2 (
         command_id TEXT PRIMARY KEY,
@@ -200,6 +203,7 @@ ADDED_TYPES: Mapping[str, Mapping[str, tuple[type, bool, int]]] = {
     "nodes": {
         "revoked_generation": _MAYBE_GENERATION, "manifest_bytes": _MAYBE_GENERATION,
         "manifest_limit": _MAYBE_GENERATION, "manifest_refused": _MAYBE_GENERATION,
+        "contact_at": _MAYBE_TEXT,
     },
     "command_bindings": {"principal": _MAYBE_TEXT, "principal_name": _MAYBE_TEXT, "legacy": (_I, False, 0)},
 }

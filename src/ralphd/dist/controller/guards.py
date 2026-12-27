@@ -330,6 +330,9 @@ GUARDS: dict[str, tuple[Witness, ...]] = {
     "last_byte_waits_for_end": (
         _row("history", "last_byte_waits_for_end", "an_error_after_the_last_data_frame", SERVICE),
     ),
+    "history_unavailable_is_said": (
+        _row("history", "history_unavailable_is_said", "a_read_of_a_run_whose_node_is_away", SERVICE),
+    ),
     "log_end_is_proven": (
         _row("history", "log_end_is_proven", "files_that_look_whole_under_a_live_record", SERVICE),
     ),

@@ -284,6 +284,8 @@ NOMINATED_WAVE: dict[tuple[str, str], str] = {
         "service: an epoch's log was said to be complete without proof",
     ("late_error_is_for_its_epoch", "not_recorded_behind_a_resume"):
         "service: an earlier epoch's not_recorded ended the follower",
+    ("history_unavailable_is_said", "a_read_of_a_run_whose_node_is_away"):
+        "service: a history read's 503 did not say that the history is unavailable",
 }
 
 

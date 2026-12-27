@@ -409,7 +409,8 @@ it ("Resume" below). `payload` replaces the current epoch's; without it the same
 column name (a command binding as [the API shows it](controller-api.md#catalogue-reads)) and `cursor` the
 next page's token, `null` on the last page. An event's `content` is its canonical JSON text. A submitted job
 has no run row until its first assignment. A run or job that waits for a node refused
-`manifest_too_large` has `waiting_on` too.
+`manifest_too_large` has `waiting_on` too. A run says whether it is `stale`, and under a hold or the stop
+why ([when the worker is not there](controller-api.md#when-the-worker-is-not-there)).
 
 `nodes` lists each registered name, by name, with its `identity`, whether it is `revoked`
 ([revocation](#revocation)), `eligible`, its current `link` (`null`
@@ -564,7 +565,9 @@ finds, and a row has a principal exactly when it is not legacy. It gives `catalo
 `first_admin_generation` and `upgraded_generation`, the generation a catalogue with any history was
 migrated at: a run created no later is a1's. It gives `nodes` the columns
 `revoked_generation`, `manifest_bytes`, `manifest_limit` and `manifest_refused`, the generation of the
-refusal the node stands under ([the manifest's limit](#the-manifests-limit)). It indexes `node_disconnects` by node
+refusal the node stands under ([the manifest's limit](#the-manifests-limit)), and `contact_at`, the time of
+the last contact with the node: written as its `hello` is admitted, and as its link ends the time of the
+last frame heard on it. It indexes `node_disconnects` by node
 and time. An audit row holds its time, principal,
 name and role, interface, peer, action, target, request id, outcome, reason, state and, for a command, its
 kind and the digest and length of its canonical arguments; it never holds a credential or an argument's
@@ -2752,7 +2755,7 @@ A guard whose kill is none of those has a category named for what breaks:
 | key: a worker took as current a key that no controller had accepted | [`promote_only_proven`] |
 | drain: a node could not get back in, so what waits for it never ends | [`dead_candidate_replaced`] |
 | (J7) stop and holds | [`judged_in_one_step`], [`mismatch_reaches_the_stop`], [`oversize_evidence_kept`] |
-| service: a rule of the run service did not hold: a frame of it reached the ledger or waited behind the worker's handler, a call's deadline, disposal or single ending did not apply, a link's credit account did not balance, bound its sender or keep a frame for every call, the writer's order on the shared connection did not hold, the worker's disk had no bound, a history read served a file that is not one of its operation's own or passed off a cut body as whole, a follower was told that an epoch's log is complete without proof, or an earlier epoch's end ended it | [`service_changes_nothing`], [`service_passes_the_backlog`], [`credit_conserved`], [`credit_bounds_sender`], [`credit_reserved_per_call`], [`credit_freed_when_consumed`], [`unsent_open_is_bounded`], [`cancel_is_bounded`], [`call_limit_covers_heartbeat`], [`abandoned_call_is_disposed`], [`call_ends_once`], [`control_before_bulk`], [`bulk_not_starved`], [`endings_do_not_queue`], [`hung_read_keeps_its_thread`], [`disk_read_is_bounded`], [`path_confined`], [`last_byte_waits_for_end`], [`log_end_is_proven`], [`late_error_is_for_its_epoch`] |
+| service: a rule of the run service did not hold: a frame of it reached the ledger or waited behind the worker's handler, a call's deadline, disposal or single ending did not apply, a link's credit account did not balance, bound its sender or keep a frame for every call, the writer's order on the shared connection did not hold, the worker's disk had no bound, a history read served a file that is not one of its operation's own or passed off a cut body as whole, a follower was told that an epoch's log is complete without proof, or an earlier epoch's end ended it, or a history read's `503` did not say that the history is unavailable | [`service_changes_nothing`], [`service_passes_the_backlog`], [`credit_conserved`], [`credit_bounds_sender`], [`credit_reserved_per_call`], [`credit_freed_when_consumed`], [`unsent_open_is_bounded`], [`cancel_is_bounded`], [`call_limit_covers_heartbeat`], [`abandoned_call_is_disposed`], [`call_ends_once`], [`control_before_bulk`], [`bulk_not_starved`], [`endings_do_not_queue`], [`hung_read_keeps_its_thread`], [`disk_read_is_bounded`], [`path_confined`], [`last_byte_waits_for_end`], [`log_end_is_proven`], [`late_error_is_for_its_epoch`], [`history_unavailable_is_said`] |
 
 A structural test reads the package's source and holds two things of it: each required entry point
 (a worker's connection, an admin request, the launcher's and the worker's own work) comes to its

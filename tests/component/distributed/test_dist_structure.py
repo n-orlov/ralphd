@@ -556,7 +556,8 @@ CALLS: dict[str, str] = {
     "controller.links.serve_link": "controller.opening.Openings.accepted _serve controller.opening.Openings.lost",
     "controller.manifest_transition.apply_hello": "&apply_hello.decide controller.ledger.Ledger.transition"
     " protocol.frames.decode_frame",
-    "controller.manifest_transition.apply_hello.decide": "_judge controller.manifest_entries.welcome_positions",
+    "controller.manifest_transition.apply_hello.decide":
+        "_judge controller.manifest_entries.welcome_positions controller.delivery.contacted",
     "controller.manifest_transition._judge": "header_stop_causes entry_stop_causes self_conflicts"
     " protocol.manifest.digest_verifies controller.manifest_entries.judge_entries controller.stop_holds.stop_writes"
     " !impostor_refused _still_proven !key_current_at_admission !first_binding_needs_empty_manifest !drop_superseded_hello !stop_admission"
@@ -644,7 +645,7 @@ CALLS: dict[str, str] = {
     "controller.delivery.send_numbered": "arm",
     "controller.delivery.arm": "&_interval protocol.clock.SystemClock.call_later",
     "controller.delivery.record_disconnect": "&record_disconnect.decide controller.ledger.Ledger.transition",
-    "controller.delivery.record_disconnect.decide": "_dial_is_due !refused_dials_are_bounded",
+    "controller.delivery.record_disconnect.decide": "_dial_is_due contacted !refused_dials_are_bounded",
     "protocol.clock.SystemClock.call_later": "&.callback",
     "controller.delivery._interval": "retransmit",
     "controller.delivery.retransmit": "&retransmit.look controller.ledger.Ledger.read",
@@ -907,7 +908,8 @@ CALLS: dict[str, str] = {
     "worker.reading._Reading._step": "Pool.drop !disk_read_is_bounded",
     "worker.reading.Pool.drop": "!hung_read_keeps_its_thread",
     # -- the history reads (E.4) --
-    "controller.history.Read.__call__": "Read._admit Read._answer controller.calling.Call.leave _leaving",
+    "controller.history.Read.__call__": "Read._admit Read._answer Read._refuse controller.calling.Call.leave _leaving",
+    "controller.history.Read._refuse": "!history_unavailable_is_said",
     "controller.history.Read._answer": "!last_byte_waits_for_end",
     "controller.history._leaving": "controller.calling.Call.leave",
     "controller.history.Read._admit":
@@ -1096,8 +1098,8 @@ ENTRIES: dict[str, str] = {
     "worker.following.Following._open": "path_confined",
     "worker.following.Following.read": "log_end_is_proven path_confined",
     "controller.history.Read.__call__":
-        "abandoned_call_is_disposed authority_at_commit cancel_is_bounded last_byte_waits_for_end "
-        "unsent_open_is_bounded",
+        "abandoned_call_is_disposed authority_at_commit cancel_is_bounded history_unavailable_is_said "
+        "last_byte_waits_for_end unsent_open_is_bounded",
     "worker.history.File.head": "path_confined",
     "worker.history.File.check": "path_confined",
     "worker.history._listing": "path_confined",
@@ -1189,6 +1191,7 @@ HANDED: dict[str, str] = {
 # called only by the writers named
 CALLERS: dict[str, str] = {
     "controller.classification.classify": "receive.decide",
+    "controller.delivery.contacted": "record_disconnect.decide controller.manifest_transition.apply_hello.decide",
     "controller.manifest_transition._judge": "apply_hello.decide",
     "controller.manifest_entries.judge_entries": "controller.manifest_transition._judge",
     "controller.manifest_entries._Entries.apply": "_Entries.judge_records judge_entries",

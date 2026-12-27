@@ -40,6 +40,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from ralphd.dist.controller.assignments import highest_epoch
+from ralphd.dist.controller.delivery import contacted
 from ralphd.dist.controller.ledger import Decision, Ledger, View, Write
 from ralphd.dist.controller.manifest_entries import judge_entries, welcome_positions
 from ralphd.dist.controller.stop_holds import HoldCause, StopCause, stop_causes, stop_writes
@@ -104,8 +105,11 @@ class Proven:
 KEYLESS = Proven()
 
 
-def apply_hello(ledger: Ledger, message: str | bytes, proven: Proven = KEYLESS) -> Admission:
-    """Judge one `hello` and commit, in one transition, all it calls for."""
+def apply_hello(
+    ledger: Ledger, message: str | bytes, proven: Proven = KEYLESS, at: str | None = None
+) -> Admission:
+    """Judge one `hello` and commit, in one transition, all it calls for. An admitted one, of the time
+    `at`, is a contact with its node (E.5)."""
     try:
         if not isinstance(message, str):
             return Admission("unreadable")
@@ -124,6 +128,8 @@ def apply_hello(ledger: Ledger, message: str | bytes, proven: Proven = KEYLESS) 
         outcome, reason, writes = _judge(view, frame.fields, manifest, proven)
         welcome = unshown = None
         if outcome == "admitted":
+            if at is not None:
+                writes.append(contacted(manifest["name"], at))
             if _refused_at(view, manifest["name"]) is None:
                 writes.append(_manifest_size(manifest["name"], size, transport.MAX_FRAME_BYTES))
             else:

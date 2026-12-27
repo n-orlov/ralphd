@@ -120,6 +120,11 @@ def _list_tokens(call: Call) -> dict[str, Any]:
     return tokens.page(call.view, limit=_limit(call.query.get("limit")), cursor=call.query.get("cursor"))
 
 
+def _links(call: Call) -> Mapping[str, Any]:
+    assert call.gate is not None
+    return call.gate.controller.links
+
+
 def _list(call: Call) -> dict[str, Any]:
     """The listing that the route's action is named for, filtered and ordered as the query says."""
     assert call.view is not None
@@ -131,13 +136,13 @@ def _list(call: Call) -> dict[str, Any]:
         raise admin.Refused("bad_request")
     return reads.page(
         call.view, str(call.asked.action), limit=_limit(call.query.get("limit")), cursor=call.query.get("cursor"),
-        run=call.query.get("run"), where=where, newest=order == "newest",
+        run=call.query.get("run"), where=where, newest=order == "newest", links=_links(call),
     )
 
 
 def _run(call: Call) -> dict[str, Any]:
     assert call.view is not None and call.asked.target is not None
-    return reads.run(call.view, call.asked.target)
+    return reads.run(call.view, call.asked.target, _links(call))
 
 
 def _nodes(call: Call) -> dict[str, Any]:

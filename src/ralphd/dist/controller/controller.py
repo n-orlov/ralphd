@@ -49,6 +49,7 @@ class NodeLink:
     attempt: int | None = None  # of the hello that opened it
     connection: Any = None
     heard: float | None = None  # when the last frame came after the hello, on the clock
+    heard_at: float | None = None  # the same moment as the clock's time of day
     numbered: int = 0  # the link number of the last numbered frame queued
     # the frames handed to this link, sent in the order they were queued
     outbox: Outbox = field(default_factory=Outbox)

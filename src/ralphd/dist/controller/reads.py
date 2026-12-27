@@ -10,9 +10,10 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from ralphd.dist.controller import assignments
+from ralphd.dist.controller import assignments, opening
 from ralphd.dist.controller.controller import NodeLink
 from ralphd.dist.controller.ledger import View
+from ralphd.dist.controller.stop_holds import held_causes
 from ralphd.dist.protocol import codec, frames, manifest, transport
 from ralphd.dist.store import listing
 
@@ -37,26 +38,70 @@ def _command(row: Mapping[str, Any]) -> dict[str, Any]:
 
 def page(
     view: View, kind: str, *, limit: Any = None, cursor: Any = None, run: str | None = None,
-    where: Mapping[str, str] | None = None, newest: bool = False,
+    where: Mapping[str, str] | None = None, newest: bool = False, links: Mapping[str, NodeLink],
 ) -> dict[str, Any]:
-    """One page of the listing `kind` (``ralphd.dist.store.listing``)."""
+    """One page of the listing `kind` (``ralphd.dist.store.listing``); `links` are the nodes' current
+    ones, which say of a run whether it is stale."""
     found = listing.list_page(view, kind, limit=limit, cursor=cursor, run_id=run, where=where, newest=newest)
     items = [_command(row) for row in found.items] if kind == "commands" else list(found.items)
     if kind == "runs":
-        items = _told_legacy(view, items)
+        items = _told_runs(view, items, links)
     if kind in ("runs", "jobs"):
         items = _told_waiting(view, items, "run_id" if kind == "runs" else "job_id")
     return {"items": items, "cursor": found.next_cursor}
 
 
-def run(view: View, run_id: str) -> dict[str, Any]:
+def run(view: View, run_id: str, links: Mapping[str, NodeLink]) -> dict[str, Any]:
     """One run's row, as ``runs`` lists it; all but its id is ``null`` for a run that only a job names,
     which has no row until its first assignment. ``run_not_found`` for a run that nothing names."""
     assignments.require_run(view, run_id)
     columns = listing.LISTINGS["runs"].columns
     row = view.one(f"SELECT {', '.join(columns)} FROM runs WHERE run_id = ?", (run_id,))
     found = dict.fromkeys(columns) | {"run_id": run_id} if row is None else dict(zip(columns, row, strict=True))
-    return _told_waiting(view, _told_legacy(view, [found]), "run_id")[0]
+    return _told_waiting(view, _told_runs(view, [found], links), "run_id")[0]
+
+
+def _told_runs(view: View, items: list[dict[str, Any]], links: Mapping[str, NodeLink]) -> list[dict[str, Any]]:
+    """`items`, the runs, with what `runs` says of each beside its row."""
+    return _told_cause(view, _told_stale(view, _told_legacy(view, items), links))
+
+
+def stale(view: View, node: str | None, links: Mapping[str, NodeLink]) -> dict[str, Any]:
+    """What is said of a run of `node` while the node is not there (E.5): `stale` when the node has no
+    welcomed link, with the time of the last contact with it, ``null`` for one the catalogue knows of
+    none. A run that no node has yet is not stale."""
+    link = None if node is None else links.get(node)
+    if node is None or link is not None and link.eligible:
+        return {"stale": False, "last_contact": None}
+    found = view.one("SELECT contact_at FROM nodes WHERE name = ?", (node,))
+    return {"stale": True, "last_contact": None if found is None else found[0]}
+
+
+def _told_stale(view: View, items: list[dict[str, Any]], links: Mapping[str, NodeLink]) -> list[dict[str, Any]]:
+    return [{**item, **stale(view, item["node"], links)} for item in items]
+
+
+def _told_cause(view: View, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """`items`, the runs, each under a hold naming its causes in `held`, and all under the stop naming
+    the stop's causes in `stopped` (E.5)."""
+    row = view.one("SELECT cause FROM stop WHERE id = 1")
+    under = {} if row is None else {"stopped": row[0].split(",")}
+    told = []
+    for item in items:
+        causes = list(held_causes(view, item["run_id"]))
+        told.append({**item, **under, **({"held": causes} if causes else {})})
+    return told
+
+
+def refusal_of(view: View, node: str) -> str | None:
+    """The refusal `node` stands under, ``None`` when it stands under none: revoked, or else its
+    manifest over the limit (C.3)."""
+    found = view.one("SELECT revoked_generation, manifest_refused FROM nodes WHERE name = ?", (node,))
+    if found is None:
+        return None
+    if found[0] is not None:
+        return opening.NODE_REVOKED
+    return None if found[1] is None else frames.MANIFEST_TOO_LARGE
 
 
 def _told_legacy(view: View, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
