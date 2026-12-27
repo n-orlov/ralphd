@@ -8,6 +8,7 @@ binds, database it connects and file it opens beside the catalogue (``test_dist_
 from __future__ import annotations
 
 import json
+import math
 from typing import Any
 
 import pytest
@@ -22,6 +23,7 @@ from ralphd.dist.protocol import codec
 from tests.component.distributed.test_dist_admin import short  # noqa: F401 - fixtures
 from tests.component.distributed.test_dist_tls import certificates  # noqa: F401 - fixtures
 from tests.component.distributed.test_dist_worker_listener import Command, command  # noqa: F401 - fixtures
+from tests.event_wait import wait_scale
 
 pytestmark = pytest.mark.component
 
@@ -226,7 +228,8 @@ def test_every_key_is_taken_and_the_request_timeout_reaches_the_controller(comma
     every = API | CERT | API_CERT | {name: 7 for name in configuration.LIMITS}
     every["link_credit_frames"] = 14  # the pool is at least twice the calls
     every |= {"plaintext_behind_tls_proxy": False, "api_plaintext_behind_tls_proxy": False}
-    every |= {"call_limit": 40, "first_admin_file": "/var/lib/dist/admin.token"}
+    # not under the command's heartbeat_deadline, which is scaled for a slow agent
+    every |= {"call_limit": 40 * max(1, math.ceil(wait_scale())), "first_admin_file": "/var/lib/dist/admin.token"}
     every |= {"api_host_names": ["controller.example", "::1", "10.0.0.1"]}
     # the start loads both listeners' files
     pair = str(certificates / "loopback.pem"), str(certificates / "loopback.key")
