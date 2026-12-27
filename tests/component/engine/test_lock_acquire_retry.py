@@ -34,6 +34,7 @@ import pytest
 
 from ralphd.engine import state as state_mod
 from ralphd.engine.state import RunDir, RunDirLocked
+from tests.event_wait import scaled
 
 
 def test_acquire_lock_bound_is_a_named_constant_justified_against_216(tmp_path):
@@ -78,15 +79,18 @@ def test_predecessor_releasing_inside_the_window_lets_the_successor_acquire_and_
     """A.1/A.4 (direction 1): a predecessor holding the lock for less than
     the timeout releases before the deadline, and the successor's retried
     `acquire_lock` call acquires the lock and returns -- runs -- rather
-    than raising."""
-    monkeypatch.setattr(state_mod, "ACQUIRE_LOCK_TIMEOUT_S", 1.0)
+    than raising.
+
+    The window, the release inside it and the bound on the acquisition are
+    compared with each other, so all three take the agent class's scale."""
+    monkeypatch.setattr(state_mod, "ACQUIRE_LOCK_TIMEOUT_S", scaled(1.0))
     monkeypatch.setattr(state_mod, "ACQUIRE_LOCK_POLL_INTERVAL_S", 0.02)
 
     run = RunDir(tmp_path / "run")
     predecessor_fh = open(run.lock_file, "a+")
     fcntl.flock(predecessor_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
 
-    release_at = time.monotonic() + 0.2  # well inside the 1.0 s window
+    release_at = time.monotonic() + scaled(0.2)  # well inside the 1.0 s window
 
     def _release_predecessor():
         time.sleep(max(0.0, release_at - time.monotonic()))
@@ -100,13 +104,13 @@ def test_predecessor_releasing_inside_the_window_lets_the_successor_acquire_and_
         successor_fh = run.acquire_lock()  # must retry, then succeed
         elapsed = time.monotonic() - started
     finally:
-        releaser.join(timeout=5)
+        releaser.join(timeout=scaled(5))
 
     try:
         # Acquired only after the predecessor actually let go, and well
         # before the 1.0 s deadline would have expired.
-        assert elapsed >= 0.15
-        assert elapsed < 1.0
+        assert elapsed >= scaled(0.15)
+        assert elapsed < scaled(1.0)
         # "and run": the successor genuinely holds the lock now -- it can
         # write through it exactly as amain() does after acquiring it.
         successor_fh.seek(0)
