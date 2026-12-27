@@ -17,13 +17,15 @@ from urllib.parse import quote
 
 import pytest
 
-from ralphd.dist.protocol import codec, cursors
+from ralphd.dist.protocol import codec, cursors, frames
 from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
 from ralphd.dist.worker import history, serving
+from ralphd.testing.distfake.proxy import of_type
 from tests.component.distributed.test_dist_api_gate import revoke, token
+from tests.component.distributed.test_dist_history_acceptance import around  # noqa: F401 - a fixture
 from tests.component.distributed.test_dist_history_reads import Hung, Reading, reading, world, written  # noqa: F401
 from tests.component.distributed.test_dist_history_follow import rewritten
 from tests.component.distributed.test_dist_worker_start import node  # noqa: F401 - a fixture
@@ -391,6 +393,31 @@ async def test_a_length_other_than_the_head_s_drops_the_client(
         monkeypatch.setattr(serving.ServedCall, "head", other)
 
         await cut_short(api_, "a", *headers)
+
+
+@pytest.mark.parametrize("what", ["whole", "a_range", "empty"])
+async def test_a_link_lost_before_the_worker_s_end_drops_the_client(world, node, around, what: str) -> None:
+    async with around() as api_:
+        written(node)
+        put(api_, "a", b"" if what == "empty" else CONTENT)
+        api_.proxy.set_mode("drop", sender=frames.WORKER, match=of_type("end"))
+        headers = ("Range: bytes=5-40000",) if what == "a_range" else ()
+        read = asyncio.ensure_future(download(api_, "a", *headers))
+        await wait_for_event_async(
+            lambda: any(of_type("end")(one.data) for one in api_.proxy.lost) or None, what="the lost end"
+        )
+        assert not read.done()
+
+        await api_.cut()
+        status, said, body = await read
+
+        if what == "empty":  # the answer itself waited: it is the refusal of a call whose link is lost
+            assert (status, body) == (200, b"") and said["content-length"] == "1"
+        else:
+            assert status in (200, 206) and len(body) < int(said["content-length"])
+        await wait_for_event_async(
+            lambda: not world.controller.clients.count or None, what="the client's place to be free"
+        )
 
 
 # --- the cut of a download -----------------------------------------------------------------------------
