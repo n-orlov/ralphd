@@ -67,6 +67,7 @@ from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json, utc_from_epoch
 from tests.conftest import scripted_supervisor
+from tests.event_wait import scaled
 
 TASK_1 = "001"
 
@@ -171,7 +172,7 @@ def test_the_earliest_until_wakes_the_task_with_one_timer_sleep_for_the_whole_bo
     assert woken is True
     # exactly one timer sleep, for the WHOLE planned bound -- never sliced.
     assert len(sleep_calls) == 1, sleep_calls
-    assert sleep_calls[0] == pytest.approx(expected_wait_s, abs=0.5), sleep_calls
+    assert sleep_calls[0] == pytest.approx(expected_wait_s, abs=scaled(0.5)), sleep_calls
 
     task = sup.run.read_tasks()["tasks"][0]
     assert "deferredUntil" not in task
@@ -187,7 +188,7 @@ def test_the_earliest_until_wakes_the_task_with_one_timer_sleep_for_the_whole_bo
     # a mocked `asyncio.sleep` never advances the clock -- the REAL elapsed
     # time this call actually spent must be near zero, never the ~50s
     # planned bound the pre-K.1 code used to report here.
-    assert ev["waitedS"] < 1.0, ev
+    assert ev["waitedS"] < scaled(1.0), ev
 
 
 def test_a_deadline_bound_still_leaves_the_task_untouched(tmp_path, monkeypatch):
@@ -277,7 +278,7 @@ def _woken_case(tmp_path, monkeypatch, action_name: str, action_of):
     # modulo the test's own setup time before the call), never sliced
     # into short polls even though the wake wins first.
     assert len(sleep_calls) == 1, sleep_calls
-    assert sleep_calls[0] == pytest.approx(expected_wait_s, abs=0.5), sleep_calls
+    assert sleep_calls[0] == pytest.approx(expected_wait_s, abs=scaled(0.5)), sleep_calls
     # the wait actually returned promptly after the bell -- with `boundedBy`
     # naming the action below, proves the wake, not the timer, won (an
     # engine deaf to the bell returns at the timer, ~3 s after it, and says
