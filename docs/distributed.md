@@ -2425,10 +2425,11 @@ later epoch too.
 
 **The client's token is judged again every 2 seconds, on a timer of its own**, in both streams: also while the
 client takes nothing of what is sent, and after the stream's ending while its last bytes still wait for the
-client. Once it holds no longer nothing but the stream's `error` is sent, and nothing at all after an ending
-that was sent before. 2 seconds later the connection is dropped with whatever is still buffered for it, so a
-client that does not read keeps neither its connection, its place nor its call for more than 5 seconds after
-its token's end.
+client. Once a look finds that it holds no longer, nothing of the history is given to the connection any more,
+a message that was waiting for the client to take the ones before it included: the stream's `error` is sent in
+its place. An ending that was decided before that stays the only one. 2 seconds later the connection is
+dropped with whatever is still buffered for it, so a client that does not read keeps neither its connection,
+its place nor its call for more than 5 seconds after its token's end.
 
 **The event stream** of the API ([its messages](controller-api.md#the-event-stream)) reads the catalogue and
 asks no worker. One read takes at most 100 committed events after the last one sent, and no other once their

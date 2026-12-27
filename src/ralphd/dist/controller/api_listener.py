@@ -3,7 +3,9 @@
 The application finds in each request's scope, as ``ralphd.abort``, what drops its client's connection
 with whatever is buffered for it: an answer that is cut must not wait for a client that takes nothing.
 ``ralphd.gone`` says whether that connection is over: the web server is done with an answer once it has
-buffered its end, which the client may not have taken yet.
+buffered its end, which the client may not have taken yet. ``ralphd.room`` waits until what is sent next is
+buffered at once: a send that finds too much buffered waits too, but what it was given goes out after that
+wait, whatever has happened meanwhile.
 
 Its signal handlers are off: a signal does to the controller what it does without an API. It writes no
 access log, so that no request's query string or headers are logged (B.7), takes nothing from a
@@ -69,11 +71,17 @@ async def open_listener(app: Any, host: str, port: int, *, ssl: _ssl.SSLContext 
 
         async def serving(scope: Any, receive: Any, send: Any) -> None:
             if scope["type"] == "http":
+
+                async def room() -> None:
+                    while own is not None and own.flow.write_paused:
+                        await own.flow.drain()
+
                 open_now = server.server_state.connections
                 # itself, not its address, which a later client may have
                 own = next((one for one in open_now if getattr(one, "client", None) == scope["client"]), None)
                 scope["ralphd.abort"] = lambda: None if own is None else own.transport.abort()
                 scope["ralphd.gone"] = lambda: own not in open_now
+                scope["ralphd.room"] = room
             await app(scope, receive, send)
 
         config = uvicorn.Config(

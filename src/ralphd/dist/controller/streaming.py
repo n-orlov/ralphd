@@ -65,6 +65,10 @@ Send = Callable[[dict[str, Any]], Awaitable[None]]
 Receive = Callable[[], Awaitable[Mapping[str, Any]]]
 
 
+async def _at_once() -> None:
+    """The room of a client whose connection buffers whatever it is sent."""
+
+
 class LogStream:
     """One request for the stream of the logs of the run of `asked.target`, which the web server runs as
     its response."""
@@ -185,6 +189,8 @@ class _Token:
         self._answered = False
         self._abort: Callable[[], None] = scope.get("ralphd.abort", lambda: None)
         self._gone: Callable[[], bool] = scope.get("ralphd.gone", lambda: True)
+        # returns once the connection buffers at once what it is sent
+        self.room: Callable[[], Awaitable[None]] = scope.get("ralphd.room", _at_once)
 
     @contextlib.contextmanager
     def judged(self) -> Iterator[None]:
@@ -254,9 +260,12 @@ class _Told:
             await self._write(b": keep-alive\n\n")
 
     async def _write(self, body: bytes, *, last: bool = False) -> None:
-        """Send `body`; what is not the stream's ending is refused once the token holds no longer."""
-        if self.token.lapsed is not None and not last:
-            raise admin.Refused(self.token.lapsed)
+        """Send `body`. What is not the stream's ending is refused once the token holds no longer, also when
+        that is found while `body` waits for the client. An ending decided before that is still the ending."""
+        if not last:
+            await self.token.room()
+            if self.token.lapsed is not None:
+                raise admin.Refused(self.token.lapsed)
         await self.send({"type": "http.response.body", "body": body, "more_body": not last})
         self.sent = self.clock.monotonic()
 

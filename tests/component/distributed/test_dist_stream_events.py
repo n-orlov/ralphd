@@ -428,8 +428,8 @@ UNREAD = 16 * 1024 * 1024
 @contextlib.asynccontextmanager
 async def unread(world, node, monkeypatch, of: str):
     """An open stream of `of` whose client has read its head and reads no more, once the controller finds
-    the client's socket full: its token, what waits until nothing is held for it, and what then reads on:
-    all that came of the body, up to the connection's end."""
+    the client's socket full: its token, the message that waits for the client, what waits until nothing is
+    held for it, and what then reads on: all that came of the body, up to the connection's end."""
     held: list[bytes] = []  # what a send has not taken yet, whenever the loop does something else
     write = streaming._Told._write
 
@@ -479,7 +479,7 @@ async def unread(world, node, monkeypatch, of: str):
                     came += more
             return bytes(came)
 
-        yield bearer, lambda: over(world), rest_of_it
+        yield bearer, held[-1], lambda: over(world), rest_of_it
 
 
 CLEAN_END = b"\r\n0\r\n\r\n"  # of an answer in chunks
@@ -490,7 +490,7 @@ CLEAN_END = b"\r\n0\r\n\r\n"  # of an answer in chunks
 async def test_a_client_that_reads_nothing_is_cut_off_within_five_seconds(
     world, node, monkeypatch, of: str, end: str
 ) -> None:
-    async with unread(world, node, monkeypatch, of) as (bearer, over, rest_of_it):
+    async with unread(world, node, monkeypatch, of) as (bearer, _, over, rest_of_it):
         clock = world.controller.clock
         if end == "revocation":
             revoke(world, bearer)
@@ -513,14 +513,17 @@ async def test_a_client_that_reads_nothing_is_cut_off_within_five_seconds(
 async def test_a_client_that_reads_on_in_time_is_told_that_its_token_ended(
     world, node, monkeypatch, of: str
 ) -> None:
-    async with unread(world, node, monkeypatch, of) as (bearer, over, rest_of_it):
+    async with unread(world, node, monkeypatch, of) as (bearer, waiting, over, rest_of_it):
+        assert waiting.startswith(b"id: ")  # history
         revoke(world, bearer)
         world.controller.clock.advance(2)  # the controller has seen it
 
         came = await rest_of_it()
         await over()
 
-    assert len(came) < UNREAD  # and nothing more of the history
+    assert len(came) < UNREAD and came.count(b"\nevent: ") > 1
+    # and nothing more of the history, the message that was waiting neither
+    assert waiting.partition(b"\n")[0] not in came
     last = came.removesuffix(CLEAN_END).split(b"event: ")[-1]
     assert came.endswith(CLEAN_END)
     assert last == b'error\ndata: {"reason":"revoked"}\n\n'
