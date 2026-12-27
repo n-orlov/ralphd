@@ -7,11 +7,13 @@ The configuration is one JSON object (``ralphd.dist.controller.config``).
 
 An ordinary start refuses, before it opens anything, a worker listener outside loopback
 (``127.0.0.0/8``, ``::1``) or one declared behind a TLS proxy: nothing authenticates a worker yet.
-Either `auth` mode and either `node_auth` mode start. Both it and ``--init`` refuse a directory of the catalogue or of the admin socket that is not the
+Either `auth` mode and either `node_auth` mode start. A configuration that names the worker listener's
+certificate and key has it serve TLS with them; they are loaded before anything is opened, as the API
+listener's are. Both it and ``--init`` refuse a directory of the catalogue or of the admin socket that is not the
 service's user's alone (``ralphd.dist.protocol.private``).
 
 A configuration that names an API address also opens the API listener, over TLS when it names the
-listener's certificate and key, which are loaded before anything is opened. A listener that cannot open,
+listener's certificate and key. A listener that cannot open,
 or that stops serving later, ends the controller with a status other than zero.
 
 With ``auth: token`` an ordinary start also mints the first admin's token once
@@ -80,6 +82,7 @@ EXIT_BAD_CONFIG = 2
 
 LOCK_SUFFIX = ".lock"
 
+WORKER_TLS = ("tls_cert_file", "tls_key_file")
 API_TLS = ("api_tls_cert_file", "api_tls_key_file")
 API_PROXY_KEY = "api_plaintext_behind_tls_proxy"
 _LOG = logging.getLogger("ralphd.dist.controller")
@@ -244,15 +247,16 @@ def open_for_recovery(catalogue: str, token_file: str, **seams: Any) -> sqlite3.
 
 
 async def serve_forever(controller: Controller, config: dict[str, Any], ledger: Ledger) -> None:
-    """Open the worker listener, the API listener if the configuration has one and the admin socket
+    """Open the worker listener, over TLS when the configuration names its certificate, the API listener if the configuration has one and the admin socket
     (mode ``0600``), and serve until cancelled, or until one of them stops serving (`ListenerDied`)."""
     deadline = config["heartbeat_deadline"]
     handler = functools.partial(
         links.serve_link, controller, ledger, deadline, interval=config["heartbeat_interval"]
     )
+    context = tls.server_context(config, *WORKER_TLS)
     # the listener's own bound ends a connection that never finishes its upgrade
     async with transport.listen(
-        handler, config["listen_host"], config["listen_port"], open_timeout=deadline,
+        handler, config["listen_host"], config["listen_port"], ssl=context, open_timeout=deadline,
         watcher=opening.Openings(controller, ledger, deadline),
     ) as listener:
         opened = admin = None
@@ -318,8 +322,10 @@ def _start(catalogue: str, config: dict[str, Any], serve: Serve, seams: dict[str
     check_actions()
     check_worker_listener(config)  # before the lock file, the catalogue, a listener or a socket
     check_api_combinations(config)
+    # files that cannot be loaded are refused before anything opens
+    tls.server_context(config, *WORKER_TLS)
     if config["api_host"] is not None:
-        tls.server_context(config, *API_TLS)  # files that cannot be loaded are refused before anything opens
+        tls.server_context(config, *API_TLS)
     check_directories(config)
     try:
         lock = take_lock(catalogue)

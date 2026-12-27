@@ -3,16 +3,27 @@ and volume it makes (the one-off helper included) carries the full label set and
 teardown by recorded id and then by label leaves nothing after success, failure and timeout, the
 images' first starts and a failure while preparing them included, tries again what a daemon refused
 for a moment, and says so when it cannot; with a registry it only pulls; and the next session reaps
-what a killed one left. A fake daemon answers and a hand-set clock stands for time."""
+what a killed one left. A fake daemon answers and a hand-set clock stands for time.
+
+For the keys and TLS of a scenario (PRD H.3) the fake daemon runs what the stack asks of a helper or an
+exec as a process here, each volume a directory, so the stack's own steps make a CA, close the
+directories and enrol a worker that then runs a job over ``wss://``."""
 
 from __future__ import annotations
 
 import contextlib
 import errno
+import json
+import os
+import select
 import signal
 import socket
+import ssl
+import stat
+import subprocess
 import sys
 import threading
+from pathlib import Path
 
 import pytest
 
@@ -22,7 +33,19 @@ from ralphd.testing.l2.docker import Docker, DockerTimeout, Result
 from ralphd.testing.l2.images import ImageSet
 from ralphd.testing.l2.placement import Placement
 from ralphd.testing.l2.records import Records
-from ralphd.testing.l2.stack import LABEL, ROLE_LABEL
+from ralphd.testing.l2.stack import (
+    ADMIN_SOCKET,
+    CA_FILE,
+    FIRST_ADMIN,
+    LABEL,
+    ROLE_LABEL,
+    SCENARIO_DEADLINE_S,
+    STATE_DIR,
+    TLS_CERT,
+    TLS_KEY,
+)
+from tests.component.distributed.test_dist_admin import short  # noqa: F401 - fixture
+from tests.event_wait import scaled, wait_bound, wait_for_event
 from tests.l2_fakes import FakeDaemon
 
 REGISTRY = "registry.example:5000"
@@ -1233,3 +1256,203 @@ def test_the_distributed_support_gives_up_a_request_whose_input_ends_with_it(mor
         f"Content-Length: {len(body)}\r\n\r\n{body}" + "x" * more)
     assert answer.split()[1] == status
     assert len(daemon.objects()) == (status == "201")
+
+
+# ---- a scenario's CA, closed directories and enrolment (PRD H.3) -------------------------------------
+
+
+class Hosted(DistFakeDaemon):
+    """A fake daemon whose helpers and execs run here: each state volume is a directory under `root`,
+    and `python` is this interpreter."""
+
+    def __init__(self, root: Path) -> None:
+        super().__init__()
+        self.root = root
+        self.ran: list[tuple[str, list[str]]] = []  # (container, command) of each process run
+        self._stdin: str | None = None
+
+    def volume(self, box: dict) -> Path:
+        [name] = [fields["src"] for fields in (
+            dict(part.partition("=")[::2] for part in mount.split(",")) for mount in box["flags"]["--mount"]
+        ) if fields["dst"] == f"{STATE_DIR}/."]
+        made = self.root / name
+        made.mkdir(exist_ok=True)  # as open as a new volume
+        return made
+
+    def argv(self, box: dict, command: list[str]) -> list[str]:
+        state = str(self.volume(box))
+        program, *rest = command
+        assert program == "python"
+        return [sys.executable, *(word.replace(STATE_DIR, state) for word in rest)]
+
+    def _process(self, box: dict, command: list[str], stdin: str | None) -> Result:
+        self.ran.append((box["name"], list(command)))
+        given = "" if stdin is None else stdin.replace(f'"{STATE_DIR}', f'"{self.volume(box)}')
+        done = subprocess.run(self.argv(box, command), input=given, capture_output=True, text=True,
+                              timeout=wait_bound(), check=False)
+        return Result(done.returncode, done.stdout, done.stderr)
+
+    def runner(self, argv: list[str], stdin: str | None, timeout: float) -> Result:
+        self._stdin = stdin
+        return super().runner(argv, stdin, timeout)
+
+    def _dispatch(self, host: str, st: dict, a: list[str]) -> Result:
+        if a[0] == "exec":
+            at = 2 if a[1] == "-i" else 1
+            [box] = [one for one in st["containers"].values() if one["name"] == a[at]]
+            return self._process(box, a[at + 1:], self._stdin)
+        res = super()._dispatch(host, st, a)
+        if a[:2] == ["start", "-a"] and res.returncode == 0:
+            box = st["containers"][a[-1]]
+            if box["labels"][ROLE_LABEL] == "helper":
+                return self._process(box, box["args"], self._stdin)
+        return res
+
+
+@contextlib.contextmanager
+def serving(daemon: Hosted, stack: l2.DistStack, name: str, *command: str, log: Path):
+    """`command` as the long-running process of the stack's container `name`."""
+    stack.run(name, *command)
+    with log.open("ab") as errors:
+        child = subprocess.Popen(
+            daemon.argv(daemon.state[""]["containers"][stack.ids[name]], list(command)),
+            stdout=subprocess.PIPE, stderr=errors,
+            preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
+        )
+    try:
+        yield child
+    finally:
+        child.kill()
+        child.wait()
+        child.stdout.close()
+
+
+def first_line(child: subprocess.Popen, log: Path) -> str:
+    said = b""
+    while b"\n" not in said:
+        ready, _, _ = select.select([child.stdout], [], [], wait_bound())
+        assert ready, "nothing printed"
+        read = os.read(child.stdout.fileno(), 4096)
+        assert read, log.read_text()
+        said += read
+    return said.decode().splitlines()[0]
+
+
+def closed(directory: Path) -> bool:
+    return stat.S_IMODE(directory.stat().st_mode) == 0o700
+
+
+def test_the_stack_makes_a_ca_closes_the_directories_and_enrols_a_worker_that_runs_a_job(
+        rig, short):  # noqa: F811
+    rig.daemon = daemon = Hosted(short)
+    interval, deadline = int(scaled(5)), int(scaled(15))
+    heartbeat = {"heartbeat_interval": interval, "heartbeat_deadline": deadline}
+    controller = {
+        "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": f"{STATE_DIR}/catalogue.db",
+        "admin_socket": ADMIN_SOCKET, "tls_cert_file": TLS_CERT, "tls_key_file": TLS_KEY,
+        "auth": "token", "first_admin_file": FIRST_ADMIN, "node_auth": "key", **heartbeat,
+    }
+    launcher = {
+        "socket": f"{STATE_DIR}/launcher.sock", "run_root": f"{STATE_DIR}/runs", "launch_timeout": 600,
+        "engine_command": [sys.executable, "-m", "ralphd.testing.distfake.engine"],
+    }
+    log = short / "processes.log"
+    with rig.up(deadline=scaled(SCENARIO_DEADLINE_S)) as stack:
+        held_by = daemon.state[""]["volumes"]
+        ca = stack.make_ca("controller", "127.0.0.1", "controller")
+        stack.provision("controller", {"controller": controller}, "ralphd.dist.controller", "controller")
+        volume = daemon.root / "l2-att-1-controller"
+
+        with serving(daemon, stack, "controller", "python", "-m", "ralphd.dist.controller",
+                     f"{STATE_DIR}/controller.json", log=log) as served:
+            line = first_line(served, log)
+            assert line.startswith("controller: listening on 127.0.0.1:"), line
+            port = int(line.rsplit(":", 1)[1])
+            worker = {
+                "node": "node-a", "controller_url": f"wss://127.0.0.1:{port}", "ca_file": CA_FILE,
+                "state_dir": f"{STATE_DIR}/worker", "run_root": f"{STATE_DIR}/runs",
+                "launcher_socket": f"{STATE_DIR}/launcher.sock", "backoff_base": 1, "backoff_ceiling": 2,
+                "retransmit_interval": 2, **heartbeat,
+            }
+            stack.trust("worker-a", ca)
+            stack.provision("worker-a", {"worker": worker, "launcher": launcher}, "ralphd.dist.worker",
+                            "worker")
+            node = daemon.root / "l2-att-1-worker-a"
+
+            # without the admin's token the enrolment is refused, and says so
+            with pytest.raises(l2.DockerError, match="register worker-a: .*credential_required"):
+                stack.register("worker-a")
+            stack.register("worker-a", token_file=FIRST_ADMIN)
+
+            # the closed directories, the server's key on its volume alone, and only the CA's
+            # certificate on the worker's
+            for directory in (volume, volume / "tls", node, node / "worker", node / "runs"):
+                assert closed(directory), directory
+            keys = {path.relative_to(short).as_posix() for path in short.rglob("*")
+                    if path.is_file() and b"PRIVATE KEY" in path.read_bytes()}
+            assert keys == {"l2-att-1-controller/tls/server.key"}
+            assert stat.S_IMODE((volume / "tls" / "server.key").stat().st_mode) == 0o600
+            assert (node / "ca.pem").read_text() == ca and ca.count("BEGIN CERTIFICATE") == 1
+            assert set(held_by) == {"l2-att-1-controller", "l2-att-1-worker-a", "l2-att-1-worker-b"}
+            assert all(one["labels"][LABEL] == stack.attempt for one in held_by.values())
+
+            def ask(verb: str, **arguments) -> dict:
+                done = stack.exec("controller", "python", "-m", "ralphd.dist.admin", "--token-file",
+                                  FIRST_ADMIN, ADMIN_SOCKET, verb, json.dumps(arguments))
+                return json.loads(done.stdout)
+
+            def completed():
+                found = ask("catalogue")["completion_pending"]
+                return [one for one in found if one["run"] == "run-1"] or None
+
+            stack.run("worker-a", "python", "-m", "ralphd.dist.worker", f"{STATE_DIR}/worker.json")
+            box = daemon.state[""]["containers"][stack.ids["worker-a"]]
+            children = []
+            try:
+                for module, config in (("launcher", "launcher"), ("worker", "worker")):
+                    command = ["python", "-m", f"ralphd.dist.{module}", f"{STATE_DIR}/{config}.json"]
+                    with log.open("ab") as errors:
+                        children.append(subprocess.Popen(
+                            daemon.argv(box, command), stdout=errors, stderr=errors,
+                            preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL)))
+                    if module == "launcher":
+                        wait_for_event(lambda: (node / "launcher.sock").exists() or None,
+                                       what="the launcher's socket")
+                ask("submit", run="run-1", node="node-a", payload={"events": 3})
+                [verdict] = wait_for_event(completed, what="run-1 to complete")
+            finally:
+                for child in reversed(children):
+                    child.kill()
+                    child.wait()
+        assert (verdict["tuple"]["outcome"], verdict["tuple"]["final"]) == ("succeeded", 3)
+    assert daemon.objects() == []  # the volumes too, and with them the keys
+
+
+def test_each_scenario_has_a_ca_of_its_own_that_signs_the_server_s_certificate(rig, short):  # noqa: F811
+    rig.daemon = daemon = Hosted(short)
+    made = []
+    for attempt in ("att-1", "att-2"):
+        with rig.up(attempt=attempt, deadline=scaled(SCENARIO_DEADLINE_S)) as stack:
+            made.append(stack.make_ca("controller"))  # for the name the workers reach it by
+        tls = short / f"l2-{attempt}-controller" / "tls"
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(tls / "server.pem", tls / "server.key")
+        handshake(context, ssl.create_default_context(cadata=made[-1]), "controller")
+    assert made[0] != made[1]
+    with pytest.raises(ssl.SSLCertVerificationError):
+        handshake(context, ssl.create_default_context(cadata=made[0]), "controller")
+    assert daemon.objects() == []
+
+
+def handshake(server: ssl.SSLContext, client: ssl.SSLContext, name: str) -> None:
+    """A TLS handshake between the two, in memory."""
+    to_server, to_client = ssl.MemoryBIO(), ssl.MemoryBIO()
+    ends = [client.wrap_bio(to_client, to_server, server_hostname=name),
+            server.wrap_bio(to_server, to_client, server_side=True)]
+    done: set[int] = set()
+    for _ in range(8):
+        for number, end in enumerate(ends):
+            with contextlib.suppress(ssl.SSLWantReadError):
+                end.do_handshake()
+                done.add(number)
+    assert done == {0, 1}

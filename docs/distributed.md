@@ -186,7 +186,9 @@ An upgrade that carries an `Origin` header is answered `403` and counted as `bro
 a browser is no worker. One deadline of `heartbeat_deadline` seconds covers the whole opening at each
 end (under "Heartbeats and the handshake timeout"). No more than `max_unwelcomed_connections`
 connections without a `welcome` exist at once; one more is closed at once and counted as
-`too_many_unwelcomed`.
+`too_many_unwelcomed`. A connection is one of them, and its deadline runs, from its TCP accept: on a
+listener with TLS the handshake is inside both, and a handshake that fails ends the connection with
+nothing counted or recorded.
 
 ### Enrolment
 
@@ -299,8 +301,9 @@ the certificates in that file are the only ones trusted; without it the system s
 turns verification off: the configuration refuses any key it does not name, and the adapter accepts a TLS
 context only for `wss://` and only if it verifies both, refusing any other as `unverified_tls`. A link
 that fails verification, like any failed dial, is printed and redialled after the backoff; nothing is sent
-on it. The controller's own listener is `ws://`, on loopback only, and no TLS proxy may be declared in
-front of it (see [The worker listener](#the-worker-listener)).
+on it. The controller's own listener is on loopback only, `wss://` when its configuration names a
+certificate and `ws://` when it names none, and no TLS proxy may be declared in front of it (see [The
+worker listener](#the-worker-listener)).
 
 ## The admin interface
 
@@ -638,11 +641,12 @@ bound is one check (`ralphd.dist.protocol.names`), for whatever else comes to ta
 Either `auth` mode and either `node_auth` mode start. A configuration that leaves `auth` out means `token`,
 whose start needs `first_admin_file` until the catalogue has [the first-admin mark](#the-first-admins-token).
 Of the keys in the second table the controller acts on `auth`,
-`node_auth`, `plaintext_behind_tls_proxy` (see [The worker listener](#the-worker-listener)),
+`node_auth`, `tls_cert_file`, `tls_key_file` and `plaintext_behind_tls_proxy` (see [The worker listener](#the-worker-listener)),
 `request_timeout` and the API's `api_host`, `api_port`, `api_host_names`, `api_tls_cert_file`,
 `api_tls_key_file`, `api_plaintext_behind_tls_proxy` and `max_body_bytes` (see
 [the API's page](controller-api.md#the-listener)). The others are
-typed and judged as above and nothing else reads them: its worker listener is plain `ws://`.
+typed and judged as above and nothing else reads them. The worker listener serves TLS from
+`tls_cert_file` and `tls_key_file` ([its section](#the-worker-listener)).
 
 ### Creating the catalogue and starting on it
 
@@ -739,6 +743,13 @@ let other machines reach a loopback listener. The refusal names the key that mak
 `plaintext_behind_tls_proxy` when none does. It comes before anything else the start does: no lock file, catalogue, listener or admin
 socket is opened. The controller cannot see a forwarder that nobody declared, so none may carry other
 machines' connections to this listener.
+
+With `tls_cert_file` and `tls_key_file` the listener serves TLS with that certificate and key, its own,
+apart from the API listener's, and a worker dials it as `wss://`; without them it is plain `ws://`. The
+files are loaded before anything is opened: ones that cannot be loaded, a key that asks for a passphrase
+among them, exit 2 as a bad configuration naming both keys. They change nothing of the rule above: a
+certificate opens no listener off loopback. A worker is verified by no client certificate, only by [its
+node key](#node-keys-and-the-opening).
 
 ### Classifying a supplied file
 

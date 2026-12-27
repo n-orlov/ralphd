@@ -14,7 +14,9 @@ A binary frame is refused: the transport is aborted and `TransportRefusal("binar
 
 from __future__ import annotations
 
+import contextlib
 import logging
+import socket as _socket
 import ssl as _ssl
 from collections.abc import Awaitable, Callable
 from http import HTTPStatus
@@ -184,20 +186,91 @@ def dial(
 
 
 class Watcher(Protocol):
-    def accepted(self, connection: ServerConnection) -> object: ...
+    def accepted(self, connection: Any) -> object: ...
 
-    def lost(self, connection: ServerConnection) -> None: ...
+    def secured(self, arriving: Any, connection: ServerConnection) -> None: ...
+
+    def lost(self, connection: Any) -> None: ...
 
     def browser(self, connection: ServerConnection) -> None: ...
 
 
-def _watched(watcher: Watcher) -> Callable[..., ServerConnection]:
-    """The library's connection, telling `watcher` of its accept and its loss."""
+class _Arriving:
+    """What stands for a connection with the watcher from its TCP accept to the end of its TLS
+    handshake, when the library has no connection of it yet. Its `transport.abort` cuts the socket,
+    and after the handshake the connection's transport."""
+
+    def __init__(self, sock: _socket.socket, address: Any) -> None:
+        self.sock = sock
+        self.remote_address = address
+        self.connection: ServerConnection | None = None
+        self.transport = self
+
+    def abort(self) -> None:
+        if self.connection is not None:
+            self.connection.transport.abort()
+            return
+        with contextlib.suppress(OSError):  # it may be gone already
+            self.sock.shutdown(_socket.SHUT_RDWR)  # the handshake reads its end, and the socket is closed
+
+
+class _Accepted(_socket.socket):
+    """An accepted socket that says when it is closed, as it is however its connection ends: a
+    handshake that fails reaches no connection of the library's."""
+
+    on_close: Callable[[], None] | None = None
+
+    def close(self) -> None:
+        said, self.on_close = self.on_close, None
+        if said is not None:
+            said()
+        super().close()
+
+
+class _Listening(_socket.socket):
+    """A listening socket that tells `watcher` of each TCP accept: with TLS the library's connection
+    is made only when the handshake is done."""
+
+    watcher: Watcher
+    arrived: dict[int, _Arriving]  # by file number, which is its own while the socket is open
+
+    @classmethod
+    def open(cls, host: str, port: int, watcher: Watcher) -> _Listening:
+        family = _socket.AF_INET6 if ":" in host else _socket.AF_INET
+        plain = _socket.create_server((host, port), family=family)
+        sock = cls(plain.family, plain.type, plain.proto, fileno=plain.detach())
+        sock.watcher, sock.arrived = watcher, {}
+        return sock
+
+    def accept(self) -> tuple[_socket.socket, Any]:
+        plain, address = super().accept()
+        number = plain.fileno()
+        sock = _Accepted(plain.family, plain.type, plain.proto, fileno=plain.detach())
+        arriving = self.arrived[number] = _Arriving(sock, address)
+
+        def closed() -> None:
+            del self.arrived[number]
+            if arriving.connection is None:
+                self.watcher.lost(arriving)
+
+        sock.on_close = closed
+        self.watcher.accepted(arriving)
+        return sock, address
+
+
+def _watched(watcher: Watcher, listening: _Listening | None) -> Callable[..., ServerConnection]:
+    """The library's connection, telling `watcher` of its accept, or with `listening`, which told of
+    that, of the end of its handshake, and of its loss."""
 
     class Watched(ServerConnection):
         def connection_made(self, transport: Any) -> None:
             super().connection_made(transport)
-            watcher.accepted(self)
+            if listening is None:
+                watcher.accepted(self)
+                return
+            arriving = listening.arrived[transport.get_extra_info("socket").fileno()]
+            arriving.connection = self
+            watcher.secured(arriving, self)
 
         def connection_lost(self, exc: Exception | None) -> None:
             super().connection_lost(exc)
@@ -218,13 +291,22 @@ def listen(
     """A websocket server with the same settings as `dial`, to be awaited or used as `async with`.
 
     An upgrade that carries `Origin` is refused `403`: a browser is no worker (PRD B.3). `watcher` is
-    told of each connection as it is accepted and as it is lost, and of each such upgrade.
+    told of each connection as it is accepted and as it is lost, and of each such upgrade. With `ssl`
+    it is told at the TCP accept, before the handshake, and again when that is done (`secured`); then
+    `host` is an address literal, and `open_timeout` bounds the handshake too.
     """
     kwargs: dict[str, Any] = {}
+    where: tuple[Any, ...] = (host, port)
+    listening = None
     if ssl is not None:
         kwargs["ssl"] = ssl
     if watcher is not None:
-        kwargs["create_connection"] = _watched(watcher)
+        if ssl is not None:
+            listening = _Listening.open(host, port, watcher)
+            where, kwargs["sock"] = (), listening
+            if open_timeout is not None:
+                kwargs["ssl_handshake_timeout"] = open_timeout
+        kwargs["create_connection"] = _watched(watcher, listening)
 
     def refuse_browser(connection: ServerConnection, request: Any) -> Any:
         if "Origin" not in request.headers:
@@ -235,8 +317,7 @@ def listen(
 
     return serve(
         handler,
-        host,
-        port,
+        *where,
         compression=None,
         ping_interval=None,
         ping_timeout=None,

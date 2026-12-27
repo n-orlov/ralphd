@@ -18,7 +18,7 @@ def server_context(config: dict[str, object], cert: str, key: str) -> ssl.SSLCon
 
     Files that cannot be loaded, and a key that asks for a passphrase, are `BadConfig` naming both keys.
     """
-    if config[cert] is None:
+    if config.get(cert) is None:  # a composition of its own may name none
         return None
     # imported here: a controller without a certificate needs no server library
     from uvicorn.config import create_ssl_context

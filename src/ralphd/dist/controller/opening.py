@@ -15,8 +15,9 @@ Nothing else here writes but what a refusal leaves: its count (B.7) and, for ``n
 `connect`, the row of the disconnect history. A refused opening is closed with its reason. Any other frame at a
 stage, and one of stages 1 and 2 above `frames.OPENING_MAX_BYTES` bytes, ends the link.
 
-A connection has one deadline, of the heartbeat's length, from its accept to its `welcome`, and no more
-than the controller's `max_unwelcomed` connections are without one at a time (`Openings`).
+A connection has one deadline, of the heartbeat's length, from its accept to its `welcome`, a TLS
+handshake included, and no more than the controller's `max_unwelcomed` connections are without one at a
+time (`Openings`).
 """
 
 from __future__ import annotations
@@ -102,6 +103,12 @@ class Openings:
         watch.arm()
         waiting[connection] = watch
         return watch
+
+    def secured(self, arriving: Any, connection: Any) -> None:
+        """The TLS handshake of `arriving`, held since its TCP accept, is done: what it holds is the
+        connection's."""
+        if (watch := self.controller.unwelcomed.pop(arriving, None)) is not None:
+            self.controller.unwelcomed[connection] = watch
 
     def lost(self, connection: Any) -> None:
         """The connection is gone."""

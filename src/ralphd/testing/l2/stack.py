@@ -598,6 +598,87 @@ DIST_ROLES = {"controller": "dist-controller", "worker-a": "dist-worker", "worke
 STATE_DIRS = {"dist-controller": "/state", "dist-worker": "/state"}
 DIST_MEM = {"dist-controller": "1g", "dist-worker": "1g", "cli": "512m"}
 DEFAULT_MEM = "512m"
+STATE_DIR = "/state"
+# what a scenario makes on its volumes for keys and TLS (PRD H.3): nothing of it is in the tree or in an
+# image, and teardown removes the volumes by label
+TLS_CERT = f"{STATE_DIR}/tls/server.pem"     # the controller's `tls_cert_file`
+TLS_KEY = f"{STATE_DIR}/tls/server.key"      # the controller's `tls_key_file`
+CA_FILE = f"{STATE_DIR}/ca.pem"              # a worker's `ca_file`
+ADMIN_SOCKET = f"{STATE_DIR}/admin.sock"
+FIRST_ADMIN = f"{STATE_DIR}/first-admin"     # the controller's `first_admin_file` under `auth: token`
+# The scripts below run in a helper, each given the state directory first.
+# closes the volume to others, writes the configurations it reads from stdin, runs `<module> --init`
+PROVISION = """
+import json, os, subprocess, sys
+state, module, config = sys.argv[1:]
+os.umask(0o077)
+os.chmod(state, 0o700)
+for name, value in json.load(sys.stdin).items():
+    with open(os.path.join(state, name + ".json"), "w") as out:
+        json.dump(value, out)
+sys.exit(subprocess.call([sys.executable, "-m", module, "--init", os.path.join(state, config + ".json")]))
+"""
+# a throwaway CA and one server certificate it signs, for the hosts named: the CA's key stays in this
+# process, the server's is written to the volume, and the CA's certificate is what is printed
+MAKE_CA = """
+import datetime, ipaddress, os, sys
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+state, *hosts = sys.argv[1:]
+now = datetime.datetime.now(datetime.timezone.utc)
+ca_key, key = ec.generate_private_key(ec.SECP256R1()), ec.generate_private_key(ec.SECP256R1())
+
+
+def named(common):
+    return x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common)])
+
+
+def certificate(subject, held, *extensions):
+    builder = (x509.CertificateBuilder().subject_name(named(subject)).issuer_name(named("l2-ca"))
+               .public_key(held.public_key()).serial_number(x509.random_serial_number())
+               .not_valid_before(now - datetime.timedelta(hours=1))
+               .not_valid_after(now + datetime.timedelta(days=1))
+               .add_extension(x509.SubjectKeyIdentifier.from_public_key(held.public_key()), False)
+               .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()), False))
+    for extension, critical in extensions:
+        builder = builder.add_extension(extension, critical)
+    return builder.sign(ca_key, hashes.SHA256()).public_bytes(serialization.Encoding.PEM)
+
+
+def address(host):
+    try:
+        return x509.IPAddress(ipaddress.ip_address(host))
+    except ValueError:
+        return x509.DNSName(host)
+
+
+signs = x509.KeyUsage(False, False, False, False, False, True, True, False, False)
+ca = certificate("l2-ca", ca_key, (x509.BasicConstraints(True, 0), True), (signs, True))
+server = certificate(hosts[0], key, (x509.BasicConstraints(False, None), True),
+                     (x509.SubjectAlternativeName([address(host) for host in hosts]), False),
+                     (x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), False))
+os.umask(0o077)
+os.chmod(state, 0o700)
+os.mkdir(os.path.join(state, "tls"), 0o700)
+private = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                            serialization.NoEncryption())
+for name, data in (("server.pem", server), ("server.key", private)):
+    with open(os.path.join(state, "tls", name), "wb") as out:
+        out.write(data)
+sys.stdout.write(ca.decode())
+"""
+# the CA's certificate, from stdin, on a volume closed to others
+TRUST = """
+import os, sys
+state = sys.argv[1]
+os.umask(0o077)
+os.chmod(state, 0o700)
+with open(os.path.join(state, "ca.pem"), "w") as out:
+    out.write(sys.stdin.read())
+"""
 SCENARIO_DEADLINE_S = 100.0      # inside the suite's per-test timeout
 TEARDOWN_RESERVE_S = 30.0
 INTERRUPT_AGAIN_S = 0.5          # until a body that caught the interrupt has ended
@@ -957,6 +1038,37 @@ class DistStack(Stack):
                          *self._container_args(name, self.name(part), "helper"),
                          self.images.ref(self.roles[name]), *command)
         return d.run("start", "-a", *stdin, cid, input=input)
+
+    # ---- keys, certificates and enrolment, on the scenario's volumes (PRD H.3) ----------
+    def provision(self, name: str, configs: Mapping[str, object], module: str, config: str) -> str:
+        """Close ``name``'s state volume to others, write ``configs`` (file stem to object) into it
+        and run ``python -m <module> --init`` on the one ``config`` names; what that printed."""
+        done = self.helper(name, "python", "-c", PROVISION, STATE_DIR, module, config,
+                           input=json.dumps(configs))
+        return done.stdout.strip()
+
+    def make_ca(self, server: str, *hosts: str) -> str:
+        """This scenario's throwaway CA: ``server``'s volume gets ``TLS_CERT`` and ``TLS_KEY`` for
+        ``hosts`` (by default the name ``server``), and the CA's certificate, PEM, is returned. The
+        CA's own key is written nowhere."""
+        return self.helper(server, "python", "-c", MAKE_CA, STATE_DIR, *(hosts or (server,))).stdout
+
+    def trust(self, name: str, ca: str) -> None:
+        """Write ``ca``, a certificate, to ``name``'s volume as ``CA_FILE``."""
+        self.helper(name, "python", "-c", TRUST, STATE_DIR, input=ca)
+
+    def register(self, name: str, *, controller: str = "controller", config: str = "worker",
+                 token_file: str | None = None) -> None:
+        """``register`` the node of ``name``'s installation with its key, as the worker's
+        ``identity`` prints them, through the running controller's admin socket, with the token of
+        ``token_file`` (``FIRST_ADMIN``) under ``auth: token``."""
+        held = self.helper(name, "python", "-m", "ralphd.dist.worker", "identity",
+                           f"{STATE_DIR}/{config}.json").stdout.strip()
+        token = ["--token-file", token_file] if token_file else []
+        done = self.exec(controller, "python", "-m", "ralphd.dist.admin", *token, ADMIN_SOCKET,
+                         "register", held, check=False)
+        if done.returncode != 0:
+            raise DockerError(f"register {name}: {done.stdout.strip()} {done.stderr.strip()[-2000:]}")
 
     # ---- restarts and faults, each by recorded id ---------------------------------------
     def restart(self, name: str) -> None:

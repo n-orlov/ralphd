@@ -236,8 +236,10 @@ def test_every_key_is_taken_and_the_request_timeout_reaches_the_controller(comma
     every |= {"plaintext_behind_tls_proxy": False, "api_plaintext_behind_tls_proxy": False}
     every |= {"call_limit": 40, "first_admin_file": "/var/lib/dist/admin.token"}
     every |= {"api_host_names": ["controller.example", "::1", "10.0.0.1"]}
-    # the start loads the API listener's files
-    every |= {"api_tls_cert_file": str(certificates / "loopback.pem"), "api_tls_key_file": str(certificates / "loopback.key")}
+    # the start loads both listeners' files
+    pair = str(certificates / "loopback.pem"), str(certificates / "loopback.key")
+    every |= dict(zip(("tls_cert_file", "tls_key_file"), pair, strict=True))
+    every |= dict(zip(("api_tls_cert_file", "api_tls_key_file"), pair, strict=True))
     command.configure(**every)
 
     assert start.main([str(command.config)], serve=serve) == 0

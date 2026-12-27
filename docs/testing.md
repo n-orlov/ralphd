@@ -1418,6 +1418,16 @@ creates anything: it removes an attempt whose creating process is gone (same mac
 elsewhere), and leaves a live sibling session's stack alone. The same reap is
 `python -m ralphd.testing.l2 reap --stale`, or `--attempt <id>` for one attempt.
 
+**Keys and TLS of a distributed scenario.** `DistStack` makes them when the scenario runs, on the
+scenario's own volumes, so no key, certificate or token is in the tree or in an image, and teardown
+removes them with the volumes. Each step runs in a helper or an `exec`: `make_ca(server)` makes a
+throwaway CA and the server certificate it signs (the certificate and key stay on the controller's
+volume, the CA's own key nowhere); `trust(name, ca)` gives a worker the CA's certificate;
+`provision(name, configs, module, config)` closes the state volume to others, writes the configurations
+and runs `--init`; and `register(name, token_file=FIRST_ADMIN)` enrols the worker's key by `register`
+on the controller's admin socket. `tests/component/distributed/test_dist_l2_stack.py` runs these steps
+without docker, as processes, up to a job run over `wss://`.
+
 Records name placement keys, never hosts. Logs (the `ralphd.l2` logger) and records
 (`RALPHD_L2_RECORDS`, a JSON-lines file) map endpoint URLs to `endpoint:<name>`, published addresses to
 `reach:<role>` and the registry to `<registry>`, in every command, event and error.
