@@ -8,6 +8,7 @@ from pathlib import Path
 from ralphd.dist import admin
 from ralphd.dist.controller import policy
 from ralphd.dist.store import schema2
+from tests.component.distributed.test_dist_judgement_order import ROWS
 
 DOC = Path(__file__).resolve().parents[3] / "docs" / "controller-api.md"
 
@@ -66,8 +67,16 @@ def test_the_order_of_judgement_has_b2_s_steps_and_the_code_s_refusals():
         ["body_too_large", "content_type_not_json", "bad_request", "request_id_required", "bad_run"],
         ["expired", "revoked"],
         ["command_id_reused"],
-        ["run_not_found"],
+        ["run_not_found", "token_not_found", "node_not_found"],
         ["stopped", "held"],
         [],
     ]
     assert [(status, reason) for step in told for status, reason in step if int(status) != admin.STATUS[reason]] == []
+
+
+def test_the_page_lists_each_refusal_at_the_step_the_order_is_proven_with():
+    """The pairs sent to both interfaces meet their refusals in the page's order; step 8 is the verbs' own."""
+    steps = rows(section(DOC.read_text(encoding="utf-8"), "The order of judgement"))
+    told = {int(step): re.findall(r"`(\d{3})` `([a-z_]+)`", refusals) for step, _, refusals in steps}
+    proven = {fault for pair in ROWS.values() for fault in pair if fault.step < 8}
+    assert [fault for fault in proven if (str(fault.status), fault.reason) not in told[fault.step]] == []

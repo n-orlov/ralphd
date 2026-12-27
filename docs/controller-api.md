@@ -192,9 +192,19 @@ request binding and the audit row are one ledger transition, a replay included.
 | 3 | the shape: the size of the API's body, a write's content type, the arguments, a command's size, the request id's presence, the run id | `413` `body_too_large`, `415` `content_type_not_json`, `400` `bad_request`, `400` `request_id_required`, `400` `bad_run` |
 | 4 | a token's expiry and revocation again (`local` has no token) | `401` `expired`, `401` `revoked` |
 | 5 | the request id of a write: a bound one answers its outcome or is refused, a new one goes on | `409` `command_id_reused` |
-| 6 | the target of an action on one run | `404` `run_not_found` |
+| 6 | the target: the run of an action on one run, or what a revocation revokes | `404` `run_not_found`, `404` `token_not_found`, `404` `node_not_found` |
 | 7 | the stop, then the run's hold | `503` `stopped`, `409` `held` |
-| 8 | the verb's own rules | [the admin interface](distributed.md#the-admin-interface) |
+| 8 | the verb's own rules | [the admin interface](distributed.md#the-admin-interface), [API tokens](#api-tokens), [enrolment tokens](#enrolment-tokens) |
+
+The steps are those of both interfaces, and each class of request has of them these:
+
+- **A read** has steps 1 to 4, 6 and 8. It binds no id, and answers under the stop and a hold. The reads of
+  the admin socket are listings, which have no step 6.
+- **A write on one run** (`submit`, `resume`, `abort`, a command) has every step, but `submit` has no
+  step 6: the run it names need not exist.
+- **An admin write** has step 6 only when it revokes, and no hold at step 7. The stop bars `register` and
+  the issue of an enrolment token; the creation and revocation of an API token, a node's revocation and
+  `backup` commit under it.
 
 A retry of a write, under its own request id, is judged in this order too: a principal that has lost the
 right to the action is refused at step 2 and not told the outcome, and what it had bound is still carried
