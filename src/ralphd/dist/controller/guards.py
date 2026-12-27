@@ -15,8 +15,8 @@ action, ``mint`` for a start that makes a credential it must not, ``key`` for a 
 key no controller has accepted, ``service`` for a rule of the run service that does not hold (a frame of
 it reaches the ledger or waits behind the worker's handler, a call's deadline, disposal or single ending
 does not apply, or a link's credit account does not balance,
-bound its sender or keep a frame for every call, or the writer's order on the shared connection does
-not hold), or ``refusal``, whose `codes` are the refusals the guard gives (``codec`` is the
+bound its sender or keep a frame for every call, the writer's order on the shared connection does
+not hold, or a history operation serves a file that is not one of its own), or ``refusal``, whose `codes` are the refusals the guard gives (``codec`` is the
 classification of a frame the codec refuses, ``stale`` that of a frame of a link that is no longer
 the node's).
 
@@ -37,7 +37,7 @@ MINT = "mint"  # a start made a credential that it must not (PRD B.6)
 KEY = "key"  # a worker took as current a key that the controller had not accepted (PRD C.1)
 # a rule of the run service did not hold: a frame of it took a1's path (E.1), a link's credit account did
 # not balance, a call's deadline, disposal or one ending did not apply (E.2), or the shared connection's
-# writer let one kind of frame take another's place (E.3)
+# writer let one kind of frame take another's place (E.3), or an operation served another file (E.4)
 SERVICE = "service"
 CATEGORIES: tuple[str, ...] = (
     "J1", "J2", "J3", "J4", "J5", "J6", "J7", "J8", DRAIN, REFUSAL, AUDIT, MINT, KEY, SERVICE
@@ -323,6 +323,9 @@ GUARDS: dict[str, tuple[Witness, ...]] = {
     ),
     "disk_read_is_bounded": (
         _row("reading", "disk_read_is_bounded", "a_hung_read", SERVICE),
+    ),
+    "path_confined": (
+        _row("history", "path_confined", "links_and_names_out_of_an_operation_s_files", SERVICE),
     ),
     "no_plaintext_off_loopback": (
         _row(

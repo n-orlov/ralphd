@@ -23,7 +23,17 @@ from typing import Any
 from urllib.parse import parse_qsl
 
 from ralphd.dist import admin
-from ralphd.dist.controller import audit, authority, credentials, enrolment, policy, reads, tokens, writes
+from ralphd.dist.controller import (
+    audit,
+    authority,
+    credentials,
+    enrolment,
+    history,
+    policy,
+    reads,
+    tokens,
+    writes,
+)
 from ralphd.dist.controller.admin_server import Admin, typed
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Ledger, View
@@ -49,6 +59,7 @@ class Call:
     query: Mapping[str, str] = field(default_factory=dict)  # a read's query parameters
     arguments: Mapping[str, Any] = field(default_factory=dict)  # what a write's body holds
     gate: Gate | None = None  # what judged it: the controller, and a write's ledger
+    path: Mapping[str, str] = field(default_factory=dict)  # the parameters of the route's path
 
 
 @dataclass(frozen=True)
@@ -59,7 +70,9 @@ class Route:
     refused before that says of the body what `claimed` takes from it, else nothing. A route of `kinds`
     has no action of its own: the ``{kind}`` of its path is the action, one of the command kinds. A
     parameter of the type ``any`` takes any text, the empty one, a slash and a line break too, so that
-    what is no kind or no node is refused in the order of judgement and not as an unknown path."""
+    what is no kind or no node is refused in the order of judgement and not as an unknown path. The
+    `answer` of a route of `history` reads nothing itself: it is the response the worker's answer is
+    passed on as (``ralphd.dist.controller.history``), which judges the credential again."""
 
     method: str
     path: str
@@ -69,6 +82,7 @@ class Route:
     shape: Callable[[audit.Request, Mapping[str, Any]], audit.Request] | None = None
     claimed: Callable[[audit.Request, Mapping[str, Any]], audit.Request] | None = None
     kinds: bool = False
+    history: bool = False
 
 
 def _healthz(call: Call) -> dict[str, Any]:
@@ -129,6 +143,15 @@ def _nodes(call: Call) -> dict[str, Any]:
 def _catalogue(call: Call) -> dict[str, Any]:
     assert call.view is not None
     return reads.catalogue(call.view)
+
+
+def _history(operation: str) -> Callable[[Call], history.Read]:
+    def answer(call: Call) -> history.Read:
+        assert call.gate is not None
+        named = {name: value for name, value in call.path.items() if name == "name"}
+        return history.Read(call.gate.controller, call.gate.ledger, call.asked, operation, named)
+
+    return answer
 
 
 BY_RUN = PAGED | {"run"}
@@ -226,6 +249,10 @@ ROUTES: tuple[Route, ...] = (
     Route(READ, "/api/v1/whoami", "whoami", _whoami),
     Route(READ, "/api/v1/runs", "runs", _list, query=PAGED | {"node"}),
     Route(READ, "/api/v1/runs/{id}", "runs", _run),
+    Route(READ, "/api/v1/runs/{id}/status", "history", _history("status"), history=True),
+    Route(READ, "/api/v1/runs/{id}/tasks", "history", _history("tasks"), history=True),
+    Route(READ, "/api/v1/runs/{id}/documents", "history", _history("documents"), history=True),
+    Route(READ, "/api/v1/runs/{id}/documents/{name:any}", "history", _history("documents"), history=True),
     Route(READ, "/api/v1/jobs", "jobs", _list, query=BY_RUN),
     Route(READ, "/api/v1/assignments", "assignments", _list, query=BY_RUN),
     Route(READ, "/api/v1/events", "events", _list, query=BY_RUN),
@@ -389,6 +416,8 @@ class Gate:
             return _refusal(reason)
 
         auth = self.controller.auth
+        if route.history:  # it judges the credential again as it admits the call
+            return 200, route.answer(Call(asked, auth, gate=self, path=request.path_params))
         try:
             if writing:  # its transition judges the credential again and writes its rows, a refusal's too
                 answer = await route.answer(Call(asked, auth, arguments=arguments, gate=self))
@@ -503,9 +532,10 @@ def create_app(gate: Gate, routes: Sequence[Route] | None = None) -> Any:
         return Response(codec.canonical_dumps(document), status, headers, media_type=JSON)
 
     def endpoint(route: Route) -> Callable[[Request], Any]:
-        async def serve(request: Request) -> Response:
+        async def serve(request: Request) -> Any:
             try:
-                return answered(*await gate.handle(route, request))
+                status, document = await gate.handle(route, request)
+                return document if isinstance(document, history.Read) else answered(status, document)
             except ClientDisconnect:  # nobody is left to answer
                 return Response(status_code=400)
 

@@ -111,6 +111,17 @@ class Filesystem:
     def lstat(self, path: str) -> os.stat_result:
         return os.lstat(path)
 
+    def stat_at(self, name: str, directory: int) -> os.stat_result:
+        """The status of `name` in the open directory `directory`; of a link, its own."""
+        return os.stat(name, dir_fd=directory, follow_symlinks=False)
+
+    def read_link_at(self, name: str, directory: int) -> str:
+        return os.readlink(name, dir_fd=directory)
+
+    def open_at(self, name: str, flags: int, directory: int) -> int:
+        """The entry `name` of the open directory `directory`."""
+        return os.open(name, flags, dir_fd=directory)
+
     def fsync_dir(self, directory: str) -> None:
         fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         try:

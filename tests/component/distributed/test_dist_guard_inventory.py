@@ -216,6 +216,7 @@ bulk_not_starved service writer a_call_behind_a_long_row
 endings_do_not_queue service writer a_cancel_behind_a_waiting_queue
 hung_read_keeps_its_thread service reading four_hung_reads_cancelled
 disk_read_is_bounded service reading a_hung_read
+path_confined service history links_and_names_out_of_an_operation_s_files
 no_token_per_restart mint writes a_restart_after_the_mark
 """
 

@@ -1,0 +1,171 @@
+"""The controller's answer to a finite read of a run's history (PRD E.4, E.5): a proxy of one call of
+the run service to the worker that holds the run. The controller stores nothing of it.
+
+The read is admitted in one step: the token judged again in a catalogue snapshot that also says which
+node has the run and which of its assignments are accepted, and the call opened with nothing awaited
+between [``authority_at_commit``]. So a revocation before that answers `401` and no frame is sent.
+
+The answer's head is sent once the worker's has come, with the exact length it announces. The body is
+passed on as the client takes it, a frame's credit free only then. **The last byte, or for an empty
+body the whole response, waits for the worker's `end`**: on an `error`, a lost link or a wrong length
+the client's connection is dropped without a clean end.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable, Mapping
+from typing import Any
+
+from ralphd.dist import admin
+from ralphd.dist.controller import assignments, audit, authority, calling
+from ralphd.dist.controller.controller import Controller
+from ralphd.dist.controller.ledger import Ledger, View
+from ralphd.dist.protocol import codec
+
+# a history read's refusals whose status is not the one of the other writes and reads
+STATUS: Mapping[str, int] = {"not_assigned": 404}
+# a worker that could not read the file, or one that answered what no finite read is
+UNREADABLE = "history_unreadable"
+# the reasons a worker, or the call itself, may end a call with before its head
+ENDED: frozenset[str] = frozenset(
+    {"not_found", "not_recorded", "history_incomplete", "busy", calling.WORKER_SILENT, calling.LINK_LOST}
+)
+
+JSON = b"application/json"
+TEXT = b"text/plain; charset=utf-8"
+
+Send = Callable[[dict[str, Any]], Awaitable[None]]
+Receive = Callable[[], Awaitable[Mapping[str, Any]]]
+
+
+class Read:
+    """One admitted-to-be read, which the web server runs as its response: `operation` of the worker for
+    the run of `asked.target`, with `arguments` beside the run's."""
+
+    def __init__(
+        self,
+        controller: Controller,
+        ledger: Ledger,
+        asked: audit.Request,
+        operation: str,
+        arguments: Mapping[str, Any],
+    ) -> None:
+        self.controller = controller
+        self.ledger = ledger
+        self.asked = asked
+        self.operation = operation
+        self.arguments = arguments
+
+    async def __call__(self, scope: Mapping[str, Any], receive: Receive, send: Send) -> None:
+        try:
+            call = self._admit()
+        except admin.Refused as refused:
+            await self._refuse(send, refused.reason)
+            return
+        leaving = asyncio.ensure_future(_leaving(receive, call))
+        try:
+            await self._answer(call, send)
+        finally:
+            leaving.cancel()
+            call.leave()
+            self.controller.clients.leave()
+
+    def _admit(self) -> calling.Call:
+        """The call of this read, which holds a client's place and one of its link."""
+        run = str(self.asked.target)
+
+        def look(view: View) -> tuple[str, list[str]]:
+            authority.still_holds(view, self.asked.principal, now=self.controller.clock.time())
+            assignments.require_run(view, run)
+            accepted = view.rows(
+                "SELECT assignment_id, node FROM assignments WHERE run_id = ? AND delivery = 'accepted'"
+                " ORDER BY epoch",
+                (run,),
+            )
+            if not accepted:
+                raise admin.Refused("not_assigned")
+            node = accepted[-1][1]
+            return node, [assignment for assignment, held_by in accepted if held_by == node]
+
+        node, named = self.ledger.read(look)
+        link = self.controller.links.get(node)
+        if link is None or not link.eligible or link.service is None:
+            raise admin.Refused("node_unreachable")
+        self.controller.clients.enter()
+        try:
+            return link.service.open(self.operation, {**self.arguments, "run": run, "assignments": named})
+        except admin.Refused:
+            self.controller.clients.leave()
+            raise
+
+    async def _answer(self, call: calling.Call, send: Send) -> None:
+        """The response of `call`. Returning with it unfinished drops the client's connection."""
+        await _until(call, lambda: call.head is not None or call.outcome is not None)
+        if call.head is None:
+            reason = call.outcome if call.outcome in ENDED else UNREADABLE
+            if call.outcome != calling.LEFT:
+                await self._refuse(send, str(reason))
+            return
+        length = call.head["length"]
+        if length is None:  # no finite body is a follower's
+            await self._refuse(send, UNREADABLE)
+            return
+        content = TEXT if "name" in self.arguments else JSON
+        if not length:
+            await _until(call, lambda: call.outcome is not None)
+            if call.outcome != calling.END:  # a head that announces what never comes, so no end is clean
+                await send(_start(200, content, 1))
+                return
+            await send(_start(200, content, 0))
+            await send({"type": "http.response.body", "body": b""})
+            return
+        await send(_start(200, content, length))
+        sent, last = 0, b""
+        while True:
+            await _until(call, lambda: bool(call.data) or call.outcome is not None)
+            if not call.data:
+                break
+            body = call.data[0]
+            if sent + len(last) + len(body) > length:
+                return
+            if sent + len(body) == length:
+                body, last = body[:-1], body[-1:]
+            if body:
+                await send({"type": "http.response.body", "body": body, "more_body": True})
+                sent += len(body)
+            call.take()
+        if call.outcome == calling.END and sent + len(last) == length:
+            await send({"type": "http.response.body", "body": last})
+
+    async def _refuse(self, send: Send, reason: str) -> None:
+        self.controller.refusals.tally(self.ledger, self.asked, reason)
+        status = STATUS.get(reason, admin.STATUS[reason])
+        said = codec.canonical_dumps({**admin.refusal(reason), "status": status})
+        await send(_start(status, JSON, len(said)))
+        await send({"type": "http.response.body", "body": said})
+
+
+def _start(status: int, content: bytes, length: int) -> dict[str, Any]:
+    headers = [
+        (b"content-type", content),
+        (b"content-length", str(length).encode("ascii")),
+        (b"x-content-type-options", b"nosniff"),
+    ]
+    return {"type": "http.response.start", "status": status, "headers": headers}
+
+
+async def _until(call: calling.Call, there: Callable[[], bool]) -> None:
+    """Return once `there` holds of what `call` has for its client."""
+    while True:
+        call.changed.clear()
+        if there():
+            return
+        await call.changed.wait()
+
+
+async def _leaving(receive: Receive, call: calling.Call) -> None:
+    """Give the call up once the client is gone."""
+    while (await receive())["type"] != "http.disconnect":
+        pass
+    call.leave()

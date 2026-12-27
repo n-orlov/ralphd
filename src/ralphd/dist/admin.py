@@ -85,6 +85,12 @@ STATUS: dict[str, int] = {
     # the run service's limits (E.2), of the API alone
     "busy": 503,
     "worker_silent": 503,
+    # a history read's (E.4, E.5), of the API alone
+    "not_found": 404,
+    "not_recorded": 404,
+    "history_incomplete": 502,
+    "history_unreadable": 502,
+    "link_lost": 503,
 }
 
 REFUSAL_REASONS: tuple[str, ...] = tuple(STATUS)

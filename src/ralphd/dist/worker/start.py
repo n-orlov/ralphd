@@ -79,6 +79,7 @@ from ralphd.dist.protocol.durable import (
 )
 from ralphd.dist.store import schema2
 from ralphd.dist.worker import join as joining
+from ralphd.dist.worker import history
 from ralphd.dist.worker import keys  # loaded at the start: without the `dist` extra it exits first
 from ralphd.dist.worker import reading
 from ralphd.dist.worker.commands import Commands
@@ -453,8 +454,11 @@ async def serve_forever(worker: Worker, config: dict[str, Any], installation: In
         )
         return newest
 
-    # no operation is served yet; a hand-built configuration may leave the key out
-    readers = reading.Readers(reading.Pool(config.get("read_threads", reading.THREADS)), worker.clock)
+    # a hand-built configuration may leave the key out
+    readers = reading.Readers(
+        reading.Pool(config.get("read_threads", reading.THREADS)), worker.clock,
+        history.operations(config["run_root"], worker.store),
+    )
 
     try:
         await commands.reissue(marked)

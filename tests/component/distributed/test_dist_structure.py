@@ -906,6 +906,17 @@ CALLS: dict[str, str] = {
     "worker.reading._Reading._send": "_Reading._step*2",
     "worker.reading._Reading._step": "Pool.drop !disk_read_is_bounded",
     "worker.reading.Pool.drop": "!hung_read_keeps_its_thread",
+    # -- the history reads (E.4) --
+    "controller.history.Read.__call__": "Read._admit Read._answer controller.calling.Call.leave _leaving",
+    "controller.history._leaving": "controller.calling.Call.leave",
+    "controller.history.Read._admit":
+        "&Read._admit.look controller.ledger.Ledger.read controller.calling.LinkCalls.open",
+    "controller.history.Read._admit.look": "controller.authority.still_holds",
+    "worker.history.File.head": "Run.open",
+    "worker.history.File.check": "Run.open",
+    "worker.history.Listing.head": "Run.open",
+    "worker.history.Run.open": "worker.confine.open_confined",
+    "worker.confine.open_confined": "_walk !path_confined",
     # -- the one writer of each side (E.3) --
     "controller.links._deliver": "protocol.writer.Writer.run",
     "worker.link.SocketLink._start_writer": "SocketLink._write",
@@ -1035,8 +1046,12 @@ ENTRIES: dict[str, str] = {
     "controller.delivery._interval":
         "end_link_on_dead_frame",
     # the run service's calls, which no route makes yet: a call, its client leaving, and a controller's frame
-    "controller.calling.LinkCalls.open": "abandoned_call_is_disposed cancel_is_bounded unsent_open_is_bounded",
-    "controller.calling.Call.leave": "abandoned_call_is_disposed",
+    # a history read of the API, and the operations of a worker that answer it
+    "controller.history.Read.__call__":
+        "abandoned_call_is_disposed authority_at_commit cancel_is_bounded unsent_open_is_bounded",
+    "worker.history.File.head": "path_confined",
+    "worker.history.File.check": "path_confined",
+    "worker.history.Listing.head": "path_confined",
     "worker.serving.ServedCall.take": "call_ends_once",
     # what each side's writer takes the run service's frames from
     "controller.calling.LinkCalls.urgent": "endings_do_not_queue",

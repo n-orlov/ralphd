@@ -175,8 +175,8 @@ The admin socket offers `register`, `submit`, `resume`, `abort`, `runs`, `jobs`,
 The kinds a client may send are `note`, `release`, `steer`, `budget`, `answer`, `rule` and `amend`; `abort` is
 an action of its own and no kind. The API
 offers `healthz`, `meta`, `whoami`, `runs`, `jobs`, `assignments`, `events`, `commands`, `nodes`,
-`catalogue`, `audit`, `token_list`, `token_create`, `token_revoke`, `submit`, `resume`, `abort`, each
-command kind a client may send, `enrolment_token` and `node_revoke`. The other actions of the table have
+`catalogue`, `history`, `audit`, `token_list`, `token_create`, `token_revoke`, `submit`, `resume`, `abort`,
+each command kind a client may send, `enrolment_token` and `node_revoke`. The other actions of the table have
 no interface yet. A verb, kind or route that names no action stops the controller at its
 start (`unlisted_route_refused`).
 
@@ -224,6 +224,10 @@ exist is an empty page, and reads answer under the stop and a hold. `backup` com
 | `GET /api/v1/whoami` | `viewer` | the principal's `id`, `name` and `role`: a token's, or `local` under `auth` `none` |
 | `GET /api/v1/runs` | `viewer` | a [page](#pages) of the runs: each one's `run_id`, `owner_job`, `node`, `installation`, `created_generation` and `legacy`. `node` narrows it to the runs of one node |
 | `GET /api/v1/runs/{id}` | `viewer` | [one run](#catalogue-reads), as `runs` lists it |
+| `GET /api/v1/runs/{id}/status` | `viewer` | the run's [`status.json`](#history-reads) |
+| `GET /api/v1/runs/{id}/tasks` | `viewer` | the run's [`tasks.json`](#history-reads) |
+| `GET /api/v1/runs/{id}/documents` | `viewer` | the [state documents](#history-reads) the run has: `items`, each a `name` and `size` |
+| `GET /api/v1/runs/{id}/documents/{name}` | `viewer` | [one of them](#history-reads), as text |
 | `GET /api/v1/jobs` | `viewer` | a page of the jobs; `run` narrows it to one run's |
 | `GET /api/v1/assignments` | `viewer` | a page of the assignments; `run` narrows it to one run's |
 | `GET /api/v1/events` | `viewer` | a page of one run's events; `run` names it (else `run_required`) |
@@ -267,6 +271,24 @@ under the same id waits the same way and collects the answer. An answer that cam
 known, and no success. The principal a command records is that of the request's credential: a member of the
 body that claims one is refused `bad_request` like any unknown member, and one inside `arguments` is only
 part of the arguments.
+
+### History reads
+
+`status`, `tasks` and `documents` are read from the run directory of the worker that has the run, as
+[the history reads](distributed.md#the-history-reads) say; their action is `history`. `status` and `tasks`
+are the file's bytes as `application/json`, a document's `text/plain; charset=utf-8`, each with
+`X-Content-Type-Options: nosniff`. They answer for a run that is live or settled, and under the stop and a
+hold while the node's link lasts.
+
+The token is judged again in the step that admits the call, so a token revoked before it is `401` and the
+worker is sent nothing. A run that neither a job nor a run row names is `404` `run_not_found`, one with no
+accepted assignment `404` `not_assigned`, and one whose node has no welcomed link `503` `node_unreachable`.
+[The run service's limits](distributed.md#the-run-services-credit) hold: past them `503` `busy`.
+
+The answer has the exact length of the body. **A cut body is never passed off as whole**: its last byte, or
+for an empty one the whole answer, waits for the worker's last check. When that fails, the file having
+been replaced or shortened, the link is lost or the length is wrong, the connection is closed short of the
+announced length.
 
 ### Catalogue reads
 
@@ -333,10 +355,17 @@ with the reasons of its verb; the table lists those the API's routes add or shar
 | 404 | `run_not_found` | a single run's read, or a write on one run, of an id that nothing names |
 | 404 | `node_not_found` | a revocation of a name that has no node and no open enrolment token |
 | 404 | `token_not_found` | a revocation of an id no token has |
+| 404 | `not_assigned` | [a history read](#history-reads) of a run with no accepted assignment |
+| 404 | `not_found` | a history read of what the run directory has not, or of a file that is none of the operation's own |
+| 404 | `not_recorded` | a history read of what a run that records no history does not hold |
 | 409 | `command_id_reused` | the request id is bound to another request or to another principal's |
 | 409 | `token_name_taken` | a creation under the name of an unrevoked token |
 | 413 | `body_too_large` | a body over `max_body_bytes`; the connection is closed after it |
 | 415 | `content_type_not_json` | a write whose content type is not `application/json` |
+| 502 | `history_incomplete` | the node's worker lacks the record of an accepted assignment |
+| 502 | `history_unreadable` | the node's worker could not read the file |
+| 503 | `node_unreachable` | a history read of a run whose node has no welcomed link |
+| 503 | `link_lost` | the link was lost before the answer's head |
 | 503 | `busy` | [the run service's limits](distributed.md#the-run-services-credit): every call of the node's link is taken, or the controller has its limit of clients |
 | 503 | `worker_silent` | the node's worker did not take up a call of the run service within [the call limit](distributed.md#the-run-services-calls) |
 

@@ -468,19 +468,22 @@ under it, and nothing that the stop bars becomes possible through them.
 | 400 | `bad_request`, `unknown_verb`, `request_id_required`, `unknown_command_kind`, `bad_credential_shape`, `bad_run`, `bad_cursor`, `bad_limit`, `run_required`, `backup_target`, `node_key_missing` |
 | 401 | `credential_required`, `invalid`, `expired`, `revoked`, `wrong_controller` |
 | 403 | `not_allowed`, `browser_request_refused` |
-| 404 | `run_not_found`, `token_not_found`, `node_not_found` |
+| 404 | `run_not_found`, `token_not_found`, `node_not_found`, `not_found`, `not_recorded` |
 | 409 | `node_registered`, `identity_registered`, `key_not_acceptable`, `run_owned`, `held`, `command_id_reused`, `not_assigned`, `abort_not_accepted`, `already_finished`, `not_settled`, `succeeded`, `token_name_taken` |
 | 413 | `body_too_large` |
 | 415 | `content_type_not_json` |
 | 500 | `backup_failed` |
-| 503 | `stopped`, `node_absent`, `node_unreachable`, `abort_unavailable_offline`, `busy`, `worker_silent` |
+| 502 | `history_incomplete`, `history_unreadable` |
+| 503 | `stopped`, `node_absent`, `node_unreachable`, `abort_unavailable_offline`, `busy`, `worker_silent`, `link_lost` |
 
 `token_not_found` and `token_name_taken` are refusals of the writes of [API
 tokens](controller-api.md#api-tokens), and `node_not_found` of a [revocation](#revocation), which no verb
 of this socket makes. `browser_request_refused`, `body_too_large` and `content_type_not_json` are refusals
 of [the API's judgement](controller-api.md#refusals), which no line of this socket meets. `busy` is the
 refusal of [the run service's limits](#the-run-services-credit), and `worker_silent` of
-[a call no worker took up](#the-run-services-calls).
+[a call no worker took up](#the-run-services-calls). `not_found`, `not_recorded`, `history_incomplete`,
+`history_unreadable` and `link_lost` are refusals of [the history reads](controller-api.md#history-reads), which
+answer `not_assigned` `404`.
 
 ### Counted refusals
 
@@ -2227,6 +2230,36 @@ body: that frame is handed over only once the check is done, with `end` or `erro
 disk work is left when the controller waits for the ending. A file that ends before the length its head
 announced ends the call with `changed`, and one that cannot be read with `unreadable`.
 
+### The history reads
+
+The worker answers three operations from a run's directory (`ralphd.dist.worker.history`), and the API's
+[history routes](controller-api.md#history-reads) pass one call's answer on. The controller stores nothing
+of it.
+
+| Operation | Its own files under the run directory | Body |
+|---|---|---|
+| `status` | `status.json` | the file |
+| `tasks` | `tasks.json` | the file |
+| `documents` | `notes.md`, `review-findings.md`, `composite-prd.md`, `debt.md` | without a `name`, `{"items": [{"name", "size"}]}` of those that are there; with one, that file |
+
+`open`'s arguments are `run`, `assignments`, the ids of the run's accepted assignments on the node, and a
+document's `name`. A worker that lacks the record of one of those assignments answers
+`history_incomplete`. A file that is not there is `not_found`, and `not_recorded` when none of the
+assignments' engines records history ([the upgrade from a1](#the-upgrade-from-a1)); the listing of such a
+run with no document is `not_recorded` too.
+
+**A file is served only when the place it is reached at is one of its operation's own**
+([`path_confined`]). A name with an empty, `.` or `..` component, or an absolute one, is none. The worker
+walks the path one component at a time, holding each directory open, and follows no link by the system's
+resolution: it reads a link and walks its target instead, an absolute one only when it names a place in the
+same run directory, at most eight in a row. What the walk ends at is served when it is a regular file among
+the operation's own; a link that leads elsewhere, a1's and the engine's files (`identity.json`, the lock,
+`events/`, `inbox/`, `replies/`, the fake engine's oracle and barrier files), a credential file, a FIFO, a
+directory and a device are `not_found`. **The check and the open are one step**: what is opened is the entry
+that was judged, in the directory that was judged, so a run that swaps a link meanwhile gets the file
+judged or `not_found`. The worker's last check of the file finds the same one at the same place, no shorter
+than its head announced, else the call ends with `changed`.
+
 ### The shared connection
 
 Each side has **one writer** (`ralphd.dist.protocol.writer`). It hands frames to the socket one at a time,
@@ -2583,7 +2616,7 @@ A guard whose kill is none of those has a category named for what breaks:
 | key: a worker took as current a key that no controller had accepted | [`promote_only_proven`] |
 | drain: a node could not get back in, so what waits for it never ends | [`dead_candidate_replaced`] |
 | (J7) stop and holds | [`judged_in_one_step`], [`mismatch_reaches_the_stop`], [`oversize_evidence_kept`] |
-| service: a rule of the run service did not hold: a frame of it reached the ledger or waited behind the worker's handler, a call's deadline, disposal or single ending did not apply, a link's credit account did not balance, bound its sender or keep a frame for every call, the writer's order on the shared connection did not hold, or the worker's disk had no bound | [`service_changes_nothing`], [`service_passes_the_backlog`], [`credit_conserved`], [`credit_bounds_sender`], [`credit_reserved_per_call`], [`credit_freed_when_consumed`], [`unsent_open_is_bounded`], [`cancel_is_bounded`], [`call_limit_covers_heartbeat`], [`abandoned_call_is_disposed`], [`call_ends_once`], [`control_before_bulk`], [`bulk_not_starved`], [`endings_do_not_queue`], [`hung_read_keeps_its_thread`], [`disk_read_is_bounded`] |
+| service: a rule of the run service did not hold: a frame of it reached the ledger or waited behind the worker's handler, a call's deadline, disposal or single ending did not apply, a link's credit account did not balance, bound its sender or keep a frame for every call, the writer's order on the shared connection did not hold, the worker's disk had no bound, or a history read served a file that is not one of its operation's own | [`service_changes_nothing`], [`service_passes_the_backlog`], [`credit_conserved`], [`credit_bounds_sender`], [`credit_reserved_per_call`], [`credit_freed_when_consumed`], [`unsent_open_is_bounded`], [`cancel_is_bounded`], [`call_limit_covers_heartbeat`], [`abandoned_call_is_disposed`], [`call_ends_once`], [`control_before_bulk`], [`bulk_not_starved`], [`endings_do_not_queue`], [`hung_read_keeps_its_thread`], [`disk_read_is_bounded`], [`path_confined`] |
 
 A structural test reads the package's source and holds two things of it: each required entry point
 (a worker's connection, an admin request, the launcher's and the worker's own work) comes to its
