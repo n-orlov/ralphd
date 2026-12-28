@@ -37,13 +37,31 @@ class Session:
 
     def open(self, path: str, headers: Mapping[str, str] | None = None) -> HTTPResponse:
         """A read of `path` as far as its answer's head (``Connection.open``)."""
-        known = self.target.context is not None
-        if known:
+        return self.send("GET", path, headers, same=self.reach())
+
+    def reach(self) -> bool:
+        """Connect, and have a context's controller say its id: nothing of a request is sent yet. The
+        answer is whether the request has to go on this connection or not at all."""
+        if self.target.context is not None:
             self._same_controller()
+            return True
+        self.connection.reach()
+        return False
+
+    def send(
+        self,
+        method: str,
+        path: str,
+        headers: Mapping[str, str] | None = None,
+        body: bytes | None = None,
+        *,
+        same: bool,
+    ) -> HTTPResponse:
+        """One request with the credential, after `reach`, whose answer `same` is."""
         sent = dict(headers or {})
         if self.target.token is not None:
             sent["Authorization"] = f"Bearer {self.target.token}"
-        return self.connection.open("GET", path, headers=sent, same=known)
+        return self.connection.open(method, path, headers=sent, body=body, same=same)
 
     def refused(self, answer: HTTPResponse) -> Failed:
         """The refusal that `answer`, which is no success, says in its body."""

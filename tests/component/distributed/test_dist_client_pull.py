@@ -130,6 +130,7 @@ class Scripted:
     def __init__(self, script: Callable[[str, dict[str, str]], tuple[bytes, bool]]) -> None:
         self.script = script
         self.asked: list[tuple[str, dict[str, str]]] = []
+        self.sent: list[tuple[str, bytes]] = []  # each request's method and body
         outer = self
 
         class Handler(socketserver.StreamRequestHandler):
@@ -141,7 +142,8 @@ class Scripted:
                     while (line := self.rfile.readline().decode("latin-1").strip()):
                         name, _, value = line.partition(":")
                         headers[name.lower()] = value.strip()
-                    path = first.decode("latin-1").split()[1]
+                    method, path, _ = first.decode("latin-1").split()
+                    outer.sent.append((method, self.rfile.read(int(headers.get("content-length", 0)))))
                     outer.asked.append((path, headers))
                     answer, stays = outer.script(path, headers)
                     with contextlib.suppress(ConnectionError):

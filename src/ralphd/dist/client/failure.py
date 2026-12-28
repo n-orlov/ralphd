@@ -20,6 +20,11 @@ class Failed(Exception):
         self.code = code
 
 
+class Lost(Failed):
+    """A controller that was not reached, or a connection that gave no whole answer: asked again, it may
+    give one."""
+
+
 class Refusal(Failed):
     """A request that the controller refused, with what it said."""
 

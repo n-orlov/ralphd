@@ -45,6 +45,7 @@ class Following:
         self.as_json = as_json
         self.connected = connected  # the controller has answered: from then on it is waited for
         self.cut = False
+        self.ending: dict[str, Any] | None = None  # what the stream's `end` said
 
     def run(self, sleep: Callable[[float], None] = time.sleep) -> int:
         delay = FIRST_DELAY
@@ -74,6 +75,7 @@ class Following:
         name = ident = None
         data = b""
         while True:
+            self.session.connection.arm()
             try:
                 line = answer.readline(MAX_LINE)
                 if not line.endswith(b"\n"):
@@ -112,6 +114,7 @@ class Following:
                 else:
                     print(f"ralphd client: {SOURCES.get(state, one_line(state))}", file=sys.stderr, flush=True)
             elif kind == "end":
+                self.ending = said
                 if self.as_json:
                     self.out.document({"event": kind, **said})
                 return DONE

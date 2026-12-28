@@ -57,6 +57,25 @@ def runs(session: Session, out: Out, node: str | None, as_json: bool) -> None:
     _listed(out, _all(session, "/api/v1/runs", query), as_json, _run_line)
 
 
+def wait(session: Session, out: Out, run_id: str, as_json: bool) -> int:
+    """The verdict of the run's latest epoch, once it has one, and the exit code it is. The event stream
+    says it from the catalogue alone, so an offline worker does not keep it back, and it is asked for
+    again after a restart of the controller."""
+    stream = follow.Following(session, out, f"{_of(run_id)}/events/stream?tail=0", None)
+    stream.run(sleep=session.connection.sleep)
+    try:
+        row = session.get(_of(run_id))  # as the run is now
+    except Failed:  # the verdict is had all the same
+        row = {"run_id": run_id}
+    ended = stream.ending or {}
+    verdict = ended.get("verdict")
+    if as_json:
+        out.document({"run": row, "epoch": ended.get("epoch"), "verdict": verdict})
+    else:
+        out.line(f"{_run_line(out, row)}  verdict={out.field(verdict)}")
+    return DONE if verdict == "succeeded" else REFUSED
+
+
 def status(session: Session, out: Out, run_id: str, as_json: bool) -> None:
     """The run's row, which says whether it is stale, and its ``status.json``."""
     row = session.get(_of(run_id))

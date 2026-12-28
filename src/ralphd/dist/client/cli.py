@@ -11,11 +11,14 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict
 from typing import Any, NoReturn
 
-from ralphd.dist.client import connection, contexts, selection, session, views
+from ralphd.dist.client import actions, connection, contexts, selection, session, views
 from ralphd.dist.client.failure import DONE, INTERRUPTED, REFUSED, USAGE, Failed, Refusal
 from ralphd.dist.client.output import Out, one_line
 
 PROG = "python -m ralphd.dist.client"
+WRITES = frozenset(
+    {"start", "resume", "abort", "steer", "budget", "answer", "rule", "amend", "node", "token"}
+)
 # where argparse's messages repeat what was given: all of it up to the choices there are
 _QUOTED = re.compile(r"(unrecognized arguments|invalid choice|ignored explicit argument)\b.*?(?=$| \(choose from)", re.DOTALL)
 
@@ -60,6 +63,7 @@ def parser() -> argparse.ArgumentParser:
 
     verbs.add_parser("whoami", help="who the credential is").add_argument("--json", action="store_true")
     _reads(verbs)
+    _writes(verbs)
     return top
 
 
@@ -70,6 +74,21 @@ def _count(least: int) -> Callable[[str], int]:
         return int(text)
 
     return read
+
+
+def _seconds(text: str) -> float:
+    try:
+        found = float(text)
+    except ValueError:
+        found = 0.0
+    if not 0 < found < 10**9:
+        raise argparse.ArgumentTypeError("not a number of seconds")
+    return found
+
+
+def _refused(made: argparse.ArgumentParser, *options: str) -> None:
+    for option in options:
+        made.add_argument(option, nargs="*", action=_NeedsEngine)
 
 
 def _reads(verbs: Any) -> None:
@@ -91,7 +110,9 @@ def _reads(verbs: Any) -> None:
         runs.add_argument(option, nargs="?", action=_NeedsEngine)
     runs.add_argument("--reverse", nargs=0, action=_NeedsEngine)
 
-    verb("status", "one run's status")
+    status = verb("status", "one run's status")
+    status.add_argument("--wait", action="store_true", help="until the run has its verdict")
+    status.add_argument("--timeout", type=_seconds)
     tasks = verb("tasks", "one run's tasks")
     tasks.add_argument("--approach", nargs="?", action=_NeedsEngine)
     tasks.add_argument("--all", nargs=0, action=_NeedsEngine)
@@ -118,10 +139,105 @@ def _reads(verbs: Any) -> None:
     audit.add_argument("--newest", action="store_true", help="newest first")
 
 
+def _writes(verbs: Any) -> None:
+    """The writes (PRD D.2). Each takes ``--request-id`` and ``--timeout``."""
+    written = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    written.add_argument("--json", action="store_true")
+    written.add_argument("--raw", action="store_true", help="do not escape control characters on a terminal")
+    written.add_argument("--request-id", help="of a write whose outcome is unknown, to ask it again")
+    written.add_argument("--timeout", type=_seconds, help="seconds within which it is asked again")
+
+    def verb(name: str, says: str, *, of_run: bool = True, under: Any = verbs) -> argparse.ArgumentParser:
+        made = under.add_parser(name, help=says, parents=[written])
+        if of_run:
+            made.add_argument("run_id")
+        return made
+
+    start = verb("start", "submit a run", of_run=False)
+    start.add_argument("--run-id")
+    start.add_argument("--node")
+    start.add_argument("--payload", metavar="FILE", help="the job's payload, a JSON object; - is standard input")
+    _refused(
+        start, "--prd", "--template", "--workspace", "--iterations", "--max-approaches", "--vigilant",
+        "--reflect", "--peer-plan-review", "--peer-verdict-gate", "--mid-plan-review",
+        "--confirm-last-cure-pass", "--pre-review-gate", "--no-operator-input-needed-pause", "--no-route-tasks",
+        "--no-prd-brief", "--model", "--model-for", "--spend-cap", "--spend-cap-approach", "--harness-for",
+        "--model-for-tier", "--fast-model", "--model-strategy", "--thinking", "--price-strategy",
+        "--notifier-url", "--review-clone-protocol", "--llm", "--billing-payer", "--billing-basis", "--llm-env",
+        "--llm-header", "--forward-env", "--env", "--skills", "--creds", "--allow-docker", "--docker-reap",
+        "--image", "--base-image", "--dockerfile", "--on-complete", "--on-complete-cmd", "--iteration-timeout",
+        "--input-timeout", "--dead-end", "--infra-outage-budget", "--auto-resume", "--no-auto-resume", "--port",
+        "--api-bind", "--network", "--api-token", "--on-event", "--no-detach",
+    )
+    resume = verb("resume", "the next epoch of a run that failed or was aborted")
+    resume.add_argument("--payload", metavar="FILE")
+    _refused(
+        resume, "--iterations", "--approaches", "--iteration-timeout", "--rate-limit-wait", "--dead-end",
+        "--workspace", "--no-workspace", "--image", "--default-image", "--llm-header", "--port", "--api-bind",
+        "--network", "--allow-docker", "--no-allow-docker", "--docker-reap", "--no-detach",
+    )
+    _refused(verb("abort", "end a run"), "--reason")
+
+    steer = verb("steer", "send a run's engine guidance")
+    steer.add_argument("message", nargs="?")
+    steer.add_argument("--file")
+    steer.add_argument("--name")
+    _refused(steer, "--now", "--list")
+    budget = verb("budget", "change a run's budget")
+    budget.add_argument("iterations", metavar="+N|N", nargs="?")
+    for option in ("--approaches", "--iteration-timeout", "--cure-passes", "--rate-limit-wait", "--input-timeout"):
+        budget.add_argument(option)
+    for option in ("--spend", "--spend-approach"):
+        budget.add_argument(option, action="append")
+    answer = verb("answer", "answer the question a run is parked on")
+    for option in ("--waive", "--accept"):
+        answer.add_argument(option, nargs="+", action="append", metavar="FID")
+    answer.add_argument("--cure-rounds", type=_count(0))
+    for option in ("--approaches", "--note-file", "--name"):
+        answer.add_argument(option)
+    _refused(answer, "--secret-handled")
+    rule = verb("rule", "record a ruling in answer to a rejection")
+    rule.add_argument("--file", required=True)
+    rule.add_argument("--name")
+    amend = verb("amend", "record a ruling that review must honour")
+    amend.add_argument("task_id", nargs="?")
+    amend.add_argument("text", nargs="?")
+    amend.add_argument("--file")
+    amend.add_argument("--status")
+    for option in ("--waive", "--wave", "--reopen"):
+        amend.add_argument(option, action="store_true")
+    _refused(amend, "--list", "--force", "--approach", "--repoint", "--to")
+
+    node = verbs.add_parser("node", help="a node's enrolment and revocation")
+    of_node = node.add_subparsers(dest="does", required=True)
+    enrol = verb("token", "a token to enrol a node with", of_run=False, under=of_node)
+    enrol.add_argument("name")
+    enrol.add_argument("--expires-hours", type=_count(1))
+    verb("revoke", "revoke a node's key", of_run=False, under=of_node).add_argument("name")
+
+    token = verbs.add_parser("token", help="the API's tokens")
+    of_token = token.add_subparsers(dest="does", required=True)
+    create = verb("create", "make a token", of_run=False, under=of_token)
+    create.add_argument("name")
+    create.add_argument("--role", required=True)
+    create.add_argument("--action", action="append", help="one the token is narrowed to")
+    create.add_argument("--expires-days", type=_count(1))
+    verb("ls", "the tokens", of_run=False, under=of_token)
+    verb("revoke", "revoke a token", of_run=False, under=of_token).add_argument("id")
+
+    remove = verbs.add_parser("rm", help="not offered")
+    remove.add_argument("run_id", nargs="?")
+    for option in ("--yes", "--force"):
+        remove.add_argument(option, action="store_true")
+
+
 def main(argv: Sequence[str], env: Mapping[str, str] | None = None) -> int:
     env = os.environ if env is None else env
     try:
-        args = parser().parse_args(list(argv))
+        asked = parser()
+        args = asked.parse_args(list(argv))
+        if args.verb == "rm":
+            asked.error("`rm` is not offered until v1.0-c: nothing deletes a run")
     except SystemExit as ended:  # argparse has said why, or printed its help
         return ended.code if isinstance(ended.code, int) else USAGE
     try:
@@ -129,6 +245,8 @@ def main(argv: Sequence[str], env: Mapping[str, str] | None = None) -> int:
             _context(env, args)
         elif args.verb == "whoami":
             _whoami(env, args)
+        elif args.verb in WRITES:
+            return _write(env, args)
         else:
             return _read(env, args)
     except Refusal as refused:
@@ -167,6 +285,14 @@ def _whoami(env: Mapping[str, str], args: argparse.Namespace) -> None:
         print(f"{who.get('name')} ({who.get('role')}), {who.get('id')}")
 
 
+def _write(env: Mapping[str, str], args: argparse.Namespace) -> int:
+    asking = _session(env, args)
+    try:
+        return actions.perform(asking, Out(raw=args.raw), args)
+    finally:
+        asking.close()
+
+
 def _read(env: Mapping[str, str], args: argparse.Namespace) -> int:
     asking = _session(env, args)
     out = Out(raw=args.raw)
@@ -174,6 +300,10 @@ def _read(env: Mapping[str, str], args: argparse.Namespace) -> int:
         if args.verb == "runs":
             views.runs(asking, out, args.node, args.json)
         elif args.verb == "status":
+            if args.timeout is not None:
+                asking.connection.within(args.timeout)
+            if args.wait:
+                return views.wait(asking, out, args.run_id, args.json)
             views.status(asking, out, args.run_id, args.json)
         elif args.verb == "tasks":
             views.tasks(asking, out, args.run_id, args.json)

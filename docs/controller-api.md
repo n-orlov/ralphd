@@ -617,6 +617,7 @@ controller's API. It uses the standard library alone and needs no extra. Its ver
 | `whoami [--json]` | the id, name and role of the credential |
 | `runs [--node <name>]` | the runs, one line each |
 | `status <run>` | the run's row and its `status.json` |
+| `status <run> --wait` | [waits for the run's verdict](#waiting-for-a-run) |
 | `tasks <run>` | the tasks of its `tasks.json` |
 | `logs <run> [--iteration N] [--tail N] [-f, --follow]` | [the logs](#logs), their bytes |
 | `iteration <run> N [--no-log]` | one iteration's record, then its log |
@@ -628,6 +629,19 @@ controller's API. It uses the standard library alone and needs no extra. Its ver
 | `events <run>` | the run's committed events |
 | `nodes` | the nodes, each `online` or `offline`, and what keeps one from work |
 | `audit [--principal <id>] [--action <action>] [--target <target>] [--newest]` | the audit log |
+| `start [--run-id <run>] [--node <name>] [--payload <file>]` | submits a run; the payload is a JSON object, `{}` when none is given |
+| `resume <run> [--payload <file>]` | the next epoch of a run that failed or was aborted |
+| `abort <run>` | ends a run |
+| `steer <run> <message> \| --file <file> [--name <name>]` | the command `steer` |
+| `budget <run> [+N\|N] [--approaches] [--iteration-timeout] [--cure-passes] [--rate-limit-wait] [--input-timeout] [--spend]... [--spend-approach]...` | the command `budget` |
+| `answer <run> [--waive <id>...] [--accept <id>...] [--cure-rounds K] [--approaches +N] [--note-file <file>] [--name <name>]` | the command `answer` |
+| `rule <run> --file <file> [--name <name>]` | the command `rule` |
+| `amend <run> [task] [text] [--file <file>] [--waive] [--status <status>] [--wave] [--reopen]` | the command `amend` |
+| `node token <name> [--expires-hours N]` | [an enrolment token](#enrolment-tokens) |
+| `node revoke <name>` | [revokes a node](#node-revocation) |
+| `token create <name> --role <role> [--action <action>]... [--expires-days N]` | [an API token](#api-tokens) |
+| `token ls [--json]` | the tokens |
+| `token revoke <id>` | revokes a token |
 
 A controller's URL is `http://host[:port]` or `https://host[:port]`, with no user, path, query or fragment.
 
@@ -665,7 +679,38 @@ character in what is printed is written as `\x1b` and the like (`\u009b` in JSON
 log or a document excepted, unless `--raw` is given. Elsewhere the bytes are written as they came.
 
 An option of `ralphctl` whose meaning needs the real engine is refused by its name: `runs --state`,
-`--sort` and `--reverse`, and `tasks --approach` and `--all`.
+`--sort` and `--reverse`; `tasks --approach` and `--all`; `steer --now` and `--list`; `abort --reason`;
+`answer --secret-handled`; `amend --list`, `--force`, `--approach`, `--repoint` and `--to`; and the options of
+`start` and `resume` that shape a job container or its engine, such as `--prd`, `--template` or
+`--iterations`. `rm` is refused by name until v1.0-c: nothing deletes a run.
+
+### Writes of the client
+
+A command's arguments are what its verb's options hold, each under the option's name with `_` for `-`: the
+message of `steer` and the text of `--file` of `rule` as `message`, the text of `--note-file` as `note`, the
+task of `amend` as `task_id`, and `+N` of `budget` as `iterations`. What the arguments mean is the engine's.
+`-` as a file is standard input. A write prints each member of the answer on a line, or with `--json` the
+answer as one document. A `start` without `--run-id` names the run after its request id.
+
+**Each write has a request id**, a new one, or the one of `--request-id`. The client asks again by itself
+only when a connection was lost or the answer is `pending`, always under that id, and within `--timeout`
+seconds (120 when none is given), so however often the write is sent it has one effect. Here `--timeout` is
+the client's on every verb, `start`, `resume` and `budget` too, not a job's wall clock. When something of a
+write has been sent and no answer of the controller says what became of it, the client prints the id: run the
+same command again with `--request-id <id>`. A secret, an API or enrolment token, is in the first answer to
+an id only; when that answer was lost, revoke what was made and make another.
+
+A command that is answered ends with 0 for `ok`, `stopped` and `cancelled`, with 5 for `indeterminate`, and
+with 1 for any other answer.
+
+### Waiting for a run
+
+`status <run> --wait` follows [the event stream](#the-event-stream) until the run's latest epoch has its
+verdict, then prints the run and the verdict, `{"run", "epoch", "verdict"}` with `--json`. The verdict is the
+catalogue's, so it comes for a run whose node is offline once the controller has it, and the client asks
+again after a restart of the controller or a cut connection, for as long as `--timeout` allows, without end
+when none is given. It ends with 0 for `succeeded` and 1 for `failed` or `aborted`. It takes the actions
+`runs` and `events`.
 
 ### Contexts
 
@@ -703,11 +748,13 @@ is followed. No proxy is used: those the environment names are ignored.
 
 | Code | |
 |---|---|
-| 0 | done |
-| 1 | refused, by the controller or by the client (a plaintext URL off loopback, a changed controller id) |
-| 2 | usage: an argument, a context, a token file or a CA file that does not do |
+| 0 | done; with `--wait`, the run succeeded |
+| 1 | refused, by the controller or by the client (a plaintext URL off loopback, a changed controller id); a run that failed or was aborted; a command that was not carried out |
+| 2 | usage: an argument, a context, a token file or a CA file that does not do; `rm` and an option that needs the real engine |
 | 3 | not authenticated or not allowed (`401`, `403`) |
-| 4 | no controller answered: unreachable, a certificate that does not verify, a redirect, a connection closed after the controller id; a history that is unavailable or incomplete; a download that was not given whole |
+| 4 | no controller answered: unreachable, a certificate that does not verify, a redirect, a connection closed after the controller id; a history that is unavailable or incomplete; a download that was not given whole. Nothing of a write was sent, or a redirect or a closed connection says it was not taken |
+| 5 | the outcome of a write is not known: an answer that is none of a controller, a retry refused `401` or `403`, or a command answered `indeterminate` |
+| 124 | `--timeout` passed |
 | 130 | interrupted by the user |
 
 ## The command line

@@ -5,17 +5,22 @@ that only where the address connected to is loopback [``no_plaintext_off_loopbac
 connection and every one after it. Over ``https://`` the certificate and the hostname are always verified,
 against the system store or the CA file alone. No redirect is followed and no proxy is used, whatever the
 environment sets.
+
+A command may have a deadline (``--timeout``): no connection, wait or read goes on past it.
 """
 
 from __future__ import annotations
 
+import contextlib
+import socket
 import ssl
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from http.client import HTTPConnection, HTTPException, HTTPResponse, HTTPSConnection, IncompleteRead
 from urllib.parse import urlsplit
 
-from ralphd.dist.client.failure import REFUSED, UNREACHABLE, USAGE, Failed
+from ralphd.dist.client.failure import REFUSED, TIMEOUT, UNREACHABLE, USAGE, Failed, Lost
 from ralphd.dist.protocol import loopback, seam
 
 # how long a connection, and each read of an answer, may take
@@ -69,6 +74,8 @@ class Connection:
         self.timeout = timeout
         self._context: ssl.SSLContext | None = None
         self._open: HTTPConnection | None = None
+        self._socket: socket.socket | None = None  # of the last request, which its answer is read from
+        self._deadline: float | None = None
         if to.scheme != "https":
             if ca_file is not None:
                 raise Failed(USAGE, f"a CA file for {to}, which uses no TLS")
@@ -78,23 +85,58 @@ class Connection:
         except OSError as error:  # `ssl.SSLError` is one
             raise Failed(USAGE, f"the CA file {ca_file} cannot be loaded: {error}") from None
 
+    def within(self, seconds: float) -> None:
+        """Everything from now on ends within `seconds`."""
+        self._deadline = time.monotonic() + seconds
+
+    def passed(self) -> bool:
+        """Whether the deadline, if there is one, is over; a socket's timeout may end a hair before it."""
+        return self._deadline is not None and time.monotonic() >= self._deadline - 0.05
+
+    def left(self) -> float:
+        """The seconds one step may take now; once the deadline is over there are none."""
+        if self.passed():
+            raise Failed(TIMEOUT, "--timeout passed")
+        return self.timeout if self._deadline is None else min(self.timeout, self._deadline - time.monotonic())
+
+    def arm(self) -> None:
+        """Let the next read of the last answer take no longer than `left`."""
+        left = self.left()
+        if self._socket is not None:
+            with contextlib.suppress(OSError):
+                self._socket.settimeout(left)
+
+    def sleep(self, seconds: float) -> None:
+        time.sleep(min(seconds, self.left()))
+        self.left()
+
+    def reach(self) -> None:
+        """Make the connection now, if there is none: no request is sent."""
+        if self._open is None or self._open.sock is None:
+            self._open = self.connect()
+
     def connect(self) -> HTTPConnection:
         """A new connection, on which nothing has been sent yet."""
         host, port = self.to.host, self.to.port
         loopback_only = self._context is None and seam.enabled("no_plaintext_off_loopback")
         if loopback_only and not (host == loopback.NAME or loopback.is_loopback_literal(host)):
             raise Failed(REFUSED, f"plaintext_off_loopback: nothing is sent over http:// to {host}")
+        timeout = self.left()
         if self._context is None:
-            made = HTTPConnection(host, port, timeout=self.timeout)
+            made = HTTPConnection(host, port, timeout=timeout)
         else:
-            made = HTTPSConnection(host, port, timeout=self.timeout, context=self._context)
+            made = HTTPSConnection(host, port, timeout=timeout, context=self._context)
         made.auto_open = 0  # it never connects again by itself, past this method's checks
         try:
             made.connect()
             peer = made.sock.getpeername()[0]
         except (OSError, ValueError) as error:  # a name that cannot be looked up is a `ValueError`
             made.close()
-            raise Failed(UNREACHABLE, f"{self.to} is unreachable: {error}") from None
+            if self.passed():
+                raise Failed(TIMEOUT, f"--timeout passed: {self.to} is not reached") from None
+            # asking again will not make a certificate verify
+            kind = Failed if isinstance(error, ssl.SSLCertVerificationError) else Lost
+            raise kind(UNREACHABLE, f"{self.to} is unreachable: {error}") from None
         if loopback_only and not loopback.is_loopback_literal(peer):
             made.close()
             raise Failed(REFUSED, f"plaintext_off_loopback: {host} is not connected on loopback")
@@ -120,6 +162,8 @@ class Connection:
                     f"{self.to} closed the connection on which it said its controller id: nothing more was sent",
                 )
             self._open = self.connect()
+        self._socket = self._open.sock
+        self.arm()
         try:
             self._open.request(method, path, body=body, headers=dict(headers or {}))
             answer = self._open.getresponse()
@@ -143,7 +187,9 @@ class Connection:
     def broken(self, error: Exception) -> Failed:
         """The connection is closed after `error`, and this is what is said of it."""
         self.close()
-        return Failed(UNREACHABLE, f"{self.to} gave no whole answer ({type(error).__name__})")
+        if self.passed():
+            return Failed(TIMEOUT, f"--timeout passed: {self.to} gave no whole answer")
+        return Lost(UNREACHABLE, f"{self.to} gave no whole answer ({type(error).__name__})")
 
     def ask(
         self,
