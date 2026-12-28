@@ -252,7 +252,7 @@ async def _run_woken(sleep_fn, sup, tasks_doc: dict, delay: float, action,
 
 def _woken_case(tmp_path, monkeypatch, action_name: str, action_of):
     root = tmp_path / "run"
-    bound_s = 3.0
+    bound_s = scaled(3.0)
     until = utc_from_epoch(time.time() + bound_s)
     tasks = [_task(deferredUntil=until, deferredReason="waiting on a "
                    "gated window to open")]
@@ -260,32 +260,43 @@ def _woken_case(tmp_path, monkeypatch, action_name: str, action_of):
                 job_timeout_s=3600, real_sleep=True)
     real_sleep_fn = asyncio.sleep    # captured BEFORE the counter wraps it
     sleep_calls = _install_sleep_counter(monkeypatch)
+    # when the engine asked for its sleep: what it sleeps and reports counts
+    # from there, not from before what a slow host does ahead of it
+    asked_at: list[float] = []
+    counted = asyncio.sleep
+
+    async def timed(delay, result=None):
+        asked_at.append(time.time())
+        return await counted(delay, result)
+
+    monkeypatch.setattr(asyncio, "sleep", timed)
 
     wake_delay = 0.15
     started = time.time()
-    expected_wait_s = max(0.0, sup._parse_iso_epoch(until) - started)
     tasks_doc = sup.run.read_tasks()
     fired_at: list[float] = []
     woken = asyncio.run(_run_woken(real_sleep_fn, sup, tasks_doc, wake_delay,
                                    action_of(sup), fired_at))
     real_elapsed = time.time() - started
     assert len(fired_at) == 1, fired_at
-    wake_offset = fired_at[0] - started
 
     # continue the dispatch loop -- exactly like the "until elapsed" case.
     assert woken is True
-    # one real timer sleep, requested for the WHOLE planned bound (~3s,
-    # modulo the test's own setup time before the call), never sliced
-    # into short polls even though the wake wins first.
+    # one real timer sleep, requested for the WHOLE planned bound (what is
+    # left of it at the call), never sliced into short polls even though the
+    # wake wins first.
     assert len(sleep_calls) == 1, sleep_calls
+    expected_wait_s = max(0.0, sup._parse_iso_epoch(until) - asked_at[0])
     assert sleep_calls[0] == pytest.approx(expected_wait_s, abs=scaled(0.5)), sleep_calls
     # the wait actually returned promptly after the bell -- with `boundedBy`
     # naming the action below, proves the wake, not the timer, won (an
     # engine deaf to the bell returns at the timer, ~3 s after it, and says
     # `until`). Measured from the event (the bell), not from the clock: a
     # host that stalls the action's own writes moves the bell, and the wait
-    # still has to follow it within the same 0.4 s.
-    assert real_elapsed - wake_offset < 0.4, (real_elapsed, wake_offset)
+    # still has to follow it within the same 0.4 s (scaled).
+    after_bell = started + real_elapsed - fired_at[0]
+    assert after_bell < scaled(0.4), (real_elapsed, after_bell)
+    wake_offset = fired_at[0] - asked_at[0]  # the wait, up to the bell
 
     waits = _deferred_waits(root)
     assert len(waits) == 1, waits
@@ -299,7 +310,7 @@ def _woken_case(tmp_path, monkeypatch, action_name: str, action_of):
     # to the instant the wake actually fired (the event), so a host that
     # oversleeps the waker's own 0.15 s cannot fail it while an engine that
     # reports the planned bound, or notices the bell late, still does.
-    assert ev["waitedS"] == pytest.approx(wake_offset, abs=0.4), (ev,
+    assert ev["waitedS"] == pytest.approx(wake_offset, abs=scaled(0.4)), (ev,
                                                                   wake_offset)
     # and never more than the wait really took (the planned ~3 s bound
     # reported for a wait that returned at the bell fails here).
@@ -347,8 +358,8 @@ async def _drive_with_waker(sleep_fn, sup, delay: float, action):
 
 def test_a_steering_wake_routes_the_very_next_pass_to_the_steer_hat(tmp_path):
     root = tmp_path / "run"
-    until = utc_from_epoch(time.time() + scaled(2.0))
-    tasks = [_task(deferredUntil=until,
+    until = ""  # set below, when the supervisor is built
+    tasks = [_task(deferredUntil="2000-01-01T00:00:00Z",
                   deferredReason="waiting on a gated window to open")]
 
     snapshots: list[dict] = []
@@ -365,6 +376,11 @@ def test_a_steering_wake_routes_the_very_next_pass_to_the_steer_hat(tmp_path):
         "worker": [lambda s, p: _complete(TASK_1)],
         "review": [_review_verifies],
     }, tasks, job_timeout_s=3600, real_sleep=True)
+    # the deferral begins here: building the supervisor, which writes to disk,
+    # is no part of it, so a slow host does not use it up before the drive
+    until = utc_from_epoch(time.time() + scaled(2.0))
+    tasks[0]["deferredUntil"] = until
+    atomic_write_json(sup.run.tasks_file, {"version": 1, "tasks": tasks})
 
     real_sleep_fn = asyncio.sleep
     final_state = asyncio.run(_drive_with_waker(
