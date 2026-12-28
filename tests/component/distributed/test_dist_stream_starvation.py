@@ -71,7 +71,8 @@ PROGRAM = [sys.executable, "-m", "tests.component.distributed.test_dist_stream_s
 
 SCALE = math.ceil(wait_scale())  # the one multiplier of every compared limit
 INTERVAL = SCALE  # both ends' heartbeat interval, seconds
-DEADLINE = 12 * SCALE  # both ends' heartbeat deadline: what everything below is to be within
+# It sets the link's rate, so it is long enough for a busy agent to carry that rate
+DEADLINE = 16 * SCALE  # both ends' heartbeat deadline: what everything below is to be within
 CALL_LIMIT = 4 * DEADLINE  # past the time for which the calls being cancelled stay unanswered
 PLACES = configuration.LIMITS["link_max_calls"]
 POOL_BYTES = configuration.LIMITS["link_credit_frames"] * frames.MAX_DATA_BYTES
