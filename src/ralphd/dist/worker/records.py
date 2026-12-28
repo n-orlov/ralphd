@@ -203,6 +203,8 @@ class WorkerRecords:
         self.serializer = serializer or Serializer()
         self.fs = fs
         self._tails: dict[str, Mapping[str, Any]] = {}  # buffer path -> its last record, where it is clean
+        # buffer path -> each line it held when last read -> the record that line was found to be
+        self._lines: dict[str, dict[bytes, dict[str, Any]]] = {}
         self._marking: set[str] = set()  # assignments whose `mark_live` has not succeeded yet
         self._completed: set[str] = set()  # those whose completion tuple this process made durable
         self._evidence_synced = False  # whether this process made every logged entry durable
@@ -791,7 +793,10 @@ class WorkerRecords:
         return found
 
     def _read_buffer(self, path: str) -> tuple[list[dict[str, Any]], bytes, bytes]:
-        """A buffer's records, its bytes up to the last of them and all its bytes."""
+        """A buffer's records, its bytes up to the last of them and all its bytes.
+
+        The file is read each time, but a line that was judged at the last read is not decoded again: a
+        buffer is read for every frame of events and every ack, and may hold a long backlog."""
         try:
             data = self.fs.read(path)
         except FileNotFoundError:
@@ -802,20 +807,26 @@ class WorkerRecords:
             raise UnreadableRecord(path, "io_error", str(exc)) from None
         *lines, rest = data.split(b"\n")
         records: list[dict[str, Any]] = []
+        judged = self._lines.get(path, {})
+        seen: dict[bytes, dict[str, Any]] = {}
         clean = 0
         for index, line in enumerate(lines):
-            try:
-                record = codec.decode_object(codec.decode_canonical(line), BUFFER_FIELDS)
-            except codec.CodecError as exc:
-                if index == len(lines) - 1 and not rest:
-                    break  # a torn last record
-                raise UnreadableRecord(path, exc.reason, exc.detail) from None
-            if path != self._buffer_path(record["run"], record["epoch"]) or (
-                records and record["seq"] != records[-1]["seq"] + 1
-            ):
+            record = judged.get(line)
+            if record is None:
+                try:
+                    record = codec.decode_object(codec.decode_canonical(line), BUFFER_FIELDS)
+                except codec.CodecError as exc:
+                    if index == len(lines) - 1 and not rest:
+                        break  # a torn last record
+                    raise UnreadableRecord(path, exc.reason, exc.detail) from None
+                if path != self._buffer_path(record["run"], record["epoch"]):
+                    raise UnreadableRecord(path, "out_of_order", f"seq {record['seq']}")
+            if records and record["seq"] != records[-1]["seq"] + 1:
                 raise UnreadableRecord(path, "out_of_order", f"seq {record['seq']}")
-            records.append(record)
+            seen[line] = record
+            records.append(dict(record))
             clean += len(line) + 1
+        self._lines[path] = seen
         return records, data[:clean], data
 
     def buffer(self, run: str, epoch: int) -> list[dict[str, Any]]:
@@ -869,12 +880,13 @@ class WorkerRecords:
 
     def _trim(self, run: str, epoch: int, watermark: int) -> None:
         path = self._buffer_path(run, epoch)
-        records, _, data = self._read_buffer(path)
+        records, clean, data = self._read_buffer(path)
         if not records:
             return
-        # the event at the watermark stays: only those below it go, and never the last
-        kept = [record for record in records if record["seq"] >= watermark] or records[-1:]
-        lines = b"".join(codec.canonical_dumps(record) + b"\n" for record in kept)
+        # the event at the watermark stays: only those below it go, and never the last. The seqs follow
+        # each other, so those that go are the first lines
+        gone = min(sum(record["seq"] < watermark for record in records), len(records) - 1)
+        lines = clean.split(b"\n", gone)[-1]  # a line that was read is canonical, so it is kept as it is
         if lines != data:
             self._tails.pop(path, None)
             replace(path, lines, self.fs)
