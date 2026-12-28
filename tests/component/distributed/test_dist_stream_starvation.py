@@ -291,6 +291,9 @@ async def starved(one: Stack, relay: PacedRelay, properties: list, judging: Any)
         # no heartbeat deadline is missed, in either direction: the one link, and no silence as long
         assert relay.accepted == 1 and one.link is link and link.eligible
         window = relay.carried[carried:]
+        # said first: whether the link kept its rate, when the events took too little of it
+        full = sum(frame.size for frame in window if frame.sender == frames.WORKER) / (until - since)
+        properties.append(("worker_way_of_rate", f"{full / RATE:.2f}"))
         for sender in (frames.WORKER, frames.CONTROLLER):
             mine = [frame for frame in window if frame.sender == sender]
             assert gaps([frame.at for frame in mine], since, until) < DEADLINE
@@ -300,8 +303,6 @@ async def starved(one: Stack, relay: PacedRelay, properties: list, judging: Any)
             properties.append((f"{sender}_events_and_commands_of_rate", f"{own / RATE:.2f}"))
             assert 0.4 * RATE < own < 0.6 * RATE, (sender, own / RATE)
         # and the worker's way was full: the downloads took what was left
-        full = sum(frame.size for frame in window if frame.sender == frames.WORKER) / (until - since)
-        properties.append(("worker_way_of_rate", f"{full / RATE:.2f}"))
         assert full > 0.8 * RATE, full / RATE
         events = [frame.size for frame in window if frame.kind == "events"]
         assert events and min(events) > EVENT_BYTES

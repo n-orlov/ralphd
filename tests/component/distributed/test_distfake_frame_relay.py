@@ -15,8 +15,9 @@ needs.require_websockets()
 from websockets.exceptions import ConnectionClosed
 
 from ralphd.dist.protocol import frames, transport
+from ralphd.testing.distfake.clock import FakeClock
 from ralphd.testing.distfake.proxy import FrameProxy
-from ralphd.testing.distfake.relay import FrameRelay, own_host
+from ralphd.testing.distfake.relay import LATE, FrameRelay, PacedRelay, own_host
 from tests.event_wait import wait_bound, wait_for_event_async
 
 pytestmark = pytest.mark.component
@@ -172,3 +173,39 @@ async def test_a_late_dial_to_a_closed_relay_reaches_no_other_process(rig, monke
         monkeypatch.setattr(os, "getpid", lambda pid=pid: pid)
         hosts.add(own_host())
     assert len(hosts) == 6 and "127.0.0.1" not in hosts
+
+
+async def test_a_paced_link_keeps_its_rate_through_a_stall_and_makes_up_no_idle_time():
+    """The relay's process stands still past the time of every frame that waits: all of them are then
+    delivered at once. A frame sent after a time with nothing to send still takes its own time."""
+    clock, controller, size = FakeClock(), Controller(), 100
+    async with transport.listen(controller.handle, "127.0.0.1", 0) as server:
+        target = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        async with PacedRelay(FrameProxy(seed=11), target, name="node-a", clock=clock) as relay:
+            worker = await _wait(transport.dial(relay.url))
+            try:
+                _, got = await _wait(controller.links.get())
+                relay.rate = 10 * size  # a frame takes a tenth of a second
+                for n in range(5):
+                    await transport.send_text(worker, str(n) * size)
+                await _until(lambda: clock.next_deadline() is not None, "the first frame to be on the link")
+                assert not relay.carried
+                clock.advance(1.0)  # one stall, past the time of all five
+                await _until(lambda: len(relay.carried) == 5 or clock.next_deadline() is not None, "the frames")
+                assert len(relay.carried) == 5, "what the stall lost is not made up"
+                assert [(await _wait(got.get()))[0] for _ in range(5)] == ["0", "1", "2", "3", "4"]
+
+                clock.advance(5.0)  # nothing waits to be sent
+                await transport.send_text(worker, "5" * size)
+                await _until(lambda: clock.next_deadline() is not None, "the next frame to be on the link")
+                assert clock.next_deadline() == pytest.approx(clock.monotonic() + 0.1 - LATE)
+                assert len(relay.carried) == 5
+                clock.advance(0.1)
+                assert (await _wait(got.get()))[0] == "5"
+            finally:
+                relay.rate = None
+                clock.advance(60.0)  # a frame still on the link would hold its direction for ever
+                transport.abort(worker)
+                server.close(close_connections=False)
+                for connection in list(server.connections):
+                    transport.abort(connection)

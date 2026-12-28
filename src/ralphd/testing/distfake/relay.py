@@ -132,6 +132,7 @@ class FrameRelay:
 
 
 LATE = 0.05  # seconds: the most that a `PacedRelay` makes up of the time a direction stood idle
+WAITED = 0.01  # seconds: a read that took longer found nothing waiting, and its direction stood idle
 
 
 class Carried(NamedTuple):
@@ -158,6 +159,9 @@ class PacedRelay(FrameRelay):
     The frames of one direction are delivered in their order, each when its own bytes have taken their
     time after the one before it. While one waits, nothing more is read from its sender, so what that end
     still has to send waits there, as on a real link. A frame's bytes are its encoded ones.
+
+    A direction keeps its rate while frames wait for it, however late this process is: what a late timer
+    or a stalled process lost is made up. The time that a direction stood idle is not, but for `LATE`.
 
     `carried` is every frame that was delivered, and `accepted` the connections so far. A frame of the
     worker's that `park` answers true for is kept aside, past its time, until `release`."""
@@ -190,10 +194,15 @@ class PacedRelay(FrameRelay):
         free = 0.0  # when this direction has sent what it took
         try:
             while True:
+                asked = self.clock.monotonic()
                 data = await transport.recv_text(connection)
-                if self.rate is not None:
-                    # what a late timer lost is made up, so that the direction keeps its rate
-                    free = max(self.clock.monotonic() - LATE, free) + _encoded(data) / self.rate
+                came = self.clock.monotonic()
+                if self.rate is None:
+                    free = came
+                else:
+                    if came - asked > WAITED:  # it was not there to be sent: the direction stood idle
+                        free = max(came - LATE, free)
+                    free += _encoded(data) / self.rate
                     await self._until(free)
                 kept = sender == frames.WORKER and self.park is not None and not isinstance(data, bytes)
                 if kept and self.park(codec.decode(data)):
