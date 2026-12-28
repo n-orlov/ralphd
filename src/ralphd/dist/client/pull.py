@@ -3,7 +3,8 @@
 A download that is cut goes on where it was with ``Range`` and ``If-Range`` on the first answer's
 ``ETag``; a ``200`` in answer to that is another version, or a controller that takes no range, and the
 file starts again. A ``206`` is taken only when it says that same tag, is the range that was asked for, of
-the first answer's length, and its body exactly that and whole. `pull` writes beside each destination and
+the first answer's length, and its body exactly that and whole; one that says neither a length nor chunks
+must also come to the end of its connection. `pull` writes beside each destination and
 renames into place what came whole, and never outside the directory it was given, whatever names the
 controller lists."""
 
@@ -214,9 +215,11 @@ class _Chunks:
 
 def _body(answer: HTTPResponse, length: int, out: BinaryIO) -> int:
     """Copy the body's `length` bytes to `out`. ``_Cut`` of how many came when not all did, or when chunks
-    did not come to their end. Nothing may follow them: the connection was asked to be closed after them."""
+    did not come to their end. Nothing may follow them: the connection was asked to be closed after them.
+    Where the answer says neither a length nor chunks, the connection's end is the body's, and is read."""
     came = 0
     chunked = bool(_said(answer.headers, "Transfer-Encoding"))
+    ends_with_connection = not chunked and not _said(answer.headers, "Content-Length")
     stream = _Chunks(answer.fp, _tag(answer)) if chunked else answer.fp
     while came < length:
         try:
@@ -232,7 +235,9 @@ def _body(answer: HTTPResponse, length: int, out: BinaryIO) -> int:
     except OSError:
         if chunked:
             raise _Cut(came) from None
-        more = b""  # the connection ended without the courtesies
+        if ends_with_connection:
+            raise _fault("did not end a part that it sent without its length") from None
+        more = b""  # the body is whole by its length, however the connection ends
     if more:
         raise _fault("sent more than the body's length")
     return came

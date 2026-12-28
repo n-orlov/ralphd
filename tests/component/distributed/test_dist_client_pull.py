@@ -16,7 +16,10 @@ import hashlib
 import json
 import os
 import re
+import socket
 import socketserver
+import ssl
+import struct
 import threading
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -27,15 +30,16 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
-from ralphd.dist.client import cli, failure, pull
+from ralphd.dist.client import cli, connection, failure, pull
 from ralphd.dist.protocol import frames
 from ralphd.testing.distfake.clock import FakeClock
 from ralphd.testing.distfake.proxy import FrameProxy, of_type
 from ralphd.testing.distfake.relay import FrameRelay
 from tests.component.distributed.test_dist_api_gate import listening, token
 from tests.component.distributed.test_dist_history_reads import world, written  # noqa: F401 - fixtures
+from tests.component.distributed.test_dist_tls import certificates  # noqa: F401 - fixtures
 from tests.component.distributed.test_dist_worker_start import node  # noqa: F401 - a fixture
-from tests.event_wait import wait_bound, wait_for_event_async
+from tests.event_wait import scaled, wait_bound, wait_for_event_async
 
 pytestmark = pytest.mark.component
 
@@ -128,14 +132,35 @@ class Scripted:
     """A server of the test on loopback: `script` gives the bytes that answer each request, at once or in
     pieces, by its path and headers, and whether the connection stays open for another."""
 
-    def __init__(self, script: Callable[[str, dict[str, str]], tuple[bytes | Iterator[bytes], bool]]) -> None:
+    def __init__(
+        self,
+        script: Callable[[str, dict[str, str]], tuple[bytes | Iterator[bytes], bool]],
+        *,
+        tls: ssl.SSLContext | None = None,
+    ) -> None:
         self.script = script
+        self.tls = tls
+        self.connections: list[socket.socket] = []  # as they are read and written
         self.asked: list[tuple[str, dict[str, str]]] = []
         self.sent: list[tuple[str, bytes]] = []  # each request's method and body
         outer = self
 
         class Handler(socketserver.StreamRequestHandler):
             timeout = wait_bound()
+
+            def setup(self) -> None:
+                if outer.tls is not None:
+                    self.request.settimeout(self.timeout)
+                    self.request = outer.tls.wrap_socket(self.request, server_side=True)
+                super().setup()
+                outer.connections.append(self.request)
+
+            def finish(self) -> None:
+                super().finish()
+                if outer.tls is not None:  # `socketserver` closes the socket that the handshake took over
+                    with contextlib.suppress(OSError):  # no closing message of TLS goes before this
+                        self.request.shutdown(socket.SHUT_WR)
+                    self.request.close()
 
             def handle(self) -> None:
                 while first := self.rfile.readline():
@@ -168,7 +193,8 @@ class Scripted:
 
     @property
     def url(self) -> str:
-        return f"http://127.0.0.1:{self._server.server_address[1]}"
+        scheme = "http" if self.tls is None else "https"
+        return f"{scheme}://127.0.0.1:{self._server.server_address[1]}"
 
 
 def head(status: str, *lines: str) -> bytes:
@@ -453,6 +479,101 @@ def test_a_206_that_is_what_was_asked_completes_the_file(tmp_path, way: str) -> 
     with Scripted(cut_then(RIGHT[way])) as server:
         assert cli.main(["artifacts", "run-1", "pull", str(out)], environment(tmp_path, server.url)) == 0
     assert (out / "a.bin").read_bytes() == BODY and left_under(out) == ["a.bin"]
+
+
+# how a resumed part that is told neither a length nor chunks ends, after all of its bytes; only a
+# connection that is closed says that they were all
+UNLENGTHED = part(WHOLE, body=BODY[4:])
+
+
+def reset(connection: socket.socket) -> None:
+    connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    connection.close()
+
+
+@contextlib.contextmanager
+def resumed_part(second: bytes, ends: str, tls: ssl.SSLContext | None = None) -> Iterator[Scripted]:
+    """The controller of `cut_then`, whose answer `second` to the resume is ended as `ends` says: by a
+    `closed` connection, by none while it `stays` open, by a `reset`, or, over `tls`, by a close that is
+    `announced` or not."""
+    released = threading.Event()
+
+    def held(connection: socket.socket) -> Iterator[bytes]:
+        yield second
+        if ends == "stays":
+            released.wait(wait_bound())
+        elif ends == "reset":
+            released.wait(scaled(0.2))  # so that the bytes are read before the reset can drop them
+            reset(connection)
+        elif ends == "announced":
+            with contextlib.suppress(OSError):  # the client closes without a closing message of its own
+                connection.unwrap()
+
+    first = cut_then(second)
+
+    def script(path: str, headers: dict[str, str]) -> tuple[bytes | Iterator[bytes], bool]:
+        if path == "/api/v1/meta":  # which a context's controller is asked first
+            return answer(json.dumps({"controller_id": "0" * 32}).encode()), True
+        if "range" not in headers:
+            return first(path, headers)
+        return held(server.connections[-1]), False
+
+    with Scripted(script, tls=tls) as server:
+        try:
+            yield server
+        finally:
+            released.set()
+
+
+@pytest.fixture
+def short_reads(monkeypatch) -> None:
+    """A client that waits for each read no longer than a moment."""
+    monkeypatch.setitem(connection.Connection.__init__.__kwdefaults__, "timeout", scaled(1.0))
+
+
+@pytest.mark.parametrize("ends", ["closed", "stays", "reset"])
+def test_a_part_without_a_length_is_taken_only_at_the_end_of_its_connection(
+    tmp_path, capsys, short_reads, ends: str
+) -> None:
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "a.bin").write_bytes(b"as it was")
+    with resumed_part(UNLENGTHED, ends) as server:
+        ended = cli.main(["artifacts", "run-1", "pull", str(out)], environment(tmp_path, server.url))
+    assert left_under(out) == ["a.bin"]
+    if ends == "closed":
+        assert ended == 0 and (out / "a.bin").read_bytes() == BODY
+    else:
+        assert ended == failure.UNREACHABLE and (out / "a.bin").read_bytes() == b"as it was"
+        assert "the file is not taken" in capsys.readouterr().err
+    assert [headers.get("range") for _, headers in server.asked[1:]] == [None, "bytes=4-"]
+
+
+def test_a_part_without_a_length_that_stays_open_is_not_shown(tmp_path, capsysbinary, short_reads) -> None:
+    with resumed_part(UNLENGTHED, "stays") as server:
+        ended = cli.main(["artifacts", "run-1", "show", "a.bin"], environment(tmp_path, server.url))
+    assert ended == failure.UNREACHABLE
+    assert capsysbinary.readouterr().out == b""
+
+
+@pytest.mark.parametrize("ends", ["announced", "closed"])
+def test_over_tls_a_part_without_a_length_ends_only_with_tls_s_closing_message(
+    tmp_path, capsys, certificates, short_reads, ends: str  # noqa: F811 - the fixture
+) -> None:
+    tls = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+    tls.load_cert_chain(certificates / "loopback.pem", certificates / "loopback.key")
+    out = tmp_path / "out"
+    with resumed_part(UNLENGTHED, ends, tls) as server:
+        env = environment(tmp_path, server.url)
+        added = ["context", "add", "it", "--url", server.url, "--ca-file", str(certificates / "ca.pem")]
+        del env["RALPHD_CONTROLLER"]
+        assert cli.main(added, env) == 0 and cli.main(["context", "use", "it"], env) == 0
+        ended = cli.main(["artifacts", "run-1", "pull", str(out)], env)
+    if ends == "announced":
+        assert ended == 0 and (out / "a.bin").read_bytes() == BODY
+    else:
+        assert ended == failure.UNREACHABLE and left_under(out) == []
+        assert "the file is not taken" in capsys.readouterr().err
 
 
 def pulled_in_turn(tmp_path: Path, *answers: bytes) -> tuple[int, list[tuple[str | None, str | None]]]:

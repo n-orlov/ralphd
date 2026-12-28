@@ -674,6 +674,9 @@ version. A download that is cut goes on with `Range` and `If-Range` on the first
 taken only when it carries that same `ETag` and no other, its `Content-Range` starts where the file stopped
 and ends at the end of a file of the same length, and its body is exactly that long; one sent in chunks has
 to come to the end of its last chunk and trailers, and an `ETag` among those has to be the same one too;
+one that says neither a `Content-Length` nor chunks has to be ended by the close of its connection, so
+that one whose connection stays silent or breaks is not taken, although all of its bytes came (over
+`https://` the close has to be announced by TLS's closing message);
 a `200`, which has to say its `Content-Length`, starts the file again. A `206` that is otherwise, one that is
 itself cut included, ends the pull with no file under that name. An answer with no `ETag`, a weak one or
 several is not gone on with: it is asked for whole again. An artifact whose name has an empty, `.` or `..`
@@ -749,8 +752,9 @@ variable that holds no token. No argument takes a token.
 
 Nothing at all is sent over `http://` but to a loopback address literal or `localhost`, and to `localhost`
 only where the address connected to is loopback. An `https://` controller's certificate and hostname are
-always verified, against the context's CA file alone, or without one against the system store. No redirect
-is followed. No proxy is used: those the environment names are ignored.
+always verified, against the context's CA file alone, or without one against the system store. A connection
+that ends without TLS's closing message is an error, never the end of an answer. No redirect is followed. No
+proxy is used: those the environment names are ignored.
 
 ### Exit codes
 

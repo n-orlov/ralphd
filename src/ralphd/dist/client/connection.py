@@ -3,7 +3,8 @@
 Over plain ``http://`` nothing at all is sent but to a loopback address literal or to ``localhost``, and to
 that only where the address connected to is loopback [``no_plaintext_off_loopback``], on the first
 connection and every one after it. Over ``https://`` the certificate and the hostname are always verified,
-against the system store or the CA file alone. No redirect is followed and no proxy is used, whatever the
+against the system store or the CA file alone, and a connection that ends without TLS's closing message is an
+error, never the end of an answer. No redirect is followed and no proxy is used, whatever the
 environment sets.
 
 A command may have a deadline (``--timeout``): no lookup, connection, wait, write or read goes on past it,
@@ -201,7 +202,8 @@ class Connection:
             peer = held.getpeername()[0]
             if self._context is not None:
                 self._arm(held)  # for the whole handshake
-                held = self._context.wrap_socket(held, server_hostname=host)
+                # a ragged end raises: it is no end of an answer that its connection's end delimits
+                held = self._context.wrap_socket(held, server_hostname=host, suppress_ragged_eofs=False)
         except (OSError, ValueError) as error:  # a name that cannot be looked up is a `ValueError`
             if held is not None:
                 held.close()
