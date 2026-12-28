@@ -696,7 +696,8 @@ answer as one document. A `start` without `--run-id` names the run after its req
 only when a connection was lost or the answer is `pending`, always under that id, and within `--timeout`
 seconds (120 when none is given), so however often the write is sent it has one effect. Here `--timeout` is
 the client's on every verb, `start`, `resume` and `budget` too, not a job's wall clock, and one written `+N`
-as `ralphctl` writes a top-up is refused. When something of a
+as `ralphctl` writes a top-up is refused. It is a limit on the whole of a command, not on each wait: an
+answer that is still coming when it passes, however steadily, is no answer. When something of a
 write has been sent and no answer of the controller says what became of it, the client prints the id: run the
 same command again with `--request-id <id>`. A secret, an API or enrolment token, is in the first answer to
 an id only; when that answer was lost, revoke what was made and make another.

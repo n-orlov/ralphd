@@ -6,18 +6,21 @@ connection and every one after it. Over ``https://`` the certificate and the hos
 against the system store or the CA file alone. No redirect is followed and no proxy is used, whatever the
 environment sets.
 
-A command may have a deadline (``--timeout``): no connection, wait or read goes on past it.
+A command may have a deadline (``--timeout``): no lookup, connection, wait, write or read goes on past it,
+however little at a time the other end takes or gives.
 """
 
 from __future__ import annotations
 
-import contextlib
+import io
 import socket
 import ssl
+import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from http.client import HTTPConnection, HTTPException, HTTPResponse, HTTPSConnection, IncompleteRead
+from typing import Any
 from urllib.parse import urlsplit
 
 from ralphd.dist.client.failure import REFUSED, TIMEOUT, UNREACHABLE, USAGE, Failed, Lost
@@ -66,6 +69,48 @@ def address(url: str) -> Address:
     return Address(parts.scheme, parts.hostname, PORTS[parts.scheme] if port is None else port)
 
 
+class _Reads(io.RawIOBase):
+    """The bytes a socket receives, `arm` setting its timeout before each time it is asked for more."""
+
+    def __init__(self, held: socket.socket, arm: Callable[[socket.socket], None]) -> None:
+        super().__init__()
+        self._held = held
+        self._arm = arm
+        self._raw = held.makefile("rb", buffering=0)
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any) -> int | None:
+        self._arm(self._held)
+        return self._raw.readinto(buffer)
+
+    def close(self) -> None:
+        self._raw.close()
+        super().close()
+
+
+class _Socket:
+    """What ``http.client`` uses of a socket. A socket's own timeout is for each of its steps alone, so an
+    answer that comes a byte at a time would never run into it: here `arm` sets it anew before each."""
+
+    def __init__(self, held: socket.socket, arm: Callable[[socket.socket], None]) -> None:
+        self._held = held
+        self._arm = arm
+
+    def sendall(self, data: bytes) -> None:
+        rest = memoryview(data)
+        while rest:
+            self._arm(self._held)
+            rest = rest[self._held.send(rest):]
+
+    def makefile(self, mode: str) -> io.BufferedReader:
+        return io.BufferedReader(_Reads(self._held, self._arm))
+
+    def close(self) -> None:
+        self._held.close()
+
+
 class Connection:
     """The connection to one address, made when it is first needed and again when it has been closed."""
 
@@ -74,7 +119,6 @@ class Connection:
         self.timeout = timeout
         self._context: ssl.SSLContext | None = None
         self._open: HTTPConnection | None = None
-        self._socket: socket.socket | None = None  # of the last request, which its answer is read from
         self._deadline: float | None = None
         if to.scheme != "https":
             if ca_file is not None:
@@ -97,14 +141,18 @@ class Connection:
         """The seconds one step may take now; once the deadline is over there are none."""
         if self.passed():
             raise Failed(TIMEOUT, "--timeout passed")
-        return self.timeout if self._deadline is None else min(self.timeout, self._deadline - time.monotonic())
+        return self._step()
 
-    def arm(self) -> None:
-        """Let the next read of the last answer take no longer than `left`."""
-        left = self.left()
-        if self._socket is not None:
-            with contextlib.suppress(OSError):
-                self._socket.settimeout(left)
+    def _step(self) -> float:
+        if self._deadline is None:
+            return self.timeout
+        return max(0.001, min(self.timeout, self._deadline - time.monotonic()))
+
+    def _arm(self, held: socket.socket) -> None:
+        """Let the next step of `held` take no longer than `left`; its failure is the socket's own kind."""
+        if self.passed():
+            raise TimeoutError("the deadline is over")
+        held.settimeout(self._step())
 
     def sleep(self, seconds: float) -> None:
         time.sleep(min(seconds, self.left()))
@@ -121,26 +169,68 @@ class Connection:
         loopback_only = self._context is None and seam.enabled("no_plaintext_off_loopback")
         if loopback_only and not (host == loopback.NAME or loopback.is_loopback_literal(host)):
             raise Failed(REFUSED, f"plaintext_off_loopback: nothing is sent over http:// to {host}")
-        timeout = self.left()
-        if self._context is None:
-            made = HTTPConnection(host, port, timeout=timeout)
-        else:
-            made = HTTPSConnection(host, port, timeout=timeout, context=self._context)
-        made.auto_open = 0  # it never connects again by itself, past this method's checks
+        held = None
         try:
-            made.connect()
-            peer = made.sock.getpeername()[0]
+            held = self._dial()
+            peer = held.getpeername()[0]
+            if self._context is not None:
+                self._arm(held)  # for the whole handshake
+                held = self._context.wrap_socket(held, server_hostname=host)
         except (OSError, ValueError) as error:  # a name that cannot be looked up is a `ValueError`
-            made.close()
+            if held is not None:
+                held.close()
             if self.passed():
                 raise Failed(TIMEOUT, f"--timeout passed: {self.to} is not reached") from None
             # asking again will not make a certificate verify
             kind = Failed if isinstance(error, ssl.SSLCertVerificationError) else Lost
             raise kind(UNREACHABLE, f"{self.to} is unreachable: {error}") from None
         if loopback_only and not loopback.is_loopback_literal(peer):
-            made.close()
+            held.close()
             raise Failed(REFUSED, f"plaintext_off_loopback: {host} is not connected on loopback")
+        if self._context is None:
+            made = HTTPConnection(host, port)
+        else:
+            made = HTTPSConnection(host, port, context=self._context)
+        made.auto_open = 0  # it never connects again by itself, past this method's checks
+        made.sock = _Socket(held, self._arm)
         return made
+
+    def _dial(self) -> socket.socket:
+        """A socket connected to the first of the host's addresses that takes one."""
+        failed: OSError | None = None
+        for family, kind, protocol, _, where in self._addresses():
+            made = None
+            try:
+                made = socket.socket(family, kind, protocol)
+                self._arm(made)
+                made.connect(where)
+                made.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                return made
+            except OSError as error:
+                if made is not None:
+                    made.close()
+                failed = failed or error
+        raise failed or OSError("the name has no address")
+
+    def _addresses(self) -> list[Any]:
+        """What the host's name leads to. A lookup has no timeout of its own, so one that takes too long is
+        left behind on its thread."""
+        found: list[Any] = []
+
+        def look() -> None:
+            try:
+                found.append(socket.getaddrinfo(self.to.host, self.to.port, type=socket.SOCK_STREAM))
+            except (OSError, ValueError) as error:
+                found.append(error)
+
+        looking = threading.Thread(target=look, name="lookup", daemon=True)
+        looking.start()
+        looking.join(self.left())
+        if not found:
+            raise TimeoutError("the name's lookup takes too long")
+        if isinstance(found[0], Exception):
+            raise found[0]
+        return found[0]
 
     def open(
         self,
@@ -162,8 +252,6 @@ class Connection:
                     f"{self.to} closed the connection on which it said its controller id: nothing more was sent",
                 )
             self._open = self.connect()
-        self._socket = self._open.sock
-        self.arm()
         try:
             self._open.request(method, path, body=body, headers=dict(headers or {}))
             answer = self._open.getresponse()

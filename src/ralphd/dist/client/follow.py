@@ -75,7 +75,6 @@ class Following:
         name = ident = None
         data = b""
         while True:
-            self.session.connection.arm()
             try:
                 line = answer.readline(MAX_LINE)
                 if not line.endswith(b"\n"):

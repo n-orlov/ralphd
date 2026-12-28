@@ -13,6 +13,9 @@ import contextlib
 import json
 import os
 import socket
+import socketserver
+import threading
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -21,7 +24,7 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
-from ralphd.dist.client import cli, failure
+from ralphd.dist.client import cli, connection, failure
 from ralphd.dist.protocol import codec
 from ralphd.testing.distfake.engine import read_oracle
 from tests.component.distributed.test_dist_client_follow import CLIENT, following
@@ -39,7 +42,7 @@ from tests.component.distributed.test_dist_stream_restarts import (
     Deployment,
     deployed,
 )
-from tests.event_wait import scaled, wait_for_event_async
+from tests.event_wait import scaled, wait_bound, wait_for_event_async
 
 pytestmark = pytest.mark.component
 
@@ -438,6 +441,111 @@ def test_exit_code_124_is_the_timeout_passed(tmp_path, capsys, last: bytes) -> N
         assert len(server.asked) > 1 and len(set(ids(server))) == 1
         said = capsys.readouterr().err
         assert "--timeout passed" in said and unknown(said, server)
+
+
+def slowly(whole: bytes, at_once: int = 0) -> Iterator[bytes]:
+    """`whole` but for its first bytes a few at a time, never long apart, over six times `LIMIT`."""
+    yield whole[:at_once]
+    rest = whole[at_once:]
+    size = -(-len(rest) // 120)
+    for start in range(0, len(rest), size):
+        threading.Event().wait(LIMIT / 20)
+        yield rest[start:start + size]
+
+
+LIMIT = scaled(2)
+SLOW = answered_as("o" * 1000)
+SLOW_CHUNKS = head("200 OK", "Transfer-Encoding: chunked") + b"".join(
+    b"1\r\n%c\r\n" % byte for byte in SLOW.partition(b"\r\n\r\n")[2]
+) + b"0\r\n\r\n"
+
+
+@pytest.mark.parametrize("whole, at_once", [
+    pytest.param(SLOW, 0, id="head"),
+    pytest.param(SLOW, SLOW.index(b"\r\n\r\n") + 4, id="body"),
+    pytest.param(SLOW_CHUNKS, SLOW_CHUNKS.index(b"\r\n\r\n") + 4, id="chunks"),
+])
+def test_an_answer_that_comes_slowly_does_not_outlast_the_timeout(tmp_path, capsys, whole, at_once) -> None:
+    answers = [LOST]
+
+    def script(path: str, headers: dict[str, str]):
+        return (answers.pop(), False) if answers else (slowly(whole, at_once), True)
+
+    with Scripted(script) as server:
+        assert client(tmp_path, server.url, "start", "--run-id", "r", "--timeout", str(LIMIT)) == 124
+        assert len(ids(server)) == 2 and len(set(ids(server))) == 1
+        out, said = capsys.readouterr()
+        assert not out and "--timeout passed" in said and unknown(said, server)
+
+
+def test_a_wait_does_not_outlast_its_timeout_on_a_line_that_comes_slowly(tmp_path, capsys) -> None:
+    stream = head("200 OK", "Content-Type: text/event-stream", "Connection: close")
+    line = b": " + b"x" * 1000 + b"\n"
+    given: list[bytes] = []
+
+    def script(path: str, headers: dict[str, str]):
+        return (given.append(piece) or piece for piece in slowly(stream + line, len(stream))), True
+
+    with Scripted(script) as server:
+        assert client(tmp_path, server.url, "status", "r", "--wait", "--timeout", str(LIMIT)) == 124
+        assert len(b"".join(given)) < len(stream + line)  # it did not wait for the line's end
+    assert "--timeout passed" in capsys.readouterr().err
+
+
+def test_a_handshake_that_comes_slowly_does_not_outlast_the_timeout(tmp_path, capsys) -> None:
+    record = b"\x16\x03\x03\x3f\xff"  # the head of the longest record of a handshake
+
+    class Handler(socketserver.BaseRequestHandler):
+        def handle(self) -> None:
+            with contextlib.suppress(ConnectionError):
+                for piece in slowly(record + bytes(1000), len(record)):
+                    self.request.sendall(piece)
+
+    with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler) as server:
+        server.daemon_threads = True
+        serving = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+        serving.start()
+        url = f"https://127.0.0.1:{server.server_address[1]}"
+        try:
+            assert client(tmp_path, url, "abort", "r", "--timeout", str(LIMIT)) == 124
+        finally:
+            server.shutdown()
+            serving.join(wait_bound())
+    said = capsys.readouterr().err
+    assert "--timeout passed" in said and "--request-id" not in said  # nothing of the write was sent
+
+
+def test_a_name_that_is_looked_up_slowly_does_not_outlast_the_timeout(tmp_path, capsys, monkeypatch) -> None:
+    found = threading.Event()
+    lookup = socket.getaddrinfo
+
+    def slow(*args, **options):
+        found.wait(wait_bound())
+        return lookup("127.0.0.1", *args[1:], **options)
+
+    monkeypatch.setattr(socket, "getaddrinfo", slow)
+    try:
+        assert client(tmp_path, "https://controller.example", "abort", "r", "--timeout", str(LIMIT)) == 124
+        assert not found.is_set()
+    finally:
+        found.set()
+    said = capsys.readouterr().err
+    assert "--timeout passed" in said and "--request-id" not in said
+
+
+def test_a_long_request_arrives_whole_and_one_that_is_not_taken_ends_at_the_timeout(tmp_path) -> None:
+    body = bytes(range(256)) * (32 << 10)  # more than the sockets of both ends hold
+    with Scripted(Answers(document({}))) as server:
+        asking = connection.Connection(connection.address(server.url))
+        assert asking.ask("POST", "/", headers={"Idempotency-Key": "i"}, body=body) == (200, b"{}")
+        asking.close()
+        assert server.sent == [("POST", body)]
+    with socket.create_server(("127.0.0.1", 0)) as server:  # nothing reads what comes
+        asking = connection.Connection(connection.Address("http", "127.0.0.1", server.getsockname()[1]))
+        asking.within(LIMIT)
+        with pytest.raises(failure.Failed) as ended:
+            asking.ask("POST", "/", body=body)
+        assert ended.value.code == failure.TIMEOUT
 
 
 def test_a_wait_without_a_verdict_ends_at_its_timeout(tmp_path, capsys) -> None:

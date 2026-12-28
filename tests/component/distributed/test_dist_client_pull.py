@@ -18,7 +18,7 @@ import os
 import re
 import socketserver
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -124,10 +124,10 @@ class Tap:
 
 
 class Scripted:
-    """A server of the test on loopback: `script` gives the bytes that answer each request, by its path
-    and headers, and whether the connection stays open for another."""
+    """A server of the test on loopback: `script` gives the bytes that answer each request, at once or in
+    pieces, by its path and headers, and whether the connection stays open for another."""
 
-    def __init__(self, script: Callable[[str, dict[str, str]], tuple[bytes, bool]]) -> None:
+    def __init__(self, script: Callable[[str, dict[str, str]], tuple[bytes | Iterator[bytes], bool]]) -> None:
         self.script = script
         self.asked: list[tuple[str, dict[str, str]]] = []
         self.sent: list[tuple[str, bytes]] = []  # each request's method and body
@@ -147,7 +147,8 @@ class Scripted:
                     outer.asked.append((path, headers))
                     answer, stays = outer.script(path, headers)
                     with contextlib.suppress(ConnectionError):
-                        self.wfile.write(answer)
+                        for piece in [answer] if isinstance(answer, bytes) else answer:
+                            self.wfile.write(piece)
                     if not stays:
                         return
 
