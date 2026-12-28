@@ -353,7 +353,6 @@ async def ten_viewers(properties: list) -> None:
         began = clock.monotonic()
         positions: list[tuple[float, int]] = []
 
-        self_dir = processes.directory / "runs" / BUSY
         def paced(until):
             """A step that lets the engines go on at `RATE`, notes the committed position and asks `until`."""
 
@@ -362,9 +361,6 @@ async def ten_viewers(properties: list) -> None:
                 processes.allow(min(3 + int((now - began) * RATE), HELD))
                 if not positions or now - positions[-1][0] >= 0.2:
                     positions.append((now, processes.committed(BUSY)))
-                if int(now*1)!=int(positions[-1][0]*1) or len(positions)%5==1:
-                    from ralphd.testing.distfake.engine import read_oracle
-                    print("T", round(now-began,1), positions[-1][1], sum(1 for o in read_oracle(self_dir) if o["record"]=="event"), processes.log_of(BUSY).stat().st_size//1024, processes.log("worker")[-300:].replace("\n"," | "), sum(o.size for o in viewers)//1024, viewers[-1].size//1024, {n: cpu_seconds(p.pid) for n,p in processes.started.items()}, flush=True)
                 for task in readers:
                     assert not task.done(), task.result().others
                 return until(now)
