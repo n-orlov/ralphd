@@ -505,7 +505,8 @@ own row. A path without a route asks neither and is not recorded.
 `?tail=N`, at a line start within the last N bytes. Two cursors that differ, two `Last-Event-ID` headers and
 `?cursor=` with `?tail=` are `400` `bad_request`; an empty `Last-Event-ID` is none. With a `Last-Event-ID`,
 `tail` is not looked at, so a client that reconnects to the URL it started with goes on where it was. A
-cursor is one of this run's logs: any other, an event's too, is `400` `bad_cursor`.
+cursor is one of this run's logs: any other, an event's too, is `400` `bad_cursor`. Whether the logs hold the
+place it names only the worker can tell, so one that they do not hold ends the stream with `error` `bad_cursor`.
 
 The request is judged as every read, and refused as one before the stream begins. After the `200` each event
 has a name and one line of `data`, a JSON object:
@@ -515,7 +516,7 @@ has a name and one line of `data`, a JSON object:
 | `log` | `iteration`, `unfinished`, and `text` or `base64` | bytes of one iteration's log; `text` when they are valid UTF-8; `unfinished` when they are a part of a line |
 | `source` | `state` | `offline`: the node has no welcomed link, or its worker did not take up a call of the run service; `waiting`: the run has no assignment yet, or its latest one is not accepted; `online`: what was missing is there again |
 | `end` | `epoch`, `verdict` | the epoch's log was sent whole and the run has its verdict |
-| `error` | `reason`, and `iteration` for `history_incomplete` | the stream cannot go on |
+| `error` | `reason`, and `iteration` where the reason is of one iteration | the stream cannot go on, for [one of these reasons](#why-a-log-stream-fails) |
 | `dropped` | nothing: `{}` | the client [stalled](#a-viewer-that-stalls); it goes on from its last `id` with a new request |
 
 - **The bytes of all the `log` events, joined, are the log's bytes.** An event holds whole lines, several
@@ -532,8 +533,8 @@ has a name and one line of `data`, a JSON object:
   (`Connection: close`); after `end` and `error` a client does not reconnect. `end` is sent once the catalogue has the epoch's verdict, the whole of its log was sent and
   the epoch is still the run's latest. A stream that is open across a resume goes on into the new epoch.
 - While the node is away the stream stays open, says `offline` once and `online` once when something comes
-  again. What only the worker can judge is judged then, so a stream opened meanwhile may end late with
-  `bad_cursor`, `history_incomplete` or `not_recorded`.
+  again. What only the worker can judge is judged then, so a stream opened meanwhile may end late with an
+  `error`.
 - A failure that passes does not end the stream: a lost link, a worker that stays silent or is too busy to
   read. The controller asks again and goes on after the bytes it was last given, with no gap and no
   duplicate. When the worker does not take the request up at all, the stream says `offline` meanwhile.
@@ -542,6 +543,21 @@ has a name and one line of `data`, a JSON object:
   client that has not taken what waits for it by then, that `error` or an `end` sent before included, loses its
   connection without it.
 - A stream that has had nothing to say for 15 seconds is sent the comment `: keep-alive`.
+
+#### Why a log stream fails
+
+The `reason` of a log stream's `error`. Its `data` holds nothing else, but for the first row's `iteration`.
+
+| `reason` | When |
+|---|---|
+| `history_incomplete`, with `iteration` | the log or the record of that iteration is lost |
+| `history_incomplete`, without `iteration` | the node's worker lacks the record of an accepted assignment, so there is no iteration to name |
+| `bad_cursor` | the logs do not hold the place that the cursor names |
+| `not_recorded` | the engine of the run's latest epoch ran and records no history |
+| `not_found` | what stands in the place of a log, of an iteration's record or of `status.json` is not a file of the run's own |
+| `history_unreadable` | a log was replaced or got shorter while it was followed, or the worker could not read a file or make sense of a record |
+| `busy` | every call of the node's link was taken when the stream asked its worker for the first time; a new stream may be asked for later |
+| `revoked`, `expired` | the token holds no longer |
 
 ### The event stream
 
@@ -559,7 +575,7 @@ past which the answer is `503` `busy`.
 |---|---|---|
 | `event` | `run_id`, `epoch`, `seq`, `content` | one committed event, as the listing says it |
 | `end` | `epoch`, `verdict` | the run's latest epoch has its verdict and every event of it was sent |
-| `error` | `reason` | the stream cannot go on |
+| `error` | `reason`: `revoked` or `expired` | the token holds no longer |
 | `dropped` | nothing: `{}` | the client [stalled](#a-viewer-that-stalls) |
 
 - **Each `event` has an `id`**, the cursor after it, made from its own epoch and seq, the last one too. From

@@ -2405,8 +2405,8 @@ it is of a recording epoch the call names, and answers `history_incomplete:<numb
 While the run has no assignment or the latest one's acceptance is not in the catalogue, the follower says
 that it waits, and no mark of an earlier epoch ends it; with no welcomed link it says that it is offline,
 and a lost link drops what was not yet given, the mark included, which the next call asks for again from the
-last cursor given. A worker that lacks a named assignment's record answers `history_incomplete`, the
-follower's last word.
+last cursor given. A worker that lacks a named assignment's record answers `history_incomplete`, with
+no number, as no iteration is meant: the follower's last word.
 
 **A failure that passes ends no follower.** After a lost link, a worker that stays silent (`worker_silent`:
 the `open` was not handed over, no head came, or nothing came in the body) or one that is too busy (`busy`),

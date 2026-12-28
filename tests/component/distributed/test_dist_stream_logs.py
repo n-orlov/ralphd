@@ -520,6 +520,11 @@ async def test_what_the_worker_finds_late_is_one_last_error(world, node, around,
         assert (rest.ending.name, rest.ending.data, rest.messages) == ("error", expected, [])
         assert [one.name for one in rest.others] == ["error"]
         await api_.freed()
+        if found == "history_incomplete":  # an assignment's record that is lost is of no iteration
+            api_.lose_record(second)
+            rest = await whole(await Stream.open(api_.port, api_.bearer), clocks)
+            assert (rest.messages, cursorless(rest.others)) == ([], [("error", {"reason": found})])
+            await api_.freed()
 
 
 @pytest.mark.parametrize("held", ["revoked", "expired"])

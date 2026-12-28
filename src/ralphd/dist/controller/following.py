@@ -58,7 +58,8 @@ class Mark(NamedTuple):
 
 
 class Failed(NamedTuple):
-    """The follower cannot go on; `iteration` is the one that ``history_incomplete`` names."""
+    """The follower cannot go on; `iteration` is the one that ``history_incomplete`` names, None when it
+    is an assignment's record that the worker lacks."""
 
     reason: str
     iteration: int | None = None
