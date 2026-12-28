@@ -51,9 +51,10 @@ from ralphd.dist.protocol.clock import SystemClock
 from ralphd.dist.protocol.durable import Filesystem
 from ralphd.dist.store import catalogue
 from ralphd.dist.worker import start as worker_start
+from ralphd.testing.distfake.paced import Paced
 from ralphd.testing.distfake.proxy import FrameProxy
 from ralphd.testing.distfake.relay import PacedRelay, own_host
-from tests.component.distributed.test_dist_history_failures import RUN, Download, Paced, Stack
+from tests.component.distributed.test_dist_history_failures import ALLOWED, RUN, Download, Stack
 from tests.component.distributed.test_dist_history_pilot import Unsynced, memory_of
 from tests.component.distributed.test_dist_stream_viewers import (
     NODE,
@@ -100,7 +101,8 @@ SEND_BUFFER = 64 * 1024  # of the controller's connections: a client that stops 
 def engine_process(directory: str, argument: str) -> int:
     launch = engine_records.read_launch_argument(argument)
     run_dir = launch.pop("run_dir")
-    return asyncio.run(Paced(directory, run_dir, clock=SystemClock(), fs=Unsynced(), **launch).run())
+    paced = Paced(os.path.join(directory, ALLOWED), run_dir, clock=SystemClock(), fs=Unsynced(), **launch)
+    return asyncio.run(paced.run())
 
 
 def worker_process(directory: str) -> int:

@@ -47,8 +47,9 @@ class Tap:
     """A TCP forwarder in front of the API: it keeps what each connection sends and gets, and cuts one
     where the test says."""
 
-    def __init__(self, port_of: Callable[[], int]) -> None:
+    def __init__(self, port_of: Callable[[], int], host: str = "127.0.0.1") -> None:
         self.port_of = port_of
+        self.host = host  # where the API listens
         self.port = 0
         self.sent: list[bytearray] = []  # by connection
         self.got: list[bytearray] = []
@@ -78,7 +79,7 @@ class Tap:
 
     async def _accept(self, client_read: asyncio.StreamReader, client_write: asyncio.StreamWriter) -> None:
         try:
-            server_read, server_write = await asyncio.open_connection("127.0.0.1", self.port_of())
+            server_read, server_write = await asyncio.open_connection(self.host, self.port_of())
         except OSError:
             client_write.close()  # the controller is away
             return

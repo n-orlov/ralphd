@@ -905,8 +905,13 @@ schedule driver and what only the distributed stack asks of the fake docker daem
 read `RALPHD_DIST_SEED` and `RALPHD_DIST_SCHEDULE=<base>:<index>` at import, as `tests/event_wait.py` reads its scale:
 a failure prints the base seed, the index and the replay command, and a replay skips only the quota check. One
 exception to the layer order: kill-and-restart tests, the real-boundary tests and the loopback scenarios start only
-this package's own child processes (no docker, no CLI), so they stay in the component layer, as `tests/component/cli/`
-does (Decision 4). The other exception is the exhaustive drain set, `tests/e2e/test_dist_drain_states_*.py`:
+this package's own child processes, its own client `python -m ralphd.dist.client` among them (no docker, no CLI: the
+installed `ralphctl` is not started), so they stay in the component layer, as `tests/component/cli/`
+does (Decision 4). The end-to-end suite of the distributed controller has its single-box setup there,
+`tests/component/distributed/test_dist_single_box.py`: the controller, two nodes' workers and launchers, their fake
+engines and the client on loopback under `auth: none` and `node_auth: none`, the nodes known through `register`. Its
+four scenarios, which drive everything through the client and take how processes start and how nodes come to be known
+from their setup, are `src/ralphd/testing/distfake/scenarios.py`. The other exception is the exhaustive drain set, `tests/e2e/test_dist_drain_states_*.py`:
 it starts no real process and needs no docker, and it sits in `tests/e2e/` because only the extended build
 can hold hours of drains ([distributed.md](distributed.md#the-exhaustive-drain-set)).
 

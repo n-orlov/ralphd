@@ -45,7 +45,8 @@ from ralphd.dist.protocol.clock import SystemClock
 from ralphd.dist.worker import history, reading
 from ralphd.dist.worker import start as worker_start
 from ralphd.testing.distfake import line as socket_line
-from ralphd.testing.distfake.engine import FakeEngine, read_oracle
+from ralphd.testing.distfake.engine import read_oracle
+from ralphd.testing.distfake.paced import Paced, allow
 from ralphd.testing.distfake.proxy import SENDERS, Data, FrameProxy, of_type
 from ralphd.testing.distfake.relay import FrameRelay, own_host
 from tests.event_wait import scaled, wait_bound, wait_for_event, wait_for_event_async
@@ -74,27 +75,10 @@ LARGE = 8 * 1024 * 1024
 # --- the processes ----------------------------------------------------------------------------------
 
 
-class Paced(FakeEngine):
-    """The fake engine, emitting no event past what the test allows; it takes its commands meanwhile."""
-
-    def __init__(self, directory: str, run_dir: str, **launch: Any) -> None:
-        super().__init__(run_dir, **launch)
-        self.allowed = os.path.join(directory, ALLOWED)
-
-    def step(self) -> bool:
-        try:
-            allowed = int(Path(self.allowed).read_text(encoding="ascii"))
-        except FileNotFoundError:
-            allowed = 0
-        if allowed <= self.count < self.script.events and not self.at_barrier:
-            return self._take_command()
-        return super().step()
-
-
 def engine_process(directory: str, argument: str) -> int:
     launch = engine_records.read_launch_argument(argument)
     run_dir = launch.pop("run_dir")
-    return asyncio.run(Paced(directory, run_dir, clock=SystemClock(), **launch).run())
+    return asyncio.run(Paced(os.path.join(directory, ALLOWED), run_dir, clock=SystemClock(), **launch).run())
 
 
 def worker_process(directory: str) -> int:
@@ -274,9 +258,7 @@ class Stack:
     # ---- the run -----------------------------------------------------------------------------------
 
     def allow(self, count: int) -> None:
-        temporary = self.directory / f"{ALLOWED}.new"
-        temporary.write_text(str(count), encoding="ascii")
-        temporary.replace(self.directory / ALLOWED)
+        allow(self.directory / ALLOWED, count)
 
     def emitted(self) -> list[tuple]:
         return [
