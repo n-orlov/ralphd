@@ -3,9 +3,12 @@
 The controller is the real one in the test's process, with its API and its real clock. node-a's worker and
 launcher and both fake engines are real processes, and the worker, under a limit on its address space,
 reaches the controller through a relay that carries a set number of bytes a second each way. That rate
-is the one at which the link's whole credit pool drains in half a heartbeat deadline. 31 of the link's 32
-places are held by downloads, idle followers, clients that stopped reading and calls whose `cancel` is not
-answered yet, while events of 1 KiB and commands flow at half that rate, in each direction. The clients that
+is the one at which the link's whole credit pool drains in half a heartbeat deadline. The scenario configures
+10 places and a pool of 20 frames, about a third of the defaults: the events a second follow from the pool,
+and at this size a busy machine carries them, so what is judged is the link and not the machine's CPU. Nine of
+the ten places are held by downloads, idle followers, clients that stopped reading and calls whose `cancel` is
+not answered yet, while events of 1 KiB and commands flow at half that rate, in each direction. Those that
+flowed while the places were being taken are committed before the judged time begins. The clients that
 stopped reading hold all the credit that is lent, so a download that is read gets its own frame at a time:
 a worker has at most 32 events on the way, which reach half the rate only past little data.
 
@@ -48,7 +51,6 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
-from ralphd.dist.controller import config as configuration
 from ralphd.dist.controller import start
 from ralphd.dist.protocol import codec, engine_records, frames
 from ralphd.dist.protocol.clock import SystemClock
@@ -77,10 +79,13 @@ PROGRAM = [sys.executable, "-m", "tests.component.distributed.test_dist_stream_s
 SCALE = math.ceil(wait_scale())  # the one multiplier of every compared limit
 INTERVAL = SCALE  # both ends' heartbeat interval, seconds
 # It sets the link's rate, so it is long enough for a busy agent to carry that rate
-DEADLINE = 18 * SCALE  # both ends' heartbeat deadline: what everything below is to be within
+DEADLINE = 15 * SCALE  # both ends' heartbeat deadline: what everything below is to be within
 CALL_LIMIT = 4 * DEADLINE  # past the time for which the calls being cancelled stay unanswered
-PLACES = configuration.LIMITS["link_max_calls"]
-POOL_BYTES = configuration.LIMITS["link_credit_frames"] * frames.MAX_DATA_BYTES
+# Fewer places than a link has by default: two of each kind of call and one more, all but one taken, at a
+# load that a busy machine carries. The ratios and the deadlines are what is judged, not the pool's size.
+PLACES = 10
+POOL = 2 * PLACES  # frames: the least that the configuration allows
+POOL_BYTES = POOL * frames.MAX_DATA_BYTES
 RATE = POOL_BYTES / (DEADLINE / 2)  # bytes a second each way: the pool drains in half a deadline
 HALF = RATE / 2  # what events, commands and their acknowledgements take of it
 
@@ -93,9 +98,9 @@ COMMAND_RATE = (HALF - ACKS) / (COMMAND_BYTES + 500)  # commands a second
 SERVICE = frozenset({"open", "grant", "cancel", "head", "data", "end", "error", "mark"})
 
 DOWNLOADS = 2  # that read all the time
-STOPPED = 8  # that read their head and no more
-FOLLOWERS = 18  # of a run that says nothing further
-CANCELLED = 3  # left by their clients, their cancels not yet answered
+STOPPED = 3  # that read their head and no more
+FOLLOWERS = 2  # of a run that says nothing further
+CANCELLED = 2  # left by their clients, their cancels not yet answered
 ARTIFACT = "big.bin"
 ARTIFACT_BYTES = 8 * 1024 * 1024  # more than any download gets of it while the test runs
 ADDRESS_MARGIN = 64 * 1024 * 1024  # what the worker leaves of its address space, at the least
@@ -148,11 +153,13 @@ class Flow:
         self.first = position(one)
         self.commands: list[asyncio.Task] = []
         self.allowed = self.first  # the events let out
+        self.held = False
+        self.events_began = self.began
         self.samples: list[tuple[float, int, int]] = []  # when, the events let out and those committed
 
     def step(self) -> None:
         now = self.clock.monotonic()
-        allowed = self.first + int((now - self.began) * EVENT_RATE)
+        allowed = self.allowed if self.held else self.first + int((now - self.events_began) * EVENT_RATE)
         if allowed != self.allowed:  # a write of the file the engine reads, so only when it says more
             self.one.allow(allowed)
             self.allowed = allowed
@@ -162,6 +169,9 @@ class Flow:
             ))
         if not self.samples or now - self.samples[-1][0] >= 0.25:
             self.samples.append((now, allowed, position(self.one)))
+
+    def resume(self) -> None:
+        self.held, self.first, self.events_began = False, self.allowed, self.clock.monotonic()
 
     async def until(self, there: Callable[[float], Any], what: str) -> Any:
         """Let the flow run until `there` of the time gives something."""
@@ -250,6 +260,10 @@ async def starved(one: Stack, relay: PacedRelay, properties: list, judging: Any)
         )
         relay.park = None  # those are kept; the answers from here on come
         await flow.until(lambda now: now - flow.began >= DEADLINE / 4 or None, "the link to fill")
+        # what waited while the places were taken would count in the window as well
+        flow.held = True
+        await flow.until(lambda now: position(one) >= flow.allowed or None, "the events to catch up")
+        flow.resume()
 
         def taken() -> None:
             assert account.taken_places == PLACES - 1
@@ -360,6 +374,7 @@ def scenario(capsys, directory: Path, properties: list, judging: Any) -> None:
         "listen_host": own_host(), "listen_port": 0,
         "catalogue": str(directory / "catalogue.db"), "admin_socket": str(directory / "admin.sock"),
         "heartbeat_interval": INTERVAL, "heartbeat_deadline": DEADLINE, "call_limit": CALL_LIMIT,
+        "link_max_calls": PLACES, "link_credit_frames": POOL,
         "auth": "none", "node_auth": "none", "api_host": "127.0.0.1", "api_port": 0,
         # past the test: a client that stops reading keeps its place
         "download_stall_timeout": 100 * DEADLINE, "viewer_stall_timeout": 100 * DEADLINE,
