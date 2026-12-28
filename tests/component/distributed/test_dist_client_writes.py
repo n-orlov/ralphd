@@ -384,6 +384,7 @@ def test_exit_code_1_is_refused(tmp_path, capsys) -> None:
     ["abort", "r", "--reason", "x"], ["start", "--prd", "p.md"], ["resume", "r", "--iterations", "+1"],
     ["rm", "r"], ["rm", "r", "--yes", "--force"], ["abort", "r", "--request-id", " x"],
     ["abort", "r", "--timeout", "0"], ["start", "--payload", os.devnull],
+    ["budget", "r", "5", "--timeout", "+600"],
 ])
 def test_exit_code_2_is_usage_and_nothing_is_sent(tmp_path, capsys, argv: list[str]) -> None:
     with Scripted(Answers(document({}))) as server:

@@ -81,8 +81,9 @@ def _seconds(text: str) -> float:
         found = float(text)
     except ValueError:
         found = 0.0
-    if not 0 < found < 10**9:
-        raise argparse.ArgumentTypeError("not a number of seconds")
+    # `+N` tops up a job's wall clock in `ralphctl`: that is not this option's meaning
+    if text.startswith("+") or not 0 < found < 10**9:
+        raise argparse.ArgumentTypeError("not a number of seconds, which this client waits at most")
     return found
 
 
