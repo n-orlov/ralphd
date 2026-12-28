@@ -7,16 +7,27 @@ import json
 import os
 import re
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict
 from typing import Any, NoReturn
 
-from ralphd.dist.client import connection, contexts, selection, session
-from ralphd.dist.client.failure import DONE, REFUSED, USAGE, Failed
+from ralphd.dist.client import connection, contexts, selection, session, views
+from ralphd.dist.client.failure import DONE, INTERRUPTED, REFUSED, USAGE, Failed, Refusal
+from ralphd.dist.client.output import Out, one_line
 
 PROG = "python -m ralphd.dist.client"
 # where argparse's messages repeat what was given: all of it up to the choices there are
 _QUOTED = re.compile(r"(unrecognized arguments|invalid choice|ignored explicit argument)\b.*?(?=$| \(choose from)", re.DOTALL)
+
+
+class _NeedsEngine(argparse.Action):
+    """An option of ``ralphctl`` whose meaning needs the real engine: refused by its name (PRD G.1)."""
+
+    def __init__(self, option_strings: Sequence[str], dest: str, **kwargs: Any) -> None:
+        super().__init__(option_strings, dest, **{**kwargs, "help": argparse.SUPPRESS, "default": argparse.SUPPRESS})
+
+    def __call__(self, parser: argparse.ArgumentParser, *_: Any) -> NoReturn:
+        parser.error(f"{self.option_strings[0]} is not offered: it needs the real engine")
 
 
 class _Parser(argparse.ArgumentParser):
@@ -48,7 +59,63 @@ def parser() -> argparse.ArgumentParser:
     does.add_parser("ls").add_argument("--json", action="store_true")
 
     verbs.add_parser("whoami", help="who the credential is").add_argument("--json", action="store_true")
+    _reads(verbs)
     return top
+
+
+def _count(least: int) -> Callable[[str], int]:
+    def read(text: str) -> int:
+        if not (text.isascii() and text.isdigit() and len(text) < 10 and int(text) >= least):
+            raise argparse.ArgumentTypeError(f"not a whole number from {least}")
+        return int(text)
+
+    return read
+
+
+def _reads(verbs: Any) -> None:
+    """The reads. Each takes ``--json``, and ``--raw`` to have a terminal sent what a run produced as
+    it is."""
+    printed = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    printed.add_argument("--json", action="store_true")
+    printed.add_argument("--raw", action="store_true", help="do not escape control characters on a terminal")
+
+    def verb(name: str, says: str, *, of_run: bool = True) -> argparse.ArgumentParser:
+        made = verbs.add_parser(name, help=says, parents=[printed])
+        if of_run:
+            made.add_argument("run_id")
+        return made
+
+    runs = verb("runs", "the runs", of_run=False)
+    runs.add_argument("--node")
+    for option in ("--state", "--sort"):
+        runs.add_argument(option, nargs="?", action=_NeedsEngine)
+    runs.add_argument("--reverse", nargs=0, action=_NeedsEngine)
+
+    verb("status", "one run's status")
+    tasks = verb("tasks", "one run's tasks")
+    tasks.add_argument("--approach", nargs="?", action=_NeedsEngine)
+    tasks.add_argument("--all", nargs=0, action=_NeedsEngine)
+
+    logs = verb("logs", "a run's logs")
+    logs.add_argument("--iteration", type=_count(1))
+    logs.add_argument("--tail", type=_count(0), help="the last so many lines")
+    logs.add_argument("-f", "--follow", action="store_true")
+
+    iteration = verb("iteration", "one iteration's record and log")
+    iteration.add_argument("number", type=_count(1))
+    iteration.add_argument("--no-log", action="store_true")
+
+    verb("docs", "a run's state documents").add_argument("name", nargs="?")
+    verb("cost", "what a run spent")
+    artifacts = verb("artifacts", "the files a run left")
+    artifacts.add_argument("action", nargs="?", choices=["ls", "show", "pull"], default="ls")
+    artifacts.add_argument("name", nargs="?", help="with `show` an artifact's name, with `pull` a directory")
+    verb("events", "a run's events")
+    verb("nodes", "the nodes", of_run=False)
+    audit = verb("audit", "the audit log", of_run=False)
+    for option in ("--principal", "--action", "--target"):
+        audit.add_argument(option)
+    audit.add_argument("--newest", action="store_true", help="newest first")
 
 
 def main(argv: Sequence[str], env: Mapping[str, str] | None = None) -> int:
@@ -60,20 +127,36 @@ def main(argv: Sequence[str], env: Mapping[str, str] | None = None) -> int:
     try:
         if args.verb == "context":
             _context(env, args)
-        else:
+        elif args.verb == "whoami":
             _whoami(env, args)
+        else:
+            return _read(env, args)
+    except Refusal as refused:
+        if getattr(args, "json", False):
+            Out().document(refused.document)
+        print(f"ralphd client: {one_line(str(refused))}", file=sys.stderr)
+        return refused.code
     except Failed as failed:
-        print(f"ralphd client: {failed}", file=sys.stderr)
+        print(f"ralphd client: {one_line(str(failed))}", file=sys.stderr)
         return failed.code
+    except KeyboardInterrupt:
+        return INTERRUPTED
+    except BrokenPipeError:  # whoever read the output has left
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return DONE
     except OSError as error:
         print(f"ralphd client: {error}", file=sys.stderr)
         return USAGE
     return DONE
 
 
-def _whoami(env: Mapping[str, str], args: argparse.Namespace) -> None:
+def _session(env: Mapping[str, str], args: argparse.Namespace) -> session.Session:
     target = selection.select(env, args.controller, args.token_file)
-    asking = session.Session(env, target)
+    return session.Session(env, target)
+
+
+def _whoami(env: Mapping[str, str], args: argparse.Namespace) -> None:
+    asking = _session(env, args)
     try:
         who = asking.get("/api/v1/whoami")
     finally:
@@ -82,6 +165,48 @@ def _whoami(env: Mapping[str, str], args: argparse.Namespace) -> None:
         print(json.dumps(who))
     else:
         print(f"{who.get('name')} ({who.get('role')}), {who.get('id')}")
+
+
+def _read(env: Mapping[str, str], args: argparse.Namespace) -> int:
+    asking = _session(env, args)
+    out = Out(raw=args.raw)
+    try:
+        if args.verb == "runs":
+            views.runs(asking, out, args.node, args.json)
+        elif args.verb == "status":
+            views.status(asking, out, args.run_id, args.json)
+        elif args.verb == "tasks":
+            views.tasks(asking, out, args.run_id, args.json)
+        elif args.verb == "logs":
+            return views.logs(
+                asking, out, args.run_id, iteration=args.iteration, tail=args.tail, following=args.follow,
+                as_json=args.json,
+            )
+        elif args.verb == "iteration":
+            views.iteration(asking, out, args.run_id, args.number, no_log=args.no_log, as_json=args.json)
+        elif args.verb == "docs":
+            views.docs(asking, out, args.run_id, args.name, args.json)
+        elif args.verb == "cost":
+            views.cost(asking, out, args.run_id, args.json)
+        elif args.verb == "artifacts":
+            views.artifacts(asking, out, args.run_id, args.action, args.name, args.json)
+        elif args.verb == "events":
+            views.events(asking, out, args.run_id, args.json)
+        elif args.verb == "nodes":
+            views.nodes(asking, out, args.json)
+        else:
+            _audit(asking, out, args)
+    finally:
+        asking.close()
+    return DONE
+
+
+def _audit(asking: session.Session, out: Out, args: argparse.Namespace) -> None:
+    given = vars(args)
+    query = {name: given[name] for name in ("principal", "action", "target") if given[name] is not None}
+    if args.newest:
+        query["order"] = "newest"
+    views.audit(asking, out, query, args.json)
 
 
 def _context(env: Mapping[str, str], args: argparse.Namespace) -> None:

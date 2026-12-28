@@ -615,8 +615,57 @@ controller's API. It uses the standard library alone and needs no extra. Its ver
 | `context ls [--json]` | the contexts, the current one marked |
 | `context rm <name>` | forgets it |
 | `whoami [--json]` | the id, name and role of the credential |
+| `runs [--node <name>]` | the runs, one line each |
+| `status <run>` | the run's row and its `status.json` |
+| `tasks <run>` | the tasks of its `tasks.json` |
+| `logs <run> [--iteration N] [--tail N] [-f, --follow]` | [the logs](#logs), their bytes |
+| `iteration <run> N [--no-log]` | one iteration's record, then its log |
+| `docs <run> [name]` | the state documents, or one of them |
+| `cost <run>` | each iteration's recorded usage and the total |
+| `artifacts <run> [ls]` | the run's artifacts, each with its size |
+| `artifacts <run> show <name>` | one artifact, to standard output once it is whole |
+| `artifacts <run> pull [directory]` | every artifact, into `./artifacts` or the directory given |
+| `events <run>` | the run's committed events |
+| `nodes` | the nodes, each `online` or `offline`, and what keeps one from work |
+| `audit [--principal <id>] [--action <action>] [--target <target>] [--newest]` | the audit log |
 
 A controller's URL is `http://host[:port]` or `https://host[:port]`, with no user, path, query or fragment.
+
+### What the reads print
+
+Each of the reads above prints what the API answers, all pages of a listing, one line for one thing; with
+`--json` it prints the answer as one JSON document, a listing as `{"items": [...]}`. `status --json` is
+`{"run": <the run's row>, "status": <status.json>}`, a document or an artifact `{"name", "text"}`, with
+`base64` in place of `text` for bytes that are not UTF-8, and `logs --json` one line for each window or each
+message of the stream.
+
+**What is stale is marked in both.** A run whose node has no welcomed link is `stale (last contact <time>)`
+in `runs` and `status`, as `stale` and `last_contact` are in their JSON; a node without one is `offline`.
+[A history that is unavailable](#when-the-worker-is-not-there) ends the command with exit code 4, saying
+that the node is stale and when it was last heard; with `--json` the refusal's body is printed, which for
+`status` is the `refusal` beside the `run`, its `status` then `null`.
+
+`logs` writes every byte there is, and with `--iteration` those of one iteration. `--tail N` writes the last
+N lines. `--follow` goes on with [the log stream](#streaming): a stream that is cut or dropped as stalled,
+or whose controller is restarting or busy, is asked for again from the cursor after the last bytes written,
+for as long as it takes, so that what is written is the log's bytes, each once. It ends at the stream's
+`end`, or with its `error`, and with `--iteration` when a later iteration's log begins. That a node is
+offline is said on standard error.
+
+`artifacts pull` puts each file under its name in the directory, and only once it is whole and of one
+version. A download that is cut goes on with `Range` and `If-Range` on the first answer's `ETag`: a `206` is
+taken only when its `Content-Range` starts where the file stopped and ends at the end of a file of the same
+length, and its body is exactly that long; a `200` starts the file again. A `206` that is otherwise, one
+that is itself cut included, ends the pull with no file under that name. An artifact whose name has an
+empty, `.` or `..` part or a control character makes the pull write nothing, and no link in the directory
+is followed out of it.
+
+**On a terminal, control characters are escaped.** When standard output is a terminal, every control
+character in what is printed is written as `\x1b` and the like (`\u009b` in JSON), newlines and tabs of a
+log or a document excepted, unless `--raw` is given. Elsewhere the bytes are written as they came.
+
+An option of `ralphctl` whose meaning needs the real engine is refused by its name: `runs --state`,
+`--sort` and `--reverse`, and `tasks --approach` and `--all`.
 
 ### Contexts
 
@@ -658,7 +707,8 @@ is followed. No proxy is used: those the environment names are ignored.
 | 1 | refused, by the controller or by the client (a plaintext URL off loopback, a changed controller id) |
 | 2 | usage: an argument, a context, a token file or a CA file that does not do |
 | 3 | not authenticated or not allowed (`401`, `403`) |
-| 4 | no controller answered: unreachable, a certificate that does not verify, a redirect, a connection closed after the controller id |
+| 4 | no controller answered: unreachable, a certificate that does not verify, a redirect, a connection closed after the controller id; a history that is unavailable or incomplete; a download that was not given whole |
+| 130 | interrupted by the user |
 
 ## The command line
 

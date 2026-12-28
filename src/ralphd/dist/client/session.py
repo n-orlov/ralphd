@@ -7,13 +7,16 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from http.client import HTTPException, HTTPResponse, IncompleteRead
 from typing import Any
+from urllib.parse import urlencode
 
 from ralphd.dist.client import connection, contexts, selection
-from ralphd.dist.client.failure import DENIED, REFUSED, UNREACHABLE, Failed
+from ralphd.dist.client.failure import DENIED, REFUSED, UNREACHABLE, Failed, Refusal
 
 META = "/api/v1/meta"
+PAGE = 100  # rows of a listing that one request asks for
 _REASON = re.compile(r"[a-z0-9_]{1,64}\Z")
 _ID = re.compile(r"[0-9A-Za-z_-]{1,128}\Z")
 
@@ -29,11 +32,51 @@ class Session:
 
     def get(self, path: str) -> dict[str, Any]:
         """The document that answers a read of `path`."""
+        answer = self.open(path)
+        return answered(answer.status, self.connection.read(answer))
+
+    def open(self, path: str, headers: Mapping[str, str] | None = None) -> HTTPResponse:
+        """A read of `path` as far as its answer's head (``Connection.open``)."""
         known = self.target.context is not None
         if known:
             self._same_controller()
-        headers = {} if self.target.token is None else {"Authorization": f"Bearer {self.target.token}"}
-        return answered(*self.connection.ask("GET", path, headers=headers, same=known))
+        sent = dict(headers or {})
+        if self.target.token is not None:
+            sent["Authorization"] = f"Bearer {self.target.token}"
+        return self.connection.open("GET", path, headers=sent, same=known)
+
+    def refused(self, answer: HTTPResponse) -> Failed:
+        """The refusal that `answer`, which is no success, says in its body."""
+        try:
+            answered(answer.status, self.connection.read(answer))
+        except Failed as failed:
+            return failed
+        return Failed(UNREACHABLE, f"{self.target.address} answered {answer.status} where it was not to")
+
+    def body(self, answer: HTTPResponse) -> bytes:
+        """The whole body of a success, however long; one that is cut is none."""
+        parts = []
+        try:
+            while part := answer.read(1 << 16):
+                parts.append(part)
+            if answer.length:
+                raise IncompleteRead(b"")
+        except (OSError, HTTPException) as error:
+            raise self.connection.broken(error) from None
+        return b"".join(parts)
+
+    def pages(self, path: str, query: Mapping[str, str] | None = None) -> Iterator[list[Any]]:
+        """The items of the listing at `path`, page by page."""
+        asked = {**(query or {}), "limit": str(PAGE)}
+        while True:
+            document = self.get(f"{path}?{urlencode(asked)}")
+            items, cursor = document.get("items"), document.get("cursor")
+            if not isinstance(items, list) or not isinstance(cursor, (str, type(None))):
+                raise Failed(UNREACHABLE, f"{self.target.address} answered what is no page")
+            yield items
+            if cursor is None or cursor == asked.get("cursor"):
+                return
+            asked["cursor"] = cursor
 
     def _same_controller(self) -> None:
         found = answered(*self.connection.ask("GET", META)).get("controller_id")
@@ -69,6 +112,24 @@ def answered(status: int, body: bytes) -> dict[str, Any]:
         if not isinstance(document, dict):
             raise Failed(UNREACHABLE, f"the answer is none of a controller (status {status})")
         return document
-    reason = document.get("reason") if isinstance(document, dict) else None
+    raise refusal(status, document)
+
+
+def refusal(status: int, document: Any) -> Refusal:
+    """What a controller's refusal says, `document` being its body: a history that is not to be had is
+    said so, with what the controller knows of the node (E.5)."""
+    document = document if isinstance(document, dict) else {}
+    reason = document.get("reason")
     said = reason if isinstance(reason, str) and _REASON.match(reason) else "no reason given"
-    raise Failed(DENIED if status in (401, 403) else REFUSED, f"refused: {status} {said}")
+    message = f"refused: {status} {said}"
+    code = DENIED if status in (401, 403) else REFUSED
+    if document.get("history") == "unavailable":
+        code = UNREACHABLE
+        node = document.get("node")
+        stale = f"; {node} is stale, last contact {document.get('last_contact') or 'unknown'}"
+        message += f": the history is unavailable{stale if document.get('stale') is True else ''}"
+    elif status == 502:
+        code = UNREACHABLE
+        where = document.get("iteration")
+        message += f": the history is unavailable{'' if where is None else f' at iteration {where}'}"
+    return Refusal(code, message, status, document)

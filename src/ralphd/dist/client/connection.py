@@ -12,7 +12,7 @@ from __future__ import annotations
 import ssl
 from collections.abc import Mapping
 from dataclasses import dataclass
-from http.client import HTTPConnection, HTTPException, HTTPSConnection, IncompleteRead
+from http.client import HTTPConnection, HTTPException, HTTPResponse, HTTPSConnection, IncompleteRead
 from urllib.parse import urlsplit
 
 from ralphd.dist.client.failure import REFUSED, UNREACHABLE, USAGE, Failed
@@ -100,7 +100,7 @@ class Connection:
             raise Failed(REFUSED, f"plaintext_off_loopback: {host} is not connected on loopback")
         return made
 
-    def ask(
+    def open(
         self,
         method: str,
         path: str,
@@ -108,9 +108,11 @@ class Connection:
         headers: Mapping[str, str] | None = None,
         body: bytes | None = None,
         same: bool = False,
-    ) -> tuple[int, bytes]:
-        """One request and its whole answer. A redirect is no answer. With `same` the request goes on the
-        connection that gave the last answer or not at all: another one may lead to another controller."""
+    ) -> HTTPResponse:
+        """One request, and its answer's head; the body is the caller's to read, after which, unless it
+        read all of it, the connection is closed. A redirect is no answer. With `same` the request goes on
+        the connection that gave the last answer or not at all: another one may lead to another
+        controller."""
         if self._open is None or self._open.sock is None:
             if same:
                 raise Failed(
@@ -121,16 +123,40 @@ class Connection:
         try:
             self._open.request(method, path, body=body, headers=dict(headers or {}))
             answer = self._open.getresponse()
+        except (OSError, HTTPException) as error:
+            raise self.broken(error) from None
+        if 300 <= answer.status < 400:
+            self.close()
+            raise Failed(UNREACHABLE, f"{self.to} answered a redirect ({answer.status}), which is never followed")
+        return answer
+
+    def read(self, answer: HTTPResponse) -> bytes:
+        """The whole body of an answer that is no longer than a document."""
+        try:
             read = answer.read(MAX_ANSWER + 1)
             if answer.length or len(read) > MAX_ANSWER:
                 raise IncompleteRead(b"")
         except (OSError, HTTPException) as error:
-            self.close()
-            raise Failed(UNREACHABLE, f"{self.to} gave no whole answer ({type(error).__name__})") from None
-        if 300 <= answer.status < 400:
-            self.close()
-            raise Failed(UNREACHABLE, f"{self.to} answered a redirect ({answer.status}), which is never followed")
-        return answer.status, read
+            raise self.broken(error) from None
+        return read
+
+    def broken(self, error: Exception) -> Failed:
+        """The connection is closed after `error`, and this is what is said of it."""
+        self.close()
+        return Failed(UNREACHABLE, f"{self.to} gave no whole answer ({type(error).__name__})")
+
+    def ask(
+        self,
+        method: str,
+        path: str,
+        *,
+        headers: Mapping[str, str] | None = None,
+        body: bytes | None = None,
+        same: bool = False,
+    ) -> tuple[int, bytes]:
+        """One request and its whole answer, as `open` sends it."""
+        answer = self.open(method, path, headers=headers, body=body, same=same)
+        return answer.status, self.read(answer)
 
     def close(self) -> None:
         if self._open is not None:

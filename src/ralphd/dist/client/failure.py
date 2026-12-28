@@ -9,6 +9,7 @@ DENIED = 3  # not authenticated, or not allowed
 UNREACHABLE = 4  # no controller answered, or the history is unavailable
 UNKNOWN = 5  # the outcome of a write is not known
 TIMEOUT = 124  # ``--timeout`` passed
+INTERRUPTED = 130  # by the user, as a shell says it
 
 
 class Failed(Exception):
@@ -17,3 +18,12 @@ class Failed(Exception):
     def __init__(self, code: int, message: str) -> None:
         super().__init__(message)
         self.code = code
+
+
+class Refusal(Failed):
+    """A request that the controller refused, with what it said."""
+
+    def __init__(self, code: int, message: str, status: int, document: dict) -> None:
+        super().__init__(code, message)
+        self.status = status
+        self.document = document

@@ -1,0 +1,431 @@
+"""``artifacts pull`` and ``show`` (PRD G.1, E.4): a file is put under its name only whole and of one
+version.
+
+The client runs in a thread of the test over a home of its own. The first cases ask the real controller,
+with node-a's worker linked to it through the fault proxy and a TCP tap in front of the API: a download cut
+after the last binary frame and before the worker's ``end``, a file replaced between two parts, an empty
+file. The others ask a server of the test that answers as scripted, for what a controller never sends:
+each fault of a ``206``, and names that would leave the destination.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hashlib
+import json
+import os
+import re
+import socketserver
+import threading
+from collections.abc import Callable
+from pathlib import Path
+
+import pytest
+
+from ralphd.testing.distfake import needs
+
+needs.require_websockets()
+
+from ralphd.dist.client import cli, failure, pull
+from ralphd.dist.protocol import frames
+from ralphd.testing.distfake.clock import FakeClock
+from ralphd.testing.distfake.proxy import FrameProxy, of_type
+from ralphd.testing.distfake.relay import FrameRelay
+from tests.component.distributed.test_dist_api_gate import listening, token
+from tests.component.distributed.test_dist_history_reads import world, written  # noqa: F401 - fixtures
+from tests.component.distributed.test_dist_worker_start import node  # noqa: F401 - a fixture
+from tests.event_wait import wait_bound, wait_for_event_async
+
+pytestmark = pytest.mark.component
+
+
+# --- what the client's tests share -------------------------------------------------------------------
+
+
+class Tap:
+    """A TCP forwarder in front of the API: it keeps what each connection sends and gets, and cuts one
+    where the test says."""
+
+    def __init__(self, port_of: Callable[[], int]) -> None:
+        self.port_of = port_of
+        self.port = 0
+        self.sent: list[bytearray] = []  # by connection
+        self.got: list[bytearray] = []
+        self.cut_at: int | None = None  # the next connection that gets more than this is cut there
+        self.at_cut: Callable[[], None] = lambda: None
+        self.cuts = 0
+        self._open: set[asyncio.StreamWriter] = set()
+
+    async def __aenter__(self) -> Tap:
+        self._server = await asyncio.start_server(self._accept, "127.0.0.1", 0)
+        self.port = self._server.sockets[0].getsockname()[1]
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        self._server.close()
+        self.cut()
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    def cut(self) -> None:
+        """Close every connection there is."""
+        for writer in list(self._open):
+            writer.transport.abort()
+        self._open.clear()
+
+    async def _accept(self, client_read: asyncio.StreamReader, client_write: asyncio.StreamWriter) -> None:
+        try:
+            server_read, server_write = await asyncio.open_connection("127.0.0.1", self.port_of())
+        except OSError:
+            client_write.close()  # the controller is away
+            return
+        sent, got = bytearray(), bytearray()
+        self.sent.append(sent)
+        self.got.append(got)
+        ends = (client_write, server_write)
+        self._open.update(ends)
+
+        async def pipe(reader, writer, kept: bytearray, answer: bool) -> None:
+            with contextlib.suppress(ConnectionError, OSError):
+                while data := await reader.read(1 << 16):
+                    if answer and self.cut_at is not None and len(kept) + len(data) > self.cut_at:
+                        data, self.cut_at = data[: self.cut_at - len(kept)], None
+                        kept += data
+                        writer.write(data)
+                        await writer.drain()
+                        self.cuts += 1
+                        self.at_cut()
+                        break
+                    kept += data
+                    writer.write(data)
+                    await writer.drain()
+            for end in ends:
+                end.close()
+
+        await asyncio.gather(
+            pipe(client_read, server_write, sent, False), pipe(server_read, client_write, got, True)
+        )
+
+    def asked(self) -> list[dict[str, str]]:
+        """The head of each request, its names in lower case and its request line under ``""``."""
+        heads = []
+        for sent in self.sent:
+            for head in bytes(sent).decode("latin-1").split("\r\n\r\n")[:-1]:
+                first, *lines = head.split("\r\n")
+                named = (line.partition(":") for line in lines)
+                heads.append({"": first} | {name.lower(): value.strip() for name, _, value in named})
+        return heads
+
+    def statuses(self) -> list[int]:
+        return [int(found) for got in self.got for found in re.findall(rb"HTTP/1\.1 (\d{3}) ", bytes(got))]
+
+
+class Scripted:
+    """A server of the test on loopback: `script` gives the bytes that answer each request, by its path
+    and headers, and whether the connection stays open for another."""
+
+    def __init__(self, script: Callable[[str, dict[str, str]], tuple[bytes, bool]]) -> None:
+        self.script = script
+        self.asked: list[tuple[str, dict[str, str]]] = []
+        outer = self
+
+        class Handler(socketserver.StreamRequestHandler):
+            timeout = wait_bound()
+
+            def handle(self) -> None:
+                while first := self.rfile.readline():
+                    headers = {}
+                    while (line := self.rfile.readline().decode("latin-1").strip()):
+                        name, _, value = line.partition(":")
+                        headers[name.lower()] = value.strip()
+                    path = first.decode("latin-1").split()[1]
+                    outer.asked.append((path, headers))
+                    answer, stays = outer.script(path, headers)
+                    with contextlib.suppress(ConnectionError):
+                        self.wfile.write(answer)
+                    if not stays:
+                        return
+
+        self._server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
+        self._server.daemon_threads = True
+
+    def __enter__(self) -> Scripted:
+        self._thread = threading.Thread(target=self._server.serve_forever, args=(0.02,), daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(wait_bound())
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self._server.server_address[1]}"
+
+
+def head(status: str, *lines: str) -> bytes:
+    return "".join(f"{line}\r\n" for line in (f"HTTP/1.1 {status}", *lines, "")).encode("latin-1")
+
+
+def answer(body: bytes, *lines: str, status: str = "200 OK") -> bytes:
+    return head(status, f"Content-Length: {len(body)}", *lines) + body
+
+
+def environment(home: Path, url: str, bearer: str | None = None) -> dict[str, str]:
+    env = {"HOME": str(home), "RALPHD_CONTROLLER": url}
+    return env if bearer is None else env | {"RALPHD_TOKEN": bearer}
+
+
+def left_under(root: Path) -> list[str]:
+    """Every file and link below `root`, by its name there."""
+    return sorted(
+        str(path.relative_to(root)) for path in root.rglob("*") if path.is_symlink() or not path.is_dir()
+    )
+
+
+# --- the real controller ------------------------------------------------------------------------------
+
+
+@contextlib.asynccontextmanager
+async def stack(world, node):  # noqa: F811
+    """The controller with its API, node-a's worker linked to it through the fault proxy, run-1's history
+    written, and the tap in front of the API."""
+    proxy = FrameProxy(clock=FakeClock())
+    async with node.launching(), world.listening() as url, FrameRelay(proxy, url, name="node-a") as relay:
+        await node.take_assignments()
+        written(node)
+        async with node.running(relay.url), listening(world) as port, Tap(lambda: port) as tap:
+            await world.welcomed()
+            await wait_for_event_async(lambda: node.clock.armed_in(1000) or None, what="the heartbeat timer")
+            yield proxy, tap, node.run_root / "run-1" / "artifacts"
+
+
+async def pulled(node, env: dict[str, str], destination: Path, meanwhile=lambda: None) -> int:  # noqa: F811
+    """The exit code of a pull of run-1, `node`'s clock moved on so that a link that was cut comes back."""
+    task = asyncio.create_task(
+        asyncio.to_thread(cli.main, ["artifacts", "run-1", "pull", str(destination)], env)
+    )
+
+    def look():
+        meanwhile()
+        node.clock.advance(1)
+        return task.done() or None
+
+    await wait_for_event_async(look, what="the pull to end")
+    return task.result()
+
+
+def content(name: str, size: int) -> bytes:
+    return (hashlib.shake_256(name.encode()).digest(size)) if size else b""
+
+
+@pytest.mark.parametrize("size", [0, 3 * frames.MAX_DATA_BYTES + 17])
+async def test_a_cut_after_the_last_data_frame_and_before_the_end_is_resumed(
+    world, node, tmp_path, size  # noqa: F811
+) -> None:
+    async with stack(world, node) as (proxy, tap, artifacts):
+        (artifacts / "report.txt").write_bytes(content("cut", size))
+        ends: list[bytes | str] = []
+
+        def the_download_s(data) -> bool:  # the first `end` is the list's
+            if of_type("end")(data):
+                ends.append(data)
+            return len(ends) == 2
+
+        proxy.set_mode("drop", sender=frames.WORKER, match=the_download_s, count=1)
+        cut = []
+
+        def meanwhile() -> None:
+            if not cut and any(of_type("end")(one.data) for one in proxy.lost):
+                proxy.set_mode("cut", name="node-a")
+                proxy.set_mode("pass", name="node-a")
+                cut.append(True)
+
+        env = environment(tmp_path, tap.url, token(world, "viewer"))
+        assert await pulled(node, env, tmp_path / "out", meanwhile) == failure.DONE
+    assert cut
+    assert left_under(tmp_path / "out") == ["report.txt"]
+    assert (tmp_path / "out" / "report.txt").read_bytes() == content("cut", size)
+    downloads = [one for one in tap.asked() if "/artifacts/report.txt " in one[""]]
+    assert len(downloads) > 1
+    if size:  # all but the last byte had come: that byte was asked for, of that version
+        assert downloads[1]["range"] == f"bytes={size - 1}-"
+        assert downloads[1]["if-range"].startswith('"')
+        assert 206 in tap.statuses()
+    else:  # nothing of an empty file's answer comes before the `end`: it is asked for whole again
+        assert not any("range" in one for one in downloads)
+
+
+@pytest.mark.parametrize("replaced", [False, True], ids=["the same file", "another of equal length"])
+async def test_a_download_cut_between_two_parts_is_whole_and_of_one_version(
+    world, node, tmp_path, replaced  # noqa: F811
+) -> None:
+    size = 4 * frames.MAX_DATA_BYTES
+    first, second = content("first", size), content("second", size)
+    async with stack(world, node) as (_, tap, artifacts):
+        (artifacts / "report.txt").unlink()
+        (artifacts / "big.bin").write_bytes(first)
+
+        def replace() -> None:
+            if replaced:
+                (artifacts / ".new").write_bytes(second)
+                os.replace(artifacts / ".new", artifacts / "big.bin")
+
+        tap.at_cut = replace
+        tap.cut_at = 2 * frames.MAX_DATA_BYTES  # past the list, in the middle of the file
+        env = environment(tmp_path, tap.url, token(world, "viewer"))
+        assert await pulled(node, env, tmp_path / "out") == failure.DONE
+    assert tap.cuts == 1
+    assert left_under(tmp_path / "out") == ["big.bin"]
+    assert (tmp_path / "out" / "big.bin").read_bytes() == (second if replaced else first)
+    resumed = [one for one in tap.asked() if "range" in one]
+    assert len(resumed) == 1
+    assert re.match(r"bytes=[1-9][0-9]*-\Z", resumed[0]["range"])
+    assert resumed[0]["if-range"].startswith('"')
+    assert tap.statuses()[-1] == (200 if replaced else 206)
+
+
+async def test_an_empty_file_and_a_tree_are_pulled_and_shown(world, node, tmp_path, capsysbinary) -> None:  # noqa: F811
+    async with stack(world, node) as (_, tap, artifacts):
+        (artifacts / "empty").write_bytes(b"")
+        (artifacts / "a b" / "c#?%").mkdir(parents=True)
+        (artifacts / "a b" / "c#?%" / "d é").write_bytes(b"deep\x00\x1b\n")
+        env = environment(tmp_path, tap.url, token(world, "viewer"))
+        assert await pulled(node, env, tmp_path / "out") == failure.DONE
+        capsysbinary.readouterr()
+        run = lambda *argv: asyncio.to_thread(cli.main, ["artifacts", "run-1", *argv], env)  # noqa: E731
+        assert await run("show", "a b/c#?%/d é") == failure.DONE
+        assert capsysbinary.readouterr().out == b"deep\x00\x1b\n"
+        assert await run("show", "empty") == failure.DONE
+        assert capsysbinary.readouterr().out == b""
+        assert await run("show", "a b/c#?%/d é", "--json") == failure.DONE
+        assert json.loads(capsysbinary.readouterr().out) == {"name": "a b/c#?%/d é", "text": "deep\x00\x1b\n"}
+        assert await run("show", "none") == failure.REFUSED
+    assert left_under(tmp_path / "out") == ["a b/c#?%/d é", "empty", "report.txt"]
+    assert (tmp_path / "out" / "empty").read_bytes() == b""
+    assert (tmp_path / "out" / "a b" / "c#?%" / "d é").read_bytes() == b"deep\x00\x1b\n"
+
+
+# --- a scripted server --------------------------------------------------------------------------------
+
+
+BODY = b"0123456789"
+ETAG = 'ETag: "v1"'
+
+
+def listing(*names: str) -> bytes:
+    return answer(json.dumps({"items": [{"name": name, "size": 10} for name in names], "cursor": None}).encode())
+
+
+def part(*lines: str, body: bytes) -> bytes:
+    return head("206 Partial Content", ETAG, "Connection: close", *lines) + body
+
+
+def cut_then(second: bytes) -> Callable[[str, dict[str, str]], tuple[bytes, bool]]:
+    """The list of one artifact, its first download cut after four bytes, and `second` to the resume."""
+
+    def script(path: str, headers: dict[str, str]) -> tuple[bytes, bool]:
+        if path.startswith("/api/v1/runs/run-1/artifacts?"):
+            return listing("a.bin"), True
+        if "range" not in headers:
+            return head("200 OK", ETAG, "Content-Length: 10", "Connection: close") + BODY[:4], False
+        return second, False
+
+    return script
+
+
+WHOLE = "Content-Range: bytes 4-9/10"
+FAULTS = {
+    "no Content-Range": part("Content-Length: 6", body=BODY[4:]),
+    "a malformed Content-Range": part("Content-Length: 6", "Content-Range: bytes 4-9", body=BODY[4:]),
+    "another start": part("Content-Length: 7", "Content-Range: bytes 3-9/10", body=BODY[3:]),
+    "another total": part("Content-Length: 6", "Content-Range: bytes 4-9/11", body=BODY[4:]),
+    "a Content-Length that contradicts the range": part("Content-Length: 5", WHOLE, body=BODY[4:9]),
+    "a body shorter than the range": part("Content-Length: 6", WHOLE, body=BODY[4:7]),
+    "a body longer than the range": part("Content-Length: 6", WHOLE, body=BODY[4:] + b"more"),
+}
+
+
+@pytest.mark.parametrize("fault", FAULTS)
+def test_a_206_with_a_fault_ends_the_pull_with_no_file(tmp_path, capsys, fault: str) -> None:
+    out = tmp_path / "out"
+    with Scripted(cut_then(FAULTS[fault])) as server:
+        ended = cli.main(["artifacts", "run-1", "pull", str(out)], environment(tmp_path, server.url))
+    assert ended == failure.UNREACHABLE
+    assert left_under(out) == []
+    assert [headers.get("range") for _, headers in server.asked[1:]] == [None, "bytes=4-"]
+    assert server.asked[-1][1]["if-range"] == '"v1"'
+    assert "the file is not taken" in capsys.readouterr().err
+
+
+def test_a_206_that_is_what_was_asked_completes_the_file(tmp_path) -> None:
+    """What the faults above differ from."""
+    out = tmp_path / "out"
+    with Scripted(cut_then(part("Content-Length: 6", WHOLE, body=BODY[4:]))) as server:
+        assert cli.main(["artifacts", "run-1", "pull", str(out)], environment(tmp_path, server.url)) == 0
+    assert (out / "a.bin").read_bytes() == BODY and left_under(out) == ["a.bin"]
+
+
+def test_a_download_that_never_gets_further_is_given_up(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(pull, "FIRST_DELAY", 0.001)
+    monkeypatch.setattr(pull, "MOST_DELAY", 0.001)
+
+    def script(path: str, headers: dict[str, str]) -> tuple[bytes, bool]:
+        if path.startswith("/api/v1/runs/run-1/artifacts?"):
+            return listing("a.bin"), True
+        return head("200 OK", "Content-Length: 10", "Connection: close"), False
+
+    with Scripted(script) as server:
+        ended = cli.main(["artifacts", "run-1", "pull", str(tmp_path / "out")], environment(tmp_path, server.url))
+    assert ended == failure.UNREACHABLE and left_under(tmp_path / "out") == []
+    assert len(server.asked) == 1 + pull.ATTEMPTS
+    assert not any("range" in headers for _, headers in server.asked)  # without an ETag nothing is resumed
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["../outside", "/etc/outside", "a/../../outside", "..", ".", "", "a//b", "a/", "a\x00b", "a\x1bb", "a\udcffb"],
+)
+def test_a_name_that_would_leave_the_destination_pulls_nothing(tmp_path, capsys, name: str) -> None:
+    def script(path: str, headers: dict[str, str]) -> tuple[bytes, bool]:
+        if path.startswith("/api/v1/runs/run-1/artifacts?"):
+            return listing("harmless", name), True
+        return answer(BODY), True
+
+    out = tmp_path / "in" / "out"
+    with Scripted(script) as server:
+        ended = cli.main(["artifacts", "run-1", "pull", str(out)], environment(tmp_path, server.url))
+    assert ended == failure.REFUSED
+    assert left_under(tmp_path) == [] and not out.exists()
+    assert len(server.asked) == 1
+    assert "out of the destination" in capsys.readouterr().err
+
+
+def test_a_link_in_the_destination_is_not_followed_out_of_it(tmp_path) -> None:
+    outside, out = tmp_path / "outside", tmp_path / "out"
+    outside.mkdir()
+    out.mkdir()
+    (outside / "kept").write_bytes(b"kept")
+    (out / "name").symlink_to(outside / "kept")
+    (out / "directory").symlink_to(outside)
+
+    def script(names: tuple[str, ...]) -> Callable[[str, dict[str, str]], tuple[bytes, bool]]:
+        def answering(path: str, headers: dict[str, str]) -> tuple[bytes, bool]:
+            if path.startswith("/api/v1/runs/run-1/artifacts?"):
+                return listing(*names), True
+            return answer(BODY, "Connection: close"), False
+
+        return answering
+
+    # a link under the artifact's own name is replaced by the file
+    with Scripted(script(("name",))) as server:
+        assert cli.main(["artifacts", "run-1", "pull", str(out)], environment(tmp_path, server.url)) == 0
+    assert not (out / "name").is_symlink() and (out / "name").read_bytes() == BODY
+    # a link in the place of a directory is not gone through
+    with Scripted(script(("directory/file",))) as server:
+        assert cli.main(["artifacts", "run-1", "pull", str(out)], environment(tmp_path, server.url)) != 0
+    assert left_under(outside) == ["kept"] and (outside / "kept").read_bytes() == b"kept"
