@@ -57,6 +57,8 @@ class _Exchange(socketserver.BaseRequestHandler):
                 while b"\r\n\r\n" in head:  # the client's requests have no body
                     request, _, head = head.partition(b"\r\n\r\n")
                     connection.sendall(controller.answer(request.decode("latin-1").split("\r\n")))
+                    if controller.closes is not None:
+                        return
         except (ConnectionError, ssl.SSLError, TimeoutError):
             pass
 
@@ -69,7 +71,8 @@ class Listener:
         self.controller_id = controller_id
         self.tls = tls_context
         self.redirect: tuple[str, str] | None = None  # the path that is redirected, and to where
-        self.closes = False  # whether each answer says that the connection ends with it
+        self.closes: str | None = None  # each answer ends its connection, which it has "said" or not
+        self.successor: str | None = None  # the id of the controller that answers after the first answer
         self.connections: list[list[bytes]] = []
         self.requests: list[tuple[str, dict[str, str]]] = []  # path and headers
         self.port = 0
@@ -99,7 +102,8 @@ class Listener:
                 else {"id": "1", "name": "one", "role": "viewer"}
             )
         body = json.dumps(document).encode()
-        if self.closes:
+        self.controller_id = self.successor or self.controller_id
+        if self.closes == "said":
             extra += "Connection: close\r\n"
         return f"HTTP/1.1 {status}\r\nContent-Length: {len(body)}\r\n{extra}\r\n".encode() + body
 
@@ -257,17 +261,15 @@ def test_a_context_is_not_replaced_and_a_broken_file_is_said(client) -> None:
     assert "is no context file" in client.said
 
 
-@pytest.mark.parametrize("closes", [False, True], ids=["kept_open", "closed_after_each_answer"])
-def test_a_controller_whose_id_has_changed_gets_no_credential(client, closes) -> None:
+def test_a_controller_whose_id_has_changed_gets_no_credential(client) -> None:
     with listening() as controller:
-        controller.closes = closes
         client.context("one", controller.url, token_file=client.token_file())
         assert client("whoami") == failure.DONE, client.said
         assert client.held()["contexts"]["one"]["controller_id"] == ID
         assert client("whoami") == failure.DONE, client.said
         assert [path for path, _ in controller.requests] == ["/api/v1/meta", "/api/v1/whoami"] * 2
         assert controller.credentials() == [f"Bearer {TOKEN}"] * 2  # and none with a `meta`
-        assert len(controller.connections) == (4 if closes else 2)
+        assert len(controller.connections) == 2  # each request where the id was said
 
         controller.controller_id = "f" * 32
         controller.requests.clear()
@@ -276,6 +278,26 @@ def test_a_controller_whose_id_has_changed_gets_no_credential(client, closes) ->
         assert client("--token-file", client.token_file(name="other"), "whoami") == failure.REFUSED
         assert [path for path, _ in controller.requests] == ["/api/v1/meta"] * 2 and not controller.credentials()
     assert client.held()["contexts"]["one"]["controller_id"] == ID
+
+
+@pytest.mark.parametrize("closes", ["said", "not_said"])
+def test_no_connection_but_the_one_that_said_the_id_gets_a_credential(client, closes) -> None:
+    with listening() as controller:
+        client.context("one", controller.url, token_file=client.token_file())
+        controller.closes = closes
+        for known in (None, ID):  # a context that meets its controller, and one that knows it
+            assert client.held()["contexts"]["one"]["controller_id"] == known
+            controller.controller_id, controller.successor = ID, "f" * 32
+            controller.requests.clear()
+            controller.connections.clear()
+
+            assert client("whoami") == failure.UNREACHABLE
+
+            # the other controller, which any further connection leads to, hears nothing at all
+            assert [path for path, _ in controller.requests] == ["/api/v1/meta"]
+            assert len(controller.connections) == 1 and not controller.credentials()
+            if closes == "said":
+                assert "closed the connection" in client.said
 
 
 # ---- the order of choice -------------------------------------------------------------------------------

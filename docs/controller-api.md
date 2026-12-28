@@ -626,8 +626,11 @@ holds the path of a token file, never a token.
 
 A context remembers the id of the controller it first meets. Before each request of a context's URL the
 client asks for that id, without a credential, and it sends a controller whose id is another nothing
-further. To accept the new controller, remove the context and add it again. The id is a consistency check:
-it does not authenticate a controller, which TLS does.
+further. The request itself goes on the same connection, and is not sent where that has been closed since: a
+new connection may lead to another controller. A controller, or a proxy before it, that closes the connection
+after each answer therefore cannot be used through a context. To accept the new controller, remove the
+context and add it again. The id is a consistency check: it does not authenticate a controller, which TLS
+does.
 
 ### Which controller and which credential
 
@@ -655,7 +658,7 @@ is followed. No proxy is used: those the environment names are ignored.
 | 1 | refused, by the controller or by the client (a plaintext URL off loopback, a changed controller id) |
 | 2 | usage: an argument, a context, a token file or a CA file that does not do |
 | 3 | not authenticated or not allowed (`401`, `403`) |
-| 4 | no controller answered: unreachable, a certificate that does not verify, a redirect |
+| 4 | no controller answered: unreachable, a certificate that does not verify, a redirect, a connection closed after the controller id |
 
 ## The command line
 

@@ -101,10 +101,22 @@ class Connection:
         return made
 
     def ask(
-        self, method: str, path: str, *, headers: Mapping[str, str] | None = None, body: bytes | None = None
+        self,
+        method: str,
+        path: str,
+        *,
+        headers: Mapping[str, str] | None = None,
+        body: bytes | None = None,
+        same: bool = False,
     ) -> tuple[int, bytes]:
-        """One request and its whole answer. A redirect is no answer."""
+        """One request and its whole answer. A redirect is no answer. With `same` the request goes on the
+        connection that gave the last answer or not at all: another one may lead to another controller."""
         if self._open is None or self._open.sock is None:
+            if same:
+                raise Failed(
+                    UNREACHABLE,
+                    f"{self.to} closed the connection on which it said its controller id: nothing more was sent",
+                )
             self._open = self.connect()
         try:
             self._open.request(method, path, body=body, headers=dict(headers or {}))

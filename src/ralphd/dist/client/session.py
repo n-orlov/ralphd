@@ -1,6 +1,7 @@
 """The requests of one command. Before a request of a context's controller, that controller says its id on
 the same connection: the first one a context meets is remembered, and a controller with another id is
-refused before a credential is sent (PRD G.1). The id is a consistency check and authenticates nothing."""
+refused before a credential is sent (PRD G.1). What was said on one connection says nothing of the next, so
+a request that finds its connection closed is not sent. The id is a consistency check and authenticates nothing."""
 
 from __future__ import annotations
 
@@ -28,10 +29,11 @@ class Session:
 
     def get(self, path: str) -> dict[str, Any]:
         """The document that answers a read of `path`."""
-        if self.target.context is not None:
+        known = self.target.context is not None
+        if known:
             self._same_controller()
         headers = {} if self.target.token is None else {"Authorization": f"Bearer {self.target.token}"}
-        return answered(*self.connection.ask("GET", path, headers=headers))
+        return answered(*self.connection.ask("GET", path, headers=headers, same=known))
 
     def _same_controller(self) -> None:
         found = answered(*self.connection.ask("GET", META)).get("controller_id")
