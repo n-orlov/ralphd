@@ -337,7 +337,11 @@ def _task(**over) -> dict:
     return task
 
 
-_ABORT_GUARD_BOUND_S = 30.0   # the wait's own bound, which the wake must beat
+# The wait's own bound, which the wake must beat: 30 s at wait scale 1. It is also the
+# time the test has to reach the wait with more than `_PARK_MIN_S` of it left, so a slow
+# agent gets it scaled: a deferral that runs out first leaves a script with nothing to
+# run, and the node hangs until the test timeout.
+_ABORT_GUARD_BOUND_S = scaled(30.0)
 
 
 def _prompt_bound(guard_bound_s: float) -> float:
