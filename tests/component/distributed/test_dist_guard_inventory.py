@@ -6,12 +6,17 @@ and names each witness in full: two scenarios of one guard may share a variant a
 event and command frames), so nothing less tells one from the other. `test_guard_inventory`
 calls each witness as pytest would, with its module's fixtures, and asks the seam whether the guard's
 decision was reached.
+
+The guards of the authenticated controller are held by one comparison more (G.3): their registry, their
+map here, the ids the page's section on P names, the guards' tables of that page and the ids the code
+asks about are one set.
 """
 
 from __future__ import annotations
 
 import ast
 import asyncio
+import functools
 import importlib
 import inspect
 import itertools
@@ -24,7 +29,7 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
-from ralphd.dist.controller.guards import CATEGORIES, GUARDS, REFUSAL, Witness
+from ralphd.dist.controller.guards import CATEGORIES, GUARDS, P_GUARDS, REFUSAL, WAVE_GUARDS, Witness
 from ralphd.dist.protocol import seam
 
 pytestmark = pytest.mark.component
@@ -304,6 +309,7 @@ def test_this_wave_s_guards_are_an_inventory_beside_f2_s() -> None:
     assert (len(table_rows()), len(outside)) == (TABLE_WITNESSES, OUTSIDE_GUARDS)
     assert wave and wave.isdisjoint(table | outside)
     assert set(GUARDS) == table | outside | wave
+    assert (set(P_GUARDS), set(WAVE_GUARDS)) == (table | outside, wave)
 
 
 def altered(guard: str, index: int, **fields) -> tuple[Witness, ...]:
@@ -397,14 +403,27 @@ def asked_ids(source: str, name: str = "<source>") -> set[str]:
     return found
 
 
-def seam_calls() -> set[str]:
-    """Every id the package and its test support ask about (the fake engine holds one of P's)."""
-    found: set[str] = set()
-    for root in (SOURCE / "dist", SOURCE / "testing" / "distfake"):
-        for path in sorted(root.rglob("*.py")):
-            if path.name != "seam.py":
-                found |= asked_ids(path.read_text(encoding="utf-8"), str(path))
-    return found
+@functools.cache
+def seam_sources() -> dict[str, str]:
+    """The source of every module that may ask the seam."""
+    return {
+        str(path): path.read_text(encoding="utf-8")
+        for root in (SOURCE / "dist", SOURCE / "testing" / "distfake")
+        for path in sorted(root.rglob("*.py"))
+        if path.name != "seam.py"
+    }
+
+
+@functools.cache
+def asked_in(source: str, name: str) -> frozenset[str]:
+    return frozenset(asked_ids(source, name))
+
+
+def seam_calls(changed: dict[str, str] | None = None) -> set[str]:
+    """Every id the package and its test support ask about (the fake engine holds one of P's), with
+    the modules in `changed` read as they are given there."""
+    sources = {**seam_sources(), **(changed or {})}
+    return set().union(*(asked_in(source, name) for name, source in sources.items()))
 
 
 def unlisted(named: set[str], *maps: dict) -> list[str]:
@@ -436,6 +455,111 @@ def test_a_planted_seam_call_is_reported_in_either_form() -> None:
     assert unlisted(seam_calls() | asked_ids(planted), GUARDS) == ["first", "no_such_guard", "second"]
     with pytest.raises(AssertionError, match="not written out"):
         asked_ids("seam.enabled(chosen)\n")
+
+
+# ---- this wave's five lists of ids are one set --------------------------------------------------------
+
+FIVE = ("registry", "map", "section", "table", "code")
+# what heads a column of this wave's guards in the page's tables
+WAVE_COLUMN = "of the authenticated controller"
+
+
+def p_ids() -> set[str]:
+    """The ids of P's guards as the expected map has them: every other id is this wave's."""
+    return {guard for ids, _, _ in table_rows() for guard in ids} | {guard for guard, *_ in outside_rows()}
+
+
+def guards_table_lines(page: str) -> list[tuple[str, bool]]:
+    """The page's lines, each with whether it is a line of a guards' table."""
+    found, inside = [], False
+    for line in page.splitlines(keepends=True):
+        if line.startswith("##"):
+            inside = line.strip() == "### The guards"
+        found.append((line, inside and line.startswith("|")))
+    return found
+
+
+def prose_ids(page: str) -> set[str]:
+    """The ids the section on P names outside the guards' tables."""
+    return documented_ids("".join(line for line, listed in guards_table_lines(page) if not listed))
+
+
+def wave_table_ids(page: str) -> set[str]:
+    """The ids in the guards' column of the tables that list this wave's guards."""
+    found: set[str] = set()
+    section = re.search(r"^### The guards\n(.*?)(?=^##)", page, re.MULTILINE | re.DOTALL)
+    assert section, "the page has no section on the guards"
+    for table in re.findall(r"(?:^\|.*\n)+", section[1], re.MULTILINE):
+        head, _, *rows = ([cell.strip() for cell in line.strip("|").split("|")] for line in table.splitlines())
+        for column in (index for index, cell in enumerate(head) if WAVE_COLUMN in cell):
+            found |= {guard for row in rows for guard in re.findall(r"\[`([a-z0-9_]+)`\]", row[column])}
+    return found
+
+
+def five_lists(
+    registry: dict | None = None, listed: str = WAVE, page: str | None = None, code: set[str] | None = None
+) -> dict[str, set[str]]:
+    """This wave's ids as each of the five has them; an argument stands in for the live one."""
+    page = DOC.read_text(encoding="utf-8") if page is None else page
+    others = p_ids()
+    return dict(
+        zip(
+            FIVE,
+            (
+                set(WAVE_GUARDS if registry is None else registry),
+                {guard for guard, *_ in outside_rows(listed)},
+                prose_ids(page) - others,
+                wave_table_ids(page),
+                (seam_calls() if code is None else code) - others,
+            ),
+            strict=True,
+        )
+    )
+
+
+def five_differences(lists: dict[str, set[str]]) -> list[str]:
+    return [
+        f"{guard}: missing from {', '.join(lacking)}"
+        for guard in sorted(set().union(*lists.values()))
+        if (lacking := [name for name, ids in lists.items() if guard not in ids])
+    ]
+
+
+def without_id(source: str, guard: str) -> dict[str, set[str]]:
+    """The five lists with `guard` planted as missing from the one called `source` alone."""
+    if source == "registry":
+        return five_lists(registry={one: shown for one, shown in WAVE_GUARDS.items() if one != guard})
+    if source == "map":
+        return five_lists(listed="\n".join(line for line in WAVE.strip().splitlines() if line.split()[0] != guard))
+    if source == "code":
+        asks = {name: text for name, text in seam_sources().items() if f'"{guard}"' in text}
+        return five_lists(code=seam_calls({n: text.replace(f'"{guard}"', '"no_such_guard"') for n, text in asks.items()}))
+    return five_lists(
+        page="".join(
+            line.replace(f"[`{guard}`]", f"`{guard}`") if listed == (source == "table") else line
+            for line, listed in guards_table_lines(DOC.read_text(encoding="utf-8"))
+        )
+    )
+
+
+def test_this_wave_s_five_lists_of_ids_are_one_set() -> None:
+    lists = five_lists()
+
+    assert all(lists.values())
+    assert five_differences(lists) == []
+
+
+@pytest.mark.parametrize("source", FIVE)
+def test_an_id_missing_from_one_of_this_wave_s_five_lists_is_reported(source: str) -> None:
+    wrong = {}
+    for guard in WAVE_GUARDS:
+        expected = [f"{guard}: missing from {source}"]
+        if source == "code":  # the ask is still there, under a name no other list has
+            expected.append("no_such_guard: missing from registry, map, section, table")
+        reported = five_differences(without_id(source, guard))
+        if sorted(reported) != sorted(expected):
+            wrong[guard] = reported
+    assert wrong == {}
 
 
 # ---- each witness reaches its guard -------------------------------------------------------------------

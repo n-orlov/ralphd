@@ -2763,6 +2763,38 @@ has never seen also creates that run's row, with no owner and no node.
 
 Both rows keep the generation of the commit that first wrote them.
 
+### The authenticated controller's decisions
+
+The rules that node identity, the two write interfaces and the history reads add are described with their
+own surfaces. Each is also one decision of the protocol, with its own guard:
+
+- **Who may open a link.** A frame of the opening has a bound [`opening_always_fits`]. The `hello` is
+  admitted only while what the opening proved still holds [`key_current_at_admission`], and a worker of
+  another catalogue that proves its key still reaches the stop [`mismatch_reaches_the_stop`].
+- **Enrolment and keys.** A name has one open token [`one_open_token`], which every change of the node's
+  key closes [`key_change_closes_tokens`] and which one `enrol` alone can use [`enrol_atomic`]. A change
+  of a key ends the node's link [`key_change_ends_link`], and a dead key is never taken again
+  [`dead_key_stays_dead`]. A worker sends no token to another catalogue [`token_withheld_on_mismatch`],
+  replaces a candidate that is dead [`dead_candidate_replaced`], and takes a key as current only when a
+  controller accepted it [`promote_only_proven`].
+- **A closed start.** A worker listener that another machine can reach needs node keys
+  [`offloopback_needs_node_key`], nothing is sent in clear off loopback [`no_plaintext_off_loopback`],
+  the directories that hold state are closed to other users [`private_directories`], node names are
+  bounded [`node_names_are_bounded`], every route and verb names an action of the policy
+  [`unlisted_route_refused`], a version 1 catalogue is upgraded only when drained [`upgrade_needs_drain`],
+  and the first admin's token is made once [`no_token_per_restart`].
+- **Who asks.** A presented credential that does not hold is refused and never read as `local`
+  [`one_credential`], a line of the admin socket needs one under `auth: token` [`socket_needs_principal`],
+  a token is judged again where its request acts [`authority_at_commit`], no token grants more than its
+  creator has [`no_wider_delegation`], and the client gives a context's token to that context's URL alone
+  [`token_stays_with_context`].
+- **What a write does.** It is judged and committed in one step [`judged_in_one_step`], with its audit row
+  [`audit_with_write`], as the action it was authorized for [`authorized_is_performed`]. Its request id is
+  bound to one request [`request_bound_once`] of one principal [`retry_same_principal`]. The rows that
+  refused dials leave are bounded [`refused_dials_are_bounded`].
+- **What a read says.** A history read that cannot be served now says that the history is unavailable
+  [`history_unavailable_is_said`].
+
 ### The guards
 
 A guard is one enforcement decision of P that the guard seam can switch off alone, for a test;
@@ -2852,6 +2884,10 @@ A frame the codec refuses is judged as plain JSON with [`codec_before_compare`] 
 differ in a guard, a category, a refusal or the exact test named as a witness, and when this page or
 the code names a guard one of them lacks. It then runs each listed scenario to see that it reaches its
 guard. Of the start refusals, only the worker listener's and the unlisted action's are switchable.
+For the authenticated controller's guards it also holds five lists to one set, so that an id missing from
+any one fails it: the registry's `WAVE_GUARDS`, the test's own map, the ids this section names outside the
+guards' tables, the ids in the guard column of the two tables of these guards, and the ids the code asks
+about.
 
 `test_dist_guard_disabled.py` runs the scenario of each of F.2's rows 1 to 76 again, both of row 72's,
 with only the row's guard, or its two guards, switched off. A row is killed only when the scenario

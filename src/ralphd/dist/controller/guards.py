@@ -23,7 +23,8 @@ classification of a frame the codec refuses, ``stale`` that of a frame of a link
 the node's).
 
 The guards of the authenticated controller (ids of the v1.0-b1 contract) are an inventory of their
-own, after those of P: each has witnesses of the same form and the same categories.
+own, `WAVE_GUARDS`, beside `P_GUARDS`: each has witnesses of the same form and the same categories, and
+`GUARDS` holds both.
 
 This module is data. Nothing in the package reads it, and it names tests without importing them.
 """
@@ -66,7 +67,7 @@ def _refusal(guard: str, variant: str, *codes: str) -> Witness:
 _NULL_EVIDENCE = _row("completion", "tuple_validated", "null_evidence_wrong_outcome", "J5")
 _LOST_ACCEPTANCE = _row("completion", "causes_before_apply", "lost_acceptance_then_null_evidence", "J7")
 
-GUARDS: dict[str, tuple[Witness, ...]] = {
+P_GUARDS: dict[str, tuple[Witness, ...]] = {
     # ---- F.2's table ---------------------------------------------------------------------------
     "abort_bars_launch": (_row("abort", "abort_bars_launch", "controller_restart", "J8"),),
     "abort_reissued_at_start": (_row("abort", "abort_reissued_at_start", "parked_abort", DRAIN),),
@@ -238,7 +239,11 @@ GUARDS: dict[str, tuple[Witness, ...]] = {
         _refusal("welcome_catalogue_check", "other_catalogue", "catalogue_mismatch"),
     ),
     "worker_locked": (_refusal("worker_locked", "second_worker", "worker_locked"),),
-    # ---- the authenticated controller's guards -------------------------------------------------
+}
+
+# ---- the authenticated controller's guards, an inventory of their own ------------------------------
+
+WAVE_GUARDS: dict[str, tuple[Witness, ...]] = {
     "key_current_at_admission": (
         _row("opening", "key_current_at_admission", "a_key_changed_after_proceed", REFUSAL)._replace(
             codes=("node_key_not_current",)
@@ -416,3 +421,5 @@ GUARDS: dict[str, tuple[Witness, ...]] = {
         ),
     ),
 }
+
+GUARDS: dict[str, tuple[Witness, ...]] = {**P_GUARDS, **WAVE_GUARDS}

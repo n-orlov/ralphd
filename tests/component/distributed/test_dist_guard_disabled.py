@@ -23,6 +23,7 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
+from ralphd.dist.controller.guards import WAVE_GUARDS
 from ralphd.dist.protocol import seam
 from ralphd.testing.distfake import nominated
 from tests.component.distributed.test_dist_guard_inventory import (
@@ -425,6 +426,7 @@ def test_the_witness_of_this_wave_passes_with_its_guard(
 def test_every_guard_of_this_wave_has_its_nomination_in_its_category() -> None:
     rows_of = {(guard, node.rpartition("[")[2].rstrip("]")): category for guard, category, _, node in wave_rows()}
     assert set(rows_of) == set(NOMINATED_WAVE)
+    assert {guard for guard, _ in rows_of} == set(WAVE_GUARDS)
     assert [key for key, category in rows_of.items() if not NOMINATED_WAVE[key].startswith(f"{category}: ")] == []
 
 
