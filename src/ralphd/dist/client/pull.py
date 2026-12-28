@@ -2,8 +2,8 @@
 
 A download that is cut goes on where it was with ``Range`` and ``If-Range`` on the first answer's
 ``ETag``; a ``200`` in answer to that is another version, or a controller that takes no range, and the
-file starts again. A ``206`` is taken only when it is the range that was asked for, of the first answer's
-length, and its body exactly that. `pull` writes beside each destination and renames into place what came
+file starts again. A ``206`` is taken only when it says that same tag, is the range that was asked for, of
+the first answer's length, and its body exactly that. `pull` writes beside each destination and renames into place what came
 whole, and never outside the directory it was given, whatever names the controller lists."""
 
 from __future__ import annotations
@@ -55,11 +55,10 @@ def download(session: Session, path: str, out: BinaryIO, sleep: Callable[[float]
         try:
             answer = session.open(path, headers)
             if answer.status == 206 and resumed:
-                length = _ranged(answer, have, total)
+                length = _ranged(answer, etag, have, total)
             elif answer.status == 200:
                 length = total = _length(answer)
-                found = answer.headers.get("ETag", "")
-                etag = found if _STRONG.match(found) else None
+                etag = _tag(answer)
                 have = 0
                 out.seek(0)
                 out.truncate()
@@ -114,8 +113,17 @@ def _length(answer: HTTPResponse) -> int:
     return int(said[0])
 
 
-def _ranged(answer: HTTPResponse, have: int, total: int | None) -> int:
-    """The length of a ``206`` that is what was asked: all from `have` of a file of `total` bytes."""
+def _tag(answer: HTTPResponse) -> str | None:
+    """The one strong entity tag that the answer says its file has; None when it says none, or several."""
+    said = answer.headers.get_all("ETag") or []
+    return said[0] if len(said) == 1 and _STRONG.match(said[0]) else None
+
+
+def _ranged(answer: HTTPResponse, etag: str | None, have: int, total: int | None) -> int:
+    """The length of a ``206`` that is what was asked: all from `have` of the version `etag` of a file of
+    `total` bytes."""
+    if _tag(answer) != etag:
+        raise _fault("sent a part without the entity tag of the version it was to go on with")
     said = answer.headers.get_all("Content-Range") or []
     found = _RANGE.match(said[0]) if len(said) == 1 else None
     if found is None:

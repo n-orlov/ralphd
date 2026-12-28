@@ -325,8 +325,13 @@ def listing(*names: str) -> bytes:
     return answer(json.dumps({"items": [{"name": name, "size": 10} for name in names], "cursor": None}).encode())
 
 
-def part(*lines: str, body: bytes) -> bytes:
-    return head("206 Partial Content", ETAG, "Connection: close", *lines) + body
+def part(*lines: str, body: bytes, tags: tuple[str, ...] = (ETAG,)) -> bytes:
+    return head("206 Partial Content", *tags, "Connection: close", *lines) + body
+
+
+def of_another_version(*tags: str) -> bytes:
+    """The range that was asked for, well formed, of bytes that are not the version `"v1"`."""
+    return part("Content-Length: 6", WHOLE, body=b"z" * 6, tags=tags)
 
 
 def cut_then(second: bytes) -> Callable[[str, dict[str, str]], tuple[bytes, bool]]:
@@ -351,6 +356,12 @@ FAULTS = {
     "a Content-Length that contradicts the range": part("Content-Length: 5", WHOLE, body=BODY[4:9]),
     "a body shorter than the range": part("Content-Length: 6", WHOLE, body=BODY[4:7]),
     "a body longer than the range": part("Content-Length: 6", WHOLE, body=BODY[4:] + b"more"),
+    "another version's tag": of_another_version('ETag: "v2"'),
+    "no tag": of_another_version(),
+    "a weak tag": of_another_version('ETag: W/"v1"'),
+    "a tag without quotes": of_another_version("ETag: v1"),
+    "the tag and another one": of_another_version(ETAG, 'ETag: "v2"'),
+    "another tag and the one": of_another_version('ETag: "v2"', ETAG),
 }
 
 
@@ -372,6 +383,59 @@ def test_a_206_that_is_what_was_asked_completes_the_file(tmp_path) -> None:
     with Scripted(cut_then(part("Content-Length: 6", WHOLE, body=BODY[4:]))) as server:
         assert cli.main(["artifacts", "run-1", "pull", str(out)], environment(tmp_path, server.url)) == 0
     assert (out / "a.bin").read_bytes() == BODY and left_under(out) == ["a.bin"]
+
+
+def pulled_in_turn(tmp_path: Path, *answers: bytes) -> tuple[int, list[tuple[str | None, str | None]]]:
+    """The exit code of a pull of one artifact whose downloads get `answers` one after another, each on a
+    connection that is closed then, and the ``Range`` and ``If-Range`` of each."""
+    left = iter(answers)
+
+    def script(path: str, headers: dict[str, str]) -> tuple[bytes, bool]:
+        if path.startswith("/api/v1/runs/run-1/artifacts?"):
+            return listing("a.bin"), True
+        return next(left), False
+
+    with Scripted(script) as server:
+        ended = cli.main(["artifacts", "run-1", "pull", str(tmp_path / "out")], environment(tmp_path, server.url))
+    return ended, [(headers.get("range"), headers.get("if-range")) for _, headers in server.asked[1:]]
+
+
+def cut_whole(*tags: str, body: bytes = BODY) -> bytes:
+    """A ``200`` of `body` that is cut after its first four bytes."""
+    return head("200 OK", *tags, f"Content-Length: {len(body)}", "Connection: close") + body[:4]
+
+
+def test_a_200_to_a_resume_replaces_what_was_kept(tmp_path) -> None:
+    new = b"abcdefghijkl"
+    ended, asked = pulled_in_turn(tmp_path, cut_whole(ETAG), answer(new, 'ETag: "v2"', "Connection: close"))
+    assert ended == failure.DONE
+    assert (tmp_path / "out" / "a.bin").read_bytes() == new and left_under(tmp_path / "out") == ["a.bin"]
+    assert asked == [(None, None), ("bytes=4-", '"v1"')]
+
+
+@pytest.mark.parametrize("told", ['"v1"', '"v2"'], ids=["the earlier version", "the version kept"])
+def test_a_206_is_held_to_the_version_that_started_again(tmp_path, told: str) -> None:
+    new = b"abcdefghij"
+    ended, asked = pulled_in_turn(
+        tmp_path,
+        cut_whole(ETAG),
+        cut_whole('ETag: "v2"', body=new),
+        part("Content-Length: 6", WHOLE, body=new[4:], tags=(f"ETag: {told}",)),
+    )
+    assert asked == [(None, None), ("bytes=4-", '"v1"'), ("bytes=4-", '"v2"')]
+    if told == '"v2"':
+        assert ended == failure.DONE and (tmp_path / "out" / "a.bin").read_bytes() == new
+    else:
+        assert ended == failure.UNREACHABLE and left_under(tmp_path / "out") == []
+
+
+@pytest.mark.parametrize(
+    "tags", [(), ('ETag: W/"v1"',), (ETAG, 'ETag: "v2"')], ids=["no tag", "a weak tag", "two tags"]
+)
+def test_a_cut_200_without_one_strong_tag_is_asked_for_whole_again(tmp_path, tags: tuple[str, ...]) -> None:
+    ended, asked = pulled_in_turn(tmp_path, cut_whole(*tags), answer(BODY, *tags, "Connection: close"))
+    assert ended == failure.DONE and (tmp_path / "out" / "a.bin").read_bytes() == BODY
+    assert asked == [(None, None), (None, None)]
 
 
 def test_a_download_that_never_gets_further_is_given_up(tmp_path, monkeypatch) -> None:

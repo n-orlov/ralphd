@@ -671,9 +671,10 @@ offline is said on standard error.
 
 `artifacts pull` puts each file under its name in the directory, and only once it is whole and of one
 version. A download that is cut goes on with `Range` and `If-Range` on the first answer's `ETag`: a `206` is
-taken only when its `Content-Range` starts where the file stopped and ends at the end of a file of the same
-length, and its body is exactly that long; a `200` starts the file again. A `206` that is otherwise, one
-that is itself cut included, ends the pull with no file under that name. An artifact whose name has an
+taken only when it carries that same `ETag` and no other, its `Content-Range` starts where the file stopped
+and ends at the end of a file of the same length, and its body is exactly that long; a `200` starts the file
+again. A `206` that is otherwise, one that is itself cut included, ends the pull with no file under that
+name. An answer with no `ETag`, a weak one or several is not gone on with: it is asked for whole again. An artifact whose name has an
 empty, `.` or `..` part or a control character makes the pull write nothing, and no link in the directory
 is followed out of it.
 
