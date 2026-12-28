@@ -15,6 +15,10 @@ Every limit that the scenario compares is a multiple of one whole multiplier of 
 
 The oracle J5 of this directory's conftest judges every delivery, those under the load too.
 
+Neither end sends a frame again within a deadline. The link loses nothing, and on one this slow a command's
+acknowledgement waits long enough behind the data for the command to cross again, which would take a share
+of the link that the pace of the commands does not count.
+
 The events wait for the link and not for the disk: neither the engines, nor the worker, nor the catalogue
 sync what they write. No item kills a machine.
 
@@ -83,7 +87,7 @@ HALF = RATE / 2  # what events, commands and their acknowledgements take of it
 EVENT_BYTES = 1024
 EVENT_FRAME = 1320  # an event's frame, about, its envelope included
 COMMAND_BYTES = 16 * 1024  # of each command's argument: its bytes make the pace, and fewer commands cost less CPU
-ACKS = 0.35 * HALF  # what the acknowledgements of the events take towards the worker, about
+ACKS = 0.16 * HALF  # what the acknowledgements of the events take towards the worker, about
 EVENT_RATE = HALF / EVENT_FRAME  # events a second
 COMMAND_RATE = (HALF - ACKS) / (COMMAND_BYTES + 500)  # commands a second
 SERVICE = frozenset({"open", "grant", "cancel", "head", "data", "end", "error", "mark"})
@@ -302,6 +306,8 @@ async def starved(one: Stack, relay: PacedRelay, properties: list, judging: Any)
             own = sum(frame.size for frame in mine if frame.kind not in SERVICE) / (until - since)
             properties.append((f"{sender}_events_and_commands_of_rate", f"{own / RATE:.2f}"))
             assert 0.4 * RATE < own < 0.6 * RATE, (sender, own / RATE)
+        commands = sum(frame.kind == "command" for frame in relay.carried)
+        properties.append(("command_frames_of_commands", f"{commands} {len(flow.commands) + 1}"))  # and the note
         # and the worker's way was full: the downloads took what was left
         assert full > 0.8 * RATE, full / RATE
         events = [frame.size for frame in window if frame.kind == "events"]
@@ -370,6 +376,7 @@ def scenario(capsys, directory: Path, properties: list, judging: Any) -> None:
         return [int(line.rsplit(":", 1)[1]) for line in lines] if len(lines) == 2 else None
 
     async def serve(controller: Any, loaded: dict, ledger: Any) -> None:
+        controller.retransmit_interval = DEADLINE  # as the worker's: its configuration has no key for this
         serving = asyncio.create_task(start.serve_forever(controller, loaded, ledger))
         one: Stack | None = None
         try:
