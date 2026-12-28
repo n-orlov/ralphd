@@ -2227,7 +2227,9 @@ may take is judged by the deadlines of the [link](#links) alone. Three things fo
 
 The worker reads the files of its calls (`ralphd.dist.worker.reading`) in one pool of `read_threads`
 threads (4) with stacks of 256 KiB, never on its event loop, one data frame's worth at a time, however
-many calls there are. A head that needs more reading than that takes a thread once for each frame's worth
+many calls there are. The worker makes no further malloc arena once it has its pool: glibc would give each
+thread one of its own, 64 MiB of address space each, and leave little of a process's limit on it to the rest.
+A head that needs more reading than that takes a thread once for each frame's worth
 and gives it back in between, and all of its turns are one step under one deadline. That holds for the
 worker's own assignment records too, which every call reads first and which hold their jobs' payloads; only
 the names in a directory are listed in one turn. A call reads the next frame only when it has credit and no

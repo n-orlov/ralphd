@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ctypes
 import sys
 import threading
 from collections import deque
@@ -34,6 +35,7 @@ from ralphd.dist.worker.serving import ServedCall
 
 THREADS = 4  # the worker's `read_threads`, left out
 STACK_BYTES = 256 * 1024  # of each thread of the pool
+M_ARENA_MAX = -8  # the number of glibc's `mallopt` parameter
 # the reasons a call ends with
 BUSY = "busy"
 CHANGED = "changed"  # the file ends before the length its head announced
@@ -95,11 +97,22 @@ class Job:
         self.cleanup: Callable[[], None] | None = None  # to run once `work` has returned
 
 
+def keep_arenas() -> None:
+    """Let the process make no further malloc arena. A thread of glibc's that allocates takes one of its
+    own otherwise, 64 MiB of address space each, so that a few threads are most of what a process may have
+    under a limit on it, and an allocation of the rest of the worker fails. Another C library has no such
+    arenas."""
+    mallopt = getattr(ctypes.CDLL(None), "mallopt", None)
+    if mallopt is not None:
+        mallopt(M_ARENA_MAX, 1)
+
+
 class Pool:
     """A fixed number of daemon threads, which take the waiting jobs in their order. A thread is started
     when a job first needs it, so a hung one never keeps the process from exiting."""
 
     def __init__(self, threads: int = THREADS) -> None:
+        keep_arenas()  # before its first thread
         self.threads = threads
         self.held = 0  # threads of the pool that a job holds now
         self._started = 0
