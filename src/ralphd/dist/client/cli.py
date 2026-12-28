@@ -11,7 +11,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict
 from typing import Any, NoReturn
 
-from ralphd.dist.client import actions, connection, contexts, selection, session, views
+from ralphd.dist.client import actions, connection, contexts, selection, session, views, writes
 from ralphd.dist.client.failure import DONE, INTERRUPTED, REFUSED, USAGE, Failed, Refusal
 from ralphd.dist.client.output import Out, one_line
 
@@ -146,7 +146,7 @@ def _writes(verbs: Any) -> None:
     written.add_argument("--json", action="store_true")
     written.add_argument("--raw", action="store_true", help="do not escape control characters on a terminal")
     written.add_argument("--request-id", help="of a write whose outcome is unknown, to ask it again")
-    written.add_argument("--timeout", type=_seconds, help="seconds within which it is asked again")
+    written.add_argument("--timeout", type=_seconds, help="seconds that the whole command may take")
 
     def verb(name: str, says: str, *, of_run: bool = True, under: Any = verbs) -> argparse.ArgumentParser:
         made = under.add_parser(name, help=says, parents=[written])
@@ -288,6 +288,8 @@ def _whoami(env: Mapping[str, str], args: argparse.Namespace) -> None:
 
 def _write(env: Mapping[str, str], args: argparse.Namespace) -> int:
     asking = _session(env, args)
+    # before anything is read: what a file or standard input takes to end is part of the command's time
+    asking.connection.within(writes.DEFAULT_TIMEOUT if args.timeout is None else args.timeout)
     try:
         return actions.perform(asking, Out(raw=args.raw), args)
     finally:

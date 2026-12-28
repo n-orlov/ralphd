@@ -7,7 +7,7 @@ against the system store or the CA file alone. No redirect is followed and no pr
 environment sets.
 
 A command may have a deadline (``--timeout``): no lookup, connection, wait, write or read goes on past it,
-however little at a time the other end takes or gives.
+however little at a time the other end takes or gives, and nothing is sent after it.
 """
 
 from __future__ import annotations
@@ -67,6 +67,28 @@ def address(url: str) -> Address:
     ):
         raise refused
     return Address(parts.scheme, parts.hostname, PORTS[parts.scheme] if port is None else port)
+
+
+def aside(work: Callable[[], Any], seconds: float | None, says: str) -> Any:
+    """What `work` gives, which has no timeout of its own: one that takes longer than `seconds` is left
+    behind on its thread, and `says` is what the `TimeoutError` then says."""
+    found: list[Any] = []
+    failed: list[Exception] = []
+
+    def run() -> None:
+        try:
+            found.append(work())
+        except Exception as error:
+            failed.append(error)
+
+    running = threading.Thread(target=run, name="aside", daemon=True)
+    running.start()
+    running.join(None if seconds is None else min(seconds, threading.TIMEOUT_MAX))
+    if failed:
+        raise failed[0]
+    if not found:
+        raise TimeoutError(says)
+    return found[0]
 
 
 class _Reads(io.RawIOBase):
@@ -136,6 +158,10 @@ class Connection:
     def passed(self) -> bool:
         """Whether the deadline, if there is one, is over; a socket's timeout may end a hair before it."""
         return self._deadline is not None and time.monotonic() >= self._deadline - 0.05
+
+    def remaining(self) -> float | None:
+        """The seconds until the deadline, `None` without one."""
+        return None if self._deadline is None else max(0.0, self._deadline - time.monotonic())
 
     def left(self) -> float:
         """The seconds one step may take now; once the deadline is over there are none."""
@@ -213,24 +239,11 @@ class Connection:
         raise failed or OSError("the name has no address")
 
     def _addresses(self) -> list[Any]:
-        """What the host's name leads to. A lookup has no timeout of its own, so one that takes too long is
-        left behind on its thread."""
-        found: list[Any] = []
-
-        def look() -> None:
-            try:
-                found.append(socket.getaddrinfo(self.to.host, self.to.port, type=socket.SOCK_STREAM))
-            except (OSError, ValueError) as error:
-                found.append(error)
-
-        looking = threading.Thread(target=look, name="lookup", daemon=True)
-        looking.start()
-        looking.join(self.left())
-        if not found:
-            raise TimeoutError("the name's lookup takes too long")
-        if isinstance(found[0], Exception):
-            raise found[0]
-        return found[0]
+        """What the host's name leads to."""
+        return aside(
+            lambda: socket.getaddrinfo(self.to.host, self.to.port, type=socket.SOCK_STREAM),
+            self.left(), "the name's lookup takes too long",
+        )
 
     def open(
         self,

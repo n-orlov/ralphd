@@ -12,7 +12,8 @@ import os
 import pwd
 import re
 import tempfile
-from collections.abc import Iterator, Mapping
+import time
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import asdict, dataclass, field
 
 from ralphd.dist.client.failure import USAGE, Failed
@@ -20,6 +21,7 @@ from ralphd.dist.client.failure import USAGE, Failed
 FILE = "contexts.json"
 VERSION = 1
 MAX_BYTES = 1 << 20
+LOCK_RETRY = 0.05
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 
 
@@ -85,13 +87,19 @@ def _parsed(raw: bytes) -> Store:
 
 
 @contextlib.contextmanager
-def editing(env: Mapping[str, str]) -> Iterator[Store]:
-    """The store, to change: it is written when the block ends without an exception."""
+def editing(env: Mapping[str, str], wait: Callable[[float], None] = time.sleep) -> Iterator[Store]:
+    """The store, to change: it is written when the block ends without an exception. `wait` lets some
+    seconds pass while another client holds the lock, and may raise to give up."""
     where = directory(env)
     _make(where)
     lock = os.open(where, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                wait(LOCK_RETRY)
         store = load(env)
         yield store
         _write(where, store)

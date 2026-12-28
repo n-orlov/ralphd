@@ -10,7 +10,8 @@ from typing import Any
 from urllib.parse import quote
 
 from ralphd.dist.client import writes
-from ralphd.dist.client.failure import DONE, REFUSED, UNKNOWN, USAGE, Failed
+from ralphd.dist.client.connection import Connection, aside
+from ralphd.dist.client.failure import DONE, REFUSED, TIMEOUT, UNKNOWN, USAGE, Failed
 from ralphd.dist.client.output import Out
 from ralphd.dist.client.session import Session
 from ralphd.dist.protocol import codec
@@ -27,20 +28,32 @@ def _segment(text: str) -> str:
     return quote(text, safe="", errors="surrogatepass")
 
 
-def _read(path: str) -> str:
-    """The text of the file `path`, of standard input for ``-``."""
+def _read(path: str, connection: Connection) -> str:
+    """The text of the file `path`, of standard input for ``-``. It may be a pipe whose other end takes its
+    time, so it is given up when the command's deadline is over."""
+    if path == "-" and sys.stdin is None:
+        raise Failed(USAGE, "there is no standard input")
+
+    def whole() -> bytes:
+        # unbuffered: a thread left behind in a buffered standard input aborts the interpreter's end
+        own = path != "-"
+        with open(path if own else sys.stdin.fileno(), "rb", buffering=0, closefd=own) as found:
+            return found.read()
+
+    late = f"--timeout passed: {path} is not read to its end, and nothing was sent"
     try:
-        if path == "-":
-            return sys.stdin.buffer.read().decode("utf-8")
-        with open(path, "rb") as found:
-            return found.read().decode("utf-8")
+        read = aside(whole, connection.remaining(), late)
+    except TimeoutError:
+        raise Failed(TIMEOUT, late) from None
+    try:
+        return read.decode("utf-8")
     except UnicodeDecodeError:
         raise Failed(USAGE, f"{path} holds no UTF-8 text") from None
 
 
-def _payload(path: str) -> dict[str, Any]:
+def _payload(path: str, connection: Connection) -> dict[str, Any]:
     try:
-        found = codec.decode(_read(path))
+        found = codec.decode(_read(path, connection))
     except codec.CodecError as error:
         raise Failed(USAGE, f"the payload of {path}: {error}") from None
     if not isinstance(found, dict):
@@ -53,12 +66,12 @@ def _given(args: argparse.Namespace, *names: str) -> dict[str, Any]:
     return {name: held[name] for name in names if held[name] is not None and held[name] is not False}
 
 
-def _arguments(args: argparse.Namespace) -> dict[str, Any]:
+def _arguments(args: argparse.Namespace, connection: Connection) -> dict[str, Any]:
     """The arguments of the command that the verb is named for."""
     if args.verb == "steer":
         if (args.message is None) == (args.file is None):
             raise Failed(USAGE, "`steer` takes a message or --file")
-        message = args.message if args.file is None else _read(args.file)
+        message = args.message if args.file is None else _read(args.file, connection)
         return {"message": message, **_given(args, "name")}
     if args.verb == "budget":
         found = _given(args, *BUDGET)
@@ -66,20 +79,20 @@ def _arguments(args: argparse.Namespace) -> dict[str, Any]:
             raise Failed(USAGE, "`budget` changes nothing as given")
         return found
     if args.verb == "rule":
-        return {"message": _read(args.file), **_given(args, "name")}
+        return {"message": _read(args.file, connection), **_given(args, "name")}
     if args.verb == "answer":
         found = _given(args, "waive", "accept", "cure_rounds", "approaches", "name")
         for name in ("waive", "accept"):
             if name in found:
                 found[name] = [one for several in found[name] for one in several]
         if args.note_file is not None:
-            found["note"] = _read(args.note_file)
+            found["note"] = _read(args.note_file, connection)
         return found
     if args.text is not None and args.file is not None:
         raise Failed(USAGE, "`amend` takes a text or --file, not both")
     found = _given(args, "task_id", "text", "waive", "status", "wave", "reopen")
     if args.file is not None:
-        found["text"] = _read(args.file)
+        found["text"] = _read(args.file, connection)
     if "wave" in found and "task_id" in found:
         raise Failed(USAGE, "`amend --wave` names no task")
     if not ({"task_id", "wave"} & set(found) and {"text", "status"} & set(found)):
@@ -87,12 +100,12 @@ def _arguments(args: argparse.Namespace) -> dict[str, Any]:
     return found
 
 
-def _request(args: argparse.Namespace, ident: str) -> tuple[str, str, dict[str, Any]]:
+def _request(args: argparse.Namespace, ident: str, connection: Connection) -> tuple[str, str, dict[str, Any]]:
     """The method, path and body of the verb's write."""
     if args.verb == "start":
         # without a name of its own the run gets one of the id, so a retry asks for the same run
         run = args.run_id or f"run-{hashlib.sha256(ident.encode('utf-8')).hexdigest()[:24]}"
-        payload = {} if args.payload is None else _payload(args.payload)
+        payload = {} if args.payload is None else _payload(args.payload, connection)
         return "POST", "/api/v1/runs", {"run": run, "payload": payload, **_given(args, "node")}
     if args.verb == "node":
         if args.does == "token":
@@ -108,10 +121,11 @@ def _request(args: argparse.Namespace, ident: str) -> tuple[str, str, dict[str, 
         return "DELETE", f"/api/v1/tokens/{_segment(args.id)}", {}
     run = f"/api/v1/runs/{_segment(args.run_id)}"
     if args.verb == "resume":
-        return "POST", f"{run}/resume", {} if args.payload is None else {"payload": _payload(args.payload)}
+        body = {} if args.payload is None else {"payload": _payload(args.payload, connection)}
+        return "POST", f"{run}/resume", body
     if args.verb == "abort":
         return "POST", f"{run}/abort", {}
-    return "POST", f"{run}/commands/{args.verb}", {"arguments": _arguments(args)}
+    return "POST", f"{run}/commands/{args.verb}", {"arguments": _arguments(args, connection)}
 
 
 def _tokens(session: Session, out: Out, as_json: bool) -> None:
@@ -134,8 +148,8 @@ def perform(session: Session, out: Out, args: argparse.Namespace) -> int:
         _tokens(session, out, args.json)
         return DONE
     ident = writes.request_id(args.request_id)
-    method, path, body = _request(args, ident)
-    answer = writes.send(session, method, path, body, ident, timeout=args.timeout)
+    method, path, body = _request(args, ident, session.connection)
+    answer = writes.send(session, method, path, body, ident)
     if args.json:
         out.document(answer)
     else:

@@ -19,7 +19,7 @@ from ralphd.dist.client.output import one_line
 from ralphd.dist.client.session import Session, refusal
 from ralphd.dist.protocol import codec
 
-DEFAULT_TIMEOUT = 120.0  # of a write, when `--timeout` gives none
+DEFAULT_TIMEOUT = 120.0  # of a whole command that writes, when `--timeout` gives none
 # how long one request may take: `abort` and a command are answered only after the controller's own wait
 ANSWER_TIMEOUT = 90.0
 FIRST_DELAY = 0.1
@@ -44,16 +44,16 @@ def again(ident: str) -> str:
 
 
 def send(
-    session: Session, method: str, path: str, body: Mapping[str, Any], ident: str, *, timeout: float | None
+    session: Session, method: str, path: str, body: Mapping[str, Any], ident: str
 ) -> dict[str, Any]:
-    """The controller's answer to the write, which for ``pending`` is not there yet and waited for."""
+    """The controller's answer to the write, which for ``pending`` is not there yet and waited for. The
+    connection has the command's deadline already: it began before the write's input was read."""
     try:
         data = codec.canonical_dumps(dict(body))
     except codec.CodecError as error:
         raise Failed(USAGE, f"the arguments cannot be sent: {error}") from None
     headers = {"Content-Type": "application/json", "Idempotency-Key": ident.encode("utf-8").decode("latin-1")}
     session.connection.timeout = ANSWER_TIMEOUT
-    session.connection.within(DEFAULT_TIMEOUT if timeout is None else timeout)
     unknown = False  # an attempt may have had an effect that no answer has told of
     sent = False
     delay = FIRST_DELAY

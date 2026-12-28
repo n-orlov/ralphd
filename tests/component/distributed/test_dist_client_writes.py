@@ -10,12 +10,15 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import fcntl
 import json
 import os
 import socket
 import socketserver
+import subprocess
+import sys
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -531,6 +534,109 @@ def test_a_name_that_is_looked_up_slowly_does_not_outlast_the_timeout(tmp_path, 
         found.set()
     said = capsys.readouterr().err
     assert "--timeout passed" in said and "--request-id" not in said
+
+
+@contextlib.contextmanager
+def input_of(monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[[bytes], None]]:
+    """A pipe as standard input; what is yielded writes the last of it and ends it."""
+    taken, given = os.pipe()
+
+    def end(rest: bytes) -> None:
+        nonlocal given
+        if given is not None:
+            os.write(given, rest)
+            os.close(given)
+            given = None
+
+    with open(taken, encoding="utf-8") as read:
+        monkeypatch.setattr(sys, "stdin", read)
+        try:
+            yield end
+        finally:
+            end(b"")
+
+
+@pytest.mark.parametrize("argv", [
+    ["start", "--payload", "-"], ["resume", "r", "--payload", "-"], ["steer", "r", "--file", "-"],
+    ["rule", "r", "--file", "-"], ["answer", "r", "--note-file", "-"], ["amend", "r", "t", "--file", "-"],
+    ["rule", "r", "--file", "FIFO"],
+], ids=["start", "resume", "steer", "rule", "answer", "amend", "a-named-pipe"])
+def test_input_that_does_not_end_before_the_timeout_is_never_sent(tmp_path, capsys, monkeypatch, argv) -> None:
+    fifo = tmp_path / "fifo"
+    os.mkfifo(fifo)
+    argv = [str(fifo) if word == "FIFO" else word for word in argv]
+    with Scripted(Answers(LOST, document({}))) as server, input_of(monkeypatch) as end:
+        assert client(tmp_path, server.url, *argv, "--timeout", "0.3") == 124
+        end(b"{}")  # it comes after all, and nobody takes it
+        assert not server.asked
+    said = capsys.readouterr().err
+    assert "--timeout passed" in said and "nothing was sent" in said and "--request-id" not in said
+
+
+def test_the_time_until_the_input_ends_is_part_of_the_timeout(tmp_path, monkeypatch) -> None:
+    def script(path: str, headers: dict[str, str]):
+        threading.Event().wait(LIMIT * 0.8)  # within a whole `LIMIT`, not within what is left of it
+        return document({}), True
+
+    with Scripted(script) as server, input_of(monkeypatch) as end:
+        later = threading.Timer(LIMIT * 0.6, end, [b"{}"])
+        later.start()
+        assert client(tmp_path, server.url, "start", "--payload", "-", "--timeout", str(LIMIT)) == 124
+        later.join(wait_bound())
+
+
+def test_input_that_comes_in_pieces_is_sent_whole(tmp_path, monkeypatch) -> None:
+    with Scripted(Answers(LOST, document({}))) as server, input_of(monkeypatch) as end:
+        def give() -> None:
+            os.write(writer, b'{"a": ')
+            threading.Event().wait(0.2)
+            os.close(writer)
+            end(b"1}")
+
+        # the first piece through a second end of the same pipe
+        writer = os.open(f"/proc/self/fd/{sys.stdin.fileno()}", os.O_WRONLY)
+        giving = threading.Thread(target=give)
+        giving.start()
+        assert client(tmp_path, server.url, "start", "--run-id", "r", "--payload", "-") == 0
+        giving.join(wait_bound())
+        assert [json.loads(body) for _, body in server.sent] == [{"payload": {"a": 1}, "run": "r"}] * 2
+
+
+def test_the_process_ends_at_the_timeout_though_its_input_does_not(tmp_path) -> None:
+    with Scripted(Answers(document({}))) as server:
+        with subprocess.Popen(
+            [*CLIENT, "steer", "r", "--file", "-", "--timeout", "0.3"], stdin=subprocess.PIPE,
+            stderr=subprocess.PIPE, env=environment(tmp_path, server.url, "rdc_t_test"),
+        ) as running:
+            try:
+                assert running.wait(wait_bound()) == 124  # its standard input is still open
+                said = running.stderr.read().decode()
+            finally:
+                running.kill()
+        assert said.startswith("ralphd client: --timeout passed") and said.count("\n") == 1
+        assert not server.asked
+
+
+def test_another_client_s_lock_does_not_outlast_the_timeout(tmp_path, capsys) -> None:
+    with Scripted(Answers(document({"controller_id": "c"}))) as server:
+        assert client(tmp_path, server.url, "context", "add", "one", "--url", server.url) == 0
+        held = os.open(tmp_path / ".config/ralphd", os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            assert client(tmp_path, "one", "abort", "r", "--timeout", str(scaled(1))) == 124
+        finally:
+            os.close(held)
+        assert {path for path, _ in server.asked} == {"/api/v1/meta"}
+        said = capsys.readouterr().err
+        assert "--timeout passed" in said and "--request-id" not in said
+        assert client(tmp_path, "one", "abort", "r") == 0
+
+
+def test_the_list_of_the_tokens_does_not_outlast_the_timeout(tmp_path, capsys) -> None:
+    silent = head("200 OK", "Content-Length: 1000")
+    with Scripted(lambda path, headers: (silent, True)) as server:
+        assert client(tmp_path, server.url, "token", "ls", "--timeout", str(scaled(1))) == 124
+    assert "--timeout passed" in capsys.readouterr().err
 
 
 def test_a_long_request_arrives_whole_and_one_that_is_not_taken_ends_at_the_timeout(tmp_path) -> None:

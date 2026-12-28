@@ -103,7 +103,7 @@ class Session:
         name = self.target.context
         held = contexts.load(self.env).contexts.get(str(name))
         if held is not None and held.url == self.target.url and held.controller_id is None:
-            with contexts.editing(self.env) as store:
+            with contexts.editing(self.env, self.connection.sleep) as store:
                 held = store.contexts.get(str(name))
                 if held is not None and held.url == self.target.url and held.controller_id is None:
                     held = store.contexts[str(name)] = contexts.Context(
