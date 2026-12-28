@@ -2442,6 +2442,20 @@ its place. An ending that was decided before that stays the only one. 2 seconds 
 dropped with whatever is still buffered for it, so a client that does not read keeps neither its connection,
 its place nor its call for more than 5 seconds after its token's end.
 
+**A viewer that stalls is dropped**, and lines are never skipped. **The stall time runs only while bytes of
+the answer wait to be sent and the client's socket takes none of them**
+([`stall_is_blocked_output`]): the controller looks every half second at what waits in its process, with TLS
+what waits encrypted too, and what the kernel has not sent for want of room at the client, so a stream that is
+idle or offline never stalls, however long, and a client that reads slowly is not taken for one that does not. After `viewer_stall_timeout` seconds (5 unless configured) the viewer's call is disposed of
+with what it buffered, its place and credit counted until the worker's ending as
+[any call's](#the-run-services-credit) are, and `dropped` is the stream's ending: it is given to the
+connection, which is dropped 2 seconds later with whatever it still buffers. Where an ending was decided
+before, or the token's end was found, the stall only drops the connection. A stream's ending gives its call
+up before it is sent, so disposing of the call never waits for a client. While a message waits for the
+client to take the ones before it, the viewer's call is lent no more credit and no record is read for it:
+a viewer holds at most the data frames its call had been lent, at most the pool less the other places'
+frames, one record's messages and what the connection buffers below its high-water mark.
+
 **The event stream** of the API ([its messages](controller-api.md#the-event-stream)) reads the catalogue and
 asks no worker. One read takes at most 100 committed events after the last one sent, and no other once their
 contents reach 64 KiB; the next read is made only when they are with the connection, so a viewer holds no
@@ -2805,7 +2819,7 @@ A guard whose kill is none of those has a category named for what breaks:
 | key: a worker took as current a key that no controller had accepted | [`promote_only_proven`] |
 | drain: a node could not get back in, so what waits for it never ends | [`dead_candidate_replaced`] |
 | (J7) stop and holds | [`judged_in_one_step`], [`mismatch_reaches_the_stop`], [`oversize_evidence_kept`] |
-| service: a rule of the run service did not hold: a frame of it reached the ledger or waited behind the worker's handler, a call's deadline, disposal or single ending did not apply, a link's credit account did not balance, bound its sender or keep a frame for every call, the writer's order on the shared connection did not hold, the worker's disk had no bound, a history read served a file that is not one of its operation's own or passed off a cut body as whole, a follower was told that an epoch's log is complete without proof, or an earlier epoch's end ended it, a history read's `503` did not say that the history is unavailable, or a message of a log stream had an id that does not resume after it | [`service_changes_nothing`], [`service_passes_the_backlog`], [`credit_conserved`], [`credit_bounds_sender`], [`credit_reserved_per_call`], [`credit_freed_when_consumed`], [`unsent_open_is_bounded`], [`cancel_is_bounded`], [`call_limit_covers_heartbeat`], [`abandoned_call_is_disposed`], [`call_ends_once`], [`control_before_bulk`], [`bulk_not_starved`], [`endings_do_not_queue`], [`hung_read_keeps_its_thread`], [`disk_read_is_bounded`], [`path_confined`], [`last_byte_waits_for_end`], [`log_end_is_proven`], [`late_error_is_for_its_epoch`], [`history_unavailable_is_said`], [`stream_resumes_exactly`] |
+| service: a rule of the run service did not hold: a frame of it reached the ledger or waited behind the worker's handler, a call's deadline, disposal or single ending did not apply, a link's credit account did not balance, bound its sender or keep a frame for every call, the writer's order on the shared connection did not hold, the worker's disk had no bound, a history read served a file that is not one of its operation's own or passed off a cut body as whole, a follower was told that an epoch's log is complete without proof, or an earlier epoch's end ended it, a history read's `503` did not say that the history is unavailable, a message of a log stream had an id that does not resume after it, or a stream with nothing waiting for its client was dropped as stalled | [`service_changes_nothing`], [`service_passes_the_backlog`], [`credit_conserved`], [`credit_bounds_sender`], [`credit_reserved_per_call`], [`credit_freed_when_consumed`], [`unsent_open_is_bounded`], [`cancel_is_bounded`], [`call_limit_covers_heartbeat`], [`abandoned_call_is_disposed`], [`call_ends_once`], [`control_before_bulk`], [`bulk_not_starved`], [`endings_do_not_queue`], [`hung_read_keeps_its_thread`], [`disk_read_is_bounded`], [`path_confined`], [`last_byte_waits_for_end`], [`log_end_is_proven`], [`late_error_is_for_its_epoch`], [`history_unavailable_is_said`], [`stream_resumes_exactly`], [`stall_is_blocked_output`] |
 
 A structural test reads the package's source and holds two things of it: each required entry point
 (a worker's connection, an admin request, the launcher's and the worker's own work) comes to its

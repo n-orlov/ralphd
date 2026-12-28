@@ -343,6 +343,9 @@ GUARDS: dict[str, tuple[Witness, ...]] = {
     "stream_resumes_exactly": (
         _row("history", "stream_resumes_exactly", "a_restart_from_the_first_piece_of_a_record", SERVICE),
     ),
+    "stall_is_blocked_output": (
+        _row("history", "stall_is_blocked_output", "an_idle_and_an_offline_stream", SERVICE),
+    ),
     "no_plaintext_off_loopback": (
         _row(
             "dial", "no_plaintext_off_loopback", "every_way_off_loopback", REFUSAL

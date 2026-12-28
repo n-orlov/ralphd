@@ -516,6 +516,7 @@ has a name and one line of `data`, a JSON object:
 | `source` | `state` | `offline`: the node has no welcomed link, or its worker did not take up a call of the run service; `waiting`: the run has no assignment yet, or its latest one is not accepted; `online`: what was missing is there again |
 | `end` | `epoch`, `verdict` | the epoch's log was sent whole and the run has its verdict |
 | `error` | `reason`, and `iteration` for `history_incomplete` | the stream cannot go on |
+| `dropped` | nothing: `{}` | the client [stalled](#a-viewer-that-stalls); it goes on from its last `id` with a new request |
 
 - **The bytes of all the `log` events, joined, are the log's bytes.** An event holds whole lines, several
   short ones together, at most 8 KiB. A longer line comes in pieces cut between characters, the last of
@@ -526,8 +527,9 @@ has a name and one line of `data`, a JSON object:
 - **Only a `log` event has an `id`**, the cursor after its bytes. From any `id` the rest follows with no gap
   and no duplicate, after a restart of the client, the worker or the controller too
   ([`stream_resumes_exactly`]).
-- **`end` and `error` are the last event**, the answer ends cleanly after it and its connection is closed
-  (`Connection: close`); a client does not reconnect. `end` is sent once the catalogue has the epoch's verdict, the whole of its log was sent and
+- **A stream has one ending**: `end`, `error` or `dropped`, or the client's leaving, the first that is
+  decided. It is the last event, the answer ends cleanly after it and its connection is closed
+  (`Connection: close`); after `end` and `error` a client does not reconnect. `end` is sent once the catalogue has the epoch's verdict, the whole of its log was sent and
   the epoch is still the run's latest. A stream that is open across a resume goes on into the new epoch.
 - While the node is away the stream stays open, says `offline` once and `online` once when something comes
   again. What only the worker can judge is judged then, so a stream opened meanwhile may end late with
@@ -558,6 +560,7 @@ past which the answer is `503` `busy`.
 | `event` | `run_id`, `epoch`, `seq`, `content` | one committed event, as the listing says it |
 | `end` | `epoch`, `verdict` | the run's latest epoch has its verdict and every event of it was sent |
 | `error` | `reason` | the stream cannot go on |
+| `dropped` | nothing: `{}` | the client [stalled](#a-viewer-that-stalls) |
 
 - **Each `event` has an `id`**, the cursor after it, made from its own epoch and seq, the last one too. From
   any `id` the rest follows with no gap and no duplicate, after a restart of the controller and across a
@@ -565,9 +568,24 @@ past which the answer is `503` `busy`.
 - `end` is judged in one read: the latest epoch, its verdict and that no event is left. An epoch that
   committed no event ends with no new cursor. A stream that is open when a later epoch is committed goes on
   into it, and a new request from the last `id` of an ended stream goes on into an epoch resumed since.
-- **`end` and `error` are the last event**, and a token that is revoked or expires ends the stream, as they do
-  the log stream.
+- **A stream has one ending**, as the log stream has, and a token that is revoked or expires ends it too.
 - A stream that has had nothing to say for 15 seconds is sent the comment `: keep-alive`.
+
+### A viewer that stalls
+
+A client that does not take what a stream sends is dropped. It loses no line: what it was not sent it reads
+with a new request from its last `id`.
+
+- **The stall time runs only while something waits for the client and its socket takes none of it**
+  ([`stall_is_blocked_output`]). A stream with nothing to say, idle or offline, is never dropped for it.
+- After `viewer_stall_timeout` seconds (5 unless the controller is configured otherwise) the stream ends: the
+  controller gives up what it holds for the viewer and sends `dropped`, which the client gets only if it
+  takes it within 2 seconds. Then the connection is closed. A client can lose its connection without any
+  event, and resumes from its last `id` then too.
+- An `end` or `error` that waits for the client stays the only ending: after the same time the connection is
+  closed without it.
+- What the controller holds for one viewer has a fixed bound: while its client takes nothing, nothing more is
+  read from the worker for it.
 
 ## The command line
 

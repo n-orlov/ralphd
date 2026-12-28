@@ -425,6 +425,34 @@ async def test_a_revocation_stops_the_events_of_a_page_that_is_taken_slowly(worl
 UNREAD = 16 * 1024 * 1024
 
 
+async def quiet_client(stack, port: int, bearer: str, of: str, *, context=None) -> asyncio.StreamReader:
+    """The reader of a client of the stream of `of` that has read the head of its answer, and takes no more
+    than it is asked for; `stack` closes it."""
+    sock = socket.socket()
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 64 * 1024)
+    sock.setblocking(False)
+    await asyncio.get_running_loop().sock_connect(sock, ("127.0.0.1", port))
+    named = {} if context is None else {"ssl": context, "server_hostname": "127.0.0.1"}
+    reader, writer = await asyncio.open_connection(sock=sock, **named)
+    stack.callback(writer.close)
+    writer.write(
+        f"GET /api/v1/runs/run-1/{of}/stream HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+        f"Authorization: Bearer {bearer}\r\n\r\n".encode()
+    )
+    head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), wait_bound())
+    assert head.startswith(b"HTTP/1.1 200 ")
+    return reader
+
+
+async def came_of(reader: asyncio.StreamReader) -> bytes:
+    """All that still comes of the answer, up to the connection's end."""
+    came = bytearray()
+    with contextlib.suppress(ConnectionResetError):
+        while more := await asyncio.wait_for(reader.read(1 << 20), wait_bound()):
+            came += more
+    return bytes(came)
+
+
 @contextlib.asynccontextmanager
 async def unread(world, node, monkeypatch, of: str):
     """An open stream of `of` whose client has read its head and reads no more, once the controller finds
@@ -458,28 +486,10 @@ async def unread(world, node, monkeypatch, of: str):
             async def over(_) -> None:
                 await api_.freed()
 
-        sock = socket.socket()
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 64 * 1024)
-        sock.setblocking(False)
-        await asyncio.get_running_loop().sock_connect(sock, ("127.0.0.1", port))
-        reader, writer = await asyncio.open_connection(sock=sock)
-        stack.callback(writer.close)
-        writer.write(
-            f"GET /api/v1/runs/run-1/{of}/stream HTTP/1.1\r\nHost: 127.0.0.1\r\n"
-            f"Authorization: Bearer {bearer}\r\n\r\n".encode()
-        )
-        head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), wait_bound())
-        assert head.startswith(b"HTTP/1.1 200 ")
+        reader = await quiet_client(stack, port, bearer, of)
         await wait_for_event_async(lambda: held or None, what="the client's socket to be full")
 
-        async def rest_of_it() -> bytes:
-            came = bytearray()
-            with contextlib.suppress(ConnectionResetError):
-                while more := await asyncio.wait_for(reader.read(1 << 20), wait_bound()):
-                    came += more
-            return bytes(came)
-
-        yield bearer, held[-1], lambda: over(world), rest_of_it
+        yield bearer, held[-1], lambda: over(world), lambda: came_of(reader)
 
 
 CLEAN_END = b"\r\n0\r\n\r\n"  # of an answer in chunks

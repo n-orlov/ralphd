@@ -965,7 +965,7 @@ CALLS: dict[str, str] = {
     # the log stream of the API
     "controller.streaming.LogStream.__call__":
         "controller.following.Follower controller.following.Follower.close controller.history.refuse"
-        " _Token.judged _Viewer.run",
+        " _Token.judged _Stall _Stall.watch _Viewer.run",
     "controller.streaming._Token.judged": "_Token._look_later",
     "controller.streaming._Token._look_later": "&_Token._look protocol.clock.SystemClock.call_later",
     "controller.streaming._Token._look": "&_Token._look.look controller.ledger.Ledger.read _Token._look_later",
@@ -977,7 +977,12 @@ CALLS: dict[str, str] = {
     "controller.following.Follower.verdict.look": "controller.authority.still_holds",
     # the event stream of the API
     "controller.streaming.EventStream.__call__":
-        "EventStream._admit controller.history.refuse _Token.judged _Events.run",
+        "EventStream._admit controller.history.refuse _Token.judged _Stall _Stall.watch _Events.run",
+    # the stall of a stream's viewer, which a timer of its own looks at
+    "controller.streaming._Stall.watch": "_Stall._look_later",
+    "controller.streaming._Stall._look_later": "&_Stall._look protocol.clock.SystemClock.call_later",
+    "controller.streaming._Stall._look": "_Stall.noticed _Stall._stalled _Stall._look_later",
+    "controller.streaming._Stall.noticed": "!stall_is_blocked_output",
     "controller.streaming.EventStream._admit": "&EventStream._admit.look controller.ledger.Ledger.read",
     "controller.streaming.EventStream._admit.look":
         "controller.authority.still_holds controller.assignments.require_run",
@@ -1119,8 +1124,9 @@ ENTRIES: dict[str, str] = {
     # a follower of a run's logs, which the log stream of the API makes, and the worker's body that answers it
     "controller.streaming.LogStream.__call__":
         "abandoned_call_is_disposed authority_at_commit cancel_is_bounded history_unavailable_is_said "
-        "late_error_is_for_its_epoch stream_resumes_exactly unsent_open_is_bounded",
-    "controller.streaming.EventStream.__call__": "authority_at_commit history_unavailable_is_said",
+        "late_error_is_for_its_epoch stall_is_blocked_output stream_resumes_exactly unsent_open_is_bounded",
+    "controller.streaming.EventStream.__call__":
+        "authority_at_commit history_unavailable_is_said stall_is_blocked_output",
     "controller.following.Follower.verdict": "authority_at_commit",
     "controller.following.Follower.__init__": "authority_at_commit",
     "controller.following.Follower.next":

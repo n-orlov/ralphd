@@ -1,7 +1,7 @@
 """The witnesses of the guards of the history reads: ``path_confined``, with the run directory it and the
 confinement's tests are made of, ``last_byte_waits_for_end``, a follower's ``log_end_is_proven`` and
 ``late_error_is_for_its_epoch`` (PRD E.4), ``history_unavailable_is_said`` (E.5), and the log stream's
-``stream_resumes_exactly`` (F.1)."""
+``stream_resumes_exactly`` (F.1), and the viewers' ``stall_is_blocked_output`` (F.2)."""
 
 from __future__ import annotations
 
@@ -30,6 +30,7 @@ from tests.component.distributed.test_dist_history_follow import (
     ran_as_legacy,
 )
 from tests.component.distributed.test_dist_history_reads import raw, reading as api_reading, world, written  # noqa: F401
+from tests.component.distributed.test_dist_stream_events import commit, stepping, turns
 from tests.component.distributed.test_dist_stream_logs import (
     Stream,
     clocks,  # noqa: F401 - a fixture
@@ -229,3 +230,26 @@ async def test_guard_stream_resumes_exactly(world, node, clocks, variant: str) -
 
         assert first.bytes + again.data == logged, "service: a restart from a message's id did not give the rest"
         await api_.freed()
+
+
+@pytest.mark.parametrize("variant", ["an_idle_and_an_offline_stream"])
+async def test_guard_stall_is_blocked_output(world, variant: str) -> None:
+    commit(world, 1)
+    async with listening(world) as port:
+        bearer = token(world, "viewer")
+        idle = await Stream.open(port, bearer, of="events")
+        offline = await Stream.open(port, bearer)  # no worker is linked
+        assert (await idle.message()).name == "event" and (await offline.message()).name == "source"
+
+        with nominated.transition():
+            for _ in range(6 * world.controller.viewer_stall):  # three times the stall time
+                world.controller.clock.advance(0.5)
+                await turns()
+
+        assert world.controller.clients.count == 2, "service: a stream with nothing waiting was dropped as stalled"
+        commit(world, 1)
+        assert (await idle.message(stepping(world))).data["seq"] == 2
+        idle.close()
+        offline.close()
+        await wait_for_event_async(lambda: not world.controller.clients.count or None, what="the streams to be over")
+

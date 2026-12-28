@@ -16,6 +16,7 @@ the head; after it the answer of the log stream is a stream of these events:
 * ``end``: ``{"epoch", "verdict"}``, once the catalogue has the verdict of the epoch whose final mark was
   reached and that epoch is still the run's latest, judged in one read.
 * ``error``: ``{"reason", "iteration"?}``, the stream cannot go on.
+* ``dropped``: ``{}``, the client took nothing for too long. Sent only if its socket takes it.
 
 The stream of the engines' events has these:
 
@@ -24,13 +25,22 @@ The stream of the engines' events has these:
 * ``end``: ``{"epoch", "verdict"}``, once the catalogue has the verdict of the run's latest epoch and
   every event it committed was sent, judged in one read.
 * ``error``: ``{"reason"}``, the token holds no longer.
+* ``dropped``: as in the log stream.
 
-``end`` and ``error`` end a stream, and nothing follows either: the connection is closed after it. No event
-but ``log`` and ``event`` has an ``id``. A stream that has had nothing to say for a while is sent a comment.
+``end``, ``error`` and ``dropped`` end a stream, and nothing follows any of them: the connection is closed
+after it. A stream has one ending, the first that is decided. No event but ``log`` and ``event`` has an
+``id``. A stream that has had nothing to say for a while is sent a comment.
 
 The token is judged again as time goes, whatever the stream waits for: its client's socket too. One that holds
 no longer ends the stream with ``error``, and a client that has not taken all of it soon after loses its
 connection with whatever is buffered for it, an ending sent before included.
+
+**A viewer that stalls is dropped** (F.2). The stall time runs only while bytes of the answer wait to be
+sent and the client's socket takes none of them [``stall_is_blocked_output``], so a stream with nothing
+to say never stalls. After it the viewer's call is given up and its buffer dropped, ``dropped`` is what it
+is told, if its socket takes that soon, and its connection ends. Where an ending was decided before, the
+stall only closes the connection. While the client takes nothing, its call is lent no more credit, and no
+record is read for it: what the controller holds for one viewer has a fixed bound.
 """
 
 from __future__ import annotations
@@ -53,6 +63,8 @@ MESSAGE_BYTES = 8 * 1024
 # how long a client whose token holds no longer has to take what it is still sent; with the time between two
 # looks at the token, `history.AUTHORITY_EVERY`, it is within the 5 seconds of B.4
 LAST_WORD_SECONDS = 2.0
+# how often a viewer's socket is looked at, for the stall time
+STALL_LOOK_SECONDS = 0.5
 # how long after the last thing sent a comment keeps the connection alive
 KEEP_ALIVE_SECONDS = 15.0
 # the most events that one read of the catalogue takes for a viewer, and the size of their contents after
@@ -67,6 +79,10 @@ Receive = Callable[[], Awaitable[Mapping[str, Any]]]
 
 async def _at_once() -> None:
     """The room of a client whose connection buffers whatever it is sent."""
+
+
+class _Dropped(Exception):
+    """The viewer is dropped for taking nothing: no more of the history is sent to it."""
 
 
 class LogStream:
@@ -108,7 +124,9 @@ class LogStream:
             token = _Token(self, scope)
             with token.judged():
                 await _begin(send)
-                await _Viewer(self, follower, token, send, leaving).run()
+                stall = _Stall(token)
+                stall.watch()
+                await _Viewer(self, follower, stall, send, leaving).run()
         finally:
             leaving.cancel()
             follower.close()
@@ -144,7 +162,9 @@ class EventStream:
             token = _Token(self, scope)
             with token.judged():
                 await _begin(send)
-                await _Events(self, after, token, send, leaving).run()
+                stall = _Stall(token)
+                stall.watch()
+                await _Events(self, after, stall, send, leaving).run()
         finally:
             leaving.cancel()
             self.controller.clients.leave()
@@ -191,6 +211,9 @@ class _Token:
         self._gone: Callable[[], bool] = scope.get("ralphd.gone", lambda: True)
         # returns once the connection buffers at once what it is sent
         self.room: Callable[[], Awaitable[None]] = scope.get("ralphd.room", _at_once)
+        # the bytes of the answer that the client's socket has not taken
+        self.waiting: Callable[[], int] | None = scope.get("ralphd.waiting")
+        self.stall = stream.controller.viewer_stall  # the seconds it may take none of them
 
     @contextlib.contextmanager
     def judged(self) -> Iterator[None]:
@@ -203,11 +226,22 @@ class _Token:
         finally:
             self._answered = True
 
+    def over(self) -> bool:
+        """Whether the answer is given and its connection is over."""
+        return self._answered and self._gone()
+
+    def cut(self, within: float | None = None) -> None:
+        """Drop the client's connection with whatever is buffered for it, at once or after `within`."""
+        if within is None:
+            self._abort()
+        else:
+            self.clock.call_later(within, self._abort)
+
     def _look_later(self) -> None:
         self.clock.call_later(history.AUTHORITY_EVERY, self._look)
 
     def _look(self) -> None:
-        if self._answered and self._gone():
+        if self.over():
             return
 
         def look(view: View) -> None:
@@ -218,18 +252,79 @@ class _Token:
         except admin.Refused as refused:
             self.lapsed = refused.reason
             self.wake.set()
-            self.clock.call_later(LAST_WORD_SECONDS, self._abort)
+            self.cut(LAST_WORD_SECONDS)
             return
         self._look_later()
 
 
+class _Stall:
+    """Whether the viewer of a stream takes what it is sent, looked at on a timer of its own, and whether
+    the stream has its ending: a viewer that stalls is dropped, which is the ending unless one was decided."""
+
+    def __init__(self, token: _Token) -> None:
+        self.token = token
+        self.clock = token.clock
+        self.decided = False  # the stream has its ending
+        self.dropped = False  # and it is ``dropped``
+        self.told: _Told | None = None  # whom the stream tells
+        self._left = 0  # the bytes that waited for the socket when they were last counted
+        self._since: float | None = None  # when the stall time began
+
+    def watch(self) -> None:
+        """Look at the viewer's socket from now until its connection is over."""
+        if self.token.waiting is not None:
+            self._look_later()
+
+    def noticed(self) -> None:
+        """Run or end the stall time: it runs while bytes wait for the client's socket and it has taken none
+        since they were last counted. Also called before more is written, which would hide what it took."""
+        if self.token.waiting is None:
+            return
+        waiting = self.token.waiting()
+        runs = waiting > 0 and waiting >= self._left
+        self._left = waiting
+        if not runs and seam.enabled("stall_is_blocked_output"):
+            self._since = None
+        elif self._since is None:
+            self._since = self.clock.monotonic()
+
+    def wrote(self) -> None:
+        """Count what waits once more has been written."""
+        if self.token.waiting is not None:
+            self._left = self.token.waiting()
+
+    def _look_later(self) -> None:
+        self.clock.call_later(STALL_LOOK_SECONDS, self._look)
+
+    def _look(self) -> None:
+        if self.token.over():
+            return
+        self.noticed()
+        if self._since is not None and self.clock.monotonic() - self._since >= self.token.stall:
+            self._stalled()
+            return
+        self._look_later()
+
+    def _stalled(self) -> None:
+        """Drop the viewer, whose socket has taken nothing for the stall time. If the stream had no ending,
+        that is its ending, which has a while to be taken."""
+        if self.decided or self.token.lapsed is not None:
+            self.token.cut()
+        else:
+            self.decided = self.dropped = True
+            self.token.cut(LAST_WORD_SECONDS)
+        if self.told is not None:
+            self.told.release()
+            self.token.wake.set()
+
+
 class _Told:
-    """What one client of a stream is sent, for as long as `token` holds."""
+    """What one client of a stream is sent, for as long as its token holds and it takes it."""
 
     def __init__(
         self,
         stream: LogStream | EventStream,
-        token: _Token,
+        stall: _Stall,
         send: Send,
         leaving: asyncio.Future[None],
     ) -> None:
@@ -238,9 +333,17 @@ class _Told:
         self.send = send
         self.leaving = leaving
         self.sent = self.clock.monotonic()
-        self.token = token
-        self.wake = token.wake
+        self.stall = stall
+        self.token = stall.token
+        self.wake = self.token.wake
         leaving.add_done_callback(lambda _: self.wake.set())
+        stall.told = self
+
+    def release(self) -> None:
+        """Give up what is held for the client, but for what its connection has buffered."""
+
+    def _takes(self, taking: bool) -> None:
+        """Whether the client's socket takes what it is sent."""
 
     async def _failed(self, reason: str, iteration: int | None = None) -> None:
         said: dict[str, Any] = {"reason": reason}
@@ -252,6 +355,8 @@ class _Told:
         self, name: str, data: Mapping[str, Any], *, cursor: str | None = None, last: bool = False
     ) -> None:
         identity = b"" if cursor is None else b"id: " + cursor.encode("ascii") + b"\n"
+        if last and self.stall.dropped:  # the ending was decided, whatever else there is to say now
+            name, data = "dropped", {}
         said = b"event: " + name.encode("ascii") + b"\ndata: " + codec.canonical_dumps(data) + b"\n\n"
         await self._write(identity + said, last=last)
 
@@ -260,14 +365,40 @@ class _Told:
             await self._write(b": keep-alive\n\n")
 
     async def _write(self, body: bytes, *, last: bool = False) -> None:
-        """Send `body`. What is not the stream's ending is refused once the token holds no longer, also when
-        that is found while `body` waits for the client. An ending decided before that is still the ending."""
-        if not last:
-            await self.token.room()
+        """Send `body`. What is not the stream's ending is refused once the token holds no longer or the
+        viewer is dropped, also when that is found while `body` waits for the client. An ending decided
+        before that is still the ending; disposing of the worker's call does not wait for it to arrive."""
+        self.stall.noticed()
+        if last:
+            self.stall.decided = True
+            self.release()
+        else:
+            await self._room()
+            self.stall.noticed()
+            if self.stall.dropped:
+                raise _Dropped
             if self.token.lapsed is not None:
                 raise admin.Refused(self.token.lapsed)
         await self.send({"type": "http.response.body", "body": body, "more_body": not last})
         self.sent = self.clock.monotonic()
+        self.stall.wrote()
+
+    async def _room(self) -> None:
+        """Wait until what is sent next is buffered at once. While that takes, the client takes nothing."""
+        blocked = False
+
+        def block() -> None:
+            nonlocal blocked
+            blocked = True
+            self._takes(False)
+
+        handle = asyncio.get_running_loop().call_soon(block)  # runs only if there is a wait
+        try:
+            await self.token.room()
+        finally:
+            handle.cancel()
+            if blocked:
+                self._takes(True)
 
 
 class _Events(_Told):
@@ -278,17 +409,19 @@ class _Events(_Told):
         self,
         stream: EventStream,
         after: tuple[int, int],
-        token: _Token,
+        stall: _Stall,
         send: Send,
         leaving: asyncio.Future[None],
     ) -> None:
-        super().__init__(stream, token, send, leaving)
+        super().__init__(stream, stall, send, leaving)
         self.stream = stream
         self.after = after  # the (epoch, seq) up to which the client was sent the history
 
     async def run(self) -> None:
         try:
             while not self.leaving.done():
+                if self.stall.dropped:
+                    raise _Dropped
                 events, ending = self._read()
                 for epoch, seq, content in events:
                     if self.leaving.done():
@@ -310,6 +443,8 @@ class _Events(_Told):
                 finally:
                     timer.cancel()
                 self.wake.clear()
+        except _Dropped:
+            await self._event("dropped", {}, last=True)
         except admin.Refused as refused:  # the token is no good any more
             await self._failed(refused.reason)
 
@@ -350,30 +485,41 @@ class _Viewer(_Told):
         self,
         stream: LogStream,
         follower: following.Follower,
-        token: _Token,
+        stall: _Stall,
         send: Send,
         leaving: asyncio.Future[None],
     ) -> None:
-        super().__init__(stream, token, send, leaving)
+        super().__init__(stream, stall, send, leaving)
         self.follower = follower
         self.held = b""  # the start of a character whose end the next record has
         self.away = False  # the client was told that nothing can come
         self.ended: int | None = None  # the epoch whose final mark was reached
+        self.waiting: asyncio.Future[following.Item] | None = None  # for the follower's next item
+
+    def release(self) -> None:
+        if self.waiting is not None:
+            self.waiting.cancel()  # a follower that goes on would open its call again
+        self.follower.dispose()
+        self.held = b""
+
+    def _takes(self, taking: bool) -> None:
+        self.follower.takes(taking)
 
     async def run(self) -> None:
-        waiting: asyncio.Future[following.Item] | None = None
         try:
             while True:
-                if waiting is None:
-                    waiting = asyncio.ensure_future(self.follower.next())
-                    waiting.add_done_callback(lambda _: self.wake.set())
-                self.wake.clear()
                 if self.leaving.done():
                     return
+                if self.stall.dropped:
+                    raise _Dropped
+                if self.waiting is None:
+                    self.waiting = asyncio.ensure_future(self.follower.next())
+                    self.waiting.add_done_callback(lambda _: self.wake.set())
+                self.wake.clear()
                 if self.token.lapsed is not None:
                     raise admin.Refused(self.token.lapsed)
-                if waiting.done():
-                    item, waiting = waiting.result(), None
+                if self.waiting.done():
+                    item, self.waiting = self.waiting.result(), None
                     if isinstance(item, following.Failed):
                         await self._failed(item.reason, item.iteration)
                         return
@@ -388,12 +534,14 @@ class _Viewer(_Told):
                     await self.wake.wait()
                 finally:
                     timer.cancel()
+        except _Dropped:
+            await self._event("dropped", {}, last=True)
         except admin.Refused as refused:  # the token is no good any more
             await self._failed(refused.reason)
         finally:
-            if waiting is not None:
-                waiting.cancel()
-                await asyncio.wait({waiting})
+            if self.waiting is not None:
+                self.waiting.cancel()
+                await asyncio.wait({self.waiting})
 
     async def _tell(self, item: following.Item) -> None:
         if isinstance(item, following.Source):

@@ -352,6 +352,7 @@ def _start(catalogue: str, config: dict[str, Any], serve: Serve, seams: dict[str
                 link_credit_frames=config["link_credit_frames"],
                 max_clients=config["max_clients"],
                 download_stall=config["download_stall_timeout"],
+                viewer_stall=config["viewer_stall_timeout"],
                 call_limit=config["call_limit"],
             )
             ledger = Ledger(conn)

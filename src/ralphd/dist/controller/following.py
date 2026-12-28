@@ -135,13 +135,23 @@ class Follower:
 
         return self.ledger.read(look)
 
+    def takes(self, taking: bool) -> None:
+        """Whether the client's socket takes what it is sent: while it does not, the call is lent no more
+        credit."""
+        if self._call is not None:
+            self._call.takes(taking)
+
+    def dispose(self) -> None:
+        """Give up the call; `next` is not asked for again."""
+        if self._call is not None:
+            self._call.leave()
+
     def close(self) -> None:
         """Give up the call and the client's place."""
         if self._closed:
             return
         self._closed = True
-        if self._call is not None:
-            self._call.leave()
+        self.dispose()
         self.controller.clients.leave()
 
     # -- one step ----------------------------------------------------------------------------------
