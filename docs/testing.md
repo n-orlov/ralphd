@@ -898,7 +898,8 @@ The distributed package (`src/ralphd/dist/`, specified in [distributed.md](distr
 Pure tests of its codec, records and ledger sit in `tests/unit/`; tests that drive its controller, worker and
 launcher with the boundary faked sit in `tests/component/distributed/`; its container scenarios sit in `tests/e2e/`.
 The e2e dist modules, which run in the full matrix, are `tests/e2e/test_dist_l2_docker.py` (the L2 stack),
-`tests/e2e/test_dist_l2_tls_proxy_docker.py` (the TLS-terminating proxy) and `tests/e2e/test_dist_drain_states_*.py`
+`tests/e2e/test_dist_l2_tls_proxy_docker.py` (the TLS-terminating proxy), `tests/e2e/test_dist_suite_docker.py`
+(the end-to-end suite in containers, below) and `tests/e2e/test_dist_drain_states_*.py`
 (the exhaustive drain set, below). Test support (the fake engine, the frame fault proxy, the
 schedule driver and what only the distributed stack asks of the fake docker daemon) lives only in
 `src/ralphd/testing/distfake/`, never loose in `tests/`. The seeded schedule tests
@@ -911,7 +912,18 @@ does (Decision 4). The end-to-end suite of the distributed controller has its si
 `tests/component/distributed/test_dist_single_box.py`: the controller, two nodes' workers and launchers, their fake
 engines and the client on loopback under `auth: none` and `node_auth: none`, the nodes known through `register`. Its
 four scenarios, which drive everything through the client and take how processes start and how nodes come to be known
-from their setup, are `src/ralphd/testing/distfake/scenarios.py`. The other exception is the exhaustive drain set, `tests/e2e/test_dist_drain_states_*.py`:
+from their setup, are `src/ralphd/testing/distfake/scenarios.py`.
+
+The suite's distributed setup is `tests/e2e/test_dist_suite_docker.py`: the same four scenarios on a1's stack per
+test, with its labels, teardown and markers. The controller, the two nodes and the two clients run the tree's wheel
+in containers of their own, both listeners serve TLS from the stack's CA, `auth` is `token` and `node_auth` is `key`,
+and each node is known by `join` with an enrolment token a client asked for. A client's container mounts nothing of
+the controller's or a node's: it gets the CA's certificate, a token and a context. The same module holds what only
+this setup has: a viewer's and an operator's refused actions, a revoked token cutting its follower, a revoked node
+refused, a client with the wrong CA, a client given `http://` off loopback, and a client and a worker given a
+redirect. Where one of them is to send nothing, the other end is a container that logs all it gets. A client that
+goes on runs behind a few lines that say each answer it got, because under TLS nothing outside it sees that its
+stream was answered. The other exception is the exhaustive drain set, `tests/e2e/test_dist_drain_states_*.py`:
 it starts no real process and needs no docker, and it sits in `tests/e2e/` because only the extended build
 can hold hours of drains ([distributed.md](distributed.md#the-exhaustive-drain-set)).
 

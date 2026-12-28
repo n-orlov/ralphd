@@ -139,9 +139,10 @@
      "id": "e2e-ext-02",
      "class": "docker",
      "l2": true,
-     "recorded_seconds": 746.0,
+     "recorded_seconds": 746.1,
      "modules": [
       "tests/e2e/test_dist_l2_tls_proxy_docker.py",
+      "tests/e2e/test_dist_suite_docker.py",
       "tests/e2e/test_l2_cleanup_docker.py",
       "tests/e2e/test_l2_install_variants_matrix_docker.py"
      ]
