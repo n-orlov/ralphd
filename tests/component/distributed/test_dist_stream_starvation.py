@@ -13,6 +13,11 @@ The worker's address space keeps a wide margin under its limit, with every call 
 
 Every limit that the scenario compares is a multiple of one whole multiplier of the wait scale.
 
+The oracle J5 of this directory's conftest judges the deliveries until the link is slowed, and none under
+the load. It reads the whole catalogue before and after each delivery, so its cost grows with the events
+and commands committed; under the load it takes most of the controller's time, and the scenario would
+measure it in place of the link.
+
 The events wait for the link and not for the disk: neither the engines, nor the worker, nor the catalogue
 sync what they write. No item kills a machine.
 
@@ -77,7 +82,7 @@ HALF = RATE / 2  # what events, commands and their acknowledgements take of it
 
 EVENT_BYTES = 1024
 EVENT_FRAME = 1320  # an event's frame, about, its envelope included
-COMMAND_BYTES = 8 * 1024
+COMMAND_BYTES = 16 * 1024  # of each command's argument: its bytes make the pace, and fewer commands cost less CPU
 ACKS = 0.35 * HALF  # what the acknowledgements of the events take towards the worker, about
 EVENT_RATE = HALF / EVENT_FRAME  # events a second
 COMMAND_RATE = (HALF - ACKS) / (COMMAND_BYTES + 500)  # commands a second
@@ -142,8 +147,10 @@ class Flow:
 
     def step(self) -> None:
         now = self.clock.monotonic()
-        self.allowed = allowed = self.first + int((now - self.began) * EVENT_RATE)
-        self.one.allow(allowed)
+        allowed = self.first + int((now - self.began) * EVENT_RATE)
+        if allowed != self.allowed:  # a write of the file the engine reads, so only when it says more
+            self.one.allow(allowed)
+            self.allowed = allowed
         while len(self.commands) < (now - self.began) * COMMAND_RATE:
             self.commands.append(asyncio.create_task(
                 command(self.one.api, "release", f"release-{len(self.commands)}", "x" * COMMAND_BYTES)
@@ -186,7 +193,7 @@ def gaps(times: list[float], since: float, until: float) -> float:
     return max(later - earlier for earlier, later in pairwise(within))
 
 
-async def starved(one: Stack, relay: PacedRelay, properties: list) -> None:
+async def starved(one: Stack, relay: PacedRelay, properties: list, loaded: Callable[[], None]) -> None:
     clock = one.controller.clock
     link = one.link
     account = link.credit
@@ -217,6 +224,7 @@ async def starved(one: Stack, relay: PacedRelay, properties: list) -> None:
             await follower()
         assert account.taken_places == FOLLOWERS + STOPPED
 
+        loaded()
         relay.rate = RATE
         flow = Flow(one, clock)
         for _ in range(DOWNLOADS):
@@ -248,6 +256,7 @@ async def starved(one: Stack, relay: PacedRelay, properties: list) -> None:
         taken()
         since = clock.monotonic()
         carried = len(relay.carried)
+        began = flow.allowed, position(one)
 
         async def timed(body: Any) -> tuple[float, Any]:
             asked = clock.monotonic()
@@ -275,6 +284,8 @@ async def starved(one: Stack, relay: PacedRelay, properties: list) -> None:
         await flow.until(lambda now: now - since >= 1.25 * DEADLINE or None, "a deadline and a quarter")
         until = clock.monotonic()
         taken()
+        # said before the rates are judged: whether the events were let out and did not commit
+        properties.append(("events_let_out_and_committed", f"{flow.allowed - began[0]} {position(one) - began[1]}"))
 
         # no heartbeat deadline is missed, in either direction: the one link, and no silence as long
         assert relay.accepted == 1 and one.link is link and link.eligible
@@ -329,7 +340,7 @@ async def starved(one: Stack, relay: PacedRelay, properties: list) -> None:
             stream.cancel() if isinstance(stream, asyncio.Task) else stream.close()
 
 
-def scenario(capsys, directory: Path, properties: list) -> None:
+def scenario(capsys, directory: Path, properties: list, under_load: Callable[[], None]) -> None:
     identity = worker_start.init_installation(str(directory / "state"), str(directory / "runs"))
     start.init_catalogue(str(directory / "catalogue.db"))
     config = directory / "controller.json"
@@ -382,7 +393,7 @@ def scenario(capsys, directory: Path, properties: list) -> None:
                 await wait_for_event_async(
                     lambda: (directory / "runs" / SECOND / "status.json").exists() or None, what="the other run"
                 )
-                await starved(one, relay, properties)
+                await starved(one, relay, properties, under_load)
         except OSError as exc:  # `start.main` would take it for a listener's own
             raise AssertionError("the scenario failed") from exc
         finally:
@@ -404,7 +415,7 @@ def end_engine(run_dir: Path) -> None:
 
 
 def test_nothing_starves_on_a_slow_link_with_all_places_but_one_taken(
-    capsys, monkeypatch, request: pytest.FixtureRequest
+    capsys, monkeypatch, request: pytest.FixtureRequest, judging
 ) -> None:
     listen = socket.create_server
 
@@ -424,7 +435,11 @@ def test_nothing_starves_on_a_slow_link_with_all_places_but_one_taken(
     properties: list[tuple[str, str]] = [("scale", str(SCALE))]
     try:
         with tempfile.TemporaryDirectory(prefix="sv-") as short:  # a socket path is short
-            scenario(capsys, Path(short), properties)
+            def unjudged() -> None:
+                assert judging.judged and not judging.found, judging.found
+                monkeypatch.setattr(judging, "_judge", lambda name, args, message, call: call())
+
+            scenario(capsys, Path(short), properties, unjudged)
     finally:
         request.node.user_properties.extend(properties)
         print(*properties)
