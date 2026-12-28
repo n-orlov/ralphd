@@ -348,6 +348,7 @@ def cut_then(second: bytes) -> Callable[[str, dict[str, str]], tuple[bytes, bool
 
 
 WHOLE = "Content-Range: bytes 4-9/10"
+CHUNKED = "Transfer-Encoding: chunked"
 FAULTS = {
     "no Content-Range": part("Content-Length: 6", body=BODY[4:]),
     "a malformed Content-Range": part("Content-Length: 6", "Content-Range: bytes 4-9", body=BODY[4:]),
@@ -356,7 +357,23 @@ FAULTS = {
     "a Content-Length that contradicts the range": part("Content-Length: 5", WHOLE, body=BODY[4:9]),
     "a body shorter than the range": part("Content-Length: 6", WHOLE, body=BODY[4:7]),
     "a body longer than the range": part("Content-Length: 6", WHOLE, body=BODY[4:] + b"more"),
+    "another end, of a length that is not said": part("Content-Length: 5", "Content-Range: bytes 4-8/*", body=BODY[4:9]),
+    "no length, and a body shorter than the range": part(WHOLE, body=BODY[4:7]),
+    "chunks that end before the range does": part(CHUNKED, WHOLE, body=b"3\r\n456\r\n0\r\n\r\n"),
+    "chunks that are cut": part(CHUNKED, WHOLE, body=b"6\r\n456"),
+    "chunks that go on after the range": part(CHUNKED, WHOLE, body=b"6\r\n456789\r\n4\r\nmore\r\n0\r\n\r\n"),
+    "chunks and a Content-Length": part(CHUNKED, "Content-Length: 6", WHOLE, body=b"6\r\n456789\r\n0\r\n\r\n"),
+    "another coding": part("Transfer-Encoding: gzip, chunked", WHOLE, body=BODY[4:]),
+    "another coding and a Content-Length": part(
+        "Transfer-Encoding: gzip", "Content-Length: 6", WHOLE, body=BODY[4:]
+    ),
+    "chunks of another version": part(
+        CHUNKED, WHOLE, body=b"6\r\nzzzzzz\r\n0\r\n\r\n", tags=('ETag: "v2"',)
+    ),
     "another version's tag": of_another_version('ETag: "v2"'),
+    "another version's tag and blanks": of_another_version('ETag: \t"v2" \t'),
+    "a tag that differs by a blank within it": of_another_version('ETag: "v1 "'),
+    "a tag that differs by case": of_another_version('ETag: "V1"'),
     "no tag": of_another_version(),
     "a weak tag": of_another_version('ETag: W/"v1"'),
     "a tag without quotes": of_another_version("ETag: v1"),
@@ -377,10 +394,28 @@ def test_a_206_with_a_fault_ends_the_pull_with_no_file(tmp_path, capsys, fault: 
     assert "the file is not taken" in capsys.readouterr().err
 
 
-def test_a_206_that_is_what_was_asked_completes_the_file(tmp_path) -> None:
+# each says in its own way what the faults above do not: the rest of the version `"v1"`
+RIGHT = {
+    "as the controller says it": part("Content-Length: 6", WHOLE, body=BODY[4:]),
+    "blanks after the tag": part("Content-Length: 6", WHOLE, body=BODY[4:], tags=(f"{ETAG} \t",)),
+    "blanks before the tag": part("Content-Length: 6", WHOLE, body=BODY[4:], tags=('ETag:\t  "v1"',)),
+    "no blank before a value": part("Content-Length:6", WHOLE.replace(": ", ":"), body=BODY[4:], tags=('etag:"v1"',)),
+    "blanks around the range and the length": part("Content-Length:\t6 \t", f"{WHOLE}\t ", body=BODY[4:]),
+    "the unit in capitals": part("Content-Length: 6", "Content-Range: Bytes 4-9/10", body=BODY[4:]),
+    "a length that is not said": part("Content-Length: 6", "Content-Range: bytes 4-9/*", body=BODY[4:]),
+    "chunks": part(CHUNKED, WHOLE, body=b"2\r\n45\r\n4\r\n6789\r\n0\r\n\r\n"),
+    "chunks, and blanks after the coding": part(
+        f"{CHUNKED} \t", WHOLE, body=b"2;x=y\r\n45\r\n4\r\n6789\r\n0\r\nX-Told: after\r\n\r\n"
+    ),
+    "no Content-Length": part(WHOLE, body=BODY[4:]),
+}
+
+
+@pytest.mark.parametrize("way", RIGHT)
+def test_a_206_that_is_what_was_asked_completes_the_file(tmp_path, way: str) -> None:
     """What the faults above differ from."""
     out = tmp_path / "out"
-    with Scripted(cut_then(part("Content-Length: 6", WHOLE, body=BODY[4:]))) as server:
+    with Scripted(cut_then(RIGHT[way])) as server:
         assert cli.main(["artifacts", "run-1", "pull", str(out)], environment(tmp_path, server.url)) == 0
     assert (out / "a.bin").read_bytes() == BODY and left_under(out) == ["a.bin"]
 
@@ -405,12 +440,22 @@ def cut_whole(*tags: str, body: bytes = BODY) -> bytes:
     return head("200 OK", *tags, f"Content-Length: {len(body)}", "Connection: close") + body[:4]
 
 
-def test_a_200_to_a_resume_replaces_what_was_kept(tmp_path) -> None:
+@pytest.mark.parametrize("blanks", ["", " \t"], ids=["no blanks", "blanks after the values"])
+def test_a_200_to_a_resume_replaces_what_was_kept(tmp_path, blanks: str) -> None:
     new = b"abcdefghijkl"
-    ended, asked = pulled_in_turn(tmp_path, cut_whole(ETAG), answer(new, 'ETag: "v2"', "Connection: close"))
+    whole = head("200 OK", f'ETag: "v2"{blanks}', f"Content-Length: 12{blanks}", "Connection: close") + new
+    ended, asked = pulled_in_turn(tmp_path, cut_whole(ETAG + blanks), whole)
     assert ended == failure.DONE
     assert (tmp_path / "out" / "a.bin").read_bytes() == new and left_under(tmp_path / "out") == ["a.bin"]
     assert asked == [(None, None), ("bytes=4-", '"v1"')]
+
+
+def test_a_tag_of_any_bytes_that_a_tag_may_have_is_gone_on_with(tmp_path) -> None:
+    tag = '"!#~\x80v\xe9\xff"'
+    rest = part("Content-Length: 6", WHOLE, body=BODY[4:], tags=(f"ETag: {tag}",))
+    ended, asked = pulled_in_turn(tmp_path, cut_whole(f"ETag: {tag}"), rest)
+    assert ended == failure.DONE and (tmp_path / "out" / "a.bin").read_bytes() == BODY
+    assert asked == [(None, None), ("bytes=4-", tag)]
 
 
 @pytest.mark.parametrize("told", ['"v1"', '"v2"'], ids=["the earlier version", "the version kept"])
