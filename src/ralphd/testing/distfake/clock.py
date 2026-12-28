@@ -66,6 +66,10 @@ class FakeClock:
         finally:
             timer.cancel()
 
+    def armed_in(self, delay: float) -> bool:
+        """Whether a timer is armed, uncancelled, that falls due `delay` seconds from now."""
+        return any(due == self._now + delay and not timer.cancelled for due, _, timer in self._armed)
+
     def next_deadline(self) -> float | None:
         """The earliest armed, uncancelled deadline on the `monotonic()` scale, or None."""
         while self._armed and self._armed[0][2].cancelled:

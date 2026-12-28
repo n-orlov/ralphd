@@ -133,6 +133,12 @@ async def reading(world, node):
         await node.take_assignments()
         async with node.running(url), listening(world) as port:
             await world.welcomed()
+            # the node is eligible once its `welcome` is sent. The worker sets the timer of its next heartbeat
+            # when it has taken it, 1000 seconds on for this node: a clock moved before that brings no heartbeat
+            await wait_for_event_async(
+                lambda: node.clock.armed_in(1000) or None,
+                what="the worker's heartbeat timer",
+            )
             yield Reading(world, node, port)
 
 
