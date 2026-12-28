@@ -673,7 +673,8 @@ offline is said on standard error.
 version. A download that is cut goes on with `Range` and `If-Range` on the first answer's `ETag`: a `206` is
 taken only when it carries that same `ETag` and no other, its `Content-Range` starts where the file stopped
 and ends at the end of a file of the same length, and its body is exactly that long; one sent in chunks has
-to come to the end of its last chunk and trailers, and an `ETag` among those has to be the same one too;
+to come to the end of its last chunk and trailers, each line of them in the form HTTP gives it, and an
+`ETag` among the trailers has to be the same one too;
 one that says neither a `Content-Length` nor chunks has to be ended by the close of its connection, so
 that one whose connection stays silent or breaks is not taken, although all of its bytes came (over
 `https://` the close has to be announced by TLS's closing message);

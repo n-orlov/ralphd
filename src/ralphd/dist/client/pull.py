@@ -37,8 +37,15 @@ _NUMBER = r"0*([0-9]{1,19})"
 # the unit's name in any case, and a `*` where the whole length is left unsaid
 _RANGE = re.compile(rf"(?i:bytes) {_NUMBER}-{_NUMBER}/(?:{_NUMBER}|\*)\Z")
 _LENGTH = re.compile(rf"{_NUMBER}\Z")
-# the line before a chunk: its size, and extensions, which mean nothing here
-_CHUNK = re.compile(rb"0*([0-9A-Fa-f]{1,16})[ \t]*(?:;[^\r\n]*)?\r\n\Z")
+# the lines of a body in chunks, by the grammar of RFC 9112. Before a chunk: its size, and extensions, which
+# mean nothing here, each a name and perhaps a value. After the last one: fields, and lines that go on a field
+_TOKEN = rb"[!#$%&'*+\-.^_`|~0-9A-Za-z]+"
+_QUOTED = rb'"(?:[\t !\x23-\x5b\x5d-\x7e\x80-\xff]|\\[\t\x20-\x7e\x80-\xff])*"'
+_EXTENSION = rb"[ \t]*;[ \t]*" + _TOKEN + rb"(?:[ \t]*=[ \t]*(?:" + _TOKEN + rb"|" + _QUOTED + rb"))?"
+_CHUNK = re.compile(rb"0*([0-9A-Fa-f]{1,16})(?:" + _EXTENSION + rb")*\r\n\Z")
+_VALUE = rb"[\t\x20-\x7e\x80-\xff]*\r\n\Z"
+_FIELD = re.compile(_TOKEN + rb":" + _VALUE)
+_FOLDED = re.compile(rb"[ \t]" + _VALUE)
 _FOLD = re.compile(r"\r?\n[ \t]+")
 MOST_LINE = 1 << 16
 MOST_TRAILERS = 100
@@ -202,14 +209,16 @@ class _Chunks:
         self.left = int(found[1], 16)
         if self.left:
             return
-        lines = [self._line()]
-        while lines[-1] != b"\r\n":
+        lines: list[bytes] = []
+        while (line := self._line()) != b"\r\n":
+            if not (_FIELD.match(line) or (lines and _FOLDED.match(line))):
+                raise _fault("sent a part whose trailers are malformed")
+            lines.append(line)
             if len(lines) == MOST_TRAILERS:
                 raise _fault("sent a part that does not end")
-            lines.append(self._line())
-        trailers = parse_headers(io.BytesIO(b"".join(lines)))
-        if trailers.get_payload() or _said(trailers, "ETag") not in ([], [self.etag]):
-            raise _fault("sent a part that ends with another entity tag, or is malformed there")
+        trailers = parse_headers(io.BytesIO(b"".join(lines) + line))
+        if _said(trailers, "ETag") not in ([], [self.etag]):
+            raise _fault("sent a part that ends with another entity tag")
         self.ended = True
 
 

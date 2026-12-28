@@ -469,6 +469,14 @@ RIGHT = {
     "chunks that end with the tag again": part(
         CHUNKED, WHOLE, body=b'6\r\n456789\r\n0\r\nX-Told: after\r\nETag:  "v1" \r\n\r\n'
     ),
+    "chunk extensions of every form": part(
+        CHUNKED, WHOLE, body=b'2;a\t;\tb = c ;d="e;\\"f \xe9"\r\n45\r\n4;g=""\r\n6789\r\n0;h\r\n\r\n'
+    ),
+    "trailers of every form": part(
+        CHUNKED,
+        WHOLE,
+        body=b"6\r\n456789\r\n0\r\nX-Empty:\r\n!#$%&'*+-.^_`|~: \t\xe9 \x85\r\nX-Told: one\r\n two\r\n\ttwo\r\n\r\n",
+    ),
 }
 
 
@@ -479,6 +487,48 @@ def test_a_206_that_is_what_was_asked_completes_the_file(tmp_path, way: str) -> 
     with Scripted(cut_then(RIGHT[way])) as server:
         assert cli.main(["artifacts", "run-1", "pull", str(out)], environment(tmp_path, server.url)) == 0
     assert (out / "a.bin").read_bytes() == BODY and left_under(out) == ["a.bin"]
+
+
+# chunk framing that RFC 9112 does not allow, somewhere before the end of the trailers
+_SIZE = b"6\r\n456789\r\n0\r\n"
+MALFORMED = {
+    "empty-extension-on-data-chunk": b"6;\r\n456789\r\n0\r\n\r\n",
+    "empty-extension-on-last-chunk": b"6\r\n456789\r\n0;\r\n\r\n",
+    "an extension without a name": b"6;=y\r\n456789\r\n0\r\n\r\n",
+    "an extension without its value": b"6;x=\r\n456789\r\n0\r\n\r\n",
+    "an empty extension after a good one": b"6;x;\r\n456789\r\n0\r\n\r\n",
+    "a name that is no token": b"6;a b\r\n456789\r\n0\r\n\r\n",
+    "a quoted value without its end": b'6;x="y\r\n456789\r\n0\r\n\r\n',
+    "more after a quoted value": b'6;x="y"z\r\n456789\r\n0\r\n\r\n',
+    "a control character in an extension": b'6;x="\x00"\r\n456789\r\n0\r\n\r\n',
+    "blanks after a size": b"6 \r\n456789\r\n0\r\n\r\n",
+    "a size line ended by a line feed alone": b"6\n456789\r\n0\r\n\r\n",
+    "a field without a name": _SIZE + b": v\r\n\r\n",
+    "a field without a colon": _SIZE + b"nocolon\r\n\r\n",
+    "a blank before the colon": _SIZE + b"X : v\r\n\r\n",
+    "a field name that is no token": _SIZE + b"X(y): v\r\n\r\n",
+    "a line that goes on no field": _SIZE + b" v\r\n\r\n",
+    "a mail envelope line": _SIZE + b"From x\r\n\r\n",
+    "a nul in a field": _SIZE + b"X: a\x00b\r\n\r\n",
+    "a carriage return in a field": _SIZE + b"X: a\rb\r\n\r\n",
+    "a field ended by a line feed alone": _SIZE + b"X: a\n\r\n",
+}
+
+
+@pytest.mark.parametrize("existing", [False, True], ids=["new", "existing"])
+@pytest.mark.parametrize("wire", MALFORMED)
+def test_malformed_chunk_framing_does_not_publish(tmp_path, capsys, existing: bool, wire: str) -> None:
+    out = tmp_path / "out"
+    if existing:
+        out.mkdir()
+        (out / "a.bin").write_bytes(b"as it was")
+    with Scripted(cut_then(part(CHUNKED, WHOLE, body=MALFORMED[wire]))) as server:
+        ended = cli.main(["artifacts", "run-1", "pull", str(out)], environment(tmp_path, server.url))
+    assert ended == failure.UNREACHABLE
+    assert left_under(out) == (["a.bin"] if existing else [])
+    assert not existing or (out / "a.bin").read_bytes() == b"as it was"
+    assert server.asked[-1][1]["range"] == "bytes=4-" and server.asked[-1][1]["if-range"] == '"v1"'
+    assert "the file is not taken" in capsys.readouterr().err
 
 
 # how a resumed part that is told neither a length nor chunks ends, after all of its bytes; only a
