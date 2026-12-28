@@ -36,7 +36,6 @@ needs.require_websockets()
 from ralphd.dist.controller import start
 from ralphd.dist.protocol import engine_records
 from ralphd.dist.protocol.clock import SystemClock
-from ralphd.dist.protocol.durable import Filesystem
 from ralphd.dist.worker import start as worker_start
 from ralphd.log_merge import OUTPUT_FILENAME
 from ralphd.testing.distfake.engine import FakeEngine
@@ -46,6 +45,7 @@ from tests.component.distributed.test_dist_stream_viewers import (
     NODE,
     WORKER_ADDRESS_SPACE,
     Processes,
+    Unsynced,
     address_space_limit,
     cpu_seconds,
 )
@@ -64,14 +64,6 @@ ARTIFACT = "big.bin"
 ARTIFACT_BYTES = 100 * MiB
 CONTROLLER_GROWTH = 64 * MiB
 DEADLINE = math.ceil(scaled(8))  # both ends' heartbeat deadline and the call limit, seconds
-
-
-class Unsynced(Filesystem):
-    def fsync(self, fd: int) -> None:
-        pass
-
-    def fsync_dir(self, directory: str) -> None:
-        pass
 
 
 def engine_process(argument: str) -> int:

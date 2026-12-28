@@ -5,8 +5,11 @@ worker runs under a limit on its address space. The clock is the real one: the e
 test allows, which lasts longer than the stall time. The stall time, the engines' pace and the times the
 test lets pass take one whole multiplier of the wait scale: a slow agent's worker takes longer from one
 look at its engines' events to the next, and the committed position is to advance in each half of a stall.
+What holds that position is to be the viewers' doing or nobody's, not the disk's: neither the engines, nor
+the worker, nor the catalogue sync what they write. No item kills a machine.
 
-Run as a program, this module is that controller (``controller <dir>``): the package's own, which also
+Run as a program, this module is an engine (``engine <dir> <launch argument>``), that worker
+(``worker <dir>``) or that controller (``controller <dir>``): the package's own, which also
 writes down when a viewer is found stalled, and since when, and, while the test asks for it, the memory
 that Python holds. It gives its listeners' connections a small send buffer in the kernel: left to itself,
 the kernel takes megabytes of the log for a client that reads nothing, and a controller that bounded nothing
@@ -45,13 +48,15 @@ from ralphd.dist.controller import config as configuration
 from ralphd.dist.controller import start, streaming
 from ralphd.dist.protocol import engine_records
 from ralphd.dist.protocol.clock import SystemClock
+from ralphd.dist.protocol.durable import Filesystem
+from ralphd.dist.store import catalogue
 from ralphd.dist.worker import start as worker_start
 from ralphd.log_merge import OUTPUT_FILENAME
 from ralphd.testing.distfake import line as socket_line
 from ralphd.testing.distfake.history import iteration_dir
+from ralphd.testing.distfake.paced import Paced
 from ralphd.testing.distfake.relay import own_host
 from tests.component.distributed.test_dist_history_failures import ALLOWED
-from tests.component.distributed.test_dist_history_failures import MODULE as PACED
 from tests.event_wait import scaled, wait_bound, wait_for_event_async, wait_scale
 
 pytestmark = pytest.mark.component
@@ -64,8 +69,7 @@ BUSY, SECOND = "run-1", "run-2"
 MiB = 1024 * 1024
 WORKER_ADDRESS_SPACE = 256 * MiB
 SCALE = math.ceil(wait_scale())  # the one multiplier of the stall time and of what it is compared with
-# both runs emit this many events, each with its share of the log. An event costs a handful of syncs on its
-# way to the catalogue, of which a disk gives some hundreds a second: the pace stays well within that
+# both runs emit this many events, each with its share of the log
 EVENTS = 160
 RATE = 10 / SCALE  # events a second in each run, as far as the test lets the engines go
 HELD = EVENTS - 10  # no further until the viewer that never reads is dropped: both runs stay live
@@ -86,7 +90,29 @@ TRACE = "trace"
 SAID = re.compile(rb"(?:id: (\S+)\n)?event: (\w+)\ndata: (.*)\n\n")
 
 
-# --- the controller's process -----------------------------------------------------------------------
+# --- the processes' programs ------------------------------------------------------------------------
+
+
+class Unsynced(Filesystem):
+    def fsync(self, fd: int) -> None:
+        pass
+
+    def fsync_dir(self, directory: str) -> None:
+        pass
+
+
+def engine_process(directory: str, argument: str) -> int:
+    launch = engine_records.read_launch_argument(argument)
+    run_dir = launch.pop("run_dir")
+    paced = Paced(os.path.join(directory, ALLOWED), run_dir, clock=SystemClock(), fs=Unsynced(), **launch)
+    return asyncio.run(paced.run())
+
+
+def worker_process(directory: str) -> int:
+    """``python -m ralphd.dist.worker`` over a disk that is not synced."""
+    Filesystem.fsync = Unsynced.fsync
+    Filesystem.fsync_dir = Unsynced.fsync_dir
+    return worker_start.main([os.path.join(directory, "worker.json")])
 
 
 def controller_process(directory: str) -> int:
@@ -109,6 +135,13 @@ def controller_process(directory: str) -> int:
         return sock
 
     socket.create_server = listening
+    pragmas = catalogue._apply_pragmas
+
+    def unsynced(conn: Any, **named: Any) -> None:
+        pragmas(conn, **named)
+        conn.execute("PRAGMA synchronous=OFF")
+
+    catalogue._apply_pragmas = unsynced
 
     async def serve(controller: Any, loaded: dict, ledger: Any) -> None:
         def sample() -> None:
@@ -229,7 +262,7 @@ async def running():
         }))
         (directory / "launcher.json").write_bytes(codec.canonical_dumps({
             "socket": str(directory / "s"), "run_root": str(directory / "runs"),
-            "engine_command": [*PACED, "engine", short], "launch_timeout": 600,
+            "engine_command": [*PROGRAM, "engine", short], "launch_timeout": 600,
         }))
         processes = Processes(directory)
         try:
@@ -253,10 +286,7 @@ async def running():
             launcher = str(directory / "launcher.json")
             processes.spawn("launcher", sys.executable, "-m", "ralphd.dist.launcher", launcher)
             await wait_for_event_async(lambda: (directory / "s").exists() or None, what="the launcher's socket")
-            processes.spawn(
-                "worker", sys.executable, "-m", "ralphd.dist.worker", str(directory / "worker.json"),
-                limit=WORKER_ADDRESS_SPACE,
-            )
+            processes.spawn("worker", *PROGRAM, "worker", short, limit=WORKER_ADDRESS_SPACE)
             processes.allow(3)
             for seed, (run, size) in enumerate(((BUSY, BUSY_LOG), (SECOND, SECOND_LOG))):
                 processes.admin("submit", run=run, node=NODE, payload={
@@ -461,5 +491,5 @@ def test_the_eleven_that_read_get_every_byte_while_the_one_that_never_reads_is_d
 
 
 if __name__ == "__main__":
-    role, argument = sys.argv[1:]
-    sys.exit({"controller": controller_process}[role](argument))
+    role, *arguments = sys.argv[1:]
+    sys.exit({"controller": controller_process, "engine": engine_process, "worker": worker_process}[role](*arguments))
