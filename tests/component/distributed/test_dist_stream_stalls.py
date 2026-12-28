@@ -13,6 +13,7 @@ import contextlib
 import json
 import re
 import ssl
+import tracemalloc
 from types import SimpleNamespace
 
 import pytest
@@ -194,8 +195,8 @@ async def test_a_dropped_viewer_resumes_from_its_last_id_to_the_whole_log(
         # at once: its call is given up with what was buffered for it, whatever the client still waits for
         [(_, viewer)] = stalls
         [call] = calls
-        told = viewer.told
-        assert viewer.dropped and told.held == b"" and call.given_up and not call.data
+        told = viewer.token.told
+        assert viewer.dropped and not told.buffer and not told.held and call.given_up and not call.data
         assert told.waiting is None or told.waiting.cancelled() or told.waiting.cancelling()
         if taken == "nothing":
             for _ in range(8):
@@ -218,6 +219,41 @@ async def test_a_dropped_viewer_resumes_from_its_last_id_to_the_whole_log(
         await api_.freed()
 
     assert got == LOGGED
+
+
+@pytest.mark.parametrize("cut", ["stall", "revocation"])
+async def test_the_history_held_for_a_viewer_is_freed_before_its_last_message_is_taken(
+    world, stalls, cut: str
+) -> None:
+    size = 4 * 1024 * 1024  # of an event: a page is one, and the sockets take less than all of the first two
+    for _ in range(4):
+        commit(world, 1, size=size)
+    async with contextlib.AsyncExitStack() as stack:
+        port, bearer = await stack.enter_async_context(served(world))
+        tracemalloc.start()
+        stack.callback(tracemalloc.stop)
+
+        def held() -> float:
+            """The events' worth of memory in use, those that the connection has buffered too."""
+            return tracemalloc.get_traced_memory()[0] / size
+
+        reader = await quiet_client(stack, port, bearer, "events")
+        await turns()
+        # one waits for the client behind the one that the connection has not sent whole
+        await wait_for_event_async(lambda: held() > 1.9 or None, what="the client's socket to be full")
+        if cut == "stall":
+            await stall(world, stalls)
+        else:
+            revoke(world, bearer)
+            world.controller.clock.advance(2)
+        await turns()
+
+        assert held() < 1.5  # with nothing read by the client
+        said = messages(await came_of(reader))
+        await wait_for_event_async(lambda: not world.controller.clients.count or None, what="the viewer to be freed")
+
+    assert said[-1][1:] == (("dropped", {}) if cut == "stall" else ("error", {"reason": "revoked"}))
+    assert [data["seq"] for _, _, data in said[:-1]] == list(range(1, len(said)))
 
 
 @pytest.mark.parametrize("over", ["tcp", "tls"])

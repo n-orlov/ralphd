@@ -37,10 +37,10 @@ connection with whatever is buffered for it, an ending sent before included.
 
 **A viewer that stalls is dropped** (F.2). The stall time runs only while bytes of the answer wait to be
 sent and the client's socket takes none of them [``stall_is_blocked_output``], so a stream with nothing
-to say never stalls. After it the viewer's call is given up and its buffer dropped, ``dropped`` is what it
-is told, if its socket takes that soon, and its connection ends. Where an ending was decided before, the
-stall only closes the connection. While the client takes nothing, its call is lent no more credit, and no
-record is read for it: what the controller holds for one viewer has a fixed bound.
+to say never stalls. After it the viewer's call is given up and its buffer dropped at once, ``dropped`` is
+what it is told, if its socket takes that soon, and its connection ends. Where an ending was decided before,
+the stall only closes the connection. While the client takes nothing, its call is lent no more credit, and
+no record or event is read for it: what the controller holds for one viewer has a fixed bound.
 """
 
 from __future__ import annotations
@@ -48,6 +48,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+from collections import deque
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from typing import Any
 
@@ -206,6 +207,7 @@ class _Token:
         self.ledger = stream.ledger
         self.lapsed: str | None = None  # why it is no good any more
         self.wake = asyncio.Event()  # the stream has something to do before its next poll
+        self.told: _Told | None = None  # whom the stream tells
         self._answered = False
         self._abort: Callable[[], None] = scope.get("ralphd.abort", lambda: None)
         self._gone: Callable[[], bool] = scope.get("ralphd.gone", lambda: True)
@@ -251,10 +253,17 @@ class _Token:
             self.ledger.read(look)
         except admin.Refused as refused:
             self.lapsed = refused.reason
-            self.wake.set()
+            self.give_up()
             self.cut(LAST_WORD_SECONDS)
             return
         self._look_later()
+
+    def give_up(self) -> None:
+        """Free at once what is held for the client, which is sent no more of the history. The stream is
+        woken for its ending."""
+        if self.told is not None:
+            self.told.release()
+        self.wake.set()
 
 
 class _Stall:
@@ -266,7 +275,6 @@ class _Stall:
         self.clock = token.clock
         self.decided = False  # the stream has its ending
         self.dropped = False  # and it is ``dropped``
-        self.told: _Told | None = None  # whom the stream tells
         self._left = 0  # the bytes that waited for the socket when they were last counted
         self._since: float | None = None  # when the stall time began
 
@@ -313,13 +321,13 @@ class _Stall:
         else:
             self.decided = self.dropped = True
             self.token.cut(LAST_WORD_SECONDS)
-        if self.told is not None:
-            self.told.release()
-            self.token.wake.set()
+        self.token.give_up()
 
 
 class _Told:
-    """What one client of a stream is sent, for as long as its token holds and it takes it."""
+    """What one client of a stream is sent, for as long as its token holds and it takes it. All that the
+    stream holds of the history is in `buffer`, or in what `release` gives up beside it: nothing else may
+    keep any of it while the client is waited for."""
 
     def __init__(
         self,
@@ -333,52 +341,54 @@ class _Told:
         self.send = send
         self.leaving = leaving
         self.sent = self.clock.monotonic()
+        self.buffer: deque[bytes] = deque()  # the messages that the client is to be sent next
         self.stall = stall
         self.token = stall.token
         self.wake = self.token.wake
         leaving.add_done_callback(lambda _: self.wake.set())
-        stall.told = self
+        self.token.told = self
 
     def release(self) -> None:
         """Give up what is held for the client, but for what its connection has buffered."""
+        self.buffer.clear()
 
     def _takes(self, taking: bool) -> None:
         """Whether the client's socket takes what it is sent."""
 
-    async def _failed(self, reason: str, iteration: int | None = None) -> None:
-        said: dict[str, Any] = {"reason": reason}
-        if iteration is not None:
-            said["iteration"] = iteration
-        await self._event("error", said, last=True)
+    def _say(self, name: str, data: Mapping[str, Any], cursor: str | None = None) -> None:
+        self.buffer.append(_message(name, data, cursor))
 
-    async def _event(
-        self, name: str, data: Mapping[str, Any], *, cursor: str | None = None, last: bool = False
-    ) -> None:
-        identity = b"" if cursor is None else b"id: " + cursor.encode("ascii") + b"\n"
-        if last and self.stall.dropped:  # the ending was decided, whatever else there is to say now
-            name, data = "dropped", {}
-        said = b"event: " + name.encode("ascii") + b"\ndata: " + codec.canonical_dumps(data) + b"\n\n"
-        await self._write(identity + said, last=last)
-
-    async def _keep_alive(self) -> None:
+    def _keep_alive(self) -> None:
         if self.clock.monotonic() - self.sent >= KEEP_ALIVE_SECONDS:
-            await self._write(b": keep-alive\n\n")
+            self.buffer.append(b": keep-alive\n\n")
+
+    def _goes_on(self) -> None:
+        """Raise what ends the stream once the viewer is dropped or its token holds no longer."""
+        if self.stall.dropped:
+            raise _Dropped
+        if self.token.lapsed is not None:
+            raise admin.Refused(self.token.lapsed)
+
+    async def _next(self) -> None:
+        """Send the first message of the buffer, which it stays in until the client has room for it. It is
+        not sent once the stream does not go on, also when that is found while it waits."""
+        self.stall.noticed()
+        await self._room()
+        self.stall.noticed()
+        self._goes_on()
+        await self._write(self.buffer.popleft())
+
+    async def _end(self, name: str, data: Mapping[str, Any]) -> None:
+        """Send the stream's ending. Decided before a token's end or a stall is found, it stays the ending;
+        freeing what is held for the client does not wait for it to arrive."""
+        self.stall.noticed()
+        if self.stall.dropped:  # the ending was decided, whatever else there is to say now
+            name, data = "dropped", {}
+        self.stall.decided = True
+        self.release()
+        await self._write(_message(name, data), last=True)
 
     async def _write(self, body: bytes, *, last: bool = False) -> None:
-        """Send `body`. What is not the stream's ending is refused once the token holds no longer or the
-        viewer is dropped, also when that is found while `body` waits for the client. An ending decided
-        before that is still the ending; disposing of the worker's call does not wait for it to arrive."""
-        self.stall.noticed()
-        if last:
-            self.stall.decided = True
-            self.release()
-        else:
-            await self._room()
-            self.stall.noticed()
-            if self.stall.dropped:
-                raise _Dropped
-            if self.token.lapsed is not None:
-                raise admin.Refused(self.token.lapsed)
         await self.send({"type": "http.response.body", "body": body, "more_body": not last})
         self.sent = self.clock.monotonic()
         self.stall.wrote()
@@ -415,28 +425,25 @@ class _Events(_Told):
     ) -> None:
         super().__init__(stream, stall, send, leaving)
         self.stream = stream
-        self.after = after  # the (epoch, seq) up to which the client was sent the history
+        self.after = after  # the (epoch, seq) up to which the history was read for the client
 
     async def run(self) -> None:
         try:
             while not self.leaving.done():
-                if self.stall.dropped:
-                    raise _Dropped
-                events, ending = self._read()
-                for epoch, seq, content in events:
-                    if self.leaving.done():
-                        break
-                    self.after = (epoch, seq)
-                    said = {"run_id": self.run_id, "epoch": epoch, "seq": seq, "content": content}
-                    cursor = listing.encode_cursor("events", [epoch, seq], self.run_id)
-                    await self._event("event", said, cursor=cursor)
-                if events:
+                self._goes_on()
+                if self.buffer:
+                    await self._next()
+                    continue
+                ending = self._read()
+                if self.buffer:
                     await asyncio.sleep(0)  # a long history leaves the loop its other work
                     continue
                 if ending is not None:
-                    await self._event("end", {"epoch": ending[0], "verdict": ending[1]}, last=True)
+                    await self._end("end", {"epoch": ending[0], "verdict": ending[1]})
                     return
-                await self._keep_alive()
+                self._keep_alive()
+                if self.buffer:
+                    continue
                 timer = self.clock.call_later(following.POLL_SECONDS, self.wake.set)
                 try:
                     await self.wake.wait()
@@ -444,13 +451,15 @@ class _Events(_Told):
                     timer.cancel()
                 self.wake.clear()
         except _Dropped:
-            await self._event("dropped", {}, last=True)
+            await self._end("dropped", {})
         except admin.Refused as refused:  # the token is no good any more
-            await self._failed(refused.reason)
+            await self._end("error", {"reason": refused.reason})
+        finally:
+            self.release()
 
-    def _read(self) -> tuple[list[tuple[int, int, str]], tuple[int, str] | None]:
-        """In one read, the next events, and, when there are none, the run's latest epoch with its
-        verdict, if it has one."""
+    def _read(self) -> tuple[int, str] | None:
+        """In one read, put the next events in the buffer, and, when there are none, give the run's latest
+        epoch with its verdict, if it has one."""
 
         def look(view: View) -> tuple[list[tuple[int, int, str]], tuple[int, str] | None]:
             authority.still_holds(view, self.stream.asked.principal, now=self.clock.time())
@@ -474,7 +483,12 @@ class _Events(_Told):
             )
             return events, None if found is None else (found[0], found[1])
 
-        return self.stream.ledger.read(look)
+        events, ending = self.stream.ledger.read(look)
+        for epoch, seq, content in events:
+            self.after = (epoch, seq)
+            said = {"run_id": self.run_id, "epoch": epoch, "seq": seq, "content": content}
+            self._say("event", said, listing.encode_cursor("events", [epoch, seq], self.run_id))
+        return ending
 
 
 class _Viewer(_Told):
@@ -497,64 +511,74 @@ class _Viewer(_Told):
         self.waiting: asyncio.Future[following.Item] | None = None  # for the follower's next item
 
     def release(self) -> None:
-        if self.waiting is not None:
-            self.waiting.cancel()  # a follower that goes on would open its call again
-        self.follower.dispose()
+        super().release()
         self.held = b""
+        if self.waiting is not None:
+            if self.waiting.done():
+                self.waiting = None
+            else:
+                self.waiting.cancel()  # a follower that goes on would open its call again
+        self.follower.dispose()
 
     def _takes(self, taking: bool) -> None:
         self.follower.takes(taking)
 
     async def run(self) -> None:
         try:
-            while True:
-                if self.leaving.done():
-                    return
-                if self.stall.dropped:
-                    raise _Dropped
+            while not self.leaving.done():
+                self._goes_on()
+                if self.buffer:
+                    await self._next()
+                    continue
                 if self.waiting is None:
                     self.waiting = asyncio.ensure_future(self.follower.next())
                     self.waiting.add_done_callback(lambda _: self.wake.set())
                 self.wake.clear()
-                if self.token.lapsed is not None:
-                    raise admin.Refused(self.token.lapsed)
                 if self.waiting.done():
-                    item, self.waiting = self.waiting.result(), None
-                    if isinstance(item, following.Failed):
-                        await self._failed(item.reason, item.iteration)
+                    if (failed := self._tell()) is not None:
+                        said: dict[str, Any] = {"reason": failed.reason}
+                        if failed.iteration is not None:
+                            said["iteration"] = failed.iteration
+                        await self._end("error", said)
                         return
-                    await self._tell(item)
                     continue
                 if self.ended is not None and (verdict := self.follower.verdict(self.ended)) is not None:
-                    await self._event("end", {"epoch": self.ended, "verdict": verdict}, last=True)
+                    await self._end("end", {"epoch": self.ended, "verdict": verdict})
                     return
-                await self._keep_alive()
+                self._keep_alive()
+                if self.buffer:
+                    continue
                 timer = self.clock.call_later(following.POLL_SECONDS, self.wake.set)
                 try:
                     await self.wake.wait()
                 finally:
                     timer.cancel()
         except _Dropped:
-            await self._event("dropped", {}, last=True)
+            await self._end("dropped", {})
         except admin.Refused as refused:  # the token is no good any more
-            await self._failed(refused.reason)
+            await self._end("error", {"reason": refused.reason})
         finally:
+            self.release()
             if self.waiting is not None:
-                self.waiting.cancel()
                 await asyncio.wait({self.waiting})
 
-    async def _tell(self, item: following.Item) -> None:
+    def _tell(self) -> following.Failed | None:
+        """Put in the buffer what the follower's next item says, or give the item that ends the stream."""
+        assert self.waiting is not None
+        item, self.waiting = self.waiting.result(), None
+        if isinstance(item, following.Failed):
+            return item
         if isinstance(item, following.Source):
             self.away = True
-            await self._event("source", {"state": item.state})
-            return
+            self._say("source", {"state": item.state})
+            return None
         if self.away:
             self.away = False
-            await self._event("source", {"state": ONLINE})
+            self._say("source", {"state": ONLINE})
         if isinstance(item, following.Mark):
             if item.epoch is not None:
                 self.ended = item.epoch
-            return
+            return None
         assert isinstance(item, frames.Record)
         offset = item.offset - len(self.held)
         data = self.held + item.data
@@ -570,7 +594,14 @@ class _Viewer(_Told):
                 said["text"] = message.decode("utf-8")
             except UnicodeDecodeError:
                 said["base64"] = base64.b64encode(message).decode("ascii")
-            await self._event("log", said, cursor=after)
+            self._say("log", said, after)
+        return None
+
+
+def _message(name: str, data: Mapping[str, Any], cursor: str | None = None) -> bytes:
+    """One server-sent event."""
+    identity = b"" if cursor is None else b"id: " + cursor.encode("ascii") + b"\n"
+    return identity + b"event: " + name.encode("ascii") + b"\ndata: " + codec.canonical_dumps(data) + b"\n\n"
 
 
 def _cut(data: bytes, part: str, inside: bool) -> list[tuple[bytes, bool]]:

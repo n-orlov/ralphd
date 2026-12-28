@@ -459,16 +459,16 @@ async def unread(world, node, monkeypatch, of: str):
     the client's socket full: its token, the message that waits for the client, what waits until nothing is
     held for it, and what then reads on: all that came of the body, up to the connection's end."""
     held: list[bytes] = []  # what a send has not taken yet, whenever the loop does something else
-    write = streaming._Told._write
+    room = streaming._Told._room
 
-    async def watched(told, body, **more):
-        held.append(body)
+    async def watched(told):
+        held.append(told.buffer[0])
         try:
-            await write(told, body, **more)
+            await room(told)
         finally:
             held.pop()
 
-    monkeypatch.setattr(streaming._Told, "_write", watched)
+    monkeypatch.setattr(streaming._Told, "_room", watched)
     async with contextlib.AsyncExitStack() as stack:
         if of == "events":
             for _ in range(16):

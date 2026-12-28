@@ -579,13 +579,13 @@ with a new request from its last `id`.
 - **The stall time runs only while something waits for the client and its socket takes none of it**
   ([`stall_is_blocked_output`]). A stream with nothing to say, idle or offline, is never dropped for it.
 - After `viewer_stall_timeout` seconds (5 unless the controller is configured otherwise) the stream ends: the
-  controller gives up what it holds for the viewer and sends `dropped`, which the client gets only if it
-  takes it within 2 seconds. Then the connection is closed. A client can lose its connection without any
+  controller frees at once what it holds for the viewer, but for what it has given to the connection, and
+  sends `dropped`, which the client gets only if it takes it within 2 seconds. Then the connection is closed. A client can lose its connection without any
   event, and resumes from its last `id` then too.
 - An `end` or `error` that waits for the client stays the only ending: after the same time the connection is
   closed without it.
 - What the controller holds for one viewer has a fixed bound: while its client takes nothing, nothing more is
-  read from the worker for it.
+  read for it, from the worker or from the catalogue.
 
 ## The command line
 

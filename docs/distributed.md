@@ -2437,8 +2437,8 @@ later epoch too.
 **The client's token is judged again every 2 seconds, on a timer of its own**, in both streams: also while the
 client takes nothing of what is sent, and after the stream's ending while its last bytes still wait for the
 client. Once a look finds that it holds no longer, nothing of the history is given to the connection any more,
-a message that was waiting for the client to take the ones before it included: the stream's `error` is sent in
-its place. An ending that was decided before that stays the only one. 2 seconds later the connection is
+a message that was waiting for the client to take the ones before it included: what is held for the viewer is
+freed at once, its call is given up, and the stream's `error` is sent in its place. An ending that was decided before that stays the only one. 2 seconds later the connection is
 dropped with whatever is still buffered for it, so a client that does not read keeps neither its connection,
 its place nor its call for more than 5 seconds after its token's end.
 
@@ -2448,13 +2448,15 @@ the answer wait to be sent and the client's socket takes none of them**
 what waits encrypted too, and what the kernel has not sent for want of room at the client, so a stream that is
 idle or offline never stalls, however long, and a client that reads slowly is not taken for one that does not. After `viewer_stall_timeout` seconds (5 unless configured) the viewer's call is disposed of
 with what it buffered, its place and credit counted until the worker's ending as
-[any call's](#the-run-services-credit) are, and `dropped` is the stream's ending: it is given to the
+[any call's](#the-run-services-credit) are, the messages that wait to be sent, an event stream's page too, are
+freed at that same moment, whatever the client still takes, and `dropped` is the stream's ending: it is given to the
 connection, which is dropped 2 seconds later with whatever it still buffers. Where an ending was decided
 before, or the token's end was found, the stall only drops the connection. A stream's ending gives its call
 up before it is sent, so disposing of the call never waits for a client. While a message waits for the
 client to take the ones before it, the viewer's call is lent no more credit and no record is read for it:
 a viewer holds at most the data frames its call had been lent, at most the pool less the other places'
-frames, one record's messages and what the connection buffers below its high-water mark.
+frames, one record's messages, or of an event stream one page's, and what the connection buffers: less than
+its high-water mark and one message.
 
 **The event stream** of the API ([its messages](controller-api.md#the-event-stream)) reads the catalogue and
 asks no worker. One read takes at most 100 committed events after the last one sent, and no other once their
