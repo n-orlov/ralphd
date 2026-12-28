@@ -531,8 +531,7 @@ def test_malformed_chunk_framing_does_not_publish(tmp_path, capsys, existing: bo
     assert "the file is not taken" in capsys.readouterr().err
 
 
-# how a resumed part that is told neither a length nor chunks ends, after all of its bytes; only a
-# connection that is closed says that they were all
+# all the bytes of a resumed part that is told neither a length nor chunks
 UNLENGTHED = part(WHOLE, body=BODY[4:])
 
 
@@ -581,22 +580,59 @@ def short_reads(monkeypatch) -> None:
     monkeypatch.setitem(connection.Connection.__init__.__kwdefaults__, "timeout", scaled(1.0))
 
 
-@pytest.mark.parametrize("ends", ["closed", "stays", "reset"])
-def test_a_part_without_a_length_is_taken_only_at_the_end_of_its_connection(
-    tmp_path, capsys, short_reads, ends: str
+# how a resumed body ends, by its framing: what comes of it, and the ways its connection may then end at
+# which it is published. A part is whole only when its own framing proves it: by a length, the bytes alone;
+# in chunks, their end and the trailers'; with neither, the clean end of the connection.
+ENDS = ("closed", "stays", "reset", "the deadline runs out")
+_LENGTH = part("Content-Length: 6", WHOLE, body=b"")
+_CHUNKS = part(CHUNKED, WHOLE, body=b"")
+BODIES: dict[str, tuple[bytes, tuple[str, ...]]] = {
+    "a length, all bytes": (_LENGTH + BODY[4:], ENDS),
+    "a length, fewer bytes": (_LENGTH + BODY[4:7], ()),
+    "a length, more bytes": (_LENGTH + BODY[4:] + b"more", ()),
+    "chunks, whole": (_CHUNKS + b"6\r\n456789\r\n0\r\n\r\n", ENDS),
+    "chunks, stopped within a chunk": (_CHUNKS + b"6\r\n456", ()),
+    "chunks, stopped before the last one": (_CHUNKS + b"6\r\n456789\r\n", ()),
+    "chunks, stopped in the trailers": (_CHUNKS + b"6\r\n456789\r\n0\r\nX-Told: aft", ()),
+    "chunks, fewer bytes": (_CHUNKS + b"3\r\n456\r\n0\r\n\r\n", ()),
+    "chunks, more bytes": (_CHUNKS + b"6\r\n456789\r\n4\r\nmore\r\n0\r\n\r\n", ()),
+    "neither, all bytes": (UNLENGTHED, ("closed",)),
+    "neither, fewer bytes": (part(WHOLE, body=BODY[4:7]), ()),
+    "neither, more bytes": (part(WHOLE, body=BODY[4:] + b"more"), ()),
+}
+
+
+@pytest.mark.parametrize("ends", ENDS)
+@pytest.mark.parametrize("sent", BODIES)
+def test_a_resumed_part_is_published_only_when_its_framing_proves_its_end(
+    tmp_path, capsys, monkeypatch, short_reads, sent: str, ends: str
 ) -> None:
-    out = tmp_path / "out"
-    out.mkdir()
-    (out / "a.bin").write_bytes(b"as it was")
-    with resumed_part(UNLENGTHED, ends) as server:
-        ended = cli.main(["artifacts", "run-1", "pull", str(out)], environment(tmp_path, server.url))
-    assert left_under(out) == ["a.bin"]
-    if ends == "closed":
-        assert ended == 0 and (out / "a.bin").read_bytes() == BODY
-    else:
-        assert ended == failure.UNREACHABLE and (out / "a.bin").read_bytes() == b"as it was"
-        assert "the file is not taken" in capsys.readouterr().err
-    assert [headers.get("range") for _, headers in server.asked[1:]] == [None, "bytes=4-"]
+    second, published = BODIES[sent]
+    if ends == "the deadline runs out":  # `pull` has no --timeout of its own: its connection has one
+        monkeypatch.setitem(connection.Connection.__init__.__kwdefaults__, "timeout", wait_bound())
+        made = connection.Connection.__init__
+
+        def with_a_deadline(self: connection.Connection, *args: object, **kwargs: object) -> None:
+            made(self, *args, **kwargs)
+            self.within(scaled(2.0))
+
+        monkeypatch.setattr(connection.Connection, "__init__", with_a_deadline)
+    for before in (None, b"as it was"):
+        out = tmp_path / ("new" if before is None else "existing")
+        if before is not None:
+            out.mkdir()
+            (out / "a.bin").write_bytes(before)
+        with resumed_part(second, "stays" if ends == "the deadline runs out" else ends) as server:
+            ended = cli.main(["artifacts", "run-1", "pull", str(out)], environment(tmp_path, server.url))
+        assert [headers.get("range") for _, headers in server.asked[1:]] == [None, "bytes=4-"]
+        stderr = capsys.readouterr().err
+        if ends in published:
+            assert ended == 0 and (out / "a.bin").read_bytes() == BODY, stderr
+            assert left_under(out) == ["a.bin"]
+        else:
+            assert ended == failure.UNREACHABLE and "the file is not taken" in stderr, stderr
+            assert left_under(out) == ([] if before is None else ["a.bin"])
+            assert before is None or (out / "a.bin").read_bytes() == before
 
 
 def test_a_part_without_a_length_that_stays_open_is_not_shown(tmp_path, capsysbinary, short_reads) -> None:
