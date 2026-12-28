@@ -38,7 +38,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, NamedTuple
 
 from ralphd.dist.protocol import codec, frames, manifest
-from ralphd.testing.distfake.observer import Catalogue, Durable
+from ralphd.testing.distfake.observer import Catalogue, Durable, Named
 
 Records = Sequence[Mapping[str, Any]]
 # a cause of a run, or of the stop when the run is None
@@ -81,6 +81,12 @@ def _reads(frame: Mapping[str, Any], sender: str = frames.WORKER) -> bool:
     except (codec.CodecError, frames.FrameRefusal):
         return False
     return True
+
+
+def _typed(value: Any, kind: type) -> Any:
+    if type(value) is not kind or (kind is int and not 0 <= value < codec.INT_LIMIT):
+        raise TypeError(value)
+    return value
 
 
 def _reports(frame: Mapping[str, Any]) -> bool:
@@ -625,10 +631,10 @@ def _frame_holds(catalogue: Catalogue, installation: str, frame: Mapping[str, An
 
 
 def predict_frame(catalogue: Catalogue, installation: str, frame: Mapping[str, Any]) -> Prediction:
-    """What a delivered worker frame other than a `hello`, of a current link, requires. One the codec or
-    the schema refuses proves nothing, whatever its fields say (P.3), and neither does one of the run
-    service's, which leave P.3 (E.1)."""
-    if not _reads(frame) or frame["type"] in frames.SERVICE_TYPES or (frame["type"] == "evidence" and not _reports(frame)):
+    """What a delivered worker frame other than a `hello`, of a current link, requires. It is one that reads
+    (`Causes._applied_now`): what the codec or the schema refuses proves nothing, whatever its fields say
+    (P.3), and neither does a frame of the run service's, which leave P.3 (E.1)."""
+    if frame["type"] in frames.SERVICE_TYPES or (frame["type"] == "evidence" and not _reports(frame)):
         return Prediction()
     stops = _frame_stops(catalogue, frame)
     if catalogue.stop:  # judged for evidence only: both are recorded
@@ -848,6 +854,28 @@ class Causes:
         holders = sorted(who for where, who in self.held if where in dirs and who not in own)
         if holders:
             found.append(f"J5: {actor} was granted the resumed {assignment} while {', '.join(holders)} held its lock")
+
+    def named(self, frame: Mapping[str, Any]) -> Named | None:
+        """The events and bindings the rules read to judge the delivery of `frame` to the controller: those
+        it names and those the frames its links keep name, for it may release them. None is all of them, for
+        a `hello` names any. What is judged is the same as over the whole catalogue: of the events the rules
+        read the content at a seq they are given and which is the last, and of the bindings the one of a
+        command they are given."""
+        if frame.get("type") == "hello":
+            return None
+        events: dict[tuple[str, int], frozenset[int]] = {}
+        commands = set()
+        for one in (frame, *(kept for link in self.links.values() for kept in link.kept.values())):
+            try:  # one that does not have the form its schema gives is refused, so the rules look nothing up
+                if one["type"] == "result":
+                    commands.add(_typed(one["command"], str))
+                elif one["type"] == "events":
+                    key = _typed(one["run"], str), _typed(one["epoch"], int)
+                    seqs = {_typed(event["seq"], int) for event in one["events"]}
+                    events[key] = events.get(key, frozenset()) | seqs
+            except (KeyError, TypeError):
+                continue
+        return Named(events, frozenset(commands))
 
     def observe(self, durable: Durable, tap: Records) -> list[str]:
         """The violations of one look: `tap` is every record so far."""

@@ -1117,7 +1117,10 @@ alone, never a worker's buffer or memory:
   schedule driver counts its own wherever it is composed, the distributed component tests every other
   controller's in their own process, and a commit is counted once where both would. Of a tap without
   that count the generation tells, and a commit that wrote nothing is not seen. J5 judges every
-  delivery the distributed component tests make to a controller in their own process. No `cancelled` or
+  delivery the distributed component tests make to a controller in their own process. Of the events and
+  the bindings it reads there the rows that the delivery and the frames kept behind it name, with the last
+  event of their epochs, and of the rest everything; what it says is what it says over the whole
+  catalogue. No `cancelled` or
   `refused` is written while the run lock has another holder, no resumed grant is given while another
   than its own engine holds it, and no accepted link's attempt is at or below an earlier accepted or
   failed one.

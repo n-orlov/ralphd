@@ -13,10 +13,7 @@ The worker's address space keeps a wide margin under its limit, with every call 
 
 Every limit that the scenario compares is a multiple of one whole multiplier of the wait scale.
 
-The oracle J5 of this directory's conftest judges the deliveries until the link is slowed, and none under
-the load. It reads the whole catalogue before and after each delivery, so its cost grows with the events
-and commands committed; under the load it takes most of the controller's time, and the scenario would
-measure it in place of the link.
+The oracle J5 of this directory's conftest judges every delivery, those under the load too.
 
 The events wait for the link and not for the disk: neither the engines, nor the worker, nor the catalogue
 sync what they write. No item kills a machine.
@@ -54,6 +51,7 @@ from ralphd.dist.protocol.clock import SystemClock
 from ralphd.dist.protocol.durable import Filesystem
 from ralphd.dist.store import catalogue
 from ralphd.dist.worker import start as worker_start
+from ralphd.testing.distfake.proxy import FrameProxy
 from ralphd.testing.distfake.relay import PacedRelay, own_host
 from tests.component.distributed.test_dist_history_failures import RUN, Download, Paced, Stack
 from tests.component.distributed.test_dist_history_pilot import Unsynced, memory_of
@@ -193,7 +191,7 @@ def gaps(times: list[float], since: float, until: float) -> float:
     return max(later - earlier for earlier, later in pairwise(within))
 
 
-async def starved(one: Stack, relay: PacedRelay, properties: list, loaded: Callable[[], None]) -> None:
+async def starved(one: Stack, relay: PacedRelay, properties: list, judging: Any) -> None:
     clock = one.controller.clock
     link = one.link
     account = link.credit
@@ -224,7 +222,7 @@ async def starved(one: Stack, relay: PacedRelay, properties: list, loaded: Calla
             await follower()
         assert account.taken_places == FOLLOWERS + STOPPED
 
-        loaded()
+        judged = judging.judged
         relay.rate = RATE
         flow = Flow(one, clock)
         for _ in range(DOWNLOADS):
@@ -329,6 +327,10 @@ async def starved(one: Stack, relay: PacedRelay, properties: list, loaded: Calla
         assert flow.commands
         await asyncio.gather(*flow.commands)
         await one.committed(flow.allowed)
+        # and the oracle judged each of those deliveries
+        judged = judging.judged - judged
+        properties.append(("deliveries_judged_under_load", str(judged)))
+        assert judged > len(events) and not judging.found, (judged, judging.found)
     finally:
         relay.rate = None
         relay.release()
@@ -340,7 +342,7 @@ async def starved(one: Stack, relay: PacedRelay, properties: list, loaded: Calla
             stream.cancel() if isinstance(stream, asyncio.Task) else stream.close()
 
 
-def scenario(capsys, directory: Path, properties: list, under_load: Callable[[], None]) -> None:
+def scenario(capsys, directory: Path, properties: list, judging: Any) -> None:
     identity = worker_start.init_installation(str(directory / "state"), str(directory / "runs"))
     start.init_catalogue(str(directory / "catalogue.db"))
     config = directory / "controller.json"
@@ -369,6 +371,7 @@ def scenario(capsys, directory: Path, properties: list, under_load: Callable[[],
         try:
             worker_port, api = await wait_for_event_async(listening, what="the controller to listen")
             one = Stack(directory, controller, ledger, api)
+            one.proxy = FrameProxy(seed=61)  # one that reads no frame: the relay keeps what it carried
             await one.admin("register", node=NODE, identity=identity)
             target = f"ws://{own_host()}:{worker_port}"
             async with PacedRelay(one.proxy, target, name=NODE, clock=SystemClock()) as relay:
@@ -393,7 +396,7 @@ def scenario(capsys, directory: Path, properties: list, under_load: Callable[[],
                 await wait_for_event_async(
                     lambda: (directory / "runs" / SECOND / "status.json").exists() or None, what="the other run"
                 )
-                await starved(one, relay, properties, under_load)
+                await starved(one, relay, properties, judging)
         except OSError as exc:  # `start.main` would take it for a listener's own
             raise AssertionError("the scenario failed") from exc
         finally:
@@ -432,14 +435,11 @@ def test_nothing_starves_on_a_slow_link_with_all_places_but_one_taken(
 
     monkeypatch.setattr(socket, "create_server", listening)
     monkeypatch.setattr(catalogue, "_apply_pragmas", unsynced)
+    judging.keeping = True
     properties: list[tuple[str, str]] = [("scale", str(SCALE))]
     try:
         with tempfile.TemporaryDirectory(prefix="sv-") as short:  # a socket path is short
-            def unjudged() -> None:
-                assert judging.judged and not judging.found, judging.found
-                monkeypatch.setattr(judging, "_judge", lambda name, args, message, call: call())
-
-            scenario(capsys, Path(short), properties, unjudged)
+            scenario(capsys, Path(short), properties, judging)
     finally:
         request.node.user_properties.extend(properties)
         print(*properties)

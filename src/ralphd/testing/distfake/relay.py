@@ -139,8 +139,13 @@ class Carried(NamedTuple):
 
     at: float  # when it was delivered, on the relay's clock
     sender: str
-    kind: str  # its type, ``data`` for a binary data frame
+    data: Data
     size: int  # its encoded bytes
+
+    @property
+    def kind(self) -> str:
+        """Its type, ``data`` for a binary data frame. Read when asked, which costs the slow link nothing."""
+        return "data" if isinstance(self.data, bytes) else codec.decode(self.data)["type"]
 
 
 def _encoded(data: Data) -> int:
@@ -178,8 +183,7 @@ class PacedRelay(FrameRelay):
         await super()._accept(downstream)
 
     def _pass(self, link: Link, sender: str, data: Data) -> None:
-        kind = "data" if isinstance(data, bytes) else codec.decode(data)["type"]
-        self.carried.append(Carried(self.clock.monotonic(), sender, kind, _encoded(data)))
+        self.carried.append(Carried(self.clock.monotonic(), sender, data, _encoded(data)))
         link.send(sender, data)
 
     async def _read(self, link: Link, sender: str, connection) -> None:
