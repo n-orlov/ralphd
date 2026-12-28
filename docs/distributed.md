@@ -1062,7 +1062,7 @@ one iteration with one log line per event, the artifact `summary.txt` and the do
 events are shared out over the iterations in order, and a sized log grows as its iteration's events are
 emitted. An engine's iterations are numbered on from the highest already there, so numbers only grow
 across resumes, and a finished iteration's files are not written again. Every log is durable before the
-exit record.
+exit record. With or without a history, `event_bytes` fills each event's content with that many bytes.
 
 ### The observation tap and the oracles
 

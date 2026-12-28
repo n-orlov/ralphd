@@ -11,6 +11,8 @@ controller that was killed. The port may be another test's server by then, on a 
 several at once, so both listen on an address of this process's own (`own_host`), as does any server
 a test closes under a worker that dials again.
 
+A `PacedRelay` is such a relay over a slow link.
+
 It needs `websockets`; a test module that imports it calls `needs.require_websockets()` first.
 """
 
@@ -18,11 +20,13 @@ from __future__ import annotations
 
 import asyncio
 import os
-from typing import Self
+from collections.abc import Callable
+from typing import NamedTuple, Self
 
 from websockets.exceptions import ConnectionClosed, InvalidHandshake
 
-from ralphd.dist.protocol import frames, transport
+from ralphd.dist.protocol import codec, frames, transport
+from ralphd.dist.protocol.clock import Clock
 from ralphd.testing.distfake.proxy import Data, FrameProxy, Link, LinkRefused
 
 
@@ -125,3 +129,82 @@ class FrameRelay:
                 link.send(sender, await transport.recv_text(connection))
         except (ConnectionClosed, transport.TransportRefusal, OSError):
             link.close(sender)
+
+
+LATE = 0.05  # seconds: the most that a `PacedRelay` makes up of the time a direction stood idle
+
+
+class Carried(NamedTuple):
+    """One frame that a `PacedRelay` has carried."""
+
+    at: float  # when it was delivered, on the relay's clock
+    sender: str
+    kind: str  # its type, ``data`` for a binary data frame
+    size: int  # its encoded bytes
+
+
+def _encoded(data: Data) -> int:
+    return len(data if isinstance(data, bytes) else data.encode())
+
+
+class PacedRelay(FrameRelay):
+    """A `FrameRelay` over a link that carries `rate` bytes a second each way, once a rate is set.
+
+    The frames of one direction are delivered in their order, each when its own bytes have taken their
+    time after the one before it. While one waits, nothing more is read from its sender, so what that end
+    still has to send waits there, as on a real link. A frame's bytes are its encoded ones.
+
+    `carried` is every frame that was delivered, and `accepted` the connections so far. A frame of the
+    worker's that `park` answers true for is kept aside, past its time, until `release`."""
+
+    def __init__(self, proxy: FrameProxy, target: str, *, name: str, clock: Clock) -> None:
+        super().__init__(proxy, target, name=name)
+        self.clock = clock
+        self.rate: float | None = None  # bytes a second, each way; None: at once
+        self.park: Callable[[dict], bool] | None = None
+        self.parked: list[tuple[Link, str, Data]] = []
+        self.carried: list[Carried] = []
+        self.accepted = 0
+
+    def release(self) -> None:
+        """Deliver what is parked, and park no more."""
+        self.park = None
+        while self.parked:
+            link, sender, data = self.parked.pop(0)
+            self._pass(link, sender, data)
+
+    async def _accept(self, downstream) -> None:
+        self.accepted += 1
+        await super()._accept(downstream)
+
+    def _pass(self, link: Link, sender: str, data: Data) -> None:
+        kind = "data" if isinstance(data, bytes) else codec.decode(data)["type"]
+        self.carried.append(Carried(self.clock.monotonic(), sender, kind, _encoded(data)))
+        link.send(sender, data)
+
+    async def _read(self, link: Link, sender: str, connection) -> None:
+        free = 0.0  # when this direction has sent what it took
+        try:
+            while True:
+                data = await transport.recv_text(connection)
+                if self.rate is not None:
+                    # what a late timer lost is made up, so that the direction keeps its rate
+                    free = max(self.clock.monotonic() - LATE, free) + _encoded(data) / self.rate
+                    await self._until(free)
+                kept = sender == frames.WORKER and self.park is not None and not isinstance(data, bytes)
+                if kept and self.park(codec.decode(data)):
+                    self.parked.append((link, sender, data))
+                    continue
+                self._pass(link, sender, data)
+        except (ConnectionClosed, transport.TransportRefusal, OSError):
+            link.close(sender)
+
+    async def _until(self, moment: float) -> None:
+        if (left := moment - self.clock.monotonic()) <= 0:
+            return
+        come = asyncio.get_running_loop().create_future()
+        timer = self.clock.call_later(left, lambda: come.done() or come.set_result(None))
+        try:
+            await come
+        finally:
+            timer.cancel()

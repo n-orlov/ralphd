@@ -9,6 +9,7 @@ restarted: a source already there stops it before it writes a mark or an identit
 The script is one JSON object:
 
 * ``events``: how many events it emits in all;
+* ``event_bytes`` (optional): the bytes of filling in each event's content, none without it;
 * ``hold_at`` (optional): it holds once that many are emitted, until a ``release`` command;
 * ``during_hold`` (optional): how many of the remaining events it emits while holding;
 * ``hold_timeout`` (optional): whole seconds on its clock after which the hold releases itself;
@@ -98,7 +99,7 @@ EXIT_REFUSED = 3  # the lock is held, or the source is already there
 
 INBOX_POLL = 0.05  # seconds between looks while `run` waits in a hold or at a barrier
 
-_SCRIPT_NUMBERS = ("events", "hold_at", "during_hold", "hold_timeout")
+_SCRIPT_NUMBERS = ("events", "hold_at", "during_hold", "hold_timeout", "event_bytes")
 
 
 class ScriptError(ValueError):
@@ -118,6 +119,7 @@ class Script(NamedTuple):
     artifacts: dict[str, int] | None = None
     documents: dict[str, int] | None = None
     seed: int = 0
+    event_bytes: int = 0
 
     def shape(self) -> Shape:
         lines = self.line_bytes or LINE_BYTES
@@ -475,6 +477,8 @@ class FakeEngine:
         assert self._source is not None
         seq = self.count + 1
         content = {"assignment": self.assignment, "epoch": self.epoch, "n": seq}
+        if self.script.event_bytes:
+            content["fill"] = "x" * self.script.event_bytes
         line = codec.canonical_dumps(content) + b"\n"
         self.fs.write(self._source, line)
         self.fs.fsync(self._source)
