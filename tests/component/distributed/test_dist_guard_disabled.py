@@ -203,6 +203,10 @@ NOMINATED_WAVE: dict[tuple[str, str], str] = {
         "refusal: a worker listener another machine could reach was not refused worker_listener_needs_keys",
     ("no_plaintext_off_loopback", "every_way_off_loopback"):
         "refusal: a plain ws:// dial off loopback sent bytes or was not refused plaintext_off_loopback",
+    ("no_plaintext_off_loopback", "a_client_s_request"):
+        "refusal: a client's plain http:// request off loopback sent bytes or was not refused plaintext_off_loopback",
+    ("token_stays_with_context", "another_url_than_the_context_s"):
+        "leak: a context's token was sent to a URL that is not the context's",
     ("opening_always_fits", "one_byte_past_the_bound"):
         "refusal: a frame of the opening above 4,096 bytes was not refused opening_too_long",
     **{

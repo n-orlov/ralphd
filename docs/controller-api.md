@@ -603,8 +603,62 @@ with a new request from its last `id`.
 - What the controller holds for one viewer has a fixed bound: while its client takes nothing, nothing more is
   read for it, from the worker or from the catalogue.
 
+## The client
+
+`python -m ralphd.dist.client [--controller <URL or context>] [--token-file <file>] <verb>` asks a
+controller's API. It uses the standard library alone and needs no extra. Its verbs:
+
+| Verb | What it does |
+|---|---|
+| `context add <name> --url <URL> [--ca-file <file>] [--token-file <file>]` | keeps a controller under a name; a name that is taken is refused |
+| `context use <name>` | makes it the current context |
+| `context ls [--json]` | the contexts, the current one marked |
+| `context rm <name>` | forgets it |
+| `whoami [--json]` | the id, name and role of the credential |
+
+A controller's URL is `http://host[:port]` or `https://host[:port]`, with no user, path, query or fragment.
+
+### Contexts
+
+The contexts are one file, `contexts.json`, mode 0600, in `ralphd` of `$XDG_CONFIG_HOME`, else of
+`~/.config`. The client makes that directory 0700 and never changes the mode of one that is there. The file
+holds the path of a token file, never a token.
+
+A context remembers the id of the controller it first meets. Before each request of a context's URL the
+client asks for that id, without a credential, and it sends a controller whose id is another nothing
+further. To accept the new controller, remove the context and add it again. The id is a consistency check:
+it does not authenticate a controller, which TLS does.
+
+### Which controller and which credential
+
+The controller is `--controller`, else `RALPHD_CONTROLLER`, else the current context. The credential is the
+file of `--token-file`, else `RALPHD_TOKEN`, else the context's token file; with none of them the request
+carries no credential. **A context's token goes only to that context's URL** ([`token_stays_with_context`]):
+with a URL given that is not the current context's, neither that context's token, nor its CA file, nor the
+id it remembers is used. A context's name takes all three of that context.
+
+A token file is a regular file closed to group and others; any other is refused, and so is a file or a set
+variable that holds no token. No argument takes a token.
+
+### The connection
+
+Nothing at all is sent over `http://` but to a loopback address literal or `localhost`, and to `localhost`
+only where the address connected to is loopback. An `https://` controller's certificate and hostname are
+always verified, against the context's CA file alone, or without one against the system store. No redirect
+is followed. No proxy is used: those the environment names are ignored.
+
+### Exit codes
+
+| Code | |
+|---|---|
+| 0 | done |
+| 1 | refused, by the controller or by the client (a plaintext URL off loopback, a changed controller id) |
+| 2 | usage: an argument, a context, a token file or a CA file that does not do |
+| 3 | not authenticated or not allowed (`401`, `403`) |
+| 4 | no controller answered: unreachable, a certificate that does not verify, a redirect |
+
 ## The command line
 
-There is no client of the API. `python -m ralphd.dist.admin` speaks to the admin socket. It takes the
+`python -m ralphd.dist.admin` speaks to the admin socket. It takes the
 token from the file of `--token-file`, else from `RALPHD_TOKEN`, and has no argument for the token itself. A
 file or a set variable that holds no token, a blank one too, is exit 2 with nothing sent.

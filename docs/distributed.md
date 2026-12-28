@@ -307,6 +307,8 @@ the first dial and for every one after it. No redirect is followed: an answer 30
 other that names another place is a failed dial, and nothing connects to that place. Proxies set in the
 environment are ignored.
 
+[The client](controller-api.md#the-client) holds its `http://` requests to the same rule.
+
 A `wss://` link always verifies the certificate chain and the hostname. With the worker's `ca_file` set,
 the certificates in that file are the only ones trusted; without it the system store is used. No setting
 turns verification off: the configuration refuses any key it does not name, and the adapter accepts a TLS
@@ -2821,6 +2823,7 @@ A guard whose kill is none of those has a category named for what breaks:
 | audit: a write took effect without its audit row, or under a row that names another action | [`audit_with_write`], [`authorized_is_performed`] |
 | mint: a start made a credential that it must not | [`no_token_per_restart`] |
 | key: a worker took as current a key that no controller had accepted | [`promote_only_proven`] |
+| leak: a credential was sent to a controller it was not meant for | [`token_stays_with_context`] |
 | drain: a node could not get back in, so what waits for it never ends | [`dead_candidate_replaced`] |
 | (J7) stop and holds | [`judged_in_one_step`], [`mismatch_reaches_the_stop`], [`oversize_evidence_kept`] |
 | service: a rule of the run service did not hold: a frame of it reached the ledger or waited behind the worker's handler, a call's deadline, disposal or single ending did not apply, a link's credit account did not balance, bound its sender or keep a frame for every call, the writer's order on the shared connection did not hold, the worker's disk had no bound, a history read served a file that is not one of its operation's own or passed off a cut body as whole, a follower was told that an epoch's log is complete without proof, or an earlier epoch's end ended it, a history read's `503` did not say that the history is unavailable, a message of a log stream had an id that does not resume after it, or a stream with nothing waiting for its client was dropped as stalled | [`service_changes_nothing`], [`service_passes_the_backlog`], [`credit_conserved`], [`credit_bounds_sender`], [`credit_reserved_per_call`], [`credit_freed_when_consumed`], [`unsent_open_is_bounded`], [`cancel_is_bounded`], [`call_limit_covers_heartbeat`], [`abandoned_call_is_disposed`], [`call_ends_once`], [`control_before_bulk`], [`bulk_not_starved`], [`endings_do_not_queue`], [`hung_read_keeps_its_thread`], [`disk_read_is_bounded`], [`path_confined`], [`last_byte_waits_for_end`], [`log_end_is_proven`], [`late_error_is_for_its_epoch`], [`history_unavailable_is_said`], [`stream_resumes_exactly`], [`stall_is_blocked_output`] |

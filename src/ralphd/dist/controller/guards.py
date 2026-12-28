@@ -12,7 +12,8 @@ id to one `Witness` per deterministic scenario:
 A `category` is what a kill of the guard shows: an invariant ``J1`` to ``J8``, ``drain`` for the
 drain contract, ``audit`` for a write without its audit row or under one that names another
 action, ``mint`` for a start that makes a credential it must not, ``key`` for a worker that takes a
-key no controller has accepted, ``service`` for a rule of the run service that does not hold (a frame of
+key no controller has accepted, ``leak`` for a credential sent to a controller it was not meant for,
+``service`` for a rule of the run service that does not hold (a frame of
 it reaches the ledger or waits behind the worker's handler, a call's deadline, disposal or single ending
 does not apply, or a link's credit account does not balance,
 bound its sender or keep a frame for every call, the writer's order on the shared connection does
@@ -36,12 +37,13 @@ DRAIN = "drain"
 AUDIT = "audit"  # a write took effect without its audit row, or under another action's (PRD B.1, B.7)
 MINT = "mint"  # a start made a credential that it must not (PRD B.6)
 KEY = "key"  # a worker took as current a key that the controller had not accepted (PRD C.1)
+LEAK = "leak"  # a credential went to a controller it was not meant for (PRD G.1)
 # a rule of the run service did not hold: a frame of it took a1's path (E.1), a link's credit account did
 # not balance, a call's deadline, disposal or one ending did not apply (E.2), or the shared connection's
 # writer let one kind of frame take another's place (E.3), or an operation served another file (E.4)
 SERVICE = "service"
 CATEGORIES: tuple[str, ...] = (
-    "J1", "J2", "J3", "J4", "J5", "J6", "J7", "J8", DRAIN, REFUSAL, AUDIT, MINT, KEY, SERVICE
+    "J1", "J2", "J3", "J4", "J5", "J6", "J7", "J8", DRAIN, REFUSAL, AUDIT, MINT, KEY, LEAK, SERVICE
 )
 
 
@@ -350,6 +352,12 @@ GUARDS: dict[str, tuple[Witness, ...]] = {
         _row(
             "dial", "no_plaintext_off_loopback", "every_way_off_loopback", REFUSAL
         )._replace(codes=("plaintext_off_loopback",)),
+        _row("client", "no_plaintext_off_loopback", "a_client_s_request", REFUSAL)._replace(
+            codes=("plaintext_off_loopback",)
+        ),
+    ),
+    "token_stays_with_context": (
+        _row("client", "token_stays_with_context", "another_url_than_the_context_s", LEAK),
     ),
     "opening_always_fits": (
         _row("opening", "opening_always_fits", "one_byte_past_the_bound", REFUSAL)._replace(codes=("opening_too_long",)),

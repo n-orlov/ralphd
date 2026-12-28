@@ -547,6 +547,13 @@ CALLS: dict[str, str] = {
     "controller.start.check_actions": "controller.policy.unlisted !unlisted_route_refused",
     "controller.start.check_worker_listener": "!offloopback_needs_node_key",
     "protocol.transport.dial": "!no_plaintext_off_loopback",
+    # -- the client of the API, a process of its own --
+    "client.cli.main": "_whoami",
+    "client.cli._whoami": "client.selection.select client.session.Session.get",
+    "client.selection.select": "!token_stays_with_context",
+    "client.session.Session.get": "client.connection.Connection.ask",
+    "client.connection.Connection.ask": "client.connection.Connection.connect",
+    "client.connection.Connection.connect": "!no_plaintext_off_loopback",
     "controller.start.check_directories": "protocol.private.problem",
     "protocol.private.problem": "!private_directories",
     "protocol.names.too_long": "!node_names_are_bounded",
@@ -1034,6 +1041,9 @@ CALLS: dict[str, str] = {
 
 # the required entry points, each with the guards it has to reach: what the outside world drives
 ENTRIES: dict[str, str] = {
+    # a command of the client
+    "client.cli.main":
+        "no_plaintext_off_loopback token_stays_with_context",
     # the controller process
     "controller.start.main":
         "abort_bars_launch abort_needs_live_link audit_with_write authority_at_commit authorized_is_performed bulk_not_starved control_before_bulk causes_before_apply "
