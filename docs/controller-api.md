@@ -450,7 +450,9 @@ is not in it.
 Every write is `Content-Type: application/json`, a `DELETE` with no body too, takes no query string, and
 has a request id of the client's choosing in the header `Idempotency-Key`: without it the write is `400`
 `request_id_required`, and two of them or an empty one `bad_request`. Its bytes are read as UTF-8, so one id
-is the same on the API and on a line of the socket. A retry under the same id by the same principal, with
+is the same on the API and on a line of the socket. One that holds what could be a token (`rdc_t_` or
+`rdc_n_`) is `bad_request`: an id is kept in the catalogue, logged and, for a command, sent to the worker
+(a refused write's audit row holds its digest). A retry under the same id by the same principal, with
 the same content, answers the recorded outcome and does nothing more; any other use of the id is `409`
 `command_id_reused`.
 
@@ -464,7 +466,7 @@ with the reasons of its verb; the table lists those the API's routes add or shar
 | Status | Reason | When |
 |---|---|---|
 | 400 | `bad_credential_shape` | two `Authorization` headers, another scheme or no token; any credential under `auth` `none` |
-| 400 | `bad_request` | a query parameter the route does not take, or one given twice; a body on a read; a write's body that is not one JSON object the codec takes, or not the arguments its route takes; an empty or repeated `Idempotency-Key`, or one that is not UTF-8 |
+| 400 | `bad_request` | a query parameter the route does not take, or one given twice; a body on a read; a write's body that is not one JSON object the codec takes, or not the arguments its route takes; an empty or repeated `Idempotency-Key`, one that is not UTF-8 or one that could be a token |
 | 400 | `request_id_required` | a write without `Idempotency-Key` |
 | 400 | `bad_cursor`, `bad_limit` | [a page](#pages) that names none, or [a window of the logs](#logs) that names none |
 | 400 | `run_required` | `events` or `commands` without a `run` |

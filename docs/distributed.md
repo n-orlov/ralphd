@@ -331,7 +331,8 @@ none` there is no authentication: whoever can open the socket is the principal `
 A request is one line holding one JSON
 object, `{"token", "id", "verb", "args"}`, decoded by the codec (`ralphd.dist.protocol.line`): `verb` and
 the object `args` of the verb's arguments are always there, `id` is the request id, which every write
-needs, and `token` is the line's one credential. With `auth: none` no credential is accepted: a line with a
+needs, and `token` is the line's one credential. An `id` that holds what could be a token (`rdc_t_` or
+`rdc_n_`) is `bad_request`, as on the API: an id is kept, logged and sent to the worker. With `auth: none` no credential is accepted: a line with a
 `token` is refused `bad_credential_shape`. A line is then judged in [the order of
 judgement](controller-api.md#the-order-of-judgement): the policy on its action, its shape, its id, its
 target, the stop and the run's hold, and the verb's own rules; the first refusal wins. A line with any other member, a flat line among them, is

@@ -242,9 +242,10 @@ def test_a_line_with_a_credential_leaves_no_principal_and_nothing_it_claimed(ser
 
 
 def test_a_token_shaped_id_or_run_is_held_as_its_digest(served):
-    assert served.ask("resume", run=SECRET, id=SECRET) == refused("run_not_found", 404)
+    assert served.ask("resume", run=SECRET, id=SECRET) == refused("bad_request", 400)  # no id is a token
+    assert served.ask("resume", run=SECRET, id="r-1") == refused("run_not_found", 404)
     held = f"sha256:{hashlib.sha256(SECRET.encode()).hexdigest()}"
-    assert served.rows("SELECT target, request_id FROM audit_log") == [(held, held)]
+    assert served.rows("SELECT target, request_id FROM audit_log ORDER BY number") == [(held, held), (held, "r-1")]
 
 
 def test_every_row_has_the_typed_capped_fields_and_numbers_without_gaps(served):

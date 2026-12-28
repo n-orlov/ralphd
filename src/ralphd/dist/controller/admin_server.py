@@ -174,7 +174,10 @@ class Admin:
         """A write's request, the policy and then its shape judged; a refusal of either has its row."""
         try:
             self._authorize(asked, principal)
-            return typed(asked, principal)
+            request = typed(asked, principal)
+            if schema2.token_shaped(request.request_id or ""):  # as on the API
+                raise admin.Refused("bad_request", "a request id is no token")
+            return request
         except (wire.LineRefused, admin.Refused) as refused:
             given = codec.canonical_dumps(asked.args["arguments"]) if "arguments" in asked.args else b""
             writes.refused(self.controller, self.ledger, _refused_request(asked, principal, given), refused.reason)

@@ -526,6 +526,8 @@ class Gate:
                     asked = route.shape(asked, arguments)
                 if asked.request_id is None:
                     raise admin.Refused("request_id_required")
+                if schema2.token_shaped(asked.request_id):  # an id is kept, logged and sent to the worker
+                    raise admin.Refused("bad_request", "a request id is no token")
         except (admin.Refused, wire.LineRefused) as refused:
             reason = refused.reason
             if reason == "request_id_required" and ids:  # given, but not one that is any
