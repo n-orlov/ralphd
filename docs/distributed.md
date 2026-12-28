@@ -12,10 +12,13 @@ cannot import one of them exits 1, naming the missing module and the `dist` extr
 
 The page is written in the present tense and describes what the code defines. A docs test
 (`tests/component/docs/test_dist_docs.py`) reads the code's registries and fails when a name the code
-defines is missing from the place on this page that owns it: a frame type from the table of "Frame
+defines is missing from the place that owns it. On this page: a frame type from the table of "Frame
 types", an admin verb from the verb table of "The admin interface", a refusal reason from the tables of
-that section and of the D.3 matrix, a hold or stop cause from the tables of the D.3 matrix, and a
-catalogue table from "Tables".
+that section and of the D.3 matrix, a hold or stop cause from the tables of the D.3 matrix, a
+catalogue table from "Tables", a key of the controller's configuration from the tables of its section, one
+of the worker's from "Installations and provisioning" and one of the launcher's from "The launcher". On
+[the API's page](controller-api.md): a route from the table of "Routes", an action from the table of
+"Roles" and a verb of the client from the table of "The client".
 
 The guarantee in one paragraph: across disconnects, restarts and uncertain evidence the system keeps
 one event stream per run, applies each command once, and never lets a run execute in two places. When
@@ -666,12 +669,7 @@ bound is one check (`ralphd.dist.protocol.names`), for whatever else comes to ta
 
 Either `auth` mode and either `node_auth` mode start. A configuration that leaves `auth` out means `token`,
 whose start needs `first_admin_file` until the catalogue has [the first-admin mark](#the-first-admins-token).
-Of the keys in the second table the controller acts on `auth`,
-`node_auth`, `tls_cert_file`, `tls_key_file` and `plaintext_behind_tls_proxy` (see [The worker listener](#the-worker-listener)),
-`request_timeout` and the API's `api_host`, `api_port`, `api_host_names`, `api_tls_cert_file`,
-`api_tls_key_file`, `api_plaintext_behind_tls_proxy` and `max_body_bytes` (see
-[the API's page](controller-api.md#the-listener)). The others are
-typed and judged as above and nothing else reads them. The worker listener serves TLS from
+The worker listener serves TLS from
 `tls_cert_file` and `tls_key_file` ([its section](#the-worker-listener)).
 
 ### Creating the catalogue and starting on it
@@ -3137,10 +3135,18 @@ The limits of the guarantee, one sentence each.
 - An abort needs a connected worker with an accepted assignment.
 - There is no node loss: nothing declares a node lost, so an absent node may leave a run waiting
   indefinitely, and a held or ambiguous execution is never replaced.
-- Workers are trusted: under `node_auth` `none` nothing authenticates a worker, and under `auth` `none`
-  nothing authenticates a client.
+- Workers are trusted: a node key proves which node a worker is and nothing of what it does.
+- Under `auth` `none` whoever opens the admin socket or reaches the API listener is `local`, with the role
+  admin, so it serves loopback alone and nothing may forward other machines' connections to it.
+- Under `node_auth` `none` the controller believes the node name and installation identity a worker says,
+  so its worker listener serves loopback alone and nothing may forward other machines' connections to it.
+- With a TLS proxy the path from the proxy to the listener is in clear and must be one that no untrusted
+  process can read, change or inject into, the proxy asserts no identity, and the controller cannot see a
+  forwarder that nobody declared.
+- The audit log only grows: nothing removes or compacts its rows.
+- Restoring a backup is not supported, and one would bring back revoked tokens and keys.
 - The run lock is proven on local filesystems only.
-- No route of the API reads a run's history, logs or files, and the package runs no real engine.
+- The package runs no real engine.
 - An event whose `events` frame would pass the controller's 1 MiB limit cannot be delivered: the controller
   ends the node's link each time it is sent, so its run gets no verdict.
 

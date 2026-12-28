@@ -644,6 +644,7 @@ controller's API. It uses the standard library alone and needs no extra. Its ver
 | `token create <name> --role <role> [--action <action>]... [--expires-days N]` | [an API token](#api-tokens) |
 | `token ls [--json]` | the tokens |
 | `token revoke <id>` | revokes a token |
+| `rm` | refused by name until v1.0-c: nothing deletes a run |
 
 A controller's URL is `http://host[:port]` or `https://host[:port]`, with no user, path, query or fragment.
 
@@ -684,7 +685,7 @@ An option of `ralphctl` whose meaning needs the real engine is refused by its na
 `--sort` and `--reverse`; `tasks --approach` and `--all`; `steer --now` and `--list`; `abort --reason`;
 `answer --secret-handled`; `amend --list`, `--force`, `--approach`, `--repoint` and `--to`; and the options of
 `start` and `resume` that shape a job container or its engine, such as `--prd`, `--template` or
-`--iterations`. `rm` is refused by name until v1.0-c: nothing deletes a run.
+`--iterations`.
 
 ### Writes of the client
 
