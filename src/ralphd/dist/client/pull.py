@@ -3,17 +3,20 @@
 A download that is cut goes on where it was with ``Range`` and ``If-Range`` on the first answer's
 ``ETag``; a ``200`` in answer to that is another version, or a controller that takes no range, and the
 file starts again. A ``206`` is taken only when it says that same tag, is the range that was asked for, of
-the first answer's length, and its body exactly that. `pull` writes beside each destination and renames into place what came
-whole, and never outside the directory it was given, whatever names the controller lists."""
+the first answer's length, and its body exactly that and whole. `pull` writes beside each destination and
+renames into place what came whole, and never outside the directory it was given, whatever names the
+controller lists."""
 
 from __future__ import annotations
 
+import io
 import os
 import re
 import secrets
 import time
 from collections.abc import Callable
-from http.client import HTTPException, HTTPResponse
+from email.message import Message
+from http.client import HTTPResponse, parse_headers
 from typing import Any, BinaryIO
 from urllib.parse import quote
 
@@ -28,9 +31,16 @@ FIRST_DELAY = 0.1
 MOST_DELAY = 2.0
 CHUNK = 1 << 16
 _STRONG = re.compile(r'"[\x21\x23-\x7e\x80-\xff]*"\Z')
+# a number may begin with any count of zeros; what has more digits after them is no file's length
+_NUMBER = r"0*([0-9]{1,19})"
 # the unit's name in any case, and a `*` where the whole length is left unsaid
-_RANGE = re.compile(r"(?i:bytes) ([0-9]{1,19})-([0-9]{1,19})/([0-9]{1,19}|\*)\Z")
-_LENGTH = re.compile(r"[0-9]{1,19}\Z")
+_RANGE = re.compile(rf"(?i:bytes) {_NUMBER}-{_NUMBER}/(?:{_NUMBER}|\*)\Z")
+_LENGTH = re.compile(rf"{_NUMBER}\Z")
+# the line before a chunk: its size, and extensions, which mean nothing here
+_CHUNK = re.compile(rb"0*([0-9A-Fa-f]{1,16})[ \t]*(?:;[^\r\n]*)?\r\n\Z")
+_FOLD = re.compile(r"\r?\n[ \t]+")
+MOST_LINE = 1 << 16
+MOST_TRAILERS = 100
 # control characters, and the halves of pairs, which are no part of a file's name
 _UNUSABLE = re.compile("[\x00-\x1f\x7f-\x9f\ud800-\udfff]")
 
@@ -107,21 +117,23 @@ def _fault(what: str) -> _Fault:
     return _Fault(UNREACHABLE, f"the controller {what}: the file is not taken")
 
 
-def _said(answer: HTTPResponse, name: str) -> list[str]:
-    """What each header `name` of the answer says, without the blanks that may stand around a value."""
-    return [value.strip(" \t") for value in answer.headers.get_all(name) or []]
+def _said(headers: Message, name: str) -> list[str]:
+    """What each header `name` of an answer says, without the blanks that may stand around a value, and
+    with one for each place where it goes on in another line."""
+    return [_FOLD.sub(" ", value).strip(" \t") for value in headers.get_all(name) or []]
 
 
 def _length(answer: HTTPResponse) -> int:
-    said = _said(answer, "Content-Length")
-    if _said(answer, "Transfer-Encoding") or len(said) != 1 or not _LENGTH.match(said[0]):
+    said = _said(answer.headers, "Content-Length")
+    found = _LENGTH.match(said[0]) if len(said) == 1 else None
+    if found is None or _said(answer.headers, "Transfer-Encoding"):
         raise _fault("did not say how long the body is")
-    return int(said[0])
+    return int(found[1])
 
 
 def _tag(answer: HTTPResponse) -> str | None:
     """The one strong entity tag that the answer says its file has; None when it says none, or several."""
-    said = _said(answer, "ETag")
+    said = _said(answer.headers, "ETag")
     return said[0] if len(said) == 1 and _STRONG.match(said[0]) else None
 
 
@@ -129,46 +141,97 @@ def _ranged(answer: HTTPResponse, etag: str | None, have: int, total: int | None
     """The length of a ``206`` that is what was asked: all from `have` of the version `etag` of a file of
     `total` bytes. The range says how long the body is, so that a ``Content-Length`` may be left out, as it
     is when something on the way sends the body in chunks."""
+    if answer.headers.get_payload():  # a line that is no header, and all after it: another tag may be there
+        raise _fault("sent a part whose head is not well formed")
     if _tag(answer) != etag:
         raise _fault("sent a part without the entity tag of the version it was to go on with")
-    said = _said(answer, "Content-Range")
+    said = _said(answer.headers, "Content-Range")
     found = _RANGE.match(said[0]) if len(said) == 1 else None
     if found is None:
         raise _fault("sent a part without one well formed Content-Range")
     start, end = int(found[1]), int(found[2])
     if start != have:
         raise _fault("sent a part from another place than the one asked for")
-    if total is None or (found[3] != "*" and int(found[3]) != total):
+    if total is None or (found[3] is not None and int(found[3]) != total):
         raise _fault("sent a part of a file of another length")
     if end != total - 1:
         raise _fault("sent another part than the one asked for")
-    coding = [value.lower() for value in _said(answer, "Transfer-Encoding")]
+    coding = [value.lower() for value in _said(answer.headers, "Transfer-Encoding")]
     if coding not in ([], ["chunked"]):
         raise _fault("sent a part in a transfer coding that was not asked for")
-    if coding and not answer.chunked:  # http.client does not know the coding with a blank after it
-        answer.chunked, answer.chunk_left = True, None
-    if _said(answer, "Content-Length") and _length(answer) != end - start + 1:
+    if _said(answer.headers, "Content-Length") and _length(answer) != end - start + 1:
         raise _fault("sent a part whose length is not its range's")
     return end - start + 1
 
 
+class _Chunks:
+    """The body of a ``206`` that is sent in chunks. ``http.client`` would take one whose end is missing for
+    whole. Here it ends only with the chunk of size zero and the empty line after the trailers, and what is
+    cut or malformed before that is a fault."""
+
+    def __init__(self, stream: BinaryIO, etag: str | None) -> None:
+        self.stream = stream
+        self.etag = etag
+        self.left: int | None = None  # of the chunk that is read; None before the first
+        self.ended = False
+
+    def read1(self, most: int) -> bytes:
+        if not self.left and not self.ended:
+            self._next()
+        if self.ended:
+            return b""
+        part = self.stream.read1(min(most, self.left))
+        if not part:
+            raise _fault("cut a part that it sent in chunks")
+        self.left -= len(part)
+        return part
+
+    def _line(self) -> bytes:
+        line = self.stream.readline(MOST_LINE)
+        if not line.endswith(b"\r\n"):
+            raise _fault("sent a part whose chunks are cut or malformed")
+        return line
+
+    def _next(self) -> None:
+        if self.left is not None and self._line() != b"\r\n":
+            raise _fault("sent a part whose chunks are malformed")
+        found = _CHUNK.match(self._line())
+        if found is None:
+            raise _fault("sent a part whose chunks are malformed")
+        self.left = int(found[1], 16)
+        if self.left:
+            return
+        lines = [self._line()]
+        while lines[-1] != b"\r\n":
+            if len(lines) == MOST_TRAILERS:
+                raise _fault("sent a part that does not end")
+            lines.append(self._line())
+        trailers = parse_headers(io.BytesIO(b"".join(lines)))
+        if trailers.get_payload() or _said(trailers, "ETag") not in ([], [self.etag]):
+            raise _fault("sent a part that ends with another entity tag, or is malformed there")
+        self.ended = True
+
+
 def _body(answer: HTTPResponse, length: int, out: BinaryIO) -> int:
-    """Copy the body's `length` bytes to `out`. ``_Cut`` of how many came when not all did. Nothing may
-    follow them: the connection was asked to be closed after them."""
+    """Copy the body's `length` bytes to `out`. ``_Cut`` of how many came when not all did, or when chunks
+    did not come to their end. Nothing may follow them: the connection was asked to be closed after them."""
     came = 0
-    stream = answer if answer.chunked else answer.fp
+    chunked = bool(_said(answer.headers, "Transfer-Encoding"))
+    stream = _Chunks(answer.fp, _tag(answer)) if chunked else answer.fp
     while came < length:
         try:
-            part = b"" if stream is None else stream.read1(min(CHUNK, length - came))
-        except (OSError, HTTPException):
+            part = stream.read1(min(CHUNK, length - came))
+        except OSError:
             part = b""
         if not part:
             raise _Cut(came)
         out.write(part)
         came += len(part)
     try:
-        more = b"" if stream is None else stream.read1(1)
-    except (OSError, HTTPException):
+        more = stream.read1(1)
+    except OSError:
+        if chunked:
+            raise _Cut(came) from None
         more = b""  # the connection ended without the courtesies
     if more:
         raise _fault("sent more than the body's length")

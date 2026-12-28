@@ -361,6 +361,18 @@ FAULTS = {
     "no length, and a body shorter than the range": part(WHOLE, body=BODY[4:7]),
     "chunks that end before the range does": part(CHUNKED, WHOLE, body=b"3\r\n456\r\n0\r\n\r\n"),
     "chunks that are cut": part(CHUNKED, WHOLE, body=b"6\r\n456"),
+    "chunks without the one that ends them": part(CHUNKED, WHOLE, body=b"6\r\n456789\r\n"),
+    "chunks that are cut right after the bytes": part(CHUNKED, WHOLE, body=b"6\r\n456789"),
+    "chunks that are cut within the last size": part(CHUNKED, WHOLE, body=b"6\r\n456789\r\n0"),
+    "chunks without the line that ends them": part(CHUNKED, WHOLE, body=b"6\r\n456789\r\n0\r\n"),
+    "chunks that are cut in the trailers": part(CHUNKED, WHOLE, body=b"6\r\n456789\r\n0\r\nX-Told: aft"),
+    "a chunk longer than its size": part(CHUNKED, WHOLE, body=b"5\r\n456789\r\n0\r\n\r\n"),
+    "a chunk whose size is not a hexadecimal number": part(CHUNKED, WHOLE, body=b"0x6\r\n456789\r\n0\r\n\r\n"),
+    "a last chunk whose size is none": part(CHUNKED, WHOLE, body=b"6\r\n456789\r\n-\r\n\r\n"),
+    "chunks that end with another version's tag": part(
+        CHUNKED, WHOLE, body=b'6\r\nzzzzzz\r\n0\r\nETag: "v2"\r\n\r\n'
+    ),
+    "trailers without an end": part(CHUNKED, WHOLE, body=b"6\r\n456789\r\n0\r\n" + b"X-Told: more\r\n" * 200),
     "chunks that go on after the range": part(CHUNKED, WHOLE, body=b"6\r\n456789\r\n4\r\nmore\r\n0\r\n\r\n"),
     "chunks and a Content-Length": part(CHUNKED, "Content-Length: 6", WHOLE, body=b"6\r\n456789\r\n0\r\n\r\n"),
     "another coding": part("Transfer-Encoding: gzip, chunked", WHOLE, body=BODY[4:]),
@@ -377,6 +389,14 @@ FAULTS = {
     "no tag": of_another_version(),
     "a weak tag": of_another_version('ETag: W/"v1"'),
     "a tag without quotes": of_another_version("ETag: v1"),
+    "the tag, and another one after a line that is no header": part(
+        "Content-Length: 6", WHOLE, "no header", 'ETag: "v2"', body=b"z" * 6
+    ),
+    "a tag that goes on in another line": of_another_version(ETAG, ' , "v2"'),
+    "another start, after zeros": part("Content-Length: 7", "Content-Range: bytes 0003-9/10", body=BODY[3:]),
+    "a total of more digits than a length has": part(
+        "Content-Length: 6", f"Content-Range: bytes 4-9/1{'0' * 5000}", body=BODY[4:]
+    ),
     "the tag and another one": of_another_version(ETAG, 'ETag: "v2"'),
     "another tag and the one": of_another_version('ETag: "v2"', ETAG),
 }
@@ -408,6 +428,21 @@ RIGHT = {
         f"{CHUNKED} \t", WHOLE, body=b"2;x=y\r\n45\r\n4\r\n6789\r\n0\r\nX-Told: after\r\n\r\n"
     ),
     "no Content-Length": part(WHOLE, body=BODY[4:]),
+    "zeros before the numbers": part(
+        f"Content-Length: {'0' * 30}6", f"Content-Range: bytes {4:020}-{9:020}/{10:020}", body=BODY[4:]
+    ),
+    "more zeros than Python reads as a number": part(
+        f"Content-Length: {'0' * 5000}6", f"Content-Range: bytes {'0' * 5000}4-9/10", body=BODY[4:]
+    ),
+    "values that go on in another line": part(
+        "Content-Length:", " 6", "Content-Range: bytes", "\t4-9/10", body=BODY[4:], tags=("ETag:", ' "v1"')
+    ),
+    "chunks with zeros before their sizes": part(
+        CHUNKED, WHOLE, body=b"0" * 40 + b"6 ; x=y\r\n456789\r\n000\r\n\r\n"
+    ),
+    "chunks that end with the tag again": part(
+        CHUNKED, WHOLE, body=b'6\r\n456789\r\n0\r\nX-Told: after\r\nETag:  "v1" \r\n\r\n'
+    ),
 }
 
 
@@ -447,6 +482,13 @@ def test_a_200_to_a_resume_replaces_what_was_kept(tmp_path, blanks: str) -> None
     ended, asked = pulled_in_turn(tmp_path, cut_whole(ETAG + blanks), whole)
     assert ended == failure.DONE
     assert (tmp_path / "out" / "a.bin").read_bytes() == new and left_under(tmp_path / "out") == ["a.bin"]
+    assert asked == [(None, None), ("bytes=4-", '"v1"')]
+
+
+def test_a_200_whose_length_begins_with_zeros_is_taken_and_gone_on_with(tmp_path) -> None:
+    first = head("200 OK", ETAG, f"Content-Length: {10:030}", "Connection: close") + BODY[:4]
+    ended, asked = pulled_in_turn(tmp_path, first, part("Content-Length: 6", WHOLE, body=BODY[4:]))
+    assert ended == failure.DONE and (tmp_path / "out" / "a.bin").read_bytes() == BODY
     assert asked == [(None, None), ("bytes=4-", '"v1"')]
 
 
