@@ -386,11 +386,17 @@ def test_a_download_that_never_gets_further_is_given_up(tmp_path, monkeypatch) -
     assert not any("range" in headers for _, headers in server.asked)  # without an ETag nothing is resumed
 
 
+LONE_SURROGATE = "lone_surrogate"  # by name: the reports of a test run hold its parameters as UTF-8
+
+
 @pytest.mark.parametrize(
     "name",
-    ["../outside", "/etc/outside", "a/../../outside", "..", ".", "", "a//b", "a/", "a\x00b", "a\x1bb", "a\udcffb"],
+    ["../outside", "/etc/outside", "a/../../outside", "..", ".", "", "a//b", "a/", "a\x00b", "a\x1bb", LONE_SURROGATE],
 )
 def test_a_name_that_would_leave_the_destination_pulls_nothing(tmp_path, capsys, name: str) -> None:
+    if name == LONE_SURROGATE:
+        name = "a\udcffb"
+
     def script(path: str, headers: dict[str, str]) -> tuple[bytes, bool]:
         if path.startswith("/api/v1/runs/run-1/artifacts?"):
             return listing("harmless", name), True
