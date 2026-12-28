@@ -19,6 +19,7 @@ import contextlib
 import errno
 import hashlib
 import json
+import math
 import os
 import resource
 import subprocess
@@ -32,8 +33,8 @@ from ralphd.dist.protocol import engine_records
 from ralphd.testing import l2
 from ralphd.testing.l2.docker import ROLE_LABEL, label_args
 from ralphd.testing.l2.images import ImageSet, build_wheel
-from ralphd.testing.l2.stack import CA_FILE, FIRST_ADMIN, TLS_CERT, TLS_KEY
-from tests.event_wait import scaled, wait_for_event
+from ralphd.testing.l2.stack import CA_FILE, FIRST_ADMIN, SCENARIO_DEADLINE_S, TLS_CERT, TLS_KEY
+from tests.event_wait import scaled, wait_for_event, wait_scale
 
 pytestmark = [pytest.mark.docker, pytest.mark.ambient]
 
@@ -44,13 +45,15 @@ CATALOGUE = "/state/catalogue.db"
 STATE = "/state/worker"
 RUNS = "/state/runs"
 PORT = 8765
-HEARTBEAT = 1
-DEADLINE = 3  # the heartbeat deadline, seconds
+# the one whole multiplier of the limits a scenario compares: the wait scale rounded up, at least 1
+SCALE = max(1, math.ceil(wait_scale()))
+HEARTBEAT = 1 * SCALE
+DEADLINE = 3 * SCALE  # the heartbeat deadline, seconds
 CUT_DEADLINES = 4
 LOG_TIME = 8  # seconds of the scenario kept for printing logs on a failure
 HOLD_AT = 2
 # the engine releases itself after `hold_timeout`, so one a failed test left behind ends
-HELD = {"events": 8, "hold_at": HOLD_AT, "hold_timeout": 600}
+HELD = {"events": 8, "hold_at": HOLD_AT, "hold_timeout": 600 * SCALE}
 CUT_EVENTS = 40  # more than the worker's window of unacknowledged frames
 
 # a token for every admin line and a key for every node
@@ -62,7 +65,7 @@ CONTROLLER_CONFIG = {
 }
 LAUNCHER_CONFIG = {
     "socket": "/state/launcher.sock", "run_root": RUNS,
-    "engine_command": ["python", "-m", "ralphd.testing.distfake.engine"], "launch_timeout": 600,
+    "engine_command": ["python", "-m", "ralphd.testing.distfake.engine"], "launch_timeout": 600 * SCALE,
 }
 
 # closes the volume to others, writes the configurations it reads from stdin, then runs
@@ -335,7 +338,7 @@ class Dist:
 def distributed(built: tuple[l2.Placement, ImageSet]) -> Iterator[Dist]:
     """An initialised catalogue with its controller up. No node has joined."""
     placement, images = built
-    with l2.DistStack.up(placement, images) as stack:
+    with l2.DistStack.up(placement, images, deadline=scaled(SCENARIO_DEADLINE_S)) as stack:
         one = Dist(stack)
         try:
             one.start_controller()
@@ -422,7 +425,7 @@ def declaring(built, declared: list[str]) -> Iterator[tuple]:
     escaped = [path.replace("\\", "\\\\") for path in by_change]
     changes = [f"VOLUME {json.dumps(escaped[i:i + 100])}" for i in range(0, len(escaped), 100)]
     stack = l2.DistStack(placement, images, l2.attempt_id(), roles={"probe": "dist-worker"},
-                         records=images.records)
+                         records=images.records, deadline=scaled(SCENARIO_DEADLINE_S))
     d = l2.Stack.d(stack, stack.endpoint)
     stack.ensure_images(d)
     tag = f"ralphd-l2-fixture-volumes:{stack.attempt}"
