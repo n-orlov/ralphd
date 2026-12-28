@@ -29,7 +29,14 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
-from ralphd.dist.controller.guards import CATEGORIES, GUARDS, P_GUARDS, REFUSAL, WAVE_GUARDS, Witness
+from ralphd.dist.controller.guards import (
+    CATEGORIES,
+    GUARDS,
+    P_GUARDS,
+    REFUSAL,
+    WAVE_GUARDS,
+    Witness,
+)
 from ralphd.dist.protocol import seam
 
 pytestmark = pytest.mark.component
