@@ -9,6 +9,9 @@ Three things hold of it:
   Those are called only where `ALONE` says, and the ledger's commit only under its lock;
 * the removal of any declared call, planted in a copy of its module, is reported.
 
+The last part holds this wave's checks (G.2): the new tables' writers, a principal for every write, a
+policy action for every route and verb, no way to a1's admission but the opening, and Decision 1's imports.
+
 The planted cases are many, so they are spread over modules that import the tables from here, each well
 under half its lane's limit: the removed calls here, the callees only named in
 `test_dist_structure_named.py` and `test_dist_structure_named_rest.py`, the removed guard asks in
@@ -37,8 +40,12 @@ from pathlib import Path
 
 import pytest
 
+from ralphd.dist.controller import policy
 from ralphd.dist.controller.guards import GUARDS
+from ralphd.dist.store import schema2
 from ralphd.dist.store.catalogue import CATALOGUE_TABLES
+from ralphd.testing.distfake import needs
+from tests.unit.test_dist_import_boundary import THIRD_PARTY_ALLOWED, _imports
 
 pytestmark = pytest.mark.component
 
@@ -2066,3 +2073,377 @@ def test_a_write_planted_beside_the_declared_ones_is_reported(
 def test_a_planted_ask_no_table_names_is_reported(package: Package) -> None:
     copy = appended(package, "controller.delivery", "def sneak():\n    return seam.enabled('stop_admission')")
     assert call_problems(copy) == ["controller.delivery.sneak asks about stop_admission 1 times, not 0"]
+
+
+# ---- this wave's five checks (PRD G.2) -----------------------------------------------------------------
+#
+# Table writers (`write_problems` above, over the five new tables too), principals (the tables of
+# `test_dist_structure_principals`), the policy table, the way to a1's admission and Decision 1's imports.
+
+# ---- the new tables ------------------------------------------------------------------------------------
+
+
+def test_each_new_table_is_a_catalogue_table_that_only_declared_writers_write(package: Package) -> None:
+    writers = {*HANDED, *CALLERS, *CALLBACKS}
+    for table in schema2.TABLES:
+        found = [(scope, held) for scope, written, held in package.statements if written == table]
+        assert table in CATALOGUE_TABLES and found, table
+        assert [scope for scope, held in found if not held or scope not in writers] == [], table
+
+
+@pytest.mark.parametrize("table", schema2.TABLES)
+def test_a_planted_write_of_a_new_table_is_reported(package: Package, table: str) -> None:
+    copy = appended(package, "controller.reads", f"def sneak(conn):\n    conn.execute('DELETE FROM {table}')")
+    assert f"controller.reads.sneak writes {table} outside a Write" in write_problems(copy)
+
+
+# ---- principals ----------------------------------------------------------------------------------------
+
+
+def test_every_write_transition_takes_a_principal_but_d1s_named_exceptions(package: Package) -> None:
+    from tests.component.distributed.test_dist_structure_principals import principal_problems
+
+    assert principal_problems(package) == []
+
+
+def test_a_planted_transition_with_no_principal_is_reported(package: Package) -> None:
+    from tests.component.distributed.test_dist_structure_principals import principal_problems
+
+    copy = appended(package, "controller.delivery", "def sneak(ledger, decide):\n    ledger.transition(decide)")
+    assert principal_problems(copy) == [
+        "controller.delivery.sneak commits a transition and is not said to have a principal"
+    ]
+
+
+# ---- every route and verb is in the policy table -------------------------------------------------------
+
+API, ADMIN = "controller.api", "controller.admin_server"
+# what adds a route to an application beside the one loop over `ROUTES`
+_ADDS_A_ROUTE = frozenset({"add_route", "add_api_route", "add_websocket_route", "add_api_websocket_route",
+                           "include_router", "mount"})
+_DECORATES_A_ROUTE = frozenset({"get", "post", "put", "patch", "delete", "route", "api_route", "websocket"})
+
+
+def _done(action: object) -> bool:
+    return action in policy.ACTIONS and action not in policy.RESERVED
+
+
+def _stored(tree: ast.Module, name: str) -> list[ast.AST]:
+    """What is assigned or added to a name, or to an attribute of that name."""
+    found = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                of = target.value if isinstance(target, ast.Subscript) else target
+                if getattr(of, "id", getattr(of, "attr", None)) == name:
+                    found.append(node.value)
+    return found
+
+
+def read_routes(source: str) -> tuple[dict[str, object], list[str]]:
+    """`ROUTES` as the source writes it: ``METHOD path`` -> action, a route of `kinds` once for each."""
+    tree = ast.parse(source)
+    constants = {node.targets[0].id: node.value.value for node in tree.body
+                 if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
+                 and isinstance(node.value, ast.Constant)}
+    tables = _stored(tree, "ROUTES")
+    if len(tables) != 1 or not isinstance(tables[0], ast.Tuple):
+        return {}, [f"{API}.ROUTES is not one tuple written out"]
+    found: dict[str, object] = {}
+    problems = []
+    for row in tables[0].elts:
+        if not (isinstance(row, ast.Call) and getattr(row.func, "id", None) == "Route" and len(row.args) >= 3):
+            problems.append(f"{API}.ROUTES holds {ast.unparse(row)}, which is no route written out")
+            continue
+        method, path, action = (
+            constants.get(one.id) if isinstance(one, ast.Name) else getattr(one, "value", None)
+            for one in row.args[:3]
+        )
+        kinds = any(one.arg == "kinds" and getattr(one.value, "value", None) is True for one in row.keywords)
+        for kind in policy.KINDS if kinds else (None,):
+            name = f"{method} {path.replace('{kind:any}', kind) if kind else path}"
+            found[name] = kind or action
+    return found, problems
+
+
+def read_verbs(source: str) -> tuple[list[str], list[str]]:
+    """The verbs of the admin socket's table of what it dispatches."""
+    tree = ast.parse(source)
+    tables = _stored(tree, "_verbs")
+    changed = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+               and getattr(node.func, "attr", None) in ("update", "setdefault", "__setitem__")
+               and getattr(node.func.value, "attr", None) == "_verbs"]
+    if (len(tables) != 1 or changed or not isinstance(tables[0], ast.Dict)
+            or not all(isinstance(key, ast.Constant) for key in tables[0].keys)):
+        return [], [f"{ADMIN}: the verbs are not one table written out"]
+    return [key.value for key in tables[0].keys], []
+
+
+def policy_problems(package: Package) -> list[str]:
+    """Each route and verb, as the source writes them, that has no action in the policy table, and each
+    route served beside the table."""
+    routes, found = read_routes(package.sources[API])
+    verbs, unread = read_verbs(package.sources[ADMIN])
+    found += unread
+    found += [f"{API}: {name} names no action of the policy" for name, action in routes.items() if not _done(action)]
+    for verb in verbs:
+        asked = policy.KINDS if verb == "command" else (policy.VERB_ACTIONS.get(verb),)
+        if not all(map(_done, asked)):
+            found.append(f"{ADMIN}: the verb {verb} names no action of the policy")
+    served = []
+    for module, source in package.sources.items():
+        if not module.startswith("controller."):
+            continue
+        tree = ast.parse(source)
+        found += [f"{module} changes {name}, another module's table"
+                  for name, owner in (("ROUTES", API), ("_verbs", ADMIN)) if module != owner and _stored(tree, name)]
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                attr = getattr(node.func, "attr", None)
+                of = getattr(getattr(node.func, "value", None), "attr", None)
+                if attr in _ADDS_A_ROUTE or (of == "routes" and attr in ("append", "insert", "extend")):
+                    served.append(module)
+                if getattr(node.func, "attr", getattr(node.func, "id", None)) == "create_app" and (
+                        len(node.args) > 1 or node.keywords):
+                    found.append(f"{module} serves routes that are not ROUTES")
+            elif isinstance(node, _DEFS):
+                found += [f"{module}.{node.name} is a route ROUTES does not hold" for one in node.decorator_list
+                          if isinstance(one, ast.Call) and getattr(one.func, "attr", None) in _DECORATES_A_ROUTE]
+    if served != [API]:  # the one `append` of `create_app`
+        found.append(f"routes are added in {sorted(served)}, not by create_app alone")
+    return found
+
+
+def test_every_route_and_verb_is_in_the_policy_table(package: Package) -> None:
+    needs.require_websockets()
+    from ralphd.dist.controller import admin_server, api
+
+    assert policy_problems(package) == []
+    # the reading sees every route and verb the running code dispatches
+    assert read_routes(package.sources[API])[0] == api.dispatched()
+    assert sorted(read_verbs(package.sources[ADMIN])[0]) == sorted(admin_server.dispatched())
+
+
+_FIRST_ROUTE = '    Route(READ, "/healthz", "healthz", _healthz),\n'
+
+
+@pytest.mark.parametrize("module, before, after, reported", [
+    pytest.param(
+        API, _FIRST_ROUTE, _FIRST_ROUTE + '    Route(READ, "/planted", "planted", _healthz),\n',
+        f"{API}: GET /planted names no action of the policy", id="a_route_of_no_action",
+    ),
+    pytest.param(
+        API, _FIRST_ROUTE, _FIRST_ROUTE + '    Route("DELETE", "/planted", "delete", _healthz),\n',
+        f"{API}: DELETE /planted names no action of the policy", id="a_route_of_the_reserved_action",
+    ),
+    pytest.param(
+        API, "        app.router.routes.append(served)\n",
+        "        app.router.routes.append(served)\n    app.add_api_route('/planted', _healthz)\n",
+        f"routes are added in ['{API}', '{API}'], not by create_app alone", id="a_route_beside_the_table",
+    ),
+    pytest.param(
+        ADMIN, '            "runs": functools', '            "purge": self._write,\n            "runs": functools',
+        f"{ADMIN}: the verb purge names no action of the policy", id="a_verb_of_no_action",
+    ),
+    pytest.param(
+        ADMIN, "        # what performs each action", "        self._verbs['purge'] = self._write\n        # what performs",
+        f"{ADMIN}: the verbs are not one table written out", id="a_verb_added_to_the_table",
+    ),
+    pytest.param(
+        "controller.start", "def check_actions() -> None:\n",
+        "def check_actions() -> None:\n    api.ROUTES = ()\n",
+        "controller.start changes ROUTES, another module's table", id="the_routes_changed_elsewhere",
+    ),
+])
+def test_a_planted_route_or_verb_without_a_policy_row_is_reported(
+    package: Package, module: str, before: str, after: str, reported: str
+) -> None:
+    source = package.sources[module]
+    assert source.count(before) == 1
+    assert reported in policy_problems(package.changed(module, source.replace(before, after)))
+
+
+# ---- no path but C.2's opening reaches a1's admission --------------------------------------------------
+
+# what admits a worker's link, back to the listener: each is named by these alone
+ADMISSION: dict[str, set[str]] = {
+    "controller.manifest_transition.apply_hello": {"controller.links.accept_hello"},
+    "controller.manifest_transition.welcomed": {"controller.links.admit"},
+    "controller.links.accept_hello": {"controller.links._serve"},
+    "controller.links.admit": {"controller.links._serve"},
+    "controller.links._serve": {"controller.links.serve_link"},
+    "controller.links.serve_link": {"controller.start.serve_forever"},
+    "controller.opening.hear": {"controller.links._serve"},
+    "controller.opening._stages": {"controller.opening.hear"},
+}
+NODE_LINK = "controller.controller.NodeLink"  # its annotations name it; only the admission makes one
+
+
+def _function_of(source: str, name: str) -> ast.AsyncFunctionDef | None:
+    return next((node for node in ast.parse(source).body
+                 if isinstance(node, ast.AsyncFunctionDef) and node.name == name), None)
+
+
+def _given_by(function: ast.AsyncFunctionDef | None, taken_by: str | None) -> bool:
+    """Whether the function's own statements take a value from the opening, `await` of `taken_by`, first in a
+    ``try`` whose every handler returns, then return when it is ``None``, before anything uses it: and, for
+    ``_serve``, that what `accept_hello` is given is that value."""
+    if function is None:
+        return False
+    body = function.body
+    for at, statement in enumerate(body):
+        if isinstance(statement, ast.Try):
+            break
+    else:
+        return False
+    first, after = statement.body[0], body[at + 1:]
+    if not (isinstance(first, ast.Assign) and isinstance(first.value, ast.Await)
+            and isinstance(first.value.value, ast.Call) and ast.unparse(first.value.value.func) == taken_by
+            and isinstance(first.targets[0], ast.Name)):
+        return False
+    name = first.targets[0].id
+    if not all(isinstance(handler.body[-1], ast.Return) for handler in statement.handlers):
+        return False
+    refused = statement.body[1] if len(statement.body) > 1 else after[0] if after else None
+    return (isinstance(refused, ast.If) and ast.unparse(refused.test) == f"{name} is None"
+            and isinstance(refused.body[-1], ast.Return))
+
+
+def _admits_what_the_opening_gave(source: str) -> bool:
+    function = _function_of(source, "_serve")
+    if not _given_by(function, "opening.hear"):
+        return False
+    assert function is not None
+    at = next(i for i, one in enumerate(function.body) if isinstance(one, ast.Try))
+    message = function.body[at].body[0].targets[0].id
+    admissions = [node for node in ast.walk(function)
+                  if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "accept_hello"]
+    if len(admissions) != 1:
+        return False
+    for statement in function.body[at + 2:]:  # after the `try` and the `if`, up to the admission
+        if admissions[0] in ast.walk(statement):
+            given = admissions[0].args
+            return len(given) == 4 and getattr(given[2], "id", None) == message
+        if any(isinstance(node, ast.Name) and node.id == message and isinstance(node.ctx, ast.Store)
+               for node in ast.walk(statement)):
+            return False
+    return False
+
+
+def admission_problems(package: Package) -> list[str]:
+    """Each way to a1's admission that does not come through the opening of C.2."""
+    found = []
+    for callee, callers in ADMISSION.items():
+        found += [f"{other} reaches {callee}, past the opening" for other in sorted(package.who_calls(callee) - callers)]
+        found += [f"{caller} no longer calls {callee}" for caller in sorted(callers)
+                  if not (package.calls(caller, callee) or package.calls(caller, f"&{callee}"))]
+    found += [f"{name} makes a node's link, past the opening" for name in sorted(package.functions)
+              if package.calls(name, NODE_LINK) and name != "controller.links.accept_hello"]
+    if not _admits_what_the_opening_gave(package.sources["controller.links"]):
+        found.append("controller.links._serve admits a message that the opening did not give")
+    if not _given_by(_function_of(package.sources["controller.opening"], "hear"), "_stages"):
+        found.append("controller.opening.hear gives a message before the stages are passed")
+    return found
+
+
+def test_no_path_but_the_opening_reaches_a1s_admission(package: Package) -> None:
+    assert admission_problems(package) == []
+
+
+@pytest.mark.parametrize("code, reported", [
+    pytest.param(
+        "def sneak(controller, ledger, message, connection):\n"
+        "    return links.accept_hello(controller, ledger, message, connection)",
+        "controller.service.sneak reaches controller.links.accept_hello, past the opening", id="an_admission",
+    ),
+    pytest.param(
+        "def sneak(ledger, message):\n    return manifest_transition.apply_hello(ledger, message, None, 0)",
+        "controller.service.sneak reaches controller.manifest_transition.apply_hello, past the opening",
+        id="a_hello_applied",
+    ),
+    pytest.param(
+        "def sneak(controller, ledger, connection):\n    return getattr(links, '_serve')(controller, ledger)",
+        "controller.service.sneak reaches controller.links._serve, past the opening", id="looked_up_by_name",
+    ),
+    pytest.param(
+        "def sneak(controller, node):\n    controller.links[node] = NodeLink(1, eligible=True)",
+        "controller.service.sneak makes a node's link, past the opening", id="a_link_of_its_own",
+    ),
+])
+def test_a_planted_way_past_the_opening_is_reported(package: Package, code: str, reported: str) -> None:
+    imports_ = (
+        "from ralphd.dist.controller import links, manifest_transition\n"
+        "from ralphd.dist.controller.controller import NodeLink\n\n"
+    )
+    assert reported in admission_problems(appended(package, "controller.service", imports_ + code))
+
+
+_HEARD = "message = await opening.hear(controller, ledger, connection, watch, deadline)\n"
+_NONE_HEARD = "    if message is None:\n        return\n    admission, link = accept_hello("
+_NOT_GIVEN = "controller.links._serve admits a message that the opening did not give"
+
+
+@pytest.mark.parametrize("module, before, after, reported", [
+    pytest.param(
+        "controller.links", _HEARD, "message = await transport.recv_text(connection)\n", _NOT_GIVEN,
+        id="a_hello_that_was_not_opened",
+    ),
+    pytest.param(
+        "controller.links", _NONE_HEARD, "    admission, link = accept_hello(", _NOT_GIVEN,
+        id="a_refusal_not_heeded",
+    ),
+    pytest.param(
+        "controller.links", "    admission, link = accept_hello(",
+        "    message = await transport.recv_text(connection)\n    admission, link = accept_hello(", _NOT_GIVEN,
+        id="another_message_in_its_place",
+    ),
+    pytest.param(
+        "controller.links", "            message = await transport.recv_text(connection)\n",
+        "            message = await transport.recv_text(connection)\n"
+        "            accept_hello(controller, ledger, message, connection)\n",
+        _NOT_GIVEN, id="a_second_admission_of_a_later_frame",
+    ),
+    pytest.param(
+        "controller.opening", "        if proceeded is None:\n", "        if proceeded == 0:\n",
+        "controller.opening.hear gives a message before the stages are passed", id="stages_not_heeded",
+    ),
+])
+def test_a_planted_hole_in_the_opening_is_reported(
+    package: Package, module: str, before: str, after: str, reported: str
+) -> None:
+    source = package.sources[module]
+    assert source.count(before) == 1
+    assert reported in admission_problems(package.changed(module, source.replace(before, after)))
+
+
+# ---- fastapi, uvicorn and cryptography stay where Decision 1 puts them ---------------------------------
+
+
+def import_problems(package: Package) -> list[str]:
+    """Each import under `dist` of a module Decision 1 puts elsewhere, by the rule the unit layer states."""
+    found = []
+    for module, source in package.sources.items():
+        full = f"{PACKAGE}.{module}".removesuffix(".__init__")
+        for _, target, top in _imports(ast.parse(source), full, SOURCE / f"{module}.py"):
+            allowed = THIRD_PARTY_ALLOWED.get(top)
+            if allowed and not any(full == one or full.startswith(f"{one}.") for one in allowed):
+                found.append(f"{module} imports {target}, which Decision 1 puts elsewhere")
+    return found
+
+
+def test_fastapi_uvicorn_and_cryptography_stay_where_decision_1_puts_them(package: Package) -> None:
+    assert {"fastapi", "uvicorn", "cryptography"} <= set(THIRD_PARTY_ALLOWED)
+    assert import_problems(package) == []
+
+
+@pytest.mark.parametrize("module, line, target", [
+    ("worker.link", "import fastapi", "fastapi"),
+    ("protocol.frames", "def sneak():\n    import uvicorn", "uvicorn"),
+    ("client.cli", "from cryptography.hazmat import primitives", "cryptography.hazmat"),
+    ("launcher.server", "import importlib\nimportlib.import_module('cryptography')", "cryptography"),
+])
+def test_a_planted_import_out_of_its_place_is_reported(
+    package: Package, module: str, line: str, target: str
+) -> None:
+    reported = f"{module} imports {target}, which Decision 1 puts elsewhere"
+    assert import_problems(appended(package, module, line)) == [reported]
