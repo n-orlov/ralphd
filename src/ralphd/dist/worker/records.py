@@ -42,7 +42,8 @@ read, has no facts any more: whatever is found at its path later is made durable
 
 Of each evidence entry, memory holds its kind, whether it is acknowledged and a digest of its kind and
 body, with the highest id seen: what finds a logged refusal, the unacked entries and the next id, so
-that no new entry, ack or refusal reads the log. An entry that is used is read from its file. After a
+that no new entry, ack or refusal reads the log. An entry that is used is read from its file. An unacked
+one whose body cannot be read is unreadable, to every use (`_read_evidence`). After a
 failed write or sync of an entry, or one found not there, its path is read again and made durable the
 same way before the next id is taken, any entry is written or anything of the log is sent; while it
 cannot be read, none of these is done (`_evidence_unsynced`). One that was durable and became unreadable
@@ -1138,14 +1139,18 @@ class WorkerRecords:
 
     # ---- the evidence log -----------------------------------------------------------------------
 
-    def _read_evidence(self, identity: int) -> dict[str, Any] | None:
+    def _read_evidence(self, identity: int, *, acknowledging: bool = False) -> dict[str, Any] | None:
         """The entry at `identity`'s path as it reads. One that cannot be read has no facts any more,
-        is owed, and its id is taken."""
+        is owed, and its id is taken. An unacked entry reads well only when its body does, as a `hello`
+        carries it: every use judges an entry the same. The body of an acked one is never sent again, so
+        it is not judged, nor is that of the entry whose ack is being written (`acknowledging`)."""
         path = self._evidence_path(identity)
         try:
             record = read_record(path, EVIDENCE_FIELDS, self.fs)
             if record is not None and record["id"] != identity:
                 raise UnreadableRecord(path, "misnamed")
+            if record is not None and not record["acked"] and not acknowledging:
+                self._as_sent(record)
         except UnreadableRecord:
             self._forget_evidence(identity)
             self._evidence_void.add(path)
@@ -1204,7 +1209,11 @@ class WorkerRecords:
             self._note_evidence(identity, None)
 
     def _list_evidence(self) -> list[int]:
-        return sorted(int(match[1]) for match in self._listing(EVIDENCE_DIR, _NUMBERED))
+        """The id of every entry. From a listing that fails on, the log is not used until one succeeds."""
+        loaded, self._evidence_loaded = self._evidence_loaded, False
+        identities = sorted(int(match[1]) for match in self._listing(EVIDENCE_DIR, _NUMBERED))
+        self._evidence_loaded = loaded
+        return identities
 
     def _load_evidence(self, *, start: bool = False) -> None:
         """Read the facts of every entry that has none, and make those entries durable: at the `start`,
@@ -1242,13 +1251,14 @@ class WorkerRecords:
         unreadable does not stop the log; one that a power loss may take back does."""
         self._resolve_evidence(lambda path: path not in self._evidence_unsynced)
 
-    def _used_evidence(self, identity: int) -> dict[str, Any] | None:
+    def _used_evidence(self, identity: int, *, acknowledging: bool = False) -> dict[str, Any] | None:
         """The entry that is used, read from its file and noted; ``None`` when it is not there."""
-        record = self._read_evidence(identity)
+        record = self._read_evidence(identity, acknowledging=acknowledging)
         self._note_evidence(identity, record)
         return record
 
     def _as_sent(self, record: Mapping[str, Any]) -> dict[str, Any]:
+        """The entry as a manifest carries it; `UnreadableRecord` when its body cannot be."""
         try:
             body = _body_of(record["kind"], record["body"])
         except codec.CodecError as exc:
@@ -1359,7 +1369,7 @@ class WorkerRecords:
     def _ack_evidence(self, identity: int, generation: int | None) -> None:
         self._see_generation(generation)
         self._resolve_before_write()
-        record = self._used_evidence(identity)
+        record = self._used_evidence(identity, acknowledging=True)
         if record is None:
             raise RecordConflict(f"no evidence {identity} is logged")
         if record["acked"]:

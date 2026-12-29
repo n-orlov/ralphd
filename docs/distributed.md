@@ -1508,13 +1508,16 @@ Memory also holds, of each evidence entry, its kind, whether it is acknowledged 
 body, with the highest id seen, read from disk when the process starts and changed only once a write is
 durable. A new entry, an `evidence_ack` and a refusal read no other entry, so their cost does not grow with
 the acknowledged ones: a refusal that was logged before is found by its digest and is not logged again,
-acknowledged or not, and only the unacked entries that are to be sent are read. After a failed write or
-sync of an entry, and for one found not there or in a directory not yet made durable, the file is read
-again and made durable, as for a record above, before the next id is taken, any entry is written or
-anything of the log is sent; while it cannot be read, none of these is done. An entry that was durable and
-became unreadable keeps its id and does not stop a new entry from being logged, but nothing of the log is
-sent until it has been read again and made durable. It is found by the next use of it, and at the latest
-by the next `hello`, which reads every entry.
+acknowledged or not, and only the unacked entries that are to be sent are read. An entry that is not
+acknowledged can be read only when its body can, whichever use reads it; the body of an acknowledged one is
+never sent again and is not judged. After a failed write or sync of an entry, and for one found not there or
+in a directory not yet made durable, the file is read again and made durable, as for a record above, before
+the next id is taken, any entry is written or anything of the log is sent; while it cannot be read, none of
+these is done. An entry that was durable and became unreadable keeps its id and does not stop a new entry
+from being logged, but nothing of the log is sent until it has been read again and made durable, or its
+`evidence_ack` was recorded. It is found by the next use of it, and at the latest by the next `hello`, which
+reads every entry. After an evidence directory could not be listed, or held anything else, nothing is logged
+or sent until it has been listed again.
 
 One serializer (`ralphd.dist.worker.serializer`) carries every write. A scan holds it from its first
 query until its hello is sent: only the scan's own observations are appended meanwhile, and every other

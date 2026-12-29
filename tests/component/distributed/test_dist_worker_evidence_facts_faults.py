@@ -387,3 +387,117 @@ async def test_an_entry_found_unreadable_stops_every_use_until_it_reads_well(sta
     assert await records.log_evidence(KIND, body(2)) == 2, "its id is taken"
     path.write_bytes(good)
     assert [one["id"] for one in records.evidence()] == ([2] if acked else [1, 2])
+
+
+# ---- an entry whose record reads and whose body does not ----------------------------------------------
+
+DAMAGE = {
+    "invalid_json": '{"run":',
+    "not_canonical": '{ "run":"run-2"}',
+    "no_refusal": '{"command":"c-1"}',  # canonical, and no body of its kind
+}
+
+
+def damaged(records: WorkerRecords, identity: int, text: str) -> bytes:
+    """Replace the body of the entry at `identity` alone by `text`; what its file held is returned."""
+    path = Path(records._evidence_path(identity))
+    good = path.read_bytes()
+    record = codec.decode_canonical(good)
+    path.write_bytes(codec.canonical_dumps({**record, "body": text}))
+    return good
+
+
+async def refusal(records: WorkerRecords) -> int:
+    binding = {"run": "run-2", "epoch": 1, "assignment": "a-2", "kind": "note", "arguments": "{}", "principal": None}
+    refused = {"command": "c-1", "logged": binding, "received": {**binding, "arguments": '{"n":1}'}}
+    return await records.log_evidence(manifest.BINDING_REFUSAL_KIND, refused)
+
+
+async def rejected(records: WorkerRecords) -> None:
+    async with records.scan() as scan:
+        assert scan.header().evidence == []
+        with pytest.raises(ScanFailed):
+            scan.snapshot()
+
+
+@pytest.mark.parametrize("damage", DAMAGE)
+async def test_an_owed_entry_whose_body_cannot_be_read_stops_every_write_and_sending(state, tmp_path, damage) -> None:
+    """What a scan rejects is no successful reading, so it discharges nothing."""
+    records, disk = await bound(state)
+    await records.log_evidence(KIND, body(1))
+    await records.settle_evidence()
+    disk.failing = of_evidence("fsync_dir")
+    with pytest.raises(OSError):
+        await refusal(records)
+    disk.failing = lambda step, path: False
+
+    good = damaged(records, 2, DAMAGE[damage])
+    disk.ops.clear()
+    for _ in range(2):
+        with pytest.raises(UnreadableRecord):
+            await records.log_evidence(KIND, body(3))
+        with pytest.raises(UnreadableRecord):
+            await records.ack_evidence(1)
+        with pytest.raises(UnreadableRecord):
+            await records.ack_evidence(2)
+        assert await sent(records, tmp_path) == []
+        await rejected(records)
+    assert written(disk) == [] and records.evidence_owed()
+
+    Path(records._evidence_path(2)).write_bytes(good)
+    disk.ops.clear()
+    assert await records.log_evidence(KIND, body(3)) == 3
+    before_next_write(records, disk.ops, 2, there=True)
+    assert {one["id"] for one in await sent(records, tmp_path)} == {1, 2, 3}
+
+
+@pytest.mark.parametrize("damage", DAMAGE)
+async def test_after_a_scan_met_an_entry_with_a_damaged_body_nothing_is_sent(state, tmp_path, damage) -> None:
+    """The entry was durable, and is of a kind that the ingestor does not send itself."""
+    records, disk = await bound(state)
+    await refusal(records)
+    assert await records.log_evidence(KIND, body(2)) == 2
+    await records.settle_evidence()
+    good = damaged(records, 1, DAMAGE[damage])
+    await rejected(records)
+    for n in (3, 4):
+        assert await sent(records, tmp_path) == []
+        assert await records.log_evidence(KIND, body(n)) == n, "it does not stop the log"
+    Path(records._evidence_path(1)).write_bytes(good)
+    disk.ops.clear()
+    assert {one["id"] for one in await sent(records, tmp_path, disk)} == {1, 2, 3, 4}
+    steps = [(op.op, op.path) for op in disk.ops]
+    assert steps.index(("fsync", records._evidence_path(1))) < steps.index(("sent", "2"))
+
+
+@pytest.mark.parametrize("found", [False, True], ids=["not_met_before", "met_by_a_scan"])
+async def test_the_ack_of_a_durable_entry_with_a_damaged_body_is_recorded(state, tmp_path, found) -> None:
+    """Its body is not needed any more, and no `hello` judges that of an acknowledged entry."""
+    records, _ = await bound(state)
+    await refusal(records)
+    await records.log_evidence(KIND, body(2))
+    await records.settle_evidence()
+    damaged(records, 1, DAMAGE["invalid_json"])
+    if found:
+        await rejected(records)
+    await records.ack_evidence(1)
+    for one in (records, WorkerRecords(state)):
+        assert {entry["id"] for entry in await sent(one, tmp_path)} == {2}
+        async with one.scan() as scan:
+            assert [entry["id"] for entry in scan.snapshot().evidence] == [2]
+
+
+async def test_after_a_scan_could_not_list_the_log_it_is_not_used_until_it_is_listed(state, tmp_path) -> None:
+    records, _ = await bound(state)
+    await records.log_evidence(KIND, body(1))
+    await records.settle_evidence()
+    other = state / "evidence" / "no-entry"
+    other.write_bytes(b"")
+    await rejected(records)
+    for _ in range(2):
+        assert await sent(records, tmp_path) == []
+        with pytest.raises(ScanFailed):
+            await records.log_evidence(KIND, body(2))
+    other.unlink()
+    assert {one["id"] for one in await sent(records, tmp_path)} == {1}
+    assert await records.log_evidence(KIND, body(2)) == 2
