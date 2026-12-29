@@ -33,10 +33,9 @@ carries that entry, and a refusal it recorded is not logged again.
 the tuple as recorded, and beside it the launcher's state, outcome, evidence and mark as read for that
 frame. A record written while there was no link has its frame sent after the next `welcome`. While an event
 buffer, assignment record or evidence entry that was found unreadable has not been read well again, no
-`finished` frame is sent, of any run; one already numbered is sent again as every unacknowledged frame
-is. A
-launcher that cannot be read is asked again each retransmit interval, and a record whose write has
-not succeeded is not reported.
+`finished` frame is sent, of any run: none is numbered, and one already numbered is not sent again, at an
+interval or for a `nack`, until then. A launcher that cannot be read is asked again each retransmit
+interval, and a record whose write has not succeeded is not reported.
 
 `Session.live` sends the `live` frame of a record written ``live``, ahead of its assignment's events:
 at once on a welcomed link, and otherwise after the welcome, for the record was written after the
@@ -46,7 +45,8 @@ From the welcome on it sends a `heartbeat` each heartbeat interval, which the co
 answer to: the link's deadline (``ralphd.dist.worker.link``) is what listens.
 
 The worker numbers what it sends from 1 and keeps each numbered frame until the controller's link ack,
-sending it again, byte for byte the same, each retransmit interval. `publish` sends the buffered
+sending it again, byte for byte the same, each retransmit interval, but for a `finished` frame that is held
+back as above. `publish` sends the buffered
 events, one to a frame, at most `EVENT_WINDOW` of them unacknowledged at a time. An event stays
 buffered until an event ack covers it, which alone moves the watermark. One whose frame was applied
 and is not yet covered is asked after with a position query each interval [``event_ack_recovery``];
@@ -67,7 +67,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import sys
-from collections.abc import Awaitable, Callable, Coroutine, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -101,6 +101,7 @@ class _Unacked:
     text: str
     event: tuple[str, int, int] | None  # run, epoch and seq of an `events` frame
     command: str | None = None  # the command id of a `result` frame
+    outcome: bool = False  # a `finished` frame
 
 
 class Session:
@@ -124,7 +125,8 @@ class Session:
     ) -> None:
         """One link's, `send` writing to it; `node` and `identity` are this installation's. Without
         `read_event` no event is sent, and without `read_launcher` no `finished` frame. `handled` is
-        told after each frame but a heartbeat, and once what held a report back reads well again. Without `heartbeat_interval` no heartbeat is sent.
+        told after each frame but a heartbeat, and once what held a report back reads well again. Without
+        `heartbeat_interval` no heartbeat is sent.
         `attempt` is the number of the dial whose `hello` went over this link, which every frame of it
         names; without it the first `welcome` is taken for the link's. Without `commands` a `command` or
         `lookup` is acknowledged and not handled."""
@@ -181,8 +183,8 @@ class Session:
                 await self._link_acked(frame)
             elif frame.type == "event_ack":
                 await self._event_acked(frame)
-            elif frame.type == "nack" and frame["missing"] in self._unacked:
-                await self.send(self._unacked[frame["missing"]].text)
+            elif frame.type == "nack":
+                await self._send_again([frame["missing"]])
         except (
             codec.CodecError, frames.FrameRefusal, LinkOrderBroken, RecordConflict, ScanFailed, UnreadableRecord
         ) as exc:
@@ -331,7 +333,7 @@ class Session:
         message = frames.encode_frame(frame_type, link=link, attempt=attempt, number=self._number, **fields)
         text = message.decode("utf-8")
         number = self._number
-        self._unacked[number] = _Unacked(text, carries, answers)
+        self._unacked[number] = _Unacked(text, carries, answers, outcome=frame_type == "finished")
         self._arm()
         await self.send(text)
         if answers is not None:
@@ -387,14 +389,24 @@ class Session:
     async def _repeat(self) -> None:
         # a link that ended carries nothing: the next one starts from its welcome
         with contextlib.suppress(*transport.LINK_ERRORS, transport.TransportRefusal):
-            for number in sorted(self._unacked):
-                if number in self._unacked:
-                    await self.send(self._unacked[number].text)
+            await self._send_again(sorted(self._unacked))
             if seam.enabled("event_ack_recovery"):
                 for run, epoch in sorted(self._uncovered):
                     await self._send("position_query", run=run, epoch=epoch)
             if self._unread:
                 await self.publish()
+
+    async def _send_again(self, numbers: Iterable[int]) -> None:
+        """Send those of `numbers` that are still unacknowledged, byte for byte as before. An outcome
+        that is held back stays numbered and unacknowledged, and waits for a later interval."""
+        held = False
+        for number in numbers:
+            if (one := self._unacked.get(number)) is None:
+                continue
+            # asked before each until one is held, for each send was awaited: no await from here to the send
+            if one.outcome and (held := held or self._held_back()):
+                continue
+            await self.send(one.text)
 
     # ---- the controller's frames ------------------------------------------------------------------
 

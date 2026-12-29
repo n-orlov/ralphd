@@ -640,8 +640,8 @@
     "tests/component/distributed/test_dist_worker_scan.py": 8.22,
     "tests/component/distributed/test_dist_worker_start.py": 5.4,
     "tests/component/distributed/test_dist_worker_tls.py": 35.42,
-    "tests/component/distributed/test_dist_worker_unreadable.py": 0.8,
-    "tests/component/distributed/test_dist_worker_unreadable_faults.py": 1.6,
+    "tests/component/distributed/test_dist_worker_unreadable.py": 1.2,
+    "tests/component/distributed/test_dist_worker_unreadable_faults.py": 1.7,
     "tests/component/distributed/test_dist_writer.py": 7.41,
     "tests/component/distributed/test_distfake_causes.py": 77.97,
     "tests/component/distributed/test_distfake_engine.py": 9.74,
@@ -8532,7 +8532,7 @@
     {
      "id": "component-102",
      "class": "light",
-     "recorded_seconds": 237.9,
+     "recorded_seconds": 238.4,
      "modules": [
       "tests/component/cli/test_callbacks_reader.py",
       "tests/component/cli/test_callbacks_table.py",

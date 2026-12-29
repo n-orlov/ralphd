@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import errno
 import json
 import os
@@ -29,6 +30,7 @@ from ralphd.testing.distfake.launcher_answers import ScriptedLauncher, drive, re
 
 pytestmark = pytest.mark.component
 
+RETRANSMIT = 5
 KIND = manifest.HISTORY_KIND  # which the ingestor sends, as a hello does
 EXITED = {"assignment": "a-1", "epoch": 1, "outcome": "succeeded", "evidence": "child", "final": 0}
 
@@ -68,9 +70,10 @@ async def welcomed(world: World) -> Session:
             sent.append(json.loads(message))
             world.fs.sent(sent[-1]["type"])
 
+        clock = world.of["clock"] = FakeClock()
         session = Session(
-            store=world.records, launches=Launches(store=world.records, request=None, clock=FakeClock(), delay=float),
-            send=send, node="node-a", identity="inst-a", clock=FakeClock(), retransmit_interval=5,
+            store=world.records, launches=Launches(store=world.records, request=None, clock=clock, delay=float),
+            send=send, node="node-a", identity="inst-a", clock=clock, retransmit_interval=RETRANSMIT,
             read_launcher=launcher().query,
         )
         welcome = frames.encode_frame(
@@ -214,7 +217,7 @@ async def test_every_fault_of_an_owed_records_recovery(tmp_path, case) -> None:
 # ---- an owed evidence entry ----------------------------------------------------------------------
 
 
-async def owed_entry(root: Path) -> World:
+async def owed_entry(root: Path, *, reported: bool = False) -> World:
     """An entry whose directory sync failed, beside a finished record that is durable and a logged
     command."""
     records, fs = await worker(root)
@@ -223,6 +226,9 @@ async def owed_entry(root: Path) -> World:
     await records.answer_command("c-9", binding(), {"answer": "refused", "result": {}, "source": "log"})
     await records.accept(manifests.assignment_frame(1))
     await records.finish("a-1", EXITED)
+    if reported:
+        await world.of["session"].publish()
+        assert finished_sent(world)
     fs.failing = lambda step, path: step == "fsync_dir" and path == os.path.dirname(world.path)
     with pytest.raises(OSError):
         await records.log_evidence(KIND, body(1))
@@ -297,6 +303,25 @@ ENTRY_USES = {
 }
 
 
+async def owed_entry_beside_a_sent_report(root: Path) -> World:
+    """The finished run's report was numbered and sent before the entry's sync failed; it is not
+    acknowledged."""
+    return await owed_entry(root, reported=True)
+
+
+async def repeat_a_report(world: World) -> None:
+    """The entry is met, and then a retransmission interval passes."""
+    try:
+        world.records.evidence()
+    finally:
+        world.of["clock"].advance(RETRANSMIT)
+        await asyncio.gather(*list(world.of["session"]._again))
+
+
+def finished_again(world: World) -> bool:
+    return sum(one["type"] == "finished" for one in world.of["frames"]) > 1
+
+
 def body_damaged(data: bytes) -> bytes:
     return codec.canonical_dumps({**codec.decode(data), "body": "{"})
 
@@ -306,3 +331,9 @@ async def test_every_fault_of_an_owed_entrys_recovery(tmp_path, case) -> None:
     ran = await probe(owed_entry, ENTRY_USES[case], tmp_path, {"record": torn, "body": body_damaged})
     assert any(one.startswith(f"{errno.errorcode[errno.ENOENT]} at read_open") for one in ran), ran
     assert any("at open_read evidence" in one for one in ran), ran
+
+
+async def test_every_fault_of_an_owed_entrys_recovery_holds_a_repeated_report(tmp_path) -> None:
+    use = Use(repeat_a_report, finished_again, needs=READ)
+    ran = await probe(owed_entry_beside_a_sent_report, use, tmp_path, {"record": torn, "body": body_damaged})
+    assert any(one.startswith("ENOENT at read_open evidence") for one in ran), ran

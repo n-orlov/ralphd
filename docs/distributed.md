@@ -1536,11 +1536,13 @@ is checked or trims it, and when its source is ingested. An assignment record is
 rests on it, and by each publish and each look of the ingestor. An unacknowledged evidence entry is read
 when the log's entries are sent; an acknowledged one by a refusal of the same observation. A `hello`
 reads them all, so each is found by the next one at the latest. From the moment one is found until it has
-been read well again no outcome is reported: no `finished` frame is sent, of that run or any other, and a
-`hello` fails its scan. A `finished` frame that was already numbered is sent again like every frame not
-yet link-acked. What was found is read again before each report, at the latest after a retransmission
-interval, and a read that finds nothing at its path ends the hold too. A torn last line of a buffer and
-an unreadable command entry that can be named hold nothing back.
+been read well again no outcome is reported: no `finished` frame is handed to the link, of that run or any
+other, and a `hello` fails its scan. One that was already numbered and is not yet link-acked is not sent
+again either, at an interval or for a `nack`: it keeps its number and goes out again with the same bytes
+once all reads well. If it was lost on its way, the controller applies the frames behind it only then. What
+was found is read again before each report and each repeat of one, at the latest after a retransmission
+interval, and a read that finds nothing at its path ends the hold too. A torn last line of a buffer and an
+unreadable command entry that can be named hold nothing back.
 
 ### The launcher
 
@@ -2126,9 +2128,10 @@ held run or under the stop, does not end the link and advances the order like an
 
 **Retransmission.** A sender keeps each numbered frame until its `link_ack` and sends it again, byte for
 byte the same, on the same link each retransmit interval: the worker's is `retransmit_interval`, the
-controller's its `heartbeat_interval`. A `nack` has the missing frame sent at once. Before the controller
-repeats a frame it checks it again (`ralphd.dist.controller.delivery`): one that would now not be sent, its
-assignment's run held or settled, its epoch superseded, an abort bound or the catalogue stopped, is not
+controller's its `heartbeat_interval`. A `nack` has the missing frame sent at once. The worker holds a
+`finished` frame back from both while a file it found unreadable has not read well again ("The worker's
+records"). Before the controller repeats a frame it checks it again (`ralphd.dist.controller.delivery`): one
+that would now not be sent, its assignment's run held or settled, its epoch superseded, an abort bound or the catalogue stopped, is not
 repeated and the controller ends the link (`end_link_on_dead_frame`). The next `hello` shows whether it
 landed, and the frames behind it are sent again on the new link as far as they still may be.
 

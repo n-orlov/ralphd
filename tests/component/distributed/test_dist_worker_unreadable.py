@@ -124,6 +124,34 @@ def bad_line_before_the_last(data: bytes) -> bytes:
     return b"no record\n" + data.partition(b"\n")[2]
 
 
+async def damaged_buffer(worker: Worker) -> tuple[Path, bytes]:
+    """Each of these damages a file, has its next use find it, and gives what it held."""
+    path = await buffered(worker)
+    held = path.read_bytes()
+    path.write_bytes(bad_line_before_the_last(held))
+    with pytest.raises(UnreadableRecord):
+        worker.records.buffer(worker.run, 1)
+    return path, held
+
+
+async def damaged_record(worker: Worker) -> tuple[Path, bytes]:
+    path = Path(worker.records._assignment_path(worker.affected))
+    held = path.read_bytes()
+    path.write_bytes(held[:-5])
+    with pytest.raises(UnreadableRecord):
+        worker.records.durable_assignment(worker.affected)
+    return path, held
+
+
+async def damaged_entry(worker: Worker) -> tuple[Path, bytes]:
+    path = Path(worker.records._evidence_path(await worker.records.log_evidence(manifest.OBSERVATION_KIND, {})))
+    held = path.read_bytes()
+    path.write_bytes(held[:-5])
+    with pytest.raises(UnreadableRecord):
+        worker.records.evidence()
+    return path, held
+
+
 async def held_until_it_reads(worker: Worker, path: Path, held: bytes) -> None:
     """No report leaves while the file at `path` is damaged, by a publish or at an interval; with
     `held` back in it, both runs are reported."""
@@ -140,22 +168,14 @@ async def held_until_it_reads(worker: Worker, path: Path, held: bytes) -> None:
 
 
 async def test_a_buffer_found_unreadable_holds_every_report_back(worker) -> None:
-    path = await buffered(worker)
     await worker.finish()
-    held = path.read_bytes()
-    path.write_bytes(bad_line_before_the_last(held))
-    with pytest.raises(UnreadableRecord):  # its next use
-        worker.records.buffer(worker.run, 1)
+    path, held = await damaged_buffer(worker)
     await held_until_it_reads(worker, path, held)
 
 
 async def test_an_assignment_record_found_unreadable_holds_every_report_back(worker) -> None:
     await worker.finish()
-    path = Path(worker.records._assignment_path(worker.affected))
-    held = path.read_bytes()
-    path.write_bytes(held[:-5])
-    with pytest.raises(UnreadableRecord):  # its next use
-        worker.records.durable_assignment(worker.affected)
+    path, held = await damaged_record(worker)
     await held_until_it_reads(worker, path, held)
 
 
@@ -214,6 +234,62 @@ async def test_an_entry_found_while_the_launcher_is_asked_holds_that_report(work
     path.write_bytes(held)
     await worker.interval()
     assert worker.reported() == {worker.unaffected, worker.affected}
+
+
+def nack(number: int) -> str:
+    return frames.encode_frame("nack", link=1, attempt=1, missing=number).decode()
+
+
+@pytest.mark.parametrize("damage", [damaged_buffer, damaged_record, damaged_entry])
+async def test_a_numbered_report_is_not_sent_again_while_a_file_is_unreadable(worker, damage) -> None:
+    """Neither at an interval nor for a `nack`, while any other frame is; it keeps its number and its
+    bytes, and goes out again once the file reads well."""
+    await worker.session.report({"id": 7, "kind": manifest.OBSERVATION_KIND, "body": {"run": "run-9"}})
+    await worker.finish()
+    await worker.session.publish()
+    evidence, *reports = worker.sent
+    assert [one["type"] for one in reports] == ["finished", "finished"]
+    path, held = await damage(worker)
+    worker.sent.clear()
+    for one in reports:
+        await worker.session.handle(nack(one["number"]))
+    assert worker.sent == []
+    await worker.interval()
+    await worker.interval()
+    await worker.session.handle(nack(evidence["number"]))
+    assert worker.sent == [evidence] * 3
+    path.write_bytes(held)
+    worker.sent.clear()
+    await worker.interval()
+    assert worker.sent[:3] == [evidence, *reports], worker.sent
+    assert worker.reported() == {worker.unaffected, worker.affected}
+    worker.sent.clear()
+    await worker.session.handle(nack(reports[0]["number"]))
+    assert worker.sent == reports[:1]
+
+
+async def test_a_file_found_between_two_repeated_reports_holds_the_second(worker) -> None:
+    """Each repeat is judged when it is sent: the link was waited for since the one before."""
+    path, held = await waiting_report(worker)
+    await worker.interval()
+    assert worker.reported() == {worker.unaffected, worker.affected}
+    first, second = worker.sent
+    worker.sent.clear()
+    send = worker.session.send
+
+    async def finds(message: str) -> None:
+        await send(message)
+        path.write_bytes(held[:-5])
+        with pytest.raises(UnreadableRecord):
+            worker.records.evidence()
+
+    worker.session.send = finds
+    await worker.interval()
+    assert worker.sent == [first]
+    worker.session.send = send
+    path.write_bytes(held)
+    await worker.interval()
+    assert worker.sent == [first, first, second]
 
 
 async def test_a_torn_last_line_of_a_buffer_is_dropped_and_holds_no_report_back(worker) -> None:
