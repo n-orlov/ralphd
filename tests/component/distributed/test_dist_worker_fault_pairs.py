@@ -15,7 +15,7 @@ from ralphd.testing.distfake import needs
 needs.require_websockets()
 
 from ralphd.dist.protocol import codec, manifest
-from ralphd.dist.protocol.durable import UnreadableRecord
+from ralphd.dist.protocol.durable import Appeared, UnreadableRecord
 from ralphd.dist.worker.records import ScanFailed, WorkerRecords
 from ralphd.dist.worker.session import Unacceptable
 from ralphd.testing.distfake import manifests
@@ -492,6 +492,14 @@ async def sends_first(world: World) -> None:
     await append(world)
 
 
+async def tries_again(world: World) -> None:
+    """An append that recovers from what missed the directory or the file, and goes on in one attempt."""
+    try:
+        await append(world)
+    except Appeared:
+        await append(world)
+
+
 async def rewrites(world: World) -> None:
     """A buffer that is cut short before the append that then fails."""
     path = world.records._buffer_path(RUN, 1)
@@ -506,6 +514,7 @@ WRONG = {
     "keeps_what_it_held": (forgets, "not read well since it failed"),
     "trusts_its_memory": (trusts_its_memory, "since it failed"),
     "says_it_first": (sends_first, "which is not durable"),
+    "tries_again": (tries_again, "by the attempt that failed on it"),
     "changes_the_file": (rewrites, "a file is not as it was"),
 }
 

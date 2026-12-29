@@ -18,6 +18,8 @@ One judge decides every pair, whatever the uses are:
 
 * after an attempt that a failure ended, each file holds what it held before, or a torn tail beside
   it, or what the use writes, whole;
+* an attempt writes nothing more to a file once an operation on it, or a look at its directory, failed in
+  that same attempt, also where it recovered the file since;
 * nothing is appended to a buffer, nothing of it is written anew, and no use says a thing (`World.say`:
   it was advertised, sent or acknowledged) that rests on a file, unless since the last failure on that
   file it was read well, and then it and its directory were synced;
@@ -45,6 +47,8 @@ APPENDED = ".jsonl"  # the files that are appended to
 # the operations that also fail as if the thing were not there
 AS_ABSENT = ("lstat", "list_dir", "open_read", "open_append", "read_open", "read_range")
 READS = ("read_open", "read_range")
+LOOKS = ("lstat", "list_dir")
+WRITES = ("create", "create_temp", "write", "rename")
 
 
 class Fault(NamedTuple):
@@ -95,10 +99,12 @@ class PairFilesystem(Filesystem):
         # a file on which something failed -> how far it was recovered since: 0 not, 1 read, 2 synced
         # itself; back from 2 by its directory's sync
         self.owed: dict[str, int] = {}
+        self.ended: set[str] = set()  # what failed in this attempt, a directory only by a look
 
     def attempt(self, fault: Fault | None = None) -> None:
         """An attempt starts, in which `fault` comes."""
         self.noted, self.fault, self.fired = [], fault, False
+        self.ended.clear()
 
     def _try(self, step: str, path: str) -> None:
         path = self._target.get(path, path)
@@ -114,6 +120,8 @@ class PairFilesystem(Filesystem):
         if self.failing(step, path):  # as the making of a world has it
             self._failed(step, path)
             raise OSError(errno.EIO, f"no {step}", path)
+        if step in WRITES and (path in self.ended or os.path.dirname(path) in self.ended):
+            self.wrong.append(f"{step} of {os.path.relpath(path, self.root)} by the attempt that failed on it")
         if step in ("write", "create_temp") and path.endswith(APPENDED):
             self.rest(f"{step} of", [path])
         self._worked(step, path)
@@ -124,9 +132,11 @@ class PairFilesystem(Filesystem):
         directory that fails is also one on the file in it that the attempt worked on last, and a look
         that fails one on every buffer in it, for an append rests on that look. A record that is whole
         and durable loses nothing by a look."""
+        if step in LOOKS or self._files.get(path) is not None:
+            self.ended.add(path)
         inside = self._in(path)
         last = next((one for _, one, _ in reversed(self.noted[:-1]) if os.path.dirname(one) == path), None)
-        looked = step in ("lstat", "list_dir")
+        looked = step in LOOKS
         for name in inside:
             if (name.endswith(APPENDED) if looked else name == last) or self.durable(name) != self.data(name):
                 self.owed[name] = 0

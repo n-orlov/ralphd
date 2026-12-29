@@ -104,7 +104,7 @@ async def test_one_look_that_finds_nothing_is_no_absence_of_a_directory_that_is_
 
     fs.fail_once("lstat", str(path.parent), 1, errno.ENOENT)
     start = len(fs.tried)
-    if use == "append":  # which that look ends
+    if use != "look_up":  # that look ends what writes
         with pytest.raises((OSError, UnreadableRecord)):
             await attempt()
         assert fs.failed is not None and path.read_bytes() == held
@@ -112,7 +112,7 @@ async def test_one_look_that_finds_nothing_is_no_absence_of_a_directory_that_is_
         assert str(path) not in records._held and records.found_unreadable(again=False)
         another_run_goes_on(records)
         start = len(fs.tried)
-    await attempt()  # the others recover the buffer after it, before they use anything of it
+    await attempt()  # a use that only reads recovers the buffer after it, before it uses anything of it
     assert fs.failed is not None
     read_and_made_durable(fs.tried[max(start, fs.failed) :], str(path))
     assert not records.found_unreadable(again=False)

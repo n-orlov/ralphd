@@ -49,9 +49,11 @@ counts: where it cannot read the record, or finds it otherwise than the caller d
 the earlier reading and nothing is written over it. With the directory not there nothing can be
 synced, so it stays owed. That a directory or a file is not there is said only by two operations in a row
 that find nothing: a look that fails ends the use, as a read that fails does (`is_there`). Where only the
-first finds nothing it has failed too, or a process beside this one made the thing: a write is refused,
-and a use that only reads owes it from then on, and makes it durable before it goes on (`_is_there`). Of a command's files, a watermark and a source nothing is held but that an operation on the
-file failed: the next reading of it makes it durable first (`_filed`). A record that was held
+first finds nothing it has failed too, or a process beside this one made the thing: a step that writes
+ends there with nothing written, whichever of its looks and reads that was (`_writes`), and a use that
+only reads owes it from then on, and makes it durable before it goes on (`_is_there`). Of a command's
+files, a watermark and a source nothing is held but that an operation on the file failed: the next
+reading of it makes it durable first (`_filed`). A record that was held
 and is found not there, or cannot be read, has no facts any more: whatever is found at its path later
 is made durable before it is used.
 
@@ -72,6 +74,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import functools
 import hashlib
 import os
 import re
@@ -312,6 +315,24 @@ def _sameness(kind: str, text: str) -> str:
     return _digest(f"{kind}\0{text}")
 
 
+def _writes(step: Callable[..., T]) -> Callable[..., T]:
+    """Marks a step of `WorkerRecords` that writes a record or a buffer: a look or a read in it that misses
+    what is there (`Appeared`) ends it, and the next attempt recovers what is owed; and it writes nothing
+    over a record that it failed to read, also where it passed over that failure and then read the record
+    well (`_put`). A step that only reads recovers what it missed itself, and goes on."""
+
+    @functools.wraps(step)
+    def writing(self: WorkerRecords, *args: Any, **kwargs: Any) -> T:
+        before = self._writing
+        self._writing = set() if before is None else before
+        try:
+            return step(self, *args, **kwargs)
+        finally:
+            self._writing = before
+
+    return writing
+
+
 def _is_a_failure() -> None:
     """For `read_present`: a read found nothing, and a look then the file, of which this process is the
     only writer. That read failed (`Appeared`, being handled), and is not made up for by another."""
@@ -362,6 +383,8 @@ class WorkerRecords:
         # the commands', watermarks' and sources' files of which a read, a write or a sync failed: each is
         # read well, and it and its directory synced, before the next use of it (`_filed`)
         self._files_owed: set[str] = set()
+        # in a step that writes (`_writes`), the paths of the records that it failed to read
+        self._writing: set[str] | None = None
         self._loaded = False  # whether every record's facts were read
         # the record and evidence entry paths found unreadable and not read well since; the buffer paths
         # found so, or whose recovery a failed step left owed, and not recovered since
@@ -524,12 +547,14 @@ class WorkerRecords:
                 status = status_of(path, self.fs)
                 if status is None or not stat.S_ISREG(status.st_mode):
                     continue
-                if read_present(path, self.fs) is not None:
+                if read_present(path, self.fs, self._unless_writing(lambda: None)) is not None:
                     files.append(path)
             except OSError as exc:
                 unread[path] = UnreadableRecord(path, "io_error", str(exc))
             except UnreadableRecord as exc:
                 unread[path] = exc
+        for path, why in unread.items():
+            self._not_read(path, why)
         return files, unread
 
     def _check(self, name: str, *used: str, every: bool = False) -> None:
@@ -547,8 +572,8 @@ class WorkerRecords:
         """Whether the directory `name` is there. Where the look fails, the entries of it that are to be
         read again could not be: they are found unreadable. So is each buffer, for the events directory:
         what is held of one says that it is durably there. Where one look finds nothing and the next one
-        the directory, it is there and is owed from now on, with all it holds. Before a write into it, and
-        where something in it was read already, that is a look that failed too (`strict`)."""
+        the directory, it is there and is owed from now on, with all it holds. In a step that writes, and
+        where something in it was read already (`strict`), that is a look that failed too."""
         try:
             return is_there(self._path(name), self.fs)
         except UnreadableRecord as exc:
@@ -558,7 +583,7 @@ class WorkerRecords:
                 self._buffers_unreadable()
             if isinstance(exc, Appeared):
                 self._gone(name)
-                if not strict:
+                if not strict and self._writing is None:
                     return True
             raise
 
@@ -610,7 +635,7 @@ class WorkerRecords:
         `used` are `_discharge`'s: what the write rests on. A write of a command, a watermark or a source
         names at least the file it is to."""
         directory = self._path(name)
-        if not self._is_there(name, strict=True):
+        if not self._is_there(name):
             self._gone(name)
             self.fs.make_dir(directory)
             if not self.fs.list_dir(directory):
@@ -620,7 +645,7 @@ class WorkerRecords:
                     self._read_again(name, path, was)  # what was read there went with the directory
                 return
         if name in self._unconfirmed:
-            self._discharge(name, read, used=used)
+            self._discharge(name, read, used=used, looked=True)
 
     def _written(self, name: str) -> None:
         """A write into the directory `name` was just made durable: its file, then the directory. One
@@ -647,7 +672,7 @@ class WorkerRecords:
             nonlocal owed
             owed = True
 
-        record = read_record(path, fields, self.fs, missed)
+        record = read_record(path, fields, self.fs, self._unless_writing(missed))
         if owed:
             if record is None and os.path.basename(os.path.dirname(path)) in self._unconfirmed:
                 return None
@@ -657,6 +682,17 @@ class WorkerRecords:
         self._files_owed.discard(path)
         return record
 
+    def _unless_writing(self, missed: Callable[[], None]) -> Callable[[], None]:
+        """What a reader is given as `missed`: in a step that writes, a read that missed what is there
+        failed, and ends it."""
+        return missed if self._writing is None else _is_a_failure
+
+    def _not_read(self, path: str, exc: UnreadableRecord) -> None:
+        """A step fails to read the record at `path`. One that was read and is damaged is no such failure:
+        it stays as it is, and every reading of it says so."""
+        if self._writing is not None and exc.reason == "io_error":
+            self._writing.add(path)
+
     def _confirm_filed(self, path: str) -> None:
         """`_confirm` of a file that `_filed` just read, before it is said to be recorded."""
         self._files_owed.add(path)
@@ -665,6 +701,8 @@ class WorkerRecords:
 
     def _put(self, path: str, record: Mapping[str, Any]) -> None:
         """Write `record` durably into its directory, which `_directory` was called for."""
+        if self._writing is not None and path in self._writing:
+            raise OSError(errno.EIO, "this step failed to read what it is about to write over", path)
         write_record(path, record, self.fs)
         self._written(os.path.basename(os.path.dirname(path)))
 
@@ -691,7 +729,9 @@ class WorkerRecords:
             except FileNotFoundError:
                 if not self._is_there(name):
                     return []
-            self._gone(name)
+                self._gone(name)
+                if self._writing is not None:
+                    raise
             self._check_listed(name)
             return self.fs.list_dir(directory)
         except (OSError, UnreadableRecord) as exc:
@@ -754,9 +794,10 @@ class WorkerRecords:
 
     def binding(self) -> dict[str, Any]:
         """`catalogue` (``None`` while unbound) and `generation`, the highest seen."""
-        found = read_record(self._path(BINDING_FILE), BINDING_FIELDS, self.fs)
+        found = read_record(self._path(BINDING_FILE), BINDING_FIELDS, self.fs, self._unless_writing(lambda: None))
         return {"catalogue": None, "generation": None} if found is None else found
 
+    @_writes
     def _see_generation(self, generation: int | None, catalogue: str | None = None) -> None:
         held = self.binding()
         if catalogue is not None and held["catalogue"] not in (None, catalogue):
@@ -780,9 +821,10 @@ class WorkerRecords:
 
     def attempt(self) -> int:
         """The attempt number of the last dial, 0 before the first."""
-        found = read_record(self._path(ATTEMPT_FILE), ATTEMPT_FIELDS, self.fs)
+        found = read_record(self._path(ATTEMPT_FILE), ATTEMPT_FIELDS, self.fs, self._unless_writing(lambda: None))
         return 0 if found is None else found["attempt"]
 
+    @_writes
     def _next_attempt(self) -> int:
         attempt = self.attempt() + 1
         write_record(self._path(ATTEMPT_FILE), {"attempt": attempt}, self.fs)
@@ -867,9 +909,12 @@ class WorkerRecords:
         """The record at `path` as it reads. One that cannot be read has no facts any more."""
         try:
             # one that a read missed is void, so that `_discharge` makes it durable before it is used
-            record = read_record(path, None, self.fs, lambda: self._void.setdefault(path, None))
+            record = read_record(
+                path, None, self.fs, self._unless_writing(lambda: self._void.setdefault(path, None))
+            )
             record = None if record is None else self._judged(path, record)
-        except UnreadableRecord:
+        except UnreadableRecord as exc:
+            self._not_read(path, exc)
             self._lose(path)
             self._void.setdefault(path, None)
             self._found_unreadable.add(path)
@@ -998,6 +1043,7 @@ class WorkerRecords:
             records.append(record)
         return records
 
+    @_writes
     def _accept(self, frame: Mapping[str, Any]) -> dict[str, Any]:
         assigned = codec.decode_object({name: frame[name] for name in ASSIGNED_FIELDS}, ASSIGNED_FIELDS)
         if superseded(assigned, self.later(assigned["run"], assigned["epoch"])):
@@ -1076,6 +1122,7 @@ class WorkerRecords:
         self._write_assignment(path, record, held)
         return record
 
+    @_writes
     def _mark_live(self, assignment: str) -> dict[str, Any]:
         again = self.live_owed(assignment)
         self._marking.add(assignment)  # until the write or the syncs that make the move durable
@@ -1119,6 +1166,7 @@ class WorkerRecords:
                     self._void[path] = record["run"]
             raise ScanFailed(f"{self._path(ASSIGNMENTS_DIR)} cannot be made durable: {exc}") from None
 
+    @_writes
     def _complete(
         self, assignment: str, state: str, completion: Mapping[str, Any], reason: str | None
     ) -> dict[str, Any]:
@@ -1203,6 +1251,7 @@ class WorkerRecords:
         assert entry is not None
         return LoggedCommand(key["run"], key["assignment"], entry)
 
+    @_writes
     def _log(
         self,
         command: str,
@@ -1256,6 +1305,7 @@ class WorkerRecords:
         (a negative answer). Durable before the answer is sent."""
         return await self.serializer.write(lambda: self._log(command, binding, "done", reply, generation))
 
+    @_writes
     def _unfinish(self, command: str) -> dict[str, Any]:
         held = self._log_at(command)
         if held is None:
@@ -1276,7 +1326,8 @@ class WorkerRecords:
                 continue
             record = None
             with contextlib.suppress(UnreadableRecord):
-                record = read_record(self._path(COMMANDS_DIR, entry), COMMAND_FIELDS, self.fs)
+                path = self._path(COMMANDS_DIR, entry)
+                record = read_record(path, COMMAND_FIELDS, self.fs, functools.partial(self._files_owed.add, path))
             if record is not None and _digest(record["command"]) == match[1]:
                 yield record
 
@@ -1320,7 +1371,8 @@ class WorkerRecords:
                 raise UnreadableRecord(path, "misnamed")
             if record is not None and not record["acked"] and not acknowledging:
                 self._as_sent(record)
-        except UnreadableRecord:
+        except UnreadableRecord as exc:
+            self._not_read(path, exc)
             self._forget_evidence(identity)
             self._evidence_void.add(path)
             self._highest = max(self._highest, identity)
@@ -1511,6 +1563,7 @@ class WorkerRecords:
         self._evidence_durable(path)  # what was owed of the entry is done with it
         self._note_evidence(record["id"], record)
 
+    @_writes
     def _log_evidence(self, kind: str, body: Any) -> int:
         identity = self._next_evidence_id()
         text = codec.canonical_dumps(body).decode("utf-8")
@@ -1539,6 +1592,7 @@ class WorkerRecords:
         """Make every logged entry durable."""
         await self.serializer.write(self._settle_evidence)
 
+    @_writes
     def _ack_evidence(self, identity: int, generation: int | None) -> None:
         self._see_generation(generation)
         self._resolve_before_write()
@@ -1648,22 +1702,19 @@ class WorkerRecords:
             self._lines.pop(path, None)
         return records, data[:clean], data
 
-    def _recover_buffer(
-        self, path: str, *, writing: bool = False
-    ) -> tuple[_Buffer, list[dict[str, Any]], bytes | None]:
+    def _recover_buffer(self, path: str) -> tuple[_Buffer, list[dict[str, Any]], bytes | None]:
         """The one recovery of a buffer: look for the events directory, read the buffer at `path` whole
         and judge it, make it and the directory durable, and hold the facts of that very reading; what
         `_read_buffer` gives of records and clean bytes is returned beside them. Only this and a write
         that is durable itself hold facts of a buffer. Facts that are held when it starts, as of a
         buffer that a torn line ends, go first: where any step of it fails, the buffer is owed. With the
-        directory not there nothing can be synced, so none are held. Before an append, `writing`, also a
-        look or a read that finds nothing where something is ends it."""
+        directory not there nothing can be synced, so none are held."""
         with self._owing(path):
             self._held.pop(path, None)
-            there = self._is_there(EVENTS_DIR, strict=writing)  # every look at it comes before the read
+            there = self._is_there(EVENTS_DIR)  # every look at it comes before the read
             if not there:
                 self._gone(EVENTS_DIR)
-            records, clean, data = self._read_buffer(path, _is_a_failure if writing else lambda: None)
+            records, clean, data = self._read_buffer(path, self._unless_writing(lambda: None))
             held = _Buffer(
                 records[0]["seq"] if records else 0, records[-1] if records else None, len(data or b""), data != clean
             )
@@ -1764,6 +1815,7 @@ class WorkerRecords:
                 # lines that are passed over are read in growing pieces, a long one until it ends
                 ask = min(ask * 2, KEPT_LINES) if lines else ask * 2
 
+    @_writes
     def _buffer_event(self, event: Mapping[str, Any]) -> None:
         record = codec.decode_object(dict(event), BUFFER_FIELDS)
         path = self._buffer_path(record["run"], record["epoch"])
@@ -1772,7 +1824,7 @@ class WorkerRecords:
             held = self._held.get(path)
             cold = held is None or held.torn  # the file may not be durably there, or a torn record ends it
             if cold:
-                held, _, clean = self._recover_buffer(path, writing=True)
+                held, _, clean = self._recover_buffer(path)
                 if held.torn:
                     self._held.pop(path, None)
                     replace(path, clean, self.fs)
@@ -1810,6 +1862,7 @@ class WorkerRecords:
         """Append one event's record (`BUFFER_FIELDS`), durably before the event is sent."""
         await self.serializer.write(lambda: self._buffer_event(event))
 
+    @_writes
     def _move_watermark(self, run: str, epoch: int, position: int, generation: int | None) -> None:
         self._see_generation(generation)
         path = self._watermark_path(run, epoch)
@@ -1822,6 +1875,7 @@ class WorkerRecords:
             self._confirm_filed(path)
         self._trim(run, epoch, max(position, held))
 
+    @_writes
     def _trim(self, run: str, epoch: int, watermark: int) -> None:
         path = self._buffer_path(run, epoch)
         held = self._facts(path)
@@ -1863,6 +1917,7 @@ class WorkerRecords:
         record = self._source_at(self._source_path(run, epoch))
         return None if record is None else (record["device"], record["inode"])
 
+    @_writes
     def _record_source(self, run: str, epoch: int, device: str, inode: str) -> None:
         path = self._source_path(run, epoch)
         record = codec.decode_object(

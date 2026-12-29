@@ -1522,8 +1522,10 @@ before anything in it is used again or it counts as holding nothing; of the even
 and synced by itself before it is used. After a failed read, write or sync of a watermark, an event source, or
 a command's log or key, that file is read again, and it and its directory are synced, before the next use
 of it, a `hello` included. Not there is only what two looks in a row find not there. Where only the first one
-says so, a write is refused as after any look that failed, and any other use first makes durable the
-directory and all it holds, or the one file that a read missed. Where the look at a
+says so, an append, a trim or the write of a record ends as after any look or read that failed, whichever
+of its looks and reads that was: it writes nothing, and the next one first recovers what is owed. No such
+step writes over a file that it failed to read, also where it read it well after that. Any other use first
+makes durable the directory and all it holds, or the one file that a read missed. Where the look at a
 directory, a watermark, the binding or a buffer fails, the use fails like one whose read failed, nothing is
 written or sent on it and what is owed stays owed.
 
