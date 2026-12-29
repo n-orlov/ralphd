@@ -1494,13 +1494,15 @@ long file may hold events below the watermark: up to about half of it, more whil
 them gets a new `events` frame; a frame that already has its number is sent again as it was until its link
 ack. The task works in steps of at most 128 KiB, and between two of them other writes and a scan take
 their turn. It first judges, as a read does, each line it is going to remove, also one that was read
-before the trim was due: a damaged one stops the trim, which changes nothing, and the buffer is found
-unreadable, as it is where the file is not as long as what was appended to it. It then copies the rest
-into a new file, what is appended meanwhile included, syncs it piece by piece, and puts it in the buffer's
-place with one rename and a sync of the directory, so a reader sees the old file or the new one. Once that
-is done it looks at the watermark again and goes on where another trim is due: by the same rule, or up to
-the watermark where what is left is at most 64 KiB. A trim that a failed step stops is started again by
-the next committed position, after the buffer is recovered where the step was one on the buffer.
+before the trim was due. It then copies the rest into a new file, what is appended meanwhile included, and
+judges each of these lines too, and that a torn line after them is one still. A damaged line, the last one
+included, stops the trim, which changes nothing, and the buffer is found unreadable, as it is where the
+file is not as long as what was appended to it: so the last event that can be read is never trimmed away.
+The new file is synced piece by piece and put in the buffer's place with one rename and a sync of the
+directory, so a reader sees the old file or the new one. Once that is done it looks at the watermark again
+and goes on where another trim is due: by the same rule, or up to the watermark where what is left is at
+most 64 KiB. A trim that a failed step stops is started again by the next committed position, after the
+buffer is recovered where the step was one on the buffer.
 
 Of each buffer memory holds the seq of its first line, its last record, its length and whether a torn line
 ends it, so the last buffered event, where reading of the source resumes, is what a completion counts and
@@ -1568,21 +1570,21 @@ record, evidence entry, watermark or event source, a command that cannot be name
 cannot be read, and a directory that cannot be listed or holds anything else, fail the scan.
 
 An event buffer, assignment record or evidence entry that becomes unreadable while the worker runs is
-found by the next read of it, also where the look at its directory fails before the file is read. A line of a buffer is read when its event is sent, the lines below a committed position when it trims
-them, and the whole file when a committed position trims a file of at most 64 KiB and at the first use of
-which memory holds nothing. An assignment record is read by every use that
-rests on it, and by each publish and each look of the ingestor. An unacknowledged evidence entry is read
-when the log's entries are sent; an acknowledged one by a refusal of the same observation. A `hello`
-reads them all, so each is found by the next one at the latest. From the moment one is found until it has
-been read well again no outcome is reported: no `finished` frame is handed to the link, of that run or any
-other, and a `hello` fails its scan. One that was already numbered and is not yet link-acked is not sent
-again either, at an interval or for a `nack`: it keeps its number and goes out again with the same bytes
-once all reads well. If it was lost on its way, the controller applies the frames behind it only then. An
-event buffer in which a look, a read, a write or a sync failed holds outcomes back in the same way until
-it has been recovered. What was found is read again, and such a buffer recovered, before each report and
-each repeat of one, at the latest after a retransmission interval, and a read that finds nothing at its
-path ends the hold too. A torn last line of a buffer and an
-unreadable command entry that can be named hold nothing back.
+found by the next read of it, also where the look at its directory fails before the file is read. A line
+of a buffer is read when its event is sent. The whole file is read when it is trimmed, which one of more
+than 64 KiB is only once its trim is due, and at the first use of which memory holds nothing. An
+assignment record is read by every use that rests on it, and by each publish and each look of the
+ingestor. An unacknowledged evidence entry is read when the log's entries are sent; an acknowledged one by
+a refusal of the same observation. A `hello` reads them all, so each is found by the next one at the
+latest. From the moment one is found until it has been read well again no outcome is reported: no
+`finished` frame is handed to the link, of that run or any other, and a `hello` fails its scan. One that
+was already numbered and is not yet link-acked is not sent again either, at an interval or for a `nack`:
+it keeps its number and goes out again with the same bytes once all reads well. If it was lost on its way,
+the controller applies the frames behind it only then. An event buffer in which a look, a read, a write or
+a sync failed holds outcomes back in the same way until it has been recovered. What was found is read
+again, and such a buffer recovered, before each report and each repeat of one, at the latest after a
+retransmission interval, and a read that finds nothing at its path ends the hold too. A torn last line of
+a buffer and an unreadable command entry that can be named hold nothing back.
 
 ### The launcher
 

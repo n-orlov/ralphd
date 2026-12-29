@@ -276,12 +276,14 @@ class _Trim:
     run: str
     epoch: int
     of: _Buffer | None = None  # the facts it goes by: with others, it starts over
-    carry: bytes = b""  # the start of a line that it has not read whole yet, past the front it reads
+    carry: bytes = b""  # the start of a line that it has not read whole yet, past the lines it has judged
     until: int | None = None  # the seq of the first line that stays, once it is due
     judged: _Front = field(default_factory=_Front)  # what it has judged of the lines before that
     temp: str = ""  # the new file, while it is not in place
     fd: int | None = None  # that file, while it is written
     at: int = 0  # how far it is copied, counting the bytes trimmed off before
+    kept: _Front = field(default_factory=_Front)  # what it has judged of the lines that stay, as it copies them
+    last: Mapping[str, Any] | None = None  # the last of those
 
 
 @dataclass
@@ -1986,47 +1988,79 @@ class WorkerRecords:
                     raise UnreadableRecord(path, "io_error", "it ends below the watermark")
                 budget, ask = budget - len(data), ask * 2
                 *lines, job.carry = (job.carry + data).split(b"\n")
-                for line in lines[: until - first - front.lines]:
-                    try:
-                        record = self._judged_line(path, line)
-                    except codec.CodecError as exc:
-                        raise UnreadableRecord(path, exc.reason, exc.detail) from None
-                    if record["seq"] != first + front.lines:
-                        raise UnreadableRecord(path, "out_of_order", f"seq {record['seq']}")
-                    front.size += len(line) + 1
-                    front.lines += 1
+                self._pass_lines(path, first, front, lines[: until - first - front.lines])
         if first + front.lines >= until:
             job.carry = b""
 
+    def _pass_lines(self, path: str, first: int, front: _Front, lines: list[bytes]) -> dict[str, Any] | None:
+        """Judge `lines`, the next ones after `front`, whose first line is of the seq `first`, and move it
+        over them; the record of the last."""
+        record = None
+        for line in lines:
+            try:
+                record = self._judged_line(path, line)
+            except codec.CodecError as exc:
+                raise UnreadableRecord(path, exc.reason, exc.detail) from None
+            if record["seq"] != first + front.lines:
+                raise UnreadableRecord(path, "out_of_order", f"seq {record['seq']}")
+            front.size += len(line) + 1
+            front.lines += 1
+        return record
+
     def _copy_above(self, path: str, held: _Buffer, job: _Trim) -> None:
         """Copy the next piece of what stays of the buffer into the new file, and sync it. What is
-        appended meanwhile stays too. With the last piece the new file takes the buffer's place."""
-        cut, end = held.gone + job.judged.size, held.gone + held.size - held.torn
+        appended meanwhile stays too. Each line that stays is judged like one that goes: a file is not
+        cut down to lines that cannot be read. A torn line after them is read too, and left out. After the
+        last piece the new file takes the buffer's place."""
+        cut, end = held.gone + job.judged.size, held.gone + held.size
+        whole = end - held.torn
         if job.fd is None:
             job.fd, job.temp = self.fs.create_temp(os.path.dirname(path), os.path.basename(path))
             job.at = cut
-        stop = min(job.at + TRIM_STEP, end)
+        start, stop = job.at, min(job.at + TRIM_STEP, whole if job.at < whole else end)
         with ranges_of(path, self.fs) as read:
-            data = b"" if read is None else read(job.at - held.gone, stop - held.gone)
+            data = b"" if read is None else read(start - held.gone, stop - held.gone)
             more = b"" if read is None or stop < end else read(held.size, held.size + 1)
-        if len(data) != stop - job.at or more:  # what would be lost of it may be its last event
+        if len(data) != stop - start or more:  # what would be lost of it may be its last event
             raise UnreadableRecord(path, "io_error", "it is not as long as what was appended")
-        self.fs.write(job.fd, data)
-        self.fs.fsync(job.fd)
+        if start < whole:
+            *lines, job.carry = (job.carry + data).split(b"\n")
+            job.last = self._pass_lines(path, held.first + job.judged.lines, job.kept, lines)
+            if stop == whole and (job.carry or job.last is None or job.last["seq"] != held.last["seq"]):
+                raise UnreadableRecord(path, "io_error", "it does not end with the last event")
+            self.fs.write(job.fd, data)
+            self.fs.fsync(job.fd)
+        else:  # the torn line, which does not stay
+            job.carry += data
         job.at = stop
         if stop < end:
             return
+        if held.torn:
+            self._judge_torn(path, job.carry)
         fd, job.fd = job.fd, None
         self.fs.close(fd)
         self._held.pop(path, None)  # back only once the new file is durably there
         self.fs.rename(job.temp, path)
         job.temp = ""
         self.fs.fsync_dir(os.path.dirname(path))
-        held.first += job.judged.lines
-        held.size, held.torn, held.gone = end - cut, 0, cut
-        held.below, job.judged, job.until = _Front(), _Front(), None
+        held.first, held.last = held.first + job.judged.lines, job.last
+        held.size, held.torn, held.gone = whole - cut, 0, cut
+        held.below, job.judged, job.kept, job.until = _Front(), _Front(), _Front(), None
         self._held[path] = held
         self._lines.pop(path, None)
+
+    def _judge_torn(self, path: str, rest: bytes) -> None:
+        """That `rest`, after the last event of the buffer at `path`, is a torn last line, as a read judges
+        it: one that can be read by now is an event, and more than one is no torn line."""
+        line, ended, beyond = rest.partition(b"\n")
+        if not ended:
+            return
+        if not beyond:
+            try:
+                self._judged_line(path, line)
+            except codec.CodecError:
+                return
+        raise UnreadableRecord(path, "io_error", "it does not end in a torn line any more")
 
     def _drop_trim(self, path: str) -> None:
         if (job := self._trims.pop(path, None)) is not None:
@@ -2035,7 +2069,7 @@ class WorkerRecords:
     def _discard(self, job: _Trim) -> None:
         """Let go of what `job` has read, and made and not put in place."""
         fd, temp, job.fd, job.temp, job.carry = job.fd, job.temp, None, "", b""
-        job.until, job.judged = None, _Front()
+        job.until, job.judged, job.kept = None, _Front(), _Front()
         if fd is not None:
             with contextlib.suppress(OSError):
                 self.fs.close(fd)

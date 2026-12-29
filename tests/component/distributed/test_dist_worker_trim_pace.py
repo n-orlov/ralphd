@@ -256,7 +256,7 @@ async def test_a_line_that_an_earlier_ack_passed_is_judged_again_by_the_trim_tha
     assert path.read_bytes() == encoded(events[502:])
 
 
-async def test_a_line_damaged_while_a_trim_copies_it_stops_the_next_one(tmp_path) -> None:
+async def test_a_line_damaged_before_a_running_trim_copies_it_stops_that_trim(tmp_path) -> None:
     events = usual(4000)
     records, path = await buffer_of(tmp_path, events)
     await records.move_watermark(RUN, 1, FIRST + 2100)
@@ -264,8 +264,65 @@ async def test_a_line_damaged_while_a_trim_copies_it_stops_the_next_one(tmp_path
     damaged = damage(path, FIRST + 3500)
     await records.move_watermark(RUN, 1, FIRST + 3999)
     await settled(records)
-    assert path.read_bytes() == damaged[len(encoded(events[:2100])) :]
+    assert path.read_bytes() == damaged and [one.name for one in path.parent.iterdir()] == [path.name]
     assert records.found_unreadable()
+
+
+COPIED = 128 * 1024  # what a trim copies in one step
+
+
+@pytest.mark.parametrize(
+    "wanted",
+    [
+        line(FIRST).replace(b"{", b"[", 1),  # no record
+        line(FIRST + 5000),  # not next in order
+        encoded([event(FIRST, run="run-2")]),  # of another run
+    ],
+    ids=["torn", "out_of_order", "other_run"],
+)
+@pytest.mark.parametrize("where", ["first", "across_two_steps", "in_a_later_step", "last_but_one"])
+async def test_a_damaged_line_that_would_stay_stops_the_trim(tmp_path, where: str, wanted: bytes) -> None:
+    events = usual(4000)
+    size = len(line(FIRST))
+    assert len(wanted) == size and COPIED % size
+    seq = {
+        "first": 2100,
+        "across_two_steps": 2100 + COPIED // size,
+        "in_a_later_step": 2100 + COPIED // size + 20,
+        "last_but_one": 3998,
+    }[where]
+    records, path = await buffer_of(tmp_path, events)
+    damaged = damage(path, FIRST + seq, wanted.replace(b'"seq":10000', b'"seq":%d' % (FIRST + seq)))
+    await records.move_watermark(RUN, 1, FIRST + 2100)
+    await settled(records)
+    assert path.read_bytes() == damaged and [one.name for one in path.parent.iterdir()] == [path.name]
+    assert records.found_unreadable()
+
+    path.write_bytes(encoded(events))
+    assert not records.found_unreadable()
+    await records.move_watermark(RUN, 1, FIRST + 2101)
+    await settled(records)
+    assert path.read_bytes() == encoded(events[2101:])
+
+
+@pytest.mark.parametrize("count", [1000, 4000])
+@pytest.mark.parametrize("found, wanted", [(b"{", b"["), (b"}\n", b"}}")], ids=["no_record", "no_newline"])
+async def test_the_last_ack_keeps_the_last_event_that_can_be_read(tmp_path, count: int, found, wanted) -> None:
+    """The last line is damaged after it was buffered, and nothing has read it since."""
+    events = usual(count)
+    last = FIRST + count - 1
+    records, path = await buffer_of(tmp_path, events)
+    damaged = damage(path, last, line(last).replace(found, wanted))
+    assert len(damaged) == len(encoded(events))
+    await records.move_watermark(RUN, 1, last)
+    await settled(records)
+    assert path.read_bytes() == damaged and [one.name for one in path.parent.iterdir()] == [path.name]
+    assert records.found_unreadable(again=False)
+
+    assert records.last_buffered(RUN, 1) == events[-2]  # as after any torn last line
+    await records.move_watermark(RUN, 1, last)
+    await settled(records)
+    assert path.read_bytes() == encoded(events[-2:-1])
 
 
 @pytest.mark.parametrize("seq", [FIRST + 300, FIRST + 900])  # one that goes and one that stays
@@ -297,6 +354,24 @@ async def test_the_last_ack_leaves_no_torn_line_after_a_long_last_event(tmp_path
     assert path.read_bytes() == encoded(events[-1:])
     await records.buffer_event(event(FIRST + before + 1))
     assert path.read_bytes() == encoded([events[-1], event(FIRST + before + 1)])
+
+
+@pytest.mark.parametrize("torn, readable", [(line(FIRST + 1000), True), (b'{"chain"\n{"chain"\n', False)])
+async def test_a_torn_line_that_is_none_any_more_stops_the_trim(tmp_path, torn: bytes, readable: bool) -> None:
+    """The trim takes off what is torn, never an event that can be read again, nor what a read refuses."""
+    events = usual(1000)
+    _, path = await buffer_of(tmp_path, events)
+    path.write_bytes(encoded(events) + torn.replace(b"{", b"[").replace(b"\n", b" "))
+    records = WorkerRecords(tmp_path / "state")
+    assert records.last_buffered(RUN, 1) == events[-1]
+    path.write_bytes(encoded(events) + torn)
+    await records.move_watermark(RUN, 1, FIRST + 600)
+    await settled(records)
+    assert path.read_bytes() == encoded(events) + torn
+    assert [one.name for one in path.parent.iterdir()] == [path.name]
+    assert records.found_unreadable() is not readable
+    if readable:
+        assert records.last_buffered(RUN, 1) == event(FIRST + 1000)
 
 
 async def test_a_buffer_that_a_trim_made_short_is_trimmed_to_the_watermark_without_a_further_ack(tmp_path) -> None:
