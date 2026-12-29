@@ -1493,8 +1493,8 @@ read found the buffer unreadable, the file is read whole and it and its director
 anything is appended, advertised or sent on top of it. A step of this that fails ends that use, and the
 next one starts over. Each buffer is recovered by itself, also after the events directory was once not
 there, so one that cannot be read ends the uses of that buffer, and any scan, and costs another run
-nothing. Events are sent by
-reading the file forward, once over a link, each line judged when it is read. Judged lines are kept only for a file of at most 64 KiB.
+nothing. Events are sent by reading the file forward, once over a link, each line judged when it is read.
+Judged lines are kept only for a file of at most 64 KiB.
 
 Memory holds a few facts per assignment record (its assignment, run, epoch and whether it is
 `pending`), read from disk when the process starts and changed only once a write is durable. They say
@@ -1513,7 +1513,8 @@ outcome is reported and nothing is written over the record. The worker deletes n
 there, or that cannot be read, has no facts any more: it is looked for at each use of its run, and what is
 found in its place is read and made durable, file and directory, before anything rests on it. A directory
 that is found not there, at the start or later, has every file in it read and synced, and then itself,
-before anything in it is used again or it counts as holding nothing.
+before anything in it is used again or it counts as holding nothing; of the event buffers, each is read
+and synced by itself before it is used.
 
 Memory also holds, of each evidence entry, its kind, whether it is acknowledged and a digest of its kind and
 body, with the highest id seen, read from disk when the process starts and changed only once a write is
