@@ -39,6 +39,13 @@ counts: where it cannot read the record, or finds it otherwise than the caller d
 the earlier reading and nothing is written over it. With the directory not there nothing can be
 synced, so it stays owed. A record that was held and is found not there, or cannot be
 read, has no facts any more: whatever is found at its path later is made durable before it is used.
+
+Of each evidence entry, memory holds its kind, whether it is acknowledged and a digest of its kind and
+body, with the highest id seen: what finds a logged refusal, the unacked entries and the next id, so
+that no new entry, ack or refusal reads the log. An entry that is used is read from its file. After a
+failed write or sync of an entry, or one found not there or unreadable, its path is read again and made
+durable the same way before the next id is taken or anything of the log is sent. A `hello` reads every
+entry.
 """
 
 from __future__ import annotations
@@ -180,6 +187,14 @@ class _Assigned(NamedTuple):
     epoch: int
 
 
+class _Entry(NamedTuple):
+    """What memory holds of one evidence entry."""
+
+    acked: bool
+    kind: str
+    same: str  # the digest of its kind and body (`_sameness`)
+
+
 @dataclass(frozen=True)
 class LoggedCommand:
     """One command-log entry as a manifest carries it, with the run and assignment it belongs to."""
@@ -221,6 +236,26 @@ def _digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _body_of(kind: str, text: str) -> Any:
+    """An evidence entry's body as it is carried; `codec.CodecError` when it cannot be."""
+    body = codec.decode_canonical(text.encode("utf-8"))
+    if kind == manifest.BINDING_REFUSAL_KIND:  # a1's names no principal
+        body = command_records.read_refusal(body)
+    return body
+
+
+def _sameness(kind: str, text: str) -> str:
+    """What two evidence entries of the same observation share."""
+    with contextlib.suppress(codec.CodecError):
+        text = codec.canonical_dumps(_body_of(kind, text)).decode("utf-8")
+    return _digest(f"{kind}\0{text}")
+
+
+def _identity(path: str) -> int:
+    """The id of the evidence entry filed at `path`."""
+    return int(os.path.basename(path).partition(".")[0])
+
+
 def _unreadable_entry(command: str) -> dict[str, Any]:
     return {"command": command, "state": "unreadable", "binding": None, "reply": None}
 
@@ -238,7 +273,13 @@ class WorkerRecords:
         self._lines: dict[str, dict[bytes, dict[str, Any]]] = {}
         self._marking: set[str] = set()  # assignments whose `mark_live` has not succeeded yet
         self._completed: set[str] = set()  # those whose completion tuple this process made durable
-        self._evidence_synced = False  # whether this process made every logged entry durable
+        self._evidence_synced = False  # whether this process made the logged entries durable
+        self._evidence: dict[int, _Entry] = {}  # id -> its facts
+        self._same: dict[str, set[int]] = {}  # `_sameness` -> the ids of its entries
+        self._unacked: dict[str, set[int]] = {}  # kind -> the ids of its unacked entries
+        self._highest = 0  # the highest id of an entry seen or durably written
+        self._evidence_void: set[str] = set()  # the entry paths to read again and make durable
+        self._evidence_loaded = False  # whether every entry's facts were read
         self._assigned: dict[str, _Assigned] = {}  # assignment record path -> its facts
         self._of_run: dict[str, set[str]] = {}  # run -> the paths of its records
         self._pending: set[str] = set()  # the paths of the records last found ``pending``
@@ -251,6 +292,8 @@ class WorkerRecords:
         self._loaded = False  # whether every record's facts were read
         with contextlib.suppress(ScanFailed):  # listed again at the first use
             self._load(start=True)
+        with contextlib.suppress(ScanFailed):  # as above
+            self._load_evidence(start=True)
         self._settle()  # after the reading, so that what was read is durable
 
     def _settle(self) -> None:
@@ -281,22 +324,23 @@ class WorkerRecords:
         """Make durable what is owed in the directory `name`, and only then remove what was owed: a
         durable write apart (`_write_assignment`, `_written`), nothing else removes it.
 
-        `read` holds what the caller read at each assignment record path, ``None`` for nothing. Each
+        `read` holds what the caller read at each assignment record or evidence entry path, ``None`` for
+        nothing. Each
         is read again here: one that cannot be read, or reads otherwise, raises with nothing removed
         (`_read_again`). Each record's file is synced, then the state directory and the directory. A
         directory that is itself owed has all it holds read and synced with it. `moved` are those of the
         records whose move, to ``live`` or to its tuple, these syncs make durable. `logged` says that the
-        entries of the evidence log are owed. A path with nothing there stays owed: what is found at it
+        evidence log as a whole is owed. A path with nothing there stays owed: what is found at it
         later may not be durable. With the directory not there nothing is synced, so nothing is removed.
         What each path was last read to hold is returned."""
-        found = {path: self._read_again(path, was) for path, was in (read or {}).items()}
+        found = {path: self._read_again(name, path, was) for path, was in (read or {}).items()}
         directory = self._path(name)
         files = [path for path, record in found.items() if record is not None]
         if not os.path.isdir(directory):
             self._gone(name)
             if not files:
                 for path in found:
-                    self._lose(path)
+                    self._note_at(name, path, None)
                 return found
         unconfirmed, entries, unread = name in self._unconfirmed, [], False
         if unconfirmed:
@@ -304,6 +348,10 @@ class WorkerRecords:
             if name == ASSIGNMENTS_DIR:
                 listed = (os.path.join(directory, entry) for entry in entries if _HASHED.match(entry))
                 found.update(self._read_facts(path for path in listed if path not in found))
+                files = [path for path, record in found.items() if record is not None]
+            elif name == EVIDENCE_DIR:
+                listed = (os.path.join(directory, entry) for entry in entries if _NUMBERED.match(entry))
+                found.update(self._read_evidence_facts(path for path in listed if path not in found))
                 files = [path for path, record in found.items() if record is not None]
             else:
                 files, unread = self._read_files(os.path.join(directory, entry) for entry in entries)
@@ -316,10 +364,15 @@ class WorkerRecords:
             self._new.discard(name)
         if unconfirmed and name == ASSIGNMENTS_DIR:
             self._lose_unlisted(entries)
+        elif unconfirmed and name == EVIDENCE_DIR:
+            self._lose_unlisted_evidence(entries)
         for path, record in found.items():
             if record is not None:
-                self._void.pop(path, None)
-            self._note(path, record)
+                if name == EVIDENCE_DIR:
+                    self._evidence_void.discard(path)
+                else:
+                    self._void.pop(path, None)
+            self._note_at(name, path, record)
         if logged and not unread:
             self._evidence_synced = True
         for record in moved:
@@ -329,14 +382,25 @@ class WorkerRecords:
                 self._completed.add(record["assignment"])
         return found
 
-    def _read_again(self, path: str, was: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    def _note_at(self, name: str, path: str, record: Mapping[str, Any] | None) -> None:
+        """Keep the facts of what was found at `path` in the directory `name`."""
+        if name == EVIDENCE_DIR:
+            self._note_evidence(_identity(path), record)
+        else:
+            self._note(path, record)
+
+    def _read_again(self, name: str, path: str, was: Mapping[str, Any] | None) -> dict[str, Any] | None:
         """The record at `path`, which must read as `was`, in as much as `was` holds. No earlier
         reading of one that cannot be read (`UnreadableRecord`), or reads otherwise (`OSError`), may be
         acted on: it has no facts any more."""
-        record = self._read_assignment(path)
-        if (record is None) != (was is None) or any(record[name] != value for name, value in (was or {}).items()):
-            self._lose(path)
-            self._void[path] = None
+        evidence = name == EVIDENCE_DIR
+        record = self._read_evidence(_identity(path)) if evidence else self._read_assignment(path)
+        if (record is None) != (was is None) or any(record[field] != value for field, value in (was or {}).items()):
+            self._note_at(name, path, None)
+            if evidence:
+                self._evidence_void.add(path)
+            else:
+                self._void[path] = None
             raise OSError(errno.ESTALE, "the record reads otherwise than it just did", path)
         return record
 
@@ -419,7 +483,7 @@ class WorkerRecords:
                 self.fs.fsync_dir(self.state_dir)
                 self._new.add(name)
                 for path, was in (read or {}).items():
-                    self._read_again(path, was)  # what was read there went with the directory
+                    self._read_again(name, path, was)  # what was read there went with the directory
                 return
         if name in self._unconfirmed:
             self._discharge(name, read)
@@ -1068,54 +1132,176 @@ class WorkerRecords:
 
     # ---- the evidence log -----------------------------------------------------------------------
 
-    def _evidence_ids(self) -> list[int]:
-        return sorted(int(match[1]) for match in self._listing(EVIDENCE_DIR, _NUMBERED))
-
-    def _evidence_at(self, identity: int) -> dict[str, Any]:
-        self._check(EVIDENCE_DIR)
+    def _read_evidence(self, identity: int) -> dict[str, Any] | None:
+        """The entry at `identity`'s path as it reads. One that cannot be read has no facts any more,
+        is owed, and its id is taken."""
         path = self._evidence_path(identity)
-        record = read_record(path, EVIDENCE_FIELDS, self.fs)
-        if record is None or record["id"] != identity:
-            raise UnreadableRecord(path, "misnamed")
+        try:
+            record = read_record(path, EVIDENCE_FIELDS, self.fs)
+            if record is not None and record["id"] != identity:
+                raise UnreadableRecord(path, "misnamed")
+        except UnreadableRecord:
+            self._forget_evidence(identity)
+            self._evidence_void.add(path)
+            self._highest = max(self._highest, identity)
+            raise
         return record
 
-    def evidence(self) -> list[dict[str, Any]]:
-        """Every unacked entry, oldest first, as a manifest carries it."""
-        found = []
-        for identity in self._evidence_ids():
-            record = self._evidence_at(identity)
-            if not record["acked"]:
-                try:
-                    body = codec.decode_canonical(record["body"].encode("utf-8"))
-                except codec.CodecError as exc:
-                    raise UnreadableRecord(self._evidence_path(identity), exc.reason, exc.detail) from None
-                if record["kind"] == manifest.BINDING_REFUSAL_KIND:  # a1's names no principal
-                    try:
-                        body = command_records.read_refusal(body)
-                    except codec.CodecError as exc:
-                        raise UnreadableRecord(self._evidence_path(identity), exc.reason, exc.detail) from None
-                found.append({"id": identity, "kind": record["kind"], "body": body})
+    def _read_evidence_facts(self, paths: Iterable[str]) -> dict[str, dict[str, Any] | None]:
+        """`_read_evidence` of each path. One that cannot be read is left out, and is owed."""
+        found: dict[str, dict[str, Any] | None] = {}
+        for path in paths:
+            with contextlib.suppress(UnreadableRecord):
+                found[path] = self._read_evidence(_identity(path))
         return found
 
-    def _log_evidence(self, kind: str, body: Any) -> int:
-        # an id is never used again, whether or not its record can be read
-        identity = max(self._evidence_ids(), default=0) + 1
-        record = {
-            "id": identity,
-            "kind": kind,
-            "body": codec.canonical_dumps(body).decode("utf-8"),
-            "acked": False,
-        }
-        synced, self._evidence_synced = self._evidence_synced, False
-        self._replace(self._evidence_path(identity), record)
-        self._evidence_synced = synced
-        return identity
+    def _forget_evidence(self, identity: int) -> _Entry | None:
+        held = self._evidence.pop(identity, None)
+        if held is not None:
+            for index, key in ((self._same, held.same), (self._unacked, held.kind)):
+                index.get(key, set()).discard(identity)
+                if not index.get(key):
+                    index.pop(key, None)
+        return held
+
+    def _note_evidence(self, identity: int, record: Mapping[str, Any] | None) -> None:
+        """Keep the facts of the entry found at `identity`'s path, ``None`` for nothing there. One that
+        was held and is not there is owed until an entry is found there and made durable."""
+        held = self._forget_evidence(identity)
+        if record is None:
+            if held is not None:
+                self._evidence_void.add(self._evidence_path(identity))
+            return
+        entry = _Entry(record["acked"], record["kind"], _sameness(record["kind"], record["body"]))
+        self._evidence[identity] = entry
+        self._same.setdefault(entry.same, set()).add(identity)
+        if not entry.acked:
+            self._unacked.setdefault(entry.kind, set()).add(identity)
+        self._highest = max(self._highest, identity)
+
+    def _lose_unlisted_evidence(self, entries: Iterable[str]) -> None:
+        """Each entry that is held and not among the `entries` of its directory is not there."""
+        listed = {int(match[1]) for match in map(_NUMBERED.match, entries) if match}
+        for identity in self._evidence.keys() - listed:
+            self._note_evidence(identity, None)
+
+    def _list_evidence(self) -> list[int]:
+        return sorted(int(match[1]) for match in self._listing(EVIDENCE_DIR, _NUMBERED))
+
+    def _load_evidence(self, *, start: bool = False) -> None:
+        """Read the facts of every entry that has none, and make those entries durable: at the `start`,
+        `_settle` does."""
+        identities = self._list_evidence()
+        self._highest = max([self._highest, *identities])
+        unknown = (self._evidence_path(identity) for identity in identities if identity not in self._evidence)
+        found = self._read_evidence_facts(unknown)
+        if start:
+            for path, record in found.items():
+                self._note_evidence(_identity(path), record)
+        elif found:
+            self._discharge(EVIDENCE_DIR, found)
+        self._evidence_loaded = True
+
+    def _resolve_evidence(self, *, tolerant: bool = False) -> None:
+        """Before the log is used: read again each entry that is owed, and make it durable. One that
+        cannot be read fails the use, unless it is `tolerant`: it then stays owed."""
+        self._check(EVIDENCE_DIR)  # one that came back has its entries read anew
+        if not self._evidence_loaded:
+            self._load_evidence()
+        if not self._evidence_void:
+            return
+        read = {}
+        for path in sorted(self._evidence_void):
+            try:
+                read[path] = self._read_evidence(_identity(path))
+            except UnreadableRecord:
+                if not tolerant:
+                    raise
+        self._discharge(EVIDENCE_DIR, read)
+
+    def _used_evidence(self, identity: int) -> dict[str, Any] | None:
+        """The entry that is used, read from its file and noted; ``None`` when it is not there."""
+        record = self._read_evidence(identity)
+        self._note_evidence(identity, record)
+        return record
+
+    def _as_sent(self, record: Mapping[str, Any]) -> dict[str, Any]:
+        try:
+            body = _body_of(record["kind"], record["body"])
+        except codec.CodecError as exc:
+            raise UnreadableRecord(self._evidence_path(record["id"]), exc.reason, exc.detail) from None
+        return {"id": record["id"], "kind": record["kind"], "body": body}
+
+    def evidence(self, kind: str | None = None) -> list[dict[str, Any]]:
+        """Every unacked entry, or those of one `kind`, oldest first, as a manifest carries it. No
+        other entry is read."""
+        self._resolve_evidence()
+        kinds = self._unacked if kind is None else (kind,)
+        found = []
+        for identity in sorted(identity for one in kinds for identity in self._unacked.get(one, ())):
+            record = self._used_evidence(identity)
+            if record is not None and not record["acked"]:
+                found.append(self._as_sent(record))
+        return found
+
+    def _every_evidence(self) -> list[dict[str, Any]]:
+        """`evidence` for a `hello`, which reads every entry: what became unreadable is found."""
+        identities = self._list_evidence()
+        self._lose_unlisted_evidence(f"{identity}.json" for identity in identities)
+        self._highest = max([self._highest, *identities])
+        for identity in identities:
+            if identity not in self._evidence:  # not seen yet: durable before it is sent
+                self._evidence_void.add(self._evidence_path(identity))
+        self._resolve_evidence()
+        found = []
+        for identity in identities:
+            record = self._used_evidence(identity)
+            if record is None:
+                raise UnreadableRecord(self._evidence_path(identity), "misnamed")  # went while it was read
+            if not record["acked"]:
+                found.append(self._as_sent(record))
+        return found
+
+    def _matching(self, kind: str, body: Any) -> Iterator[dict[str, Any]]:
+        """Each logged entry of this kind and body, read from its file."""
+        self._resolve_evidence()
+        same = _sameness(kind, codec.canonical_dumps(body).decode("utf-8"))
+        for identity in sorted(self._same.get(same, ())):
+            record = self._used_evidence(identity)
+            if record is not None and _sameness(record["kind"], record["body"]) == same:
+                yield record
 
     def evidence_acknowledged(self, kind: str, body: Any) -> bool:
         """Whether an entry of this kind and body was logged and has had its ``evidence_ack``."""
+        return any(record["acked"] for record in self._matching(kind, body))
+
+    def logged_evidence(self, kind: str, body: Any) -> int | None:
+        """The id of the oldest unacked entry of this kind and body, ``None`` when there is none."""
+        return next((record["id"] for record in self._matching(kind, body) if not record["acked"]), None)
+
+    def _next_evidence_id(self) -> int:
+        self._resolve_evidence(tolerant=True)
+        identity = self._highest + 1
+        # an id is never used again, whether or not its record can be read
+        while os.path.lexists(self._evidence_path(identity)):
+            self._evidence_void.add(self._evidence_path(identity))  # nothing is known of it
+            self._highest = identity
+            identity += 1
+        return identity
+
+    def _write_evidence(self, record: Mapping[str, Any]) -> None:
+        path = self._evidence_path(record["id"])
+        self._directory(EVIDENCE_DIR)
+        self._evidence_void.add(path)  # until the write is durable
+        self._put(path, record)
+        self._evidence_void.discard(path)  # the write is durable: what was owed of the entry is done
+        self._note_evidence(record["id"], record)
+
+    def _log_evidence(self, kind: str, body: Any) -> int:
+        identity = self._next_evidence_id()
         text = codec.canonical_dumps(body).decode("utf-8")
-        records = (self._evidence_at(identity) for identity in self._evidence_ids())
-        return any(one["acked"] and (one["kind"], one["body"]) == (kind, text) for one in records)
+        self._write_evidence({"id": identity, "kind": kind, "body": text, "acked": False})
+        return identity
 
     async def log_evidence(self, kind: str, body: Any) -> int:
         """Append an observation, durably before it is sent, and return its id."""
@@ -1124,9 +1310,10 @@ class WorkerRecords:
     def evidence_owed(self) -> bool:
         """Whether an entry may be logged and not durable: from a write whose directory sync failed,
         here or in a process before this one. `settle_evidence` comes before any entry is sent."""
-        return not self._evidence_synced
+        return not self._evidence_synced or bool(self._evidence_void) or EVIDENCE_DIR in self._unconfirmed
 
     def _settle_evidence(self) -> None:
+        self._resolve_evidence(tolerant=True)
         if not self._evidence_synced:
             self._discharge(EVIDENCE_DIR, logged=True)  # still owed while there is no directory
 
@@ -1136,13 +1323,14 @@ class WorkerRecords:
 
     def _ack_evidence(self, identity: int, generation: int | None) -> None:
         self._see_generation(generation)
-        if identity not in self._evidence_ids():
+        self._resolve_evidence(tolerant=True)
+        record = self._used_evidence(identity)
+        if record is None:
             raise RecordConflict(f"no evidence {identity} is logged")
-        record = self._evidence_at(identity)
         if record["acked"]:
             self._confirm(self._evidence_path(identity))
         else:
-            self._replace(self._evidence_path(identity), {**record, "acked": True})
+            self._write_evidence({**record, "acked": True})
 
     async def ack_evidence(self, identity: int, generation: int | None = None) -> None:
         await self.serializer.write(lambda: self._ack_evidence(identity, generation))
@@ -1315,7 +1503,7 @@ class WorkerRecords:
             watermarks = self.watermarks()
         with contextlib.suppress(ScanFailed, UnreadableRecord, OSError):
             self._settle_evidence()
-            evidence = self.evidence()
+            evidence = self._every_evidence()
         return Header(self.binding(), watermarks, evidence)
 
     def _snapshot(self) -> Snapshot:
@@ -1336,7 +1524,7 @@ class WorkerRecords:
             return Snapshot(
                 binding=self.binding(),
                 watermarks=self.watermarks(),
-                evidence=self.evidence(),
+                evidence=self._every_evidence(),
                 assignments=assignments,
                 commands=self.commands(),
                 buffered=buffered,
@@ -1377,4 +1565,4 @@ class Scan:
 
     def next_evidence_id(self) -> int:
         """The id the next `log_evidence` gives."""
-        return max(self._records._evidence_ids(), default=0) + 1
+        return self._records._next_evidence_id()

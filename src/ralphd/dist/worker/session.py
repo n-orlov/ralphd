@@ -486,10 +486,11 @@ class Session:
         The same one may come again, by every position query, welcome or resend: one entry for it."""
         if self.store.evidence_acknowledged(kind, body):
             return None
-        logged = [one["id"] for one in self.store.evidence() if one["kind"] == kind and one["body"] == body]
-        if logged and self.store.evidence_owed():
+        found = self.store.logged_evidence(kind, body)
+        if found is None:
+            found = await self.store.log_evidence(kind, body)
+        elif self.store.evidence_owed():
             await self.store.settle_evidence()
-        found = logged[0] if logged else await self.store.log_evidence(kind, body)
         return {"id": found, "kind": kind, "body": body}
 
     async def _report_refused(self) -> None:

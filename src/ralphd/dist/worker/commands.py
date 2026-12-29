@@ -284,13 +284,12 @@ class Commands:
         kind = manifest.BINDING_REFUSAL_KIND
         body = {"command": command, "logged": dict(logged), "received": dict(received)}
         # every delivery of the frame is refused: one entry for one refusal
-        wanted = codec.canonical_dumps(body)
-        if any(
-            one["kind"] == kind and codec.canonical_dumps(one["body"]) == wanted for one in self.store.evidence()
-        ):
-            await self.store.settle_evidence()
-        else:
+        if self.store.evidence_acknowledged(kind, body):
+            return
+        if self.store.logged_evidence(kind, body) is None:
             await self.store.log_evidence(kind, body)
+        else:
+            await self.store.settle_evidence()
 
     # ---- execution -------------------------------------------------------------------------------
 

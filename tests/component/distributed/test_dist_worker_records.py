@@ -373,6 +373,7 @@ READS = {
     "evidence": (),
     "evidence_owed": (),
     "evidence_acknowledged": ("ack_refusal", {}),
+    "logged_evidence": ("ack_refusal", {}),
     "watermark": ("run-1", 1),
     "watermarks": (),
     "buffer": ("run-1", 1),

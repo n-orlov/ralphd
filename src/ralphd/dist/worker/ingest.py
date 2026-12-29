@@ -301,7 +301,7 @@ class Ingestor:
         return again or bool(self._due)
 
     def _reports(self) -> list[dict[str, Any]]:
-        return [entry for entry in self.store.evidence() if entry["kind"] == HISTORY_KIND]
+        return self.store.evidence(HISTORY_KIND)
 
     async def _take(self, record: Mapping[str, Any]) -> bool:
         """Buffer what one record's source newly gives; whether it may give more later."""

@@ -1,8 +1,8 @@
 """Count the work a piece of code does on files, for tests that compare it at two sizes.
 
 `CountingFilesystem` counts the files opened and the bytes read and written through the seam.
-`counted` adds the directories listed, however they are listed, and the records and frames decoded,
-while one piece of code runs. Nothing here measures time.
+`counted` adds the directories listed, however they are listed, the names `os.listdir` gives, and the
+records and frames decoded, while one piece of code runs. Nothing here measures time.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ from ralphd.dist.protocol.durable import Filesystem
 OPENED = "files_opened"
 READ = "bytes_read"
 LISTED = "directories_listed"
+NAMES = "names_listed"
 DECODED = "records_decoded"
 
 
@@ -63,7 +64,10 @@ def counted(fs: CountingFilesystem) -> Iterator[Counter[str]]:
 
             def listed(*args, _list=getattr(os, name), **kwargs):
                 fs.work[LISTED] += 1
-                return _list(*args, **kwargs)
+                entries = _list(*args, **kwargs)
+                if isinstance(entries, list):  # `scandir` gives its entries one at a time
+                    fs.work[NAMES] += len(entries)
+                return entries
 
             patch.setattr(os, name, listed)
         decode = codec.decode_canonical

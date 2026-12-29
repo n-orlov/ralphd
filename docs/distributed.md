@@ -1504,6 +1504,15 @@ found in its place is read and made durable, file and directory, before anything
 that is found not there, at the start or later, has every file in it read and synced, and then itself,
 before anything in it is used again or it counts as holding nothing.
 
+Memory also holds, of each evidence entry, its kind, whether it is acknowledged and a digest of its kind and
+body, with the highest id seen, read from disk when the process starts and changed only once a write is
+durable. A new entry, an `evidence_ack` and a refusal read no other entry, so their cost does not grow with
+the acknowledged ones: a refusal that was logged before is found by its digest and is not logged again,
+acknowledged or not, and only the unacked entries that are to be sent are read. After a failed write or
+sync of an entry, and for one found not there or unreadable, the file is read again and made durable, as
+for a record above, before the next id is taken or anything of the log is sent. An entry that became
+unreadable is found by the next use of it, and at the latest by the next `hello`, which reads every entry.
+
 One serializer (`ralphd.dist.worker.serializer`) carries every write. A scan holds it from its first
 query until its hello is sent: only the scan's own observations are appended meanwhile, and every other
 write waits, then runs in the order it was asked.
