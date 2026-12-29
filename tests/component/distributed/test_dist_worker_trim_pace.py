@@ -225,3 +225,91 @@ async def test_a_damaged_line_that_a_trim_would_remove_stops_it_and_holds_outcom
     await settled(records)
     assert path.read_bytes() == damaged and [one.name for one in path.parent.iterdir()] == [path.name]
     assert records.found_unreadable()
+
+
+def damage(path: Path, seq: int, wanted: bytes | None = None) -> bytes:
+    """Write another seq over the one of the line of `seq`, or `wanted` over the line; the whole file then."""
+    found, wanted = line(seq), wanted or line(seq).replace(b'"seq":1', b'"seq":9')
+    data = path.read_bytes()
+    assert data.count(found) == 1 and wanted != found
+    path.write_bytes(data.replace(found, wanted))
+    return path.read_bytes()
+
+
+@pytest.mark.parametrize("seq", [FIRST, FIRST + 300, FIRST + 499])
+async def test_a_line_that_an_earlier_ack_passed_is_judged_again_by_the_trim_that_removes_it(tmp_path, seq) -> None:
+    events = usual(1000)
+    records, path = await buffer_of(tmp_path, events)
+    await records.move_watermark(RUN, 1, FIRST + 499)
+    await settled(records)
+    assert path.read_bytes() == encoded(events)  # less than half of it is below
+    damaged = damage(path, seq)
+    await records.move_watermark(RUN, 1, FIRST + 501)
+    await settled(records)
+    assert path.read_bytes() == damaged and [one.name for one in path.parent.iterdir()] == [path.name]
+    assert records.found_unreadable()
+
+    path.write_bytes(encoded(events))
+    assert not records.found_unreadable()
+    await records.move_watermark(RUN, 1, FIRST + 502)
+    await settled(records)
+    assert path.read_bytes() == encoded(events[502:])
+
+
+async def test_a_line_damaged_while_a_trim_copies_it_stops_the_next_one(tmp_path) -> None:
+    events = usual(4000)
+    records, path = await buffer_of(tmp_path, events)
+    await records.move_watermark(RUN, 1, FIRST + 2100)
+    await copying(records, path)
+    damaged = damage(path, FIRST + 3500)
+    await records.move_watermark(RUN, 1, FIRST + 3999)
+    await settled(records)
+    assert path.read_bytes() == damaged[len(encoded(events[:2100])) :]
+    assert records.found_unreadable()
+
+
+@pytest.mark.parametrize("seq", [FIRST + 300, FIRST + 900])  # one that goes and one that stays
+@pytest.mark.parametrize("longer", [1, -1])
+async def test_a_file_of_another_length_than_was_appended_is_left_as_it_is(tmp_path, seq: int, longer: int) -> None:
+    """The lines are ones that can be read: what a trim would cut off by its length is the last event."""
+    events = usual(1000)
+    records, path = await buffer_of(tmp_path, events)
+    device = event(seq)["device"]
+    other = {**event(seq), "device": device + "6" if longer > 0 else device[:-1]}
+    changed = damage(path, seq, encoded([other]))
+    assert len(changed) == len(encoded(events)) + longer
+    await records.move_watermark(RUN, 1, FIRST + 501)
+    await settled(records)
+    assert path.read_bytes() == changed and [one.name for one in path.parent.iterdir()] == [path.name]
+
+
+# ---- a torn line, and what is left short ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize("before", [0, 300])
+async def test_the_last_ack_leaves_no_torn_line_after_a_long_last_event(tmp_path, before: int) -> None:
+    events = [*usual(before), padded(FIRST + before, 70_000)]
+    _, path = await buffer_of(tmp_path, events)
+    path.write_bytes(encoded(events) + b'{"chain"')
+    records = WorkerRecords(tmp_path / "state")
+    await records.move_watermark(RUN, 1, FIRST + before)
+    await settled(records)
+    assert path.read_bytes() == encoded(events[-1:])
+    await records.buffer_event(event(FIRST + before + 1))
+    assert path.read_bytes() == encoded([events[-1], event(FIRST + before + 1)])
+
+
+async def test_a_buffer_that_a_trim_made_short_is_trimmed_to_the_watermark_without_a_further_ack(tmp_path) -> None:
+    events = usual(1000)
+    assert len(encoded(events[800:])) <= AT_ONCE
+    during = 0
+    for turns in range(20):  # of the event loop before the second position: it comes at every step
+        records, path = await buffer_of(tmp_path / str(turns), events)
+        await records.move_watermark(RUN, 1, FIRST + 800)
+        for _ in range(turns):
+            await asyncio.sleep(0)
+        during += path.read_bytes() == encoded(events)
+        await records.move_watermark(RUN, 1, FIRST + 830)  # less than half of what the trim leaves
+        await settled(records)
+        assert path.read_bytes() == encoded(events[830:]), turns
+    assert 1 < during < 20

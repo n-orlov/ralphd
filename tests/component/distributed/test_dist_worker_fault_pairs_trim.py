@@ -26,7 +26,9 @@ PAIRS = [
     (f"longer_{world}", first, "trim_later")
     for world, uses in (("held", ("append", "look_up", "trim")), ("started", ("append",)), ("torn", ("append",)))
     for first in uses
-]
+] + [  # nothing goes but the torn line after the only event
+    ("only_torn", "trim_the_tail", then) for then in ("append", "look_up", "repeat", "hello", "trim_the_tail")
+] + [("only_torn", first, "trim_the_tail") for first in ("append", "look_up")]
 
 
 @pytest.mark.parametrize(("world", "first", "then"), PAIRS)

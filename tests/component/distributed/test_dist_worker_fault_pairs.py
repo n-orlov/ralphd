@@ -254,6 +254,16 @@ def trimmed_later(world: World) -> bool:
     return b"\n" in data and codec.decode(data.split(b"\n")[0])["seq"] >= LONGER - 1
 
 
+async def trim_the_tail(world: World) -> None:
+    """The position of the only event of a buffer that counts as a long one."""
+    await acknowledged(1)(world)
+    await settled(world.records)
+
+
+def without_a_tail(world: World) -> bool:
+    return (world.fs.data(world.records._buffer_path(RUN, 1)) or b"").endswith(b"\n")
+
+
 async def position(world: World) -> None:
     world.records.watermark(RUN, 1)
 
@@ -352,6 +362,7 @@ USES = {
     "trim": once("trimmed", acknowledged(2)),
     # with `TRIM_AT_ONCE` at 0; its steps read the watermark again that it made durable
     "trim_later": Use(trim_later, trimmed_later, reads_back=True),
+    "trim_the_tail": Use(trim_the_tail, without_a_tail, reads_back=True),
     "watermark": once("moved", acknowledged(5)),
     "position": once("read", position),
     "log": once("logged", log),
@@ -441,6 +452,7 @@ WORLDS = {
     "base": base, "held": held, "torn": torn, "started": started, "logged": logged, "accepted": accepted,
     "running": running,
     **{f"longer_{make.__name__}": partial(make, LONGER) for make in (held, started, torn)},
+    "only_torn": partial(torn, 1),
 }
 
 
