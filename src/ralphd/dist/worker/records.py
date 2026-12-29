@@ -451,25 +451,28 @@ class WorkerRecords:
                 if not confirm(record):
                     return record
                 self._sync_file(path)
-            if os.path.isdir(os.path.dirname(path)):
+            # a directory that went since the record was read confirms nothing
+            if record is not None or os.path.isdir(os.path.dirname(path)):
                 self._confirm(path)
             del self._void[path]
         self._note(path, record)
         return record
 
     def _note(self, path: str, record: Mapping[str, Any] | None) -> None:
-        """Keep the facts of the record found at `path`, ``None`` when there is none."""
-        held = self._assigned.pop(path, None)
+        """Keep the facts of the record found at `path`. One that is not there, ``None``, leaves those
+        held as they are: no record is deleted, so it is looked for again at each use."""
+        if record is None:
+            return
+        held = self._assigned.get(path)
         if held is not None:
             self._pending.discard(path)
             self._of_run[held.run].discard(path)
             if not self._of_run[held.run]:
                 del self._of_run[held.run]
-        if record is not None:
-            self._assigned[path] = _Assigned(record["assignment"], record["run"], record["epoch"])
-            self._of_run.setdefault(record["run"], set()).add(path)
-            if record["state"] == "pending":
-                self._pending.add(path)
+        self._assigned[path] = _Assigned(record["assignment"], record["run"], record["epoch"])
+        self._of_run.setdefault(record["run"], set()).add(path)
+        if record["state"] == "pending":
+            self._pending.add(path)
 
     def _load(self) -> None:
         """Read the facts of every assignment record. An unreadable one, whose run is unknown, is read
@@ -656,7 +659,9 @@ class WorkerRecords:
             try:
                 for path in found.keys() & self._void.keys():
                     self._sync_file(path)
-                if os.path.isdir(directory):
+                # no directory is there when it could not be made for a first record; one that went
+                # after its records were read makes none of them durable
+                if found or os.path.isdir(directory):
                     self.fs.fsync_dir(directory)
                     self.fs.fsync_dir(self.state_dir)
             except OSError as exc:

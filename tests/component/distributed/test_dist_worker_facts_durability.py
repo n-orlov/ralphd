@@ -8,6 +8,7 @@ and a directory whose creation was not confirmed is confirmed before the next wr
 from __future__ import annotations
 
 import errno
+import json
 import os
 from pathlib import Path
 
@@ -23,11 +24,12 @@ from ralphd.dist.worker.commands import Commands
 from ralphd.dist.worker.ingest import Ingestor
 from ralphd.dist.worker.launch import Launches
 from ralphd.dist.worker.records import RecordConflict, WorkerRecords
+from ralphd.dist.worker.scan import Scanner
 from ralphd.dist.worker.session import Session
 from ralphd.testing.distfake import manifests
 from ralphd.testing.distfake.clock import FakeClock
 from ralphd.testing.distfake.fs import Op, RecordingFilesystem
-from ralphd.testing.distfake.launcher_answers import ScriptedLauncher, reply
+from ralphd.testing.distfake.launcher_answers import ScriptedLauncher, drive, reply
 
 pytestmark = pytest.mark.component
 
@@ -430,6 +432,109 @@ async def test_a_look_tells_of_a_lost_live_engine_only_from_a_durable_record(sta
     await ingestor.ingest()
     assert told == ["a-1"]
     confirmed(records, disk.ops)
+
+
+# ---- records that go between their read and their sync ---------------------------------------------
+
+
+class Going(Disk):
+    """Moves the `assignments` directory away, once, right after the record of `a-1` was read."""
+
+    armed = False
+
+    def read(self, path: str) -> bytes:
+        data = super().read(path)
+        if self.armed and os.path.basename(os.path.dirname(path)) == "assignments":
+            self.armed = False
+            os.rename(os.path.dirname(path), self.away(path))
+        return data
+
+    @staticmethod
+    def away(path: str) -> str:
+        return os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(path))), "away")
+
+    def back(self, records: WorkerRecords) -> None:
+        path = records._assignment_path("a-1")
+        os.rename(self.away(path), os.path.dirname(path))
+
+
+async def hello(records: WorkerRecords, run_root: Path) -> dict:
+    launcher = ScriptedLauncher()
+    launcher.answers("run-1", "a-1", reply("exited", outcome="succeeded", evidence="child"))
+    clock = FakeClock()
+    sent: list[str] = []
+
+    async def send(message: str) -> None:
+        sent.append(message)
+
+    scanner = Scanner(
+        store=records, bind=launcher.bind, query=launcher.query, run_root=run_root, node="node-a",
+        identity="inst-a", clock=clock,
+    )
+    await drive(clock, scanner.hello(1, send))
+    return json.loads(sent[-1])
+
+
+@pytest.mark.parametrize("owed", ["tuple_of_an_earlier_process", "failed_tuple", "failed_move_to_live"])
+async def test_a_hello_reports_no_record_whose_directory_went_before_it_was_made_durable(
+    state, tmp_path, owed
+) -> None:
+    disk = Going()
+    records = await bound(state, disk)
+    await records.accept(assigned())
+    if owed == "tuple_of_an_earlier_process":
+        await records.finish("a-1", manifests.completion(1))
+        records = WorkerRecords(state, fs=disk)
+    else:
+        disk.failing = "fsync_dir"
+        with pytest.raises(OSError):
+            if owed == "failed_tuple":
+                await records.finish("a-1", manifests.completion(1))
+            else:
+                await records.mark_live("a-1")
+        disk.failing = None
+    (tmp_path / "runs").mkdir()
+    disk.armed = True
+    found = await hello(records, tmp_path / "runs")
+    assert (found["scan"], found["entries"]) == ("failed", []) and not disk.armed
+    disk.back(records)
+    found = await hello(records, tmp_path / "runs")
+    state_held = "live" if owed == "failed_move_to_live" else "finished"
+    assert [(one["assignment"], one["state"]) for one in found["entries"]] == [("a-1", state_held)]
+
+
+@pytest.mark.parametrize("use", ["durable_assignment", "pending", "later", "at_epoch"])
+async def test_nothing_rests_on_a_void_record_whose_directory_went_after_it_was_read(state, use) -> None:
+    disk = Going()
+    records = await bound(state, disk)
+    disk.failing = "fsync_dir"
+    with pytest.raises(OSError):
+        await records.accept(assigned(epoch=2))
+    disk.failing = None
+    uses = {
+        "durable_assignment": lambda: records.durable_assignment("a-1"),
+        "pending": records.pending,
+        "later": lambda: records.later("run-1", 1),
+        "at_epoch": lambda: records.at_epoch("run-1", 2),
+    }
+    disk.armed = True
+    with pytest.raises(OSError):
+        uses[use]()
+    disk.back(records)
+    disk.ops.clear()
+    assert uses[use]()
+    confirmed(records, disk.ops)
+
+
+async def test_a_record_that_was_away_for_one_use_still_refuses_an_older_epoch(state) -> None:
+    records = await bound(state)
+    await records.accept(assigned(epoch=2, assignment="a-2"))
+    path = Path(records._assignment_path("a-2"))
+    path.rename(state.parent / "away")
+    assert records.assignment("a-2") is None and records.later("run-1", 1) == []
+    (state.parent / "away").rename(path)
+    with pytest.raises(RecordConflict, match="older epoch"):
+        await records.accept(assigned())
 
 
 # ---- a directory whose creation was not confirmed -------------------------------------------------

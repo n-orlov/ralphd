@@ -1484,7 +1484,8 @@ events strictly below it: the event at the watermark stays, and so does the buff
 below the watermark.
 
 Memory holds a few facts per assignment record (its assignment, run, epoch and whether it is
-`pending`), read from disk when the process starts and changed only once a write is durable. They say
+`pending`), read from disk when the process starts and changed only once a write is durable. No record
+is deleted, so the facts of one that is not found stay, and it is looked for again at each use. They say
 where to look: a decision that rests on a record reads that one record, so that the admission of a
 command, the checks of an `assignment` frame and of a committed position and a launch retry read no
 record of another run. After a failed write or sync of a record the file is read again, and it and its
