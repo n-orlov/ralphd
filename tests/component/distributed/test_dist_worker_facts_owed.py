@@ -62,6 +62,16 @@ def commands_of(records: WorkerRecords, run_root: Path) -> Commands:
     )
 
 
+def begins_after_read_and_syncs(records: WorkerRecords, disk: Disk) -> None:
+    assert records.command("c-1")["state"] == "begin"
+    path, log = records._assignment_path("a-1"), records._command_path("c-1")
+    steps = [(op.op, op.path) for op in disk.ops]
+    begun = next(at for at, op in enumerate(disk.ops) if op.op == "rename" and op.target == log)
+    read = steps.index(("read", path))
+    assert read < steps.index(("fsync", path)) < begun
+    assert read < steps.index(("fsync_dir", os.path.dirname(path))) < begun
+
+
 async def admits_only_what_is_durable(records: WorkerRecords, disk: Disk, run_root: Path) -> None:
     """No command begins while the directory cannot be synced; once it can, the record is read and it
     and its directory are synced before the ``begin``."""
@@ -77,13 +87,7 @@ async def admits_only_what_is_durable(records: WorkerRecords, disk: Disk, run_ro
         assert await commands.receive("command", "c-1", BINDING, 6) is None
     finally:
         commands.close()  # before the execution's first step
-    assert records.command("c-1")["state"] == "begin"
-    path, log = records._assignment_path("a-1"), records._command_path("c-1")
-    steps = [(op.op, op.path) for op in disk.ops]
-    begun = next(at for at, op in enumerate(disk.ops) if op.op == "rename" and op.target == log)
-    read = steps.index(("read", path))
-    assert read < steps.index(("fsync", path)) < begun
-    assert read < steps.index(("fsync_dir", os.path.dirname(path))) < begun
+    begins_after_read_and_syncs(records, disk)
 
 
 async def owed_live_record(state: Path, disk: Disk) -> WorkerRecords:
@@ -439,17 +443,22 @@ async def test_a_record_that_went_has_its_completion_tuple_owed_again(state) -> 
 
 
 async def test_a_hello_after_the_directory_came_back_reads_each_record_before_its_syncs(state, tmp_path) -> None:
+    """A worker started with no directory, a `hello` once it is back, then a command: the record is
+    read, then it and its directory are synced, before the ``begin``."""
     await durable_live_record(state, Disk())
     away(state)
     disk = Disk()
     records = WorkerRecords(state, fs=disk)
     back(state)
     disk.ops.clear()
-    assert [record["assignment"] for record in records.assignments()] == ["a-1"]
-    steps = [(op.op, op.path) for op in disk.ops]
-    path = records._assignment_path("a-1")
-    read = steps.index(("read", path))
-    assert read < steps.index(("fsync", path)) < steps.index(("fsync_dir", os.path.dirname(path)))
+    (tmp_path / "runs").mkdir()
+    assert (await hello(records, tmp_path / "runs"))["scan"] == "ok"
+    commands = commands_of(records, tmp_path / "runs")
+    try:
+        assert await commands.receive("command", "c-1", BINDING, 6) is None
+    finally:
+        commands.close()
+    begins_after_read_and_syncs(records, disk)
 
 
 async def test_no_command_rests_on_a_directory_whose_hello_could_not_make_it_durable(state, tmp_path) -> None:
@@ -529,3 +538,42 @@ async def test_a_log_that_came_back_unreadable_is_reported_so_and_stays_owed(sta
     assert records.command("c-1")["state"] == "done"
     path = records._command_path("c-1")
     assert {("fsync", path), ("fsync_dir", os.path.dirname(path))} <= {(op.op, op.path) for op in disk.ops}
+
+
+async def test_evidence_that_came_back_unreadable_stays_owed(state) -> None:
+    await fill(await bound(state))
+    away(state, "evidence")
+    disk = Unlisted()
+    records = WorkerRecords(state, fs=disk)
+    back(state, "evidence")
+    disk.closed = "1.json"
+    await records.settle_evidence()
+    assert records.evidence_owed()
+    disk.closed = None
+    await records.settle_evidence()
+    assert not records.evidence_owed()
+
+
+class Returning(Disk):
+    """Brings the directory `away` back at the step that would have made it."""
+
+    def make_dir(self, path: str) -> None:
+        if os.path.basename(path) == "assignments":
+            back(Path(path).parent)
+        else:
+            super().make_dir(path)
+
+
+async def test_a_write_that_fails_is_owed_when_its_directory_came_back_at_that_write(state) -> None:
+    await durable_live_record(state, Disk())
+    away(state)
+    disk = Returning()
+    records = WorkerRecords(state, fs=disk)
+    disk.failing = "rename"
+    with pytest.raises(OSError):
+        await records.accept(assigned())
+    disk.failing = "fsync"
+    with pytest.raises(OSError):
+        records.durable_assignment("a-1")
+    disk.failing = None
+    assert records.durable_assignment("a-1")["state"] == "live"

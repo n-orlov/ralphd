@@ -311,7 +311,7 @@ class WorkerRecords:
             if record is not None:
                 self._void.pop(path, None)
             self._note(path, record)
-        if logged:
+        if logged and not unread:
             self._evidence_synced = True
         for record in moved:
             if record["state"] == "live":
@@ -727,6 +727,7 @@ class WorkerRecords:
         return await self.serializer.write(lambda: self._accept(frame))
 
     def _write_assignment(self, path: str, record: Mapping[str, Any]) -> None:
+        self._directory(ASSIGNMENTS_DIR)  # which confirms what it holds, where it is itself owed
         self._void[path] = record["run"]  # until the write is durable
         self._replace(path, record)
         # the write is durable: what was owed of the record, and of the move it shows, is done
