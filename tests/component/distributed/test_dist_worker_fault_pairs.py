@@ -8,6 +8,8 @@ whole. Those over an event buffer are in ``test_dist_worker_fault_pairs_buffer``
 
 from __future__ import annotations
 
+import os
+
 import pytest
 
 from ralphd.testing.distfake import needs
@@ -97,7 +99,7 @@ def told(world: World, frame: dict) -> None:
 # ---- the uses ---------------------------------------------------------------------------------------
 
 
-def once(name: str, act, appends: bool = False):
+def once(name: str, act, appends: bool = False, reads_back: bool = False):
     """A use that is done once: later attempts of one that succeeded do it again, and it did."""
 
     async def attempt(world: World) -> None:
@@ -105,7 +107,7 @@ def once(name: str, act, appends: bool = False):
         await act(world)
         world.of[name] = True
 
-    return Use(attempt, lambda world: world.of.get(name, False), appends)
+    return Use(attempt, lambda world: world.of.get(name, False), appends, reads_back)
 
 
 async def append(world: World) -> None:
@@ -338,8 +340,8 @@ USES = {
     "live": once("live", move("live")),
     "finish": once("finished", move("finished")),
     "record": once("record", look_up_the_record),
-    "begin": once("begun", command("begin")),
-    "answer": once("answered", command("done")),
+    "begin": once("begun", command("begin"), reads_back=True),
+    "answer": once("answered", command("done"), reads_back=True),
     "source": once("sourced", source),
     "resume": once("resumed", resume),
 }
@@ -520,6 +522,66 @@ def cut(world: World, lines: int) -> None:
     world.fs._at(path).data = kept
 
 
+def refused_too_late(step: str, of: str):
+    """An append that is written, durably, before its check of the file, or of the directory `of`: that
+    is refused as it must be, and all is owed, but the event is there already. It is the one that the next
+    attempt would write."""
+
+    async def attempt(world: World) -> None:
+        records, fs = world.records, world.fs
+        path = records._buffer_path(RUN, 1)
+        checked = path if of == "file" else os.path.join(STATE, of).rstrip("/")
+        try:
+            await append(world)
+            if step == "read":
+                fs.close_read(fs.open_read(path)[0])
+            elif step == "sync":
+                records._sync_file(path)
+            elif step == "list":
+                fs.list_dir(checked)
+            else:
+                fs.lstat(checked)
+        except OSError as exc:
+            records._buffer_unreadable(path)
+            raise UnreadableRecord(path, "cannot_read") from exc
+
+    return attempt
+
+
+async def writes_before_it_looks(world: World) -> None:
+    """An append whose bytes are in the file, and not synced, when the look for the file refuses it."""
+    records, fs = world.records, world.fs
+    path = records._buffer_path(RUN, 1)
+    seq = world.of.setdefault("append", last_of(fs.data(path)) + 1)
+    if last_of(fs.data(path)) < seq and path in records._held:
+        with records._owing(path):
+            fd = fs.open_append(path)
+            try:
+                fs.write(fd, line(seq))
+                fs.lstat(path)
+            finally:
+                fs.close(fd)
+    await append(world)
+
+
+async def writes_after_it_was_refused(world: World) -> None:
+    """An append that is refused, and whose event comes into the file all the same."""
+    path = world.records._buffer_path(RUN, 1)
+    try:
+        await append(world)
+    except (OSError, UnreadableRecord):
+        if last_of(world.fs.data(path)) == HELD:
+            world.fs.tear(path, line(HELD + 1))
+        raise
+
+
+async def moves_before_it_reads(world: World) -> None:
+    """A watermark that is moved, durably, before the reading of what it was refuses that."""
+    path = world.records._watermark_path(RUN, 1)
+    await acknowledged(5)(world)
+    world.fs.close_read(world.fs.open_read(path)[0])
+
+
 async def drops_a_line(world: World) -> None:
     """An append that is refused, and has dropped an event that was there."""
     try:
@@ -544,6 +606,26 @@ WRONG = {
     "says_it_first": (sends_first, "which is not durable", held, True),
     "tries_again": (tries_again, "by the attempt that failed on it", held, True),
     "changes_the_file": (rewrites, "a file is not as it was", held, True),
+    **{
+        f"appends_before_the_{step}_of_the_{of.replace('/', '_') or 'state'}": (
+            refused_too_late(step, of), f"was changed, and a check of it failed: {said}", held, True
+        )
+        for step, of, said in (
+            ("look", "file", "lstat"),
+            ("look", "events", "lstat"),
+            ("look", "", "lstat"),
+            ("look", "assignments", "lstat"),
+            ("list", "events", "list_dir"),
+            ("read", "file", "open_read"),
+            ("sync", "file", "open_append"),
+        )
+    },
+    "makes_the_file_before_it_looks": (
+        refused_too_late("look", "events"), "was changed, and a check of it failed: lstat", base, True
+    ),
+    "writes_before_it_looks": (writes_before_it_looks, "was changed, and a check of it failed: lstat", held, True),
+    "writes_after_it_was_refused": (writes_after_it_was_refused, "a check of it failed: lstat", held, True),
+    "moves_before_it_reads": (moves_before_it_reads, "was changed, and a check of it failed: open_read", held, False),
     "drops_a_line": (drops_a_line, "a file is not as it was", held, True),
     "drops_the_torn_line_without_an_append": (tidies, "a file is not as it was", torn, False),
 }

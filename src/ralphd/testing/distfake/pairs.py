@@ -19,6 +19,12 @@ One judge decides every pair, whatever the uses are:
 * after an attempt that a failure ended, each file holds what it held before, or what the use writes,
   whole; a file that is appended to may also hold a torn tail beside that, and after an append that
   was refused it may have lost the torn last line it had; nothing else is taken from it;
+* a check comes before the change that rests on it: where one of a file fails, the attempt does not change
+  that file, not even to what the use writes, but for a torn last line that it may have dropped. A check is a
+  look, a listing, an opening, a reading, and a sync that was done already since the change; what only
+  prepares the change, as the making of its directory or of a temporary file, counts as one. One of a
+  directory is a check of each buffer in it, and to an attempt that appends any check is one of the buffer.
+  Only a use that `reads_back` the record it made durable may fail in that;
 * an attempt writes nothing more to a file once an operation on it, or a look at its directory, failed in
   that same attempt, also where it recovered the file since;
 * nothing is appended to a buffer, nothing of it is written anew, and no use says a thing (`World.say`:
@@ -48,6 +54,9 @@ APPENDED = ".jsonl"  # the files that are appended to
 READS = ("read_open", "read_range")
 LOOKS = ("lstat", "list_dir")
 WRITES = ("create", "create_temp", "write", "rename")
+CHECKS = (*LOOKS, "open_read", *READS, "close_read", "open_append")
+PREPARES = ("make_dir", "create", "create_temp", "rename")  # these too come before a file is changed
+SYNCS = ("fsync", "close", "fsync_dir")  # what makes a change durable; the same one again is a check
 
 
 class Fault(NamedTuple):
@@ -98,11 +107,17 @@ class PairFilesystem(Filesystem):
         # itself; back from 2 by its directory's sync
         self.owed: dict[str, int] = {}
         self.ended: set[str] = set()  # what failed in this attempt, a directory only by a look
+        self.before: dict[str, bytes] | None = None  # the files as the attempt found them
+        # the checks that failed in it: (step, path, the files whose change that does not refuse)
+        self.refused: list[tuple[str, str, set[str]]] = []
+        self.appends = self.reads_back = False  # as the use of the attempt has them
 
-    def attempt(self, fault: Fault | None = None) -> None:
-        """An attempt starts, in which `fault` comes."""
+    def attempt(self, fault: Fault | None = None, appends: bool = False, reads_back: bool = False) -> None:
+        """An attempt starts, in which `fault` comes. The others are those of its `Use`."""
         self.noted, self.fault, self.fired = [], fault, False
+        self.before, self.appends, self.reads_back = self.files(), appends, reads_back
         self.ended.clear()
+        self.refused.clear()
 
     def _try(self, step: str, path: str) -> None:
         path = self._target.get(path, path)
@@ -130,6 +145,7 @@ class PairFilesystem(Filesystem):
         directory that fails is also one on the file in it that the attempt worked on last, and a look
         that fails one on every buffer in it, for an append rests on that look. A record that is whole
         and durable loses nothing by a look."""
+        self._refuses(step, path)
         if step in LOOKS or self._files.get(path) is not None:
             self.ended.add(path)
         inside = self._in(path)
@@ -140,6 +156,47 @@ class PairFilesystem(Filesystem):
                 self.owed[name] = 0
         if not inside:
             self.owed[path] = 0
+
+    def _refuses(self, step: str, path: str) -> None:
+        """The failure of `step` on `path` refuses the change of what it is a check of, or prepares: note it,
+        with the files whose change was there before and is not refused by it."""
+        if self.before is None or step not in (*CHECKS, *PREPARES, *SYNCS):
+            return
+        done = {
+            name
+            for name, now in self.files().items()
+            if now != self.before.get(name)
+            and (
+                (step in SYNCS and self._makes_durable(step, path, name))
+                or (self.reads_back and not name.endswith(APPENDED) and self.durable(name) == now)
+            )
+        }
+        self.refused.append((step, path, done))
+
+    def over(self) -> None:
+        """The attempt ended: find each file that it changed although a check of it failed, whether before
+        the check or after."""
+        before, now = self.before or {}, self.files()
+        for step, path, done in self.refused:
+            for name in before.keys() | now.keys():
+                buffer = name.endswith(APPENDED)
+                of_it = path == name or (buffer and (self.appends or name.startswith(path + os.sep)))
+                if not of_it or name in done or now.get(name) == (was := before.get(name)):
+                    continue
+                if was is None or now.get(name) != _whole(name, was):
+                    changed = os.path.relpath(name, self.root)
+                    self.wrong.append(f"{changed} was changed, and a check of it failed: {step}")
+        self.refused.clear()
+
+    def _makes_durable(self, step: str, path: str, name: str) -> bool:
+        """Whether the sync just noted is of the last change of the file `name`, and not one more. A worker
+        that did not see the directory synced syncs it once after a change, also where it was durable."""
+        if path not in (name, os.path.dirname(name)):
+            return self.durable(name) != self.data(name)
+        since = self.noted[:-1]
+        while since and not (since[-1][0] in WRITES and since[-1][1] == name):
+            since.pop()
+        return (step, path) not in self.noted[len(since) : -1]
 
     def _in(self, directory: str) -> list[str]:
         """The paths of the files in `directory`, but for the temporary ones."""
@@ -261,7 +318,8 @@ class PairFilesystem(Filesystem):
         self._try("close", self._open.pop(fd)[0])
 
     def close_read(self, fd: int) -> None:
-        self.close(fd)
+        os.close(fd)
+        self._try("close_read", self._open.pop(fd)[0])
 
     def rename(self, source: str, target: str) -> None:
         self._try("rename", target)
@@ -372,6 +430,7 @@ class Use:
     attempt: Callable[[World], Awaitable[None]]
     did: Callable[[World], bool]  # whether an attempt, this one or one before, did what the use is for
     appends: bool = False  # whether it appends to a buffer: only then may a refused attempt change one
+    reads_back: bool = False  # whether it reads a record again after it made it durable
 
 
 def _faults(fs: PairFilesystem) -> list[Fault]:
@@ -436,11 +495,13 @@ def _state(world: World) -> Any:
 
 async def _attempt(world: World, use: Use, fault: Fault | None = None) -> bool:
     """Whether an error ended the attempt, in which `fault` comes."""
-    world.fs.attempt(fault)
+    world.fs.attempt(fault, use.appends, use.reads_back)
     try:
         await use.attempt(world)
     except (*STOPPED, *world.stops):
         return True
+    finally:
+        world.fs.over()
     return False
 
 
