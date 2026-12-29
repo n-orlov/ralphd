@@ -968,9 +968,11 @@ failed directory fsync is raised to the caller. A crash can leave a temporary fi
 `.<record>.<random>.tmp`, which is never read as a record. A record is one canonical JSON object whose
 arrays and objects nest at most 100 deep, itself included. That bound is the record's, not the codec's:
 a deeper value is refused before any file is touched, and a deeper file is unreadable. A
-missing path reads as no record. A path is missing only where its status says so: a read that fails with
-"no such file" while something is at the path, or after the file was opened, is unreadable, and so is a
-path whose status cannot be told. Anything else that cannot be read as that record is unreadable and is never replaced by a default: a torn, empty, non-canonical, too deeply nested or wrongly typed file,
+missing path reads as no record. A path is missing only where two operations in a row find nothing there, a
+read and then a look or one look after another. Where the look finds something, the read failed or another
+process has just made the file: it is read once more, and is unreadable if that fails too. A read that
+fails after the file was opened is unreadable whatever its error says, and so is a path whose status cannot
+be told. Anything else that cannot be read as that record is unreadable and is never replaced by a default: a torn, empty, non-canonical, too deeply nested or wrongly typed file,
 a directory, FIFO or dangling symlink at the path, or an I/O error. Each file operation goes through a filesystem seam,
 as do taking and releasing a run's lock, making a directory and creating a file that must be new, so a
 test can record the order of the steps or make one fail.
@@ -1493,7 +1495,8 @@ read found the buffer unreadable, and at an append over a torn line, the file is
 directory are synced before anything is appended, advertised or sent on top of it. What was held goes
 before that begins, so a step of it that fails ends that use, and the next one, whichever it is, starts
 over. An append looks at the events directory before it reads or changes the buffer, so a look that fails
-there leaves the file as it was. Each buffer is recovered by itself, also after the events directory was once not
+there leaves the file as it was; after one, or after a listing of the directory that failed, every buffer
+is recovered before its next use. Each buffer is recovered by itself, also after the events directory was once not
 there, so one that cannot be read ends the uses of that buffer, and any scan, and costs another run
 nothing. Events are sent by reading the file forward, once over a link, each line judged when it is read.
 Judged lines are kept only for a file of at most 64 KiB.
@@ -1516,7 +1519,11 @@ there, or that cannot be read, has no facts any more: it is looked for at each u
 found in its place is read and made durable, file and directory, before anything rests on it. A directory
 that is found not there, at the start or later, has every file in it read and synced, and then itself,
 before anything in it is used again or it counts as holding nothing; of the event buffers, each is read
-and synced by itself before it is used. Not there is only what a look finds not there: where the look at a
+and synced by itself before it is used. After a failed read, write or sync of a watermark, an event source, or
+a command's log or key, that file is read again, and it and its directory are synced, before the next use
+of it, a `hello` included. Not there is only what two looks in a row find not there. Where only the first one
+says so, a write is refused as after any look that failed, and any other use first makes durable the
+directory and all it holds, or the one file that a read missed. Where the look at a
 directory, a watermark, the binding or a buffer fails, the use fails like one whose read failed, nothing is
 written or sent on it and what is owed stays owed.
 

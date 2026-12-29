@@ -13,10 +13,11 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
+from ralphd.dist.protocol import codec
 from ralphd.dist.protocol.durable import UnreadableRecord
 from ralphd.testing.distfake import manifests
 from ralphd.testing.distfake.launcher_answers import ScriptedLauncher, reply
-from tests.component.distributed.test_dist_worker_buffer_facts import RUN, Link, event
+from tests.component.distributed.test_dist_worker_buffer_facts import RUN, Link, event, line
 from tests.component.distributed.test_dist_worker_buffer_facts_faults import first_effect, torn_and_held
 from tests.component.distributed.test_dist_worker_unreadable_faults import worker
 
@@ -62,6 +63,59 @@ async def test_a_failed_look_at_the_directory_leaves_a_torn_buffer_as_it_was(tmp
         ops = fs.tried[start:]
         read_and_made_durable(ops[: first_effect(fs.tried, start) - start], world.path)
         assert records.last_buffered(RUN, 1)["seq"] == 3 and not records.found_unreadable(again=False)
+
+
+OWED = {  # what leaves the buffer owed -> (the operation that fails, of the write)
+    "trim_dir_sync": ("fsync_dir", lambda records: records.move_watermark(RUN, 1, 2)),
+    "append_part": ("write", lambda records: records.buffer_event(event(4))),
+    "append_sync": ("fsync", lambda records: records.buffer_event(event(4))),
+}
+
+
+@pytest.mark.parametrize("use", ["append", "look_up", "trim"])
+@pytest.mark.parametrize("owed", OWED)
+async def test_one_look_that_finds_nothing_is_no_absence_of_a_directory_that_is_there(
+    tmp_path, owed: str, use: str
+) -> None:
+    """Nothing was moved away: the look at the directory failed, whatever its error says."""
+    records, fs = await worker(tmp_path)
+    for seq in (1, 2, 3):
+        await records.buffer_event(event(seq))
+    path = Path(records._buffer_path(RUN, 1))
+    step, write = OWED[owed]
+    target = str(path.parent) if step == "fsync_dir" else str(path)
+    fs.failing = lambda found, where: (found, where) == (step, target)
+    with pytest.raises(OSError):
+        await write(records)
+    fs.failing = lambda found, where: False
+    if owed == "append_part":
+        with open(path, "ab") as file:
+            file.write(line(4)[:40])
+    held = path.read_bytes()
+    after = [codec.decode(one)["seq"] for one in held.split(b"\n")[:-1]][-1] + 1
+
+    async def attempt() -> None:
+        if use == "append":
+            await records.buffer_event(event(after))
+        elif use == "look_up":
+            assert records.last_buffered(RUN, 1)["seq"] == after - 1
+        else:
+            await records.move_watermark(RUN, 1, 3)
+
+    fs.fail_once("lstat", str(path.parent), 1, errno.ENOENT)
+    start = len(fs.tried)
+    if use == "append":  # which that look ends
+        with pytest.raises((OSError, UnreadableRecord)):
+            await attempt()
+        assert fs.failed is not None and path.read_bytes() == held
+        assert ("open_read", str(path)) not in fs.tried[start:], "it was not read after the look failed"
+        assert str(path) not in records._held and records.found_unreadable(again=False)
+        another_run_goes_on(records)
+        start = len(fs.tried)
+    await attempt()  # the others recover the buffer after it, before they use anything of it
+    assert fs.failed is not None
+    read_and_made_durable(fs.tried[max(start, fs.failed) :], str(path))
+    assert not records.found_unreadable(again=False)
 
 
 async def reported(root: Path):
