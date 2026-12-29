@@ -263,14 +263,17 @@ class WorkerRecords:
         name: str,
         read: Mapping[str, Mapping[str, Any] | None] | None = None,
         moved: Iterable[Mapping[str, Any]] = (),
+        *,
+        logged: bool = False,
     ) -> None:
         """Make durable what is owed in the directory `name`, and only then remove what was owed: a
         durable write apart (`_write_assignment`), nothing else removes it.
 
         `read` holds what each assignment record path was just read to hold, ``None`` for nothing.
         Each record's file is synced, then the state directory and the directory. `moved` are those of
-        the records whose move, to ``live`` or to its tuple, these syncs make durable. With the
-        directory not there nothing is synced, so nothing is removed."""
+        the records whose move, to ``live`` or to its tuple, these syncs make durable. `logged` says
+        that the entries of the evidence log are owed. With the directory not there nothing is synced,
+        so nothing is removed."""
         read = read or {}
         directory = self._path(name)
         files = [path for path, record in read.items() if record is not None]
@@ -287,7 +290,7 @@ class WorkerRecords:
         for path in files:
             self._sync_file(path)
         self.fs.fsync_dir(self.state_dir)
-        if read or entries:  # a directory that was just made holds nothing to make durable
+        if read or entries or logged:  # a directory that was just made holds nothing to make durable
             self.fs.fsync_dir(directory)
         self._unconfirmed.discard(name)
         if entries and name == ASSIGNMENTS_DIR:
@@ -295,6 +298,8 @@ class WorkerRecords:
         for path, record in read.items():
             self._void.pop(path, None)
             self._note(path, record)
+        if logged:
+            self._evidence_synced = True
         for record in moved:
             if record["state"] == "live":
                 self._marking.discard(record["assignment"])
@@ -989,11 +994,8 @@ class WorkerRecords:
         return not self._evidence_synced
 
     def _settle_evidence(self) -> None:
-        # with no directory there nothing is made durable, so it stays owed
-        if not self._evidence_synced and os.path.isdir(self._path(EVIDENCE_DIR)):
-            self.fs.fsync_dir(self._path(EVIDENCE_DIR))
-            self.fs.fsync_dir(self.state_dir)
-            self._evidence_synced = True
+        if not self._evidence_synced:
+            self._discharge(EVIDENCE_DIR, logged=True)  # still owed while there is no directory
 
     async def settle_evidence(self) -> None:
         """Make every logged entry durable."""
