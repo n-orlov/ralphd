@@ -31,10 +31,12 @@ are made durable before anything is decided by what it says (`durable_assignment
 that is owed (`live_owed`, `completion_owed`) is made durable by the write that makes it again, and
 until then only the run and epoch of a record that was durably there before are rested on: any other
 move confirms the record before it is made or refused. A directory whose creation was not confirmed,
-or that was not there when the process started, is made durable before the next use of what it holds.
+or that was once found not there, is made durable with what it holds before the next use of that.
 
-What is owed is removed by the syncs that make it durable (`WorkerRecords._discharge`) or by a write
-that is durable itself. With the directory not there nothing can be synced, so it stays owed.
+What is owed is removed by the syncs that make it durable, run after the path was read again
+(`WorkerRecords._discharge`), or by a write that is durable itself. With the directory not there
+nothing can be synced, so it stays owed. A record that was held and is found not there, or cannot be
+read, has no facts any more: whatever is found at its path later is made durable before it is used.
 """
 
 from __future__ import annotations
@@ -154,6 +156,9 @@ _BUFFER = re.compile(r"[0-9a-f]{64}\.[1-9][0-9]*\.jsonl\Z")
 _WATERMARK = re.compile(r"[0-9a-f]{64}\.[1-9][0-9]*\.json\Z")
 
 
+_NOTED = ("assignment", "run", "epoch", "state")  # what the facts of an assignment record are made of
+
+
 class RecordConflict(Exception):
     """A write that would change what is recorded, or move a state back. The record stands as it was."""
 
@@ -234,12 +239,12 @@ class WorkerRecords:
         self._pending: set[str] = set()  # the paths of the records last found ``pending``
         # the record paths to read again and make durable before the next use, with their run where known
         self._void: dict[str, str | None] = {}
-        # directories not made durable: made and not yet seen durably there, or not there at the start
+        # directories not made durable: made and not yet seen durably there, or found not there
         self._unconfirmed: set[str] = set()
         self._loaded = False  # whether every record's facts were read
-        self._settle()
         with contextlib.suppress(ScanFailed):  # listed again at the first use
-            self._load()
+            self._load(start=True)
+        self._settle()  # after the reading, so that what was read is durable
 
     def _settle(self) -> None:
         # a record renamed or a line appended but not yet synced when its writer died
@@ -270,33 +275,41 @@ class WorkerRecords:
         durable write apart (`_write_assignment`), nothing else removes it.
 
         `read` holds what each assignment record path was just read to hold, ``None`` for nothing.
-        Each record's file is synced, then the state directory and the directory. `moved` are those of
-        the records whose move, to ``live`` or to its tuple, these syncs make durable. `logged` says
-        that the entries of the evidence log are owed. With the directory not there nothing is synced,
-        so nothing is removed."""
-        read = read or {}
+        Each record's file is synced, then the state directory and the directory. A directory that is
+        itself owed has all it holds read and synced with it. `moved` are those of the records whose
+        move, to ``live`` or to its tuple, these syncs make durable. `logged` says that the entries of
+        the evidence log are owed. A path with nothing there stays owed: what is found at it later may
+        not be durable. With the directory not there nothing is synced, so nothing is removed."""
+        found = dict(read or {})
         directory = self._path(name)
-        files = [path for path, record in read.items() if record is not None]
-        if not files and not os.path.isdir(directory):
-            return
-        unconfirmed = name in self._unconfirmed
-        entries = self.fs.list_dir(directory) if unconfirmed else []
-        # what a directory's sync does not cover, or what came with one that was not there
-        if name == EVENTS_DIR:
-            files += self._buffers(entries)
-        elif name == ASSIGNMENTS_DIR:
-            others = (os.path.join(directory, entry) for entry in entries if _HASHED.match(entry))
-            files += [p for p in others if p not in read and os.path.isfile(p) and not os.path.islink(p)]
+        files = [path for path, record in found.items() if record is not None]
+        if not os.path.isdir(directory):
+            self._unconfirmed.add(name)
+            if not files:
+                for path in found:
+                    self._lose(path)
+                return
+        unconfirmed, entries, unread = name in self._unconfirmed, [], False
+        if unconfirmed:
+            entries = [entry for entry in self.fs.list_dir(directory) if not is_temporary(entry)]
+            if name == ASSIGNMENTS_DIR:
+                came = self._read_facts(os.path.join(directory, entry) for entry in entries if _HASHED.match(entry))
+                found.update(came)
+                files = [path for path, record in found.items() if record is not None]
+            else:
+                files, unread = self._read_files(os.path.join(directory, entry) for entry in entries)
         for path in files:
             self._sync_file(path)
         self.fs.fsync_dir(self.state_dir)
-        if read or entries or logged:  # a directory that was just made holds nothing to make durable
+        if found or entries or logged:  # a directory that was just made holds nothing to make durable
             self.fs.fsync_dir(directory)
-        self._unconfirmed.discard(name)
-        if entries and name == ASSIGNMENTS_DIR:
-            self._loaded = False  # it may hold records that no fact is of
-        for path, record in read.items():
-            self._void.pop(path, None)
+        if not unread:
+            self._unconfirmed.discard(name)
+        if unconfirmed and name == ASSIGNMENTS_DIR:
+            self._lose_unlisted(entries)
+        for path, record in found.items():
+            if record is not None:
+                self._void.pop(path, None)
             self._note(path, record)
         if logged:
             self._evidence_synced = True
@@ -306,9 +319,32 @@ class WorkerRecords:
             elif record["state"] in manifest.COMPLETE_STATES:
                 self._completed.add(record["assignment"])
 
+    def _read_facts(self, paths: Iterable[str]) -> dict[str, dict[str, Any] | None]:
+        """What `_note` keeps of each assignment record. One that cannot be read becomes void."""
+        found: dict[str, dict[str, Any] | None] = {}
+        for path in paths:
+            with contextlib.suppress(UnreadableRecord):
+                record = self._read_assignment(path)
+                found[path] = None if record is None else {name: record[name] for name in _NOTED}
+        return found
+
+    def _read_files(self, paths: Iterable[str]) -> tuple[list[str], bool]:
+        """The regular files among `paths`, each read, and whether one could not be: it may be read
+        later, so its directory stays owed."""
+        files, unread = [], False
+        for path in paths:
+            if os.path.isfile(path) and not os.path.islink(path):
+                try:
+                    self.fs.read(path)
+                except (OSError, UnreadableRecord):
+                    unread = True
+                else:
+                    files.append(path)
+        return files, unread
+
     def _check(self, name: str) -> None:
-        """Before what the directory `name` holds is used."""
-        if name in self._unconfirmed:
+        """Before what the directory `name` holds is used. One that is not there is owed from now on."""
+        if name in self._unconfirmed or not os.path.isdir(self._path(name)):
             self._discharge(name)
 
     def _check_listed(self, name: str) -> None:
@@ -484,14 +520,24 @@ class WorkerRecords:
 
     def assignment_in_turns(self, assignment: str, limit: int) -> Generator[bytes, None, dict[str, Any] | None]:
         """`assignment`, with at most `limit` bytes read between two empty pieces: a record holds its job's
-        payload, so it may be long."""
+        payload, so it may be long.
+
+        This may run in a reader's thread: it adds to what is owed, and leaves the rest to the others."""
         path = self._assignment_path(assignment)
-        record = yield from read_record_in_turns(path, limit, self.fs)
+        try:
+            record = yield from read_record_in_turns(path, limit, self.fs)
+            if record is not None:
+                record = self._judged(path, record)
+        except UnreadableRecord:
+            self._void[path] = None  # no fact of it is rested on until it is read and made durable
+            raise
         if record is None:
+            if path in self._assigned:
+                self._void[path] = None  # as one that cannot be read
+            if not os.path.isdir(os.path.dirname(path)):
+                self._unconfirmed.add(ASSIGNMENTS_DIR)
             return None
-        record = self._judged(path, record)
-        # this may run in a reader's thread, so what is owed is left to the others
-        if path in self._void or ASSIGNMENTS_DIR in self._unconfirmed:
+        if path in self._void or path not in self._assigned or ASSIGNMENTS_DIR in self._unconfirmed:
             self._sync_file(path)
             self._confirm(path)
         return record
@@ -508,47 +554,78 @@ class WorkerRecords:
     def _assignment_at(
         self, path: str, confirm: Callable[[Mapping[str, Any]], bool] = lambda record: True
     ) -> dict[str, Any] | None:
-        """The record at `path`, read from disk and noted. One whose facts are void is made durable
-        before it is returned or found absent, unless `confirm` says that the caller does that itself:
-        its facts then stay void. So do they while its directory is not there."""
+        """The record at `path`, read from disk and noted. One whose facts are void, or that has none,
+        is made durable before it is returned or found absent, unless `confirm` says that the caller
+        does that itself: its facts then stay void. So do they while nothing is there."""
         record = self._read_assignment(path)
-        if path in self._void and record is not None and not confirm(record):
+        if record is not None and path not in self._assigned:
+            self._void.setdefault(path, record["run"])
+        # void with no run: a reader found it not there or unreadable, or the start did
+        if record is not None and self._void.get(path) is not None and not confirm(record):
             return record
         if path in self._void or ASSIGNMENTS_DIR in self._unconfirmed:
             self._discharge(ASSIGNMENTS_DIR, {path: record})
         else:
             self._note(path, record)
+            if record is None:
+                self._check(ASSIGNMENTS_DIR)  # which may not be there itself
         return record
 
     def _read_assignment(self, path: str) -> dict[str, Any] | None:
-        record = read_record(path, None, self.fs)
-        return None if record is None else self._judged(path, record)
+        """The record at `path` as it reads. One that cannot be read has no facts any more."""
+        try:
+            record = read_record(path, None, self.fs)
+            return None if record is None else self._judged(path, record)
+        except UnreadableRecord:
+            self._lose(path)
+            self._void.setdefault(path, None)
+            raise
 
-    def _note(self, path: str, record: Mapping[str, Any] | None) -> None:
-        """Keep the facts of the record found at `path`. One that is not there, ``None``, leaves those
-        held as they are: no record is deleted, so it is looked for again at each use."""
-        if record is None:
-            return
-        held = self._assigned.get(path)
+    def _lose(self, path: str) -> None:
+        """Drop the facts of a record that is not there or cannot be read. Its check is owed until a
+        record is found at `path` and made durable, and each use of its run looks for one."""
+        held = self._forget(path)
+        if held is not None:
+            self._void[path] = held.run
+            self._completed.discard(held.assignment)
+
+    def _lose_unlisted(self, entries: Iterable[str]) -> None:
+        """`_lose` each record that is held and not among the `entries` of its directory."""
+        listed = {self._path(ASSIGNMENTS_DIR, entry) for entry in entries}
+        for path in self._assigned.keys() - listed:
+            self._lose(path)
+
+    def _forget(self, path: str) -> _Assigned | None:
+        held = self._assigned.pop(path, None)
         if held is not None:
             self._pending.discard(path)
             self._of_run[held.run].discard(path)
             if not self._of_run[held.run]:
                 del self._of_run[held.run]
+        return held
+
+    def _note(self, path: str, record: Mapping[str, Any] | None) -> None:
+        """Keep the facts of the record found at `path`, ``None`` for nothing there."""
+        if record is None:
+            self._lose(path)
+            return
+        self._forget(path)
         self._assigned[path] = _Assigned(record["assignment"], record["run"], record["epoch"])
         self._of_run.setdefault(record["run"], set()).add(path)
         if record["state"] == "pending":
             self._pending.add(path)
 
-    def _load(self, confirm: Callable[[Mapping[str, Any]], bool] = lambda record: True) -> None:
-        """Read the facts of every assignment record. An unreadable one, whose run is unknown, is read
-        again at each use of the facts."""
-        for match in self._listing(ASSIGNMENTS_DIR, _HASHED):
-            path = self._path(ASSIGNMENTS_DIR, match.string)
-            try:
-                self._assignment_at(path, confirm)
-            except UnreadableRecord:
-                self._void.setdefault(path, None)
+    def _load(self, *, start: bool = False) -> None:
+        """Read the facts of every assignment record that has none, and make those records durable: at
+        the `start`, `_settle` does. An unreadable one, whose run is unknown, is read again at each use
+        of the facts."""
+        listed = (self._path(ASSIGNMENTS_DIR, match.string) for match in self._listing(ASSIGNMENTS_DIR, _HASHED))
+        found = self._read_facts(path for path in listed if path not in self._assigned)
+        if start:
+            for path, record in found.items():
+                self._note(path, record)
+        elif found:
+            self._discharge(ASSIGNMENTS_DIR, found)
         self._loaded = True
 
     def _resolve(self, run: str | None, confirm: Callable[[Mapping[str, Any]], bool]) -> None:
@@ -556,7 +633,7 @@ class WorkerRecords:
         whose facts are void and may be among them."""
         self._check(ASSIGNMENTS_DIR)  # one that came back has its facts read anew
         if not self._loaded:
-            self._load(confirm)
+            self._load()
         for path, of in list(self._void.items()):
             if run is None or of is None or of == run:
                 self._assignment_at(path, confirm)
@@ -616,7 +693,9 @@ class WorkerRecords:
 
     def _every_record(self, confirm: Callable[[Mapping[str, Any]], bool]) -> list[dict[str, Any]]:
         records = []
-        for match in self._listing(ASSIGNMENTS_DIR, _HASHED):
+        matches = self._listing(ASSIGNMENTS_DIR, _HASHED)
+        self._lose_unlisted(match.string for match in matches)
+        for match in matches:
             record = self._assignment_at(self._path(ASSIGNMENTS_DIR, match.string), confirm)
             if record is None:
                 raise ScanFailed(f"{match.string} went while it was read")

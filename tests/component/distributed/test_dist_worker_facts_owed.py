@@ -6,6 +6,7 @@ a directory that was not there when the process started is made durable before a
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import os
 from pathlib import Path
@@ -17,8 +18,10 @@ from ralphd.testing.distfake import needs
 needs.require_websockets()
 
 from ralphd.dist.protocol import manifest
+from ralphd.dist.protocol.durable import UnreadableRecord
 from ralphd.dist.worker.commands import Commands
 from ralphd.dist.worker.records import ENTRY_DIRS, RecordConflict, ScanFailed, WorkerRecords
+from ralphd.testing.distfake import manifests
 from ralphd.testing.distfake.clock import FakeClock
 from ralphd.testing.distfake.fs import RecordingFilesystem
 from ralphd.testing.distfake.launcher_answers import ScriptedLauncher
@@ -97,7 +100,7 @@ async def owed_live_record(state: Path, disk: Disk) -> WorkerRecords:
 LOOKUPS = {
     "assignment": lambda records: records.assignment("a-1"),
     "durable_assignment": lambda records: records.durable_assignment("a-1"),
-    "pending": lambda records: records.pending() and None,  # what it names is read before anything
+    "pending": lambda records: records.pending() or None,
     "later": lambda records: records.later("run-1", 0) or None,
     "at_epoch": lambda records: records.at_epoch("run-1", 1),
 }
@@ -292,3 +295,237 @@ async def test_a_buffer_made_anew_is_made_durably_there(state) -> None:
     disk.ops.clear()
     await records.buffer_event(event(2))
     assert ("fsync_dir", str(state / "events")) in [(op.op, op.path) for op in disk.ops]
+
+
+# ---- a record that went, was looked for, and came back --------------------------------------------
+
+
+def moved_out(records: WorkerRecords, state: Path, assignment: str = "a-1") -> None:
+    Path(records._assignment_path(assignment)).rename(state.parent / f"away-{assignment}")
+
+
+def moved_in(records: WorkerRecords, state: Path, assignment: str = "a-1") -> None:
+    (state.parent / f"away-{assignment}").rename(records._assignment_path(assignment))
+
+
+def in_turns(records: WorkerRecords, assignment: str = "a-1") -> dict | None:
+    turns = records.assignment_in_turns(assignment, 1 << 20)
+    while True:
+        try:
+            next(turns)
+        except StopIteration as done:
+            return done.value
+
+
+async def said_hello(records: WorkerRecords, state: Path) -> None:
+    run_root = state.parent / "runs"
+    run_root.mkdir(exist_ok=True)
+    found = await hello(records, run_root)
+    assert (found["scan"], found["entries"]) == ("ok", [])
+
+
+ABSENCES = {**LOOKUPS, "in_turns": in_turns, "assignments": lambda records: records.assignments() or None}
+
+
+async def found_absent(records: WorkerRecords, state: Path, seen: str) -> None:
+    if seen == "hello":
+        await said_hello(records, state)
+    else:
+        assert ABSENCES[seen](records) is None
+
+
+async def durable_live_record(state: Path, disk: Disk) -> WorkerRecords:
+    records = await bound(state, disk)
+    await records.accept(assigned())
+    await records.mark_live("a-1")
+    return records
+
+
+@pytest.mark.parametrize(
+    ("live", "seen"),
+    [
+        *((owed_live_record, seen) for seen in (*ABSENCES, "hello")),
+        # `pending` reads no record that is live and not owed, so it never finds one gone
+        *((durable_live_record, seen) for seen in (*ABSENCES, "hello") if seen != "pending"),
+    ],
+)
+async def test_a_record_that_went_and_came_back_is_durable_before_a_command_rests_on_it(
+    state, tmp_path, live, seen
+) -> None:
+    disk = Disk()
+    records = await live(state, disk)
+    moved_out(records, state)
+    await found_absent(records, state, seen)
+    moved_in(records, state)
+    await admits_only_what_is_durable(records, disk, tmp_path / "runs")
+
+
+@pytest.mark.parametrize("use", ["assignment", "later", "at_epoch", "in_turns"])
+async def test_no_use_rests_on_a_returned_record_that_is_not_durable(state, use) -> None:
+    disk = Disk()
+    records = await owed_live_record(state, disk)
+    moved_out(records, state)
+    assert in_turns(records) is None  # a reader's look, which reads no other fact
+    moved_in(records, state)
+    for step in ("fsync", "fsync_dir"):
+        disk.failing = step
+        with pytest.raises(OSError):
+            ABSENCES[use](records)
+    disk.failing = None
+    assert ABSENCES[use](records)
+
+
+@pytest.mark.parametrize("seen", ["durable_assignment", "in_turns", "hello"])
+async def test_what_a_directory_that_went_holds_is_owed_when_another_record_was_looked_for(
+    state, tmp_path, seen
+) -> None:
+    disk = Disk()
+    records = await durable_live_record(state, disk)
+    away(state)
+    if seen == "hello":
+        await said_hello(records, state)
+    else:
+        look = {"durable_assignment": records.durable_assignment, "in_turns": lambda a: in_turns(records, a)}
+        assert look[seen]("a-other") is None
+    back(state)
+    await admits_only_what_is_durable(records, disk, tmp_path / "runs")
+
+
+@pytest.mark.parametrize("seen", ["durable_assignment", "in_turns"])
+async def test_a_record_that_could_not_be_read_is_durable_before_a_command_rests_on_it(
+    state, tmp_path, seen
+) -> None:
+    disk = Disk()
+    records = await owed_live_record(state, disk)
+    records.durable_assignment("a-1")  # nothing of the file is owed now
+    moved_out(records, state)
+    Path(records._assignment_path("a-1")).write_bytes(b"{")
+    with pytest.raises(UnreadableRecord):
+        ABSENCES[seen](records)
+    moved_in(records, state)
+    await admits_only_what_is_durable(records, disk, tmp_path / "runs")
+
+
+@pytest.mark.parametrize("failed", [None, "fsync_dir"])
+async def test_a_later_epoch_that_went_and_came_back_still_refuses_an_older_one(state, failed) -> None:
+    disk = Disk()
+    records = await bound(state, disk)
+    disk.failing = failed
+    with pytest.raises(OSError) if failed else contextlib.nullcontext():
+        await records.accept(assigned(epoch=2, assignment="a-2"))
+    disk.failing = None
+    moved_out(records, state, "a-2")
+    assert records.later("run-1", 1) == [] == records.pending()
+    moved_in(records, state, "a-2")
+    with pytest.raises(RecordConflict, match="older epoch"):
+        await records.accept(assigned())
+
+
+async def test_a_record_that_went_has_its_completion_tuple_owed_again(state) -> None:
+    records = await bound(state)
+    await records.accept(assigned())
+    await records.mark_live("a-1")
+    tuple_ = manifests.completion(1)
+    await records.finish("a-1", tuple_)
+    assert not records.completion_owed("a-1")
+    moved_out(records, state)
+    assert records.durable_assignment("a-1") is None and records.completion_owed("a-1")
+    moved_in(records, state)
+    await records.finish("a-1", tuple_)
+    assert not records.completion_owed("a-1")
+
+
+# ---- the order: read, then synced, then used --------------------------------------------------------
+
+
+async def test_a_hello_after_the_directory_came_back_reads_each_record_before_its_syncs(state, tmp_path) -> None:
+    await durable_live_record(state, Disk())
+    away(state)
+    disk = Disk()
+    records = WorkerRecords(state, fs=disk)
+    back(state)
+    disk.ops.clear()
+    assert [record["assignment"] for record in records.assignments()] == ["a-1"]
+    steps = [(op.op, op.path) for op in disk.ops]
+    path = records._assignment_path("a-1")
+    read = steps.index(("read", path))
+    assert read < steps.index(("fsync", path)) < steps.index(("fsync_dir", os.path.dirname(path)))
+
+
+async def test_no_command_rests_on_a_directory_whose_hello_could_not_make_it_durable(state, tmp_path) -> None:
+    await durable_live_record(state, Disk())
+    away(state)
+    disk = Disk()
+    records = WorkerRecords(state, fs=disk)
+    back(state)
+    disk.failing = "fsync"
+    (tmp_path / "runs").mkdir()
+    assert (await hello(records, tmp_path / "runs"))["scan"] == "failed"
+    await admits_only_what_is_durable(records, disk, tmp_path / "runs")
+
+
+@pytest.mark.parametrize("name", ENTRY_DIRS)
+async def test_what_came_back_with_its_directory_is_read_and_then_synced(state, name) -> None:
+    await fill(await bound(state))
+    away(state, name)
+    disk = Disk()
+    records = WorkerRecords(state, fs=disk)
+    back(state, name)
+    disk.ops.clear()
+    assert USES[name](records)
+    steps = [(op.op, op.path) for op in disk.ops]
+    synced = steps.index(("fsync_dir", str(state / name)))
+    for path in (state / name).iterdir():
+        assert steps.index(("read", str(path))) < steps.index(("fsync", str(path))) < synced
+
+
+async def test_a_start_reads_the_records_and_then_syncs_their_directory(state) -> None:
+    await durable_live_record(state, Disk())
+    disk = Disk()
+    records = WorkerRecords(state, fs=disk)
+    steps = [(op.op, op.path) for op in disk.ops]
+    path = records._assignment_path("a-1")
+    assert steps.index(("read", path)) < steps.index(("fsync_dir", os.path.dirname(path)))
+
+
+class Unlisted(Disk):
+    """Cannot list `assignments` while `blind`, nor open a file whose name ends with `closed`."""
+
+    blind = False
+    closed: str | None = None
+
+    def list_dir(self, directory: str) -> list[str]:
+        if self.blind and os.path.basename(directory) == "assignments":
+            raise OSError(errno.EIO, "no listing")
+        return super().list_dir(directory)
+
+    def open_read(self, path: str) -> tuple[int, os.stat_result]:
+        if self.closed and path.endswith(self.closed):
+            raise OSError(errno.EIO, "no read")
+        return super().open_read(path)
+
+
+async def test_records_that_a_start_could_not_list_are_durable_before_a_command_rests_on_them(
+    state, tmp_path
+) -> None:
+    await durable_live_record(state, Disk())
+    disk = Unlisted()
+    disk.blind = True
+    records = WorkerRecords(state, fs=disk)
+    disk.blind = False
+    await admits_only_what_is_durable(records, disk, tmp_path / "runs")
+
+
+async def test_a_log_that_came_back_unreadable_is_reported_so_and_stays_owed(state) -> None:
+    await fill(await bound(state))
+    away(state, "commands")
+    disk = Unlisted()
+    records = WorkerRecords(state, fs=disk)
+    back(state, "commands")
+    disk.closed = os.path.basename(records._command_path("c-1"))
+    assert records.command("c-1")["state"] == "unreadable"
+    disk.closed = None
+    disk.ops.clear()
+    assert records.command("c-1")["state"] == "done"
+    path = records._command_path("c-1")
+    assert {("fsync", path), ("fsync_dir", os.path.dirname(path))} <= {(op.op, op.path) for op in disk.ops}

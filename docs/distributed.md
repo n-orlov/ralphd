@@ -1486,8 +1486,7 @@ events strictly below it: the event at the watermark stays, and so does the buff
 below the watermark.
 
 Memory holds a few facts per assignment record (its assignment, run, epoch and whether it is
-`pending`), read from disk when the process starts and changed only once a write is durable. No record
-is deleted, so the facts of one that is not found stay, and it is looked for again at each use. They say
+`pending`), read from disk when the process starts and changed only once a write is durable. They say
 where to look: a decision that rests on a record reads that one record, so that the admission of a
 command, the checks of an `assignment` frame and of a committed position and a launch retry read no
 record of another run. After a failed write or sync of a record the file is read again, and it and its
@@ -1495,10 +1494,13 @@ directory are made durable before anything is decided by what it says, the refus
 move to `live` or a completion tuple that is owed is made durable by writing that move again; until then
 only the run and epoch of a record that was durably there before the move are rested on. A directory
 whose creation was not confirmed is made durable before the next write in it. What is owed after a
-failed write or sync goes only with the syncs that make it durable, or with a later write that is durable
-itself: while the directory is not there nothing can be synced, so it stays owed, and a `hello` is
-allowed all the same. A directory that was not there when the process started is synced before anything
-in it is used, with each assignment record or event buffer in it.
+failed write or sync goes only with the syncs that make it durable, run after the file was read again, or
+with a later write that is durable itself: while the directory is not there nothing can be synced, so it
+stays owed, and a `hello` is allowed all the same. The worker deletes no record. One that is found not
+there, or that cannot be read, has no facts any more: it is looked for at each use of its run, and what is
+found in its place is read and made durable, file and directory, before anything rests on it. A directory
+that is found not there, at the start or later, has every file in it read and synced, and then itself,
+before anything in it is used again.
 
 One serializer (`ralphd.dist.worker.serializer`) carries every write. A scan holds it from its first
 query until its hello is sent: only the scan's own observations are appended meanwhile, and every other
