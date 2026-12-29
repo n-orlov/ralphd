@@ -75,6 +75,8 @@ WATERMARKS_DIR = "watermarks"
 SOURCES_DIR = "sources"
 # the records and logs: while no catalogue is bound, none of them holds anything
 ENTRY_DIRS: tuple[str, ...] = (ASSIGNMENTS_DIR, COMMANDS_DIR, EVIDENCE_DIR, EVENTS_DIR, WATERMARKS_DIR, SOURCES_DIR)
+# those of which a write that failed is itself remembered as owed (`_void`, `evidence_owed`)
+_OWED_BY_ENTRY = (ASSIGNMENTS_DIR, EVIDENCE_DIR)
 
 # the states an assignment record may move to; a state never moves back
 MOVES: Mapping[str, tuple[str, ...]] = {
@@ -241,6 +243,8 @@ class WorkerRecords:
         self._void: dict[str, str | None] = {}
         # directories not made durable: made and not yet seen durably there, or found not there
         self._unconfirmed: set[str] = set()
+        # those of them that this process made, with nothing in them, and no write since was durable
+        self._new: set[str] = set()
         self._loaded = False  # whether every record's facts were read
         with contextlib.suppress(ScanFailed):  # listed again at the first use
             self._load(start=True)
@@ -272,7 +276,7 @@ class WorkerRecords:
         logged: bool = False,
     ) -> None:
         """Make durable what is owed in the directory `name`, and only then remove what was owed: a
-        durable write apart (`_write_assignment`), nothing else removes it.
+        durable write apart (`_write_assignment`, `_written`), nothing else removes it.
 
         `read` holds what each assignment record path was just read to hold, ``None`` for nothing.
         Each record's file is synced, then the state directory and the directory. A directory that is
@@ -284,7 +288,7 @@ class WorkerRecords:
         directory = self._path(name)
         files = [path for path, record in found.items() if record is not None]
         if not os.path.isdir(directory):
-            self._unconfirmed.add(name)
+            self._gone(name)
             if not files:
                 for path in found:
                     self._lose(path)
@@ -301,10 +305,10 @@ class WorkerRecords:
         for path in files:
             self._sync_file(path)
         self.fs.fsync_dir(self.state_dir)
-        if found or entries or logged:  # a directory that was just made holds nothing to make durable
-            self.fs.fsync_dir(directory)
+        self.fs.fsync_dir(directory)
         if not unread:
             self._unconfirmed.discard(name)
+            self._new.discard(name)
         if unconfirmed and name == ASSIGNMENTS_DIR:
             self._lose_unlisted(entries)
         for path, record in found.items():
@@ -343,9 +347,17 @@ class WorkerRecords:
         return files, unread
 
     def _check(self, name: str) -> None:
-        """Before what the directory `name` holds is used. One that is not there is owed from now on."""
-        if name in self._unconfirmed or not os.path.isdir(self._path(name)):
+        """Before what the directory `name` holds is used. One that is not there is owed from now on.
+        One that this process made holds only what its own failed writes left: it stays owed, and where
+        each of those is owed by itself, that is what the use waits for."""
+        owed = name in self._unconfirmed and not (name in self._new and name in _OWED_BY_ENTRY)
+        if owed or not os.path.isdir(self._path(name)):
             self._discharge(name)
+
+    def _gone(self, name: str) -> None:
+        """The directory `name` is not there. Whatever is found there later is owed, read or not."""
+        self._unconfirmed.add(name)
+        self._new.discard(name)
 
     def _check_listed(self, name: str) -> None:
         """`_check` before a listing: what cannot be made durable fails the scan, and is never taken
@@ -378,18 +390,35 @@ class WorkerRecords:
     def _source_path(self, run: str, epoch: int) -> str:
         return self._path(SOURCES_DIR, f"{_digest(run)}.{epoch}.json")
 
-    def _directory(self, name: str) -> str:
-        """The directory `name`, durably there."""
+    def _directory(self, name: str) -> None:
+        """Before a write into the directory `name`: it is durably there. One that this makes, and that
+        holds nothing, stays owed until that write is durable, which `_written` is then told."""
         directory = self._path(name)
         if not os.path.isdir(directory):
-            self._unconfirmed.add(name)
+            self._gone(name)
             self.fs.make_dir(directory)
-        self._check(name)
-        return directory
+            if not self.fs.list_dir(directory):
+                self.fs.fsync_dir(self.state_dir)
+                self._new.add(name)
+                return
+        if name in self._unconfirmed:
+            self._discharge(name)
+
+    def _written(self, name: str) -> None:
+        """A write into the directory `name` was just made durable: its file, then the directory. One
+        that `_directory` made for it, and made durable in the state directory, is no longer owed."""
+        if name in self._new:
+            self._unconfirmed.discard(name)
+            self._new.discard(name)
 
     def _replace(self, path: str, record: Mapping[str, Any]) -> None:
-        self._directory(os.path.relpath(os.path.dirname(path), self.state_dir))
+        self._directory(os.path.basename(os.path.dirname(path)))
+        self._put(path, record)
+
+    def _put(self, path: str, record: Mapping[str, Any]) -> None:
+        """Write `record` durably into its directory, which `_directory` was called for."""
         write_record(path, record, self.fs)
+        self._written(os.path.basename(os.path.dirname(path)))
 
     def _confirm(self, path: str) -> None:
         """A record that is there already may be one whose directory sync failed."""
@@ -535,7 +564,7 @@ class WorkerRecords:
             if path in self._assigned:
                 self._void[path] = None  # as one that cannot be read
             if not os.path.isdir(os.path.dirname(path)):
-                self._unconfirmed.add(ASSIGNMENTS_DIR)
+                self._gone(ASSIGNMENTS_DIR)
             return None
         if path in self._void or path not in self._assigned or ASSIGNMENTS_DIR in self._unconfirmed:
             self._sync_file(path)
@@ -729,7 +758,7 @@ class WorkerRecords:
     def _write_assignment(self, path: str, record: Mapping[str, Any]) -> None:
         self._directory(ASSIGNMENTS_DIR)  # which confirms what it holds, where it is itself owed
         self._void[path] = record["run"]  # until the write is durable
-        self._replace(path, record)
+        self._put(path, record)
         # the write is durable: what was owed of the record, and of the move it shows, is done
         del self._void[path]
         if record["state"] == "live":
@@ -1183,6 +1212,7 @@ class WorkerRecords:
             self.fs.close(fd)
         if cold or made:
             self.fs.fsync_dir(os.path.dirname(path))
+            self._written(EVENTS_DIR)
         self._tails[path] = record
 
     async def buffer_event(self, event: Mapping[str, Any]) -> None:

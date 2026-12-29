@@ -577,3 +577,126 @@ async def test_a_write_that_fails_is_owed_when_its_directory_came_back_at_that_w
         records.durable_assignment("a-1")
     disk.failing = None
     assert records.durable_assignment("a-1")["state"] == "live"
+
+
+# ---- a directory that is there and holds nothing ----------------------------------------------------
+
+
+def synced_dirs(disk: RecordingFilesystem) -> set[str]:
+    return {op.path for op in disk.ops if op.op == "fsync_dir"}
+
+
+async def after_a_failed_move(state: Path, disk: Disk) -> WorkerRecords:
+    """The directory went after a failed `mark_live`, and was looked for."""
+    records = await owed_live_record(state, disk)
+    away(state)
+    return records
+
+
+async def after_a_start(state: Path, disk: Disk) -> WorkerRecords:
+    """The directory was not there when the process started."""
+    await durable_live_record(state, Disk())
+    away(state)
+    return WorkerRecords(state, fs=disk)
+
+
+@pytest.mark.parametrize("first", [after_a_failed_move, after_a_start])
+@pytest.mark.parametrize("seen", [*LOOKUPS, "assignments", "hello"])
+async def test_a_directory_that_came_back_empty_stays_owed_until_it_is_synced(state, tmp_path, first, seen) -> None:
+    disk = Disk()
+    records = await first(state, disk)
+    await found_absent(records, state, seen)
+    (state / "assignments").mkdir()
+    disk.failing = "fsync_dir"
+    for _ in range(2):
+        if seen == "hello":
+            assert (await hello(records, tmp_path / "runs"))["scan"] == "failed"
+        else:
+            with pytest.raises((OSError, ScanFailed)):
+                ABSENCES[seen](records)
+        assert "assignments" in records._unconfirmed
+    disk.failing = None
+    disk.ops.clear()
+    await found_absent(records, state, seen)
+    assert {str(state / "assignments"), records.state_dir} <= synced_dirs(disk)
+    assert "assignments" not in records._unconfirmed
+    # now the first directory comes back, with its record
+    (state / "assignments").rmdir()
+    await found_absent(records, state, seen)
+    back(state)
+    await admits_only_what_is_durable(records, disk, tmp_path / "runs")
+
+
+@pytest.mark.parametrize("name", ENTRY_DIRS)
+async def test_each_directory_that_came_back_empty_is_synced_before_it_counts_as_empty(state, name) -> None:
+    disk = Refusing()
+    records = await bound(state, disk)
+    assert not USES[name](records)  # there is none yet
+    (state / name).mkdir()
+    disk.refused = name
+    for _ in range(2):
+        with pytest.raises((OSError, ScanFailed)):
+            USES[name](records)
+    disk.refused = None
+    disk.ops.clear()
+    assert not USES[name](records)
+    assert {str(state / name), records.state_dir} <= synced_dirs(disk)
+    disk.ops.clear()
+    assert not USES[name](records)
+    assert not synced_dirs(disk), "once durable, nothing is owed"
+
+
+async def test_a_directory_made_for_a_write_that_failed_is_synced_before_it_counts_as_empty(state) -> None:
+    disk = Disk()
+    records = await bound(state, disk)
+    disk.failing = "rename"
+    with pytest.raises(OSError):
+        await records.accept(assigned())
+    disk.failing = "fsync_dir"
+    for _ in range(2):
+        with pytest.raises(OSError):
+            records.durable_assignment("a-1")
+    disk.failing = None
+    disk.ops.clear()
+    assert records.durable_assignment("a-1") is None
+    assert {str(state / "assignments"), records.state_dir} <= synced_dirs(disk)
+
+
+WRITES = {
+    "assignments": lambda records: records.accept(assigned()),
+    "commands": lambda records: records.begin_command("c-1", BINDING),
+    "evidence": lambda records: records.log_evidence(manifest.OBSERVATION_KIND, {"run": "run-1"}),
+    "events": lambda records: records.buffer_event(event(1)),
+    "watermarks": lambda records: records.move_watermark("run-1", 1, 1),
+    "sources": lambda records: records.record_source("run-1", 1, "8", "42"),
+}
+
+
+@pytest.mark.parametrize("name", ENTRY_DIRS)
+async def test_the_first_write_into_a_directory_it_made_leaves_nothing_owed(state, name) -> None:
+    disk = Refusing()
+    records = await bound(state, disk)
+    disk.refused = name
+    with pytest.raises(OSError):
+        await WRITES[name](records)
+    for _ in range(2):
+        assert name in records._unconfirmed
+        with pytest.raises((OSError, ScanFailed)):
+            if name == "evidence":  # which is read as it is, and made durable before any of it is sent
+                await records.settle_evidence()
+            else:
+                USES[name](records)
+    disk.refused = None
+    await WRITES[name](records)
+    disk.ops.clear()
+    assert USES[name](records)
+    assert not [op for op in disk.ops if op.op in ("fsync", "fsync_dir")]
+    fresh = state.parent / "fresh"
+    fresh.mkdir()
+    disk = Refusing()
+    records = await bound(fresh, disk)
+    await WRITES[name](records)
+    assert {str(fresh / name), records.state_dir} <= synced_dirs(disk)
+    disk.ops.clear()
+    assert USES[name](records)
+    assert not [op for op in disk.ops if op.op in ("fsync", "fsync_dir")]

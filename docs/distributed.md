@@ -1500,7 +1500,7 @@ stays owed, and a `hello` is allowed all the same. The worker deletes no record.
 there, or that cannot be read, has no facts any more: it is looked for at each use of its run, and what is
 found in its place is read and made durable, file and directory, before anything rests on it. A directory
 that is found not there, at the start or later, has every file in it read and synced, and then itself,
-before anything in it is used again.
+before anything in it is used again or it counts as holding nothing.
 
 One serializer (`ralphd.dist.worker.serializer`) carries every write. A scan holds it from its first
 query until its hello is sent: only the scan's own observations are appended meanwhile, and every other
