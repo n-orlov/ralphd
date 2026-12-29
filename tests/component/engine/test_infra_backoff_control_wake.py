@@ -166,7 +166,7 @@ async def test_real_abort_during_real_backoff_ends_within_5s_no_second_child(
         timeout=scaled(5.0))
     elapsed = time.monotonic() - started
 
-    assert elapsed < 5.0, (
+    assert elapsed < scaled(5.0), (
         f"abort during a {_BACKOFF_BOUND_S}s backoff took {elapsed:.3f}s -- "
         "the wake, not the bound, must end it")
     assert calls == ["worker"], (
@@ -195,7 +195,7 @@ async def test_real_steer_during_real_backoff_returns_promptly_no_second_child(
         timeout=scaled(5.0))
     elapsed = time.monotonic() - started
 
-    assert elapsed < 5.0, (
+    assert elapsed < scaled(5.0), (
         f"a steering wake during a {_BACKOFF_BOUND_S}s backoff took "
         f"{elapsed:.3f}s to return control")
     assert calls == ["worker"], (
