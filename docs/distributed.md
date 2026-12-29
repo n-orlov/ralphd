@@ -1488,10 +1488,11 @@ below the watermark.
 Of each buffer memory holds the seq of its first line, its last record, its length and whether a torn line
 ends it, so the last buffered event, where reading of the source resumes, is what a completion counts and
 bounds a committed position, is known without reading the file. These are held only while the file and its
-directory are durably as they say. At the first use after a start, after a failed write or sync, and after a
-read found the buffer unreadable, the file is read whole and it and its directory are synced before
-anything is appended, advertised or sent on top of it. A step of this that fails ends that use, and the
-next one starts over. Each buffer is recovered by itself, also after the events directory was once not
+directory are durably as they say. At the first use after a start, after a failed write or sync, after a
+read found the buffer unreadable, and at an append over a torn line, the file is read whole and it and its
+directory are synced before anything is appended, advertised or sent on top of it. What was held goes
+before that begins, so a step of it that fails ends that use, and the next one, whichever it is, starts
+over. Each buffer is recovered by itself, also after the events directory was once not
 there, so one that cannot be read ends the uses of that buffer, and any scan, and costs another run
 nothing. Events are sent by reading the file forward, once over a link, each line judged when it is read.
 Judged lines are kept only for a file of at most 64 KiB.

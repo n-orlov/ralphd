@@ -122,6 +122,96 @@ async def test_nothing_of_a_buffer_is_used_before_its_recovery_ran_whole(tmp_pat
     assert wanted <= {name.rsplit(" #", 1)[0] for name in ran}, ran
 
 
+# ---- a buffer that is recovered again while facts of it are held --------------------------------------
+
+AGAIN = {  # what fails in the append over a torn last line: (operation, on which file or directory, nth, error)
+    "read": ("read_open", "events/buffer", 1, errno.EIO),
+    "read_gone": ("read_open", "events/buffer", 1, errno.ENOENT),
+    "file_synced": ("fsync", "events/buffer", 1, errno.EIO),
+    "file_closed": ("close", "events/buffer", 1, errno.EIO),
+    "state_dir_synced": ("fsync_dir", ".", 1, errno.EIO),
+    "events_dir_synced": ("fsync_dir", "events", 1, errno.EIO),
+    "torn_line_removed": ("rename", "events/buffer", 1, errno.EIO),
+    "removal_synced": ("fsync_dir", "events", 2, errno.EIO),
+    "appended": ("write", "events/buffer", 1, errno.EIO),
+}
+
+
+async def torn_and_held(root: Path, whole: int = 2) -> World:
+    """A buffer of `whole` events and a part of the next, whose facts a look-up has recovered and holds."""
+    records, fs = await worker(root)
+    await records.accept(manifests.assignment_frame(1))
+    for seq in range(1, whole + 1):
+        await records.buffer_event(event(seq))
+    path = records._buffer_path(RUN, 1)
+    fs.failing = lambda found, where: (found, where) == ("write", path)
+    with pytest.raises(OSError):
+        await records.buffer_event(event(whole + 1))
+    fs.failing = lambda found, where: False
+    with open(path, "ab") as file:
+        file.write(line(whole + 1)[:40])  # as much of it as the failed append wrote
+    last = records.last_buffered(RUN, 1)
+    assert (last and last["seq"]) == (whole or None)
+    start = len(fs.tried)
+    records.last_buffered(RUN, 1)
+    assert fs.tried[start:] == []  # from memory now
+    return World(records, fs, path, (ScanFailed,), {"root": root, "next": whole + 1})
+
+
+def owed_again(name: str, whole: int = 2):
+    """That buffer, once the append that was to remove the torn line failed at the step `name`."""
+
+    async def make(root: Path) -> World:
+        world = await torn_and_held(root, whole)
+        step, where, nth, code = AGAIN[name]
+        base = Path(world.records.state_dir)
+        world.fs.fail_once(step, world.path if where == "events/buffer" else str(base / where), nth, code)
+        with pytest.raises((OSError, UnreadableRecord)):
+            await append(world)
+        assert world.fs.failed is not None
+        return world
+
+    return make
+
+
+@pytest.mark.parametrize(
+    ("name", "whole", "use"),
+    [(name, 2, use) for name in AGAIN for use in USES] + [(name, 0, "append") for name in AGAIN],
+)
+async def test_no_fact_held_before_a_recovery_that_failed_is_used_after_it(
+    tmp_path, name: str, whole: int, use: str
+) -> None:
+    ran = await probe(owed_again(name, whole), USES[use], tmp_path, DAMAGES if whole else {})
+    path = f"events/{hashlib.sha256(RUN.encode()).hexdigest()}.1.jsonl"
+    wanted = {f"EIO at {op}" for op in (f"read_open {path}", f"fsync {path}", "fsync_dir .", "fsync_dir events")}
+    assert wanted | {f"ENOENT at read_open {path}"} <= {one.rsplit(" #", 1)[0] for one in ran}, ran
+
+
+@pytest.mark.parametrize("name", ["read", "file_synced", "state_dir_synced", "events_dir_synced"])
+async def test_a_link_that_is_sending_sends_nothing_more_after_a_recovery_that_failed(tmp_path, name: str) -> None:
+    world = await torn_and_held(tmp_path)
+    fs, path = world.fs, world.path
+    link = world.of["link"] = Link(world.records, window=1, sent=fs.sent)
+    await link.welcome()
+    assert link.events() == [1]  # the window holds back the second, read forward so far
+    step, where, _, code = AGAIN[name]
+    target = path if where == "events/buffer" else str(Path(world.records.state_dir) / where)
+    fs.fail_once(step, target, 1, code)
+    with pytest.raises((OSError, UnreadableRecord)):
+        await append(world)
+    fs.failing = lambda found, at: (found, at) == (step, target)
+    link.session.window = 2
+    with contextlib.suppress(OSError, UnreadableRecord):
+        await link.session.publish()
+    assert link.events() == [1]
+    fs.failing = lambda found, at: False
+    start = len(fs.tried)
+    await link.session.publish()
+    assert link.events() == [1, 2]
+    done = iter(fs.tried[start : first_effect(fs.tried, start)])
+    assert all(one in done for one in [("open_read", path), ("fsync", path), ("fsync_dir", str(Path(path).parent))])
+
+
 FIRST = {  # the step of the first append of all that fails -> the uses that have something to rest on
     "state_dir": ("append",),
     "write": ("append",),
@@ -305,6 +395,7 @@ OWED = {
     "after_a_start": (started(owed_buffer("write")), ("append", "look_up", "hello", "send", "trim")),
     "first_append": (owed_first_append("fsync_dir"), ("append", "look_up", "hello", "send")),
     "beside_another": (owed_beside_another("fsync"), ("append", "look_up", "send")),
+    "recovered_again": (owed_again("events_dir_synced"), ("append", "look_up", "hello", "send", "trim")),
 }
 
 

@@ -1538,7 +1538,10 @@ class WorkerRecords:
         """The one recovery of a buffer: read the one at `path` whole and judge it, make it and its
         directory durable, and hold the facts of that very reading; what `_read_buffer` gives of records
         and clean bytes is returned beside them. Only this and a write that is durable itself hold facts
-        of a buffer. With the directory not there nothing can be synced, so none are held."""
+        of a buffer. Facts that are held when it starts, as of a buffer that a torn line ends, go first:
+        where any step of it fails, the buffer is owed. With the directory not there nothing can be
+        synced, so none are held."""
+        self._held.pop(path, None)
         records, clean, data = self._read_buffer(path)
         held = _Buffer(
             records[0]["seq"] if records else 0, records[-1] if records else None, len(data or b""), data != clean
