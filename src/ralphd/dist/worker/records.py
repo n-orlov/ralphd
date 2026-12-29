@@ -29,8 +29,9 @@ write is durable. A fact says where to look: what rests on a record reads that o
 failed write or sync of a record its facts are void: the file is read again, and it and its directory
 are made durable before anything is decided by what it says (`durable_assignment`, `pending`). A move
 that is owed (`live_owed`, `completion_owed`) is made durable by the write that makes it again, and
-until then only the record's run and epoch are rested on. A directory whose creation was not confirmed
-is confirmed before the next write in it.
+until then only the run and epoch of a record that was durably there before are rested on: any other
+move confirms the record before it is made or refused. A directory whose creation was not confirmed is
+confirmed before the next write in it.
 """
 
 from __future__ import annotations
@@ -534,8 +535,11 @@ class WorkerRecords:
 
     def _not_owed(self, record: Mapping[str, Any]) -> bool:
         """Whether a read confirms a void `record` itself. One whose move to ``live`` or whose tuple is
-        owed was durably there before that move: it is left to the write that makes the move again."""
+        owed, and which was durably there before that move, is left to the write that makes the move
+        again."""
         assignment = record["assignment"]
+        if self._assignment_path(assignment) not in self._assigned:  # it was never seen durably there
+            return True
         if record["state"] in manifest.COMPLETE_STATES:
             return not self.completion_owed(assignment)
         return not self.live_owed(assignment)
@@ -587,16 +591,28 @@ class WorkerRecords:
         del self._void[path]
         self._note(path, record)
 
-    def _move(self, assignment: str, state: str, **changes: Any) -> dict[str, Any]:
+    def _move(self, assignment: str, state: str, *, again: bool = False, **changes: Any) -> dict[str, Any]:
+        """Move the record to `state`. Whether it may is decided by a record that is durable: one whose
+        facts are void is confirmed first. `again` says that this very move failed before: a record
+        that was durably there and does not show the move is then confirmed by the write alone."""
         path = self._assignment_path(assignment)
-        # what is made durable here is the move itself, by the write or the sync below
-        held = self._assignment_at(path, lambda record: False)
+
+        def confirm(record: Mapping[str, Any]) -> bool:
+            if record["state"] == state:
+                return False  # confirmed below, void or not
+            return not (again and path in self._assigned and state in MOVES[record["state"]])
+
+        held = self._assignment_at(path, confirm)
         if held is None:
             raise RecordConflict(f"no record of assignment {assignment}")
         if held["state"] == state:
-            if "completion" in changes and not equality.same_tuple(held["completion"], changes["completion"]):
-                raise RecordConflict(f"the tuple of assignment {assignment} never changes")
             self._confirm_assignment(path, held)
+        completion = changes.get("completion")
+        if completion is not None and completion["epoch"] != held["epoch"]:
+            raise RecordConflict(f"the tuple is not of a recorded assignment {assignment}")
+        if held["state"] == state:
+            if completion is not None and not equality.same_tuple(held["completion"], completion):
+                raise RecordConflict(f"the tuple of assignment {assignment} never changes")
             return held
         if state not in MOVES[held["state"]]:
             raise RecordConflict(f"assignment {assignment} cannot move from {held['state']} to {state}")
@@ -605,8 +621,9 @@ class WorkerRecords:
         return record
 
     def _mark_live(self, assignment: str) -> dict[str, Any]:
+        again = self.live_owed(assignment)
         self._marking.add(assignment)
-        record = self._move(assignment, "live")
+        record = self._move(assignment, "live", again=again)
         self._marking.discard(assignment)
         return record
 
@@ -657,8 +674,7 @@ class WorkerRecords:
         self, assignment: str, state: str, completion: Mapping[str, Any], reason: str | None
     ) -> dict[str, Any]:
         completion = codec.decode_object(dict(completion), frames.TUPLE_FIELDS)
-        held = self._assignment_at(self._assignment_path(assignment), lambda record: False)
-        if held is None or (completion["assignment"], completion["epoch"]) != (assignment, held["epoch"]):
+        if completion["assignment"] != assignment:
             raise RecordConflict(f"the tuple is not of a recorded assignment {assignment}")
         forms = frames.EXIT_EVIDENCE if state == "finished" else tuple(frames.NEVER_STARTED_OUTCOME)
         if frames.tuple_form_cause(completion) is not None or completion["evidence"] not in forms:

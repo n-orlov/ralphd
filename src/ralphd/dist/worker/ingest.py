@@ -311,6 +311,9 @@ class Ingestor:
         except (EOFError, codec.CodecError, LauncherMismatch) as exc:
             print(f"worker: the launcher's state of {assignment} cannot be read: {exc}", file=sys.stderr, flush=True)
             return True
+        if reply["state"] not in ("live", "exited") and self.store.live_owed(assignment):
+            # the move is not made again below, so what follows rests on the record's own state
+            record = self.store.durable_assignment(assignment) or record
         self._tell(record, reply["state"])
         if reply["state"] in frames.NEVER_STARTED_OUTCOME:
             await self._complete(record, reply)

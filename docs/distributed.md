@@ -1488,9 +1488,10 @@ Memory holds a few facts per assignment record (its assignment, run, epoch and w
 where to look: a decision that rests on a record reads that one record, so that the admission of a
 command, the checks of an `assignment` frame and of a committed position and a launch retry read no
 record of another run. After a failed write or sync of a record the file is read again, and it and its
-directory are made durable before anything is decided by what it says; a move to `live` or a completion
-tuple that is owed is made durable by writing the move again. A directory whose creation was not confirmed is made durable before the next write
-in it.
+directory are made durable before anything is decided by what it says, the refusal of a move included. A
+move to `live` or a completion tuple that is owed is made durable by writing that move again; until then
+only the run and epoch of a record that was durably there before the move are rested on. A directory
+whose creation was not confirmed is made durable before the next write in it.
 
 One serializer (`ralphd.dist.worker.serializer`) carries every write. A scan holds it from its first
 query until its hello is sent: only the scan's own observations are appended meanwhile, and every other

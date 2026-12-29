@@ -20,8 +20,9 @@ needs.require_websockets()
 from ralphd.dist.protocol import frames
 from ralphd.dist.protocol.durable import UnreadableRecord
 from ralphd.dist.worker.commands import Commands
+from ralphd.dist.worker.ingest import Ingestor
 from ralphd.dist.worker.launch import Launches
-from ralphd.dist.worker.records import WorkerRecords
+from ralphd.dist.worker.records import RecordConflict, WorkerRecords
 from ralphd.dist.worker.session import Session
 from ralphd.testing.distfake import manifests
 from ralphd.testing.distfake.clock import FakeClock
@@ -300,6 +301,134 @@ async def test_no_predecessor_counts_as_over_from_a_tuple_that_is_not_durable(st
     disk.failing = None
     disk.ops.clear()
     assert await session._predecessor(resumed_frame()) == (True, None)
+    confirmed(records, disk.ops)
+
+
+CANCELLED = {"outcome": "aborted", "evidence": "cancelled"}
+
+
+def syncs(records: WorkerRecords, ops: list[Op], assignment: str = "a-1") -> list[str]:
+    """The syncs in `ops` of the record's file and of its directory, and the renames onto the record,
+    in order."""
+    path = records._assignment_path(assignment)
+    named = {("fsync", path): "file", ("fsync_dir", os.path.dirname(path)): "directory"}
+    return [
+        "written" if op.op == "rename" and op.target == path else named[op.op, op.path]
+        for op in ops
+        if (op.op == "rename" and op.target == path) or (op.op, op.path) in named
+    ]
+
+
+async def test_no_move_is_refused_by_a_live_record_that_is_not_durable(state) -> None:
+    disk = Disk()
+    records = await bound(state, disk)
+    await records.accept(assigned())
+    disk.failing = "fsync_dir"
+    with pytest.raises(OSError):
+        await records.mark_live("a-1")
+    with pytest.raises(OSError):
+        await records.never_start("a-1", manifests.completion(1, **CANCELLED))
+    disk.failing = None
+    disk.ops.clear()
+    with pytest.raises(RecordConflict, match="cannot move from live"):
+        await records.never_start("a-1", manifests.completion(1, **CANCELLED))
+    confirmed(records, disk.ops)
+
+
+async def test_no_tuple_is_refused_by_one_that_is_not_durable(state) -> None:
+    disk = Disk()
+    records = await bound(state, disk)
+    await records.accept(assigned())
+    disk.failing = "fsync_dir"
+    with pytest.raises(OSError):
+        await records.finish("a-1", manifests.completion(1))
+    other = manifests.completion(1, outcome="failed")
+    with pytest.raises(OSError):
+        await records.finish("a-1", other)
+    disk.failing = None
+    disk.ops.clear()
+    with pytest.raises(RecordConflict, match="never changes"):
+        await records.finish("a-1", other)
+    confirmed(records, disk.ops)
+    assert records.completion_owed("a-1"), "the tuple itself is still to be written again"
+
+
+@pytest.mark.parametrize("step", STEPS)
+async def test_another_move_after_a_failed_one_confirms_the_record_before_it_is_written(state, step) -> None:
+    disk = Disk()
+    records = await bound(state, disk)
+    await records.accept(assigned())
+    disk.failing = step
+    with pytest.raises(OSError):
+        await records.mark_live("a-1")
+    disk.failing = None
+    disk.ops.clear()
+    assert (await records.finish("a-1", manifests.completion(1)))["state"] == "finished"
+    confirmed(records, disk.ops)
+    assert syncs(records, disk.ops) == ["file", "directory", "written", "directory"]
+
+
+async def test_a_record_that_was_never_durable_is_confirmed_before_it_is_marked_live_or_rested_on(state) -> None:
+    disk = Disk()
+    records = await bound(state, disk)
+    disk.failing = "fsync_dir"
+    with pytest.raises(OSError):
+        await records.accept(assigned())
+    for _ in range(2):
+        with pytest.raises(OSError):
+            await records.mark_live("a-1")
+        assert Path(records._assignment_path("a-1")).read_bytes().count(b'"state":"pending"') == 1
+    for use in (lambda: records.later("run-1", 0), lambda: records.at_epoch("run-1", 1), records.assignments):
+        with pytest.raises(OSError):
+            use()
+    disk.failing = None
+    disk.ops.clear()
+    assert (await records.mark_live("a-1"))["state"] == "live"
+    assert syncs(records, disk.ops) == ["file", "directory", "written", "directory"]
+
+
+@pytest.mark.parametrize("step", STEPS)
+async def test_the_same_move_to_live_again_is_durable_when_it_returns(state, step) -> None:
+    disk = Disk()
+    records = await bound(state, disk)
+    await records.accept(assigned())
+    disk.failing = step
+    with pytest.raises(OSError):
+        await records.mark_live("a-1")
+    disk.failing = None
+    disk.ops.clear()
+    assert (await records.mark_live("a-1"))["state"] == "live"
+    assert syncs(records, disk.ops) == (["file"] if step == "fsync_dir" else ["written"]) + ["directory"]
+    assert not records.live_owed("a-1") and records.pending() == []
+
+
+async def test_a_look_tells_of_a_lost_live_engine_only_from_a_durable_record(state, tmp_path) -> None:
+    disk = Disk()
+    records = await bound(state, disk)
+    await records.accept(assigned())
+    launcher = ScriptedLauncher()
+    launcher.answers("run-1", "a-1", reply("none"))
+    told: list[str] = []
+
+    def unproven(assignment: str) -> bool:
+        told.append(assignment)
+        return True
+
+    async def report(entry) -> None:
+        raise AssertionError("nothing is reported")
+
+    ingestor = Ingestor(
+        store=records, run_root=tmp_path / "runs", query=launcher.query, report=report, clock=FakeClock(),
+        unproven=unproven,
+    )
+    disk.failing = "fsync_dir"
+    with pytest.raises(OSError):
+        await records.mark_live("a-1")
+    assert await ingestor.ingest() and told == []
+    disk.failing = None
+    disk.ops.clear()
+    await ingestor.ingest()
+    assert told == ["a-1"]
     confirmed(records, disk.ops)
 
 
