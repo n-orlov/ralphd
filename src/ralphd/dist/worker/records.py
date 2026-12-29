@@ -47,8 +47,10 @@ What is owed is removed by the syncs that make it durable, run after the path wa
 (`WorkerRecords._discharge`), or by a write that is durable itself. That last read is the one that
 counts: where it cannot read the record, or finds it otherwise than the caller did, nothing rests on
 the earlier reading and nothing is written over it. With the directory not there nothing can be
-synced, so it stays owed. A record that was held and is found not there, or cannot be
-read, has no facts any more: whatever is found at its path later is made durable before it is used.
+synced, so it stays owed. That a directory or a file is not there is said only by a look that finds
+nothing: one that fails ends the use, as a read that fails does (`is_there`). A record that was held
+and is found not there, or cannot be read, has no facts any more: whatever is found at its path later
+is made durable before it is used.
 
 Of each evidence entry, memory holds its kind, whether it is acknowledged and a digest of its kind and
 body, with the highest id seen: what finds a logged refusal, the unacked entries and the next id, so
@@ -70,6 +72,7 @@ import errno
 import hashlib
 import os
 import re
+import stat
 from collections.abc import (
     AsyncIterator,
     Awaitable,
@@ -89,6 +92,7 @@ from ralphd.dist.protocol.durable import (
     UnreadableRecord,
     is_absent,
     is_temporary,
+    is_there,
     ranges_of,
     read_present,
     read_record,
@@ -358,7 +362,8 @@ class WorkerRecords:
         for name in ENTRY_DIRS:
             directory = self._path(name)
             if not os.path.isdir(directory):
-                self._unconfirmed.add(name)  # one that comes back is made durable before its use
+                # owed, also where the look failed: it is made durable before its first use
+                self._unconfirmed.add(name)
                 continue
             if name == EVENTS_DIR:
                 for path in self._buffers(self.fs.list_dir(directory)):
@@ -395,11 +400,11 @@ class WorkerRecords:
         path with nothing there is done with once its directory is synced; an assignment record path with
         nothing there stays owed: what is found at it later may not be durable. With the directory not
         there nothing is synced, so nothing is removed. What each path was last read to hold is
-        returned."""
+        returned. Where it cannot be told whether the directory is there, this raises (`_is_there`)."""
         found = {path: self._read_again(name, path, was) for path, was in (read or {}).items()}
         directory = self._path(name)
         files = [path for path, record in found.items() if record is not None]
-        if not os.path.isdir(directory):
+        if not self._is_there(name):
             self._gone(name)
             if not files:
                 for path in found:
@@ -482,16 +487,19 @@ class WorkerRecords:
         return found
 
     def _read_files(self, paths: Iterable[str]) -> tuple[list[str], dict[str, UnreadableRecord]]:
-        """The regular files among `paths` that could be read, and why each of the others could not: it
-        may be read later, so its directory stays owed."""
+        """The regular files among `paths` that could be read, and why each of the others could not, or
+        could not be looked at: it may be read later, so its directory stays owed."""
         files, unread = [], {}
         for path in paths:
-            if os.path.isfile(path) and not os.path.islink(path):
-                try:
-                    if read_present(path, self.fs) is not None:
-                        files.append(path)
-                except UnreadableRecord as exc:
-                    unread[path] = exc
+            try:
+                if stat.S_ISREG(self.fs.lstat(path).st_mode) and read_present(path, self.fs) is not None:
+                    files.append(path)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                unread[path] = UnreadableRecord(path, "io_error", str(exc))
+            except UnreadableRecord as exc:
+                unread[path] = exc
         return files, unread
 
     def _check(self, name: str, *used: str, every: bool = False) -> None:
@@ -501,8 +509,18 @@ class WorkerRecords:
         owed from now on. One that this process made holds only what its own failed writes left: it stays
         owed, and where each of those is owed by itself, that is what the use waits for."""
         owed = name in self._unconfirmed and not (name in self._new and name in _OWED_BY_ENTRY)
-        if owed or not os.path.isdir(self._path(name)):
+        if owed or not self._is_there(name):
             self._discharge(name, used=used, every=every)
+
+    def _is_there(self, name: str) -> bool:
+        """Whether the directory `name` is there. Where the look fails, the entries of it that are to be
+        read again could not be: they are found unreadable."""
+        try:
+            return is_there(self._path(name), self.fs)
+        except UnreadableRecord:
+            owed: Iterable[str] = {ASSIGNMENTS_DIR: self._void, EVIDENCE_DIR: self._evidence_void}.get(name, ())
+            self._found_unreadable.update(owed)
+            raise
 
     def _gone(self, name: str) -> None:
         """The directory `name` is not there. Whatever is found there later is owed, read or not."""
@@ -551,7 +569,7 @@ class WorkerRecords:
         `used` are `_discharge`'s: what the write rests on. A write of a command, a watermark or a source
         names at least the file it is to."""
         directory = self._path(name)
-        if not os.path.isdir(directory):
+        if not self._is_there(name):
             self._gone(name)
             self.fs.make_dir(directory)
             if not self.fs.list_dir(directory):
@@ -674,7 +692,7 @@ class WorkerRecords:
         path = self._path(BINDING_FILE)
         if record != held:
             write_record(path, record, self.fs)
-        elif os.path.lexists(path):
+        elif is_there(path, self.fs):
             self.fs.fsync_dir(self.state_dir)
 
     async def bind(self, catalogue: str, generation: int) -> None:
@@ -730,7 +748,7 @@ class WorkerRecords:
         if record is None:
             if path in self._assigned:
                 self._void[path] = None  # as one that cannot be read
-            if not os.path.isdir(os.path.dirname(path)):
+            if not is_there(os.path.dirname(path), self.fs):
                 self._gone(ASSIGNMENTS_DIR)
             return None
         if path in self._void or path not in self._assigned or ASSIGNMENTS_DIR in self._unconfirmed:
@@ -1435,7 +1453,7 @@ class WorkerRecords:
         if not self._evidence_synced:
             try:
                 self._discharge(EVIDENCE_DIR, logged=True)  # still owed while there is no directory
-            except OSError:
+            except (OSError, UnreadableRecord):
                 self._unconfirmed.add(EVIDENCE_DIR)  # with all it holds, also for the next write
                 raise
 
@@ -1546,18 +1564,24 @@ class WorkerRecords:
         held = _Buffer(
             records[0]["seq"] if records else 0, records[-1] if records else None, len(data or b""), data != clean
         )
-        if not os.path.isdir(self._path(EVENTS_DIR)):
-            self._gone(EVENTS_DIR)
-            return held, records, clean
         if data is not None:
             self._sync_file(path)
         self._discharge(EVENTS_DIR)  # the state directory and the events directory
-        self._held[path] = held
+        if EVENTS_DIR not in self._unconfirmed:
+            self._held[path] = held
+        elif data is not None:  # the directory it was read in was found not there: it was not synced
+            raise OSError(errno.ENOENT, "the directory went while a buffer in it was made durable", path)
         return held, records, clean
 
     def _facts(self, path: str) -> _Buffer | None:
-        """What is held of the buffer at `path`: nothing while the events directory is not there."""
-        if not os.path.isdir(self._path(EVENTS_DIR)):
+        """What is held of the buffer at `path`: nothing while the events directory is not there. Where the
+        look at that fails, the buffer is found unreadable."""
+        try:
+            there = self._is_there(EVENTS_DIR)
+        except UnreadableRecord:
+            self._buffer_unreadable(path)
+            raise
+        if not there:
             self._gone(EVENTS_DIR)
         return self._held.get(path)
 
@@ -1648,7 +1672,7 @@ class WorkerRecords:
             return
         line = codec.canonical_dumps(record) + b"\n"
         self._directory(EVENTS_DIR)
-        made = not os.path.lexists(path)
+        made = not is_there(path, self.fs)
         fd = self.fs.create(path) if made else self.fs.open_append(path)
         try:
             self.fs.write(fd, line)
@@ -1676,7 +1700,7 @@ class WorkerRecords:
         path = self._watermark_path(run, epoch)
         record = codec.decode_object({"run": run, "epoch": epoch, "position": position}, WATERMARK_FIELDS)
         held = self.watermark(run, epoch)
-        if position > held or not os.path.lexists(path):
+        if position > held or not is_there(path, self.fs):
             self._replace(path, record)
         else:
             self._confirm(path)

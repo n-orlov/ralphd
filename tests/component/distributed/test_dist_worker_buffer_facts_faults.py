@@ -7,6 +7,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import hashlib
+import os
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
@@ -118,7 +119,7 @@ async def test_nothing_of_a_buffer_is_used_before_its_recovery_ran_whole(tmp_pat
     ran = await probe(owed_buffer(step), USES[use], tmp_path, DAMAGES)
     path = f"events/{hashlib.sha256(RUN.encode()).hexdigest()}.1.jsonl"
     wanted = {f"EIO at {op} {path}" for op in ("open_read", "read_open", "open_append", "fsync", "close")}
-    wanted |= {f"ENOENT at read_open {path}", "EIO at fsync_dir events"}
+    wanted |= {f"ENOENT at read_open {path}", "EIO at lstat events", "EIO at fsync_dir events"}
     assert wanted <= {name.rsplit(" #", 1)[0] for name in ran}, ran
 
 
@@ -154,7 +155,7 @@ async def torn_and_held(root: Path, whole: int = 2) -> World:
     assert (last and last["seq"]) == (whole or None)
     start = len(fs.tried)
     records.last_buffered(RUN, 1)
-    assert fs.tried[start:] == []  # from memory now
+    assert {step for step, _ in fs.tried[start:]} <= {"lstat"}  # from memory now, the directory looked at
     return World(records, fs, path, (ScanFailed,), {"root": root, "next": whole + 1})
 
 
@@ -477,6 +478,67 @@ async def test_neither_append_takes_a_buffer_whose_last_line_does_not_belong_to_
     assert world.records.last_buffered(RUN, 1)["seq"] == seq
 
 
+# ---- a look at the directory or the buffer that fails ------------------------------------------------
+
+
+class Looks:
+    """The looks at `path`, however they are made, with where in `tried` each came; the `nth` fails."""
+
+    def __init__(self, patch, path: str, tried: list, nth: int = 0) -> None:
+        self.at: list[int] = []
+
+        def failing(look):
+            def looked(where, *args, **kwargs):
+                if where == path:
+                    self.at.append(len(tried))
+                    if len(self.at) == nth:
+                        raise OSError(errno.EIO, "no look", path)
+                return look(where, *args, **kwargs)
+
+            return looked
+
+        for name in ("stat", "lstat"):
+            patch.setattr(os, name, failing(getattr(os, name)))
+
+
+@pytest.mark.parametrize("looked_at", ["directory", "buffer"])
+@pytest.mark.parametrize(("owed", "use"), [(owed, use) for owed, (_, uses) in OWED.items() for use in uses])
+async def test_a_look_that_fails_is_no_absence_to_the_recovery_of_a_buffer(
+    tmp_path, monkeypatch, owed: str, use: str, looked_at: str
+) -> None:
+    make = OWED[owed][0]
+
+    async def attempt(world: World, nth: int = 0) -> int:
+        """Try the use with its `nth` look failing; how many looks came before anything was written or sent."""
+        path = os.path.dirname(world.path) if looked_at == "directory" else world.path
+        start = len(world.fs.tried)
+        with monkeypatch.context() as patch:
+            looks = Looks(patch, path, world.fs.tried, nth)
+            with contextlib.suppress(OSError, UnreadableRecord, ScanFailed) if nth else contextlib.nullcontext():
+                await USES[use].attempt(world)
+        effect = first_effect(world.fs.tried, start)
+        return sum(at <= effect for at in looks.at)
+
+    count = await attempt(await make(tmp_path / "clean"))
+    assert count or looked_at == "buffer"
+    for nth in range(1, count + 1):
+        world = await make(tmp_path / str(nth))
+        held, start = Path(world.path).read_bytes(), len(world.fs.tried)
+        assert await attempt(world, nth) >= nth
+        failed = world.fs.tried[start:]
+        assert not USES[use].rested(world), f"look {nth}: rested on what was not recovered"
+        assert Path(world.path).read_bytes() == held, f"look {nth}: the file was changed"
+        start = len(world.fs.tried)
+        await USES[use].attempt(world)
+        assert USES[use].rested(world), f"look {nth}: the next try does not work"
+        # the look that failed may have come after a recovery that ran whole; else this try runs it first
+        before = world.fs.tried[start : first_effect(world.fs.tried, start)]
+        wanted = [("open_read", world.path), ("fsync", world.path), ("fsync_dir", os.path.dirname(world.path))]
+        assert any(all(one in done for one in wanted) for done in (iter(failed), iter(before))), (
+            f"look {nth}: not read and synced first"
+        )
+
+
 # ---- the other files whose directory is owed --------------------------------------------------------
 
 SHOWN = {"run": RUN, "epoch": 1, "assignment": "a-1", "kind": "note", "arguments": "{}",
@@ -532,6 +594,8 @@ async def test_a_file_in_an_owed_directory_is_used_only_after_a_recovery_that_re
 
     ran = await probe(make, Use(attempt, lambda world: world.of["found"]), tmp_path, {"no_record": lambda held: b"{"})
     assert any(one.startswith("EIO at read_open") for one in ran), ran
+    # a file that could not be looked at is not passed over as one that is none
+    assert any(one.startswith(f"EIO at lstat {name}/") for one in ran), ran
 
 
 OVER = {  # what is written over -> (its directory, its file, the write that leaves it, the next write, its sign)
@@ -569,3 +633,49 @@ async def test_nothing_is_written_over_a_file_whose_directorys_recovery_could_no
 
     ran = await probe(make, Use(lambda world: again(world.records), rested), tmp_path, {})
     assert len([one for one in ran if one.startswith("ENOENT at read_open")]) >= 2, ran
+
+
+async def test_a_failed_look_at_a_watermark_never_moves_it_down(tmp_path, monkeypatch) -> None:
+    records, fs = await worker(tmp_path)
+    await records.move_watermark(RUN, 1, 5)
+    path = records._watermark_path(RUN, 1)
+    with monkeypatch.context() as patch:
+        Looks(patch, path, fs.tried, 1)
+        with contextlib.suppress(OSError, UnreadableRecord):
+            await records.move_watermark(RUN, 1, 3)
+    assert records.watermark(RUN, 1) == 5
+    await records.move_watermark(RUN, 1, 3)
+    assert records.watermark(RUN, 1) == 5
+
+
+async def test_a_failed_look_at_the_binding_does_not_pass_over_its_sync(tmp_path, monkeypatch) -> None:
+    records, fs = await worker(tmp_path)
+    fs.fail_once("fsync_dir", records.state_dir, 1, errno.EIO)
+    with pytest.raises(OSError):
+        await records.see_generation(9)  # renamed, and not made durable
+    start = len(fs.tried)
+    with monkeypatch.context() as patch:
+        Looks(patch, os.path.join(records.state_dir, "binding.json"), fs.tried, 1)
+        with pytest.raises((OSError, UnreadableRecord)):
+            await records.see_generation(9)
+    await records.see_generation(9)
+    assert ("fsync_dir", records.state_dir) in fs.tried[start:]
+
+
+async def test_a_buffer_whose_directory_cannot_be_looked_at_is_found_unreadable_until_it_reads_well(
+    tmp_path, monkeypatch
+) -> None:
+    records, fs = await worker(tmp_path)
+    await records.buffer_event(event(1))
+    path = records._buffer_path(RUN, 1)
+    with monkeypatch.context() as patch:
+        Looks(patch, os.path.dirname(path), fs.tried, 1)
+        with pytest.raises(UnreadableRecord):
+            records.last_buffered(RUN, 1)
+    assert records.found_unreadable(again=False)  # which holds every outcome back
+    assert not records.found_unreadable()
+    start = len(fs.tried)
+    await records.buffer_event(event(2))
+    before = fs.tried[start : first_effect(fs.tried, start)]
+    assert ("open_read", path) in before and ("fsync", path) in before
+    assert records.last_buffered(RUN, 1)["seq"] == 2

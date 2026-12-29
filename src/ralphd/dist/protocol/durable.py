@@ -196,6 +196,15 @@ def is_absent(path: str, fs: Filesystem = REAL) -> bool:
     return False
 
 
+def is_there(path: str, fs: Filesystem = REAL) -> bool:
+    """Whether anything is at `path`, for a caller that acts on nothing being there. A look that fails
+    says neither: `UnreadableRecord`, as for a read that fails."""
+    try:
+        return not is_absent(path, fs)
+    except OSError as exc:
+        raise UnreadableRecord(path, "io_error", str(exc)) from None
+
+
 def is_temporary(name: str) -> bool:
     """Whether a directory entry is a temporary file a crashed replacement left behind."""
     return name.startswith(".") and name.endswith(_TEMP_SUFFIX)

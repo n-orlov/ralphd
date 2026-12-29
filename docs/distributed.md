@@ -969,8 +969,8 @@ failed directory fsync is raised to the caller. A crash can leave a temporary fi
 arrays and objects nest at most 100 deep, itself included. That bound is the record's, not the codec's:
 a deeper value is refused before any file is touched, and a deeper file is unreadable. A
 missing path reads as no record. A path is missing only where its status says so: a read that fails with
-"no such file" while something is at the path, or after the file was opened, is unreadable. Anything else that cannot be read as that record is unreadable and
-is never replaced by a default: a torn, empty, non-canonical, too deeply nested or wrongly typed file,
+"no such file" while something is at the path, or after the file was opened, is unreadable, and so is a
+path whose status cannot be told. Anything else that cannot be read as that record is unreadable and is never replaced by a default: a torn, empty, non-canonical, too deeply nested or wrongly typed file,
 a directory, FIFO or dangling symlink at the path, or an I/O error. Each file operation goes through a filesystem seam,
 as do taking and releasing a run's lock, making a directory and creating a file that must be new, so a
 test can record the order of the steps or make one fail.
@@ -1515,7 +1515,9 @@ there, or that cannot be read, has no facts any more: it is looked for at each u
 found in its place is read and made durable, file and directory, before anything rests on it. A directory
 that is found not there, at the start or later, has every file in it read and synced, and then itself,
 before anything in it is used again or it counts as holding nothing; of the event buffers, each is read
-and synced by itself before it is used.
+and synced by itself before it is used. Not there is only what a look finds not there: where the look at a
+directory, a watermark, the binding or a buffer fails, the use fails like one whose read failed, nothing is
+written or sent on it and what is owed stays owed.
 
 Memory also holds, of each evidence entry, its kind, whether it is acknowledged and a digest of its kind and
 body, with the highest id seen, read from disk when the process starts and changed only once a write is
@@ -1543,7 +1545,7 @@ record, evidence entry, watermark or event source, a command that cannot be name
 cannot be read, and a directory that cannot be listed or holds anything else, fail the scan.
 
 An event buffer, assignment record or evidence entry that becomes unreadable while the worker runs is
-found by the next read of it. A line of a buffer is read when its event is sent, and the whole file when a
+found by the next read of it, also where the look at its directory fails before the file is read. A line of a buffer is read when its event is sent, and the whole file when a
 committed position trims it and at the first use of which memory holds nothing. An assignment record is read by every use that
 rests on it, and by each publish and each look of the ingestor. An unacknowledged evidence entry is read
 when the log's entries are sent; an acknowledged one by a refusal of the same observation. A `hello`
