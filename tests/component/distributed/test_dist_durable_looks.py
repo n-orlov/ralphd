@@ -147,11 +147,13 @@ async def test_a_reader_beside_a_worker_that_writes_its_first_records_sees_none_
             (root / "part").rename(root / relative)
 
     seen, nth = [], 0
-    while not seen or fs.left <= 0:
+    while True:
         nth += 1
         root = tmp_path / f"{nth}"
         root.mkdir()
         fs = Between(nth, lambda root=root: write(root))
         seen.append(READS[name](WorkerRecords(root, fs=fs)))
         assert seen[-1] in (none, whole), f"written before operation {nth}: {seen[-1]}"
+        if fs.left > 0:  # the read ended before that operation
+            break
     assert whole in seen and none in seen
