@@ -349,7 +349,8 @@ class WorkerRecords:
         # those of them that this process made, with nothing in them, and no write since was durable
         self._new: set[str] = set()
         self._loaded = False  # whether every record's facts were read
-        # the buffer, record and evidence entry paths found unreadable and not read well since
+        # the record and evidence entry paths found unreadable and not read well since; the buffer paths
+        # found so, or whose recovery a failed step left owed, and not recovered since
         self._found_unreadable: set[str] = set()
         with contextlib.suppress(ScanFailed):  # listed again at the first use
             self._load(start=True)
@@ -384,6 +385,7 @@ class WorkerRecords:
         logged: bool = False,
         used: Iterable[str] = (),
         every: bool = False,
+        looked: bool = False,
     ) -> dict[str, Mapping[str, Any] | None]:
         """Make durable what is owed in the directory `name`, and only then remove what was owed: a
         durable write apart (`_write_assignment`, `_written`), nothing else removes it.
@@ -400,11 +402,12 @@ class WorkerRecords:
         path with nothing there is done with once its directory is synced; an assignment record path with
         nothing there stays owed: what is found at it later may not be durable. With the directory not
         there nothing is synced, so nothing is removed. What each path was last read to hold is
-        returned. Where it cannot be told whether the directory is there, this raises (`_is_there`)."""
+        returned. Where it cannot be told whether the directory is there, this raises (`_is_there`).
+        `looked` says that the caller saw it there, before it read what these syncs make durable."""
         found = {path: self._read_again(name, path, was) for path, was in (read or {}).items()}
         directory = self._path(name)
         files = [path for path, record in found.items() if record is not None]
-        if not self._is_there(name):
+        if not looked and not self._is_there(name):
             self._gone(name)
             if not files:
                 for path in found:
@@ -1495,20 +1498,26 @@ class WorkerRecords:
         return found
 
     def _buffer_unreadable(self, path: str) -> None:
-        """The buffer at `path` is found unreadable: nothing held of it is used again."""
+        """The buffer at `path` is found unreadable, or a step over it failed: nothing held of it is
+        used again, and until it is recovered no outcome is sent (`found_unreadable`)."""
         self._found_unreadable.add(path)
         self._held.pop(path, None)
         self._lines.pop(path, None)
 
-    def _read_buffer(self, path: str) -> tuple[list[dict[str, Any]], bytes | None, bytes | None]:
-        """`_judged_buffer`, noting whether the buffer could be read."""
+    @contextlib.contextmanager
+    def _owing(self, path: str) -> Iterator[None]:
+        """Steps over the buffer at `path`: where a look, a read, a write or a sync among them fails,
+        its recovery is owed."""
         try:
-            found = self._judged_buffer(path)
-        except UnreadableRecord:
+            yield
+        except (OSError, UnreadableRecord):
             self._buffer_unreadable(path)
             raise
-        self._found_unreadable.discard(path)
-        return found
+
+    def _read_buffer(self, path: str) -> tuple[list[dict[str, Any]], bytes | None, bytes | None]:
+        """`_judged_buffer`, noting a buffer that cannot be read."""
+        with self._owing(path):
+            return self._judged_buffer(path)
 
     def _judged_line(self, path: str, line: bytes) -> dict[str, Any]:
         """The record that the line of the buffer at `path` is; `codec.CodecError` when it is none."""
@@ -1553,24 +1562,31 @@ class WorkerRecords:
         return records, data[:clean], data
 
     def _recover_buffer(self, path: str) -> tuple[_Buffer, list[dict[str, Any]], bytes | None]:
-        """The one recovery of a buffer: read the one at `path` whole and judge it, make it and its
-        directory durable, and hold the facts of that very reading; what `_read_buffer` gives of records
-        and clean bytes is returned beside them. Only this and a write that is durable itself hold facts
-        of a buffer. Facts that are held when it starts, as of a buffer that a torn line ends, go first:
-        where any step of it fails, the buffer is owed. With the directory not there nothing can be
-        synced, so none are held."""
-        self._held.pop(path, None)
-        records, clean, data = self._read_buffer(path)
-        held = _Buffer(
-            records[0]["seq"] if records else 0, records[-1] if records else None, len(data or b""), data != clean
-        )
-        if data is not None:
-            self._sync_file(path)
-        self._discharge(EVENTS_DIR)  # the state directory and the events directory
-        if EVENTS_DIR not in self._unconfirmed:
-            self._held[path] = held
-        elif data is not None:  # the directory it was read in was found not there: it was not synced
-            raise OSError(errno.ENOENT, "the directory went while a buffer in it was made durable", path)
+        """The one recovery of a buffer: look for the events directory, read the buffer at `path` whole
+        and judge it, make it and the directory durable, and hold the facts of that very reading; what
+        `_read_buffer` gives of records and clean bytes is returned beside them. Only this and a write
+        that is durable itself hold facts of a buffer. Facts that are held when it starts, as of a
+        buffer that a torn line ends, go first: where any step of it fails, the buffer is owed. With the
+        directory not there nothing can be synced, so none are held."""
+        with self._owing(path):
+            self._held.pop(path, None)
+            there = self._is_there(EVENTS_DIR)  # every look at it comes before the read
+            if not there:
+                self._gone(EVENTS_DIR)
+            records, clean, data = self._read_buffer(path)
+            held = _Buffer(
+                records[0]["seq"] if records else 0, records[-1] if records else None, len(data or b""), data != clean
+            )
+            if data is not None:
+                self._sync_file(path)
+            # in a directory just made, which holds nothing, there is nothing yet to sync
+            if there and (data is not None or EVENTS_DIR not in self._new):
+                self._discharge(EVENTS_DIR, looked=True)  # the state directory and the events directory
+            if EVENTS_DIR not in self._unconfirmed:
+                self._held[path] = held
+            elif data is not None:  # the directory it was read in was found not there: it was not synced
+                raise OSError(errno.ENOENT, "the directory went while a buffer in it was made durable", path)
+            self._found_unreadable.discard(path)
         return held, records, clean
 
     def _facts(self, path: str) -> _Buffer | None:
@@ -1610,7 +1626,16 @@ class WorkerRecords:
         `place`, which moves past it: each line on the way is judged, as of this run and epoch and
         next in order."""
         path = self._buffer_path(run, epoch)
-        held = self._buffered(path)
+        held = self._facts(path)
+        if held is None:  # the one reading that recovers the buffer gives the event too
+            held, records, clean = self._recover_buffer(path)
+            passed = sum(record["seq"] <= after for record in records)
+            if passed == len(records):
+                return None
+            *lines, rest = clean.split(b"\n", passed + 1)
+            place.of, place.seq = held, records[passed]["seq"]
+            place.at, place.ask = held.gone + len(clean) - len(rest), len(lines[-1]) + 64
+            return records[passed]
         if held.last is None or held.last["seq"] <= after:
             return None
         if place.of is not held or place.at < held.gone or (place.seq is not None and place.seq > after):
@@ -1653,43 +1678,44 @@ class WorkerRecords:
     def _buffer_event(self, event: Mapping[str, Any]) -> None:
         record = codec.decode_object(dict(event), BUFFER_FIELDS)
         path = self._buffer_path(record["run"], record["epoch"])
-        held = self._held.get(path)
-        cold = held is None or held.torn  # the file may not be durably there, or a torn record ends it
-        if cold:
-            held, _, clean = self._recover_buffer(path)
-            if held.torn:
-                self._held.pop(path, None)
-                replace(path, clean, self.fs)
-                held.size, held.torn = len(clean), False
-        last = held.last
-        if record != last and last is not None and record["seq"] != last["seq"] + 1:
-            raise RecordConflict(f"event {record['seq']} does not follow {last['seq']}")
-        self._held.pop(path, None)  # back only once this write is whole
-        if record == last:
-            self._sync_file(path)
-            self.fs.fsync_dir(os.path.dirname(path))
+        with self._owing(path):
+            self._directory(EVENTS_DIR)  # before the buffer is read or changed
+            held = self._held.get(path)
+            cold = held is None or held.torn  # the file may not be durably there, or a torn record ends it
+            if cold:
+                held, _, clean = self._recover_buffer(path)
+                if held.torn:
+                    self._held.pop(path, None)
+                    replace(path, clean, self.fs)
+                    held.size, held.torn = len(clean), False
+            last = held.last
+            if record != last and last is not None and record["seq"] != last["seq"] + 1:
+                raise RecordConflict(f"event {record['seq']} does not follow {last['seq']}")
+            self._held.pop(path, None)  # back only once this write is whole
+            if record == last:
+                self._sync_file(path)
+                self.fs.fsync_dir(os.path.dirname(path))
+                self._held[path] = held
+                return
+            line = codec.canonical_dumps(record) + b"\n"
+            made = not is_there(path, self.fs)
+            fd = self.fs.create(path) if made else self.fs.open_append(path)
+            try:
+                self.fs.write(fd, line)
+                self.fs.fsync(fd)
+            finally:
+                self.fs.close(fd)
+            if cold or made:
+                self.fs.fsync_dir(os.path.dirname(path))
+                self._written(EVENTS_DIR)
+            if made:
+                held = _Buffer(record["seq"], record, len(line), False)
+            else:
+                held.first = held.first if held.last is not None else record["seq"]
+                held.last, held.size = record, held.size + len(line)
             self._held[path] = held
-            return
-        line = codec.canonical_dumps(record) + b"\n"
-        self._directory(EVENTS_DIR)
-        made = not is_there(path, self.fs)
-        fd = self.fs.create(path) if made else self.fs.open_append(path)
-        try:
-            self.fs.write(fd, line)
-            self.fs.fsync(fd)
-        finally:
-            self.fs.close(fd)
-        if cold or made:
-            self.fs.fsync_dir(os.path.dirname(path))
-            self._written(EVENTS_DIR)
-        if made:
-            held = _Buffer(record["seq"], record, len(line), False)
-        else:
-            held.first = held.first if held.last is not None else record["seq"]
-            held.last, held.size = record, held.size + len(line)
-        self._held[path] = held
-        if held.size > KEPT_LINES:
-            self._lines.pop(path, None)
+            if held.size > KEPT_LINES:
+                self._lines.pop(path, None)
 
     async def buffer_event(self, event: Mapping[str, Any]) -> None:
         """Append one event's record (`BUFFER_FIELDS`), durably before the event is sent."""
@@ -1708,21 +1734,25 @@ class WorkerRecords:
 
     def _trim(self, run: str, epoch: int, watermark: int) -> None:
         path = self._buffer_path(run, epoch)
-        held = self._buffered(path)
-        records, clean, data = self._read_buffer(path)
+        held = self._facts(path)
+        if held is None:
+            held, records, clean = self._recover_buffer(path)
+        else:
+            records, clean, _ = self._read_buffer(path)
         if not records:
             return
         # the event at the watermark stays: only those below it go, and never the last. The seqs follow
         # each other, so those that go are the first lines
         gone = min(sum(record["seq"] < watermark for record in records), len(records) - 1)
         lines = clean.split(b"\n", gone)[-1]  # a line that was read is canonical, so it is kept as it is
-        if lines != data:
-            self._held.pop(path, None)  # back only once the new file is durably there
-            replace(path, lines, self.fs)
-            held.first, held.last = records[gone]["seq"], records[-1]
-            held.size, held.torn = len(lines), False
-            held.gone += len(clean) - len(lines)
-            self._held[path] = held
+        if lines != clean or held.torn:
+            with self._owing(path):
+                self._held.pop(path, None)  # back only once the new file is durably there
+                replace(path, lines, self.fs)
+                held.first, held.last = records[gone]["seq"], records[-1]
+                held.size, held.torn = len(lines), False
+                held.gone += len(clean) - len(lines)
+                self._held[path] = held
 
     async def move_watermark(self, run: str, epoch: int, position: int, generation: int | None = None) -> None:
         """Take a position the controller committed (an event ack or `welcome`): the watermark never
@@ -1764,9 +1794,11 @@ class WorkerRecords:
 
     def found_unreadable(self, *, again: bool = True) -> bool:
         """Whether a buffer, an assignment record or an evidence entry that was found unreadable has
-        not been read well since; while so, no outcome is sent. Each such is read again here, unless
-        `again` is false, and no other file: with none found, nothing is read. A read that finds nothing at the path is one that
-        reads well: a buffer or an entry may be found unreadable by a read that fails where nothing is."""
+        not been read well since, or a buffer is still owed its recovery after a failed step; while so,
+        no outcome is sent. Each record or entry such is read again here and each buffer recovered
+        (`_recover_buffer`), unless `again` is false, and no other file: with none found, nothing is
+        read. A read that finds nothing at the path is one that reads well: a buffer or an entry may be
+        found unreadable by a read that fails where nothing is."""
         for path in sorted(self._found_unreadable) if again else ():
             directory = os.path.basename(os.path.dirname(path))
             with contextlib.suppress(OSError, UnreadableRecord, ScanFailed):
@@ -1775,7 +1807,7 @@ class WorkerRecords:
                 elif directory == EVIDENCE_DIR:
                     self._read_evidence(_identity(path))
                 else:
-                    self._read_buffer(path)
+                    self._recover_buffer(path)
         return bool(self._found_unreadable)
 
     # ---- the scan -------------------------------------------------------------------------------

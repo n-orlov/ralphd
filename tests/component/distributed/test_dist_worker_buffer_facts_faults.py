@@ -303,8 +303,8 @@ def owed_beside_another(step: str):
         with pytest.raises(OSError):
             await records.buffer_event(event(1, run="run-2"))
         fs.failing = lambda found, where: found == "read_open" and where == other
-        # the append syncs the directory when it recovers the buffer, and again last
-        fs.fail_once(step, directory if step == "fsync_dir" else path, 2 if step == "fsync_dir" else 1, errno.EIO)
+        # the append syncs the directory when it settles it, when it recovers the buffer, and last
+        fs.fail_once(step, directory if step == "fsync_dir" else path, 3 if step == "fsync_dir" else 1, errno.EIO)
         with pytest.raises(OSError):
             await records.buffer_event(event(1))
         assert fs.failed is not None and path not in records._held
@@ -673,9 +673,8 @@ async def test_a_buffer_whose_directory_cannot_be_looked_at_is_found_unreadable_
         with pytest.raises(UnreadableRecord):
             records.last_buffered(RUN, 1)
     assert records.found_unreadable(again=False)  # which holds every outcome back
-    assert not records.found_unreadable()
     start = len(fs.tried)
+    assert not records.found_unreadable()  # which recovers it
+    assert ("open_read", path) in fs.tried[start:] and ("fsync", path) in fs.tried[start:]
     await records.buffer_event(event(2))
-    before = fs.tried[start : first_effect(fs.tried, start)]
-    assert ("open_read", path) in before and ("fsync", path) in before
     assert records.last_buffered(RUN, 1)["seq"] == 2

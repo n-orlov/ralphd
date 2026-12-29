@@ -32,9 +32,9 @@ carries that entry, and a refusal it recorded is not logged again.
 `publish` also sends a `finished` frame, once per link, for each record that holds a completion tuple:
 the tuple as recorded, and beside it the launcher's state, outcome, evidence and mark as read for that
 frame. A record written while there was no link has its frame sent after the next `welcome`. While an event
-buffer, assignment record or evidence entry that was found unreadable has not been read well again, no
-`finished` frame is sent, of any run: none is numbered, and one already numbered is not sent again, at an
-interval or for a `nack`, until then. A launcher that cannot be read is asked again each retransmit
+buffer, assignment record or evidence entry that was found unreadable has not been read well again, or an
+event buffer in which a step failed has not been recovered, no `finished` frame is sent, of any run: none
+is numbered, and one already numbered is not sent again, at an interval or for a `nack`, until then. A launcher that cannot be read is asked again each retransmit
 interval, and a record whose write has not succeeded is not reported.
 
 `Session.live` sends the `live` frame of a record written ``live``, ahead of its assignment's events:
@@ -283,7 +283,7 @@ class Session:
 
     def _held_back(self) -> bool:
         """Whether no outcome may be sent now: something found unreadable has not been read well
-        since. It is asked again each interval. Once all reads well, `handled` is told, for the
+        since, or a buffer is still owed its recovery. It is asked again each interval. Once all reads well, `handled` is told, for the
         ingestor to write again a completion that the unreadable record owes."""
         if self.store.found_unreadable():
             self._unread = self._withheld = True

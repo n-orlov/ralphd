@@ -1492,7 +1492,8 @@ directory are durably as they say. At the first use after a start, after a faile
 read found the buffer unreadable, and at an append over a torn line, the file is read whole and it and its
 directory are synced before anything is appended, advertised or sent on top of it. What was held goes
 before that begins, so a step of it that fails ends that use, and the next one, whichever it is, starts
-over. Each buffer is recovered by itself, also after the events directory was once not
+over. An append looks at the events directory before it reads or changes the buffer, so a look that fails
+there leaves the file as it was. Each buffer is recovered by itself, also after the events directory was once not
 there, so one that cannot be read ends the uses of that buffer, and any scan, and costs another run
 nothing. Events are sent by reading the file forward, once over a link, each line judged when it is read.
 Judged lines are kept only for a file of at most 64 KiB.
@@ -1553,9 +1554,11 @@ reads them all, so each is found by the next one at the latest. From the moment 
 been read well again no outcome is reported: no `finished` frame is handed to the link, of that run or any
 other, and a `hello` fails its scan. One that was already numbered and is not yet link-acked is not sent
 again either, at an interval or for a `nack`: it keeps its number and goes out again with the same bytes
-once all reads well. If it was lost on its way, the controller applies the frames behind it only then. What
-was found is read again before each report and each repeat of one, at the latest after a retransmission
-interval, and a read that finds nothing at its path ends the hold too. A torn last line of a buffer and an
+once all reads well. If it was lost on its way, the controller applies the frames behind it only then. An
+event buffer in which a look, a read, a write or a sync failed holds outcomes back in the same way until
+it has been recovered. What was found is read again, and such a buffer recovered, before each report and
+each repeat of one, at the latest after a retransmission interval, and a read that finds nothing at its
+path ends the hold too. A torn last line of a buffer and an
 unreadable command entry that can be named hold nothing back.
 
 ### The launcher
