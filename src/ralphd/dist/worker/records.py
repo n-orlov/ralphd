@@ -39,7 +39,9 @@ are made durable before anything is decided by what it says (`durable_assignment
 that is owed (`live_owed`, `completion_owed`) is made durable by the write that makes it again, and
 until then only the run and epoch of a record that was durably there before are rested on: any other
 move confirms the record before it is made or refused. A directory whose creation was not confirmed,
-or that was once found not there, is made durable with what it holds before the next use of that.
+or that was once found not there, is made durable with what it holds before the next use of that. The
+events directory is made durable alone: each buffer in it is owed by itself while no facts of it are
+held, and no buffer is read but to be judged.
 
 What is owed is removed by the syncs that make it durable, run after the path was read again
 (`WorkerRecords._discharge`), or by a write that is durable itself. That last read is the one that
@@ -384,11 +386,12 @@ class WorkerRecords:
         `read` holds what the caller read at each assignment record or evidence entry path, ``None`` for
         nothing. Each is read again here: one that cannot be read, or reads otherwise, raises with
         nothing removed (`_read_again`). Each record's file is synced, then the state directory and the
-        directory. A directory that is itself owed has all it holds read and synced with it. In a
-        directory of any other files, one that cannot be read leaves the directory owed, and raises with
-        nothing synced where the caller goes on to use it: it is one of `used`, or the caller uses
-        `every` one. `moved` are those of the records whose move, to ``live`` or to its tuple, these
-        syncs make durable. `logged` says that the evidence log as a whole is owed. An evidence entry
+        directory. A directory that is itself owed has all it holds read and synced with it, but the
+        events directory: nothing of a buffer is read here, so nothing of one is rested on before
+        `_recover_buffer` judged it. In a directory of commands, watermarks or sources, one that cannot
+        be read leaves the directory owed, and raises with nothing synced where the caller goes on to
+        use it: it is one of `used`, or the caller uses `every` one. `moved` are those of the records whose
+        move, to ``live`` or to its tuple, these syncs make durable. `logged` says that the evidence log as a whole is owed. An evidence entry
         path with nothing there is done with once its directory is synced; an assignment record path with
         nothing there stays owed: what is found at it later may not be durable. With the directory not
         there nothing is synced, so nothing is removed. What each path was last read to hold is
@@ -403,7 +406,7 @@ class WorkerRecords:
                     self._note_at(name, path, None)
                 return found
         unconfirmed, entries, unread = name in self._unconfirmed, [], {}
-        if unconfirmed:
+        if unconfirmed and name != EVENTS_DIR:
             entries = [entry for entry in self.fs.list_dir(directory) if not is_temporary(entry)]
             if name == ASSIGNMENTS_DIR:
                 listed = (os.path.join(directory, entry) for entry in entries if _HASHED.match(entry))
@@ -489,8 +492,6 @@ class WorkerRecords:
                         files.append(path)
                 except UnreadableRecord as exc:
                     unread[path] = exc
-                    if _BUFFER.match(os.path.basename(path)):
-                        self._buffer_unreadable(path)
         return files, unread
 
     def _check(self, name: str, *used: str, every: bool = False) -> None:
@@ -547,7 +548,8 @@ class WorkerRecords:
     ) -> None:
         """Before a write into the directory `name`: it is durably there. One that this makes, and that
         holds nothing, stays owed until that write is durable, which `_written` is then told. `read` and
-        `used` are `_discharge`'s: what the write rests on. A write names at least the file it is to."""
+        `used` are `_discharge`'s: what the write rests on. A write of a command, a watermark or a source
+        names at least the file it is to."""
         directory = self._path(name)
         if not os.path.isdir(directory):
             self._gone(name)
@@ -1503,7 +1505,6 @@ class WorkerRecords:
 
         The file is read each time, but of one of at most `KEPT_LINES` bytes a line that was judged at
         the last read is not decoded again."""
-        self._check(EVENTS_DIR, path)
         data = read_present(path, self.fs)
         if data is None:
             self._lines.pop(path, None)
@@ -1534,10 +1535,10 @@ class WorkerRecords:
         return records, data[:clean], data
 
     def _recover_buffer(self, path: str) -> tuple[_Buffer, list[dict[str, Any]], bytes | None]:
-        """Read the buffer at `path` whole, make it and its directory durable, and hold the facts of
-        that very reading: what `_read_buffer` gives of records and clean bytes is returned beside
-        them. Only this and a write that is durable itself hold facts of a buffer. With the directory
-        not there nothing can be synced, so none are held."""
+        """The one recovery of a buffer: read the one at `path` whole and judge it, make it and its
+        directory durable, and hold the facts of that very reading; what `_read_buffer` gives of records
+        and clean bytes is returned beside them. Only this and a write that is durable itself hold facts
+        of a buffer. With the directory not there nothing can be synced, so none are held."""
         records, clean, data = self._read_buffer(path)
         held = _Buffer(
             records[0]["seq"] if records else 0, records[-1] if records else None, len(data or b""), data != clean
@@ -1547,21 +1548,29 @@ class WorkerRecords:
             return held, records, clean
         if data is not None:
             self._sync_file(path)
-        self.fs.fsync_dir(self.state_dir)
-        self.fs.fsync_dir(self._path(EVENTS_DIR))
+        self._discharge(EVENTS_DIR)  # the state directory and the events directory
         self._held[path] = held
         return held, records, clean
 
+    def _facts(self, path: str) -> _Buffer | None:
+        """What is held of the buffer at `path`: nothing while the events directory is not there."""
+        if not os.path.isdir(self._path(EVENTS_DIR)):
+            self._gone(EVENTS_DIR)
+        return self._held.get(path)
+
+    def _buffer_records(self, path: str) -> list[dict[str, Any]]:
+        """The buffer at `path` read whole; one with no facts is recovered first."""
+        return self._recover_buffer(path)[1] if self._facts(path) is None else self._read_buffer(path)[0]
+
     def _buffered(self, path: str) -> _Buffer:
         """The facts of the buffer at `path`, which is read only where none are held."""
-        self._check(EVENTS_DIR, path)
-        held = self._held.get(path)
+        held = self._facts(path)
         return self._recover_buffer(path)[0] if held is None else held
 
     def buffer(self, run: str, epoch: int) -> list[dict[str, Any]]:
         """The buffered events of one run and epoch in seq order, a torn last one dropped, read whole
         from the file."""
-        return self._read_buffer(self._buffer_path(run, epoch))[0]
+        return self._buffer_records(self._buffer_path(run, epoch))
 
     def last_buffered(self, run: str, epoch: int) -> dict[str, Any] | None:
         """The last buffered event of one run and epoch, ``None`` when there is none. Reading of the
@@ -1635,7 +1644,7 @@ class WorkerRecords:
             self._held[path] = held
             return
         line = codec.canonical_dumps(record) + b"\n"
-        self._directory(EVENTS_DIR, used=[path])
+        self._directory(EVENTS_DIR)
         made = not os.path.lexists(path)
         fd = self.fs.create(path) if made else self.fs.open_append(path)
         try:
@@ -1762,8 +1771,7 @@ class WorkerRecords:
             buffered = {}
             for match in self._listing(EVENTS_DIR, _BUFFER):
                 path = self._path(EVENTS_DIR, match.string)
-                # one with no facts is made durable before the hello carries it
-                records = self._read_buffer(path)[0] if path in self._held else self._recover_buffer(path)[1]
+                records = self._buffer_records(path)
                 if records:
                     buffered[records[0]["run"], records[0]["epoch"]] = records
             for match in self._listing(SOURCES_DIR, _WATERMARK):  # none is reported; each must read

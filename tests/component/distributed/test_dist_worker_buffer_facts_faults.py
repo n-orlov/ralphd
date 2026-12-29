@@ -8,6 +8,7 @@ import contextlib
 import errno
 import hashlib
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -19,7 +20,7 @@ needs.require_websockets()
 from ralphd.dist.protocol.durable import UnreadableRecord
 from ralphd.dist.worker.records import ScanFailed, WorkerRecords
 from ralphd.testing.distfake import manifests
-from ralphd.testing.distfake.faults import Use, World, probe
+from ralphd.testing.distfake.faults import EFFECTS, Use, World, probe
 from tests.component.distributed.test_dist_worker_buffer_facts import RUN, Link, event, hello, line
 from tests.component.distributed.test_dist_worker_unreadable_faults import worker
 
@@ -198,9 +199,8 @@ async def test_a_buffer_that_cannot_be_read_stops_no_other_run_while_the_directo
 
 
 def owed_beside_another(step: str):
-    """A buffer whose first append failed at `step`, in a directory that stays owed because the buffer
-    of another run in it cannot be read. Each use, and each append, recovers that directory again and
-    reads this buffer with it. With ``held`` the buffer was recovered since, so its facts are held."""
+    """A buffer whose first append failed at `step`, beside the buffer of another run that cannot be
+    read, in a directory that the other run's append did not confirm."""
 
     async def make(root: Path) -> World:
         records, fs = await worker(root)
@@ -212,14 +212,11 @@ def owed_beside_another(step: str):
         with pytest.raises(OSError):
             await records.buffer_event(event(1, run="run-2"))
         fs.failing = lambda found, where: found == "read_open" and where == other
-        failed = "fsync" if step == "held" else step  # the append syncs the directory for the fourth time
-        fs.fail_once(failed, directory if step == "fsync_dir" else path, 4 if step == "fsync_dir" else 1, errno.EIO)
+        # the append syncs the directory when it recovers the buffer, and again last
+        fs.fail_once(step, directory if step == "fsync_dir" else path, 2 if step == "fsync_dir" else 1, errno.EIO)
         with pytest.raises(OSError):
             await records.buffer_event(event(1))
-        assert fs.failed is not None
-        if step == "held":
-            records.last_buffered(RUN, 1)
-        assert records._unconfirmed >= {"events"} and (path in records._held) == (step == "held")
+        assert fs.failed is not None and path not in records._held
         return World(records, fs, path, (ScanFailed,), {"root": root, "next": 1 if step == "write" else 2})
 
     return make
@@ -227,18 +224,166 @@ def owed_beside_another(step: str):
 
 @pytest.mark.parametrize(
     ("step", "use"),
-    [("write", "append")]
-    + [(step, use) for step in ("fsync", "fsync_dir", "held") for use in ("append", "look_up", "send")],
+    [("write", "append")] + [(step, use) for step in ("fsync", "fsync_dir") for use in ("append", "look_up", "send")],
 )
-async def test_no_read_that_fails_is_passed_over_while_another_run_keeps_the_directory_owed(
+async def test_no_read_that_fails_is_passed_over_beside_a_buffer_that_cannot_be_read(
     tmp_path, step: str, use: str
 ) -> None:
     ran = await probe(owed_beside_another(step), USES[use], tmp_path, {})
     path = f"events/{hashlib.sha256(RUN.encode()).hexdigest()}.1.jsonl"
-    reads = [name for name in ran if name.startswith(f"ENOENT at read_open {path}")]
-    if use == "append" and step != "held":
-        assert len(reads) >= 3, ran  # the directory's, the buffer's own and the append's
-    assert reads and "EIO at fsync_dir events #1" in ran, ran
+    assert f"ENOENT at read_open {path} #1" in ran and "EIO at fsync_dir events #1" in ran, ran
+
+
+async def test_a_recovered_buffer_is_read_no_more_because_another_one_cannot_be_read(tmp_path) -> None:
+    world = await owed_beside_another("fsync")(tmp_path)
+    records, fs = world.records, world.fs
+    other = records._buffer_path("run-2", 1)
+    records.last_buffered(RUN, 1)
+    start = len(fs.tried)
+    for seq in range(2, 40):
+        await records.buffer_event(event(seq))
+        assert records.last_buffered(RUN, 1)["seq"] == seq
+    assert [step for step, where in fs.tried[start:] if where in (world.path, other) and step == "open_read"] == []
+    with pytest.raises(UnreadableRecord):
+        records.last_buffered("run-2", 1)
+    async with records.scan() as scan:  # what a hello carries still has to hold every buffer
+        with pytest.raises(ScanFailed):
+            scan.snapshot()
+
+
+# ---- a buffer that is no buffer when its recovery reads it ------------------------------------------
+
+
+def lines(change, index: int):
+    def damage(held: bytes) -> bytes:
+        found = held.split(b"\n")
+        found[index] = change(found[index])
+        return b"\n".join(found)
+
+    return damage
+
+
+def renamed(old: bytes, new: bytes):
+    def change(found: bytes) -> bytes:
+        assert old in found
+        return found.replace(old, new)
+
+    return change
+
+
+MALFORMED = {
+    "of_another_epoch": renamed(b'"epoch":1', b'"epoch":2'),
+    "of_another_run": renamed(b'"run":"run-1"', b'"run":"run-9"'),
+    "no_record": lambda found: b"no record",
+    "a_field": renamed(b'"run":"run-1"', b'"run":1'),
+    "not_canonical": renamed(b'"epoch":1', b'"epoch": 1'),
+    "out_of_order": renamed(b'"seq":', b'"seq":7'),
+}
+
+
+def started(make):
+    """The same buffer, for a new process."""
+
+    async def made(root: Path) -> World:
+        world = await make(root)
+        world.records = WorkerRecords(world.records.state_dir, fs=world.fs)
+        return world
+
+    return made
+
+
+def first_effect(tried: list, start: int) -> int:
+    """Where in `tried`, from `start`, something is first written or sent; its end where nothing is."""
+    return next((at for at in range(start, len(tried)) if tried[at][0] in EFFECTS), len(tried))
+
+
+# the ways a buffer comes to be owed, each with a first line that another follows where it has two
+OWED = {
+    "write": (owed_buffer("write"), ("append", "look_up", "hello", "send", "trim")),
+    "fsync": (owed_buffer("fsync"), ("append", "look_up", "hello", "send", "trim")),
+    "fsync_dir": (owed_buffer("fsync_dir"), ("append", "look_up", "hello", "send", "trim")),
+    "after_a_start": (started(owed_buffer("write")), ("append", "look_up", "hello", "send", "trim")),
+    "first_append": (owed_first_append("fsync_dir"), ("append", "look_up", "hello", "send")),
+    "beside_another": (owed_beside_another("fsync"), ("append", "look_up", "send")),
+}
+
+
+@pytest.mark.parametrize(("owed", "use"), [(owed, use) for owed, (_, uses) in OWED.items() for use in uses])
+async def test_no_malformed_buffer_is_rested_on_whichever_read_of_the_use_finds_it(
+    tmp_path, owed: str, use: str
+) -> None:
+    make = OWED[owed][0]
+
+    async def reading(world: World, nth: int, change) -> list:
+        """Try the use, with `change` made to the file just before the `nth` time it is opened to be
+        read; the times it was."""
+        opened = []
+
+        def before(step: str, where: str) -> bool:
+            if (step, where) == ("open_read", world.path):
+                opened.append(where)
+                if len(opened) == nth:
+                    change()
+            return False
+
+        failing, world.fs.failing = world.fs.failing, lambda step, where: before(step, where) or failing(step, where)
+        with contextlib.suppress(OSError, UnreadableRecord, ScanFailed):
+            await USES[use].attempt(world)
+        world.fs.failing = failing
+        return opened
+
+    clean = await make(tmp_path / "clean")
+    start = len(clean.fs.tried)
+    await USES[use].attempt(clean)
+    assert USES[use].rested(clean)
+    ran = clean.fs.tried[start : first_effect(clean.fs.tried, start)]
+    reads = ran.count(("open_read", clean.path))  # what is read after that rests on an earlier one
+    assert reads
+    # a first line alone that is no record is a torn last one; with another after it, it is damage
+    one_line = owed == "first_append" or owed == "beside_another"
+    for name, change in MALFORMED.items():
+        if one_line and name in ("no_record", "a_field", "not_canonical", "out_of_order"):
+            continue
+        for nth in range(1, reads + 1):
+            world = await make(tmp_path / f"{name}-{nth}")
+            file = Path(world.path)
+            held = file.read_bytes()
+            damaged = lines(change, 0)(held)
+            assert len(await reading(world, nth, partial(file.write_bytes, damaged))) >= nth
+            assert not USES[use].rested(world), f"{name} at read {nth}: rested on it"
+            assert file.read_bytes() == damaged, f"{name} at read {nth}: the file was changed"
+            assert world.path not in world.records._held
+            for seq in (1, 2):  # another run goes on
+                await world.records.buffer_event(event(seq, run="run-3"))
+            assert world.records.last_buffered("run-3", 1)["seq"] == 2
+            file.write_bytes(held)
+            start = len(world.fs.tried)
+            await USES[use].attempt(world)
+            assert USES[use].rested(world), f"{name} at read {nth}: does not work once it reads well again"
+            ran = world.fs.tried[start:]
+            effect = first_effect(world.fs.tried, start) - start
+            wanted = [("open_read", world.path), ("fsync", world.path), ("fsync_dir", str(file.parent))]
+            done = iter(ran[:effect])
+            assert all(one in done for one in wanted), f"{name} at read {nth}: not read and synced first: {ran}"
+
+
+@pytest.mark.parametrize("seq", [3, 4], ids=["the_last_again", "the_next"])
+@pytest.mark.parametrize("name", ["of_another_epoch", "of_another_run", "out_of_order"])
+async def test_neither_append_takes_a_buffer_whose_last_line_does_not_belong_to_it(
+    tmp_path, name: str, seq: int
+) -> None:
+    world = await owed_buffer("fsync")(tmp_path)  # which holds three events
+    file = Path(world.path)
+    held = file.read_bytes()
+    damaged = lines(MALFORMED[name], -2)(held)
+    file.write_bytes(damaged)
+    for _ in range(2):
+        with pytest.raises(UnreadableRecord):
+            await world.records.buffer_event(event(seq))
+        assert file.read_bytes() == damaged and world.path not in world.records._held
+    file.write_bytes(held)
+    await world.records.buffer_event(event(seq))
+    assert world.records.last_buffered(RUN, 1)["seq"] == seq
 
 
 # ---- the other files whose directory is owed --------------------------------------------------------
