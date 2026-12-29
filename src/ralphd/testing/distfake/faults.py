@@ -3,8 +3,8 @@
 `probe` runs one `Use` of a fact that is owed after a failed write or sync:
 
 * once clean, which shows the operations of the recovery;
-* once for each of those, with that one operation failing with EIO, and, for a read of a file that
-  was opened, once more failing with ENOENT;
+* once for each of those, with that one operation failing with EIO, and, for one on a file that was
+  opened, its closing too, once more failing with ENOENT;
 * once for each damaged content the caller gives, such as the outer record and its nested body.
 
 Each time nothing that rests on the fact may be written, advertised, sent or begun in the try that
@@ -35,7 +35,7 @@ RECOVERY = (
     "lstat", "make_dir", "list_dir", "open_read", "read_open", "read_range", "open_append", "fsync", "close",
     "fsync_dir",
 )
-READS_OF_AN_OPEN_FILE = ("read_open", "read_range")
+ON_AN_OPEN_FILE = ("read_open", "read_range", "fsync", "close")  # "not found" says no absence here
 # the operations that write or send: a recovery comes before the first of these
 EFFECTS = ("create", "create_temp", "write", "rename", "sent")
 # what a use may raise where a fault stops it, beside what its `World` names
@@ -129,6 +129,9 @@ class FaultingFilesystem(RecordingFilesystem):
         super().close(fd)  # closed also where it then says it failed
         self._try("close", path)
 
+    def close_read(self, fd: int) -> None:
+        self.close(fd)
+
     def rename(self, source: str, target: str) -> None:
         self._try("rename", target)
         super().rename(source, target)
@@ -183,7 +186,7 @@ def _recovery(world: World, ops: list[tuple[str, str]]) -> list[tuple[str, str, 
         if step not in RECOVERY or path not in ours:
             continue
         nth = seen[step, path] = seen.get((step, path), 0) + 1
-        codes = (errno.EIO, errno.ENOENT) if step in READS_OF_AN_OPEN_FILE else (errno.EIO,)
+        codes = (errno.EIO, errno.ENOENT) if step in ON_AN_OPEN_FILE else (errno.EIO,)
         faults += [(step, path, nth, code) for code in codes]
     return faults
 

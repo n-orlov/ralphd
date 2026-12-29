@@ -11,10 +11,11 @@ finds one unreadable. The bound is a record's alone: a frame carries any nesting
 
 `read_record` returns the record, ``None`` when nothing is at the path, or raises
 `UnreadableRecord`. "Not found" from a look, a listing or an opening says that nothing is at a path;
-every other error of a look or a read is a failure, and so is any error once a file is open. A link
-that points nowhere is something that cannot be read. Where an opening finds nothing and a look then
-a file, another process has just made it: it is opened once more. It never fills in a default: what an
-unreadable record means is its caller's rule (P.2: a held run, or a failed scan).
+every other error of a look or a read is a failure, and so is any error once a file is open, that of
+closing it after a good read included. A link that points nowhere is something that cannot be read.
+Where an opening finds nothing and a look then a file, another process has just made it: it is opened
+once more. It never fills in a default: what an unreadable record means is its caller's rule (P.2: a
+held run, or a failed scan).
 
 Every file operation goes through a `Filesystem`, the seam that lets a test record the order of the
 steps, stop between two of them or make one fail.
@@ -94,6 +95,10 @@ class Filesystem:
     def close(self, fd: int) -> None:
         os.close(fd)
 
+    def close_read(self, fd: int) -> None:
+        """Close a file that `open_read` opened."""
+        os.close(fd)
+
     def rename(self, source: str, target: str) -> None:
         os.rename(source, target)
 
@@ -148,12 +153,8 @@ class Filesystem:
     def read(self, path: str) -> bytes:
         """The bytes of the regular file at `path`; `OSError` or `UnreadableRecord` otherwise."""
         fd, _ = self.open_read(path)
-        try:
+        with _once_open(path, fd, self):
             return self.read_open(fd)
-        except OSError as exc:  # the file was opened: whatever this says, it is no absence
-            raise UnreadableRecord(path, "io_error", str(exc)) from None
-        finally:
-            os.close(fd)
 
     def read_open(self, fd: int) -> bytes:
         """The bytes of the file that `read` opened as `fd`."""
@@ -161,21 +162,20 @@ class Filesystem:
             return handle.read()
 
     def open_read(self, path: str) -> tuple[int, os.stat_result]:
-        """The regular file at `path`, open for reading, and its status; `OSError` or
-        `UnreadableRecord` otherwise."""
+        """The regular file at `path`, open for reading, and its status; `OSError` where it cannot be
+        opened, `UnreadableRecord` for whatever is wrong once it is."""
         # O_NONBLOCK: a FIFO at the path is refused, not waited on
         fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK)
         try:
             status = os.fstat(fd)
-            if not stat.S_ISREG(status.st_mode):
-                raise UnreadableRecord(path, "not_a_file")
-        except FileNotFoundError as exc:  # the file was opened: this is no absence
+            if stat.S_ISREG(status.st_mode):
+                return fd, status
+            why, detail = "not_a_file", ""
+        except OSError as exc:  # the file was opened: whatever this says, it is no absence
+            why, detail = "io_error", str(exc)
+        with contextlib.suppress(OSError):  # it is unreadable already, and closed all the same
             os.close(fd)
-            raise UnreadableRecord(path, "io_error", str(exc)) from None
-        except BaseException:
-            os.close(fd)
-            raise
-        return fd, status
+        raise UnreadableRecord(path, why, detail)
 
     def read_range(self, fd: int, start: int, stop: int) -> bytes:
         """The file's bytes from `start` up to `stop`, fewer where it ends before; none at or past
@@ -188,6 +188,20 @@ class Filesystem:
 
 
 REAL = Filesystem()
+
+
+@contextlib.contextmanager
+def _once_open(path: str, fd: int, fs: Filesystem) -> Iterator[None]:
+    """The block reads the file at `path`, opened as `fd`, which is closed after it. Every error of
+    these, the closing included, is `UnreadableRecord`: the file was opened, so whatever the error
+    says, it is no absence."""
+    try:
+        try:
+            yield
+        finally:
+            fs.close_read(fd)
+    except OSError as exc:
+        raise UnreadableRecord(path, "io_error", str(exc)) from None
 
 
 def status_of(path: str, fs: Filesystem = REAL) -> os.stat_result | None:
@@ -293,13 +307,8 @@ def ranges_of(path: str, fs: Filesystem = REAL) -> Iterator[Callable[[int, int],
     if fd is None:
         yield None
         return
-    try:
-        try:
-            yield lambda start, stop: fs.read_range(fd, start, stop)
-        finally:
-            fs.close(fd)
-    except OSError as exc:  # the file was opened: whatever this says, it is no absence
-        raise UnreadableRecord(path, "io_error", str(exc)) from None
+    with _once_open(path, fd, fs):
+        yield lambda start, stop: fs.read_range(fd, start, stop)
 
 
 def read_record_in_turns(
@@ -312,17 +321,12 @@ def read_record_in_turns(
     data = bytearray()
     if (fd := _opened(name, lambda: fs.open_read(name)[0], fs)) is None:
         return None
-    try:
-        try:
-            while piece := fs.read_range(fd, len(data), len(data) + limit):
-                data += piece
-                if len(piece) < limit:
-                    break
-                yield b""
-        finally:
-            fs.close(fd)
-    except OSError as exc:  # the file was opened: whatever this says, it is no absence
-        raise UnreadableRecord(name, "io_error", str(exc)) from None
+    with _once_open(name, fd, fs):
+        while piece := fs.read_range(fd, len(data), len(data) + limit):
+            data += piece
+            if len(piece) < limit:
+                break
+            yield b""
     return _record_of(name, bytes(data), None)
 
 

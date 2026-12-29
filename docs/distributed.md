@@ -970,8 +970,8 @@ arrays and objects nest at most 100 deep, itself included. That bound is the rec
 a deeper value is refused before any file is touched, and a deeper file is unreadable. A
 missing path reads as no record. "Not found" from a look, a listing or an opening says that nothing is
 there. Every other error of a look or a read is a failure, and so is any error once the file was opened,
-whatever it says. Where the opening finds nothing and a look then a file, another process has just made it:
-it is opened once more. Anything else that cannot be read as that record is unreadable and is never
+whatever it says, that of closing it after a good read included. Where the opening finds nothing and a look
+then a file, another process has just made it: it is opened once more. Anything else that cannot be read as that record is unreadable and is never
 replaced by a default: a torn, empty, non-canonical, too deeply nested or wrongly typed file, a directory,
 FIFO or dangling symlink at the path, or an I/O error. Each file operation goes through a filesystem seam,
 as do taking and releasing a run's lock, making a directory and creating a file that must be new, so a

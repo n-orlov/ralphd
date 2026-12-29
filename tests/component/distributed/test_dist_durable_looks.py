@@ -1,10 +1,12 @@
 """What is there and what is not (``ralphd.dist.protocol.durable``): "not found" says that nothing is
-there, every other error of a look is a failure, and another process may just be making the thing.
+there, every other error of a look is a failure, and so is any error once a file is open, and another
+process may just be making the thing.
 """
 
 from __future__ import annotations
 
 import errno
+import os
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
@@ -16,9 +18,12 @@ needs.require_websockets()
 
 from ralphd.dist.protocol import codec
 from ralphd.dist.protocol.durable import (
+    REAL,
+    Filesystem,
     UnreadableRecord,
     is_absent,
     is_there,
+    ranges_of,
     read_present,
     read_record,
     read_record_in_turns,
@@ -32,7 +37,7 @@ from tests.component.distributed.test_dist_worker_buffer_facts import RUN, event
 pytestmark = pytest.mark.component
 
 
-def in_turns(path: str, fs: FaultingFilesystem) -> dict | None:
+def in_turns(path: str, fs: Filesystem) -> dict | None:
     turns = read_record_in_turns(path, 4, fs)
     while True:
         try:
@@ -86,6 +91,130 @@ def test_a_record_that_another_process_makes_meanwhile_is_read(tmp_path, read) -
         assert read(str(path), None, Meanwhile()) == record
     else:
         assert read(str(path), Meanwhile()) == record
+
+
+def in_ranges(path: str) -> bytes | None:
+    with ranges_of(path) as read:
+        return None if read is None else read(0, 100)
+
+
+class OnceOpen:
+    """The operating system's own calls, of which one fails, once, on a file at `path` that was opened to
+    read: `call`, with the error `code`. A close that says it failed has closed the file."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, path: str, call: str, code: int) -> None:
+        self.opened, self.failed = 0, False
+        fds: set[int] = set()
+        real_open, real_close, real_call = os.open, os.close, getattr(os, call)
+
+        def opening(name, flags, *args, **kwargs):
+            fd = real_open(name, flags, *args, **kwargs)
+            if name == path and flags & os.O_ACCMODE == os.O_RDONLY:
+                self.opened += 1
+                fds.add(fd)
+            return fd
+
+        def calling(fd, *args):
+            ours = fd in fds
+            if call == "close":
+                real_close(fd)
+                fds.discard(fd)
+            if ours and not self.failed:
+                self.failed = True
+                raise OSError(code, f"no {call}", path)
+            return None if call == "close" else real_call(fd, *args)
+
+        monkeypatch.setattr(os, "open", opening)
+        monkeypatch.setattr(os, call, calling)
+
+
+READERS: dict[str, Callable[[str], object]] = {
+    "bytes": read_present,
+    "at_once": read_record,
+    "in_turns": lambda path: in_turns(path, REAL),
+    "ranges": in_ranges,
+}
+ONCE_OPEN = [
+    (reader, call)
+    for reader in READERS
+    for call in ("fstat", "close", *(["pread"] if reader in ("in_turns", "ranges") else []))
+]
+
+
+@pytest.mark.parametrize("code", [errno.ENOENT, *CODES], ids=errno.errorcode.get)
+@pytest.mark.parametrize(("reader", "call"), ONCE_OPEN)
+def test_whatever_fails_once_a_file_is_open_is_no_absence(
+    tmp_path, monkeypatch, reader: str, call: str, code: int
+) -> None:
+    path = tmp_path / "record"
+    path.write_bytes(codec.canonical_dumps({"n": 1}))
+    system = OnceOpen(monkeypatch, str(path), call, code)
+    with pytest.raises(UnreadableRecord) as found:
+        READERS[reader](str(path))
+    assert system.failed and found.value.reason == "io_error"
+    assert system.opened == 1, "the file was opened once more after a failure of the open one"
+    assert READERS[reader](str(path)) is not None
+
+
+@pytest.mark.parametrize("reader", READERS)
+def test_what_is_no_file_stays_that_when_closing_it_finds_nothing(tmp_path, monkeypatch, reader: str) -> None:
+    system = OnceOpen(monkeypatch, str(tmp_path), "close", errno.ENOENT)
+    with pytest.raises(UnreadableRecord) as found:
+        READERS[reader](str(tmp_path))
+    assert system.failed and found.value.reason == "not_a_file" and system.opened == 1
+
+
+# what a worker reads -> (its path, a use that rests on it)
+RESTED_ON: dict[str, tuple[Callable[[WorkerRecords], str], Callable[[WorkerRecords], Awaitable[object]]]] = {
+    "buffer": (lambda records: records._buffer_path(RUN, 1), lambda records: records.buffer_event(event(2))),
+    "watermark": (
+        lambda records: records._watermark_path(RUN, 1),
+        lambda records: records.move_watermark(RUN, 1, 2),
+    ),
+    "assignment": (lambda records: records._assignment_path("a-1"), lambda records: records.mark_live("a-1")),
+    "evidence": (lambda records: records._evidence_path(1), lambda records: records.ack_evidence(1)),
+    "command": (lambda records: records._command_path("c-1"), lambda records: records.mark_unfinished("c-1")),
+    "source": (
+        lambda records: records._source_path(RUN, 1),
+        lambda records: records.record_source(RUN, 1, "8", "42"),
+    ),
+}
+
+
+@pytest.mark.parametrize("code", [errno.ENOENT, errno.EIO], ids=errno.errorcode.get)
+@pytest.mark.parametrize("call", ["fstat", "close"])
+@pytest.mark.parametrize("name", RESTED_ON)
+async def test_a_use_ends_where_the_file_it_read_well_says_it_failed_once_open(
+    tmp_path, monkeypatch, name: str, call: str, code: int
+) -> None:
+    root = tmp_path / "worker"
+    await written(root)
+    fs = FaultingFilesystem()
+    records = WorkerRecords(root, fs=fs)
+    where, use = RESTED_ON[name]
+    path = where(records)
+    if name == "buffer":  # its recovery is owed from a failed look at its directory on
+        assert records.last_buffered(RUN, 1)["seq"] == 1
+        fs.fail_once("lstat", str(Path(path).parent), 1, errno.EACCES)
+        with pytest.raises((OSError, UnreadableRecord)):
+            await use(records)
+        assert fs.failed is not None
+
+    def held() -> dict[str, bytes]:
+        return {str(one): one.read_bytes() for one in root.rglob("*") if one.is_file()}
+
+    before = held()
+    with monkeypatch.context() as patched:
+        system = OnceOpen(patched, path, call, code)
+        with pytest.raises((OSError, UnreadableRecord)):
+            await use(records)
+        assert system.failed and system.opened == 1
+    assert held() == before
+    if name == "buffer":
+        assert path not in records._held and records.found_unreadable(again=False)
+    await use(records)
+    assert not records.found_unreadable(again=False)
+    assert name == "source" or held() != before  # a source is recorded once
 
 
 # what a worker looks at -> (the path of the look, a use that rests on it)

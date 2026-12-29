@@ -120,6 +120,7 @@ async def test_nothing_of_a_buffer_is_used_before_its_recovery_ran_whole(tmp_pat
     path = f"events/{hashlib.sha256(RUN.encode()).hexdigest()}.1.jsonl"
     wanted = {f"EIO at {op} {path}" for op in ("open_read", "read_open", "open_append", "fsync", "close")}
     wanted |= {f"ENOENT at read_open {path}", "EIO at lstat events", "EIO at fsync_dir events"}
+    wanted |= {f"ENOENT at close {path}", f"ENOENT at fsync {path}"}
     assert wanted <= {name.rsplit(" #", 1)[0] for name in ran}, ran
 
 

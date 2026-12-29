@@ -260,6 +260,9 @@ class PairFilesystem(Filesystem):
         os.close(fd)  # also where it then says it failed
         self._try("close", self._open.pop(fd)[0])
 
+    def close_read(self, fd: int) -> None:
+        self.close(fd)
+
     def rename(self, source: str, target: str) -> None:
         self._try("rename", target)
         self._files[target] = self._at(source)
