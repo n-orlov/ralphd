@@ -148,7 +148,7 @@ class Link:
 # ---- the last event, without a read ----------------------------------------------------------------
 
 
-@pytest.mark.parametrize("use", ["one_more", "range_check"])
+@pytest.mark.parametrize("use", ["one_more", "one_more_after_a_trim", "range_check"])
 async def test_a_use_of_the_last_event_costs_the_same_at_10_and_1000_buffered(tmp_path, use: str) -> None:
     found = []
     for count in (10, 1000):
@@ -157,8 +157,10 @@ async def test_a_use_of_the_last_event_costs_the_same_at_10_and_1000_buffered(tm
         records, _ = await backlog(tmp_path / str(count), count - 1, first=first, fs=fs)
         await records.buffer_event(event(first + count - 1))
         link = Link(records)
+        if use == "one_more_after_a_trim":
+            await records.move_watermark(RUN, 1, first + 1)
         with counted(fs) as work:
-            if use == "one_more":
+            if use != "range_check":
                 await records.buffer_event(event(first + count))
             else:
                 assert link.session._out_of_range(RUN, 1, first + count - 1) is None
