@@ -10,12 +10,11 @@ A record nests at most `MAX_NESTING` deep. `write_record` refuses a deeper value
 finds one unreadable. The bound is a record's alone: a frame carries any nesting the codec decodes.
 
 `read_record` returns the record, ``None`` when nothing is at the path, or raises
-`UnreadableRecord`. Nothing is at a path only where two operations in a row find nothing there (a read
-and a look, or two looks: `status_of`), never by one error alone. Where the second finds something, the
-first failed, or another process has just put it there (`Appeared`): the file is then read once more,
-and a caller that is its only writer, to whom that was a failure, is told so (`missed`). It never fills
-in a default: what an unreadable record means is its caller's rule
-(P.2: a held run, or a failed scan).
+`UnreadableRecord`. "Not found" from a look, a listing or an opening says that nothing is at a path;
+every other error of a look or a read is a failure, and so is any error once a file is open. A link
+that points nowhere is something that cannot be read. Where an opening finds nothing and a look then
+a file, another process has just made it: it is opened once more. It never fills in a default: what an
+unreadable record means is its caller's rule (P.2: a held run, or a failed scan).
 
 Every file operation goes through a `Filesystem`, the seam that lets a test record the order of the
 steps, stop between two of them or make one fail.
@@ -53,11 +52,6 @@ class UnreadableRecord(Exception):
         self.path = path
         self.reason = reason
         self.detail = detail
-
-
-class Appeared(UnreadableRecord, OSError):
-    """One operation found nothing at a path and the next one something: the first one failed, or
-    another process has just made what is there."""
 
 
 class Filesystem:
@@ -198,34 +192,11 @@ REAL = Filesystem()
 
 def status_of(path: str, fs: Filesystem = REAL) -> os.stat_result | None:
     """The status of what is at `path`, of a link its own; ``None`` when nothing is there. `OSError`
-    where that cannot be told, `Appeared` where one look finds nothing and the next one something."""
+    where the look fails otherwise."""
     try:
         return fs.lstat(path)
     except FileNotFoundError:
-        _look_again(path, fs)
         return None
-
-
-def _look_again(path: str, fs: Filesystem) -> None:
-    """After an operation that found nothing at `path`: `Appeared` where a look finds something."""
-    try:
-        fs.lstat(path)
-    except FileNotFoundError:
-        return
-    raise Appeared(path, "io_error", "one operation found nothing there and the next one something")
-
-
-def _not_missed() -> None:
-    """Who reads what another process writes has nothing to do where it was not there yet."""
-
-
-def _read_again(read: Callable[[], T], missed: Callable[[], None]) -> T:
-    """`read()`, and that once more where what it reads `Appeared`: `missed` is told before."""
-    try:
-        return read()
-    except Appeared:
-        missed()
-    return read()
 
 
 def is_absent(path: str, fs: Filesystem = REAL) -> bool:
@@ -239,8 +210,6 @@ def is_there(path: str, fs: Filesystem = REAL) -> bool:
     says neither: `UnreadableRecord`, as for a read that fails."""
     try:
         return not is_absent(path, fs)
-    except Appeared:
-        raise
     except OSError as exc:
         raise UnreadableRecord(path, "io_error", str(exc)) from None
 
@@ -299,34 +268,20 @@ def read_record(
     path: str | os.PathLike[str],
     fields: Mapping[str, codec.Field] | None = None,
     fs: Filesystem = REAL,
-    missed: Callable[[], None] = _not_missed,
 ) -> dict[str, Any] | None:
-    """The record at `path`, or ``None`` when there is none. `UnreadableRecord` otherwise. `missed` is
-    `read_present`'s.
+    """The record at `path`, or ``None`` when there is none. `UnreadableRecord` otherwise.
 
     With `fields` the record is also typed, and an unknown, missing or mistyped field makes it
     unreadable.
     """
     name = os.fspath(path)
-    data = read_present(name, fs, missed)
+    data = read_present(name, fs)
     return None if data is None else _record_of(name, data, fields)
 
 
-def read_present(
-    path: str, fs: Filesystem = REAL, missed: Callable[[], None] = _not_missed
-) -> bytes | None:
-    """The bytes of the file at `path`, ``None`` when nothing is there; `UnreadableRecord` otherwise.
-    Where the read finds nothing and a look then something, `missed` is told, which may raise, and the
-    file is read once more."""
-
-    def read() -> bytes | None:
-        try:
-            return fs.read(path)
-        except OSError as exc:
-            _raise_unless_absent(path, exc, fs)
-            return None
-
-    return _read_again(read, missed)
+def read_present(path: str, fs: Filesystem = REAL) -> bytes | None:
+    """The bytes of the file at `path`, ``None`` when nothing is there; `UnreadableRecord` otherwise."""
+    return _opened(path, lambda: fs.read(path), fs)
 
 
 @contextlib.contextmanager
@@ -334,10 +289,8 @@ def ranges_of(path: str, fs: Filesystem = REAL) -> Iterator[Callable[[int, int],
     """The file at `path`, open for as long as the block reads ranges of it with what is given (from
     `start` up to `stop`, as `Filesystem.read_range`); ``None`` when nothing is there. Every other
     failure is `UnreadableRecord`."""
-    try:
-        fd, _ = fs.open_read(path)
-    except OSError as exc:
-        _raise_unless_absent(path, exc, fs)
+    fd = _opened(path, lambda: fs.open_read(path)[0], fs)
+    if fd is None:
         yield None
         return
     try:
@@ -350,22 +303,14 @@ def ranges_of(path: str, fs: Filesystem = REAL) -> Iterator[Callable[[int, int],
 
 
 def read_record_in_turns(
-    path: str | os.PathLike[str], limit: int, fs: Filesystem = REAL, missed: Callable[[], None] = _not_missed
+    path: str | os.PathLike[str], limit: int, fs: Filesystem = REAL
 ) -> Generator[bytes, None, dict[str, Any] | None]:
     """`read_record` for a reader that may not read a whole record at once: at most `limit` bytes of it
     are read between two yields, each of an empty piece. The file is opened once, so what replaces it
     meanwhile does not mix in."""
     name = os.fspath(path)
     data = bytearray()
-
-    def opened() -> int | None:
-        try:
-            return fs.open_read(name)[0]
-        except OSError as exc:
-            _raise_unless_absent(name, exc, fs)
-            return None
-
-    if (fd := _read_again(opened, missed)) is None:
+    if (fd := _opened(name, lambda: fs.open_read(name)[0], fs)) is None:
         return None
     try:
         try:
@@ -381,17 +326,26 @@ def read_record_in_turns(
     return _record_of(name, bytes(data), None)
 
 
-def _raise_unless_absent(name: str, exc: OSError, fs: Filesystem) -> None:
-    """`UnreadableRecord` for a read that failed, unless it found nothing and a look at `name` does too."""
-    if isinstance(exc, FileNotFoundError):
+def _opened(name: str, opening: Callable[[], T], fs: Filesystem) -> T | None:
+    """`opening()` of the file at `name`, ``None`` when nothing is there; `UnreadableRecord` for every
+    other failure, a link there that points nowhere among them. Where it finds nothing and a look then
+    a file, another process has just made that one: it is opened once more."""
+    again = False
+    while True:
         try:
-            _look_again(name, fs)
-            return
-        except Appeared:
-            raise
-        except OSError:
-            pass
-    raise UnreadableRecord(name, "io_error", str(exc)) from None
+            return opening()
+        except FileNotFoundError as exc:
+            try:
+                found = status_of(name, fs)
+            except OSError as look:
+                raise UnreadableRecord(name, "io_error", str(look)) from None
+            if found is None:
+                return None
+            if again or stat.S_ISLNK(found.st_mode):
+                raise UnreadableRecord(name, "io_error", str(exc)) from None
+            again = True
+        except OSError as exc:
+            raise UnreadableRecord(name, "io_error", str(exc)) from None
 
 
 def _record_of(name: str, data: bytes, fields: Mapping[str, codec.Field] | None) -> dict[str, Any]:

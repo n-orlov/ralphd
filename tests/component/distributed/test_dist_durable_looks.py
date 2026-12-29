@@ -1,11 +1,11 @@
-"""What is there and what is not (``ralphd.dist.protocol.durable``): one operation that finds nothing says
-neither, whether it failed or another process was just making the thing.
+"""What is there and what is not (``ralphd.dist.protocol.durable``): "not found" says that nothing is
+there, every other error of a look is a failure, and another process may just be making the thing.
 """
 
 from __future__ import annotations
 
 import errno
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 import pytest
@@ -16,7 +16,13 @@ needs.require_websockets()
 
 from ralphd.dist.protocol import codec
 from ralphd.dist.protocol.durable import (
-    Appeared, UnreadableRecord, is_absent, is_there, read_present, read_record, read_record_in_turns, status_of,
+    UnreadableRecord,
+    is_absent,
+    is_there,
+    read_present,
+    read_record,
+    read_record_in_turns,
+    status_of,
 )
 from ralphd.dist.worker.records import WorkerRecords
 from ralphd.testing.distfake import manifests
@@ -35,17 +41,34 @@ def in_turns(path: str, fs: FaultingFilesystem) -> dict | None:
             return done.value
 
 
-def test_nothing_is_at_a_path_only_where_two_looks_find_nothing(tmp_path) -> None:
-    there, absent, fs = str(tmp_path), str(tmp_path / "absent"), FaultingFilesystem()
-    for look in (status_of, is_absent, is_there):
-        fs.fail_once("lstat", there, 1, errno.ENOENT)
-        with pytest.raises(Appeared):
-            look(there, fs)
-        fs.fail_once("lstat", there, 1, errno.EIO)
+CODES = [errno.EIO, errno.EACCES]
+LOOKS = (status_of, is_absent, is_there)
+
+
+@pytest.mark.parametrize("code", CODES, ids=errno.errorcode.get)
+@pytest.mark.parametrize("looked_at", ["directory", "file"])
+def test_a_look_that_fails_says_neither_that_something_is_there_nor_that_nothing_is(
+    tmp_path, looked_at: str, code: int
+) -> None:
+    there, absent, fs = tmp_path / looked_at, str(tmp_path / "absent"), FaultingFilesystem()
+    there.mkdir() if looked_at == "directory" else there.write_bytes(b"held")
+    for look in LOOKS:
+        fs.fail_once("lstat", str(there), 1, code)
         with pytest.raises((OSError, UnreadableRecord)):
-            look(there, fs)
+            look(str(there), fs)
+        assert fs.failed is not None
     assert status_of(absent, fs) is None and is_absent(absent, fs) and not is_there(absent, fs)
-    assert is_there(there, fs) and not is_absent(there, fs)
+    assert is_there(str(there), fs) and not is_absent(str(there), fs)
+
+
+@pytest.mark.parametrize("read", [read_present, read_record, in_turns], ids=["bytes", "at_once", "in_turns"])
+@pytest.mark.parametrize("code", CODES, ids=errno.errorcode.get)
+def test_a_look_that_fails_after_an_opening_found_nothing_is_no_absence(tmp_path, read, code: int) -> None:
+    path, fs = str(tmp_path / "absent"), FaultingFilesystem()
+    fs.fail_once("lstat", path, 1, code)
+    with pytest.raises(UnreadableRecord):
+        read(path, fs=fs)
+    assert read(path, fs=fs) is None
 
 
 @pytest.mark.parametrize("read", [read_record, in_turns], ids=["at_once", "in_turns"])
@@ -65,23 +88,49 @@ def test_a_record_that_another_process_makes_meanwhile_is_read(tmp_path, read) -
         assert read(str(path), Meanwhile()) == record
 
 
-def test_the_only_writer_of_a_file_is_told_that_a_read_missed_it(tmp_path) -> None:
-    path, fs, told = tmp_path / "file", FaultingFilesystem(), []
-    path.write_bytes(b"held")
-    fs.fail_once("open_read", str(path), 1, errno.ENOENT)
-    assert read_present(str(path), fs, lambda: told.append(True)) == b"held" and told == [True]
-    # and one that fails again is no absence either
-    fs.failing = lambda step, where: step == "open_read"
-    with pytest.raises(UnreadableRecord):
-        read_present(str(path), fs)
+# what a worker looks at -> (the path of the look, a use that rests on it)
+LOOKED_AT: dict[str, tuple[Callable[[WorkerRecords], str], Callable[[WorkerRecords], Awaitable[object]]]] = {
+    "events_directory": (
+        lambda records: str(Path(records._buffer_path(RUN, 1)).parent),
+        lambda records: records.buffer_event(event(2)),
+    ),
+    "new_buffer": (
+        lambda records: records._buffer_path(RUN, 2),
+        lambda records: records.buffer_event(event(1, epoch=2)),
+    ),
+    "assignments_directory": (
+        lambda records: str(Path(records._assignment_path("a-1")).parent),
+        lambda records: records.mark_live("a-1"),
+    ),
+    "next_evidence_entry": (
+        lambda records: records._evidence_path(2),
+        lambda records: records.log_evidence("note", {"n": 2}),
+    ),
+}
 
-    def refuse() -> None:
-        raise
 
-    fs.failing = lambda step, where: False
-    fs.fail_once("open_read", str(path), 1, errno.ENOENT)
-    with pytest.raises(UnreadableRecord):
-        read_present(str(path), fs, refuse)
+@pytest.mark.parametrize("code", CODES, ids=errno.errorcode.get)
+@pytest.mark.parametrize("name", LOOKED_AT)
+async def test_a_failed_look_of_a_worker_ends_its_use_with_nothing_written(tmp_path, name: str, code: int) -> None:
+    looked, use = LOOKED_AT[name]
+    fs = FaultingFilesystem()
+    records = WorkerRecords(tmp_path, fs=fs)
+    await records.bind(manifests.CATALOGUE, 5)
+    await records.accept(manifests.assignment_frame(1))
+    await records.buffer_event(event(1))
+    await records.log_evidence("note", {"n": 1})
+    held = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+    fs.fail_once("lstat", looked(records), 1, code)
+    with pytest.raises((OSError, UnreadableRecord)):
+        await use(records)
+    assert fs.failed is not None
+    assert {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()} == held
+    if name in ("events_directory", "new_buffer"):  # nothing of the buffer is held, and it is owed
+        buffer = records._buffer_path(RUN, 1 if name == "events_directory" else 2)
+        assert buffer not in records._held and records.found_unreadable(again=False)
+    await use(records)
+    assert not records.found_unreadable(again=False)
+    assert {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()} != held
 
 
 READS: dict[str, Callable[[WorkerRecords], object]] = {

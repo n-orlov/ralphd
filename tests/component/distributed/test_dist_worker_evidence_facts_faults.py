@@ -649,7 +649,7 @@ async def test_a_genuinely_absent_owed_entry_is_done_with_once_its_directory_is_
     assert await records.log_evidence(KIND, body(3)) == identity, "the next id is what disk says"
 
 
-async def test_a_listing_that_fails_as_absent_is_not_an_empty_log(state, tmp_path) -> None:
+async def test_a_listing_that_fails_is_not_an_empty_log(state, tmp_path) -> None:
     records, disk = await bound(state)
     await records.log_evidence(KIND, body(1))
     await records.settle_evidence()
@@ -657,7 +657,7 @@ async def test_a_listing_that_fails_as_absent_is_not_an_empty_log(state, tmp_pat
 
     def refused(directory: str) -> list[str]:
         if directory == str(state / "evidence"):
-            raise gone(directory)
+            raise OSError(errno.EIO, "no listing", directory)
         return listed(directory)
 
     with pytest.MonkeyPatch.context() as patch:

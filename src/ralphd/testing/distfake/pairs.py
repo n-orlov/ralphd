@@ -11,13 +11,14 @@ Failures that leave the very same worker and files (`_state`) have the same sequ
 counted for each.
 
 An operation fails with EIO before it did anything, but for one that says it failed when it was done
-(a close); a write fails also when it was half done; a look, an open and a read fail
-also with ENOENT, where the thing is there.
+(a close); a write fails also when it was half done. None says "not found" of a thing that is there:
+that would be no failure, but the word that nothing is there.
 
 One judge decides every pair, whatever the uses are:
 
-* after an attempt that a failure ended, each file holds what it held before, or a torn tail beside
-  it, or what the use writes, whole;
+* after an attempt that a failure ended, each file holds what it held before, or what the use writes,
+  whole; a file that is appended to may also hold a torn tail beside that, and after an append that
+  was refused it may have lost the torn last line it had; nothing else is taken from it;
 * an attempt writes nothing more to a file once an operation on it, or a look at its directory, failed in
   that same attempt, also where it recovered the file since;
 * nothing is appended to a buffer, nothing of it is written anew, and no use says a thing (`World.say`:
@@ -44,8 +45,6 @@ from ralphd.dist.protocol.durable import Filesystem, is_temporary
 from ralphd.testing.distfake.faults import STOPPED
 
 APPENDED = ".jsonl"  # the files that are appended to
-# the operations that also fail as if the thing were not there
-AS_ABSENT = ("lstat", "list_dir", "open_read", "open_append", "read_open", "read_range")
 READS = ("read_open", "read_range")
 LOOKS = ("lstat", "list_dir")
 WRITES = ("create", "create_temp", "write", "rename")
@@ -57,11 +56,10 @@ class Fault(NamedTuple):
     at: int
     step: str
     path: str
-    code: int
     part: bool = False  # of a write: half of it was done
 
     def __str__(self) -> str:
-        return f"{errno.errorcode[self.code]} at {self.step} {self.path} (#{self.at}{', half done' if self.part else ''})"
+        return f"EIO at {self.step} {self.path} (#{self.at}{', half done' if self.part else ''})"
 
 
 class _HalfDone(OSError):
@@ -91,7 +89,7 @@ class PairFilesystem(Filesystem):
         self._open: dict[int, tuple[str, _File]] = {}
         self._made = 0
         self.failing: Callable[[str, str], bool] = lambda step, path: False  # each time, with EIO
-        self.noted: list[tuple[str, str, bool]] = []  # (step, path, whether it is there), of one attempt
+        self.noted: list[tuple[str, str]] = []  # (step, path), of one attempt
         self.fault: Fault | None = None
         self.fired = False
         self.wrong: list[str] = []
@@ -109,14 +107,14 @@ class PairFilesystem(Filesystem):
     def _try(self, step: str, path: str) -> None:
         path = self._target.get(path, path)
         fault, at = self.fault, len(self.noted)
-        self.noted.append((step, path, path in self._files))
+        self.noted.append((step, path))
         if fault is not None and fault.at == at:
             assert (step, path) == (fault.step, os.path.join(self.root, fault.path)), (
                 f"{fault} is now {step} {path}: the attempts are not alike"
             )
             self.fired = True
             self._failed(step, path)
-            raise (_HalfDone if fault.part else OSError)(fault.code, f"no {step}", path)
+            raise (_HalfDone if fault.part else OSError)(errno.EIO, f"no {step}", path)
         if self.failing(step, path):  # as the making of a world has it
             self._failed(step, path)
             raise OSError(errno.EIO, f"no {step}", path)
@@ -135,7 +133,7 @@ class PairFilesystem(Filesystem):
         if step in LOOKS or self._files.get(path) is not None:
             self.ended.add(path)
         inside = self._in(path)
-        last = next((one for _, one, _ in reversed(self.noted[:-1]) if os.path.dirname(one) == path), None)
+        last = next((one for _, one in reversed(self.noted[:-1]) if os.path.dirname(one) == path), None)
         looked = step in LOOKS
         for name in inside:
             if (name.endswith(APPENDED) if looked else name == last) or self.durable(name) != self.data(name):
@@ -370,18 +368,17 @@ class World:
 class Use:
     attempt: Callable[[World], Awaitable[None]]
     did: Callable[[World], bool]  # whether an attempt, this one or one before, did what the use is for
+    appends: bool = False  # whether it appends to a buffer: only then may a refused attempt change one
 
 
 def _faults(fs: PairFilesystem) -> list[Fault]:
     """Each way in which one of the operations just noted can fail."""
     found = []
-    for at, (step, path, there) in enumerate(fs.noted):
+    for at, (step, path) in enumerate(fs.noted):
         path = os.path.relpath(path, fs.root)
-        found.append(Fault(at, step, path, errno.EIO))
+        found.append(Fault(at, step, path))
         if step == "write":
-            found.append(Fault(at, step, path, errno.EIO, part=True))
-        if step in AS_ABSENT and there:
-            found.append(Fault(at, step, path, errno.ENOENT))
+            found.append(Fault(at, step, path, part=True))
     return found
 
 
@@ -391,18 +388,20 @@ def _whole(path: str, data: bytes | None) -> bytes:
     return data[: data.rfind(b"\n") + 1] if path.endswith(APPENDED) else data
 
 
-def _left_wrong(before: dict[str, bytes], now: dict[str, bytes], after: dict[str, bytes]) -> list[str]:
-    """The files that an attempt which a failure ended left neither as they were, nor as the use that
-    succeeds leaves them, nor, of an append, on the way there."""
+def left_wrong(
+    before: dict[str, bytes], now: dict[str, bytes], after: dict[str, bytes], appends: bool
+) -> list[str]:
+    """The files that an attempt which a failure ended left neither as they were in `before`, nor as they
+    are `after` the use succeeds. A file that is appended to may be on the way there, by the attempt of a
+    use that `appends`: without the torn last line it had, and with a part of what comes after."""
     wrong = []
     for path in before.keys() | now.keys():
         was, found, wanted = before.get(path), now.get(path), after.get(path)
         if found in (was, wanted):
             continue
-        if path.endswith(APPENDED) and found is not None and found.startswith(_whole(path, was)):
-            if (wanted or b"").startswith(found):
-                continue
-        wrong.append(path)
+        on_the_way = found is not None and found.startswith(_whole(path, was)) and (wanted or b"").startswith(found)
+        if not (appends and path.endswith(APPENDED) and on_the_way):
+            wrong.append(path)
     return wrong
 
 
@@ -453,7 +452,7 @@ async def run_pairs(
         before = world.fs.files()
         await _attempt(world, first, fault)
         assert world.fs.fired, f"{fault}: it never came"
-        wrong = _left_wrong(before, world.fs.files(), done)
+        wrong = left_wrong(before, world.fs.files(), done, first.appends)
         assert not wrong, f"{fault}: a file is not as it was: {wrong}"
         return world
 
@@ -461,7 +460,7 @@ async def run_pairs(
         """Let everything succeed, after an attempt from `before` in which a failure came."""
         left = world.fs.files()
         assert not await _attempt(world, then) and then.did(world), f"{name}: the next attempt does not succeed"
-        wrong = _left_wrong(before, left, world.fs.files())
+        wrong = left_wrong(before, left, world.fs.files(), then.appends)
         assert not wrong, f"{name}: a file is not as it was: {wrong}"
         assert not world.fs.wrong, f"{name}: {world.fs.wrong}"
         lost = [what for what, claim in world.claims if not claim(world.fs.durable)]

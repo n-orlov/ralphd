@@ -15,12 +15,12 @@ from ralphd.testing.distfake import needs
 needs.require_websockets()
 
 from ralphd.dist.protocol import codec, manifest
-from ralphd.dist.protocol.durable import Appeared, UnreadableRecord
+from ralphd.dist.protocol.durable import UnreadableRecord
 from ralphd.dist.worker.records import ScanFailed, WorkerRecords
 from ralphd.dist.worker.session import Unacceptable
 from ralphd.testing.distfake import manifests
 from ralphd.testing.distfake.launcher_answers import ScriptedLauncher, reply
-from ralphd.testing.distfake.pairs import PairFilesystem, Use, World, run_pairs
+from ralphd.testing.distfake.pairs import PairFilesystem, Use, World, left_wrong, run_pairs
 from tests.component.distributed.test_dist_worker_buffer_facts import RUN, Link, event, line
 
 pytestmark = pytest.mark.component
@@ -97,7 +97,7 @@ def told(world: World, frame: dict) -> None:
 # ---- the uses ---------------------------------------------------------------------------------------
 
 
-def once(name: str, act):
+def once(name: str, act, appends: bool = False):
     """A use that is done once: later attempts of one that succeeded do it again, and it did."""
 
     async def attempt(world: World) -> None:
@@ -105,7 +105,7 @@ def once(name: str, act):
         await act(world)
         world.of[name] = True
 
-    return Use(attempt, lambda world: world.of.get(name, False))
+    return Use(attempt, lambda world: world.of.get(name, False), appends)
 
 
 async def append(world: World) -> None:
@@ -321,7 +321,7 @@ async def start(world: World) -> None:
 
 USES = {
     "start": once("started", start),
-    "append": once("appended", append),
+    "append": once("appended", append, appends=True),
     "look_up": once("looked_up", look_up),
     "send": Use(send, all_sent),
     "send_on": Use(send_on, sent_on),
@@ -493,10 +493,10 @@ async def sends_first(world: World) -> None:
 
 
 async def tries_again(world: World) -> None:
-    """An append that recovers from what missed the directory or the file, and goes on in one attempt."""
+    """An append that recovers from a failure and goes on in the same attempt."""
     try:
         await append(world)
-    except Appeared:
+    except (OSError, UnreadableRecord):
         await append(world)
 
 
@@ -510,18 +510,73 @@ async def rewrites(world: World) -> None:
     world.fs._at(path).data = before + world.fs.data(path)[len(before) - 1 :]
 
 
+def cut(world: World, lines: int) -> None:
+    """Take the torn tail of the buffer off, and `lines` whole ones before it."""
+    path = world.records._buffer_path(RUN, 1)
+    data = world.fs.data(path)
+    for _ in range(lines + 1):
+        data = data[: data.rfind(b"\n") + 1]
+        kept, data = data, data[:-1]
+    world.fs._at(path).data = kept
+
+
+async def drops_a_line(world: World) -> None:
+    """An append that is refused, and has dropped an event that was there."""
+    try:
+        await append(world)
+    except (OSError, UnreadableRecord):
+        cut(world, 1)
+        raise
+
+
+async def tidies(world: World) -> None:
+    """A look-up, which appends nothing, that is refused and has dropped the torn last line."""
+    try:
+        await look_up(world)
+    except (OSError, UnreadableRecord):
+        cut(world, 0)
+        raise
+
+
 WRONG = {
-    "keeps_what_it_held": (forgets, "not read well since it failed"),
-    "trusts_its_memory": (trusts_its_memory, "since it failed"),
-    "says_it_first": (sends_first, "which is not durable"),
-    "tries_again": (tries_again, "by the attempt that failed on it"),
-    "changes_the_file": (rewrites, "a file is not as it was"),
+    "keeps_what_it_held": (forgets, "not read well since it failed", held, True),
+    "trusts_its_memory": (trusts_its_memory, "since it failed", held, False),
+    "says_it_first": (sends_first, "which is not durable", held, True),
+    "tries_again": (tries_again, "by the attempt that failed on it", held, True),
+    "changes_the_file": (rewrites, "a file is not as it was", held, True),
+    "drops_a_line": (drops_a_line, "a file is not as it was", held, True),
+    "drops_the_torn_line_without_an_append": (tidies, "a file is not as it was", torn, False),
 }
 
 
 @pytest.mark.parametrize("name", WRONG)
 async def test_the_judge_finds_a_use_that(name: str) -> None:
-    attempt, said = WRONG[name]
-    use = once("wrong", attempt)
+    attempt, said, make, appends = WRONG[name]
+    use = once("wrong", attempt, appends)
     with pytest.raises(AssertionError, match=said):
-        await run_pairs(held, use if name != "trusts_its_memory" else USES["append"], use, another_run)
+        await run_pairs(make, use if name != "trusts_its_memory" else USES["append"], use, another_run)
+
+
+async def test_the_judge_takes_a_torn_line_that_a_refused_append_dropped() -> None:
+    world = await torn()
+    path = world.records._buffer_path(RUN, 1)
+    before = world.fs.files()
+    whole = before[path][: before[path].rfind(b"\n") + 1]
+    assert whole != before[path]
+    # the look for the file, after the torn line was taken off, refuses the append
+    world.fs.attempt()
+    world.fs.failing = lambda step, where: (step, where) == ("lstat", path)
+    with pytest.raises(UnreadableRecord):
+        await append(world)
+    world.fs.failing = lambda step, where: False
+    dropped = world.fs.files()
+    assert dropped == {**before, path: whole} and not world.fs.wrong, world.fs.wrong
+    world.fs.attempt()
+    await append(world)
+    done = world.fs.files()
+    assert done[path] == whole + line(HELD + 1)
+    assert left_wrong(before, dropped, done, appends=True) == []
+    assert left_wrong(before, dropped, done, appends=False) == [path]
+    shorter = whole[: whole[:-1].rfind(b"\n") + 1]  # an event that was there is gone too
+    assert left_wrong(before, {**dropped, path: shorter}, done, appends=True) == [path]
+    assert left_wrong(before, {**dropped, path: whole.replace(b'"seq":2', b'"seq":7')}, done, appends=True) == [path]
