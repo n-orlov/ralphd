@@ -1,4 +1,4 @@
-"""Frame types, link ids and numbers, versioning and the reserved types (PRD P.3, P.11, Decisions 5, 7).
+"""Frame types, link ids and numbers, and versioning (PRD P.3, P.11, C.6, Decisions 5, 7).
 
 One frame is one text message holding one canonical JSON object, but for the run service's data frames,
 which are binary (below). Every text frame is decoded through
@@ -37,9 +37,9 @@ The opening. Its frames are at most `OPENING_MAX_BYTES` bytes, judged on the fra
 its reason, as a refused `hello` is.
 
 Versioning. `connect`, `join` and `hello` carry the protocol version. `check_version` refuses an unsupported one with the
-reason `unsupported_version`; the worker retries at its backoff. The frame types `log` and `service`
-are reserved and refused with the reason `reserved_frame_type`; any other unknown type is
-`unknown_frame_type`.
+reason `unsupported_version`; the worker retries at its backoff. A type that no schema defines is
+refused with the reason `unknown_frame_type`; version 1 reserved the names `log` and `service`, which
+were never used and are such types now.
 """
 
 from __future__ import annotations
@@ -93,12 +93,9 @@ FRAME_TYPES: tuple[str, ...] = (
     "heartbeat",
     *SERVICE_TYPES,
 )
-# types a peer may never send (Decision 5)
-RESERVED_FRAME_TYPES: tuple[str, ...] = ("log", "service")
 # wire refusals this module raises
 REFUSAL_REASONS: tuple[str, ...] = (
     "unsupported_version",
-    "reserved_frame_type",
     "unknown_frame_type",
     "wrong_sender",
 )
@@ -448,8 +445,8 @@ def decode_frame(data: bytes | bytearray | memoryview | str, *, sender: str | No
     """Decode one frame through the codec and check it against its type's schema.
 
     Raises `CodecError` for anything the codec or the schema refuses (unknown or missing field, a
-    bad number, a numeric `null` outside the unbound hello) and `FrameRefusal` for a reserved or
-    unknown type or, when `sender` is given, a type that sender may not send.
+    bad number, a numeric `null` outside the unbound hello) and `FrameRefusal` for an unknown type
+    or, when `sender` is given, a type that sender may not send.
     """
     try:
         value = codec.decode(data)
@@ -462,8 +459,6 @@ def decode_frame(data: bytes | bytearray | memoryview | str, *, sender: str | No
     if "type" not in value:
         raise CodecError("missing_field", "type")
     frame_type = STR.check(value["type"])
-    if frame_type in RESERVED_FRAME_TYPES:
-        raise FrameRefusal("reserved_frame_type", frame_type)
     spec = SPECS.get(frame_type)
     if spec is None:
         raise FrameRefusal("unknown_frame_type", frame_type)
@@ -545,8 +540,6 @@ def decode_record(body: bytes) -> Record:
 
 def encode_frame(frame_type: str, **fields: Any) -> bytes:
     """Canonical bytes of one frame; the fields are checked against the type's schema first."""
-    if frame_type in RESERVED_FRAME_TYPES:
-        raise FrameRefusal("reserved_frame_type", frame_type)
     spec = SPECS.get(frame_type)
     if spec is None:
         raise FrameRefusal("unknown_frame_type", frame_type)

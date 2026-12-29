@@ -1,4 +1,4 @@
-"""P.3, P.11, Decisions 5 and 7: frame types, link ids and numbers, versioning, reserved types."""
+"""P.3, P.11, C.6, Decisions 5 and 7: frame types, link ids and numbers, versioning, retired types."""
 
 from __future__ import annotations
 
@@ -527,13 +527,17 @@ def test_the_welcome_echoes_a_version_too() -> None:
     assert frames.decode_frame(frame_bytes("welcome"))["version"] == 2
 
 
-# --- (3) the reserved types ---------------------------------------------------------------------
+# --- (3) the retired types ----------------------------------------------------------------------
+
+# the names version 1 reserved: version 2 reserves neither, and refuses both (C.6)
+RETIRED = ["log", "service"]
 
 
-@pytest.mark.parametrize("reserved", ["log", "service"])
+@pytest.mark.parametrize("reserved", RETIRED)
 def test_reserved_frame_types_are_refused_with_a_reason(reserved: str) -> None:
-    assert reserved in frames.RESERVED_FRAME_TYPES
+    """A name that was reserved is refused as any other undefined type is, whatever it carries."""
     assert reserved not in frames.FRAME_TYPES
+    assert reserved not in frames.SPECS
     for data in (
         f'{{"type":"{reserved}"}}',
         f'{{"type":"{reserved}","link":1,"attempt":1,"anything":[1,2]}}',
@@ -541,13 +545,41 @@ def test_reserved_frame_types_are_refused_with_a_reason(reserved: str) -> None:
     ):
         with pytest.raises(FrameRefusal) as info:
             frames.decode_frame(data)
-        assert info.value.reason == "reserved_frame_type"
+        assert info.value.reason == "unknown_frame_type"
         assert reserved in info.value.detail
     with pytest.raises(FrameRefusal) as info:
         frames.encode_frame(reserved, link=1, attempt=1)
-    assert info.value.reason == "reserved_frame_type"
+    assert info.value.reason == "unknown_frame_type"
 
 
 def test_reserved_set_is_exactly_log_and_service() -> None:
-    assert set(frames.RESERVED_FRAME_TYPES) == {"log", "service"}
-    assert set(frames.REFUSAL_REASONS) >= {"unsupported_version", "reserved_frame_type"}
+    """The reserved set retired with its two names: no set and no reason of its own are left."""
+    assert not hasattr(frames, "RESERVED_FRAME_TYPES")
+    assert set(frames.REFUSAL_REASONS) == {"unsupported_version", "unknown_frame_type", "wrong_sender"}
+
+
+@pytest.mark.parametrize("retired", RETIRED)
+def test_a_retired_type_is_refused_without_remaining_reserved(retired: str) -> None:
+    with pytest.raises(FrameRefusal) as info:
+        frames.decode_frame(f'{{"type":"{retired}"}}')
+    assert info.value.reason == "unknown_frame_type"
+    assert retired not in frames.FRAME_TYPES
+    assert retired not in getattr(frames, "RESERVED_FRAME_TYPES", ())
+
+
+@pytest.mark.parametrize("sender", [frames.WORKER, frames.CONTROLLER])
+@pytest.mark.parametrize("retired", RETIRED)
+def test_a_retired_type_has_no_sender(retired: str, sender: str) -> None:
+    """Neither side may send it, and the refusal is of the type, not of the side."""
+    with pytest.raises(FrameRefusal) as info:
+        frames.decode_frame(f'{{"type":"{retired}","link":1,"attempt":1}}', sender=sender)
+    assert info.value.reason == "unknown_frame_type"
+
+
+@pytest.mark.parametrize("version", [1, 2, 3])
+@pytest.mark.parametrize("retired", RETIRED)
+def test_a_retired_type_is_not_judged_by_a_version(retired: str, version: int) -> None:
+    """Only `connect`, `join` and `hello` are judged by version first: a retired name is not one."""
+    with pytest.raises(FrameRefusal) as info:
+        frames.decode_frame(f'{{"type":"{retired}","version":{version}}}')
+    assert info.value.reason == "unknown_frame_type"

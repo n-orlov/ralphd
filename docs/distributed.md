@@ -31,9 +31,9 @@ The worker connects to the controller over a websocket (`ws://` on loopback, `ws
 certificate otherwise). Every frame is one text message holding one canonical JSON object, but for
 the data frames of [the run service](#the-run-services-frames), which are binary. A
 connection begins with [the opening](#the-opening). The
-`connect`, `join` and `hello` frames carry the protocol version; an unsupported version, any other binary message and the reserved
-`log` and `service` frame types are refused. Frame types, their schemas and which of them are numbered
-on a link are listed here as the frames module defines them.
+`connect`, `join` and `hello` frames carry the protocol version; an unsupported version, any other binary
+message and a frame of a type not listed here are refused. Frame types, their schemas and which of them
+are numbered on a link are listed here as the frames module defines them.
 
 ### The codec
 
@@ -107,15 +107,15 @@ a codec failure; a missing one is a codec failure. A tuple's own rule (`tuple_fo
 with `failed`, final 0). The only numeric `null` is the catalogue id and generation of an unbound worker's `hello`,
 which are `null` together or not at all.
 
-### Versioning and reserved types
+### Versioning and unknown types
 
 `connect`, `join` and `hello` carry the protocol version, 2; a controller speaks no other. One that cannot drive it
 refuses the frame with the reason `unsupported_version`, before judging any other field, and the worker retries at
 its backoff. A worker of version 1 begins with its `hello`, which is refused so at any size the transport takes.
-The frame types `log` and `service` are reserved: a frame of either type is refused with the reason
-`reserved_frame_type`, whatever else it carries. Any other type is refused as `unknown_frame_type`, and a
-type sent by the wrong side as `wrong_sender`. A refusal of a connection's opening or `hello` is the close
-reason of the websocket.
+A frame of a type that is not listed under "Frame types" is refused with the reason `unknown_frame_type`,
+whatever else it carries. `log` and `service` are such types: version 1 reserved the two names, never used
+them, and version 2 reserves no name. A type sent by the wrong side is refused as `wrong_sender`. A refusal of
+a connection's opening or `hello` is the close reason of the websocket.
 
 After the welcome two things are called a refusal, and only the first ends the link:
 
@@ -1931,7 +1931,7 @@ catalogue as it stood before it, in these steps.
    the node's live link.
    - The envelope decodes: a text frame holding a `hello` whose manifest is typed and says each thing
      once. Otherwise the connection ends.
-   - A protocol version this build cannot drive, or a reserved or unknown type, is refused with the
+   - A protocol version this build cannot drive, or an unknown type, is refused with the
      frame's reason.
    - A name with no registration is refused `node_unknown`. It is the one refusal that leaves a row of the
      disconnect history too, within the bounds of "The disconnect history of refused dials".
@@ -3007,13 +3007,12 @@ A refused start serves nothing. A refused request changes no state.
 ### Wire refusals
 
 Nothing of a refused message is applied. After the welcome each refused frame here ends the link, as a
-protocol error ("Versioning and reserved types"); a numbered frame disposed `refused` does not.
+protocol error ("Versioning and unknown types"); a numbered frame disposed `refused` does not.
 
 | Situation | Refusal |
 |---|---|
 | a `hello` of a protocol version this build cannot drive | `unsupported_version` |
-| a frame of type `log` or `service` | `reserved_frame_type` |
-| a frame of any other undefined type | `unknown_frame_type` |
+| a frame of a type that is not defined, `log` and `service` among them | `unknown_frame_type` |
 | a frame type sent by the side that does not send it | `wrong_sender` |
 | a binary message; the transport is aborted | `binary_frame` |
 | a worker's `controller_url` that is not `ws://` or `wss://` | `bad_url` |
