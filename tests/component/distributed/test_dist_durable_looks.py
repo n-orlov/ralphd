@@ -24,7 +24,7 @@ from ralphd.dist.protocol.durable import (
     read_record_in_turns,
     status_of,
 )
-from ralphd.dist.worker.records import WorkerRecords
+from ralphd.dist.worker.records import ENTRY_DIRS, ScanFailed, WorkerRecords
 from ralphd.testing.distfake import manifests
 from ralphd.testing.distfake.faults import FaultingFilesystem
 from tests.component.distributed.test_dist_worker_buffer_facts import RUN, event
@@ -131,6 +131,19 @@ async def test_a_failed_look_of_a_worker_ends_its_use_with_nothing_written(tmp_p
     await use(records)
     assert not records.found_unreadable(again=False)
     assert {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()} != held
+
+
+@pytest.mark.parametrize("when", ["before_the_start", "while_it_runs"])
+@pytest.mark.parametrize("name", ENTRY_DIRS)
+async def test_a_directory_that_is_a_link_to_nowhere_fails_the_scan(tmp_path, name: str, when: str) -> None:
+    records = WorkerRecords(tmp_path)
+    await records.bind(manifests.CATALOGUE, 5)
+    (tmp_path / name).symlink_to(tmp_path / "nowhere")
+    if when == "before_the_start":
+        records = WorkerRecords(tmp_path)
+    async with records.scan() as scan:
+        with pytest.raises(ScanFailed):
+            scan.snapshot()
 
 
 READS: dict[str, Callable[[WorkerRecords], object]] = {
