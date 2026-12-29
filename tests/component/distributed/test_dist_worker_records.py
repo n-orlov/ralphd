@@ -35,7 +35,7 @@ from ralphd.dist.protocol.durable import UnreadableRecord
 from ralphd.dist.store import catalogue as store
 from ralphd.dist.worker import records as layout
 from ralphd.dist.worker import start as worker_start
-from ralphd.dist.worker.records import RecordConflict, ScanFailed, WorkerRecords
+from ralphd.dist.worker.records import Place, RecordConflict, ScanFailed, WorkerRecords
 from ralphd.testing.distfake import manifests
 from ralphd.testing.distfake.fs import RecordingFilesystem
 
@@ -378,6 +378,8 @@ READS = {
     "watermark": ("run-1", 1),
     "watermarks": (),
     "buffer": ("run-1", 1),
+    "last_buffered": ("run-1", 1),
+    "next_buffered": ("run-1", 1, 0, Place()),
     "source": ("run-1", 1),
     "live_owed": ("a-1",),
     "completion_owed": ("a-1",),

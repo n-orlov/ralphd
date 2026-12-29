@@ -23,6 +23,14 @@ A record that cannot be read is never defaulted. A command's log that cannot be 
 unreadable record, and a directory that cannot be listed, fails the scan (`ScanFailed`). The event
 buffer alone is appended to: a torn last record was never sent, so reads drop it.
 
+Of each buffer memory holds the seq of its first line, its last record, its length and whether a torn
+line ends it (`_Buffer`), and only while the file and its directory are durably there as that says:
+a write of it that fails, or a read that finds it unreadable, drops them. Without them the next use
+reads the file whole and syncs it and its directory before anything is appended, advertised or sent
+on top of it (`WorkerRecords._recover_buffer`). With them the last event is known without a read, and
+`next_buffered` reads forward, a line at a time. Judged lines are kept only for a file of at most
+`KEPT_LINES` bytes.
+
 The files are the truth. Of each assignment record, memory holds where it is and its assignment, run,
 epoch and whether it is ``pending``, read from disk when the process starts and changed only once a
 write is durable. A fact says where to look: what rests on a record reads that one record. After a
@@ -60,7 +68,15 @@ import errno
 import hashlib
 import os
 import re
-from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Iterable, Iterator, Mapping
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Generator,
+    Iterable,
+    Iterator,
+    Mapping,
+)
 from dataclasses import dataclass
 from typing import Any, NamedTuple, TypeVar
 
@@ -71,6 +87,8 @@ from ralphd.dist.protocol.durable import (
     UnreadableRecord,
     is_absent,
     is_temporary,
+    ranges_of,
+    read_present,
     read_record,
     read_record_in_turns,
     replace,
@@ -80,6 +98,11 @@ from ralphd.dist.protocol.frames import object_of, one_of
 from ralphd.dist.worker.serializer import ScanTurn, Serializer
 
 T = TypeVar("T")
+
+# the largest buffer file whose judged lines are kept, so that the next read does not decode them again
+KEPT_LINES = 64 * 1024
+# the bytes a forward read of a buffer asks for first, where it has read no line yet
+_FIRST_LINE = 512
 
 BINDING_FILE = "binding.json"
 ATTEMPT_FILE = "attempt.json"
@@ -201,6 +224,27 @@ class _Entry(NamedTuple):
     same: str  # the digest of its kind and body (`_sameness`)
 
 
+@dataclass
+class _Buffer:
+    """What memory holds of one buffer, however much it holds."""
+
+    first: int  # the seq of its first line, 0 where it has none
+    last: Mapping[str, Any] | None  # its last record
+    size: int  # the file's length
+    torn: bool  # whether a torn last record ends it, which an append removes first
+    gone: int = 0  # the bytes trimmed off its front since these facts were made
+
+
+@dataclass
+class Place:
+    """How far one reader has read a buffer forward (`WorkerRecords.next_buffered`)."""
+
+    of: _Buffer | None = None  # the facts it was read by: with others, it starts over
+    at: int = 0  # where the next line starts, counting the bytes trimmed off before it
+    seq: int | None = None  # of the line before that
+    ask: int = _FIRST_LINE  # the bytes to read first: the last line's length, and some
+
+
 @dataclass(frozen=True)
 class LoggedCommand:
     """One command-log entry as a manifest carries it, with the run and assignment it belongs to."""
@@ -274,8 +318,9 @@ class WorkerRecords:
         self.state_dir = os.path.abspath(state_dir)
         self.serializer = serializer or Serializer()
         self.fs = fs
-        self._tails: dict[str, Mapping[str, Any]] = {}  # buffer path -> its last record, where it is clean
-        # buffer path -> each line it held when last read -> the record that line was found to be
+        self._held: dict[str, _Buffer] = {}  # buffer path -> its facts, while it is durably as they say
+        # buffer path -> each line it held when last read -> the record that line was found to be; of a
+        # file of at most `KEPT_LINES` bytes
         self._lines: dict[str, dict[bytes, dict[str, Any]]] = {}
         self._marking: set[str] = set()  # assignments whose `mark_live` has not succeeded yet
         self._completed: set[str] = set()  # those whose completion tuple this process made durable
@@ -437,7 +482,7 @@ class WorkerRecords:
                 except (OSError, UnreadableRecord):
                     unread = True
                     if _BUFFER.match(os.path.basename(path)):
-                        self._found_unreadable.add(path)
+                        self._buffer_unreadable(path)
                 else:
                     files.append(path)
         return files, unread
@@ -454,6 +499,8 @@ class WorkerRecords:
         """The directory `name` is not there. Whatever is found there later is owed, read or not."""
         self._unconfirmed.add(name)
         self._new.discard(name)
+        if name == EVENTS_DIR:
+            self._held.clear()
 
     def _check_listed(self, name: str) -> None:
         """`_check` before a listing: what cannot be made durable fails the scan, and is never taken
@@ -1411,28 +1458,40 @@ class WorkerRecords:
             found.append(record)
         return found
 
-    def _read_buffer(self, path: str) -> tuple[list[dict[str, Any]], bytes, bytes]:
+    def _buffer_unreadable(self, path: str) -> None:
+        """The buffer at `path` is found unreadable: nothing held of it is used again."""
+        self._found_unreadable.add(path)
+        self._held.pop(path, None)
+        self._lines.pop(path, None)
+
+    def _read_buffer(self, path: str) -> tuple[list[dict[str, Any]], bytes | None, bytes | None]:
         """`_judged_buffer`, noting whether the buffer could be read."""
         try:
             found = self._judged_buffer(path)
         except UnreadableRecord:
-            self._found_unreadable.add(path)
+            self._buffer_unreadable(path)
             raise
         self._found_unreadable.discard(path)
         return found
 
-    def _judged_buffer(self, path: str) -> tuple[list[dict[str, Any]], bytes, bytes]:
-        """A buffer's records, its bytes up to the last of them and all its bytes.
+    def _judged_line(self, path: str, line: bytes) -> dict[str, Any]:
+        """The record that the line of the buffer at `path` is; `codec.CodecError` when it is none."""
+        record = codec.decode_object(codec.decode_canonical(line), BUFFER_FIELDS)
+        if path != self._buffer_path(record["run"], record["epoch"]):
+            raise UnreadableRecord(path, "out_of_order", f"seq {record['seq']}")
+        return record
 
-        The file is read each time, but a line that was judged at the last read is not decoded again: a
-        buffer is read for every frame of events and every ack, and may hold a long backlog."""
+    def _judged_buffer(self, path: str) -> tuple[list[dict[str, Any]], bytes | None, bytes | None]:
+        """A buffer's records, its bytes up to the last of them and all its bytes, both ``None`` when
+        it is not there.
+
+        The file is read each time, but of one of at most `KEPT_LINES` bytes a line that was judged at
+        the last read is not decoded again."""
         self._check(EVENTS_DIR)
-        try:
-            data = self.fs.read(path)
-        except OSError as exc:
-            if not (isinstance(exc, FileNotFoundError) and is_absent(path, self.fs)):
-                raise UnreadableRecord(path, "io_error", str(exc)) from None
-            return [], b"", b""
+        data = read_present(path, self.fs)
+        if data is None:
+            self._lines.pop(path, None)
+            return [], None, None
         *lines, rest = data.split(b"\n")
         records: list[dict[str, Any]] = []
         judged = self._lines.get(path, {})
@@ -1442,57 +1501,143 @@ class WorkerRecords:
             record = judged.get(line)
             if record is None:
                 try:
-                    record = codec.decode_object(codec.decode_canonical(line), BUFFER_FIELDS)
+                    record = self._judged_line(path, line)
                 except codec.CodecError as exc:
                     if index == len(lines) - 1 and not rest:
                         break  # a torn last record
                     raise UnreadableRecord(path, exc.reason, exc.detail) from None
-                if path != self._buffer_path(record["run"], record["epoch"]):
-                    raise UnreadableRecord(path, "out_of_order", f"seq {record['seq']}")
             if records and record["seq"] != records[-1]["seq"] + 1:
                 raise UnreadableRecord(path, "out_of_order", f"seq {record['seq']}")
             seen[line] = record
             records.append(dict(record))
             clean += len(line) + 1
-        self._lines[path] = seen
+        if len(data) <= KEPT_LINES:
+            self._lines[path] = seen
+        else:
+            self._lines.pop(path, None)
         return records, data[:clean], data
 
-    def buffer(self, run: str, epoch: int) -> list[dict[str, Any]]:
-        """The buffered events of one run and epoch in seq order, a torn last one dropped.
+    def _recover_buffer(self, path: str) -> tuple[_Buffer, list[dict[str, Any]], bytes | None]:
+        """Read the buffer at `path` whole, make it and its directory durable, and hold the facts of
+        that very reading: what `_read_buffer` gives of records and clean bytes is returned beside
+        them. Only this and a write that is durable itself hold facts of a buffer. With the directory
+        not there nothing can be synced, so none are held."""
+        records, clean, data = self._read_buffer(path)
+        held = _Buffer(
+            records[0]["seq"] if records else 0, records[-1] if records else None, len(data or b""), data != clean
+        )
+        if not os.path.isdir(self._path(EVENTS_DIR)):
+            self._gone(EVENTS_DIR)
+            return held, records, clean
+        if data is not None:
+            self._sync_file(path)
+        self.fs.fsync_dir(self.state_dir)
+        self.fs.fsync_dir(self._path(EVENTS_DIR))
+        self._held[path] = held
+        return held, records, clean
 
-        Reading of the source resumes at the last record's `end`.
-        """
+    def _buffered(self, path: str) -> _Buffer:
+        """The facts of the buffer at `path`, which is read only where none are held."""
+        self._check(EVENTS_DIR)
+        held = self._held.get(path)
+        return self._recover_buffer(path)[0] if held is None else held
+
+    def buffer(self, run: str, epoch: int) -> list[dict[str, Any]]:
+        """The buffered events of one run and epoch in seq order, a torn last one dropped, read whole
+        from the file."""
         return self._read_buffer(self._buffer_path(run, epoch))[0]
+
+    def last_buffered(self, run: str, epoch: int) -> dict[str, Any] | None:
+        """The last buffered event of one run and epoch, ``None`` when there is none. Reading of the
+        source resumes at its `end`."""
+        last = self._buffered(self._buffer_path(run, epoch)).last
+        return None if last is None else dict(last)
+
+    def next_buffered(self, run: str, epoch: int, after: int, place: Place) -> dict[str, Any] | None:
+        """The first buffered event above `after`, ``None`` when there is none, read forward from
+        `place`, which moves past it: each line on the way is judged, as of this run and epoch and
+        next in order."""
+        path = self._buffer_path(run, epoch)
+        held = self._buffered(path)
+        if held.last is None or held.last["seq"] <= after:
+            return None
+        if place.of is not held or place.at < held.gone or (place.seq is not None and place.seq > after):
+            place.of, place.at, place.seq = held, held.gone, None
+        try:
+            return self._read_forward(path, held, after, place)
+        except UnreadableRecord:
+            self._buffer_unreadable(path)
+            raise
+
+    def _read_forward(self, path: str, held: _Buffer, after: int, place: Place) -> dict[str, Any] | None:
+        with ranges_of(path, self.fs) as read:
+            if read is None:
+                return None
+            ask = place.ask
+            while True:
+                start = place.at - held.gone
+                data = read(start, start + ask)
+                *lines, rest = data.split(b"\n")
+                for index, line in enumerate(lines):
+                    try:
+                        record = self._judged_line(path, line)
+                    except codec.CodecError as exc:
+                        end = start + len(data)
+                        if index == len(lines) - 1 and not rest and not read(end, end + 1):
+                            return None  # a torn last record
+                        raise UnreadableRecord(path, exc.reason, exc.detail) from None
+                    if record["seq"] != (held.first if place.seq is None else place.seq + 1):
+                        raise UnreadableRecord(path, "out_of_order", f"seq {record['seq']}")
+                    place.at += len(line) + 1
+                    place.seq = record["seq"]
+                    place.ask = len(line) + 64
+                    if record["seq"] > after:
+                        return record
+                if len(data) < ask:
+                    return None  # the end of the file
+                # lines that are passed over are read in growing pieces, a long one until it ends
+                ask = min(ask * 2, KEPT_LINES) if lines else ask * 2
 
     def _buffer_event(self, event: Mapping[str, Any]) -> None:
         record = codec.decode_object(dict(event), BUFFER_FIELDS)
         path = self._buffer_path(record["run"], record["epoch"])
-        last = self._tails.pop(path, None)  # back only once this write is whole
-        cold = last is None  # at the start, after a trim or a failed write: the file may not be durably there
+        held = self._held.get(path)
+        cold = held is None or held.torn  # the file may not be durably there, or a torn record ends it
         if cold:
-            records, clean, data = self._read_buffer(path)
-            last = records[-1] if records else None
-            if data != clean:
+            held, _, clean = self._recover_buffer(path)
+            if held.torn:
+                self._held.pop(path, None)
                 replace(path, clean, self.fs)
+                held.size, held.torn = len(clean), False
+        last = held.last
+        if record != last and last is not None and record["seq"] != last["seq"] + 1:
+            raise RecordConflict(f"event {record['seq']} does not follow {last['seq']}")
+        self._held.pop(path, None)  # back only once this write is whole
         if record == last:
             self._sync_file(path)
             self.fs.fsync_dir(os.path.dirname(path))
-            self._tails[path] = record
+            self._held[path] = held
             return
-        if last is not None and record["seq"] != last["seq"] + 1:
-            raise RecordConflict(f"event {record['seq']} does not follow {last['seq']}")
+        line = codec.canonical_dumps(record) + b"\n"
         self._directory(EVENTS_DIR)
         made = not os.path.lexists(path)
         fd = self.fs.create(path) if made else self.fs.open_append(path)
         try:
-            self.fs.write(fd, codec.canonical_dumps(record) + b"\n")
+            self.fs.write(fd, line)
             self.fs.fsync(fd)
         finally:
             self.fs.close(fd)
         if cold or made:
             self.fs.fsync_dir(os.path.dirname(path))
             self._written(EVENTS_DIR)
-        self._tails[path] = record
+        if made:
+            held = _Buffer(record["seq"], record, len(line), False)
+        else:
+            held.first = held.first if held.last is not None else record["seq"]
+            held.last, held.size = record, held.size + len(line)
+        self._held[path] = held
+        if held.size > KEPT_LINES:
+            self._lines.pop(path, None)
 
     async def buffer_event(self, event: Mapping[str, Any]) -> None:
         """Append one event's record (`BUFFER_FIELDS`), durably before the event is sent."""
@@ -1511,6 +1656,7 @@ class WorkerRecords:
 
     def _trim(self, run: str, epoch: int, watermark: int) -> None:
         path = self._buffer_path(run, epoch)
+        held = self._buffered(path)
         records, clean, data = self._read_buffer(path)
         if not records:
             return
@@ -1519,8 +1665,12 @@ class WorkerRecords:
         gone = min(sum(record["seq"] < watermark for record in records), len(records) - 1)
         lines = clean.split(b"\n", gone)[-1]  # a line that was read is canonical, so it is kept as it is
         if lines != data:
-            self._tails.pop(path, None)
+            self._held.pop(path, None)  # back only once the new file is durably there
             replace(path, lines, self.fs)
+            held.first, held.last = records[gone]["seq"], records[-1]
+            held.size, held.torn = len(lines), False
+            held.gone += len(clean) - len(lines)
+            self._held[path] = held
 
     async def move_watermark(self, run: str, epoch: int, position: int, generation: int | None = None) -> None:
         """Take a position the controller committed (an event ack or `welcome`): the watermark never
@@ -1595,7 +1745,9 @@ class WorkerRecords:
         try:
             buffered = {}
             for match in self._listing(EVENTS_DIR, _BUFFER):
-                records = self._read_buffer(self._path(EVENTS_DIR, match.string))[0]
+                path = self._path(EVENTS_DIR, match.string)
+                # one with no facts is made durable before the hello carries it
+                records = self._read_buffer(path)[0] if path in self._held else self._recover_buffer(path)[1]
                 if records:
                     buffered[records[0]["run"], records[0]["epoch"]] = records
             for match in self._listing(SOURCES_DIR, _WATERMARK):  # none is reported; each must read

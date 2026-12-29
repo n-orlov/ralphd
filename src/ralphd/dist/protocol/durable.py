@@ -26,7 +26,7 @@ import errno
 import os
 import stat
 import tempfile
-from collections.abc import Generator, Mapping
+from collections.abc import Callable, Generator, Iterator, Mapping
 from typing import Any
 
 from ralphd.dist.lock import RunLock, try_lock
@@ -257,12 +257,37 @@ def read_record(
     unreadable.
     """
     name = os.fspath(path)
+    data = read_present(name, fs)
+    return None if data is None else _record_of(name, data, fields)
+
+
+def read_present(path: str, fs: Filesystem = REAL) -> bytes | None:
+    """The bytes of the file at `path`, ``None`` when nothing is there; `UnreadableRecord` otherwise."""
     try:
-        data = fs.read(name)
+        return fs.read(path)
     except OSError as exc:
-        _raise_unless_absent(name, exc, fs)
+        _raise_unless_absent(path, exc, fs)
         return None
-    return _record_of(name, data, fields)
+
+
+@contextlib.contextmanager
+def ranges_of(path: str, fs: Filesystem = REAL) -> Iterator[Callable[[int, int], bytes] | None]:
+    """The file at `path`, open for as long as the block reads ranges of it with what is given (from
+    `start` up to `stop`, as `Filesystem.read_range`); ``None`` when nothing is there. Every other
+    failure is `UnreadableRecord`."""
+    try:
+        fd, _ = fs.open_read(path)
+    except OSError as exc:
+        _raise_unless_absent(path, exc, fs)
+        yield None
+        return
+    try:
+        try:
+            yield lambda start, stop: fs.read_range(fd, start, stop)
+        finally:
+            fs.close(fd)
+    except OSError as exc:  # the file was opened: whatever this says, it is no absence
+        raise UnreadableRecord(path, "io_error", str(exc)) from None
 
 
 def read_record_in_turns(

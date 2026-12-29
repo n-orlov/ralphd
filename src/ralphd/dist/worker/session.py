@@ -47,7 +47,7 @@ answer to: the link's deadline (``ralphd.dist.worker.link``) is what listens.
 The worker numbers what it sends from 1 and keeps each numbered frame until the controller's link ack,
 sending it again, byte for byte the same, each retransmit interval, but for a `finished` frame that is held
 back as above. `publish` sends the buffered
-events, one to a frame, at most `EVENT_WINDOW` of them unacknowledged at a time. An event stays
+events, read forward from the buffer, one to a frame, at most `EVENT_WINDOW` of them unacknowledged at a time. An event stays
 buffered until an event ack covers it, which alone moves the watermark. One whose frame was applied
 and is not yet covered is asked after with a position query each interval [``event_ack_recovery``];
 one whose frame was refused is not asked after and is sent again only on a later link.
@@ -79,7 +79,7 @@ from ralphd.dist.worker.commands import Commands
 from ralphd.dist.worker.ingest import HistoryUnavailable
 from ralphd.dist.worker.launch import Launches
 from ralphd.dist.worker.launcher_client import LauncherMismatch
-from ralphd.dist.worker.records import RecordConflict, ScanFailed, WorkerRecords, superseded
+from ralphd.dist.worker.records import Place, RecordConflict, ScanFailed, WorkerRecords, superseded
 
 # W: the most event frames a link carries unacknowledged
 EVENT_WINDOW = 32
@@ -152,6 +152,7 @@ class Session:
         self._inbound = Inbound()
         self._reported: set[int] = set()  # the evidence entries sent on this link
         self._sent: dict[tuple[str, int], int] = {}  # the last seq sent on this link
+        self._places: dict[tuple[str, int], Place] = {}  # how far each buffer was read on this link
         self._uncovered: dict[tuple[str, int], set[int]] = {}  # applied, and no event ack covers them
         self._lost: set[tuple[str, int]] = set()  # histories that can no longer be read back
         self._refused: list[Mapping[str, Any]] = []  # logged refusals of positions, not yet sent
@@ -297,11 +298,11 @@ class Session:
         key = (run, epoch)
         if key in self._lost:
             return
-        after = max(self._sent.get(key, 0), self.store.watermark(run, epoch))
-        for event in self.store.buffer(run, epoch):
-            if event["seq"] <= after:
-                continue
-            if sum(one.event is not None for one in self._unacked.values()) >= self.window:
+        place = self._places.setdefault(key, Place())
+        while sum(one.event is not None for one in self._unacked.values()) < self.window:
+            # asked again for each: a send was awaited, and nothing below the watermark gets a frame
+            after = max(self._sent.get(key, 0), self.store.watermark(run, epoch))
+            if (event := self.store.next_buffered(run, epoch, after, place)) is None:
                 return
             try:
                 content = self.read_event(event)
@@ -504,8 +505,8 @@ class Session:
         can: it has a record of them, and it produced an event that far."""
         if self.store.at_epoch(run, epoch) is None:
             return "not_held"
-        buffered = self.store.buffer(run, epoch)  # never trimmed of its last record
-        if position > (buffered[-1]["seq"] if buffered else 0):
+        last = self.store.last_buffered(run, epoch)  # never trimmed away
+        if position > (last["seq"] if last is not None else 0):
             return "above_produced"
         return None
 

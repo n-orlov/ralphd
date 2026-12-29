@@ -1478,13 +1478,20 @@ for good, and the same frame again returns the record as it stands. A command lo
 or `unfinished`; a negative answer is written `done` without a `begin`. A write that would change a
 record otherwise is refused and leaves it as it stands.
 
-Every record but the buffer is replaced whole. The buffer is appended to, one fsync per event; the first
-append after a start, a trim or a failed write, and one that makes the file anew, syncs the events
-directory too. A torn
+Every record but the buffer is replaced whole. The buffer is appended to, one fsync per event; an append
+that makes the file anew syncs the events directory too. A torn
 last line was never sent: it is dropped, and reading of the source resumes at the previous record's end
 offset. A position the controller committed moves the watermark, never down, and trims the buffered
 events strictly below it: the event at the watermark stays, and so does the buffer's last record, even
 below the watermark.
+
+Of each buffer memory holds the seq of its first line, its last record, its length and whether a torn line
+ends it, so the last buffered event, where reading of the source resumes, is what a completion counts and
+bounds a committed position, is known without reading the file. These are held only while the file and its
+directory are durably as they say. At the first use after a start, after a failed write or sync, and after a
+read found the buffer unreadable, the file is read whole and it and its directory are synced before
+anything is appended, advertised or sent on top of it. Events are sent by reading the file forward, once
+over a link, each line judged when it is read. Judged lines are kept only for a file of at most 64 KiB.
 
 Memory holds a few facts per assignment record (its assignment, run, epoch and whether it is
 `pending`), read from disk when the process starts and changed only once a write is durable. They say
@@ -1531,8 +1538,8 @@ record, evidence entry, watermark or event source, a command that cannot be name
 cannot be read, and a directory that cannot be listed or holds anything else, fail the scan.
 
 An event buffer, assignment record or evidence entry that becomes unreadable while the worker runs is
-found by the next read of it. A buffer is read when its events are published, when a committed position
-is checked or trims it, and when its source is ingested. An assignment record is read by every use that
+found by the next read of it. A line of a buffer is read when its event is sent, and the whole file when a
+committed position trims it and at the first use of which memory holds nothing. An assignment record is read by every use that
 rests on it, and by each publish and each look of the ingestor. An unacknowledged evidence entry is read
 when the log's entries are sent; an acknowledged one by a refusal of the same observation. A `hello`
 reads them all, so each is found by the next one at the latest. From the moment one is found until it has
@@ -2136,7 +2143,7 @@ repeated and the controller ends the link (`end_link_on_dead_frame`). The next `
 landed, and the frames behind it are sent again on the new link as far as they still may be.
 
 **Events** (`ralphd.dist.worker.session`). The worker sends the buffered events past the watermark, one to
-an `events` frame, reading each line back from the source at the offsets its record keeps and checking its
+an `events` frame, reading the buffer forward, and each event's line back from the source at the offsets its record keeps and checking its
 hash; a line it cannot read back is reported as unavailable history. At most 32 event frames are
 unacknowledged at once (the window *W*). An event stays buffered until an `event_ack` covers it, and only
 an `event_ack` or a welcome position moves the watermark. An event whose frame was applied and is not yet

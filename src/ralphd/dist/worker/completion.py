@@ -19,7 +19,7 @@ The caller writes the tuple into the record before anyone is told of it, and it 
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from typing import Any
 
 from ralphd.dist.protocol import engine_records, frames, seam
@@ -41,14 +41,14 @@ def construct(
     reply: Mapping[str, Any],
     *,
     run_dir: str,
-    buffered: Sequence[Mapping[str, Any]],
+    last: Mapping[str, Any] | None,
     source: tuple[str, str] | None,
 ) -> tuple[str, dict[str, Any]] | None:
     """The state the record moves to and the tuple it then holds, or ``None``.
 
-    `reply` is the launcher's reply to the `query` for this assignment, `buffered` the run and epoch's
-    buffered events after the look that followed it, and `source` the source that was read, when one
-    was.
+    `reply` is the launcher's reply to the `query` for this assignment, `last` the run and epoch's
+    last buffered event after the look that followed it, and `source` the source that was read, when
+    one was.
     """
     assignment, epoch = record["assignment"], record["epoch"]
     state = reply["state"]
@@ -58,7 +58,7 @@ def construct(
         if (
             record["state"] != "pending"
             or own
-            or buffered
+            or last is not None
             or source is not None
             or not _absent(engine_records.source_path(run_dir, epoch))
             or not _absent(engine_records.mark_path(run_dir, epoch))
@@ -74,7 +74,7 @@ def construct(
             return None
         # disabled: an engine with no evidence of its end is taken for one that died and recorded none
         outcome, evidence = "failed", "child"
-    final = buffered[-1]["seq"] if buffered else 0  # the last record is never trimmed
+    final = last["seq"] if last is not None else 0  # the last record is never trimmed
     return "finished", _tuple(assignment, epoch, outcome, evidence, final)
 
 

@@ -326,13 +326,13 @@ class Ingestor:
             written = await self.store.mark_live(assignment)
             if self.live is not None:
                 await self.live(written)
-        buffered = self.store.buffer(run, epoch)
+        last = self.store.last_buffered(run, epoch)
         try:
             events, identity = read_history(
                 os.path.join(self.run_root, run),
                 run,
                 epoch,
-                last=buffered[-1] if buffered else None,
+                last=last,
                 identity=self.store.source(run, epoch),
                 exited=reply["state"] == "exited",
                 final=reply["mark"],
@@ -370,7 +370,7 @@ class Ingestor:
             record,
             reply,
             run_dir=os.path.join(self.run_root, run),
-            buffered=self.store.buffer(run, epoch),
+            last=self.store.last_buffered(run, epoch),
             source=self.store.source(run, epoch),
         )
         if built is not None:
