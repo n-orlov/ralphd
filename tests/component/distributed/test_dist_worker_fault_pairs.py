@@ -8,7 +8,9 @@ whole. Those over an event buffer are in ``test_dist_worker_fault_pairs_buffer``
 
 from __future__ import annotations
 
+import asyncio
 import os
+from functools import partial
 
 import pytest
 
@@ -35,6 +37,7 @@ SHOWN = {
     "principal": {"id": "local", "name": "local"},
 }
 HELD = 3  # the events of a buffer at the start
+LONGER = 5  # of a world for a late trim: more than half goes, and an event stays to be sent
 
 
 def outcome(assignment: str) -> dict:
@@ -234,6 +237,23 @@ def acknowledged(position: int):
     return act
 
 
+async def settled(records: WorkerRecords) -> None:
+    """Until no delayed trim runs."""
+    while records._trimming:
+        await asyncio.wait(records._trimming)
+
+
+async def trim_later(world: World) -> None:
+    """A position past more than half of the buffer, taken where the buffer counts as a long one."""
+    await acknowledged(LONGER - 1)(world)
+    await settled(world.records)
+
+
+def trimmed_later(world: World) -> bool:
+    data = world.fs.data(world.records._buffer_path(RUN, 1)) or b""
+    return b"\n" in data and codec.decode(data.split(b"\n")[0])["seq"] >= LONGER - 1
+
+
 async def position(world: World) -> None:
     world.records.watermark(RUN, 1)
 
@@ -330,6 +350,8 @@ USES = {
     "repeat": Use(repeat, lambda world: world.of.get("repeated", False)),
     "hello": once("advertised", hello),
     "trim": once("trimmed", acknowledged(2)),
+    # with `TRIM_AT_ONCE` at 0; its steps read the watermark again that it made durable
+    "trim_later": Use(trim_later, trimmed_later, reads_back=True),
     "watermark": once("moved", acknowledged(5)),
     "position": once("read", position),
     "log": once("logged", log),
@@ -363,11 +385,11 @@ async def base() -> World:
     return World(records, fs, lambda fs: WorkerRecords(STATE, fs=fs), (ScanFailed, Unacceptable), shown={Link: shown})
 
 
-async def held() -> World:
-    """A buffer of three events, whose facts are held, and a link that sent the first of them and the
+async def held(count: int = HELD) -> World:
+    """A buffer of `count` events, whose facts are held, and a link that sent the first of them and the
     finished run's report."""
     world = await base()
-    for seq in range(1, HELD + 1):
+    for seq in range(1, count + 1):
         await world.records.buffer_event(event(seq))
     world.of["open"] = link_of(world, 1)
     await world.of["open"].welcome()
@@ -375,21 +397,21 @@ async def held() -> World:
     return world
 
 
-async def torn() -> World:
+async def torn(count: int = HELD) -> World:
     """The same buffer, ended by half a line of an append that failed."""
-    world = await held()
+    world = await held(count)
     path, fs = world.records._buffer_path(RUN, 1), world.fs
     fs.failing = lambda step, where: (step, where) == ("write", path)
     with pytest.raises(OSError):
-        await world.records.buffer_event(event(HELD + 1))
+        await world.records.buffer_event(event(count + 1))
     fs.failing = lambda step, where: False
-    fs.tear(path, line(HELD + 1)[:40])
+    fs.tear(path, line(count + 1)[:40])
     return world
 
 
-async def started() -> World:
+async def started(count: int = HELD) -> World:
     """A new process over that buffer."""
-    world = await held()
+    world = await held(count)
     world.restart()
     return world
 
@@ -418,6 +440,7 @@ async def running() -> World:
 WORLDS = {
     "base": base, "held": held, "torn": torn, "started": started, "logged": logged, "accepted": accepted,
     "running": running,
+    **{f"longer_{make.__name__}": partial(make, LONGER) for make in (held, started, torn)},
 }
 
 

@@ -31,6 +31,12 @@ on top of it (`WorkerRecords._recover_buffer`). With them the last event is know
 `next_buffered` reads forward, a line at a time. Judged lines are kept only for a file of at most
 `KEPT_LINES` bytes.
 
+A committed position trims a buffer file of at most `TRIM_AT_ONCE` bytes at once. A longer one is
+trimmed by a task of its own (`WorkerRecords._trim_later`), in steps that each take the serializer's
+turn and read or write at most `TRIM_STEP` bytes of it: they judge the lines below the watermark, and
+once half of the file is below it, or all but the last event, copy what stays into a new file, which
+takes the buffer's place. So until then events below the watermark stay in the file.
+
 The files are the truth. Of each assignment record, memory holds where it is and its assignment, run,
 epoch and whether it is ``pending``, read from disk when the process starts and changed only once a
 write is durable. A fact says where to look: what rests on a record reads that one record. After a
@@ -68,6 +74,7 @@ of it finds it whole or finds nothing there; meanwhile no outcome is sent (`foun
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import errno
 import functools
@@ -75,6 +82,7 @@ import hashlib
 import os
 import re
 import stat
+import sys
 from collections.abc import (
     AsyncIterator,
     Awaitable,
@@ -110,6 +118,10 @@ T = TypeVar("T")
 
 # the largest buffer file whose judged lines are kept, so that the next read does not decode them again
 KEPT_LINES = 64 * 1024
+# the largest buffer file that a committed position trims at once; a longer one is trimmed later
+TRIM_AT_ONCE = 64 * 1024
+# the most bytes of a buffer that one step of a delayed trim reads, and the most it writes
+TRIM_STEP = 128 * 1024
 # the bytes a forward read of a buffer asks for first, where it has read no line yet
 _FIRST_LINE = 512
 
@@ -240,8 +252,24 @@ class _Buffer:
     first: int  # the seq of its first line, 0 where it has none
     last: Mapping[str, Any] | None  # its last record
     size: int  # the file's length
-    torn: bool  # whether a torn last record ends it, which an append removes first
+    torn: int  # the bytes of a torn last record at its end, which an append removes first
     gone: int = 0  # the bytes trimmed off its front since these facts were made
+    # the bytes, and the lines, at its front that a delayed trim has judged to lie below the watermark
+    below: int = 0
+    lines: int = 0
+
+
+@dataclass
+class _Trim:
+    """How far the delayed trim of one buffer has come (`WorkerRecords._advance_trim`)."""
+
+    run: str
+    epoch: int
+    of: _Buffer | None = None  # the facts it goes by: with others, it starts over
+    carry: bytes = b""  # the start of a line that it has not read whole yet, past what it judged
+    temp: str = ""  # the new file, while it is not in place
+    fd: int | None = None  # that file, while it is written
+    at: int = 0  # how far it is copied, counting the bytes trimmed off before
 
 
 @dataclass
@@ -345,6 +373,10 @@ class WorkerRecords:
         self.serializer = serializer or Serializer()
         self.fs = fs
         self._held: dict[str, _Buffer] = {}  # buffer path -> its facts, while it is durably as they say
+        self._trims: dict[str, _Trim] = {}  # buffer path -> its delayed trim, while one runs
+        self._trimming: set[asyncio.Task[None]] = set()  # the tasks of those
+        # where those tasks run, so that they end with what made this; None: in the running loop
+        self.task_group: asyncio.TaskGroup | None = None
         # buffer path -> each line it held when last read -> the record that line was found to be; of a
         # file of at most `KEPT_LINES` bytes
         self._lines: dict[str, dict[bytes, dict[str, Any]]] = {}
@@ -1668,7 +1700,10 @@ class WorkerRecords:
                 self._gone(EVENTS_DIR)
             records, clean, data = self._read_buffer(path)
             held = _Buffer(
-                records[0]["seq"] if records else 0, records[-1] if records else None, len(data or b""), data != clean
+                records[0]["seq"] if records else 0,
+                records[-1] if records else None,
+                len(data or b""),
+                len(data or b"") - len(clean or b""),
             )
             if data is not None:
                 self._sync_file(path)
@@ -1779,7 +1814,7 @@ class WorkerRecords:
                 if held.torn:
                     self._held.pop(path, None)
                     replace(path, clean, self.fs)
-                    held.size, held.torn = len(clean), False
+                    held.size, held.torn = len(clean), 0
             last = held.last
             if record != last and last is not None and record["seq"] != last["seq"] + 1:
                 raise RecordConflict(f"event {record['seq']} does not follow {last['seq']}")
@@ -1801,7 +1836,7 @@ class WorkerRecords:
                 self.fs.fsync_dir(os.path.dirname(path))
                 self._written(EVENTS_DIR)
             if made:
-                held = _Buffer(record["seq"], record, len(line), False)
+                held = _Buffer(record["seq"], record, len(line), 0)
             else:
                 held.first = held.first if held.last is not None else record["seq"]
                 held.last, held.size = record, held.size + len(line)
@@ -1827,12 +1862,18 @@ class WorkerRecords:
         self._trim(run, epoch, max(position, held))
 
     def _trim(self, run: str, epoch: int, watermark: int) -> None:
+        """Let the buffer go of what is below `watermark`, which is durable: at once where its file is at
+        most `TRIM_AT_ONCE` bytes, in a task of its own otherwise."""
         path = self._buffer_path(run, epoch)
         held = self._facts(path)
+        recovered = None
         if held is None:
-            held, records, clean = self._recover_buffer(path)
-        else:
-            records, clean, _ = self._read_buffer(path)
+            held, *recovered = self._recover_buffer(path)
+        if held.size > TRIM_AT_ONCE:
+            self._trim_later(run, epoch, path)
+            return
+        self._drop_trim(path)
+        records, clean = recovered if recovered is not None else self._read_buffer(path)[:2]
         if not records:
             return
         # the event at the watermark stays: only those below it go, and never the last. The seqs follow
@@ -1844,13 +1885,139 @@ class WorkerRecords:
                 self._held.pop(path, None)  # back only once the new file is durably there
                 replace(path, lines, self.fs)
                 held.first, held.last = records[gone]["seq"], records[-1]
-                held.size, held.torn = len(lines), False
+                held.size, held.torn = len(lines), 0
                 held.gone += len(clean) - len(lines)
+                held.below = held.lines = 0
                 self._held[path] = held
+
+    def _trim_later(self, run: str, epoch: int, path: str) -> None:
+        """Start the delayed trim of the buffer at `path`, unless one runs: that one looks at the
+        watermark again at each step that judges, and once its new file is in place."""
+        if path in self._trims:
+            return
+        job = self._trims[path] = _Trim(run, epoch)
+        tasks = self.task_group or asyncio.get_running_loop()
+        task = tasks.create_task(self._run_trim(path, job))
+        self._trimming.add(task)
+        task.add_done_callback(self._trimming.discard)
+
+    async def _run_trim(self, path: str, job: _Trim) -> None:
+        """One step at a turn of the serializer: waiting writes, and a scan, run between two."""
+        try:
+            while await self.serializer.write(lambda: self._trim_step(path, job)):
+                await asyncio.sleep(0)
+        except (OSError, UnreadableRecord) as exc:  # the next committed position tries again
+            print(f"worker: {path} is not trimmed: {exc}", file=sys.stderr, flush=True)
+        finally:
+            if self._trims.get(path) is job:
+                self._drop_trim(path)
+
+    def _trim_step(self, path: str, job: _Trim) -> bool:
+        """One step of `job`; whether it has more to do. One that has none is dropped in this turn, so
+        that a later position starts another."""
+        if self._trims.get(path) is not job:
+            return False
+        more = False
+        try:
+            more = self._advance_trim(path, job)
+        finally:
+            if not more:
+                self._drop_trim(path)
+        return more
+
+    def _advance_trim(self, path: str, job: _Trim) -> bool:
+        held = self._facts(path)
+        if held is None or held.last is None:  # what recovers the buffer comes first
+            return False
+        if job.of is not held:
+            self._discard(job)
+            job.of = held
+        if job.fd is None:
+            target = min(self.watermark(job.run, job.epoch), held.last["seq"])
+            if held.first + held.lines < target:
+                with self._owing(path):
+                    self._judge_below(path, held, target, job)
+                return True
+            # due: half of the file is below the watermark, or all but its last event
+            if not held.below or (2 * held.below < held.size and target < held.last["seq"]):
+                return False
+        with self._owing(path):
+            self._copy_above(path, held, job)
+        if job.fd is not None:
+            return True
+        return held.first < min(self.watermark(job.run, job.epoch), held.last["seq"])
+
+    def _judge_below(self, path: str, held: _Buffer, target: int, job: _Trim) -> None:
+        """Judge the next lines of those below the seq `target`, which a trim removes: each is
+        canonical, of this run and epoch and next in order."""
+        with ranges_of(path, self.fs) as read:
+            budget, ask = TRIM_STEP, _FIRST_LINE
+            while budget and held.first + held.lines < target:
+                start = held.below + len(job.carry)
+                data = b"" if read is None else read(start, start + min(ask, budget))
+                if not data:
+                    raise UnreadableRecord(path, "io_error", "it ends below the watermark")
+                budget, ask = budget - len(data), ask * 2
+                *lines, job.carry = (job.carry + data).split(b"\n")
+                for line in lines[: target - held.first - held.lines]:
+                    try:
+                        record = self._judged_line(path, line)
+                    except codec.CodecError as exc:
+                        raise UnreadableRecord(path, exc.reason, exc.detail) from None
+                    if record["seq"] != held.first + held.lines:
+                        raise UnreadableRecord(path, "out_of_order", f"seq {record['seq']}")
+                    held.below += len(line) + 1
+                    held.lines += 1
+        if held.first + held.lines >= target:
+            job.carry = b""
+
+    def _copy_above(self, path: str, held: _Buffer, job: _Trim) -> None:
+        """Copy the next piece of what stays of the buffer into the new file, and sync it. What is
+        appended meanwhile stays too. With the last piece the new file takes the buffer's place."""
+        cut, end = held.gone + held.below, held.gone + held.size - held.torn
+        if job.fd is None:
+            job.fd, job.temp = self.fs.create_temp(os.path.dirname(path), os.path.basename(path))
+            job.at = cut
+        stop = min(job.at + TRIM_STEP, end)
+        with ranges_of(path, self.fs) as read:
+            data = b"" if read is None else read(job.at - held.gone, stop - held.gone)
+        if len(data) != stop - job.at:
+            raise UnreadableRecord(path, "io_error", "it is shorter than what was appended")
+        self.fs.write(job.fd, data)
+        self.fs.fsync(job.fd)
+        job.at = stop
+        if stop < end:
+            return
+        fd, job.fd = job.fd, None
+        self.fs.close(fd)
+        self._held.pop(path, None)  # back only once the new file is durably there
+        self.fs.rename(job.temp, path)
+        job.temp = ""
+        self.fs.fsync_dir(os.path.dirname(path))
+        held.first += held.lines
+        held.size, held.torn, held.gone = end - cut, 0, cut
+        held.below = held.lines = 0
+        self._held[path] = held
+        self._lines.pop(path, None)
+
+    def _drop_trim(self, path: str) -> None:
+        if (job := self._trims.pop(path, None)) is not None:
+            self._discard(job)
+
+    def _discard(self, job: _Trim) -> None:
+        """Let go of what `job` has made and not put in place."""
+        fd, temp, job.fd, job.temp, job.carry = job.fd, job.temp, None, "", b""
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                self.fs.close(fd)
+        if temp:
+            with contextlib.suppress(OSError):
+                self.fs.unlink(temp)
 
     async def move_watermark(self, run: str, epoch: int, position: int, generation: int | None = None) -> None:
         """Take a position the controller committed (an event ack or `welcome`): the watermark never
-        moves down. Buffered events strictly below it are trimmed, never the last record."""
+        moves down. Buffered events strictly below it are trimmed, never the last record: from a long
+        file later, which this does not wait for (`_trim`)."""
         await self.serializer.write(lambda: self._move_watermark(run, epoch, position, generation))
 
     # ---- the event sources ------------------------------------------------------------------------

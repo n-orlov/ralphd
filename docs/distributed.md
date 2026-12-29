@@ -1483,9 +1483,22 @@ record otherwise is refused and leaves it as it stands.
 Every record but the buffer is replaced whole. The buffer is appended to, one fsync per event; an append
 that makes the file anew syncs the events directory too. A torn
 last line was never sent: it is dropped, and reading of the source resumes at the previous record's end
-offset. A position the controller committed moves the watermark, never down, and trims the buffered
-events strictly below it: the event at the watermark stays, and so does the buffer's last record, even
-below the watermark.
+offset. A position the controller committed moves the watermark, never down, and the buffered events
+strictly below it are trimmed: the event at the watermark stays, and so does the buffer's last record,
+even below the watermark.
+
+A buffer file of at most 64 KiB is trimmed by the ack that moves the watermark. A longer one is trimmed
+later, by a task of its own that the ack does not wait for, once at least half of the file's bytes lie
+below the watermark, or every event but the last does. So a long file may hold events below the watermark:
+up to about half of it, more while a trim runs. None of them gets a new `events` frame; a frame that
+already has its number is sent again as it was until its link ack. The task works in steps of at most
+128 KiB, and between two of them other writes and a scan take their turn. It first judges, as a read
+does, each line it is going to remove: a damaged one stops the trim, which changes nothing, and the
+buffer is found unreadable. It then copies the rest into a new file, what is appended meanwhile
+included, syncs it piece by piece, and puts it in the buffer's place with one rename and a sync of the
+directory, so a reader sees the old file or the new one. Once that is done it looks at the watermark
+again and goes on where another trim is due. A trim that a failed step stops is started again by the
+next committed position, after the buffer is recovered where the step was one on the buffer.
 
 Of each buffer memory holds the seq of its first line, its last record, its length and whether a torn line
 ends it, so the last buffered event, where reading of the source resumes, is what a completion counts and
@@ -1553,8 +1566,9 @@ record, evidence entry, watermark or event source, a command that cannot be name
 cannot be read, and a directory that cannot be listed or holds anything else, fail the scan.
 
 An event buffer, assignment record or evidence entry that becomes unreadable while the worker runs is
-found by the next read of it, also where the look at its directory fails before the file is read. A line of a buffer is read when its event is sent, and the whole file when a
-committed position trims it and at the first use of which memory holds nothing. An assignment record is read by every use that
+found by the next read of it, also where the look at its directory fails before the file is read. A line of a buffer is read when its event is sent, the lines below a committed position when it trims
+them, and the whole file when a committed position trims a file of at most 64 KiB and at the first use of
+which memory holds nothing. An assignment record is read by every use that
 rests on it, and by each publish and each look of the ingestor. An unacknowledged evidence entry is read
 when the log's entries are sent; an acknowledged one by a refusal of the same observation. A `hello`
 reads them all, so each is found by the next one at the latest. From the moment one is found until it has

@@ -469,6 +469,7 @@ async def serve_forever(worker: Worker, config: dict[str, Any], installation: In
     try:
         await commands.reissue(marked)
         async with asyncio.TaskGroup() as running:
+            worker.store.task_group = running  # a delayed trim ends with this worker
             running.create_task(launches.run())
             running.create_task(ingestor.run())
             running.create_task(
@@ -481,6 +482,7 @@ async def serve_forever(worker: Worker, config: dict[str, Any], installation: In
                 )
             )
     finally:
+        worker.store.task_group = None
         readers.pool.close()
         commands.close()
         await launcher.close()
