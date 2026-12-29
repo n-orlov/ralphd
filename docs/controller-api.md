@@ -680,9 +680,10 @@ one that says neither a `Content-Length` nor chunks has to be ended by the close
 that one whose connection stays silent or breaks is not taken, although all of its bytes came (over
 `https://` the close has to be announced by TLS's closing message);
 a `200`, which has to say its `Content-Length`, starts the file again. A `206` that is otherwise, one that is
-itself cut included, ends the pull with no file under that name. An answer with no `ETag`, a weak one or
-several is not gone on with: it is asked for whole again. An artifact whose name has an empty, `.` or `..`
-part or a control character makes the pull write nothing, and no link in the directory is followed out of it.
+itself cut included, fails the resume and ends the pull, which publishes no new file under that name and
+leaves a file that already exists under it as it was. An answer with no `ETag`, a weak one or several is not
+gone on with: it is asked for whole again. An artifact whose name has an empty, `.` or `..` part or a control
+character makes the pull write nothing, and no link in the directory is followed out of it.
 
 **On a terminal, control characters are escaped.** When standard output is a terminal, every control
 character in what is printed is written as `\x1b` and the like (`\u009b` in JSON), newlines and tabs of a
