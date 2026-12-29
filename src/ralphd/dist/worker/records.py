@@ -43,9 +43,10 @@ read, has no facts any more: whatever is found at its path later is made durable
 Of each evidence entry, memory holds its kind, whether it is acknowledged and a digest of its kind and
 body, with the highest id seen: what finds a logged refusal, the unacked entries and the next id, so
 that no new entry, ack or refusal reads the log. An entry that is used is read from its file. After a
-failed write or sync of an entry, or one found not there or unreadable, its path is read again and made
-durable the same way before the next id is taken or anything of the log is sent. A `hello` reads every
-entry.
+failed write or sync of an entry, or one found not there, its path is read again and made durable the
+same way before the next id is taken, any entry is written or anything of the log is sent; while it
+cannot be read, none of these is done (`_evidence_unsynced`). One that was durable and became unreadable
+stops only what is sent. A `hello` reads every entry.
 """
 
 from __future__ import annotations
@@ -279,6 +280,8 @@ class WorkerRecords:
         self._unacked: dict[str, set[int]] = {}  # kind -> the ids of its unacked entries
         self._highest = 0  # the highest id of an entry seen or durably written
         self._evidence_void: set[str] = set()  # the entry paths to read again and make durable
+        # those of them that a power loss may take back: nothing is written while one cannot be read
+        self._evidence_unsynced: set[str] = set()
         self._evidence_loaded = False  # whether every entry's facts were read
         self._assigned: dict[str, _Assigned] = {}  # assignment record path -> its facts
         self._of_run: dict[str, set[str]] = {}  # run -> the paths of its records
@@ -350,11 +353,14 @@ class WorkerRecords:
                 found.update(self._read_facts(path for path in listed if path not in found))
                 files = [path for path, record in found.items() if record is not None]
             elif name == EVIDENCE_DIR:
-                listed = (os.path.join(directory, entry) for entry in entries if _NUMBERED.match(entry))
+                listed = [os.path.join(directory, entry) for entry in entries if _NUMBERED.match(entry)]
                 found.update(self._read_evidence_facts(path for path in listed if path not in found))
                 files = [path for path, record in found.items() if record is not None]
+                self._owe_evidence(path for path in listed if path not in found)  # unreadable
             else:
                 files, unread = self._read_files(os.path.join(directory, entry) for entry in entries)
+        if name == EVIDENCE_DIR:
+            self._owe_evidence(files)  # until the syncs succeed
         for path in files:
             self._sync_file(path)
         self.fs.fsync_dir(self.state_dir)
@@ -369,7 +375,7 @@ class WorkerRecords:
         for path, record in found.items():
             if record is not None:
                 if name == EVIDENCE_DIR:
-                    self._evidence_void.discard(path)
+                    self._evidence_durable(path)
                 else:
                     self._void.pop(path, None)
             self._note_at(name, path, record)
@@ -398,7 +404,7 @@ class WorkerRecords:
         if (record is None) != (was is None) or any(record[field] != value for field, value in (was or {}).items()):
             self._note_at(name, path, None)
             if evidence:
-                self._evidence_void.add(path)
+                self._owe_evidence([path])
             else:
                 self._void[path] = None
             raise OSError(errno.ESTALE, "the record reads otherwise than it just did", path)
@@ -1147,6 +1153,18 @@ class WorkerRecords:
             raise
         return record
 
+    def _owe_evidence(self, paths: Iterable[str]) -> None:
+        """What is at each of the `paths` may not be durable: it is read well and synced before the next
+        id is taken, an entry is written or one of these is sent."""
+        paths = set(paths)
+        self._evidence_void |= paths
+        self._evidence_unsynced |= paths
+
+    def _evidence_durable(self, path: str) -> None:
+        """The entry at `path` was just made durable, by `_discharge` or by its own write."""
+        self._evidence_void.discard(path)
+        self._evidence_unsynced.discard(path)
+
     def _read_evidence_facts(self, paths: Iterable[str]) -> dict[str, dict[str, Any] | None]:
         """`_read_evidence` of each path. One that cannot be read is left out, and is owed."""
         found: dict[str, dict[str, Any] | None] = {}
@@ -1170,7 +1188,7 @@ class WorkerRecords:
         held = self._forget_evidence(identity)
         if record is None:
             if held is not None:
-                self._evidence_void.add(self._evidence_path(identity))
+                self._owe_evidence([self._evidence_path(identity)])
             return
         entry = _Entry(record["acked"], record["kind"], _sameness(record["kind"], record["body"]))
         self._evidence[identity] = entry
@@ -1202,9 +1220,9 @@ class WorkerRecords:
             self._discharge(EVIDENCE_DIR, found)
         self._evidence_loaded = True
 
-    def _resolve_evidence(self, *, tolerant: bool = False) -> None:
+    def _resolve_evidence(self, passing: Callable[[str], bool] = lambda path: False) -> None:
         """Before the log is used: read again each entry that is owed, and make it durable. One that
-        cannot be read fails the use, unless it is `tolerant`: it then stays owed."""
+        cannot be read stays owed, and fails the use unless the use is `passing` it."""
         self._check(EVIDENCE_DIR)  # one that came back has its entries read anew
         if not self._evidence_loaded:
             self._load_evidence()
@@ -1215,9 +1233,14 @@ class WorkerRecords:
             try:
                 read[path] = self._read_evidence(_identity(path))
             except UnreadableRecord:
-                if not tolerant:
+                if not passing(path):
                     raise
         self._discharge(EVIDENCE_DIR, read)
+
+    def _resolve_before_write(self) -> None:
+        """`_resolve_evidence` before an entry is written. An entry that was durable and became
+        unreadable does not stop the log; one that a power loss may take back does."""
+        self._resolve_evidence(lambda path: path not in self._evidence_unsynced)
 
     def _used_evidence(self, identity: int) -> dict[str, Any] | None:
         """The entry that is used, read from its file and noted; ``None`` when it is not there."""
@@ -1232,9 +1255,10 @@ class WorkerRecords:
             raise UnreadableRecord(self._evidence_path(record["id"]), exc.reason, exc.detail) from None
         return {"id": record["id"], "kind": record["kind"], "body": body}
 
-    def evidence(self, kind: str | None = None) -> list[dict[str, Any]]:
+    def evidence(self, kind: str | None = None, *, settled: bool = False) -> list[dict[str, Any]]:
         """Every unacked entry, or those of one `kind`, oldest first, as a manifest carries it, as it
-        reads: what sends one calls `settle_evidence` first. Beside them only the owed ones are read."""
+        reads. Beside them only the owed ones are read. What sends them calls `settle_evidence` first
+        and asks for `settled` ones: one that is still owed then fails, also where it now reads well."""
         self._check(EVIDENCE_DIR)
         if not self._evidence_loaded:
             self._load_evidence()
@@ -1246,6 +1270,8 @@ class WorkerRecords:
             record = self._read_evidence(identity)
             if record is None:
                 self._note_evidence(identity, None)
+            elif settled and (path := self._evidence_path(identity)) in self._evidence_void:
+                raise OSError(errno.ESTALE, "the entry was not made durable since it was last unreadable", path)
             elif not record["acked"] and kind in (None, record["kind"]):
                 found.append(self._as_sent(record))
         return found
@@ -1286,21 +1312,20 @@ class WorkerRecords:
         return next((record["id"] for record in self._matching(kind, body) if not record["acked"]), None)
 
     def _next_evidence_id(self) -> int:
-        self._resolve_evidence(tolerant=True)
-        identity = self._highest + 1
+        self._resolve_before_write()
         # an id is never used again, whether or not its record can be read
-        while os.path.lexists(self._evidence_path(identity)):
-            self._evidence_void.add(self._evidence_path(identity))  # nothing is known of it
-            self._highest = identity
-            identity += 1
-        return identity
+        while os.path.lexists(path := self._evidence_path(self._highest + 1)):
+            self._highest += 1
+            self._evidence_void.add(path)  # nothing is known of it
+            self._resolve_before_write()
+        return self._highest + 1
 
     def _write_evidence(self, record: Mapping[str, Any]) -> None:
         path = self._evidence_path(record["id"])
         self._directory(EVIDENCE_DIR)
-        self._evidence_void.add(path)  # until the write is durable
+        self._owe_evidence([path])  # until the write is durable
         self._put(path, record)
-        self._evidence_void.discard(path)  # the write is durable: what was owed of the entry is done
+        self._evidence_durable(path)  # what was owed of the entry is done with it
         self._note_evidence(record["id"], record)
 
     def _log_evidence(self, kind: str, body: Any) -> int:
@@ -1319,9 +1344,13 @@ class WorkerRecords:
         return not self._evidence_synced or bool(self._evidence_void) or EVIDENCE_DIR in self._unconfirmed
 
     def _settle_evidence(self) -> None:
-        self._resolve_evidence(tolerant=True)
+        self._resolve_evidence(lambda path: True)
         if not self._evidence_synced:
-            self._discharge(EVIDENCE_DIR, logged=True)  # still owed while there is no directory
+            try:
+                self._discharge(EVIDENCE_DIR, logged=True)  # still owed while there is no directory
+            except OSError:
+                self._unconfirmed.add(EVIDENCE_DIR)  # with all it holds, also for the next write
+                raise
 
     async def settle_evidence(self) -> None:
         """Make every logged entry durable."""
@@ -1329,12 +1358,12 @@ class WorkerRecords:
 
     def _ack_evidence(self, identity: int, generation: int | None) -> None:
         self._see_generation(generation)
-        self._resolve_evidence(tolerant=True)
+        self._resolve_before_write()
         record = self._used_evidence(identity)
         if record is None:
             raise RecordConflict(f"no evidence {identity} is logged")
         if record["acked"]:
-            self._confirm(self._evidence_path(identity))
+            self._discharge(EVIDENCE_DIR, {self._evidence_path(identity): record})
         else:
             self._write_evidence({**record, "acked": True})
 

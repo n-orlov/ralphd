@@ -1509,9 +1509,12 @@ body, with the highest id seen, read from disk when the process starts and chang
 durable. A new entry, an `evidence_ack` and a refusal read no other entry, so their cost does not grow with
 the acknowledged ones: a refusal that was logged before is found by its digest and is not logged again,
 acknowledged or not, and only the unacked entries that are to be sent are read. After a failed write or
-sync of an entry, and for one found not there or unreadable, the file is read again and made durable, as
-for a record above, before the next id is taken or anything of the log is sent. An entry that became
-unreadable is found by the next use of it, and at the latest by the next `hello`, which reads every entry.
+sync of an entry, and for one found not there or in a directory not yet made durable, the file is read
+again and made durable, as for a record above, before the next id is taken, any entry is written or
+anything of the log is sent; while it cannot be read, none of these is done. An entry that was durable and
+became unreadable keeps its id and does not stop a new entry from being logged, but nothing of the log is
+sent until it has been read again and made durable. It is found by the next use of it, and at the latest
+by the next `hello`, which reads every entry.
 
 One serializer (`ralphd.dist.worker.serializer`) carries every write. A scan holds it from its first
 query until its hello is sent: only the scan's own observations are appended meanwhile, and every other

@@ -4,7 +4,6 @@ entry is read again and made durable before the next id is taken or anything of 
 
 from __future__ import annotations
 
-import contextlib
 import errno
 import os
 from pathlib import Path
@@ -15,8 +14,8 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
-from ralphd.dist.protocol import manifest
-from ralphd.dist.protocol.durable import UnreadableRecord
+from ralphd.dist.protocol import codec, manifest
+from ralphd.dist.protocol.durable import UnreadableRecord, write_record
 from ralphd.dist.worker.ingest import Ingestor
 from ralphd.dist.worker.records import ScanFailed, WorkerRecords
 from ralphd.testing.distfake import manifests
@@ -59,6 +58,7 @@ class Disk(PowerLossFilesystem):
         super().fsync_dir(directory)
 
     def open_read(self, path: str) -> tuple[int, os.stat_result]:
+        self._fail("read", path)
         self.ops.append(Op("read", path))
         return super().open_read(path)
 
@@ -122,29 +122,69 @@ def before_next_write(records: WorkerRecords, ops: list[Op], identity: int, *, t
         assert read < steps.index(("fsync", path)) < written
 
 
-async def test_nothing_is_sent_before_a_new_directory_is_durable_and_what_was_sent_stays(state, tmp_path) -> None:
+def written(disk: Disk) -> list[Op]:
+    """The entries whose content went to a file of the evidence log, durable or not."""
+    return [op for op in disk.ops if op.op == "rename" and "evidence" in Path(op.target or "").parts]
+
+
+async def refused_and_unsent(records: WorkerRecords, disk: Disk, root: Path, n: int) -> None:
+    """While the sync still fails, a further entry is refused, written nowhere, and nothing is sent."""
+    before = written(disk)
+    with pytest.raises(OSError):
+        await records.log_evidence(KIND, body(n))
+    assert written(disk) == before, "written on top of what a power loss may take back"
+    assert await sent(records, root) == []
+
+
+async def recovered(state: Path, root: Path, records: WorkerRecords, disk: Disk, runs: set[str]) -> None:
+    """The sync works again: what the log holds, the entries of `runs`, is sent and survives a power
+    loss, one that comes before any further entry is written, and no id of it is used twice."""
+    disk.failing = lambda step, path: False
+    left = await sent(records, root)
+    assert {one["body"]["run"] for one in left} == runs
+    disk.power_loss()
+    records = WorkerRecords(state, fs=disk)
+    there = {one["id"]: one for one in records.evidence()}
+    assert [there.get(one["id"]) for one in left] == left
+    assert await records.log_evidence(KIND, body(9)) == max(there) + 1
+
+
+@pytest.mark.parametrize("lost", [False, True], ids=["sync_recovers", "power_is_lost_while_it_fails"])
+async def test_a_second_entry_written_while_the_new_directorys_sync_fails_is_not_sent(state, tmp_path, lost) -> None:
+    """The state directory's sync, which makes the entry of the new directory durable, fails. The log
+    writes no entry into such a directory itself, so the second one is put there as the log writes one:
+    its file and the evidence directory are synced, and only the new directory is not."""
     records, disk = await bound(state)
     disk.failing = lambda step, path: step == "fsync_dir" and path == str(state)
-    left: list[dict] = []
-    for n in (1, 2):  # the second is written while the sync still fails
-        with contextlib.suppress(OSError):
-            await records.log_evidence(KIND, body(n))
-        with contextlib.suppress(OSError, ScanFailed):
-            left += await sent(records, tmp_path)
-    assert left == [], "the directory is not durable"
+    await refused_and_unsent(records, disk, tmp_path, 1)
+    assert (state / "evidence").is_dir()
+    path = records._evidence_path(2)
+    text = codec.canonical_dumps(body(2)).decode()
+    write_record(path, {"id": 2, "kind": KIND, "body": text, "acked": False}, disk)
+    assert [op.target for op in written(disk)] == [path]
+    for n in (3, 4):
+        await refused_and_unsent(records, disk, tmp_path, n)
+    if lost:
+        disk.power_loss()
+        assert not (state / "evidence").exists(), "the directory was never durable"
+        disk.failing = lambda step, path: False
+        assert await WorkerRecords(state, fs=disk).log_evidence(KIND, body(5)) == 1, "no id was sent"
+        return
+    await recovered(state, tmp_path, records, disk, {"run-2"})
 
-    disk.failing = lambda step, path: False
-    for n in (1, 2):
-        await records.log_evidence(KIND, body(n))
-    left += await sent(records, tmp_path)
-    assert {one["body"]["run"] for one in left} == {"run-1", "run-2"}
 
-    disk.power_loss()
-    records = WorkerRecords(state)
-    there = {one["id"]: one for one in records.evidence()}
-    for one in left:
-        assert there[one["id"]] == one
-    assert await records.log_evidence(KIND, body(3)) > max(one["id"] for one in left)
+async def test_the_first_entry_of_a_new_directory_is_not_sent_while_either_sync_fails(state, tmp_path) -> None:
+    """The log itself writes the entry, and the evidence directory's own sync fails, then the state
+    directory's."""
+    records, disk = await bound(state)
+    disk.failing = of_evidence("fsync_dir")
+    with pytest.raises(OSError):
+        await records.log_evidence(KIND, body(1))
+    assert len(written(disk)) == 1
+    await refused_and_unsent(records, disk, tmp_path, 2)
+    disk.failing = lambda step, path: step == "fsync_dir" and path == str(state)
+    await refused_and_unsent(records, disk, tmp_path, 2)
+    await recovered(state, tmp_path, records, disk, {"run-1"})
 
 
 async def test_a_power_loss_takes_what_was_never_synced(state) -> None:
@@ -240,6 +280,92 @@ async def test_an_ack_whose_write_failed_counts_only_once_it_is_durable(state) -
     disk.ops.clear()
     assert records.evidence_acknowledged(KIND, body(1))
     assert ("fsync", records._evidence_path(1)) in [(op.op, op.path) for op in disk.ops]
+
+
+async def test_no_entry_is_written_or_sent_while_one_whose_sync_failed_cannot_be_read(state, tmp_path) -> None:
+    records, disk = await bound(state)
+    await records.log_evidence(KIND, body(1))
+    await records.settle_evidence()
+    disk.failing = of_evidence("fsync_dir")
+    with pytest.raises(OSError):
+        await records.log_evidence(KIND, body(2))
+
+    path = records._evidence_path(2)
+    disk.failing = lambda step, at: step == "read" and at == path
+    disk.ops.clear()
+    for _ in range(2):
+        with pytest.raises(UnreadableRecord):
+            await records.log_evidence(KIND, body(3))
+        with pytest.raises(UnreadableRecord):
+            await records.ack_evidence(1)
+        assert await sent(records, tmp_path) == []
+    assert written(disk) == []
+
+    disk.failing = lambda step, path: False
+    disk.ops.clear()
+    assert await records.log_evidence(KIND, body(3)) == 3
+    before_next_write(records, disk.ops, 2, there=True)
+    assert {one["id"] for one in await sent(records, tmp_path)} == {1, 2, 3}
+
+
+async def test_no_entry_is_written_while_one_in_an_owed_directory_cannot_be_read(state, tmp_path) -> None:
+    records, disk = await bound(state)
+    await records.log_evidence(KIND, body(1))
+    (state / "evidence").rename(tmp_path / "away")
+    assert records.evidence() == []
+    (tmp_path / "away").rename(state / "evidence")
+    path = records._evidence_path(1)
+    disk.failing = lambda step, at: step == "read" and at == path
+    for _ in range(2):
+        with pytest.raises(UnreadableRecord):
+            await records.log_evidence(KIND, body(2))
+        assert await sent(records, tmp_path) == []
+    disk.failing = lambda step, path: False
+    disk.ops.clear()
+    assert await records.log_evidence(KIND, body(2)) == 2
+    before_next_write(records, disk.ops, 1, there=True)
+
+
+async def test_an_entry_that_reads_well_only_after_the_settling_is_not_sent_yet(state, tmp_path) -> None:
+    """The settling could not read it, so it synced nothing of it."""
+    records, disk = await bound(state)
+    disk.failing = of_evidence("fsync_dir")
+    with pytest.raises(OSError):
+        await records.log_evidence(KIND, body(1))
+    path = records._evidence_path(1)
+    disk.failing = lambda step, at: step == "read" and at == path
+    await records.settle_evidence()
+    disk.failing = lambda step, path: False
+    with pytest.raises(OSError):
+        records.evidence(KIND, settled=True)
+    await records.settle_evidence()
+    assert [one["id"] for one in records.evidence(KIND, settled=True)] == [1]
+
+
+@pytest.mark.parametrize("failing", ["settling", "acknowledging_again"])
+async def test_a_failed_sync_with_no_entry_of_its_own_is_made_good_before_the_next_write(state, failing) -> None:
+    records, disk = await bound(state)
+    await records.log_evidence(KIND, body(1))
+    await records.ack_evidence(1)
+    if failing == "settling":
+        records = WorkerRecords(state, fs=disk)  # which has not settled what was logged before it
+    disk.failing = of_evidence("fsync_dir")
+    with pytest.raises(OSError):
+        await (records.settle_evidence() if failing == "settling" else records.ack_evidence(1))
+    disk.failing = lambda step, path: False
+    disk.ops.clear()
+    assert await records.log_evidence(KIND, body(2)) == 2
+    before_next_write(records, disk.ops, 1, there=True)
+
+
+async def test_an_entry_found_at_the_next_id_is_made_durable_and_its_id_is_taken(state) -> None:
+    records, disk = await bound(state)
+    await records.log_evidence(KIND, body(1))
+    path = Path(records._evidence_path(2))
+    path.write_bytes(Path(records._evidence_path(1)).read_bytes().replace(b'"id":1', b'"id":2'))
+    disk.ops.clear()
+    assert await records.log_evidence(KIND, body(3)) == 3
+    before_next_write(records, disk.ops, 2, there=True)
 
 
 @pytest.mark.parametrize("acked", [False, True], ids=["unacknowledged", "acknowledged"])
