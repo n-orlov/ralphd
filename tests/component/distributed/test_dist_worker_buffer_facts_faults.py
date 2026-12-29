@@ -197,6 +197,50 @@ async def test_a_buffer_that_cannot_be_read_stops_no_other_run_while_the_directo
     assert appended(world)
 
 
+def owed_beside_another(step: str):
+    """A buffer whose first append failed at `step`, in a directory that stays owed because the buffer
+    of another run in it cannot be read. Each use, and each append, recovers that directory again and
+    reads this buffer with it. With ``held`` the buffer was recovered since, so its facts are held."""
+
+    async def make(root: Path) -> World:
+        records, fs = await worker(root)
+        for number in (1, 2):
+            await records.accept(manifests.assignment_frame(number))
+        path, other = records._buffer_path(RUN, 1), records._buffer_path("run-2", 1)
+        directory = str(Path(path).parent)
+        fs.fail_once("fsync_dir", directory, 1, errno.EIO)
+        with pytest.raises(OSError):
+            await records.buffer_event(event(1, run="run-2"))
+        fs.failing = lambda found, where: found == "read_open" and where == other
+        failed = "fsync" if step == "held" else step  # the append syncs the directory for the fourth time
+        fs.fail_once(failed, directory if step == "fsync_dir" else path, 4 if step == "fsync_dir" else 1, errno.EIO)
+        with pytest.raises(OSError):
+            await records.buffer_event(event(1))
+        assert fs.failed is not None
+        if step == "held":
+            records.last_buffered(RUN, 1)
+        assert records._unconfirmed >= {"events"} and (path in records._held) == (step == "held")
+        return World(records, fs, path, (ScanFailed,), {"root": root, "next": 1 if step == "write" else 2})
+
+    return make
+
+
+@pytest.mark.parametrize(
+    ("step", "use"),
+    [("write", "append")]
+    + [(step, use) for step in ("fsync", "fsync_dir", "held") for use in ("append", "look_up", "send")],
+)
+async def test_no_read_that_fails_is_passed_over_while_another_run_keeps_the_directory_owed(
+    tmp_path, step: str, use: str
+) -> None:
+    ran = await probe(owed_beside_another(step), USES[use], tmp_path, {})
+    path = f"events/{hashlib.sha256(RUN.encode()).hexdigest()}.1.jsonl"
+    reads = [name for name in ran if name.startswith(f"ENOENT at read_open {path}")]
+    if use == "append" and step != "held":
+        assert len(reads) >= 3, ran  # the directory's, the buffer's own and the append's
+    assert reads and "EIO at fsync_dir events #1" in ran, ran
+
+
 # ---- the other files whose directory is owed --------------------------------------------------------
 
 SHOWN = {"run": RUN, "epoch": 1, "assignment": "a-1", "kind": "note", "arguments": "{}",
@@ -252,3 +296,40 @@ async def test_a_file_in_an_owed_directory_is_used_only_after_a_recovery_that_re
 
     ran = await probe(make, Use(attempt, lambda world: world.of["found"]), tmp_path, {"no_record": lambda held: b"{"})
     assert any(one.startswith("EIO at read_open") for one in ran), ran
+
+
+OVER = {  # what is written over -> (its directory, its file, the write that leaves it, the next write, its sign)
+    "key": (
+        "commands",
+        lambda records: records._command_path("c-1", "key"),
+        begin,
+        begin,
+        lambda world: begun(world.records),
+    ),
+    "watermark": (
+        "watermarks",
+        lambda records: records._watermark_path(RUN, 1),
+        lambda records: records.move_watermark(RUN, 1, 1),
+        lambda records: records.move_watermark(RUN, 1, 2),
+        lambda world: b'"position":2' in Path(world.path).read_bytes(),
+    ),
+}
+
+
+@pytest.mark.parametrize("name", OVER)
+async def test_nothing_is_written_over_a_file_whose_directorys_recovery_could_not_read_it(tmp_path, name: str) -> None:
+    kept, file, write, again, rested = OVER[name]
+
+    async def make(root: Path) -> World:
+        records, fs = await worker(root)
+        directory = Path(records.state_dir) / kept
+        other = directory / "other"  # one that cannot be read, and keeps the directory owed
+        fs.fail_once("fsync_dir", str(directory), 1, errno.EIO)
+        with pytest.raises(OSError):
+            await write(records)
+        other.write_bytes(b"{}")
+        fs.failing = lambda found, where: found == "read_open" and where == str(other)
+        return World(records, fs, file(records), (ScanFailed,))
+
+    ran = await probe(make, Use(lambda world: again(world.records), rested), tmp_path, {})
+    assert len([one for one in ran if one.startswith("ENOENT at read_open")]) >= 2, ran

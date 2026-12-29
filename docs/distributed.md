@@ -1491,7 +1491,9 @@ bounds a committed position, is known without reading the file. These are held o
 directory are durably as they say. At the first use after a start, after a failed write or sync, and after a
 read found the buffer unreadable, the file is read whole and it and its directory are synced before
 anything is appended, advertised or sent on top of it. A step of this that fails ends that use, and the
-next one starts over. Events are sent by reading the file forward, once
+next one starts over. While the events directory itself is owed, each use and each append makes all it
+holds durable first: a buffer there that cannot be read ends the uses of that buffer, and any scan, and
+stops no append or sending of another run, but then the directory stays owed. Events are sent by reading the file forward, once
 over a link, each line judged when it is read. Judged lines are kept only for a file of at most 64 KiB.
 
 Memory holds a few facts per assignment record (its assignment, run, epoch and whether it is

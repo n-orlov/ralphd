@@ -294,12 +294,12 @@ async def report_a_finished_run(world: World) -> None:
 
 ENTRY_USES = {
     "look_up": Use(look_up_the_entry, found),
-    "hello": Use(hello, carried),
+    "hello": Use(hello, carried, in_turns=True),  # the header, then the scan
     "allocation": Use(allocate, allocated),
     "admission": Use(refuse_a_command, allocated),
-    "evidence_report": Use(report_the_entry, reported),
+    "evidence_report": Use(report_the_entry, reported, in_turns=True),
     # rests on the entry being read well again, not on its being durable
-    "finished_report": Use(report_a_finished_run, finished_sent, needs=READ),
+    "finished_report": Use(report_a_finished_run, finished_sent, needs=READ, in_turns=True),
 }
 
 
@@ -334,6 +334,6 @@ async def test_every_fault_of_an_owed_entrys_recovery(tmp_path, case) -> None:
 
 
 async def test_every_fault_of_an_owed_entrys_recovery_holds_a_repeated_report(tmp_path) -> None:
-    use = Use(repeat_a_report, finished_again, needs=READ)
+    use = Use(repeat_a_report, finished_again, needs=READ, in_turns=True)
     ran = await probe(owed_entry_beside_a_sent_report, use, tmp_path, {"record": torn, "body": body_damaged})
     assert any(one.startswith("ENOENT at read_open evidence") for one in ran), ran

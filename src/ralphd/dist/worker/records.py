@@ -542,10 +542,12 @@ class WorkerRecords:
     def _source_path(self, run: str, epoch: int) -> str:
         return self._path(SOURCES_DIR, f"{_digest(run)}.{epoch}.json")
 
-    def _directory(self, name: str, read: Mapping[str, Mapping[str, Any] | None] | None = None) -> None:
+    def _directory(
+        self, name: str, read: Mapping[str, Mapping[str, Any] | None] | None = None, *, used: Iterable[str] = ()
+    ) -> None:
         """Before a write into the directory `name`: it is durably there. One that this makes, and that
-        holds nothing, stays owed until that write is durable, which `_written` is then told. `read` is
-        `_discharge`'s: what the write rests on."""
+        holds nothing, stays owed until that write is durable, which `_written` is then told. `read` and
+        `used` are `_discharge`'s: what the write rests on. A write names at least the file it is to."""
         directory = self._path(name)
         if not os.path.isdir(directory):
             self._gone(name)
@@ -557,7 +559,7 @@ class WorkerRecords:
                     self._read_again(name, path, was)  # what was read there went with the directory
                 return
         if name in self._unconfirmed:
-            self._discharge(name, read)
+            self._discharge(name, read, used=used)
 
     def _written(self, name: str) -> None:
         """A write into the directory `name` was just made durable: its file, then the directory. One
@@ -566,8 +568,9 @@ class WorkerRecords:
             self._unconfirmed.discard(name)
             self._new.discard(name)
 
-    def _replace(self, path: str, record: Mapping[str, Any]) -> None:
-        self._directory(os.path.basename(os.path.dirname(path)))
+    def _replace(self, path: str, record: Mapping[str, Any], *used: str) -> None:
+        """Write `record` at `path`, resting on what was read there and at the paths `used` beside it."""
+        self._directory(os.path.basename(os.path.dirname(path)), used=(path, *used))
         self._put(path, record)
 
     def _put(self, path: str, record: Mapping[str, Any]) -> None:
@@ -1115,6 +1118,7 @@ class WorkerRecords:
             reply = codec.decode_object(reply, REPLY_FIELDS)
         self._see_generation(generation)
         path = self._command_path(command)
+        key_path = self._command_path(command, "key")
         held = self._log_at(command)
         if held is not None:
             if not equality.same_binding(held["binding"], binding):
@@ -1130,8 +1134,8 @@ class WorkerRecords:
                 raise RecordConflict(f"command {command} is {held['state']}, which is final")
         else:
             key = {"command": command, "run": binding["run"], "assignment": binding["assignment"]}
-            self._replace(self._command_path(command, "key"), key)
-        self._replace(path, {"command": command, "state": state, "binding": binding, "reply": reply})
+            self._replace(key_path, key, path)
+        self._replace(path, {"command": command, "state": state, "binding": binding, "reply": reply}, key_path)
         logged = self._log_at(command)
         assert logged is not None
         return logged
@@ -1631,7 +1635,7 @@ class WorkerRecords:
             self._held[path] = held
             return
         line = codec.canonical_dumps(record) + b"\n"
-        self._directory(EVENTS_DIR)
+        self._directory(EVENTS_DIR, used=[path])
         made = not os.path.lexists(path)
         fd = self.fs.create(path) if made else self.fs.open_append(path)
         try:

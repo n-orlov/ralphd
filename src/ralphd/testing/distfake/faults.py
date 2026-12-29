@@ -7,10 +7,11 @@
   was opened, once more failing with ENOENT;
 * once for each damaged content the caller gives, such as the outer record and its nested body.
 
-Each time nothing that rests on the fact may be written, advertised, sent or begun, unless the use
-ran a whole recovery, before the failed operation or anew after it, never one that the failure
-interrupted; and the next try must work. A later fact or use is one
-more `make` or `Use`: nothing here knows which it is given.
+Each time nothing that rests on the fact may be written, advertised, sent or begun in the try that
+the failure ended, the file stays as it was, and the next try must work. A use that does several
+things in turn, each with its own recovery (`Use.in_turns`), may rest on the fact where one of these
+ran whole, before the failed operation or anew after it, never on one that the failure interrupted.
+A later fact or use is one more `make` or `Use`: nothing here knows which it is given.
 
 `make(root)` leaves the fact owed in a fresh directory and returns its `World`, which carries what
 this package may not import: the worker's records and the errors of theirs that stop a use.
@@ -154,7 +155,8 @@ class Use:
 
     attempt: Callable[[World], Awaitable[None]]
     rested: Callable[[World], bool]  # whether anything that rests on the fact was written, sent or begun
-    needs: tuple[tuple[str, bool], ...] = DURABLE  # what must have run whole before it rests
+    needs: tuple[tuple[str, bool], ...] = DURABLE  # what must have run whole before it rests, `in_turns`
+    in_turns: bool = False  # whether one try recovers more than once, each time for a thing of its own
 
 
 def _ran(world: World, ops: list[tuple[str, str]], needs: tuple[tuple[str, bool], ...]) -> bool:
@@ -186,6 +188,11 @@ def _recovery(world: World, ops: list[tuple[str, str]]) -> list[tuple[str, str, 
     return faults
 
 
+def _content(world: World) -> bytes | None:
+    file = Path(world.path)
+    return file.read_bytes() if file.exists() else None
+
+
 async def _try(world: World, use: Use) -> None:
     with contextlib.suppress(*STOPPED, *world.stops):
         await use.attempt(world)
@@ -209,11 +216,14 @@ async def probe(
         name = f"{errno.errorcode[code]} at {step} {os.path.relpath(path, base)} #{nth}"
         world = await make(root / f"fault-{number}")
         where = os.path.join(world.records.state_dir, os.path.relpath(path, base))
-        start = len(world.fs.tried)
+        start, held = len(world.fs.tried), _content(world)
         world.fs.fail_once(step, os.path.normpath(where), nth, code)
         await _try(world, use)
         assert world.fs.failed is not None, f"{name}: the fault never came"
-        if use.rested(world):
+        if not use.in_turns:
+            assert not use.rested(world), f"{name}: rested on what was not recovered"
+            assert _content(world) == held, f"{name}: the file is not as it was"
+        elif use.rested(world):
             ops = world.fs.tried[start:]
             at = world.fs.failed - start
             # a failure after anything left is one the recovery was whole before
