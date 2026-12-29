@@ -70,10 +70,6 @@ def _current(view: View, run: str) -> _Known | None:
     return None if row is None else _Known(*row)
 
 
-def _has_verdict(view: View, assignment: str) -> bool:
-    return view.one("SELECT 1 FROM verdicts WHERE assignment_id = ?", (assignment,)) is not None
-
-
 def _has_pending(view: View, assignment: str) -> bool:
     return view.one("SELECT 1 FROM completion_pending WHERE assignment_id = ?", (assignment,)) is not None
 
@@ -208,7 +204,7 @@ class _Entries:
             return compat.Standing(later, verdict=False, completion_pending=False, completion=None, history=False)
         return compat.Standing(
             later_epoch=later,
-            verdict=_has_verdict(view, known.assignment),
+            verdict=completion.has_verdict(view, known.assignment),
             completion_pending=_has_pending(view, known.assignment),
             completion=completion.committed_tuple(view, known.assignment),
             history=committed_position(view, known.run, known.epoch) > 0,
@@ -290,7 +286,7 @@ class _Entries:
                     self.hold(known.run, "conflicting_copy", command=orphan["command"]["command"])
                 continue
             # disabled, only an unsettled assignment's record is missed
-            if not _has_verdict(self.view, known.assignment) or seam.enabled("settled_orphan_record_missing"):
+            if not completion.has_verdict(self.view, known.assignment) or seam.enabled("settled_orphan_record_missing"):
                 self.hold(known.run, "holder_record_missing", command=orphan["command"]["command"])
 
     # step 8
