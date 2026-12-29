@@ -22,6 +22,13 @@ A record that cannot be read is never defaulted. A command's log that cannot be 
 ``unreadable`` command entry (the controller holds its run ``command_unproven``); any other
 unreadable record, and a directory that cannot be listed, fails the scan (`ScanFailed`). The event
 buffer alone is appended to: a torn last record was never sent, so reads drop it.
+
+The files are the truth. Of each assignment record, memory holds where it is and its assignment, run,
+epoch and whether it is ``pending``, read from disk when the process starts and changed only once a
+write is durable. A fact says where to look: what rests on a record reads that one record. After a
+failed write or sync of a record its facts are void: before the next use the file is read again, and
+the file and its directory are made durable. A directory whose creation was not confirmed is confirmed
+before the next write in it.
 """
 
 from __future__ import annotations
@@ -32,7 +39,7 @@ import os
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Iterable, Iterator, Mapping
 from dataclasses import dataclass
-from typing import Any, TypeVar
+from typing import Any, NamedTuple, TypeVar
 
 from ralphd.dist.protocol import codec, command_records, equality, frames, manifest, seam, upgrade
 from ralphd.dist.protocol.durable import (
@@ -149,6 +156,14 @@ class ScanFailed(Exception):
     """The durable state cannot all be read: no manifest entry can be built from it (P.6)."""
 
 
+class _Assigned(NamedTuple):
+    """What memory holds of one assignment record, beside whether it is ``pending``."""
+
+    assignment: str
+    run: str
+    epoch: int
+
+
 @dataclass(frozen=True)
 class LoggedCommand:
     """One command-log entry as a manifest carries it, with the run and assignment it belongs to."""
@@ -208,7 +223,16 @@ class WorkerRecords:
         self._marking: set[str] = set()  # assignments whose `mark_live` has not succeeded yet
         self._completed: set[str] = set()  # those whose completion tuple this process made durable
         self._evidence_synced = False  # whether this process made every logged entry durable
+        self._assigned: dict[str, _Assigned] = {}  # assignment record path -> its facts
+        self._of_run: dict[str, set[str]] = {}  # run -> the paths of its records
+        self._pending: set[str] = set()  # the paths of the records last found ``pending``
+        # the record paths to read again and make durable before the next use, with their run where known
+        self._void: dict[str, str | None] = {}
+        self._unconfirmed: set[str] = set()  # directories made and not yet seen durably there
+        self._loaded = False  # whether every record's facts were read
         self._settle()
+        with contextlib.suppress(ScanFailed):  # listed again at the first use
+            self._load()
 
     def _settle(self) -> None:
         # a record renamed or a line appended but not yet synced when its writer died
@@ -217,7 +241,7 @@ class WorkerRecords:
             if not os.path.isdir(directory):
                 continue
             if name == EVENTS_DIR:
-                for entry in os.listdir(directory):
+                for entry in self.fs.list_dir(directory):
                     path = os.path.join(directory, entry)
                     if _BUFFER.match(entry) and os.path.isfile(path):
                         self._sync_file(path)
@@ -251,8 +275,11 @@ class WorkerRecords:
         """The directory `name`, durably there."""
         directory = self._path(name)
         if not os.path.isdir(directory):
+            self._unconfirmed.add(name)
             self.fs.make_dir(directory)
+        if name in self._unconfirmed:
             self.fs.fsync_dir(self.state_dir)
+            self._unconfirmed.discard(name)
         return directory
 
     def _replace(self, path: str, record: Mapping[str, Any]) -> None:
@@ -275,7 +302,7 @@ class WorkerRecords:
         """The record names of one directory. One that is no such name fails the scan."""
         directory = self._path(name)
         try:
-            entries = os.listdir(directory)
+            entries = self.fs.list_dir(directory)
         except FileNotFoundError:
             if os.path.islink(directory):
                 raise ScanFailed(f"{directory} points nowhere") from None
@@ -383,7 +410,13 @@ class WorkerRecords:
         payload, so it may be long."""
         path = self._assignment_path(assignment)
         record = yield from read_record_in_turns(path, limit, self.fs)
-        return None if record is None else self._judged(path, record)
+        if record is None:
+            return None
+        record = self._judged(path, record)
+        if path in self._void:  # this may run in a reader's thread, so the facts are left to the others
+            self._sync_file(path)
+            self._confirm(path)
+        return record
 
     def assignment_stamp(self, assignment: str) -> tuple[int, int, int] | None:
         """What changes when the record of `assignment` is written anew, None when there is none: a
@@ -394,9 +427,59 @@ class WorkerRecords:
             return None
         return found.st_ino, found.st_mtime_ns, found.st_size
 
-    def _assignment_at(self, path: str) -> dict[str, Any] | None:
+    def _assignment_at(
+        self, path: str, confirm: Callable[[Mapping[str, Any]], bool] = lambda record: True
+    ) -> dict[str, Any] | None:
+        """The record at `path`, read from disk and noted. One whose facts are void is made durable
+        before it is returned or found absent, unless `confirm` says that the caller does that itself:
+        its facts then stay void."""
         record = read_record(path, None, self.fs)
-        return None if record is None else self._judged(path, record)
+        if record is not None:
+            record = self._judged(path, record)
+        if path in self._void:
+            if record is not None:
+                if not confirm(record):
+                    return record
+                self._sync_file(path)
+            if os.path.isdir(os.path.dirname(path)):
+                self._confirm(path)
+            del self._void[path]
+        self._note(path, record)
+        return record
+
+    def _note(self, path: str, record: Mapping[str, Any] | None) -> None:
+        """Keep the facts of the record found at `path`, ``None`` when there is none."""
+        held = self._assigned.pop(path, None)
+        if held is not None:
+            self._pending.discard(path)
+            self._of_run[held.run].discard(path)
+            if not self._of_run[held.run]:
+                del self._of_run[held.run]
+        if record is not None:
+            self._assigned[path] = _Assigned(record["assignment"], record["run"], record["epoch"])
+            self._of_run.setdefault(record["run"], set()).add(path)
+            if record["state"] == "pending":
+                self._pending.add(path)
+
+    def _load(self) -> None:
+        """Read the facts of every assignment record. An unreadable one, whose run is unknown, is read
+        again at each use of the facts."""
+        for match in self._listing(ASSIGNMENTS_DIR, _HASHED):
+            path = self._path(ASSIGNMENTS_DIR, match.string)
+            try:
+                self._assignment_at(path)
+            except UnreadableRecord:
+                self._void.setdefault(path, None)
+        self._loaded = True
+
+    def _resolve(self, run: str | None = None) -> None:
+        """Before the facts of `run` are used, those of every run when ``None``: read again each record
+        whose facts are void and may be among them."""
+        if not self._loaded:
+            self._load()
+        for path, of in list(self._void.items()):
+            if run is None or of is None or of == run:
+                self._assignment_at(path)
 
     def _judged(self, path: str, record: dict[str, Any]) -> dict[str, Any]:
         """The record read at `path`, when it is the assignment record that belongs there."""
@@ -410,10 +493,45 @@ class WorkerRecords:
             raise UnreadableRecord(path, "completion", f"a {record['state']!r} record and its tuple do not fit")
         return record
 
+    def later(self, run: str, epoch: int) -> list[dict[str, Any]]:
+        """The record of the latest epoch of `run` above `epoch`, read from disk, alone in the list;
+        empty when there is none (`superseded`)."""
+        self._resolve(run)
+        found = [(self._assigned[path].epoch, path) for path in self._of_run.get(run, ())]
+        for _, path in sorted((one for one in found if one[0] > epoch), reverse=True):
+            record = self._assignment_at(path)
+            if record is not None and record["run"] == run and record["epoch"] > epoch:
+                return [record]
+        return []
+
+    def at_epoch(self, run: str, epoch: int) -> dict[str, Any] | None:
+        """The record of `run` at `epoch`, read from disk."""
+        self._resolve(run)
+        for path in sorted(path for path in self._of_run.get(run, ()) if self._assigned[path].epoch == epoch):
+            record = self._assignment_at(path)
+            if record is not None and (record["run"], record["epoch"]) == (run, epoch):
+                return record
+        return None
+
+    def pending(self) -> list[str]:
+        """The assignments whose record was last found ``pending``, in the order of `assignments`."""
+        self._resolve()
+        return [self._assigned[path].assignment for path in sorted(self._pending)]
+
     def assignments(self) -> list[dict[str, Any]]:
+        # a record whose move is owed is made durable by the write that makes the move again
+        return self._every_record(lambda record: not self._move_owed(record))
+
+    def _move_owed(self, record: Mapping[str, Any]) -> bool:
+        assignment = record["assignment"]
+        if record["state"] in manifest.COMPLETE_STATES:
+            return self.completion_owed(assignment)
+        return self.live_owed(assignment)
+
+    def _every_record(self, confirm: Callable[[Mapping[str, Any]], bool]) -> list[dict[str, Any]]:
         records = []
         for match in self._listing(ASSIGNMENTS_DIR, _HASHED):
-            record = self._assignment_at(self._path(ASSIGNMENTS_DIR, match.string))
+            record = self._assignment_at(self._path(ASSIGNMENTS_DIR, match.string), confirm)
             if record is None:
                 raise ScanFailed(f"{match.string} went while it was read")
             records.append(record)
@@ -421,18 +539,18 @@ class WorkerRecords:
 
     def _accept(self, frame: Mapping[str, Any]) -> dict[str, Any]:
         assigned = codec.decode_object({name: frame[name] for name in ASSIGNED_FIELDS}, ASSIGNED_FIELDS)
-        if superseded(assigned, self.assignments()):
+        if superseded(assigned, self.later(assigned["run"], assigned["epoch"])):
             raise RecordConflict(f"assignment {assigned['assignment']} is of an older epoch of its run")
         self._see_generation(assigned["generation"])
         path = self._assignment_path(assigned["assignment"])
-        held = self._assignment_at(path)
+        held = self._assignment_at(path)  # confirmed, where its facts were void
         if held is None:
             held = {**assigned, "state": "pending", "completion": None, "reason": None, "history": True}
-            self._replace(path, held)
+            self._write_assignment(path, held)
             return held
         if not equality.same_assignment(_compared(held), _compared(assigned)):
             raise RecordConflict(f"assignment {assigned['assignment']} is recorded otherwise")
-        self._confirm(path)
+        self._confirm_assignment(path, held)
         return held
 
     async def accept(self, frame: Mapping[str, Any]) -> dict[str, Any]:
@@ -443,20 +561,35 @@ class WorkerRecords:
         """
         return await self.serializer.write(lambda: self._accept(frame))
 
+    def _write_assignment(self, path: str, record: Mapping[str, Any]) -> None:
+        self._void[path] = record["run"]  # until the write is durable
+        self._replace(path, record)
+        del self._void[path]
+        self._note(path, record)
+
+    def _confirm_assignment(self, path: str, record: Mapping[str, Any]) -> None:
+        if path in self._void:
+            self._sync_file(path)
+        self._void[path] = record["run"]  # until the sync succeeds
+        self._confirm(path)
+        del self._void[path]
+        self._note(path, record)
+
     def _move(self, assignment: str, state: str, **changes: Any) -> dict[str, Any]:
         path = self._assignment_path(assignment)
-        held = self._assignment_at(path)
+        # what is made durable here is the move itself, by the write or the sync below
+        held = self._assignment_at(path, lambda record: False)
         if held is None:
             raise RecordConflict(f"no record of assignment {assignment}")
         if held["state"] == state:
             if "completion" in changes and not equality.same_tuple(held["completion"], changes["completion"]):
                 raise RecordConflict(f"the tuple of assignment {assignment} never changes")
-            self._confirm(path)
+            self._confirm_assignment(path, held)
             return held
         if state not in MOVES[held["state"]]:
             raise RecordConflict(f"assignment {assignment} cannot move from {held['state']} to {state}")
         record = {**held, **changes, "state": state}
-        self._replace(path, record)
+        self._write_assignment(path, record)
         return record
 
     def _mark_live(self, assignment: str) -> dict[str, Any]:
@@ -488,13 +621,23 @@ class WorkerRecords:
                 live.add(assignment)
             elif record["state"] in manifest.COMPLETE_STATES and self.completion_owed(assignment):
                 complete.add(assignment)
-        if live or complete:
+        if live or complete or self._void:
             directory = self._path(ASSIGNMENTS_DIR)
+            found = {self._assignment_path(record["assignment"]): record for record in records}
             try:
-                self.fs.fsync_dir(directory)
-                self.fs.fsync_dir(self.state_dir)
+                for path in found.keys() & self._void.keys():
+                    self._sync_file(path)
+                if os.path.isdir(directory):
+                    self.fs.fsync_dir(directory)
+                    self.fs.fsync_dir(self.state_dir)
             except OSError as exc:
+                for path, record in found.items():
+                    if record["assignment"] in live | complete:
+                        self._void[path] = record["run"]
                 raise ScanFailed(f"{directory} cannot be made durable: {exc}") from None
+            for path in list(self._void):  # one not found is a new record whose write failed
+                del self._void[path]
+                self._note(path, found.get(path))
             self._marking -= live
             self._completed |= complete
 
@@ -502,7 +645,7 @@ class WorkerRecords:
         self, assignment: str, state: str, completion: Mapping[str, Any], reason: str | None
     ) -> dict[str, Any]:
         completion = codec.decode_object(dict(completion), frames.TUPLE_FIELDS)
-        held = self._assignment_at(self._assignment_path(assignment))
+        held = self._assignment_at(self._assignment_path(assignment), lambda record: False)
         if held is None or (completion["assignment"], completion["epoch"]) != (assignment, held["epoch"]):
             raise RecordConflict(f"the tuple is not of a recorded assignment {assignment}")
         forms = frames.EXIT_EVIDENCE if state == "finished" else tuple(frames.NEVER_STARTED_OUTCOME)
@@ -650,7 +793,7 @@ class WorkerRecords:
         log cannot be listed. An unreadable log stays as it is: the manifest says `unreadable`."""
         directory = self._path(COMMANDS_DIR)
         try:
-            entries = sorted(os.listdir(directory))
+            entries = sorted(self.fs.list_dir(directory))
         except FileNotFoundError:
             if os.path.islink(directory):
                 raise ScanFailed(f"{directory} points nowhere") from None
@@ -950,8 +1093,8 @@ class WorkerRecords:
                     buffered[records[0]["run"], records[0]["epoch"]] = records
             for match in self._listing(SOURCES_DIR, _WATERMARK):  # none is reported; each must read
                 self._source_at(self._path(SOURCES_DIR, match.string))
-            assignments = self.assignments()
-            self._settle_moves(assignments)
+            assignments = self._every_record(lambda record: False)
+            self._settle_moves(assignments)  # which makes durable what is void
             try:
                 self._settle_evidence()
             except OSError as exc:
@@ -964,7 +1107,7 @@ class WorkerRecords:
                 commands=self.commands(),
                 buffered=buffered,
             )
-        except UnreadableRecord as exc:
+        except (UnreadableRecord, OSError) as exc:  # an OSError: what cannot be made durable
             raise ScanFailed(str(exc)) from None
 
     @contextlib.asynccontextmanager

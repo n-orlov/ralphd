@@ -126,6 +126,10 @@ class Filesystem:
         """The names of the entries of the open directory `directory`."""
         return os.listdir(directory)
 
+    def list_dir(self, directory: str) -> list[str]:
+        """The names of the entries of the directory at `directory`."""
+        return os.listdir(directory)
+
     def fsync_dir(self, directory: str) -> None:
         fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         try:

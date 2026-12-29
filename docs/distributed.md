@@ -1483,6 +1483,14 @@ offset. A position the controller committed moves the watermark, never down, and
 events strictly below it: the event at the watermark stays, and so does the buffer's last record, even
 below the watermark.
 
+Memory holds a few facts per assignment record (its assignment, run, epoch and whether it is
+`pending`), read from disk when the process starts and changed only once a write is durable. They say
+where to look: a decision that rests on a record reads that one record, so that the admission of a
+command, the checks of an `assignment` frame and of a committed position and a launch retry read no
+record of another run. After a failed write or sync of a record, the next use reads the file again and
+first makes it and its directory durable. A directory whose creation was not confirmed is made durable before the next write
+in it.
+
 One serializer (`ralphd.dist.worker.serializer`) carries every write. A scan holds it from its first
 query until its hello is sent: only the scan's own observations are appended meanwhile, and every other
 write waits, then runs in the order it was asked.

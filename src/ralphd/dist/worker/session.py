@@ -466,7 +466,7 @@ class Session:
     def _out_of_range(self, run: str, epoch: int, position: int) -> str | None:
         """Why `position` cannot be a committed one of this worker's (run, epoch), ``None`` when it
         can: it has a record of them, and it produced an event that far."""
-        if not any((one["run"], one["epoch"]) == (run, epoch) for one in self.store.assignments()):
+        if self.store.at_epoch(run, epoch) is None:
             return "not_held"
         buffered = self.store.buffer(run, epoch)  # never trimmed of its last record
         if position > (buffered[-1]["seq"] if buffered else 0):
@@ -526,13 +526,12 @@ class Session:
         held = self.store.assignment(assignment)
         if held is not None and held["state"] != "pending":
             return False, None
-        records = self.store.assignments()
-        if superseded(frame.fields, records):
+        if superseded(frame.fields, self.store.later(run, epoch)):
             return False, None  # which `accept` refuses
         mine = await self._reading(run, assignment)
         if mine["state"] != "none":
             return False, None
-        before = next((one for one in records if (one["run"], one["epoch"]) == (run, epoch - 1)), None)
+        before = self.store.at_epoch(run, epoch - 1)
         unproven = await self._unproven(run, before, mine["lock"])
         # a start asked for before this frame may have been taken since: then the holder is its engine
         if unproven is not None and (await self._reading(run, assignment))["state"] != "none":

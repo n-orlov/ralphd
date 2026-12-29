@@ -268,7 +268,7 @@ class Ingestor:
         try:
             records = self.store.assignments()
             self._done.update(entry["body"]["assignment"] for entry in self._reports())
-        except (ScanFailed, UnreadableRecord) as exc:
+        except (OSError, ScanFailed, UnreadableRecord) as exc:
             print(f"worker: nothing is ingested: {exc}", file=sys.stderr, flush=True)
             return True
         again = False

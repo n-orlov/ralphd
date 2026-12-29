@@ -25,6 +25,9 @@ from ralphd.dist.worker.records import ScanFailed, WorkerRecords, superseded
 # `request(message)`: the launcher's reply to that request (``launcher_wire``)
 Request = Callable[[Mapping[str, Any]], Awaitable[Any]]
 
+# what says an assignment record cannot be read, or not be made durable
+_UNREADABLE = (ScanFailed, UnreadableRecord, OSError)
+
 
 class Launches:
     def __init__(
@@ -77,18 +80,25 @@ class Launches:
         """Ask the launcher to start every ``pending`` record that may be started and was not yet
         asked for; false when one of them is still to be asked."""
         try:
-            records = self.store.assignments()
-        except (ScanFailed, UnreadableRecord) as exc:
+            pending = self.store.pending()
+        except _UNREADABLE as exc:
             print(f"worker: the assignment records cannot be read: {exc}", file=sys.stderr, flush=True)
             return False
         done = True
-        for record in records:
-            assignment = record["assignment"]
-            if record["state"] != "pending" or assignment in self._taken:
+        for assignment in pending:
+            if assignment in self._taken:
                 continue
             if assignment not in self._authority and seam.enabled("no_start_without_frame"):
                 continue
-            if superseded(record, records):
+            try:
+                record = self.store.assignment(assignment)
+                if record is None or record["state"] != "pending":
+                    continue
+                if superseded(record, self.store.later(record["run"], record["epoch"])):
+                    continue
+            except _UNREADABLE as exc:
+                print(f"worker: the record of {assignment} cannot be read: {exc}", file=sys.stderr, flush=True)
+                done = False
                 continue
             message = {
                 "verb": "start",

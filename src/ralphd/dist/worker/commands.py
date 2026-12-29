@@ -264,7 +264,8 @@ class Commands:
             record = None
         if record is not None and frame_type == "command":
             running = ("pending", "live") if binding["kind"] == frames.ABORT_KIND else ("live",)
-            admitted = record["state"] in running and not superseded(record, self.store.assignments())
+            later = self.store.later(record["run"], record["epoch"]) if record["state"] in running else []
+            admitted = record["state"] in running and not superseded(record, later)
             if admitted or not seam.enabled("command_admission"):
                 await self._start(command, binding, generation)
                 return None
