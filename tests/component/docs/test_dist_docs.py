@@ -1,15 +1,19 @@
-"""A.4: docs/distributed.md names every member of the code's six registries.
+"""A.4, G.3: the pages of ``ralphd.dist`` name every member of the code's registries.
 
-The registries are module-level constants of any module under ``ralphd.dist``, found by name:
+Six registries are module-level constants of any module under ``ralphd.dist``, found by name:
 
 * ``FRAME_TYPES``, ``ADMIN_VERBS``, ``REFUSAL_REASONS``, ``HOLD_CAUSES``, ``STOP_CAUSES`` and
   ``CATALOGUE_TABLES``,
 
 each a collection of strings (or a mapping whose keys are the strings). A module may define several
 of them; the members of every module's constant are unioned. A module that cannot be imported because
-an optional dependency is missing is skipped. A member counts as named when the page holds it in
-backticks, and it has to be named where the page owns it (:data:`OWNERS`), so that removing it from its
-table is found although prose elsewhere still mentions it.
+an optional dependency is missing is skipped. The others are read from the live tables themselves
+(:data:`LIVE`): the API's routes, the actions of the policy, the configuration keys of the three
+processes and the client's verbs.
+
+A member counts as named when its page holds it in backticks, and it has to be named where the page owns
+it (:data:`OWNERS`), so that removing it from its table is found although prose elsewhere still mentions
+it.
 
 The limits of the evidence (the model's and the tests') stand in their own subsection of the known
 limits, apart from the limits of the package, and docs/testing.md names the e2e dist modules.
@@ -17,6 +21,7 @@ limits, apart from the limits of the package, and docs/testing.md names the e2e 
 
 from __future__ import annotations
 
+import argparse
 import fnmatch
 import importlib
 import pkgutil
@@ -27,12 +32,14 @@ from pathlib import Path
 import pytest
 
 import ralphd.dist
+from ralphd.testing.distfake import needs
 
 REPO = Path(__file__).resolve().parents[3]
 DOC = REPO / "docs" / "distributed.md"
+API_DOC = REPO / "docs" / "controller-api.md"
 TESTING_DOC = REPO / "docs" / "testing.md"
 
-REGISTRIES = (
+NAMED = (
     "FRAME_TYPES",
     "ADMIN_VERBS",
     "REFUSAL_REASONS",
@@ -40,6 +47,35 @@ REGISTRIES = (
     "STOP_CAUSES",
     "CATALOGUE_TABLES",
 )
+
+
+def client_verbs(parser: argparse.ArgumentParser, verb: str = "") -> set[str]:
+    """Each verb the client's parser takes, a group's verbs as the two words that ask one."""
+    found: set[str] = set()
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for name, inner in action.choices.items():
+                found |= client_verbs(inner, f"{verb} {name}".strip())
+    return found or {verb}
+
+
+# each live table that is a registry: the module that holds it, and its members
+LIVE = {
+    "API_ROUTES": (
+        "ralphd.dist.controller.api",
+        lambda api: {f"{route.method} {route.path.replace(':any', '')}" for route in api.ROUTES},
+    ),
+    "ACTIONS": ("ralphd.dist.controller.policy", lambda policy: set(policy.ACTIONS)),
+    "CONTROLLER_KEYS": (
+        "ralphd.dist.controller.config", lambda config: {*config.CONFIG_FIELDS, *config.OPTIONAL},
+    ),
+    "WORKER_KEYS": ("ralphd.dist.worker.start", lambda start: set(start.CONFIG_FIELDS)),
+    "LAUNCHER_KEYS": ("ralphd.dist.launcher.server", lambda server: set(server.CONFIG_FIELDS)),
+    "CLIENT_VERBS": ("ralphd.dist.client.cli", lambda cli: client_verbs(cli.parser())),
+}
+REGISTRIES = (*NAMED, *LIVE)
+# the live tables whose module imports `websockets`
+NEED_WEBSOCKETS = ("API_ROUTES", "WORKER_KEYS")
 
 REQUIRED_HEADINGS = (
     "Frames and versioning",
@@ -64,10 +100,13 @@ def _dist_modules() -> list[types.ModuleType]:
 
 
 def registry_members(modules: list[types.ModuleType]) -> dict[str, set[str]]:
-    """The members of each of the six registries, unioned over ``modules``."""
+    """The members of each registry, unioned over ``modules``; a live table is read from its module."""
     found: dict[str, set[str]] = {name: set() for name in REGISTRIES}
     for module in modules:
-        for name in REGISTRIES:
+        for name, (holder, members_of) in LIVE.items():
+            if module.__name__ == holder:
+                found[name] |= members_of(module)
+        for name in NAMED:
             value = getattr(module, name, None)
             if value is None:
                 continue
@@ -88,7 +127,7 @@ def missing_from(doc_text: str, members: dict[str, set[str]]) -> dict[str, list[
     }
 
 
-# where the page owns each registry: the headings whose sections count, and what in them does ("first":
+# where its page owns each registry: the headings whose sections count, and what in them does ("first":
 # a table row's first cell; "rows": any cell of a table row; "text": the whole section)
 _MATRIX = "The refusal and hold matrix (D.3)"
 _ADMIN = "The admin interface"
@@ -99,7 +138,21 @@ OWNERS: dict[str, tuple[tuple[str, ...], str]] = {
     "HOLD_CAUSES": ((_MATRIX,), "rows"),
     "STOP_CAUSES": ((_MATRIX,), "rows"),
     "CATALOGUE_TABLES": (("Tables",), "text"),
+    "API_ROUTES": (("Routes",), "first"),
+    "ACTIONS": (("Roles",), "rows"),
+    "CONTROLLER_KEYS": (("The controller's configuration",), "first"),
+    "WORKER_KEYS": (("Installations and provisioning",), "text"),
+    "LAUNCHER_KEYS": (("The launcher",), "text"),
+    "CLIENT_VERBS": (("The client",), "first"),
 }
+# the registries that docs/controller-api.md owns; docs/distributed.md owns the others
+OF_THE_API_PAGE = ("API_ROUTES", "ACTIONS", "CLIENT_VERBS")
+# owned by the section's own lines alone: its subsections have tables and prose that name members too
+WITHOUT_SUBSECTIONS = tuple(LIVE)
+
+
+def page_of(registry: str) -> Path:
+    return API_DOC if registry in OF_THE_API_PAGE else DOC
 
 
 def owned_lines(doc_text: str, registry: str) -> list[int]:
@@ -112,17 +165,25 @@ def owned_lines(doc_text: str, registry: str) -> list[int]:
             depth = len(heading[1])
             if heading[2] in headings:
                 level = depth
-            elif depth <= level:
+            elif depth <= level or registry in WITHOUT_SUBSECTIONS:
                 level = 0
         elif level and (part == "text" or line.startswith("|")):
             found.append(index)
     return found
 
 
+def _member(registry: str, span: str) -> str:
+    """The member a backticked span names: a client verb's is the words before what the verb takes."""
+    if registry == "CLIENT_VERBS":
+        words = re.match(r"[a-z]+(?: [a-z]+)*(?= |$)", span)
+        return words[0] if words else span
+    return span
+
+
 def _names(doc_text: str, registry: str, line: str) -> set[str]:
     if OWNERS[registry][1] == "first":
-        line = line.split("|")[1]
-    return set(re.findall(r"`([^`]+)`", line))
+        line = re.split(r"(?<!\\)\|", line)[1]
+    return {_member(registry, span) for span in re.findall(r"`([^`]+)`", line)}
 
 
 def unowned(doc_text: str, members: dict[str, set[str]]) -> dict[str, list[str]]:
@@ -143,22 +204,73 @@ def without(doc_text: str, registry: str, member: str) -> str:
     lines = doc_text.split("\n")
     for index in owned_lines(doc_text, registry):
         if member in _names(doc_text, registry, lines[index]):
-            lines[index] = lines[index].replace(f"`{member}`", member)
+            lines[index] = re.sub(
+                r"`([^`]+)`",
+                lambda span: span[1] if _member(registry, span[1]) == member else span[0],
+                lines[index],
+            )
     return "\n".join(lines)
 
 
+def _needs(registry: str) -> None:
+    if registry in NEED_WEBSOCKETS:
+        needs.require_websockets()
+
+
 def test_the_doc_names_every_member_where_it_owns_it():
-    assert unowned(DOC.read_text(encoding="utf-8"), registry_members(_dist_modules())) == {}
+    missing = {}
+    for registry, found in registry_members(_dist_modules()).items():
+        missing |= unowned(page_of(registry).read_text(encoding="utf-8"), {registry: found})
+    assert missing == {}
 
 
 @pytest.mark.parametrize("registry", REGISTRIES)
 def test_a_planted_removal_of_each_member_is_reported_missing(registry):
-    doc = DOC.read_text(encoding="utf-8")
+    _needs(registry)
+    doc = page_of(registry).read_text(encoding="utf-8")
     members = registry_members(_dist_modules())
     assert members[registry]
     for member in sorted(members[registry]):
         planted = without(doc, registry, member)
         assert unowned(planted, {registry: members[registry]}) == {registry: [member]}, member
+
+
+def _plant(monkeypatch: pytest.MonkeyPatch, registry: str) -> str:
+    """Add one member to the live table of ``registry``, as the code would; its name."""
+    module = importlib.import_module(LIVE[registry][0])
+    name = "planted_member"
+    if registry == "API_ROUTES":
+        route = module.Route("GET", "/api/v1/planted", "catalogue", module._catalogue)
+        monkeypatch.setattr(module, "ROUTES", (*module.ROUTES, route))
+        return "GET /api/v1/planted"
+    if registry == "ACTIONS":
+        monkeypatch.setattr(module, "ACTIONS", {**module.ACTIONS, name: "viewer"})
+    elif registry == "CONTROLLER_KEYS":
+        monkeypatch.setattr(module, "OPTIONAL", {**module.OPTIONAL, name: module.OPTIONAL["auth"]})
+    elif registry in ("WORKER_KEYS", "LAUNCHER_KEYS"):
+        fields = module.CONFIG_FIELDS
+        monkeypatch.setattr(module, "CONFIG_FIELDS", {**fields, name: fields["run_root"]})
+    else:
+        made = module.parser
+
+        def parser() -> argparse.ArgumentParser:
+            top = made()
+            verbs = next(one for one in top._actions if isinstance(one, argparse._SubParsersAction))
+            verbs.add_parser("planted")
+            return top
+
+        monkeypatch.setattr(module, "parser", parser)
+        return "planted"
+    return name
+
+
+@pytest.mark.parametrize("registry", tuple(LIVE))
+def test_a_member_planted_in_a_live_table_is_reported_missing(registry, monkeypatch):
+    _needs(registry)
+    planted = _plant(monkeypatch, registry)
+    members = registry_members(_dist_modules())
+    doc = page_of(registry).read_text(encoding="utf-8")
+    assert unowned(doc, {registry: members[registry]}) == {registry: [planted]}
 
 
 def _registry_module(name: str, **registries: tuple[str, ...]) -> types.ModuleType:
@@ -177,10 +289,11 @@ def test_the_doc_exists_with_its_headings():
 def test_the_doc_names_every_registry_member_the_tree_defines():
     members = registry_members(_dist_modules())
     assert set(members) == set(REGISTRIES)
-    assert missing_from(DOC.read_text(encoding="utf-8"), members) == {}
+    named = {registry: members[registry] for registry in NAMED}
+    assert missing_from(DOC.read_text(encoding="utf-8"), named) == {}
 
 
-@pytest.mark.parametrize("registry", REGISTRIES)
+@pytest.mark.parametrize("registry", NAMED)
 def test_a_planted_member_of_each_registry_is_reported_missing(registry):
     planted = f"planted_{registry.lower()}_member"
     module = _registry_module("planted", **{registry: ("hello", planted)})
@@ -208,7 +321,8 @@ def test_a_registry_with_a_non_string_member_is_refused():
 
 
 # F.3: every known limit, by the words its one sentence must hold. The first seven are F.3's own; the
-# rest are P.15's list: the unsupported conditions, the assumptions and the limits of the model's evidence.
+# rest are P.15's list: the unsupported conditions, the assumptions and the limits of the model's evidence,
+# and last those of the authenticated controller.
 KNOWN_LIMITS: dict[str, tuple[str, ...]] = {
     "catalogue loss": ("loss, emptying, restore or rollback", "refused or stops", "for good"),
     "retiring the installation": (
@@ -261,6 +375,11 @@ KNOWN_LIMITS: dict[str, tuple[str, ...]] = {
         "codec", "rules this package adds", "drain bound against real timing",
     ),
     "tests not exhaustive": ("tests go further than the model", "not exhaustive"),
+    "audit log": ("audit log only grows",),
+    "restored backup": ("Restoring a backup is not supported", "revoked tokens and keys"),
+    "auth none": ("`auth` `none`", "is `local`, with the role admin", "loopback"),
+    "node_auth none": ("`node_auth` `none`", "believes the node name and installation identity", "loopback"),
+    "tls proxy": ("TLS proxy", "clear", "asserts no identity", "forwarder that nobody declared"),
 }
 
 

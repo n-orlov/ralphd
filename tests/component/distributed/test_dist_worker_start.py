@@ -24,13 +24,13 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
-from ralphd.dist.controller import assignments, commands, links
+from ralphd.dist.controller import assignments, commands, links, opening
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Ledger
 from ralphd.dist.launcher.launcher import Launcher, state_path
 from ralphd.dist.launcher.server import serve
 from ralphd.dist.lock import try_lock_directory
-from ralphd.dist.protocol import codec, engine_records, seam, transport
+from ralphd.dist.protocol import codec, engine_records, seam, transport, upgrade
 from ralphd.dist.protocol.durable import write_record
 from ralphd.dist.store import catalogue as store
 from ralphd.dist.worker import start as worker_start
@@ -45,7 +45,7 @@ from tests.event_wait import wait_bound, wait_for_event_async
 
 pytestmark = pytest.mark.component
 
-BOUND = {"run": "run-1", "epoch": 1, "assignment": "a-1", "kind": "note", "arguments": "{}"}
+BOUND = {"run": "run-1", "epoch": 1, "assignment": "a-1", "kind": "note", "arguments": "{}", "principal": {"id": "local", "name": "local"}}
 ANSWER = {"answer": "ok", "result": None, "source": "engine"}
 
 
@@ -78,10 +78,12 @@ class Node:
         if identity is None:
             identity = worker_start.init_installation(str(self.state), str(self.run_root))
         else:
-            self.state.mkdir()
-            self.run_root.mkdir()
+            self.state.mkdir(mode=0o700)
+            self.run_root.mkdir(mode=0o700)
             write_record(self.state / worker_start.IDENTITY_FILE, {"identity": identity})
             write_record(engine_records.run_root_marker_path(self.run_root), {"identity": identity})
+            upgrade.write_mark(str(self.state / upgrade.STATE_MARK))
+            upgrade.write_mark(str(self.run_root / upgrade.RUN_ROOT_MARK))
         self.identity = identity
         self.records = WorkerRecords(self.state)
         self.clock = FakeClock()
@@ -199,7 +201,7 @@ class Admitting:
             conn.close()
         self.conn = store.open_connection(database)
         self.ledger = Ledger(self.conn, die=pytest.fail)
-        self.controller = Controller(clock=FakeClock())
+        self.controller = Controller(clock=FakeClock(), node_auth="none")
         self.hellos: list[dict] = []
         self.admissions: list = []
         self.at_receipt = lambda: None
@@ -214,6 +216,15 @@ class Admitting:
             return admission, link
 
         monkeypatch.setattr(links, "accept_hello", accept)
+        self.connects: list[tuple] = []  # the name, identity and refusal of each `connect` that arrived
+        judge = opening._judge
+
+        def judged(view, stage1, node_auth):
+            found = judge(view, stage1, node_auth)
+            self.connects.append((stage1["name"], stage1["identity"], found.reason))
+            return found
+
+        monkeypatch.setattr(opening, "_judge", judged)
 
     @contextlib.asynccontextmanager
     async def listening(self, port: int = 0):

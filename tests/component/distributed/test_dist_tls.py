@@ -3,8 +3,8 @@
 A loopback TLS listener in front of the real controller end, with certificates made by `openssl`
 when the module runs, and the worker's real start against it. A worker whose CA file signed the
 listener's certificate is admitted, and so is one with no CA file when the system store holds that
-CA. A CA the worker does not trust and a certificate for another host each fail the handshake, so no
-hello is sent. No configuration turns verification off.
+CA. A CA the worker does not trust, a certificate for another host and one that has expired each fail
+the handshake, so no hello is sent. No configuration turns verification off.
 """
 
 from __future__ import annotations
@@ -46,26 +46,29 @@ def authority(directory: Path, name: str) -> None:
     )
 
 
-def certificate(directory: Path, name: str, signer: str, names: str) -> None:
-    """A server certificate for `names` (a subjectAltName), signed by `signer`."""
+def certificate(directory: Path, name: str, signer: str, names: str, *, days: int = 2) -> None:
+    """A server certificate for `names` (a subjectAltName), signed by `signer`, that expires `days`
+    from now: -1 makes one that has expired."""
     openssl(directory, "req", *EC_KEY, "-keyout", f"{name}.key", "-out", f"{name}.csr", "-subj", f"/CN={name}")
     (directory / f"{name}.ext").write_text(
         f"subjectAltName={names}\nauthorityKeyIdentifier=keyid\nextendedKeyUsage=serverAuth\n"
     )
     openssl(
         directory, "x509", "-req", "-in", f"{name}.csr", "-CA", f"{signer}.pem", "-CAkey", f"{signer}.key",
-        "-CAcreateserial", "-out", f"{name}.pem", "-days", "2", "-extfile", f"{name}.ext",
+        "-CAcreateserial", "-out", f"{name}.pem", "-days", str(days), "-extfile", f"{name}.ext",
     )
 
 
 @pytest.fixture(scope="module")
 def certificates(tmp_path_factory) -> Path:
-    """`ca` signed `loopback` (this host) and `elsewhere` (another host); `other-ca` signed neither."""
+    """`ca` signed `loopback` (this host), `elsewhere` (another host) and `expired` (this host, and its
+    time is over); `other-ca` signed none."""
     directory = tmp_path_factory.mktemp("certificates")
     authority(directory, "ca")
     authority(directory, "other-ca")
     certificate(directory, "loopback", "ca", "DNS:localhost,IP:127.0.0.1")
     certificate(directory, "elsewhere", "ca", "DNS:controller.example")
+    certificate(directory, "expired", "ca", "DNS:localhost,IP:127.0.0.1", days=-1)
     return directory
 
 
@@ -127,8 +130,13 @@ async def test_a_worker_with_no_ca_file_is_admitted_by_the_system_store(
         ("other-ca", "ca", "loopback", "127.0.0.1", "unable to get local issuer certificate"),
         ("ca", None, "elsewhere", "127.0.0.1", "IP address mismatch"),
         ("ca", None, "elsewhere", "localhost", "Hostname mismatch"),
+        ("ca", None, "expired", "127.0.0.1", "certificate has expired"),
+        (None, "ca", "expired", "localhost", "certificate has expired"),
     ],
-    ids=["ca-file-untrusted", "system-store-untrusted", "ca-file-replaces-the-store", "address", "hostname"],
+    ids=[
+        "ca-file-untrusted", "system-store-untrusted", "ca-file-replaces-the-store", "address", "hostname",
+        "expired-ca-file", "expired-system-store",
+    ],
 )
 async def test_an_untrusted_ca_and_a_hostname_mismatch_each_fail(
     node, controller, certificates, monkeypatch, capsys, ca_file, trusted, presented, host, said

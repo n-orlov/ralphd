@@ -10,8 +10,21 @@ id to one `Witness` per deterministic scenario:
   equality functions compare.
 
 A `category` is what a kill of the guard shows: an invariant ``J1`` to ``J8``, ``drain`` for the
-drain contract, or ``refusal``, whose `codes` are the refusals the guard gives (``codec`` is the
-classification of a frame the codec refuses).
+drain contract, ``audit`` for a write without its audit row or under one that names another
+action, ``mint`` for a start that makes a credential it must not, ``key`` for a worker that takes a
+key no controller has accepted, ``leak`` for a credential sent to a controller it was not meant for,
+``service`` for a rule of the run service that does not hold (a frame of
+it reaches the ledger or waits behind the worker's handler, a call's deadline, disposal or single ending
+does not apply, or a link's credit account does not balance,
+bound its sender or keep a frame for every call, the writer's order on the shared connection does
+not hold, or a history operation serves a file that is not one of its own, or a stream's message has an id that does
+not resume after it), or ``refusal``, whose `codes` are the refusals the guard gives (``codec`` is the
+classification of a frame the codec refuses, ``stale`` that of a frame of a link that is no longer
+the node's).
+
+The guards of the authenticated controller (ids of the v1.0-b1 contract) are an inventory of their
+own, `WAVE_GUARDS`, beside `P_GUARDS`: each has witnesses of the same form and the same categories, and
+`GUARDS` holds both.
 
 This module is data. Nothing in the package reads it, and it names tests without importing them.
 """
@@ -22,7 +35,17 @@ from typing import NamedTuple
 
 REFUSAL = "refusal"
 DRAIN = "drain"
-CATEGORIES: tuple[str, ...] = ("J1", "J2", "J3", "J4", "J5", "J6", "J7", "J8", DRAIN, REFUSAL)
+AUDIT = "audit"  # a write took effect without its audit row, or under another action's (PRD B.1, B.7)
+MINT = "mint"  # a start made a credential that it must not (PRD B.6)
+KEY = "key"  # a worker took as current a key that the controller had not accepted (PRD C.1)
+LEAK = "leak"  # a credential went to a controller it was not meant for (PRD G.1)
+# a rule of the run service did not hold: a frame of it took a1's path (E.1), a link's credit account did
+# not balance, a call's deadline, disposal or one ending did not apply (E.2), or the shared connection's
+# writer let one kind of frame take another's place (E.3), or an operation served another file (E.4)
+SERVICE = "service"
+CATEGORIES: tuple[str, ...] = (
+    "J1", "J2", "J3", "J4", "J5", "J6", "J7", "J8", DRAIN, REFUSAL, AUDIT, MINT, KEY, LEAK, SERVICE
+)
 
 
 class Witness(NamedTuple):
@@ -44,7 +67,7 @@ def _refusal(guard: str, variant: str, *codes: str) -> Witness:
 _NULL_EVIDENCE = _row("completion", "tuple_validated", "null_evidence_wrong_outcome", "J5")
 _LOST_ACCEPTANCE = _row("completion", "causes_before_apply", "lost_acceptance_then_null_evidence", "J7")
 
-GUARDS: dict[str, tuple[Witness, ...]] = {
+P_GUARDS: dict[str, tuple[Witness, ...]] = {
     # ---- F.2's table ---------------------------------------------------------------------------
     "abort_bars_launch": (_row("abort", "abort_bars_launch", "controller_restart", "J8"),),
     "abort_reissued_at_start": (_row("abort", "abort_reissued_at_start", "parked_abort", DRAIN),),
@@ -217,3 +240,186 @@ GUARDS: dict[str, tuple[Witness, ...]] = {
     ),
     "worker_locked": (_refusal("worker_locked", "second_worker", "worker_locked"),),
 }
+
+# ---- the authenticated controller's guards, an inventory of their own ------------------------------
+
+WAVE_GUARDS: dict[str, tuple[Witness, ...]] = {
+    "key_current_at_admission": (
+        _row("opening", "key_current_at_admission", "a_key_changed_after_proceed", REFUSAL)._replace(
+            codes=("node_key_not_current",)
+        ),
+    ),
+    "mismatch_reaches_the_stop": (_row("opening", "mismatch_reaches_the_stop", "another_catalogue", "J7"),),
+    "promote_only_proven": (_row("opening", "promote_only_proven", "a_welcome_without_a_key", KEY),),
+    "token_withheld_on_mismatch": tuple(
+        _row("enrolment", "token_withheld_on_mismatch", variant, REFUSAL)._replace(codes=("catalogue_mismatch",))
+        for variant in ("another_than_the_token_s", "another_than_the_bound_one")
+    ),
+    "dead_candidate_replaced": (
+        _row("enrolment", "dead_candidate_replaced", "a_candidate_revoked_since", DRAIN),
+    ),
+    "one_open_token": (
+        _row("enrolment", "one_open_token", "a_second_token", REFUSAL)._replace(codes=("enrolment_token_revoked",)),
+    ),
+    "key_change_closes_tokens": tuple(
+        _row("enrolment", "key_change_closes_tokens", path, REFUSAL)._replace(codes=("enrolment_token_revoked",))
+        for path in ("a_first_key_by_register", "a_revocation")
+    ),
+    "enrol_atomic": (
+        _row("enrolment", "enrol_atomic", "two_enrols_with_one_token", REFUSAL)._replace(
+            codes=("enrolment_token_used",)
+        ),
+    ),
+    "dead_key_stays_dead": (
+        _row("enrolment", "dead_key_stays_dead", "a_replaced_key_offered_again", REFUSAL)._replace(
+            codes=("key_not_acceptable",)
+        ),
+    ),
+    "key_change_ends_link": tuple(
+        _row("enrolment", "key_change_ends_link", change, REFUSAL)._replace(codes=("stale",))
+        for change in ("a_replacement_by_enrol", "a_revocation")
+    ),
+    "offloopback_needs_node_key": (
+        _row(
+            "listener", "offloopback_needs_node_key", "wildcard_and_proxy", REFUSAL
+        )._replace(codes=("worker_listener_needs_keys",)),
+    ),
+    "service_changes_nothing": (
+        _row("service", "service_changes_nothing", "under_a_hold_and_the_stop", SERVICE),
+    ),
+    "service_passes_the_backlog": (
+        _row("service", "service_passes_the_backlog", "two_grants_and_a_cancel", SERVICE),
+    ),
+    "credit_conserved": (
+        _row("credit", "credit_conserved", "a_frame_its_client_has_not_taken", SERVICE),
+    ),
+    "credit_bounds_sender": (
+        _row("credit", "credit_bounds_sender", "a_frame_past_its_credit", SERVICE),
+    ),
+    "credit_reserved_per_call": (
+        _row("credit", "credit_reserved_per_call", "every_other_call_full", SERVICE),
+    ),
+    "credit_freed_when_consumed": (
+        _row("credit", "credit_freed_when_consumed", "an_end_ahead_of_a_slow_client", SERVICE),
+    ),
+    "unsent_open_is_bounded": (
+        _row("calls", "unsent_open_is_bounded", "a_writer_that_never_takes_the_open", SERVICE),
+    ),
+    "cancel_is_bounded": (
+        _row("calls", "cancel_is_bounded", "a_cancel_never_answered", SERVICE),
+    ),
+    "call_limit_covers_heartbeat": (
+        _row("calls", "call_limit_covers_heartbeat", "a_limit_under_the_deadline", SERVICE),
+    ),
+    "abandoned_call_is_disposed": (
+        _row("calls", "abandoned_call_is_disposed", "a_client_that_leaves_a_stream", SERVICE),
+    ),
+    "call_ends_once": (
+        _row("calls", "call_ends_once", "a_cancel_behind_a_queued_end", SERVICE),
+    ),
+    "control_before_bulk": (
+        _row("writer", "control_before_bulk", "a1_frames_beside_a_waiting_call", SERVICE),
+    ),
+    "bulk_not_starved": (
+        _row("writer", "bulk_not_starved", "a_call_behind_a_long_row", SERVICE),
+    ),
+    "endings_do_not_queue": (
+        _row("writer", "endings_do_not_queue", "a_cancel_behind_a_waiting_queue", SERVICE),
+    ),
+    "hung_read_keeps_its_thread": (
+        _row("reading", "hung_read_keeps_its_thread", "four_hung_reads_cancelled", SERVICE),
+    ),
+    "disk_read_is_bounded": (
+        _row("reading", "disk_read_is_bounded", "a_hung_read", SERVICE),
+    ),
+    "path_confined": (
+        _row("history", "path_confined", "links_and_names_out_of_an_operation_s_files", SERVICE),
+    ),
+    "last_byte_waits_for_end": (
+        _row("history", "last_byte_waits_for_end", "an_error_after_the_last_data_frame", SERVICE),
+    ),
+    "history_unavailable_is_said": (
+        _row("history", "history_unavailable_is_said", "a_read_of_a_run_whose_node_is_away", SERVICE),
+    ),
+    "log_end_is_proven": (
+        _row("history", "log_end_is_proven", "files_that_look_whole_under_a_live_record", SERVICE),
+    ),
+    "late_error_is_for_its_epoch": (
+        _row("history", "late_error_is_for_its_epoch", "not_recorded_behind_a_resume", SERVICE),
+    ),
+    "stream_resumes_exactly": (
+        _row("history", "stream_resumes_exactly", "a_restart_from_the_first_piece_of_a_record", SERVICE),
+    ),
+    "stall_is_blocked_output": (
+        _row("history", "stall_is_blocked_output", "an_idle_and_an_offline_stream", SERVICE),
+    ),
+    "no_plaintext_off_loopback": (
+        _row(
+            "dial", "no_plaintext_off_loopback", "every_way_off_loopback", REFUSAL
+        )._replace(codes=("plaintext_off_loopback",)),
+        _row("client", "no_plaintext_off_loopback", "a_client_s_request", REFUSAL)._replace(
+            codes=("plaintext_off_loopback",)
+        ),
+    ),
+    "token_stays_with_context": (
+        _row("client", "token_stays_with_context", "another_url_than_the_context_s", LEAK),
+    ),
+    "opening_always_fits": (
+        _row("opening", "opening_always_fits", "one_byte_past_the_bound", REFUSAL)._replace(codes=("opening_too_long",)),
+    ),
+    "private_directories": tuple(
+        _row("closed", "private_directories", variant, REFUSAL)._replace(codes=("directory_not_private",))
+        for variant in (
+            "controller_catalogue", "controller_admin_socket", "worker_state", "worker_run_root",
+            "worker_launcher_socket", "launcher_socket", "launcher_run_root",
+        )
+    ),
+    "oversize_notice_is_fixed_size": (
+        _row("limit", "oversize_notice_is_fixed_size", "a_header_over_the_limit", REFUSAL)._replace(
+            codes=("manifest_too_large",)
+        ),
+    ),
+    "oversize_evidence_kept": (_row("limit", "oversize_evidence_kept", "a_position_left_out", "J7"),),
+    "node_names_are_bounded": (
+        _row("closed", "node_names_are_bounded", "a_byte_too_long", REFUSAL)._replace(codes=("bad_request",)),
+    ),
+    "audit_with_write": (_row("writes", "audit_with_write", "a_row_that_cannot_be_written", AUDIT),),
+    "request_bound_once": (
+        _row("writes", "request_bound_once", "another_run", REFUSAL)._replace(codes=("command_id_reused",)),
+    ),
+    "retry_same_principal": (
+        _row("writes", "retry_same_principal", "another_principal", REFUSAL)._replace(codes=("command_id_reused",)),
+    ),
+    "no_wider_delegation": (
+        _row("writes", "no_wider_delegation", "a_narrowed_creator", REFUSAL)._replace(codes=("not_allowed",)),
+    ),
+    "upgrade_needs_drain": (
+        _row("writes", "upgrade_needs_drain", "queued_run", REFUSAL)._replace(codes=("upgrade_needs_drain",)),
+    ),
+    "authorized_is_performed": (_row("writes", "authorized_is_performed", "a_verb_of_another_action", AUDIT),),
+    "unlisted_route_refused": (
+        _row("writes", "unlisted_route_refused", "a_verb_without_an_action", REFUSAL)._replace(
+            codes=("unlisted_route",)
+        ),
+    ),
+    "no_token_per_restart": (_row("writes", "no_token_per_restart", "a_restart_after_the_mark", MINT),),
+    "judged_in_one_step": (_row("writes", "judged_in_one_step", "a_stop_before_the_write", "J7"),),
+    "one_credential": (
+        _row("writes", "one_credential", "an_invalid_token", REFUSAL)._replace(codes=("invalid",)),
+    ),
+    "socket_needs_principal": (
+        _row("writes", "socket_needs_principal", "a_line_without_a_token", REFUSAL)._replace(
+            codes=("credential_required",)
+        ),
+    ),
+    "authority_at_commit": (
+        _row("writes", "authority_at_commit", "a_revocation_before_the_write", REFUSAL)._replace(codes=("revoked",)),
+    ),
+    "refused_dials_are_bounded": (
+        _row("writes", "refused_dials_are_bounded", "a_name_again_and_one_name_too_many", REFUSAL)._replace(
+            codes=("node_unknown",)
+        ),
+    ),
+}
+
+GUARDS: dict[str, tuple[Witness, ...]] = {**P_GUARDS, **WAVE_GUARDS}

@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from ralphd.testing.distfake import needs
+from ralphd.testing.distfake import needs, opening
 
 needs.require_websockets()
 
@@ -340,7 +340,8 @@ async def test_a_withheld_welcome_is_a_handshake_timeout_at_both_ends(node, cont
     await node.take_assignments()
     err: list[str] = []
     async with clustered(node, controller, monkeypatch, capsys) as cluster:
-        cluster.proxy.set_mode("stall", sender=frames.CONTROLLER)
+        # the opening passes, and the welcome is held
+        cluster.proxy.set_mode("delay", sender=frames.CONTROLLER, match=of_type("welcome"))
         async with node.running(cluster.url):
             await controller.welcomed()  # the welcome is sent, and held on the way
             cluster.proxy.set_mode("stall")
@@ -515,6 +516,7 @@ class Dialling:
         self.clock = Watched()
         self.store = self
         self.attempts = 0
+        self.node, self.identity = "node-a", "inst-a"  # what the opening says
 
     async def dial(self, connect):
         self.attempts += 1
@@ -627,6 +629,7 @@ async def test_one_timeout_covers_the_upgrade_the_hello_and_the_welcome(capsys) 
     async def mute(connection) -> None:
         heard.append(connection)
         with contextlib.suppress(*transport.LINK_ERRORS):
+            await opening.answer(connection)
             await connection.recv()
             await connection.wait_closed()
 

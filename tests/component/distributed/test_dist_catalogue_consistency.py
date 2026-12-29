@@ -39,6 +39,9 @@ def _tuple(assignment: str, epoch: int, outcome: str, evidence: str | None, fina
 DEEP_TUPLE = _tuple("a-1-2", 2, "succeeded", "DEEP", 1).replace('"DEEP"', "[" * 20_000 + "]" * 20_000)
 
 
+V1 = store.MIGRATIONS[:1]  # a fixture of version 1 is made by migration 1 alone
+
+
 def _relaxed_migrations() -> tuple[store.Migration, ...]:
     """Version 1 without the keys a fixture needs to break (duplicates the schema itself would refuse)."""
     statements = []
@@ -94,7 +97,7 @@ BASE_ROWS: tuple[tuple[str, tuple], ...] = (
 def _catalogue(directory: Path, *, relaxed: bool = False) -> Path:
     path = directory / "catalogue.db"
     path.touch()
-    store.create_catalogue(path, CATALOGUE_ID, _relaxed_migrations() if relaxed else store.MIGRATIONS).close()
+    store.create_catalogue(path, CATALOGUE_ID, _relaxed_migrations() if relaxed else V1).close()
     conn = sqlite3.connect(path, isolation_level=None)
     conn.execute("BEGIN")
     for sql, params in BASE_ROWS:
@@ -127,7 +130,7 @@ def test_the_consistent_catalogue_passes(tmp_path):
 def test_an_empty_catalogue_passes(tmp_path):
     path = tmp_path / "catalogue.db"
     path.touch()
-    store.create_catalogue(path, CATALOGUE_ID).close()
+    store.create_catalogue(path, CATALOGUE_ID, V1).close()
     assert cons.inspect(path) == (cons.classify_with_consistency(path), [])
     assert cons.classify_with_consistency(path).ok
 

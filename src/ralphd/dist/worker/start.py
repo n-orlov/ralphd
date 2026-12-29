@@ -1,16 +1,34 @@
 """How a worker is provisioned and how it starts (PRD Decision 2, P.4, P.14, D.3 row 39).
 
-``python -m ralphd.dist.worker [--init] <config>``.
+``python -m ralphd.dist.worker [--init] <config>``, ``python -m ralphd.dist.worker identity <config>``
+and ``python -m ralphd.dist.worker join [--rotate] <config> [--token-file <file>]``.
 
 The configuration is one JSON object: ``node`` (the node name), ``controller_url`` (``ws://`` or
 ``wss://``), ``state_dir``, ``run_root`` and ``launcher_socket`` (absolute paths), ``heartbeat_interval``,
 ``heartbeat_deadline``, ``backoff_base``, ``backoff_ceiling`` and ``retransmit_interval`` (whole
-seconds) and, optionally, ``ca_file``. A ``wss://`` controller is verified, certificate and hostname,
+seconds) and, optionally, ``ca_file`` and ``read_threads`` (the threads that read files for the run
+service, ``ralphd.dist.worker.reading``; 4 when left out). A ``wss://`` controller is verified, certificate and hostname,
 against ``ca_file`` alone when it is set and else against the system store; no key turns that off.
+
+The state directory, the run root and the directory of the launcher's socket are this user's alone:
+both forms refuse one that is open to group or others, or another user's, before they open anything
+(``ralphd.dist.protocol.private``). ``--init`` creates what it creates closed. ``node`` is bounded
+(``ralphd.dist.protocol.names``), and so is the identity.
 
 An installation is one random identity held twice: in the state directory and in the run-root marker.
 ``--init`` creates both, and is the only path that ever does. An ordinary start only reads them, and
 refuses before it has created or sent anything.
+
+The state directory and the run root each hold a format mark (``ralphd.dist.protocol.upgrade``). A
+start over a state directory without one, which is a1's, refuses ``upgrade_needs_drain`` while a
+record is neither ``finished`` nor ``never_started``, and else marks it, before anything is
+reconciled.
+
+``identity`` passes an ordinary start's checks, holding the same lock, and prints what ``register``
+takes: the node name, the identity and a public key (``ralphd.dist.worker.keys.registrable``).
+``join`` passes the same checks, holding the same lock, and enrols the installation's key with an
+enrolment token (``ralphd.dist.worker.join``), which it reads from the named file or from standard
+input and never takes as an argument.
 
 The state directory holds the identity (``installation.json``), the binding to a catalogue
 (``binding.json``: ``catalogue``, ``null`` until the first welcome, and the highest ``generation``
@@ -31,6 +49,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import os
 import sys
 import uuid
@@ -40,7 +59,16 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from ralphd.dist.lock import try_lock_directory
-from ralphd.dist.protocol import codec, engine_records, seam, transport
+from ralphd.dist.protocol import (
+    codec,
+    engine_records,
+    names,
+    private,
+    seam,
+    token_shape,
+    transport,
+    upgrade,
+)
 from ralphd.dist.protocol.clock import SystemClock
 from ralphd.dist.protocol.durable import (
     REAL,
@@ -49,6 +77,14 @@ from ralphd.dist.protocol.durable import (
     is_temporary,
     read_record,
 )
+from ralphd.dist.store import schema2
+from ralphd.dist.worker import (
+    following,
+    history,
+    keys,  # loaded at the start: without the `dist` extra it exits first
+    reading,
+)
+from ralphd.dist.worker import join as joining
 from ralphd.dist.worker.commands import Commands
 from ralphd.dist.worker.ingest import Ingestor, read_event
 from ralphd.dist.worker.launch import Launches
@@ -69,13 +105,21 @@ from ralphd.dist.worker.worker import Worker
 
 EXIT_REFUSED = 1
 EXIT_BAD_CONFIG = 2
+USAGE = (
+    "usage: python -m ralphd.dist.worker [--init | identity] <config>\n"
+    "       python -m ralphd.dist.worker join [--rotate] <config> [--token-file <file>]"
+)
+ENROLMENT_PREFIX = schema2.TOKEN_PREFIXES[1]
+_TOKEN_READ = 4096  # far past a token and its line end
 
 ALREADY_INITIALISED = "already_initialised"
 MISSING = "installation_missing"
 MISMATCH = "installation_mismatch"
 INCONSISTENT = "installation_inconsistent"
 LOCKED = "worker_locked"
-REFUSAL_REASONS: tuple[str, ...] = (ALREADY_INITIALISED, MISSING, MISMATCH, INCONSISTENT, LOCKED)
+REFUSAL_REASONS: tuple[str, ...] = (
+    ALREADY_INITIALISED, MISSING, MISMATCH, INCONSISTENT, LOCKED, upgrade.UNDRAINED, private.NOT_PRIVATE,
+)
 
 IDENTITY_FILE = "installation.json"
 IDENTITY_FIELDS = engine_records.RUN_ROOT_MARKER_FIELDS  # the marker is the identity, written twice
@@ -93,11 +137,16 @@ CONFIG_FIELDS: dict[str, codec.Field] = {
     "backoff_base": codec.POS,
     "backoff_ceiling": codec.POS,
     "retransmit_interval": codec.POS,
+    "read_threads": codec.POS,
 }
 
 
 class BadConfig(Exception):
     """The configuration cannot be used."""
+
+
+class BadToken(Exception):
+    """What `join` was given is no enrolment token. It never holds any of it."""
 
 
 class StartRefused(Exception):
@@ -127,12 +176,15 @@ def load_config(path: str) -> dict[str, Any]:
             found = codec.decode(handle.read())
         if isinstance(found, dict):
             found.setdefault("ca_file", None)
+            found.setdefault("read_threads", reading.THREADS)
         config = codec.decode_object(found, CONFIG_FIELDS)
         transport.check_url(config["controller_url"])
     except (OSError, ValueError, codec.CodecError, transport.TransportRefusal) as exc:
         raise BadConfig(str(exc)) from None
     if not config["node"]:
         raise BadConfig("node is a non-empty string")
+    if names.too_long(config["node"]):
+        raise BadConfig(f"node is {names.BOUND}")
     for name in _PATHS:
         if not os.path.isabs(config[name]) or "\0" in config[name]:
             raise BadConfig(f"{name} is an absolute path")
@@ -166,7 +218,8 @@ def init_installation(state_dir: str, run_root: str, *, fs: Filesystem = REAL) -
     """``--init``: create the state directory and the run-root marker and return their fresh identity.
 
     Either one already there is ``already_initialised`` and nothing is created. Each is created
-    exclusively. A creation cut short leaves what it wrote: a start refuses it
+    exclusively. Both directories get their format marks; a run root a launcher has already kept
+    records in is left for that launcher to check and mark. A creation cut short leaves what it wrote: a start refuses it
     (``installation_missing``) and so does ``--init``.
     """
     state_dir = os.path.normpath(state_dir)
@@ -174,6 +227,12 @@ def init_installation(state_dir: str, run_root: str, *, fs: Filesystem = REAL) -
     if _exists(state_dir) or _exists(marker):
         raise StartRefused(ALREADY_INITIALISED, "the state directory or the run-root marker exists")
     identity = uuid.uuid4().hex
+    with private.creating_closed():
+        _create_installation(state_dir, marker, identity, fs)
+    return identity
+
+
+def _create_installation(state_dir: str, marker: str, identity: str, fs: Filesystem) -> None:
     record = codec.canonical_dumps({"identity": identity})
     parent, root = os.path.dirname(state_dir), os.path.dirname(marker)
     fs.make_dir(parent)
@@ -201,7 +260,9 @@ def init_installation(state_dir: str, run_root: str, *, fs: Filesystem = REAL) -
             fs.unlink(held)
             os.rmdir(state_dir)
         raise StartRefused(ALREADY_INITIALISED, "the run-root marker exists") from None
-    return identity
+    upgrade.write_mark(os.path.join(state_dir, upgrade.STATE_MARK), fs)
+    if not _exists(os.path.join(root, ".launcher")):
+        upgrade.write_mark(os.path.join(root, upgrade.RUN_ROOT_MARK), fs)
 
 
 def _identity(path: str, fs: Filesystem) -> str:
@@ -211,6 +272,8 @@ def _identity(path: str, fs: Filesystem) -> str:
         raise StartRefused(MISSING, f"no identity can be read: {exc}") from None
     if record is None or not record["identity"]:
         raise StartRefused(MISSING, f"no identity at {path}")
+    if names.too_long(record["identity"]):
+        raise StartRefused(MISSING, f"the identity at {path} is not {names.BOUND}")
     return record["identity"]
 
 
@@ -248,6 +311,14 @@ def check_installation(state_dir: str, run_root: str, *, fs: Filesystem = REAL) 
     return Installation(identity, None, None if binding is None else binding["generation"])
 
 
+def check_directories(config: dict[str, Any]) -> None:
+    """Refuse a state directory, run root or directory of the launcher's socket not this user's alone."""
+    socket_dir = os.path.dirname(config["launcher_socket"])
+    why = private.problem((config["state_dir"], config["run_root"], socket_dir))
+    if why is not None:
+        raise StartRefused(private.NOT_PRIVATE, why)
+
+
 @contextlib.contextmanager
 def sole_worker(state_dir: str) -> Iterator[None]:
     """Hold the state directory for this process: one worker per state directory (``worker_locked``).
@@ -268,16 +339,24 @@ def sole_worker(state_dir: str) -> Iterator[None]:
             lock.release()
 
 
+async def require_format(store: WorkerRecords) -> None:
+    """``upgrade_needs_drain`` when the state directory is a1's and not drained, with nothing changed."""
+    if causes := await store.require_format():
+        raise StartRefused(upgrade.UNDRAINED, upgrade.refusal(causes))
+
+
 async def serve_forever(worker: Worker, config: dict[str, Any], installation: Installation) -> None:
     """Run the checked installation until cancelled (P.14).
 
-    ``installation_inconsistent`` when the command log cannot be listed, and `BadConfig`, before
-    anything is written, when the CA file cannot be loaded.
+    ``installation_inconsistent`` when the command log cannot be listed, ``upgrade_needs_drain`` when
+    the state directory is a1's and not drained, and `BadConfig`, before anything is written, when the
+    CA file cannot be loaded.
     """
     try:
         context = transport.tls_context(config["controller_url"], config["ca_file"])
     except OSError as exc:  # an ssl.SSLError is one
         raise BadConfig(f"ca_file cannot be loaded: {exc}") from None
+    await require_format(worker.store)
     print(f"worker: installation {installation.identity} checked", flush=True)
     try:
         marked = await worker.store.unfinish_begun()
@@ -378,25 +457,118 @@ async def serve_forever(worker: Worker, config: dict[str, Any], installation: In
         )
         return newest
 
+    # a hand-built configuration may leave the key out
+    readers = reading.Readers(
+        reading.Pool(config.get("read_threads", reading.THREADS)), worker.clock,
+        {
+            **history.operations(config["run_root"], worker.store),
+            **following.operations(config["run_root"], worker.store, worker.clock),
+        },
+    )
+
     try:
         await commands.reissue(marked)
         async with asyncio.TaskGroup() as running:
             running.create_task(launches.run())
             running.create_task(ingestor.run())
             running.create_task(
-                stay_linked(scanner, config, session, jitter=worker.jitter, context=context, renewal=renewal)
+                stay_linked(
+                    scanner, config, session, jitter=worker.jitter, context=context, renewal=renewal,
+                    readers=readers,
+                    keys=functools.partial(keys.held, config["state_dir"]),
+                    bound=lambda: worker.store.binding()["catalogue"],
+                    promote=functools.partial(keys.promote, config["state_dir"]),
+                )
             )
     finally:
+        readers.pool.close()
         commands.close()
         await launcher.close()
+
+
+def identify(config: dict[str, Any]) -> dict[str, str]:
+    """``identity``: what ``register`` takes of this installation, a candidate key stored if it has
+    none. The worker's lock is held, and every check of its start is made before anything is written."""
+    state_dir = config["state_dir"]
+    with sole_worker(state_dir):
+        installation = check_installation(state_dir, config["run_root"])
+        asyncio.run(require_format(WorkerRecords(state_dir)))
+        try:
+            key = keys.registrable(state_dir)
+        except UnreadableRecord as exc:
+            raise StartRefused(INCONSISTENT, f"the node key cannot be read: {exc}") from None
+    return {"node": config["node"], "identity": installation.identity, "public_key": key.public_key}
+
+
+def read_token(path: str | None) -> str:
+    """The enrolment token in the file at `path`, or on standard input when there is none."""
+    try:
+        if path is None:
+            data = sys.stdin.buffer.read(_TOKEN_READ)
+        else:
+            with open(path, "rb") as handle:
+                data = handle.read(_TOKEN_READ)
+    except OSError as exc:
+        raise BadToken(f"the token cannot be read: {exc}") from None
+    token = data.strip().decode("ascii", "replace")
+    if token_shape.named(token, ENROLMENT_PREFIX) is None:
+        raise BadToken(f"{'standard input' if path is None else path} holds no enrolment token")
+    return token
+
+
+def join(config: dict[str, Any], token: str, *, rotate: bool) -> str:
+    """``join``: enrol this installation with `token` and say what was done. The worker's lock is held,
+    and every check of its start is made before anything is written or dialled."""
+    catalogue, _ = token_shape.named(token, ENROLMENT_PREFIX)
+    state_dir = config["state_dir"]
+    with sole_worker(state_dir):
+        installation = check_installation(state_dir, config["run_root"])
+        try:
+            context = transport.tls_context(config["controller_url"], config["ca_file"])
+        except OSError as exc:  # an ssl.SSLError is one
+            raise BadConfig(f"ca_file cannot be loaded: {exc}") from None
+        asyncio.run(require_format(WorkerRecords(state_dir)))
+        try:
+            return asyncio.run(
+                joining.enrol(
+                    config, identity=installation.identity, bound=installation.catalogue, token=token,
+                    catalogue=catalogue, rotate=rotate, context=context, clock=SystemClock(),
+                )
+            )
+        except UnreadableRecord as exc:
+            raise StartRefused(INCONSISTENT, f"the node key cannot be read: {exc}") from None
+        except joining.Refused as exc:
+            raise StartRefused(exc.reason, exc.detail) from None
+
+
+def _join_arguments(rest: list[str]) -> tuple[bool, str, str | None] | None:
+    """``[--rotate] <config> [--token-file <file>]`` as (rotate, config, file), else ``None``. A token
+    among them is refused too: an argument is read by any process of the machine."""
+    if any(schema2.token_shaped(word) for word in rest):
+        return None
+    rotate = rest[:1] == ["--rotate"]
+    rest = rest[1:] if rotate else rest
+    if len(rest) == 1:
+        return rotate, rest[0], None
+    if len(rest) == 3 and rest[1] == "--token-file":
+        return rotate, rest[0], rest[2]
+    return None
 
 
 def main(argv: list[str], *, serve: Serve = serve_forever) -> int:
     """Run one form of the command; `serve` is a test's to replace."""
     init = argv[:1] == ["--init"]
-    rest = argv[1:] if init else argv
+    identity = argv[:1] == ["identity"] and len(argv) > 1
+    joins = argv[:1] == ["join"] and len(argv) > 1
+    rest = argv[1:] if init or identity else argv
+    rotate, token_file = False, None
+    if joins:
+        asked = _join_arguments(argv[1:])
+        rest = [] if asked is None else [asked[1]]
+        if asked is not None:
+            rotate, _, token_file = asked
     if len(rest) != 1:
-        print("usage: python -m ralphd.dist.worker [--init] <config>", file=sys.stderr)
+        print(USAGE, file=sys.stderr)
         return EXIT_BAD_CONFIG
     try:
         config = load_config(rest[0])
@@ -404,8 +576,13 @@ def main(argv: list[str], *, serve: Serve = serve_forever) -> int:
         print(f"worker: bad config: {exc}", file=sys.stderr)
         return EXIT_BAD_CONFIG
     try:
+        check_directories(config)  # before anything is opened or created
         if init:
             print(init_installation(config["state_dir"], config["run_root"]), flush=True)
+        elif identity:
+            print(codec.canonical_dumps(identify(config)).decode(), flush=True)
+        elif joins:
+            print(f"worker: node {config['node']} {join(config, read_token(token_file), rotate=rotate)}", flush=True)
         else:
             with sole_worker(config["state_dir"]):
                 installation = check_installation(config["state_dir"], config["run_root"])
@@ -414,10 +591,13 @@ def main(argv: list[str], *, serve: Serve = serve_forever) -> int:
     except BadConfig as exc:
         print(f"worker: bad config: {exc}", file=sys.stderr)
         return EXIT_BAD_CONFIG
+    except BadToken as exc:
+        print(f"worker: {exc}", file=sys.stderr)
+        return EXIT_BAD_CONFIG
     except StartRefused as exc:
         print(f"worker: {exc}", file=sys.stderr)
         return EXIT_REFUSED
-    except OSError as exc:  # --init could not create what it had to
+    except OSError as exc:  # --init, identity or join could not write what it had to
         print(f"worker: {exc}", file=sys.stderr)
         return EXIT_REFUSED
     return 0

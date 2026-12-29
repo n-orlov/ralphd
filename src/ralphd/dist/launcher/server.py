@@ -7,6 +7,9 @@ The configuration is one JSON object: ``socket`` and ``run_root`` (absolute path
 ``engine_command`` (the argument list an engine is started with, before its launch argument) and
 ``launch_timeout`` (whole seconds). The socket is mode ``0600``; each line a client sends is one
 request of `ralphd.dist.protocol.launcher_wire` and gets one line back.
+
+The directory of the socket and the run root are this user's alone: a start refuses one that is open
+to group or others, or another user's, before it opens anything (``ralphd.dist.protocol.private``).
 """
 
 from __future__ import annotations
@@ -18,7 +21,7 @@ import sys
 from typing import Any
 
 from ralphd.dist.launcher.launcher import POLL_SECONDS, Launcher, LauncherRefused
-from ralphd.dist.protocol import codec
+from ralphd.dist.protocol import codec, private
 from ralphd.dist.protocol.clock import SystemClock
 from ralphd.dist.protocol.frames import array_of
 
@@ -50,6 +53,13 @@ def load_config(path: str) -> dict[str, Any]:
     if not command or any("\0" in part for part in command):
         raise BadConfig("engine_command is a list of arguments, the program first")
     return config
+
+
+def check_directories(config: dict[str, Any]) -> None:
+    """Refuse a directory of the socket or a run root that is not this user's alone."""
+    why = private.problem((os.path.dirname(config["socket"]), config["run_root"]))
+    if why is not None:
+        raise LauncherRefused(private.NOT_PRIVATE, why)
 
 
 async def _connection(
@@ -109,6 +119,7 @@ def main(argv: list[str]) -> int:
         clock=SystemClock(),
     )
     try:
+        check_directories(config)
         launcher.open()
     except (LauncherRefused, OSError) as exc:  # OSError: the run root could not be reconciled
         print(f"launcher: {exc}", file=sys.stderr)

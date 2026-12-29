@@ -29,7 +29,7 @@ from ralphd.dist.controller.manifest_transition import OUTCOMES
 from ralphd.dist.protocol import codec, frames, seam, transport
 from ralphd.dist.store import catalogue as store
 from ralphd.dist.store import consistency
-from ralphd.testing.distfake import manifests
+from ralphd.testing.distfake import manifests, opening
 from ralphd.testing.distfake.clock import FakeClock
 from ralphd.testing.distfake.manifests import assignment_entry, command_entry, completion, finished_entry, hello
 from tests.event_wait import wait_bound, wait_for_event_async
@@ -38,7 +38,7 @@ pytestmark = pytest.mark.component
 
 FREE = {"reading": "free", "holder": None}
 OWN = {"reading": "own", "holder": {"assignment": "a-1", "epoch": 1}}
-UNKNOWN_BINDING = {"run": "run-1", "epoch": 1, "assignment": "a-1", "kind": "note", "arguments": "{}"}
+UNKNOWN_BINDING = {"run": "run-1", "epoch": 1, "assignment": "a-1", "kind": "note", "arguments": "{}", "principal": {"id": "local", "name": "local"}}
 
 
 class Connection:
@@ -57,7 +57,7 @@ class World:
         self.path = path
         self.conn = store.open_connection(path)
         self.ledger = Ledger(self.conn, die=pytest.fail)
-        self.controller = Controller(clock=FakeClock())
+        self.controller = Controller(clock=FakeClock(), node_auth="none")
 
     def send(self, message, connection=None):
         admission, link = links.accept_hello(self.controller, self.ledger, message, connection or Connection())
@@ -171,7 +171,7 @@ REFUSALS = {
         for case, entries in COMMAND_REPEATS.items()
     },
     "version": (
-        lambda world: hello(attempt=6).replace('"version":1', '"version":9'),
+        lambda world: hello(attempt=6).replace('"version":2', '"version":9'),
         "refused",
         "unsupported_version",
     ),
@@ -686,14 +686,14 @@ async def closed_with(connection) -> str:
     [
         (hello(identity="inst-z"), "identity_mismatch"),
         (hello(name="node-z"), "node_unknown"),
-        (hello().replace('"version":1', '"version":9'), "unsupported_version"),
+        (hello().replace('"version":2', '"version":9'), "unsupported_version"),
         (hello(digest="0" * 64), ""),
         ("{", ""),
     ],
 )
 async def test_a_connection_that_is_not_admitted_is_closed(world, message, reason):
     async with listening(world) as url, transport.dial(url) as worker:
-        await transport.send_text(worker, message)
+        await opening.say_hello(worker, message)
         assert await closed_with(worker) == reason
     assert world.controller.links == {}
 
@@ -704,9 +704,9 @@ async def test_the_next_admitted_connection_takes_the_link_and_its_end_is_record
         return link if link is not None and link.attempt == attempt else None
 
     async with listening(world) as url, transport.dial(url) as first, transport.dial(url) as second:
-        await transport.send_text(first, hello(attempt=1))
+        await opening.say_hello(first, hello(attempt=1))
         old = await wait_for_event_async(lambda: current(1), what="the first link")
-        await transport.send_text(second, hello(attempt=2))
+        await opening.say_hello(second, hello(attempt=2))
         new = await wait_for_event_async(lambda: current(2), what="the second link")
         assert codec.decode(await asyncio.wait_for(first.recv(), wait_bound()))["type"] == "welcome"
         assert await closed_with(first) == ""
@@ -720,7 +720,7 @@ async def test_an_admitted_hello_is_welcomed_and_its_node_becomes_eligible(world
     message = hello([assignment_entry(1)], attempt=3, watermarks=[mark(2)])
 
     async with listening(world) as url, transport.dial(url) as worker:
-        await transport.send_text(worker, message)
+        await opening.say_hello(worker, message)
         welcome = frames.decode_frame(await asyncio.wait_for(worker.recv(), wait_bound()), sender=frames.CONTROLLER)
         link = await wait_for_event_async(
             lambda: (found := world.controller.links.get("node-a")) is not None and found.eligible and found,

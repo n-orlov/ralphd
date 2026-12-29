@@ -43,6 +43,7 @@ from websockets.exceptions import ConnectionClosedError
 
 from ralphd.dist.lock import LockState, RunLock, read_lock
 from ralphd.dist.protocol import codec, engine_records, transport
+from ralphd.testing.distfake import line as socket_line
 from ralphd.testing.distfake import injections
 from ralphd.testing.distfake import observer as observed
 from ralphd.testing.distfake import schedule as scheduling
@@ -61,7 +62,7 @@ from ralphd.testing.distfake.oracles import (
     j3_commands_once,
     j8_abort_gate,
 )
-from ralphd.testing.distfake.proxy import FrameProxy, LinkRefused, of_type, peer_of
+from ralphd.testing.distfake.proxy import FrameProxy, LinkRefused, of_opening, of_type, peer_of
 
 CONTROLLER = tapped.CONTROLLER
 
@@ -151,6 +152,7 @@ class Driver:
         self.nodes: dict[str, _Node] = {name: _Node(name, self.directory / name) for name in scheduling.NODES}
         self.retired: list[Path] = []  # the run roots of installations replaced
         self.engines: list[_Engine] = []
+        self.announced: dict[str, dict[str, Any]] = {}  # each node's last `connect` the controller got
         self.wires: list[_Wire] = []
         self.foreign: dict[tuple[str, str], RunLock] = {}  # (run, node) -> an unrelated holder's lock
         self.requests: list[dict[str, Any]] = []  # the commands and aborts asked
@@ -582,7 +584,7 @@ class Driver:
         if not self.synced:
             conn.execute("PRAGMA synchronous=OFF")
         clock = self._clock()
-        controller = parts.controller(clock=clock, retransmit_interval=RETRANSMIT)
+        controller = parts.controller(clock=clock, retransmit_interval=RETRANSMIT, node_auth="none")
         self.tap.links(controller)
         # counted, so that J5 knows of a commit that wrote nothing in a delivery the controller died in
         ledger = parts.ledger(observed.counted(conn), die=self._commit_failed)
@@ -633,7 +635,7 @@ class Driver:
 
     async def _ask(self, verb: str, **arguments: Any) -> dict[str, Any] | None:
         """One admin request; its reply, or ``None`` while it waits or when it was lost."""
-        line = codec.canonical_dumps({"verb": verb, **arguments})
+        line = socket_line.line({"verb": verb, **arguments})
         task = asyncio.ensure_future(self.control.admin.handle(line))
         self.asked.append(task)
         await self._quiet()
@@ -1099,7 +1101,7 @@ class Driver:
         module = self.parts.assignments
         dispatch, module.dispatch = module.dispatch, lambda controller, ledger: None
         try:  # a submission awaits nothing, so nothing else runs meanwhile
-            reply = await self.control.admin.handle(codec.canonical_dumps({"verb": "submit", **arguments}))
+            reply = await self.control.admin.handle(socket_line.line({"verb": "submit", **arguments}))
         except ProcessDied:
             return False
         finally:
@@ -1151,7 +1153,7 @@ class Driver:
             return False
         chosen = self.chance.sample(self.requests, 2) if len(self.requests) > 1 else self.requests * 2
         self.retried.append(tuple(one["id"] for one in chosen))
-        lines = [codec.canonical_dumps(one) for one in chosen]
+        lines = [socket_line.line(one) for one in chosen]
         self.asked += [asyncio.ensure_future(self.control.admin.handle(line)) for line in lines]
         return True
 
@@ -1487,7 +1489,12 @@ class _End:
 
     # the proxy's side
     def frame(self, data: Any) -> None:
-        self.wire.queued[self.side].append(data)
+        if of_opening(data) and not self.wire.queued[self.side] and not self.dead:
+            if self.side == "controller" and of_type("connect")(data):
+                self.driver.announced[self.wire.node] = codec.decode(data)
+            self.inbox.put_nowait(data)  # the opening passes: no schedule has a move for it
+        else:
+            self.wire.queued[self.side].append(data)
 
     def eof(self) -> None:
         self.wire.queued[self.side].append(_CLOSED)
@@ -1505,6 +1512,8 @@ class _End:
             raise ConnectionClosedError(None, None)
         if self.side == "worker":
             self.driver.tap.sent(f"worker:{self.wire.node}", data)
+            if of_type("connect")(data):  # where a refused installation's dial ends
+                self.driver.nodes[self.wire.node].said = self.driver.root_of(self.wire.node)
             if of_type("hello")(data):
                 self.wire.attempt = codec.decode(data)["attempt"]
                 self.driver.nodes[self.wire.node].said = self.driver.root_of(self.wire.node)

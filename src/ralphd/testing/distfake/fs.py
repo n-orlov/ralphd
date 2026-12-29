@@ -71,11 +71,16 @@ class RecordingFilesystem(Filesystem):
 
     def close(self, fd: int) -> None:
         super().close(fd)
-        self.ops.append(Op("close", self._open.pop(fd)))
+        if (path := self._open.pop(fd, None)) is not None:  # one open for reading is no write's
+            self.ops.append(Op("close", path))
 
     def rename(self, source: str, target: str) -> None:
         super().rename(source, target)
         self.ops.append(Op("rename", source, target))
+
+    def rename_new(self, source: str, target: str) -> None:
+        super().rename_new(source, target)
+        self.ops.append(Op("rename_new", source, target))
 
     def fsync_dir(self, directory: str) -> None:
         super().fsync_dir(directory)

@@ -9,12 +9,22 @@ restarted: a source already there stops it before it writes a mark or an identit
 The script is one JSON object:
 
 * ``events``: how many events it emits in all;
+* ``event_bytes`` (optional): the bytes of filling in each event's content, none without it;
 * ``hold_at`` (optional): it holds once that many are emitted, until a ``release`` command;
 * ``during_hold`` (optional): how many of the remaining events it emits while holding;
 * ``hold_timeout`` (optional): whole seconds on its clock after which the hold releases itself;
 * ``note_barrier`` (optional): ``true`` holds back the reply to each applied ``note`` at a response
   barrier.
 * ``outcome`` (optional): what its exit record says, ``succeeded`` by default.
+
+These shape the history of an engine that writes one (`ralphd.testing.distfake.history`), all optional:
+
+* ``iterations``: how many it writes, 1 by default;
+* ``log_bytes``: the size of each iteration's log, one line per event without it;
+* ``line_bytes``: with ``log_bytes``, the length of its lines, or a list of lengths taken in turn;
+* ``artifacts``: names under ``artifacts/`` and their sizes;
+* ``documents``: state documents and their sizes;
+* ``seed``: what the bytes of those are drawn from, 0 by default.
 
 Commands come from its epoch's inbox in the run dir (`engine_records.send_command`), whether it runs in
 process or as a child. It takes them until its exit record, waiting ones before its next event and
@@ -26,6 +36,14 @@ taken in no promised order.
 An applied command is one line of the oracle file, durable before anything else the command does. A
 ``note``'s line holds its id and the count it made, and the counter is read from those lines: there is
 no other record of it, so a kill at any point leaves a note counted with its id or not applied at all.
+
+It takes inbox entries in version 2's form, which hold the binding's principal
+(`ralphd.dist.protocol.command_records`). It applies ``steer``, ``budget``, ``answer``, ``rule`` and
+``amend`` from such entries, each once; the oracle line of any command from one holds its arguments and
+principal. An a1 entry is taken as before, those kinds unknown.
+
+With ``history=True`` it writes its run's history as well, which a
+launch argument says for every assignment the worker first recorded in this version.
 
 The response barrier stands between a ``note``'s effect and its reply. The command's line is durable
 first, then the reached marker (`barrier_reached`), and until the scenario calls
@@ -53,7 +71,7 @@ import sys
 from typing import Any, NamedTuple
 
 from ralphd.dist.lock import RunLock
-from ralphd.dist.protocol import codec, engine_records, seam
+from ralphd.dist.protocol import codec, command_records, engine_records, seam
 from ralphd.dist.protocol.clock import Clock, SystemClock, Timer
 from ralphd.dist.protocol.durable import (
     REAL,
@@ -63,6 +81,7 @@ from ralphd.dist.protocol.durable import (
     read_record,
     write_record,
 )
+from ralphd.testing.distfake.history import DOCUMENTS, LINE_BYTES, History, Shape
 
 ORACLE_FILE = "oracle.jsonl"
 BARRIER_DIR = "barrier"
@@ -80,7 +99,7 @@ EXIT_REFUSED = 3  # the lock is held, or the source is already there
 
 INBOX_POLL = 0.05  # seconds between looks while `run` waits in a hold or at a barrier
 
-_SCRIPT_NUMBERS = ("events", "hold_at", "during_hold", "hold_timeout")
+_SCRIPT_NUMBERS = ("events", "hold_at", "during_hold", "hold_timeout", "event_bytes")
 
 
 class ScriptError(ValueError):
@@ -94,6 +113,54 @@ class Script(NamedTuple):
     hold_timeout: int | None = None
     note_barrier: bool = False
     outcome: str = "succeeded"
+    iterations: int = 1
+    log_bytes: int | None = None
+    line_bytes: int | list[int] | None = None
+    artifacts: dict[str, int] | None = None
+    documents: dict[str, int] | None = None
+    seed: int = 0
+    event_bytes: int = 0
+
+    def shape(self) -> Shape:
+        lines = self.line_bytes or LINE_BYTES
+        return Shape(
+            self.events, self.iterations, self.log_bytes,
+            (lines,) if isinstance(lines, int) else tuple(lines),
+            self.artifacts, self.documents, self.seed,
+        )
+
+
+def _is_artifact_name(name: str) -> bool:
+    # no part is empty, hidden, ``.`` or ``..``
+    return "\0" not in name and all(part and not part.startswith(".") for part in name.split("/"))
+
+
+def _check_shape(value: dict[str, Any]) -> None:
+    for name in ("iterations", "seed", "log_bytes"):
+        if name in value:
+            (codec.POS if name == "iterations" else codec.UINT).check(value[name])
+    if "line_bytes" in value:
+        lines = value["line_bytes"]
+        if "log_bytes" not in value:
+            raise ScriptError("line_bytes needs log_bytes")
+        if lines == []:
+            raise ScriptError("line_bytes is a length or a list of lengths")
+        for length in lines if isinstance(lines, list) else [lines]:
+            codec.POS.check(length)
+    for name in ("artifacts", "documents"):
+        if name not in value:
+            continue
+        if not isinstance(value[name], dict):
+            raise ScriptError(f"{name} maps names to sizes")
+        for size in value[name].values():
+            codec.UINT.check(size)
+    names = value.get("artifacts", {})
+    if not all(_is_artifact_name(name) for name in names):
+        raise ScriptError("an artifact's name is a relative path with no hidden part")
+    if any(name.startswith(f"{other}/") for name in names for other in names):
+        raise ScriptError("an artifact is not a directory of another")
+    if set(value.get("documents", {})) - set(DOCUMENTS):
+        raise ScriptError(f"a document is one of {', '.join(DOCUMENTS)}")
 
 
 def parse_script(payload: str) -> Script:
@@ -111,6 +178,7 @@ def parse_script(payload: str) -> Script:
                 codec.UINT.check(value[name])
         if not isinstance(value.get("note_barrier", False), bool):
             raise ScriptError("note_barrier is true or false")
+        _check_shape(value)
     except codec.CodecError as exc:
         raise ScriptError(str(exc)) from None
     script = Script(**value)
@@ -225,6 +293,7 @@ class FakeEngine:
         pid: int | None = None,
         start_time: int | None = None,
         argv: list[str] | None = None,
+        history: bool = False,
     ) -> None:
         self.script = parse_script(payload)
         self.run_dir = os.fspath(run_dir)
@@ -233,6 +302,11 @@ class FakeEngine:
         self.marker = marker
         self.clock = clock
         self.fs = fs
+        self.history = (
+            History(self.run_dir, assignment=assignment, epoch=epoch, clock=clock, fs=fs, shape=self.script.shape())
+            if history
+            else None
+        )
         self.pid = os.getpid() if pid is None else pid
         self.start_time = engine_records.proc_start_time(self.pid) if start_time is None else start_time
         self.argv = list(sys.orig_argv) if argv is None else list(argv)
@@ -275,10 +349,14 @@ class FakeEngine:
         try:
             if seam.enabled("source_before_identity"):
                 self._create_source()
+                # before the identity: once the engine reads as live its first event follows at once,
+                # and whoever acts on it live finds no history still being started
+                self._start_history()
                 self._write_identity()
             else:
                 self._write_identity()
                 self._create_source()
+                self._start_history()
         except FileExistsError:  # an engine is never restarted
             self.done = True
             self._record("source_exists")
@@ -326,6 +404,8 @@ class FakeEngine:
         if self._source is not None:
             os.close(self._source)
             self._source = None
+        if self.history is not None:
+            self.history.close()
         if self._lock is not None:
             self._lock.release()
         if self._wake is not None:
@@ -377,6 +457,10 @@ class FakeEngine:
         }
         write_record(engine_records.identity_path(self.run_dir), identity, self.fs)
 
+    def _start_history(self) -> None:
+        if self.history is not None:
+            self.history.start()
+
     def _create_source(self) -> None:
         events = engine_records.events_dir(self.run_dir)
         self.fs.make_dir(events)
@@ -393,6 +477,8 @@ class FakeEngine:
         assert self._source is not None
         seq = self.count + 1
         content = {"assignment": self.assignment, "epoch": self.epoch, "n": seq}
+        if self.script.event_bytes:
+            content["fill"] = "x" * self.script.event_bytes
         line = codec.canonical_dumps(content) + b"\n"
         self.fs.write(self._source, line)
         self.fs.fsync(self._source)
@@ -401,6 +487,9 @@ class FakeEngine:
         self._length += len(line)
         self._chain = engine_records.chain_hash(self._chain, line)
         self._write_mark()
+        # after the mark: an engine killed while it writes its history has lost no event's mark
+        if self.history is not None:
+            self.history.event(seq)
 
     def _take_command(self) -> bool:
         inbox = engine_records.inbox_dir(self.run_dir, self.epoch)
@@ -412,7 +501,7 @@ class FakeEngine:
             if is_temporary(name):
                 continue
             try:
-                command = read_record(os.path.join(inbox, name), engine_records.COMMAND_FIELDS, self.fs)
+                command = self._read_command(os.path.join(inbox, name))
             except UnreadableRecord:
                 command = None
             if command is None:  # not a command: it gets no reply
@@ -426,6 +515,9 @@ class FakeEngine:
             return True
         return False
 
+    def _read_command(self, path: str) -> dict[str, Any] | None:
+        return command_records.read_inbox(path, self.fs)
+
     def _apply(self, command: dict[str, Any]) -> tuple[str, Any]:
         """The answer to a command and its result, once it is applied and recorded with its id."""
         if command["assignment"] != self.assignment:
@@ -433,6 +525,12 @@ class FakeEngine:
         if command["epoch"] != self.epoch and seam.enabled("epoch_check"):
             return "refused", "other_epoch"
         applied = {"command": command["command"], "kind": command["kind"]}
+        if not command["legacy"]:
+            applied |= {"arguments": command["arguments"], "principal": command["principal"]}
+            if command["kind"] in command_records.FURTHER_KINDS:
+                if not self._applied(command["command"]):
+                    self._record("command", **applied)  # this line is the effect
+                return "ok", None
         if command["kind"] == "release":
             self._record("command", **applied)
             self.release()
@@ -442,6 +540,9 @@ class FakeEngine:
             self._record("command", **applied, count=count)  # this line is the counter
             return "ok", count
         return "refused", "unknown_kind"
+
+    def _applied(self, command: str) -> bool:
+        return any(r["record"] == "command" and r["command"] == command for r in read_oracle(self.run_dir))
 
     def _reach_barrier(self, command: str, count: int) -> None:
         engine_records.make_epoch_dir(_barrier_dir(self.run_dir, self.epoch), self.fs)
@@ -486,6 +587,8 @@ class FakeEngine:
         self._cancel_timer()
         self.fs.close(self._source)
         self._source = None
+        if self.history is not None:
+            self.history.finish(self.script.outcome)  # durable before the exit record
         self._write_identity(
             {"assignment": self.assignment, "outcome": self.script.outcome, "mark": self._mark()}
         )

@@ -1,11 +1,13 @@
 """Frame types, link ids and numbers, versioning and the reserved types (PRD P.3, P.11, Decisions 5, 7).
 
-One frame is one text message holding one canonical JSON object. Every frame is decoded through
+One frame is one text message holding one canonical JSON object, but for the run service's data frames,
+which are binary (below). Every text frame is decoded through
 `ralphd.dist.protocol.codec` (strict numbers, duplicate keys, unknown and missing fields) before any
 field is compared, and encoded back to canonical bytes, so a retransmission of the same frame is
 byte for byte identical.
 
-Envelope. Every frame carries `type`. A `hello` carries no link id (its `welcome` assigns one); every
+Envelope. Every frame carries `type`. The frames of the opening (`OPENING_TYPES`, PRD C.2) and a
+`hello` carry no link id (the `welcome` assigns one); every
 other frame carries the controller-chosen `link` id and the connection `attempt`, both at least 1. A
 **numbered** frame, one that changes durable state at its receiver, also carries `number`, the link
 number from 1 in the order of the sender's durable changes. Link acks, event acks, nacks, position
@@ -19,13 +21,22 @@ Arguments. A `command` or `lookup` carries the binding's canonical argument byte
 through `codec.decode_arguments`: a float form, a duplicate key, a non-finite number or bytes that
 are not their own canonical form are codec failures, in the frame as in the store.
 
+The run service (PRD E.1). The frames of `SERVICE_TYPES` open a call, grant it credit, cancel it and
+answer it. They name their call by `call` beside the link id and attempt, and are unnumbered. A **data
+frame** is binary: the call id in `CALL_ID_BYTES` bytes, most significant first, then at most
+`MAX_DATA_BYTES` bytes of a body. It has no link id: it belongs to the connection it arrives on.
+
 Judged fields. A field a schema types as judged (`JUDGED`: a tuple's `evidence`, the launcher's
 outcome, evidence and mark) decodes whatever its value and its depth and is judged by its own rule (P.9,
 `tuple_form_cause`), never as a codec failure; a missing one is a codec failure. A numeric `null`
 appears only in an unbound worker's `hello`, the catalogue id and the generation, together
 (`decode_frame` refuses one without the other).
 
-Versioning. `hello` carries the protocol version. `check_version` refuses an unsupported one with the
+The opening. Its frames are at most `OPENING_MAX_BYTES` bytes, judged on the frame received
+[``opening_always_fits``]; a refusal of the opening is not a frame but the close of the connection with
+its reason, as a refused `hello` is.
+
+Versioning. `connect`, `join` and `hello` carry the protocol version. `check_version` refuses an unsupported one with the
 reason `unsupported_version`; the worker retries at its backoff. The frame types `log` and `service`
 are reserved and refused with the reason `reserved_frame_type`; any other unknown type is
 `unknown_frame_type`.
@@ -34,18 +45,34 @@ are reserved and refused with the reason `reserved_frame_type`; any other unknow
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NamedTuple
 
 from ralphd.dist.protocol import codec, seam
-from ralphd.dist.protocol.codec import ANY, POS, STR, UINT, CodecError, Field, nullable
+from ralphd.dist.protocol.codec import ANY, BOOL, POS, STR, UINT, CodecError, Field, nullable
 
-PROTOCOL_VERSION = 1
-SUPPORTED_VERSIONS: tuple[int, ...] = (1,)
+PROTOCOL_VERSION = 2
+SUPPORTED_VERSIONS: tuple[int, ...] = (PROTOCOL_VERSION,)
+
+# the frames of the opening's stages 1 and 2 (PRD C.2), which come before the `hello`
+OPENING_TYPES: tuple[str, ...] = ("connect", "join", "challenge", "proof", "proceed", "enrol", "enrolled")
+# the most bytes of one of them
+OPENING_MAX_BYTES = 4096
+# the frame types whose version is judged before anything else of them
+_VERSIONED: tuple[str, ...] = ("connect", "join", "hello")
+
+# the frames of the run service: what the controller sends, then what the worker answers with
+SERVICE_TYPES: tuple[str, ...] = ("open", "grant", "cancel", "head", "mark", "end", "error")
+# a data frame's header, and the most bytes of a body behind it
+CALL_ID_BYTES = 8
+_SERVICE_TEXTS: Mapping[str, str] = {f'"{name}"': name for name in SERVICE_TYPES}
+MAX_DATA_BYTES = 16 * 1024
 
 # the frame types the protocol defines, in the order the docs list them
 FRAME_TYPES: tuple[str, ...] = (
+    *OPENING_TYPES,
     "hello",
     "welcome",
     "assignment",
@@ -64,6 +91,7 @@ FRAME_TYPES: tuple[str, ...] = (
     "nack",
     "position_query",
     "heartbeat",
+    *SERVICE_TYPES,
 )
 # types a peer may never send (Decision 5)
 RESERVED_FRAME_TYPES: tuple[str, ...] = ("log", "service")
@@ -123,6 +151,16 @@ def array_of(inner: Field) -> Field:
         return result
 
     return Field("array", check)
+
+
+def _object(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise CodecError("not_object", type(value).__name__)
+    return value
+
+
+# an object whose members are its operation's to judge
+OBJECT = Field("object", _object)
 
 
 def one_of(allowed: tuple[str, ...]) -> Field:
@@ -190,6 +228,9 @@ _ASSIGNMENT_FIELDS: dict[str, Field] = {
     "payload": STR,
     "sha256": STR,
 }
+# who bound a command (PRD D.6): ``null`` for a binding made before the upgrade
+PRINCIPAL_FIELDS: dict[str, Field] = {"id": STR, "name": STR}
+PRINCIPAL = nullable(object_of(PRINCIPAL_FIELDS))
 _COMMAND_FIELDS: dict[str, Field] = {
     "command": STR,
     "run": STR,
@@ -197,6 +238,7 @@ _COMMAND_FIELDS: dict[str, Field] = {
     "assignment": STR,
     "kind": STR,
     "arguments": ARGUMENTS,  # the binding's canonical argument bytes, as text
+    "principal": PRINCIPAL,  # of who bound it, ``null`` for a legacy binding (PRD D.6)
     "generation": POS,  # the binding commit's
 }
 _RUN_EPOCH_ASSIGNMENT: dict[str, Field] = {"run": STR, "epoch": POS, "assignment": STR}
@@ -210,7 +252,7 @@ class FrameSpec:
     sender: str
     numbered: bool
     fields: Mapping[str, Field]
-    linked: bool = True  # carries link id and attempt (every frame but `hello`)
+    linked: bool = True  # carries link id and attempt (every frame but the opening's and `hello`)
 
     def envelope(self) -> dict[str, Field]:
         env: dict[str, Field] = {"type": STR}
@@ -239,7 +281,49 @@ _HELLO_FIELDS: dict[str, Field] = {
     "digest": STR,
 }
 
+# the scan result of the notice a worker sends in place of a `hello` over the frame limit (PRD C.3):
+# a `hello` of the fields below, all of bounded size, which says what it leaves out
+MANIFEST_TOO_LARGE = "manifest_too_large"
+NOTICE_MISSING: tuple[str, ...] = ("watermarks", "evidence", "entries")
+
+
+def _missing(value: Any) -> list[str]:
+    if value != list(NOTICE_MISSING):
+        raise CodecError("not_allowed_value", f"a notice leaves out {', '.join(NOTICE_MISSING)}")
+    return value
+
+
+_NOTICE_FIELDS: dict[str, Field] = {
+    **{name: _HELLO_FIELDS[name] for name in ("version", "attempt", "name", "identity", "catalogue", "generation")},
+    "scan": STR,
+    "size": POS,
+    "limit": POS,
+    "missing": Field("missing", _missing),
+}
+_NOTICE = FrameSpec("hello", WORKER, False, _NOTICE_FIELDS, linked=False)
+
+_HEX_KEY = re.compile(r"[0-9a-f]{64}\Z")
+
+
+def _hex_key(value: Any) -> str:
+    text = STR.check(value)
+    if not _HEX_KEY.match(text):
+        raise CodecError("not_allowed_value", "64 lowercase hexadecimal characters")
+    return text
+
+
+# a key id, and the random bytes of a challenge
+HEX_64 = Field("hex_64", _hex_key)
+_OPENING_FIELDS: dict[str, Field] = {"version": POS, "name": STR, "identity": STR, "key": nullable(HEX_64)}
+
 _SPECS: tuple[FrameSpec, ...] = (
+    FrameSpec("connect", WORKER, False, _OPENING_FIELDS, linked=False),
+    FrameSpec("join", WORKER, False, _OPENING_FIELDS, linked=False),
+    FrameSpec("challenge", CONTROLLER, False, {"catalogue": STR, "random": HEX_64}, linked=False),
+    FrameSpec("proof", WORKER, False, {"signature": STR}, linked=False),
+    FrameSpec("proceed", CONTROLLER, False, {"catalogue": STR}, linked=False),
+    FrameSpec("enrol", WORKER, False, {"public_key": STR, "signature": STR, "token": STR}, linked=False),
+    FrameSpec("enrolled", CONTROLLER, False, {}, linked=False),
     FrameSpec("hello", WORKER, False, _HELLO_FIELDS, linked=False),
     FrameSpec(
         "welcome",
@@ -297,6 +381,16 @@ _SPECS: tuple[FrameSpec, ...] = (
     FrameSpec("nack", BOTH, False, {"missing": POS}),
     FrameSpec("position_query", WORKER, False, {"run": STR, "epoch": POS}),
     FrameSpec("heartbeat", BOTH, False, {}),
+    # `budget` is the milliseconds one step of the call may spend on the worker's disk (E.2)
+    FrameSpec("open", CONTROLLER, False, {"call": POS, "operation": STR, "arguments": OBJECT, "budget": POS}),
+    FrameSpec("grant", CONTROLLER, False, {"call": POS, "credit": POS}),  # in data frames
+    FrameSpec("cancel", CONTROLLER, False, {"call": POS}),
+    # `length` is the body's, exact; ``null`` for a follower's, which announces none
+    FrameSpec("head", WORKER, False, {"call": POS, "length": nullable(UINT), "about": OBJECT}),
+    # all there is for now has been sent; `complete` names the epoch whose log is complete, when one is
+    FrameSpec("mark", WORKER, False, {"call": POS, "cursor": STR, "complete": nullable(POS)}),
+    FrameSpec("end", WORKER, False, {"call": POS}),
+    FrameSpec("error", WORKER, False, {"call": POS, "reason": STR}),
 )
 
 SPECS: Mapping[str, FrameSpec] = {spec.type: spec for spec in _SPECS}
@@ -375,15 +469,78 @@ def decode_frame(data: bytes | bytearray | memoryview | str, *, sender: str | No
         raise FrameRefusal("unknown_frame_type", frame_type)
     if sender is not None and spec.sender not in (BOTH, sender):
         raise FrameRefusal("wrong_sender", f"{frame_type} is sent by the {spec.sender}")
-    if frame_type == "hello" and "version" in value:
-        # a hello of another version may carry other fields: refuse its version, with the reason,
+    if frame_type in _VERSIONED and "version" in value:
+        # a frame of another version may carry other fields: refuse its version, with the reason,
         # before judging its schema
         check_version(POS.check(value["version"]))
+    if frame_type == "hello" and value.get("scan") == MANIFEST_TOO_LARGE:
+        spec = _NOTICE
     fields = codec.decode_object(value, spec.schema())
     check = _CROSS_CHECKS.get(frame_type)
     if check is not None:
         check(fields)
     return Frame(frame_type, fields)
+
+
+def service_type(message: str | bytes) -> str | None:
+    """The type of a run service's text frame, read without decoding it: nothing else of the text is
+    read or judged, and a data frame or any other text has none."""
+    if not isinstance(message, str):
+        return None
+    for name, value in codec.loose_members(message):
+        if name == "type" and (found := _SERVICE_TEXTS.get(value.strip())) is not None:
+            return found
+    return None
+
+
+def encode_data(call: int, data: bytes) -> bytes:
+    """One data frame of call `call`."""
+    if len(data) > MAX_DATA_BYTES:
+        raise CodecError("data_frame_too_long", f"{len(data)} bytes of body")
+    return POS.check(call).to_bytes(CALL_ID_BYTES, "big") + data
+
+
+def decode_data(message: bytes) -> tuple[int, bytes]:
+    """The call id and the body of a data frame."""
+    if len(message) < CALL_ID_BYTES:
+        raise CodecError("data_frame_too_short", f"{len(message)} bytes")
+    if len(message) > CALL_ID_BYTES + MAX_DATA_BYTES:
+        raise CodecError("data_frame_too_long", f"{len(message)} bytes")
+    return int.from_bytes(message[:CALL_ID_BYTES], "big"), message[CALL_ID_BYTES:]
+
+
+# a follower's data frame (PRD E.4): its header, canonical JSON and a newline, then the log's bytes, all of
+# them within the frame's body. The bytes end a line, or are a piece of one, or are the last of their
+# iteration; `inside` when they begin after a line's start
+LINE, PIECE, LAST = "line", "piece", "last"
+_RECORD: dict[str, Field] = {
+    "iteration": POS, "offset": UINT, "next": STR, "part": one_of((LINE, PIECE, LAST)), "inside": BOOL,
+}
+
+
+class Record(NamedTuple):
+    """One data frame of a follower: bytes of the log of iteration `iteration` from `offset`, `next` the
+    cursor of the place after them."""
+
+    iteration: int
+    offset: int
+    next: str
+    part: str
+    inside: bool
+    data: bytes
+
+
+def encode_record(iteration: int, offset: int, after: str, part: str, inside: bool, data: bytes) -> bytes:
+    said = {"iteration": iteration, "offset": offset, "next": after, "part": part, "inside": inside}
+    return codec.canonical_dumps(said) + b"\n" + data
+
+
+def decode_record(body: bytes) -> Record:
+    """The record in a follower's data frame's body; raises `CodecError` for any other bytes."""
+    header, newline, data = body.partition(b"\n")
+    if not newline or not data:
+        raise CodecError("not_a_record", f"{len(body)} bytes")
+    return Record(**codec.decode_object(header, _RECORD), data=data)
 
 
 def encode_frame(frame_type: str, **fields: Any) -> bytes:
@@ -463,6 +620,11 @@ def check_version(version: int) -> None:
     if version not in SUPPORTED_VERSIONS:
         supported = ", ".join(str(v) for v in SUPPORTED_VERSIONS)
         raise FrameRefusal("unsupported_version", f"version {version}; supported: {supported}")
+
+
+def fits_the_opening(message: str) -> bool:
+    """Whether a received frame of the opening is within its bound [``opening_always_fits``]."""
+    return len(message.encode("utf-8")) <= OPENING_MAX_BYTES or not seam.enabled("opening_always_fits")
 
 
 def check_hello_version(hello: Frame) -> None:

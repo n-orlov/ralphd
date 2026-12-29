@@ -7,6 +7,7 @@ before it says so. No record is deleted.
 
 | Under the state directory | Holds |
 |---|---|
+| ``format.json`` | the directory's format mark (``ralphd.dist.protocol.upgrade``) |
 | ``binding.json`` | the bound catalogue id and the highest generation seen |
 | ``attempt.json`` | the connection attempt number |
 | ``assignments/<h>.json`` | one assignment record; `<h>` is the SHA-256 of the assignment id |
@@ -29,17 +30,18 @@ import contextlib
 import hashlib
 import os
 import re
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
-from ralphd.dist.protocol import codec, equality, frames, manifest, seam
+from ralphd.dist.protocol import codec, command_records, equality, frames, manifest, seam, upgrade
 from ralphd.dist.protocol.durable import (
     REAL,
     Filesystem,
     UnreadableRecord,
     is_temporary,
     read_record,
+    read_record_in_turns,
     replace,
     write_record,
 )
@@ -72,6 +74,12 @@ BINDING_FIELDS: dict[str, codec.Field] = {
     "generation": codec.nullable(codec.UINT),
 }
 ATTEMPT_FIELDS: dict[str, codec.Field] = {"attempt": codec.POS}
+def _bool(value: Any) -> bool:
+    if not isinstance(value, bool):
+        raise codec.CodecError("not_allowed_value", type(value).__name__)
+    return value
+
+
 # what a record takes from its `assignment` frame, and never changes
 ASSIGNED_FIELDS: dict[str, codec.Field] = {
     "run": codec.STR,
@@ -90,28 +98,19 @@ ASSIGNMENT_FIELDS: dict[str, codec.Field] = {
     "state": one_of(manifest.RECORD_STATES),
     "completion": codec.nullable(object_of(frames.TUPLE_FIELDS)),
     "reason": codec.nullable(codec.STR),  # of `never_started`: why the launcher never started it
+    # whether its engine records history (PRD C.8). A record without the member is a1's
+    "history": codec.Field("bool", _bool),
 }
-BOUND_FIELDS: dict[str, codec.Field] = {
-    "run": codec.STR,
-    "epoch": codec.POS,
-    "assignment": codec.STR,
-    "kind": codec.STR,
-    "arguments": frames.ARGUMENTS,
-}
+BOUND_FIELDS: dict[str, codec.Field] = command_records.BINDING_FIELDS
 REPLY_FIELDS: dict[str, codec.Field] = {"answer": codec.STR, "result": codec.STR, "source": codec.STR}
 KEY_FIELDS: dict[str, codec.Field] = {"command": codec.STR, "run": codec.STR, "assignment": codec.STR}
 COMMAND_FIELDS: dict[str, codec.Field] = {
     "command": codec.STR,
     "state": one_of(("begin", "done", "unfinished")),
-    "binding": object_of(BOUND_FIELDS),
+    # a log written by a1 has no principal, and reads as legacy
+    "binding": codec.Field("binding", command_records.read_binding),
     "reply": codec.nullable(object_of(REPLY_FIELDS)),  # its `result` is canonical JSON text
 }
-
-
-def _bool(value: Any) -> bool:
-    if not isinstance(value, bool):
-        raise codec.CodecError("not_allowed_value", type(value).__name__)
-    return value
 
 
 EVIDENCE_FIELDS: dict[str, codec.Field] = {
@@ -204,6 +203,8 @@ class WorkerRecords:
         self.serializer = serializer or Serializer()
         self.fs = fs
         self._tails: dict[str, Mapping[str, Any]] = {}  # buffer path -> its last record, where it is clean
+        # buffer path -> each line it held when last read -> the record that line was found to be
+        self._lines: dict[str, dict[bytes, dict[str, Any]]] = {}
         self._marking: set[str] = set()  # assignments whose `mark_live` has not succeeded yet
         self._completed: set[str] = set()  # those whose completion tuple this process made durable
         self._evidence_synced = False  # whether this process made every logged entry durable
@@ -291,6 +292,42 @@ class WorkerRecords:
             found.append(match)
         return found
 
+    # ---- the format mark ------------------------------------------------------------------------
+
+    def _undrained(self) -> list[str]:
+        """What keeps an a1 state directory from being upgraded: each assignment record that is
+        neither ``finished`` nor ``never_started``, or cannot be shown to be one of them. A command log
+        without its answer is no cause."""
+        try:
+            matches = self._listing(ASSIGNMENTS_DIR, _HASHED)
+        except ScanFailed as exc:
+            return [str(exc)]
+        causes = []
+        for match in matches:
+            try:
+                record = self._assignment_at(self._path(ASSIGNMENTS_DIR, match.string))
+            except UnreadableRecord as exc:
+                causes.append(f"an assignment record cannot be read: {exc}")
+                continue
+            if record is not None and record["state"] not in manifest.COMPLETE_STATES:
+                causes.append(upgrade.cause(record["assignment"], record["run"], record["state"]))
+        return causes
+
+    def _require_format(self) -> list[str]:
+        path = self._path(upgrade.STATE_MARK)
+        if upgrade.is_marked(path):
+            return []
+        causes = self._undrained()
+        if not causes:
+            upgrade.write_mark(path, self.fs)
+        return causes
+
+    async def require_format(self) -> list[str]:
+        """Before anything else is made of the directory (C.8): mark an a1 one that is drained, and
+        return what keeps one that is not from being marked, changing nothing. A marked directory is
+        not looked into."""
+        return await self.serializer.write(self._require_format)
+
     # ---- the binding and the attempt number -----------------------------------------------------
 
     def binding(self) -> dict[str, Any]:
@@ -341,10 +378,32 @@ class WorkerRecords:
     def assignment(self, assignment: str) -> dict[str, Any] | None:
         return self._assignment_at(self._assignment_path(assignment))
 
-    def _assignment_at(self, path: str) -> dict[str, Any] | None:
-        record = read_record(path, ASSIGNMENT_FIELDS, self.fs)
-        if record is None:
+    def assignment_in_turns(self, assignment: str, limit: int) -> Generator[bytes, None, dict[str, Any] | None]:
+        """`assignment`, with at most `limit` bytes read between two empty pieces: a record holds its job's
+        payload, so it may be long."""
+        path = self._assignment_path(assignment)
+        record = yield from read_record_in_turns(path, limit, self.fs)
+        return None if record is None else self._judged(path, record)
+
+    def assignment_stamp(self, assignment: str) -> tuple[int, int, int] | None:
+        """What changes when the record of `assignment` is written anew, None when there is none: a
+        follower reads the record again only then."""
+        try:
+            found = os.stat(self._assignment_path(assignment))
+        except FileNotFoundError:
             return None
+        return found.st_ino, found.st_mtime_ns, found.st_size
+
+    def _assignment_at(self, path: str) -> dict[str, Any] | None:
+        record = read_record(path, None, self.fs)
+        return None if record is None else self._judged(path, record)
+
+    def _judged(self, path: str, record: dict[str, Any]) -> dict[str, Any]:
+        """The record read at `path`, when it is the assignment record that belongs there."""
+        try:
+            record = codec.decode_object({"history": False, **record}, ASSIGNMENT_FIELDS)
+        except codec.CodecError as exc:
+            raise UnreadableRecord(path, exc.reason, exc.detail) from None
         if path != self._assignment_path(record["assignment"]):
             raise UnreadableRecord(path, "misnamed")
         if (record["completion"] is not None) != (record["state"] in manifest.COMPLETE_STATES):
@@ -368,7 +427,7 @@ class WorkerRecords:
         path = self._assignment_path(assigned["assignment"])
         held = self._assignment_at(path)
         if held is None:
-            held = {**assigned, "state": "pending", "completion": None, "reason": None}
+            held = {**assigned, "state": "pending", "completion": None, "reason": None, "history": True}
             self._replace(path, held)
             return held
         if not equality.same_assignment(_compared(held), _compared(assigned)):
@@ -656,6 +715,11 @@ class WorkerRecords:
                     body = codec.decode_canonical(record["body"].encode("utf-8"))
                 except codec.CodecError as exc:
                     raise UnreadableRecord(self._evidence_path(identity), exc.reason, exc.detail) from None
+                if record["kind"] == manifest.BINDING_REFUSAL_KIND:  # a1's names no principal
+                    try:
+                        body = command_records.read_refusal(body)
+                    except codec.CodecError as exc:
+                        raise UnreadableRecord(self._evidence_path(identity), exc.reason, exc.detail) from None
                 found.append({"id": identity, "kind": record["kind"], "body": body})
         return found
 
@@ -729,7 +793,10 @@ class WorkerRecords:
         return found
 
     def _read_buffer(self, path: str) -> tuple[list[dict[str, Any]], bytes, bytes]:
-        """A buffer's records, its bytes up to the last of them and all its bytes."""
+        """A buffer's records, its bytes up to the last of them and all its bytes.
+
+        The file is read each time, but a line that was judged at the last read is not decoded again: a
+        buffer is read for every frame of events and every ack, and may hold a long backlog."""
         try:
             data = self.fs.read(path)
         except FileNotFoundError:
@@ -740,20 +807,26 @@ class WorkerRecords:
             raise UnreadableRecord(path, "io_error", str(exc)) from None
         *lines, rest = data.split(b"\n")
         records: list[dict[str, Any]] = []
+        judged = self._lines.get(path, {})
+        seen: dict[bytes, dict[str, Any]] = {}
         clean = 0
         for index, line in enumerate(lines):
-            try:
-                record = codec.decode_object(codec.decode_canonical(line), BUFFER_FIELDS)
-            except codec.CodecError as exc:
-                if index == len(lines) - 1 and not rest:
-                    break  # a torn last record
-                raise UnreadableRecord(path, exc.reason, exc.detail) from None
-            if path != self._buffer_path(record["run"], record["epoch"]) or (
-                records and record["seq"] != records[-1]["seq"] + 1
-            ):
+            record = judged.get(line)
+            if record is None:
+                try:
+                    record = codec.decode_object(codec.decode_canonical(line), BUFFER_FIELDS)
+                except codec.CodecError as exc:
+                    if index == len(lines) - 1 and not rest:
+                        break  # a torn last record
+                    raise UnreadableRecord(path, exc.reason, exc.detail) from None
+                if path != self._buffer_path(record["run"], record["epoch"]):
+                    raise UnreadableRecord(path, "out_of_order", f"seq {record['seq']}")
+            if records and record["seq"] != records[-1]["seq"] + 1:
                 raise UnreadableRecord(path, "out_of_order", f"seq {record['seq']}")
-            records.append(record)
+            seen[line] = record
+            records.append(dict(record))
             clean += len(line) + 1
+        self._lines[path] = seen
         return records, data[:clean], data
 
     def buffer(self, run: str, epoch: int) -> list[dict[str, Any]]:
@@ -807,12 +880,13 @@ class WorkerRecords:
 
     def _trim(self, run: str, epoch: int, watermark: int) -> None:
         path = self._buffer_path(run, epoch)
-        records, _, data = self._read_buffer(path)
+        records, clean, data = self._read_buffer(path)
         if not records:
             return
-        # the event at the watermark stays: only those below it go, and never the last
-        kept = [record for record in records if record["seq"] >= watermark] or records[-1:]
-        lines = b"".join(codec.canonical_dumps(record) + b"\n" for record in kept)
+        # the event at the watermark stays: only those below it go, and never the last. The seqs follow
+        # each other, so those that go are the first lines
+        gone = min(sum(record["seq"] < watermark for record in records), len(records) - 1)
+        lines = clean.split(b"\n", gone)[-1]  # a line that was read is canonical, so it is kept as it is
         if lines != data:
             self._tails.pop(path, None)
             replace(path, lines, self.fs)

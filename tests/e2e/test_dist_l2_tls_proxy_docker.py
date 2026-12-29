@@ -2,7 +2,9 @@
 
 The path is worker -> ``tlsproxy`` -> a route of the fault proxy in the cli container -> controller.
 The worker dials ``wss://tlsproxy:8443`` and verifies it against the proxy's own root certificate,
-copied into the worker before it starts. The route holds an EOF or an error from either side while it
+copied into the worker before it starts. The controller serves the route in the clear
+(``plaintext_behind_tls_proxy``), the worker proves its registered key, and every admin line carries the
+first admin's token. The route holds an EOF or an error from either side while it
 is faulted, so neither end learns of a fault but by its own heartbeat deadline.
 
 Each scenario runs on its own stack. From a link that has carried events the route is faulted, the
@@ -37,6 +39,7 @@ from ralphd.testing.l2.images import ImageSet, build_wheel
 from ralphd.testing.l2.stack import PROXY_CONTROL_PORT, SCENARIO_DEADLINE_S, ProxyControl
 from tests.e2e.test_dist_l2_docker import (
     ADMIN,
+    AUTHENTICATED,
     CATALOGUE,
     CONTROLLER,
     HELD,
@@ -78,6 +81,7 @@ ROLES = {CONTROLLER: "dist-controller", WORKER: "dist-worker", CLI: "cli", TLSPR
 CONTROLLER_CONFIG = {
     "listen_host": "0.0.0.0", "listen_port": PORT, "catalogue": CATALOGUE, "admin_socket": ADMIN,
     "heartbeat_interval": HEARTBEAT, "heartbeat_deadline": DEADLINE,
+    "plaintext_behind_tls_proxy": True, **AUTHENTICATED,
 }
 WORKER_CONFIG = {
     "node": NODES[WORKER], "controller_url": URL, "ca_file": CA_FILE, "state_dir": STATE,
@@ -89,7 +93,8 @@ TRUSTING_NODE_LOOP = f"until [ -s {CA_FILE} ]; do sleep 0.1; done\n{NODE_LOOP}"
 # the cli container's clock, the control call, its clock again
 TIMED_MODE = 'date +%s.%N; python /app/faultproxy.py ctl "$1" mode "$2" "$3"; date +%s.%N'
 # one `command` request by a client that gives up: its reply, its complaint and then its exit status
-FIRST_ASK = ('timeout "$1" python -m ralphd.dist.admin "$2" command "$3" >/state/first.out 2>/state/first.err; '
+FIRST_ASK = ('timeout "$1" python -m ralphd.dist.admin --token-file "$4" "$2" command "$3" '
+             '>/state/first.out 2>/state/first.err; '
              'echo $? >/state/first.part; mv /state/first.part /state/first.code')
 NOTE_REACHED = ("import json, sys; from ralphd.testing.distfake import engine; "
                 "print(json.dumps(engine.barrier_reached(sys.argv[1], 1, sys.argv[2])))")
@@ -141,6 +146,7 @@ class Proxied(Dist):
         certificate = self.root_certificate()
         self.identities[name] = self.provision(
             name, {"worker": WORKER_CONFIG, "launcher": LAUNCHER_CONFIG}, "ralphd.dist.worker", "worker")
+        self.read_enrolment(name)
         self.register(name)
         self.stack.run(name, "sh", "-c", TRUSTING_NODE_LOOP)
         self.stack.exec(name, "sh", "-c", 'cat > "$1.part" && mv "$1.part" "$1"', "sh", CA_FILE,
@@ -153,7 +159,7 @@ class Proxied(Dist):
         """Send the note by a client of its own, left running in the controller's container."""
         request = json.dumps({"id": NOTE, "run": run, "kind": "note", "arguments": {}})
         self.stack.d(self.stack.endpoint).run("exec", "-d", self.stack.ids[CONTROLLER], "sh", "-c", FIRST_ASK,
-                                              "sh", str(CLIENT_TIMEOUT), ADMIN, request)
+                                              "sh", str(CLIENT_TIMEOUT), ADMIN, request, self.token_file)
 
     def first_answer(self) -> tuple[int, str, str] | None:
         """The first client's exit status, reply and complaint, once it ended."""

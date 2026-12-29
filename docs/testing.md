@@ -898,15 +898,32 @@ The distributed package (`src/ralphd/dist/`, specified in [distributed.md](distr
 Pure tests of its codec, records and ledger sit in `tests/unit/`; tests that drive its controller, worker and
 launcher with the boundary faked sit in `tests/component/distributed/`; its container scenarios sit in `tests/e2e/`.
 The e2e dist modules, which run in the full matrix, are `tests/e2e/test_dist_l2_docker.py` (the L2 stack),
-`tests/e2e/test_dist_l2_tls_proxy_docker.py` (the TLS-terminating proxy) and `tests/e2e/test_dist_drain_states_*.py`
+`tests/e2e/test_dist_l2_tls_proxy_docker.py` (the TLS-terminating proxy), `tests/e2e/test_dist_suite_docker.py`
+(the end-to-end suite in containers, below) and `tests/e2e/test_dist_drain_states_*.py`
 (the exhaustive drain set, below). Test support (the fake engine, the frame fault proxy, the
 schedule driver and what only the distributed stack asks of the fake docker daemon) lives only in
 `src/ralphd/testing/distfake/`, never loose in `tests/`. The seeded schedule tests
 read `RALPHD_DIST_SEED` and `RALPHD_DIST_SCHEDULE=<base>:<index>` at import, as `tests/event_wait.py` reads its scale:
 a failure prints the base seed, the index and the replay command, and a replay skips only the quota check. One
 exception to the layer order: kill-and-restart tests, the real-boundary tests and the loopback scenarios start only
-this package's own child processes (no docker, no CLI), so they stay in the component layer, as `tests/component/cli/`
-does (Decision 4). The other exception is the exhaustive drain set, `tests/e2e/test_dist_drain_states_*.py`:
+this package's own child processes, its own client `python -m ralphd.dist.client` among them (no docker, no CLI: the
+installed `ralphctl` is not started), so they stay in the component layer, as `tests/component/cli/`
+does (Decision 4). The end-to-end suite of the distributed controller has its single-box setup there,
+`tests/component/distributed/test_dist_single_box.py`: the controller, two nodes' workers and launchers, their fake
+engines and the client on loopback under `auth: none` and `node_auth: none`, the nodes known through `register`. Its
+four scenarios, which drive everything through the client and take how processes start and how nodes come to be known
+from their setup, are `src/ralphd/testing/distfake/scenarios.py`.
+
+The suite's distributed setup is `tests/e2e/test_dist_suite_docker.py`: the same four scenarios on a1's stack per
+test, with its labels, teardown and markers. The controller, the two nodes and the two clients run the tree's wheel
+in containers of their own, both listeners serve TLS from the stack's CA, `auth` is `token` and `node_auth` is `key`,
+and each node is known by `join` with an enrolment token a client asked for. A client's container mounts nothing of
+the controller's or a node's: it gets the CA's certificate, a token and a context. The same module holds what only
+this setup has: a viewer's and an operator's refused actions, a revoked token cutting its follower, a revoked node
+refused, a client with the wrong CA, a client given `http://` off loopback, and a client and a worker given a
+redirect. Where one of them is to send nothing, the other end is a container that logs all it gets. A client that
+goes on runs behind a few lines that say each answer it got, because under TLS nothing outside it sees that its
+stream was answered. The other exception is the exhaustive drain set, `tests/e2e/test_dist_drain_states_*.py`:
 it starts no real process and needs no docker, and it sits in `tests/e2e/` because only the extended build
 can hold hours of drains ([distributed.md](distributed.md#the-exhaustive-drain-set)).
 
@@ -1400,7 +1417,7 @@ so a remote endpoint needs no checkout.
 | object | what it is |
 |---|---|
 | `Placement` | endpoints (name to docker URL), roles (role to endpoint name), `reach` (how a role on another endpoint is reached, site-provided: the harness reads the published port back and never computes an address) and an optional `registry`. Loaded from the file `RALPHD_L2_PLACEMENT` names; with it unset, or `all-local`, every role is on the local daemon and reaches the others by container name. |
-| `ImageSet` | `ImageSet.plan(placement)` assembles one build context per role (controller, worker, cli, git) and tags each `<registry>/l2/<role>:<hash>` over the context's files, mode bits and the base image's digest, so the same inputs give the same tag on any host and one changed byte gives a new one. A wheel is hashed by its members' names and bytes, not its zip timestamps. `ensure()` per endpoint: the tag is in the daemon (`local`), else with a registry and the endpoint's platform in the registry's manifest list, pull (`pulled`), else build (`built`, for the union of the registry's platforms and the endpoint's, pushed when a registry is set). With no registry the image is built on the endpoint's own daemon, which is the default. |
+| `ImageSet` | `ImageSet.plan(placement)` assembles one build context per role (controller, worker, cli, git) and tags each `<registry>/l2/<role>:<hash>` over the context's files, mode bits and the base image's digest, so the same inputs give the same tag on any host and one changed byte gives a new one. A wheel is hashed by its members' names and bytes, not its zip timestamps. `ensure()` per endpoint: the tag is in the daemon (`local`), else with a registry and the endpoint's platform in the registry's manifest list (of a tag that is one image manifest, in its config), pull (`pulled`), else build (`built`, for the union of the registry's platforms and the endpoint's, pushed with OCI media types when a registry is set). With no registry the image is built on the endpoint's own daemon, which is the default. |
 | `Stack` | `Stack.up(placement, images, attempt=...)` is a context manager: a network per endpoint, a state volume per role, the containers (per-endpoint cpuset from `RALPHD_L2_CPUSET=<endpoint>=<cpus>,...`), then it waits for both workers to register (`deadline=`, 60 s by default, which the e2e `l2_stack` fixture scales by `RALPHD_TEST_WAIT_SCALE` like every other test-side bound; a controller reply that is not JSON yet counts as "not up", and a timeout reports what the controller last answered). `stack.get(path)` reads the controller from inside the CLI container. |
 | `Scenario` | `with stack.scenario(deadline=60) as sc:` gives one test its own run id (`s-<attempt>-<n>`, also the job id), its own label namespace (`ns=<id>`, added to the worker chosen for it before the submit, required by its job, removed on exit), its own bare repo in the git container and its own deadline. `sc.submit("happy")` runs a mockagent scenario (a path, or a name in `src/ralphd/testing/scenarios/`, the same directory mockagent resolves from, so one definition serves both) and returns a `Run`, which ends in the job's terminal state or in `timeout` when the deadline sent the abort (the worker then kills the engine's tree). Everything is read back through the controller: `run.job()`, `run.tasks()`, `sc.events()`, `sc.observed()`. |
 | fault proxy | `sc.fault("drop" / "stall" / "blackhole")` puts a fault on the scenario's own route. The CLI container runs one proxy process (`faultproxy.py`) with a named route per scenario to the controller, and the scenario's client goes through its route once it has one. A fault changes what that scenario's client sees (`RouteFault`) and nothing else: another scenario's route is not on it, and the workers' own connections to the controller do not go through it. `sc.clear_fault()` lifts it, and a route is back to `pass` when the scenario closes. |
@@ -1417,6 +1434,23 @@ that is SIGKILLed runs no teardown, so `Stack.up` starts every session with `rea
 creates anything: it removes an attempt whose creating process is gone (same machine) or that is older than three hours (created
 elsewhere), and leaves a live sibling session's stack alone. The same reap is
 `python -m ralphd.testing.l2 reap --stale`, or `--attempt <id>` for one attempt.
+
+**Keys and TLS of a distributed scenario.** `DistStack` makes them when the scenario runs, on the
+scenario's own volumes, so no key, certificate or token is in the tree or in an image, and teardown
+removes them with the volumes. Each step runs in a helper or an `exec`: `make_ca(server)` makes a
+throwaway CA and the server certificate it signs (the certificate and key stay on the controller's
+volume, the CA's own key nowhere); `trust(name, ca)` gives a worker the CA's certificate;
+`provision(name, configs, module, config)` closes the state volume to others, writes the configurations
+and runs `--init`; and `register(name, token_file=FIRST_ADMIN)` enrols the worker's key by `register`
+on the controller's admin socket. `tests/component/distributed/test_dist_l2_stack.py` runs these steps
+without docker, as processes, up to a job run over `wss://`.
+
+Both e2e scenario modules run with `auth: token` and node keys. In `test_dist_l2_docker.py` the worker listener
+serves TLS from the scenario's certificate; in `test_dist_l2_tls_proxy_docker.py` it takes the proxy's plaintext
+under `plaintext_behind_tls_proxy`, and the worker trusts the proxy's root certificate. Each reads what `identity`
+prints before the worker starts, because `identity` takes the worker's lock, and registers the node from that. The
+catalogue-loss scenario registers the same installation a second time, with its key, in a fresh catalogue that
+writes its first admin's token to a path of its own.
 
 Records name placement keys, never hosts. Logs (the `ralphd.l2` logger) and records
 (`RALPHD_L2_RECORDS`, a JSON-lines file) map endpoint URLs to `endpoint:<name>`, published addresses to

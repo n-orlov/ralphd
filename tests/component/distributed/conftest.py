@@ -68,9 +68,10 @@ class Judging:
     """J5 over every delivery one test makes to its controllers, whichever receiver it is handed to.
 
     The catalogue is the delivery's own ledger's. It is read before and after each, so what the test
-    commits by itself in between is nobody's delivery. `found` keeps what J5 names, but for a delivery
-    made with a guard disabled, which is followed and not judged. Every ledger's catalogue counts its
-    transactions, so of a delivery that raised it is known which commits were made.
+    commits by itself in between is nobody's delivery. Before, all that the judgement looks at is read
+    (`Causes.named`), and after, the causes. `found` keeps what J5 names, but for a delivery made with a
+    guard disabled, which is followed and not judged. Every ledger's catalogue counts its transactions, so
+    of a delivery that raised it is known which commits were made.
     """
 
     def __init__(self) -> None:
@@ -78,6 +79,10 @@ class Judging:
         self.judged = 0
         # a test that compares the catalogue's files byte for byte stops the count first: it writes too
         self.counting = True
+        # a test that measures the pace of many deliveries sets it: the connection the catalogue is read
+        # through stays open from one delivery to the next. What is read and judged stays the same
+        self.keeping = False
+        self._kept: dict[str, Observer] = {}  # by the catalogue's path
         self._followed: dict[str, _Followed] = {}  # by the catalogue's path
         self._paths: dict[int, tuple[object, str]] = {}  # of each ledger, by its id, itself kept alive
         self._inside = False
@@ -117,9 +122,10 @@ class Judging:
             one.follow(args[0])
         if alone and type(fields.get("number")) is int:
             fields = {**fields, "number": 1}
-        observer = Observer(path)
+        observer = self._kept.pop(path, None) or Observer(path)
         try:
-            one.causes.before = observer.catalogue()
+            # a delivery's cost must not grow with the history, or a test of the link's pace measures this
+            one.causes.before = observer.catalogue(one.causes.named(fields))
             handed = observer.admission()
             try:
                 answer = call()
@@ -129,13 +135,20 @@ class Judging:
                 last.causes, last.tap = copy.deepcopy(one.causes), [*one.tap]
                 last.write("delivery", frame=fields, admission=handed)
                 last.write("process_death", admission=observer.admission())
-                self._judged(message, last.causes.observe(Durable(observer.catalogue()), last.tap))
+                self._judged(message, last.causes.observe(Durable(observer.causes()), last.tap))
                 raise
             one.write("delivery", frame=fields)
-            self._judged(message, one.causes.observe(Durable(observer.catalogue()), one.tap))
+            self._judged(message, one.causes.observe(Durable(observer.causes()), one.tap))
         finally:
-            observer.close()
+            if self.keeping:
+                self._kept[path] = observer
+            else:
+                observer.close()
         return answer
+
+    def close(self) -> None:
+        for observer in self._kept.values():
+            observer.close()
 
     def _judged(self, message: str | bytes, problems: list[str]) -> None:
         if not seam.disabled_ids():
@@ -150,4 +163,5 @@ def judging(monkeypatch):
     if not needs.websockets_missing():
         one.watch(monkeypatch)
     yield one
+    one.close()
     assert one.found == []

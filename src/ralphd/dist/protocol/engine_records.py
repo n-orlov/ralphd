@@ -93,6 +93,17 @@ LAUNCH_FIELDS: dict[str, codec.Field] = {
 }
 
 
+def _true(value: Any) -> bool:
+    if value is not True:
+        raise codec.CodecError("not_allowed_value", "history")
+    return value
+
+
+# in a launch argument and in a launcher's `start`: there, and ``true``, when the engine records its
+# run's history (PRD C.8); an assignment without it is a1's
+HISTORY_FIELDS: dict[str, codec.Field] = {"history": codec.Field("true", _true)}
+
+
 def is_run_id(run: str) -> bool:
     """One directory name directly under the run root, none of the run root's own dot files."""
     return bool(run) and not run.startswith(".") and "/" not in run and "\0" not in run and len(
@@ -218,11 +229,18 @@ def proc_running(pid: int, start_time: int) -> bool:
     return fields is not None and int(fields[19]) == start_time and fields[0] not in (b"Z", b"X")
 
 
-def launch_argument(*, run_dir: str, assignment: str, epoch: int, marker: str, payload: str) -> str:
-    return codec.canonical_dumps(
-        {"run_dir": run_dir, "assignment": assignment, "epoch": epoch, "marker": marker, "payload": payload}
-    ).decode("utf-8")
+def launch_argument(
+    *, run_dir: str, assignment: str, epoch: int, marker: str, payload: str, history: bool = False
+) -> str:
+    value = {"run_dir": run_dir, "assignment": assignment, "epoch": epoch, "marker": marker, "payload": payload}
+    if history:
+        value["history"] = True
+    return codec.canonical_dumps(value).decode("utf-8")
 
 
 def read_launch_argument(text: str) -> dict[str, Any]:
-    return codec.decode_object(text, LAUNCH_FIELDS)
+    value = codec.decode(text)
+    fields = LAUNCH_FIELDS
+    if isinstance(value, dict) and "history" in value:
+        fields = {**LAUNCH_FIELDS, **HISTORY_FIELDS}
+    return codec.decode_object(value, fields)

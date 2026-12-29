@@ -11,6 +11,9 @@ halves, so this module itself sets none.
 from __future__ import annotations
 
 import hashlib
+import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -50,8 +53,21 @@ def _tree(root: Path, modules: dict[str, str], allowed: list[str],
 
 # --- the real tree ---------------------------------------------------------
 
+# the real tree's problems, from an interpreter of its own
+SCAN = (
+    "import json, sys; sys.path.insert(0, sys.argv[1]); from tests import stub_env_ratchet as ratchet; "
+    "json.dump(ratchet.stub_env_problems(sys.argv[1]), sys.stdout)"
+)
+
+
 def test_the_repository_obeys_the_stub_env_ratchet():
-    assert ratchet.stub_env_problems(REPO) == []
+    # The scan parses and walks every test module. The gate's coverage tracer, which has nothing to
+    # measure in it, slows that almost threefold, past the test's time limit on a slow agent.
+    scan = subprocess.run(
+        [sys.executable, "-I", "-c", SCAN, str(REPO)], capture_output=True, text=True, check=False,
+    )
+    assert scan.returncode == 0, scan.stderr
+    assert json.loads(scan.stdout) == []
 
 
 def test_the_launch_seed_is_frozen():

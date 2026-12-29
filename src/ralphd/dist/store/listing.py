@@ -1,18 +1,21 @@
 """Bounded, cursor-paged read listings of the catalogue (Decision 9, D.4).
 
-The admin verbs ``runs``, ``jobs``, ``assignments`` and ``events`` return one page at a time. A page
-holds at most :data:`MAX_PAGE` rows. Each listing is ordered by a unique key that only grows as the
-ledger inserts: runs by creation generation then id, jobs by submission generation then id,
-assignments by issue generation then id, and the events of one run by epoch and seq. The cursor is
-the last key returned, so a row inserted after it never moves a row already listed or skips one, and
-the same cursor always names the same position, across a restart too. ``events`` is always the
-history of one run (``run_id`` is required): across runs no such key exists, since an earlier run
-gains events after a later one.
+The admin verbs ``runs``, ``jobs``, ``assignments``, ``events`` and ``commands`` return one page at a time,
+and the API's listings of API tokens and of the audit log are paged the same way. A page holds at most
+:data:`MAX_PAGE` rows. Each listing
+is ordered by a unique key that only grows as the ledger inserts: runs by creation generation then id,
+jobs by submission generation then id, assignments by issue generation then id, tokens by creation
+generation then id, commands by the generation that bound them then id, the audit log by its number, and
+the events of one run by epoch and seq. The cursor is the last key returned, so a row inserted after it
+never moves a row already listed or skips one, and the same cursor always names the same position, across
+a restart too. A listing walked newest first goes down from its cursor, so what is added meanwhile is not
+in it. ``events`` is always the history of one run and ``commands`` the bindings of one (``run_id`` is
+required): across runs no key of events only grows, since an earlier run gains events after a later one.
 
 A cursor is an opaque token (urlsafe base64 of canonical JSON, decoded by the codec). One made for
-another listing or another run filter, or one that does not decode, is refused ``bad_cursor``. A limit
-that is not an integer from 1 to :data:`MAX_PAGE` is refused ``bad_limit``, and ``events`` without a
-run is refused ``run_required``. Listing only reads: it never mutates a row (the ledger is the only
+another listing, another filter or the other order, or one that does not decode, is refused
+``bad_cursor``. A limit that is not an integer from 1 to :data:`MAX_PAGE` is refused ``bad_limit``, and
+``events`` or ``commands`` without a run is refused ``run_required``. Listing only reads: it never mutates a row (the ledger is the only
 writer).
 """
 
@@ -21,6 +24,7 @@ from __future__ import annotations
 import base64
 import binascii
 import sqlite3
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -49,19 +53,21 @@ class ListingRefused(Exception):
 
 @dataclass(frozen=True)
 class Listing:
-    """One listing: its table, the columns it shows, its unique ordering key and its run filter."""
+    """One listing: its table, the columns it shows, its unique ordering key, its run filter and the
+    other columns it can be narrowed by."""
 
     table: str
     columns: tuple[str, ...]
     key: tuple[tuple[str, codec.Field], ...]  # column and type of each key part, most significant first
     filter_column: str | None
     run_required: bool = False
+    filters: tuple[str, ...] = ()
 
 
 LISTINGS: dict[str, Listing] = {
     "runs": Listing(
         "runs", ("run_id", "owner_job", "node", "installation", "created_generation"),
-        (("created_generation", codec.POS), ("run_id", codec.STR)), None,
+        (("created_generation", codec.POS), ("run_id", codec.STR)), None, filters=("node",),
     ),
     "jobs": Listing(
         "jobs", ("job_id", "run_id", "node", "payload_sha256", "submitted_generation"),
@@ -76,6 +82,25 @@ LISTINGS: dict[str, Listing] = {
     "events": Listing(
         "events", ("run_id", "epoch", "seq", "content"),
         (("epoch", codec.POS), ("seq", codec.POS)), "run_id", run_required=True,
+    ),
+    "commands": Listing(
+        "command_bindings",
+        ("command_id", "run_id", "epoch", "assignment_id", "kind", "principal", "principal_name", "legacy",
+         "answer", "bound_generation"),
+        (("bound_generation", codec.POS), ("command_id", codec.STR)), "run_id", run_required=True,
+    ),
+    "audit": Listing(
+        "audit_log",
+        ("number", "at", "principal", "name", "role", "interface", "peer", "action", "target", "request_id",
+         "outcome", "reason", "state", "kind", "arguments_sha256", "arguments_length", "count"),
+        (("number", codec.POS),), None, filters=("principal", "action", "target"),
+    ),
+    # never a token's digest
+    "tokens": Listing(
+        "api_tokens",
+        ("token_id", "name", "role", "actions", "creator", "created_at", "expires_at", "revoked_at",
+         "created_generation"),
+        (("created_generation", codec.POS), ("token_id", codec.STR)), None,
     ),
 }
 
@@ -129,37 +154,51 @@ def list_page(
     limit: int | None = None,
     cursor: str | None = None,
     run_id: str | None = None,
+    where: Mapping[str, str] | None = None,
+    newest: bool = False,
 ) -> Page:
     """One page of listing ``kind`` after ``cursor`` (the first page when ``None``).
 
-    ``run_id`` narrows ``jobs`` and ``assignments`` to one run and names the run ``events`` lists;
-    the cursor is bound to it. The page is one SELECT, so it is one read snapshot.
+    ``run_id`` narrows ``jobs`` and ``assignments`` to one run and names the run ``events`` and
+    ``commands`` list; ``where`` narrows a listing to the rows that hold each value in its column;
+    ``newest`` walks the key downwards. The cursor is bound to all three. The page is one SELECT, so it
+    is one read snapshot.
     """
     listing = LISTINGS[kind]
     if run_id is not None and listing.filter_column is None:
         raise ValueError(f"{kind} cannot be filtered by run")
+    narrowed = dict(where or {})
+    if not set(narrowed) <= set(listing.filters):
+        raise ValueError(f"{kind} cannot be narrowed by {sorted(narrowed)}")
     if run_id is None and listing.run_required:
         raise ListingRefused(RUN_REQUIRED, f"{kind} lists one run")
     size = _check_limit(limit)
-    after = decode_cursor(cursor, kind, run_id) if cursor is not None else None
+    # a cursor names its filters and its order; with none but a run it is a1's, the run alone
+    bound = run_id
+    if narrowed or newest:
+        bound = codec.canonical_dumps({"run": run_id, "where": narrowed, "newest": newest}).decode("utf-8")
+    after = decode_cursor(cursor, kind, bound) if cursor is not None else None
     key = tuple(name for name, _ in listing.key)
-    where: list[str] = []
+    terms: list[str] = []
     params: list[Any] = []
     if run_id is not None:
-        where.append(f"{listing.filter_column} = ?")
+        terms.append(f"{listing.filter_column} = ?")
         params.append(run_id)
+    for column, value in narrowed.items():
+        terms.append(f"{column} = ?")
+        params.append(value)
     if after is not None:
         marks = ", ".join("?" for _ in key)
-        where.append(f"({', '.join(key)}) > ({marks})")
+        terms.append(f"({', '.join(key)}) {'<' if newest else '>'} ({marks})")
         params.extend(after)
     sql = f"SELECT {', '.join(listing.columns)} FROM {listing.table}"
-    if where:
-        sql += " WHERE " + " AND ".join(where)
-    sql += f" ORDER BY {', '.join(key)} LIMIT ?"
+    if terms:
+        sql += " WHERE " + " AND ".join(terms)
+    sql += f" ORDER BY {', '.join(f'{name} DESC' if newest else name for name in key)} LIMIT ?"
     params.append(size + 1)  # one extra row says whether a next page exists
     rows = conn.execute(sql, params).fetchall()
     items = tuple(dict(zip(listing.columns, row)) for row in rows[:size])
     next_cursor = None
     if len(rows) > size:
-        next_cursor = encode_cursor(kind, [items[-1][name] for name in key], run_id)
+        next_cursor = encode_cursor(kind, [items[-1][name] for name in key], bound)
     return Page(items, next_cursor)

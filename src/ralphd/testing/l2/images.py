@@ -353,15 +353,14 @@ def endpoint_platform(d: Docker) -> str:
 
 
 def manifest_platforms(d: Docker, ref: str) -> set[str] | None:
-    """The platforms the registry's manifest list for ``ref`` serves, or None when the tag is
-    absent."""
+    """The platforms the registry serves for ``ref``, or None when the tag is absent."""
     found = platform_digests(d, ref)
     return None if found is None else set(found)
 
 
 def platform_digests(d: Docker, ref: str) -> dict[str, str] | None:
-    """platform -> manifest digest of the registry's manifest list for ``ref``, or None when the
-    tag is absent."""
+    """platform -> manifest digest of what the registry serves for ``ref``, a manifest list or one
+    image manifest, or None when the tag is absent."""
     r = d.run("buildx", "imagetools", "inspect", "--raw", ref, check=False)
     if r.returncode != 0 and "not found" in (r.stderr or "").lower():
         return None                     # the registry answered: no such tag (no second round trip)
@@ -373,9 +372,24 @@ def platform_digests(d: Docker, ref: str) -> dict[str, str] | None:
         doc = json.loads(r.stdout)
     except ValueError:
         return None
+    if "manifests" not in doc and "config" in doc:
+        return _image_platform(d, ref)
     return {f"{m['platform']['os']}/{m['platform']['architecture']}": m.get("digest", "")
             for m in doc.get("manifests", []) if m.get("platform", {}).get("os") not in (None,
                                                                                          "unknown")}
+
+
+def _image_platform(d: Docker, ref: str) -> dict[str, str]:
+    """The platform of a tag that is one image manifest and no list: a single-platform push without
+    provenance makes one, and only the image's config names its platform. Empty when unreadable."""
+    r = d.run("buildx", "imagetools", "inspect", "--format", "{{json .}}", ref, check=False)
+    if r.returncode != 0:
+        return {}
+    try:
+        doc = json.loads(r.stdout)
+        return {f"{doc['image']['os']}/{doc['image']['architecture']}": doc["manifest"]["digest"]}
+    except (ValueError, KeyError, TypeError):
+        return {}
 
 
 def publish_platforms(value: str | None) -> frozenset[str]:
@@ -678,10 +692,12 @@ class ImageSet:
         item = self.planned[role]
         deps = deps_build_args(item.ctx)
         # a provenance attestation records the build arguments: a published image built through a site's
-        # cache carries none, so it never names the cache
+        # cache carries none, so it never names the cache. A registry may serve OCI media types alone and
+        # refuse Docker's ("manifest invalid"), which a single-platform push without provenance sends
+        # unless it asks for OCI
         base = ["buildx", "build", "-q", "--platform", ",".join(platforms),
                 "--build-arg", f"BASE={item.base}", *deps, *(["--provenance=false"] if deps else []),
-                "-t", target, "--push"]
+                "-t", target, "--push", "--output", "type=image,oci-mediatypes=true"]
         if self.placement.registry and not os.environ.get(NO_CACHE_ENV):
             caches = [self._cache_ref(role, p) for p in platforms]
             cached = base + [a for c in caches[:1] for a in ("--cache-from", f"type=registry,ref={c}")]

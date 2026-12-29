@@ -23,6 +23,7 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
+from ralphd.dist.controller.guards import WAVE_GUARDS
 from ralphd.dist.protocol import seam
 from ralphd.testing.distfake import nominated
 from tests.component.distributed.test_dist_guard_inventory import (
@@ -30,6 +31,7 @@ from tests.component.distributed.test_dist_guard_inventory import (
     outside_rows,
     run_witness,
     table_rows,
+    wave_rows,
 )
 
 pytestmark = pytest.mark.component
@@ -168,6 +170,134 @@ NOMINATED_OUTSIDE: dict[tuple[str, str], str] = {
 }
 
 
+# this wave's guards, an inventory of their own: (guard, variant of its witness) -> the assertion the
+# disabled guard fails
+NOMINATED_WAVE: dict[tuple[str, str], str] = {
+    ("key_current_at_admission", "a_key_changed_after_proceed"):
+        "refusal: a hello whose connection's opening no longer holds was not refused node_key_not_current",
+    ("mismatch_reaches_the_stop", "another_catalogue"):
+        "J7: a worker of another catalogue that proved its key did not reach the stop",
+    ("promote_only_proven", "a_welcome_without_a_key"):
+        "key: a welcome of a link the candidate did not open made it the current key",
+    **{
+        ("token_withheld_on_mismatch", variant):
+            "refusal: a join met by another catalogue sent its token and was not refused catalogue_mismatch"
+        for variant in ("another_than_the_token_s", "another_than_the_bound_one")
+    },
+    ("dead_candidate_replaced", "a_candidate_revoked_since"):
+        "drain: a new token with join did not bring a node with a dead candidate back",
+    ("one_open_token", "a_second_token"):
+        "refusal: a token that a newer one replaced was not refused enrolment_token_revoked",
+    ("key_change_closes_tokens", "a_first_key_by_register"):
+        "refusal: a token issued before the node's key changed was not refused enrolment_token_revoked",
+    ("key_change_closes_tokens", "a_revocation"):
+        "refusal: a token open at a revocation was not refused enrolment_token_revoked",
+    ("enrol_atomic", "two_enrols_with_one_token"):
+        "refusal: the second of two enrols with one token was not refused enrolment_token_used",
+    ("dead_key_stays_dead", "a_replaced_key_offered_again"):
+        "refusal: a dead key offered again was not refused key_not_acceptable",
+    ("key_change_ends_link", "a_replacement_by_enrol"):
+        "refusal: a frame of the link a key change ended was applied and not refused stale",
+    ("key_change_ends_link", "a_revocation"):
+        "refusal: a frame of the link a revocation ended was applied and not refused stale",
+    ("offloopback_needs_node_key", "wildcard_and_proxy"):
+        "refusal: a worker listener another machine could reach was not refused worker_listener_needs_keys",
+    ("no_plaintext_off_loopback", "every_way_off_loopback"):
+        "refusal: a plain ws:// dial off loopback sent bytes or was not refused plaintext_off_loopback",
+    ("no_plaintext_off_loopback", "a_client_s_request"):
+        "refusal: a client's plain http:// request off loopback sent bytes or was not refused plaintext_off_loopback",
+    ("token_stays_with_context", "another_url_than_the_context_s"):
+        "leak: a context's token was sent to a URL that is not the context's",
+    ("opening_always_fits", "one_byte_past_the_bound"):
+        "refusal: a frame of the opening above 4,096 bytes was not refused opening_too_long",
+    **{
+        ("private_directories", variant):
+            "refusal: a directory open to others or another user's was not refused directory_not_private"
+        for variant in (
+            "controller_catalogue", "controller_admin_socket", "worker_state", "worker_run_root",
+            "worker_launcher_socket", "launcher_socket", "launcher_run_root",
+        )
+    },
+    ("node_names_are_bounded", "a_byte_too_long"): "refusal: a name of 256 bytes was not refused bad_request",
+    ("oversize_notice_is_fixed_size", "a_header_over_the_limit"):
+        "refusal: a hello over the limit was not replaced by a notice and refused manifest_too_large",
+    ("oversize_evidence_kept", "a_position_left_out"):
+        "J7: a position ahead of the catalogue's, left out of a notice, never reached the stop",
+    ("audit_with_write", "a_row_that_cannot_be_written"):
+        "audit: a write whose audit row could not be written took effect",
+    ("request_bound_once", "another_run"):
+        "refusal: a bound id used for another request was not refused command_id_reused",
+    ("retry_same_principal", "another_principal"):
+        "refusal: another principal's reuse of a bound id was not refused command_id_reused",
+    ("no_wider_delegation", "a_narrowed_creator"):
+        "refusal: a creator granting actions it lacks was not refused not_allowed",
+    ("upgrade_needs_drain", "queued_run"):
+        "refusal: an undrained version 1 catalogue was not refused upgrade_needs_drain",
+    ("authorized_is_performed", "a_verb_of_another_action"):
+        "audit: a write performed another action than the one it was authorized for and is audited as",
+    ("unlisted_route_refused", "a_verb_without_an_action"):
+        "refusal: a start with a verb that names no action was not refused unlisted_route",
+    ("no_token_per_restart", "a_restart_after_the_mark"):
+        "mint: a start after the first-admin mark made another token",
+    ("one_credential", "an_invalid_token"):
+        "refusal: an invalid credential was not refused invalid",
+    ("socket_needs_principal", "a_line_without_a_token"):
+        "refusal: a line without a token was not refused credential_required",
+    ("authority_at_commit", "a_revocation_before_the_write"):
+        "refusal: a write whose token was revoked after it authenticated was not refused revoked",
+    ("judged_in_one_step", "a_stop_before_the_write"):
+        "J7: a job was submitted under a stop that committed before its write",
+    ("refused_dials_are_bounded", "a_name_again_and_one_name_too_many"):
+        "refusal: a node_unknown dial wrote a disconnect row past the bounds of the history",
+    ("service_changes_nothing", "under_a_hold_and_the_stop"):
+        "service: a frame of the run service took the ledger lock",
+    ("service_passes_the_backlog", "two_grants_and_a_cancel"):
+        "service: two equal grants and a cancel were not each applied once behind a blocked handler",
+    ("credit_conserved", "a_frame_its_client_has_not_taken"):
+        "service: the credit account does not balance with a frame its client has not taken",
+    ("credit_bounds_sender", "a_frame_past_its_credit"):
+        "service: a data frame past its call's credit did not end the link",
+    ("credit_reserved_per_call", "every_other_call_full"):
+        "service: a new call found no frame of its own with every other call full",
+    ("credit_freed_when_consumed", "an_end_ahead_of_a_slow_client"):
+        "service: an ending ahead of a slow client did not leave what it holds charged",
+    ("unsent_open_is_bounded", "a_writer_that_never_takes_the_open"):
+        "service: an open no writer took was not disposed of at the call limit",
+    ("cancel_is_bounded", "a_cancel_never_answered"):
+        "service: a cancel not answered within the call limit did not end the link",
+    ("call_limit_covers_heartbeat", "a_limit_under_the_deadline"):
+        "service: a call limit shorter than heartbeat_deadline did not refuse the start",
+    ("abandoned_call_is_disposed", "a_client_that_leaves_a_stream"):
+        "service: a stream its client left was not given one cancel with its buffer freed",
+    ("call_ends_once", "a_cancel_behind_a_queued_end"):
+        "service: a cancel behind a queued end got a second answer",
+    ("control_before_bulk", "a1_frames_beside_a_waiting_call"):
+        "service: a waiting call's frame did not wait behind a1's frames",
+    ("bulk_not_starved", "a_call_behind_a_long_row"):
+        "service: a waiting call's frame did not go after a row of a1's frames",
+    ("endings_do_not_queue", "a_cancel_behind_a_waiting_queue"):
+        "service: the answer to a cancel or the pair of an ending waited behind the queues",
+    ("hung_read_keeps_its_thread", "four_hung_reads_cancelled"):
+        "service: a fifth call got a thread that four hung reads keep",
+    ("disk_read_is_bounded", "a_hung_read"):
+        "service: a hung read did not end its call busy at half the call limit",
+    ("path_confined", "links_and_names_out_of_an_operation_s_files"):
+        "service: a file outside the operation's own was served",
+    ("last_byte_waits_for_end", "an_error_after_the_last_data_frame"):
+        "service: a cut body was passed off as whole",
+    ("log_end_is_proven", "files_that_look_whole_under_a_live_record"):
+        "service: an epoch's log was said to be complete without proof",
+    ("stream_resumes_exactly", "a_restart_from_the_first_piece_of_a_record"):
+        "service: a restart from a message's id did not give the rest",
+    ("stall_is_blocked_output", "an_idle_and_an_offline_stream"):
+        "service: a stream with nothing waiting was dropped as stalled",
+    ("late_error_is_for_its_epoch", "not_recorded_behind_a_resume"):
+        "service: an earlier epoch's not_recorded ended the follower",
+    ("history_unavailable_is_said", "a_read_of_a_run_whose_node_is_away"):
+        "service: a history read's 503 did not say that the history is unavailable",
+}
+
+
 def kill_problems(
     category: str, guards: list[str], nominated: str, failed: list[AssertionError], bypassed: dict[str, int]
 ) -> list[str]:
@@ -258,6 +388,46 @@ def test_every_guard_outside_the_table_has_its_nomination_in_its_category() -> N
     assert set(rows_of) == set(NOMINATED_OUTSIDE)
     assert [key for key, category in rows_of.items() if not NOMINATED_OUTSIDE[key].startswith(f"{category}: ")] == []
     assert len({guard for guard, _ in rows_of}) == 31
+
+
+def wave() -> list:
+    found = []
+    for guard, category, codes, node in wave_rows():
+        variant = node.rpartition("[")[2].rstrip("]")
+        found.append(
+            pytest.param(guard, category, codes, node, NOMINATED_WAVE[guard, variant], id=f"{guard}-{variant}")
+        )
+    return found
+
+
+@pytest.mark.parametrize("guard, category, codes, node, expected", wave())
+def test_disabled_guard_of_this_wave_is_killed(
+    guard: str, category: str, codes: tuple[str, ...], node: str, expected: str, request: pytest.FixtureRequest
+) -> None:
+    nominated.reset()
+    failed = disabled_run([guard], node, request)
+
+    assert kill_problems(category, [guard], expected, failed, seam.bypassed()) == []
+    assert guard in nominated.asked(), f"{guard} was not reached at the nominated transition"
+
+
+@pytest.mark.parametrize("guard, category, codes, node, expected", wave())
+def test_the_witness_of_this_wave_passes_with_its_guard(
+    guard: str, category: str, codes: tuple[str, ...], node: str, expected: str, request: pytest.FixtureRequest
+) -> None:
+    seam.reset_hits()
+    nominated.reset()
+    run_witness(node, request)
+
+    assert guard in nominated.asked() and not seam.bypassed()
+    assert [code for code in codes if code not in expected] == []
+
+
+def test_every_guard_of_this_wave_has_its_nomination_in_its_category() -> None:
+    rows_of = {(guard, node.rpartition("[")[2].rstrip("]")): category for guard, category, _, node in wave_rows()}
+    assert set(rows_of) == set(NOMINATED_WAVE)
+    assert {guard for guard, _ in rows_of} == set(WAVE_GUARDS)
+    assert [key for key, category in rows_of.items() if not NOMINATED_WAVE[key].startswith(f"{category}: ")] == []
 
 
 def test_every_row_from_1_to_76_has_its_nomination_in_its_category() -> None:

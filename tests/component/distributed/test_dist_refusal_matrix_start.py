@@ -36,7 +36,7 @@ needs.require_websockets()
 from ralphd.dist.controller import start
 from ralphd.dist.controller.ledger import Ledger
 from ralphd.dist.lock import try_lock_file
-from ralphd.dist.protocol import codec, engine_records
+from ralphd.dist.protocol import codec, engine_records, upgrade
 from ralphd.dist.store import catalogue as store
 from ralphd.dist.store import classify as cls
 from ralphd.dist.store import consistency as cons
@@ -64,7 +64,7 @@ runpy.run_module("ralphd.dist.controller", run_name="__main__", alter_sys=True)
 @pytest.fixture
 def work(tmp_path):
     root = tmp_path / "cat"
-    root.mkdir()
+    root.mkdir(mode=0o700)
     return root
 
 
@@ -108,6 +108,8 @@ class Start:
                     "admin_socket": str(self.admin_socket),
                     "heartbeat_interval": 5,
                     "heartbeat_deadline": 15,
+                    "auth": "none",
+                    "node_auth": "none",
                 }
             )
         )
@@ -208,7 +210,7 @@ def test_init_refuses_existing_catalogue(build, case, work, opened, capsys, sock
 
 def test_init_refuses_a_catalogue_that_is_in_use_beside_its_wal_and_shm(tmp_path, opened, capsys, sockets, monkeypatch):
     inside = tmp_path / "cat"
-    inside.mkdir()
+    inside.mkdir(mode=0o700)
     path = supplied._with_live_wal(inside, opened, "UPDATE catalogue_meta SET generation = 5")
     assert Path(f"{path}-shm").is_file()
     monkeypatch.chdir(path.parent)
@@ -397,7 +399,7 @@ def test_a_start_that_passes_opens_the_listener_and_an_owner_only_admin_socket(c
 def test_second_controller_fails_closed(tmp_path, case, work, capsys, sockets):
     command = case(_catalogue(work))
     with _running(command):
-        (tmp_path / "second").mkdir()
+        (tmp_path / "second").mkdir(mode=0o700)
         second = Start(tmp_path / "second", work, command.catalogue, root=tmp_path)
         second.refused("controller_locked", capsys, sockets)
         second.refused("controller_locked", capsys, sockets, "--init")
@@ -478,7 +480,7 @@ class Node:
 
     def __init__(self, tmp_path: Path) -> None:
         self.root = tmp_path / "node"  # the state directory and the run root, and nothing else
-        self.root.mkdir()
+        self.root.mkdir(mode=0o700)
         self.state = self.root / "state"
         self.run_root = self.root / "runs"
         self.log = tmp_path / "sockets.log"
@@ -552,7 +554,7 @@ def _identity_record(identity: str) -> bytes:
 
 def _refuses_init_over_what_is_there(tmp_path, capsys) -> None:
     for name in ("both", "state-only", "empty-state", "marker-only", "dangling-marker"):
-        (tmp_path / name).mkdir()
+        (tmp_path / name).mkdir(mode=0o700)
         node = Node(tmp_path / name)
         if name in ("both", "state-only", "marker-only"):
             node.init(capsys)
@@ -560,11 +562,12 @@ def _refuses_init_over_what_is_there(tmp_path, capsys) -> None:
             node.marker.unlink()
         if name == "marker-only":
             node.held.unlink()
+            (node.state / upgrade.STATE_MARK).unlink()
             node.state.rmdir()
         if name == "empty-state":
-            node.state.mkdir()
+            node.state.mkdir(mode=0o700)
         if name == "dangling-marker":
-            node.run_root.mkdir()
+            node.run_root.mkdir(mode=0o700)
             node.marker.symlink_to(node.root / "nothing")
         node.refused("already_initialised", capsys, "--init")
 
@@ -581,6 +584,7 @@ def _refuses_a_missing_identity(tmp_path, capsys) -> None:
 
     def no_run_root(node):
         node.marker.unlink()
+        (node.run_root / upgrade.RUN_ROOT_MARK).unlink()
         node.run_root.rmdir()
 
     def torn_identity(node):
@@ -594,7 +598,7 @@ def _refuses_a_missing_identity(tmp_path, capsys) -> None:
         node.marker.write_bytes(_identity_record(""))
 
     for build in (nothing, no_identity_file, no_marker, no_run_root, torn_identity, torn_marker, empty_identity):
-        (tmp_path / build.__name__).mkdir()
+        (tmp_path / build.__name__).mkdir(mode=0o700)
         node = Node(tmp_path / build.__name__)
         if build is not nothing:
             node.init(capsys)
@@ -630,7 +634,7 @@ def _refuses_unbound_records(tmp_path, capsys) -> None:
 
     cases = [entry(name) for name in worker_start.ENTRY_DIRS] + [bound_to_null, torn_binding, not_a_directory]
     for build in cases:
-        (tmp_path / build.__name__).mkdir()
+        (tmp_path / build.__name__).mkdir(mode=0o700)
         node = Node(tmp_path / build.__name__)
         node.init(capsys)
         build(node)
@@ -640,7 +644,7 @@ def _refuses_unbound_records(tmp_path, capsys) -> None:
 def _refused_registration(tmp_path, capsys, reason: str, node_name: str, same_identity: bool) -> None:
     identities = []
     for name in ("first", "second"):
-        (tmp_path / name).mkdir()
+        (tmp_path / name).mkdir(mode=0o700)
         identities.append(Node(tmp_path / name).init(capsys))
     served = admin_cases.Served(tmp_path)
     try:
@@ -648,7 +652,9 @@ def _refused_registration(tmp_path, capsys, reason: str, node_name: str, same_id
         before = (served.generation(), served.rows("SELECT * FROM nodes"))
         identity = identities[0 if same_identity else 1]
         assert served.ask("register", node=node_name, identity=identity) == admin_cases.refused(reason, 409)
-        assert (served.generation(), served.rows("SELECT * FROM nodes")) == before
+        # the refusal's own audit row is all it commits
+        assert (served.generation(), served.rows("SELECT * FROM nodes")) == (before[0] + 1, before[1])
+        assert served.audited()[1:] == [("register", "refused", reason)]
     finally:
         served.conn.close()
 
@@ -681,7 +687,7 @@ def test_installation_provisioning_refusals(refusal, tmp_path, capsys):
 def test_worker_init_creates_one_fresh_identity_twice_and_prints_it(tmp_path, capsys):
     identities = []
     for name in ("one", "two"):
-        (tmp_path / name).mkdir()
+        (tmp_path / name).mkdir(mode=0o700)
         node = Node(tmp_path / name)
         identity = node.init(capsys)
         assert stat.S_IMODE(os.stat(node.state).st_mode) == 0o700
@@ -690,7 +696,7 @@ def test_worker_init_creates_one_fresh_identity_twice_and_prints_it(tmp_path, ca
         assert node.passes(capsys) == worker_start.Installation(identity, None, None)
         identities.append(identity)
     assert len(set(identities)) == 2 and all(identities)
-    (tmp_path / "child").mkdir()
+    (tmp_path / "child").mkdir(mode=0o700)
     node = Node(tmp_path / "child")
     done = node.child("--init")
     assert done.returncode == 0, done.stderr
@@ -715,9 +721,9 @@ def test_worker_init_takes_overlapping_directories(state, run_root, tmp_path, ca
 def test_worker_init_creates_each_exclusively_even_past_the_existence_check(existing, tmp_path, capsys, monkeypatch):
     node = Node(tmp_path)
     if existing == "state":
-        node.state.mkdir()
+        node.state.mkdir(mode=0o700)
     else:
-        node.run_root.mkdir()
+        node.run_root.mkdir(mode=0o700)
         node.marker.write_bytes(_identity_record("another"))
     before = _tree(node.root)
     monkeypatch.setattr(worker_start, "_exists", lambda path: False)

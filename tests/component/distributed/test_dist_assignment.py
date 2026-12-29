@@ -23,6 +23,7 @@ from pathlib import Path
 
 import pytest
 
+from ralphd.testing.distfake import line as socket_line
 from ralphd.testing.distfake import needs
 
 needs.require_websockets()
@@ -39,7 +40,7 @@ from ralphd.dist.worker import start as worker_start
 from ralphd.dist.worker.records import ASSIGNMENT_FIELDS, ASSIGNMENTS_DIR, WorkerRecords
 from ralphd.dist.worker.session import Unacceptable
 from ralphd.dist.worker.worker import Worker
-from ralphd.testing.distfake import manifests
+from ralphd.testing.distfake import manifests, opening
 from ralphd.testing.distfake.children import REACHED_FILE, RELEASE_FIFO, Barrier
 from ralphd.testing.distfake.engine import read_counter, read_oracle
 from ralphd.testing.distfake.proxy import FrameProxy, of_type
@@ -230,10 +231,9 @@ def naming(kind: str, assignment: str, epoch: int, run: str = "run-1") -> str:
 
 def bind(controlling: Controlling, assignment: str, epoch: int) -> None:
     """The binding of the id a `result` of this assignment and epoch names."""
-    controlling.write(
-        "INSERT INTO command_bindings VALUES (?, 'run-1', ?, ?, 'note', '{}', 3, NULL)",
-        (f"c-{epoch}", epoch, assignment),
-    )
+    made = manifests.bound(f"c-{epoch}", run="run-1", assignment=assignment, generation=3, epoch=epoch)
+    for statement in made:
+        controlling.write(*statement)
 
 
 def future_causes(kind: str) -> str:
@@ -306,7 +306,7 @@ async def test_a_future_epoch_over_a_real_link_stops_the_controller(world, kind:
     await ask(admin, "register", node="node-a", identity="inst-a")
     await ask(admin, "submit", run="run-1", payload=SCRIPT)
     async with controller.listening() as url, transport.dial(url) as connection:
-        await transport.send_text(connection, manifests.hello(catalogue=None, generation=None))
+        await opening.say_hello(connection, manifests.hello(catalogue=None, generation=None))
         welcome = codec.decode(await transport.recv_text(connection))
         assigned = codec.decode(await transport.recv_text(connection))
         assert (welcome["type"], assigned["type"], assigned["epoch"]) == ("welcome", "assignment", 1)
@@ -513,7 +513,7 @@ async def test_overlapping_dispatches_leave_one_assignment(controlling, tmp_path
 async def test_a_second_submission_for_a_run_is_refused(controlling) -> None:
     await controlling.submit("run-1")
 
-    reply = await controlling.admin.handle(codec.canonical_dumps({"verb": "submit", "run": "run-1", "payload": {}}))
+    reply = await controlling.admin.handle(socket_line.line({"verb": "submit", "run": "run-1", "payload": {}}))
 
     assert (reply["ok"], reply["reason"]) == (False, "run_owned")
     assert len(rows(controlling.ledger, "SELECT * FROM jobs")) == 1
@@ -564,7 +564,7 @@ async def test_assignment_identity_is_immutable(controlling, working) -> None:
     assert (run, node, installation) == ("run-1", "node-a", "inst-a") and job
 
     async def refused(verb: str, **arguments) -> str:
-        reply = await controlling.admin.handle(codec.canonical_dumps({"verb": verb, **arguments}))
+        reply = await controlling.admin.handle(socket_line.line({"verb": verb, **arguments}))
         assert not reply["ok"]
         return reply["reason"]
 

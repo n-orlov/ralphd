@@ -65,6 +65,14 @@ class Catalogue:
 
 
 @dataclass(frozen=True)
+class Named:
+    """The rows of the two tables that grow with a run which a look is asked for, by their keys."""
+
+    events: Mapping[tuple[str, int], frozenset[int]] = field(default_factory=dict)  # (run, epoch) -> seqs
+    commands: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
 class Durable:
     catalogue: Catalogue
     # (run root, run) -> the run's oracle records, oldest first
@@ -122,9 +130,9 @@ class Observer:
         if conn is not None:
             conn.close()
 
-    def _rows(self, sql: str) -> list[tuple[Any, ...]]:
+    def _rows(self, sql: str, values: tuple[Any, ...] = ()) -> list[tuple[Any, ...]]:
         assert self._conn is not None, "the observer is closed"
-        return self._conn.execute(sql).fetchall()
+        return self._conn.execute(sql, values).fetchall()
 
     def admission(self) -> dict[str, Any]:
         """The stop's causes, each held run's, the assignments an abort is bound to, the generation and
@@ -155,31 +163,63 @@ class Observer:
             found[run] = (*found.get(run, ()), cause)
         return found
 
-    def catalogue(self) -> Catalogue:
+    def causes(self) -> Catalogue:
+        """The causes of the stop and of the holds alone, which are all that J5 reads of what a delivery left."""
         with _Reading(self):
+            return Catalogue(holds=self._holds(), stop=self._stop())
+
+    def _events(self, named: Named | None) -> list[tuple[Any, ...]]:
+        columns = "SELECT run_id, epoch, seq, content FROM events"
+        if named is None:
+            return self._rows(f"{columns} ORDER BY run_id, epoch, seq")
+        found = []
+        for (run, epoch), seqs in sorted(named.events.items()):
+            found += self._rows(
+                f"{columns} WHERE run_id = ?1 AND epoch = ?2 AND (seq IN ({', '.join(map(str, sorted(seqs)))})"
+                " OR seq = (SELECT MAX(seq) FROM events WHERE run_id = ?1 AND epoch = ?2)) ORDER BY seq",
+                (run, epoch),
+            )
+        return found
+
+    def _bindings(self, named: Named | None) -> list[tuple[Any, ...]]:
+        columns = (
+            "SELECT command_id, run_id, epoch, assignment_id, kind, arguments, answer, bound_generation,"
+            " principal, principal_name FROM command_bindings"
+        )
+        if named is None:
+            return self._rows(columns)
+        return [
+            row for one in sorted(named.commands) for row in self._rows(f"{columns} WHERE command_id = ?1", (one,))
+        ]
+
+    def catalogue(self, named: Named | None = None) -> Catalogue:
+        """The whole catalogue; given `named`, of its events and its bindings only those named, with the last
+        event of each epoch named, and everything else whole."""
+        with _Reading(self):
+            issued = self._rows(
+                "SELECT assignment_id, delivery, issue_generation, run_id, job_id, epoch, node, installation,"
+                " catalogue_id, payload, payload_sha256 FROM assignments"
+            )
+            runs = self._rows("SELECT run_id, owner_job, node, installation FROM runs")
             assignments = {
                 row[0]: dict(zip(
                     ("run", "job", "epoch", "node", "installation", "catalogue", "payload", "sha256"),
-                    row[1:], strict=True,
+                    row[3:], strict=True,
                 ))
-                for row in self._rows(
-                    "SELECT assignment_id, run_id, job_id, epoch, node, installation, catalogue_id, payload,"
-                    " payload_sha256 FROM assignments"
-                )
+                for row in issued
             }
             bindings = {
-                row[0]: dict(zip(
-                    ("run", "epoch", "assignment", "kind", "arguments", "answer", "generation"), row[1:], strict=True
-                ))
-                for row in self._rows(
-                    "SELECT command_id, run_id, epoch, assignment_id, kind, arguments, answer, bound_generation"
-                    " FROM command_bindings"
-                )
+                row[0]: {
+                    **dict(zip(
+                        ("run", "epoch", "assignment", "kind", "arguments", "answer", "generation"), row[1:8],
+                        strict=True,
+                    )),
+                    "principal": None if row[8] is None else {"id": row[8], "name": row[9]},
+                }
+                for row in self._bindings(named)
             }
             events: defaultdict[tuple[str, int], list[tuple[int, str]]] = defaultdict(list)
-            for run, epoch, seq, content in self._rows(
-                "SELECT run_id, epoch, seq, content FROM events ORDER BY run_id, epoch, seq"
-            ):
+            for run, epoch, seq, content in self._events(named):
                 events[run, epoch].append((seq, content))
             verdicts = {
                 (run, epoch): {
@@ -195,7 +235,7 @@ class Observer:
             stopped = self._rows("SELECT generation FROM stop")
             return Catalogue(
                 assignments=assignments,
-                owners=dict(self._rows("SELECT run_id, owner_job FROM runs")),
+                owners={row[0]: row[1] for row in runs},
                 bindings=bindings,
                 events={key: tuple(found) for key, found in events.items()},
                 cursors={(run, epoch): at for run, epoch, at in self._rows(
@@ -210,12 +250,10 @@ class Observer:
                 attempts=dict(self._rows("SELECT installation, attempt FROM connection_attempts")),
                 runs={
                     run: {"owner": owner, "node": node, "installation": installation}
-                    for run, owner, node, installation in self._rows(
-                        "SELECT run_id, owner_job, node, installation FROM runs"
-                    )
+                    for run, owner, node, installation in runs
                 },
-                delivery=dict(self._rows("SELECT assignment_id, delivery FROM assignments")),
-                issued=dict(self._rows("SELECT assignment_id, issue_generation FROM assignments")),
+                delivery={row[0]: row[1] for row in issued},
+                issued={row[0]: row[2] for row in issued},
                 pending={
                     assignment: _decoded(tup)
                     for assignment, tup in self._rows("SELECT assignment_id, tuple_json FROM completion_pending")

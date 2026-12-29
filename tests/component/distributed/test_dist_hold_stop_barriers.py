@@ -40,7 +40,7 @@ from ralphd.dist.worker import start as worker_start
 from ralphd.dist.worker.records import EVIDENCE_DIR, WorkerRecords
 from ralphd.dist.worker.worker import Worker
 from ralphd.testing.distfake import children as fake
-from ralphd.testing.distfake import manifests
+from ralphd.testing.distfake import manifests, opening
 from ralphd.testing.distfake.proxy import Data
 from ralphd.testing.distfake.relay import own_host
 from tests.component.distributed import test_dist_redelivery_processes as processes
@@ -287,7 +287,7 @@ async def test_a_resend_revalidates_after_a_hold_committed_while_the_holder_was_
             lock = {"entry": "lock", "run": FAULTED, "lock": {"reading": "unidentified", "holder": None}}
             connection = await transport.dial(f"ws://{own_host()}:{port}")
             try:
-                await transport.send_text(connection, manifests.hello(
+                await opening.say_hello(connection, manifests.hello(
                     [lock], name="node-b", identity="inst-b", catalogue=catalogue["id"],
                     generation=catalogue["generation"],
                 ))

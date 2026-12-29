@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import fcntl
 import json
-import threading
 import time
 import types
 
@@ -78,7 +77,11 @@ def test_predecessor_releasing_inside_the_window_lets_the_successor_acquire_and_
     """A.1/A.4 (direction 1): a predecessor holding the lock for less than
     the timeout releases before the deadline, and the successor's retried
     `acquire_lock` call acquires the lock and returns -- runs -- rather
-    than raising."""
+    than raising.
+
+    The release, the window and the bounds are all times of a clock that only
+    `acquire_lock`'s own sleep advances, so a busy host moves none of them
+    against another. The predecessor lets go during such a sleep."""
     monkeypatch.setattr(state_mod, "ACQUIRE_LOCK_TIMEOUT_S", 1.0)
     monkeypatch.setattr(state_mod, "ACQUIRE_LOCK_POLL_INTERVAL_S", 0.02)
 
@@ -86,21 +89,20 @@ def test_predecessor_releasing_inside_the_window_lets_the_successor_acquire_and_
     predecessor_fh = open(run.lock_file, "a+")
     fcntl.flock(predecessor_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
 
-    release_at = time.monotonic() + 0.2  # well inside the 1.0 s window
+    now = 0.0
 
-    def _release_predecessor():
-        time.sleep(max(0.0, release_at - time.monotonic()))
-        fcntl.flock(predecessor_fh.fileno(), fcntl.LOCK_UN)
-        predecessor_fh.close()
+    def _sleep(seconds):
+        nonlocal now
+        now += seconds
+        if now >= 0.2 and not predecessor_fh.closed:  # well inside the 1.0 s window
+            fcntl.flock(predecessor_fh.fileno(), fcntl.LOCK_UN)
+            predecessor_fh.close()
 
-    releaser = threading.Thread(target=_release_predecessor)
-    releaser.start()
-    try:
-        started = time.monotonic()
-        successor_fh = run.acquire_lock()  # must retry, then succeed
-        elapsed = time.monotonic() - started
-    finally:
-        releaser.join(timeout=5)
+    monkeypatch.setattr(
+        state_mod, "time", types.SimpleNamespace(monotonic=lambda: now, sleep=_sleep)
+    )
+    successor_fh = run.acquire_lock()  # must retry, then succeed
+    elapsed = now
 
     try:
         # Acquired only after the predecessor actually let go, and well

@@ -38,7 +38,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, NamedTuple
 
 from ralphd.dist.protocol import codec, frames, manifest
-from ralphd.testing.distfake.observer import Catalogue, Durable
+from ralphd.testing.distfake.observer import Catalogue, Durable, Named
 
 Records = Sequence[Mapping[str, Any]]
 # a cause of a run, or of the stop when the run is None
@@ -81,6 +81,12 @@ def _reads(frame: Mapping[str, Any], sender: str = frames.WORKER) -> bool:
     except (codec.CodecError, frames.FrameRefusal):
         return False
     return True
+
+
+def _typed(value: Any, kind: type) -> Any:
+    if type(value) is not kind or (kind is int and not 0 <= value < codec.INT_LIMIT):
+        raise TypeError(value)
+    return value
 
 
 def _reports(frame: Mapping[str, Any]) -> bool:
@@ -136,7 +142,8 @@ def _position(catalogue: Catalogue, run: str, epoch: int) -> int:
 def _bound_as(catalogue: Catalogue, command: str, binding: Mapping[str, Any]) -> bool:
     bound = catalogue.bindings.get(command)
     return bound is not None and all(
-        _same(bound[name], binding[name]) for name in ("run", "epoch", "assignment", "kind", "arguments")
+        _same(bound[name], binding[name])
+        for name in ("run", "epoch", "assignment", "kind", "arguments", "principal")
     )
 
 
@@ -234,7 +241,14 @@ def _report_stops(catalogue: Catalogue, kind: str, body: Any) -> set[Cause]:
 # ---- a hello (P.7) ----------------------------------------------------------------------------------
 
 
+def _notice(hello: Mapping[str, Any]) -> bool:
+    """Whether it is the notice sent in place of a `hello` over the limit, which has its header alone."""
+    return hello["scan"] == frames.MANIFEST_TOO_LARGE
+
+
 def hello_verified(hello: Mapping[str, Any]) -> bool:
+    if _notice(hello):
+        return True  # no manifest, so no digest of one
     covered = {name: value for name, value in hello.items() if name not in ("type", "digest")}
     return hello["digest"] == hashlib.sha256(_canonical(covered)).hexdigest()
 
@@ -244,7 +258,7 @@ def hello_passes(catalogue: Catalogue, hello: Mapping[str, Any]) -> bool:
     installation = catalogue.nodes.get(hello["name"])
     if installation is None or hello["identity"] != installation:
         return False
-    if hello["catalogue"] is None and hello["entries"]:
+    if hello["catalogue"] is None and hello.get("entries"):
         return False
     if hello["attempt"] <= catalogue.attempts.get(installation, 0):
         return False
@@ -264,12 +278,12 @@ def _header_stops(catalogue: Catalogue, hello: Mapping[str, Any]) -> set[Cause]:
         found.add((None, "catalogue_mismatch"))
     if hello["generation"] is not None and hello["generation"] > catalogue.generation:
         found.add((None, "gen_ahead"))
-    for mark in hello["watermarks"]:
+    for mark in hello.get("watermarks", ()):
         if mark["position"] > _position(catalogue, mark["run"], mark["epoch"]):
             found.add((None, "watermark_ahead"))
         elif ours and 0 < _highest(catalogue, mark["run"]) < mark["epoch"]:
             found.add((None, "unknown_assignment"))
-    for logged in hello["evidence"]:
+    for logged in hello.get("evidence", ()):
         if logged["kind"] in STOP_KINDS:
             found.add((None, logged["kind"]))
         elif logged["kind"] == "binding_refusal":
@@ -527,7 +541,7 @@ def predict_hello(catalogue: Catalogue, hello: Mapping[str, Any], died: Collecti
     if not _reads(hello) or not hello_passes(catalogue, hello) or not hello_verified(hello):
         return Prediction()
     stops = _header_stops(catalogue, hello)
-    failed = hello["scan"] != "ok"
+    failed = hello["scan"] != "ok"  # a notice too, which has no entry to read
     if not failed:
         stops |= _entry_stops(catalogue, hello)
     if stops:
@@ -617,9 +631,10 @@ def _frame_holds(catalogue: Catalogue, installation: str, frame: Mapping[str, An
 
 
 def predict_frame(catalogue: Catalogue, installation: str, frame: Mapping[str, Any]) -> Prediction:
-    """What a delivered worker frame other than a `hello`, of a current link, requires. One the codec or
-    the schema refuses proves nothing, whatever its fields say (P.3)."""
-    if not _reads(frame) or (frame["type"] == "evidence" and not _reports(frame)):
+    """What a delivered worker frame other than a `hello`, of a current link, requires. It is one that reads
+    (`Causes._applied_now`): what the codec or the schema refuses proves nothing, whatever its fields say
+    (P.3), and neither does a frame of the run service's, which leave P.3 (E.1)."""
+    if frame["type"] in frames.SERVICE_TYPES or (frame["type"] == "evidence" and not _reports(frame)):
         return Prediction()
     stops = _frame_stops(catalogue, frame)
     if catalogue.stop:  # judged for evidence only: both are recorded
@@ -839,6 +854,28 @@ class Causes:
         holders = sorted(who for where, who in self.held if where in dirs and who not in own)
         if holders:
             found.append(f"J5: {actor} was granted the resumed {assignment} while {', '.join(holders)} held its lock")
+
+    def named(self, frame: Mapping[str, Any]) -> Named | None:
+        """The events and bindings the rules read to judge the delivery of `frame` to the controller: those
+        it names and those the frames its links keep name, for it may release them. None is all of them, for
+        a `hello` names any. What is judged is the same as over the whole catalogue: of the events the rules
+        read the content at a seq they are given and which is the last, and of the bindings the one of a
+        command they are given."""
+        if frame.get("type") == "hello":
+            return None
+        events: dict[tuple[str, int], frozenset[int]] = {}
+        commands = set()
+        for one in (frame, *(kept for link in self.links.values() for kept in link.kept.values())):
+            try:  # one that does not have the form its schema gives is refused, so the rules look nothing up
+                if one["type"] == "result":
+                    commands.add(_typed(one["command"], str))
+                elif one["type"] == "events":
+                    key = _typed(one["run"], str), _typed(one["epoch"], int)
+                    seqs = {_typed(event["seq"], int) for event in one["events"]}
+                    events[key] = events.get(key, frozenset()) | seqs
+            except (KeyError, TypeError):
+                continue
+        return Named(events, frozenset(commands))
 
     def observe(self, durable: Durable, tap: Records) -> list[str]:
         """The violations of one look: `tap` is every record so far."""

@@ -295,15 +295,17 @@ def test_a_held_route_holds_an_end_in_a_blackhole_from_the_connect_on(ending):
     asyncio.run(scenario())
 
 
-def refused_port() -> int:
-    with socket.socket() as s:
-        s.bind((LOOPBACK, 0))
-        return s.getsockname()[1]                # bound, never listening, then closed
+def refused_port() -> socket.socket:
+    """A socket bound to a port and never listening: a connect to that port is refused, and no other
+    process can take the port while the socket is open. The caller closes it."""
+    s = socket.socket()
+    s.bind((LOOPBACK, 0))
+    return s
 
 
 def test_a_held_route_holds_a_refused_connection_to_the_target_while_stalled():
-    async def scenario():
-        async with rig(hold_ends=True, target_port=refused_port()) as r:
+    async def scenario(target_port: int):
+        async with rig(hold_ends=True, target_port=target_port) as r:
             r.route.set_mode("stall")
             await r.dial()
             await until(lambda: r.holding, "the handler to meet the refusal")
@@ -312,7 +314,8 @@ def test_a_held_route_holds_a_refused_connection_to_the_target_while_stalled():
             r.route.set_mode("pass")
             assert await read_to_end(r.ends["client"][0]) == b""
 
-    asyncio.run(scenario())
+    with refused_port() as held:
+        asyncio.run(scenario(held.getsockname()[1]))
 
 
 # ---- the option off: as before ------------------------------------------------------------------

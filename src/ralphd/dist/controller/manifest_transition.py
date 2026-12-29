@@ -4,7 +4,9 @@
 
 1. **hello admission**, in order, each refusal changing nothing: the envelope decodes (else the
    connection ends); an unregistered name is refused ``node_unknown``; another identity
-   ``identity_mismatch`` [``impostor_refused``]; an unbound hello with entries ``unbound_manifest``
+   ``identity_mismatch`` [``impostor_refused``];
+   a node whose key is no longer what the connection's opening proved ``node_key_not_current``
+   [``key_current_at_admission``]; an unbound hello with entries ``unbound_manifest``
    [``first_binding_needs_empty_manifest``]; an attempt not above the last accepted is dropped
    [``drop_superseded_hello``]; while the stop stands it is refused ``stopped``
    [``stop_admission``]. Past these the hello supersedes the node's live link and its attempt
@@ -21,6 +23,11 @@
    and 4 commits together [``stop_records_every_cause``], and nothing else.
 5. **the manifest against itself** [``manifest_self_consistent``]: a conflict holds the run.
 
+A notice sent in place of a `hello` over the limit (``manifest_too_large``) is judged by step 1
+whole and by step 2's catalogue id and generation, has no digest, and ends the link as at step 3,
+refused ``manifest_too_large``; `nodes` keeps its two numbers until a later hello's welcome is sent
+(`welcomed`), which its admission alone does not say.
+
 Steps 6-11, the entries against the catalogue, are ``ralphd.dist.controller.manifest_entries``. An
 admitted hello's holds and ordinary entries commit in this one transition, and its welcome
 (``Admission.welcome``) says what stands committed after it.
@@ -33,10 +40,11 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from ralphd.dist.controller.assignments import highest_epoch
+from ralphd.dist.controller.delivery import contacted
 from ralphd.dist.controller.ledger import Decision, Ledger, View, Write
 from ralphd.dist.controller.manifest_entries import judge_entries, welcome_positions
 from ralphd.dist.controller.stop_holds import HoldCause, StopCause, stop_causes, stop_writes
-from ralphd.dist.protocol import codec, equality, frames, seam
+from ralphd.dist.protocol import codec, equality, frames, seam, transport
 from ralphd.dist.protocol.causes import STOP_CAUSES
 from ralphd.dist.protocol.manifest import (
     COMPLETE_STATES,
@@ -58,8 +66,15 @@ NODE_UNKNOWN = "node_unknown"
 IDENTITY_MISMATCH = "identity_mismatch"
 UNBOUND_MANIFEST = "unbound_manifest"
 STOPPED = "stopped"
+NODE_KEY_NOT_CURRENT = "node_key_not_current"
+# why a notice's link ends (C.3): the worker is told, and stops dialling
+MANIFEST_TOO_LARGE = frames.MANIFEST_TOO_LARGE
 # the refusals of this module; a hello the schema refuses carries the frames module's own
-REFUSAL_REASONS: tuple[str, ...] = (NODE_UNKNOWN, IDENTITY_MISMATCH, UNBOUND_MANIFEST)
+REFUSAL_REASONS: tuple[str, ...] = (
+    NODE_UNKNOWN, IDENTITY_MISMATCH, UNBOUND_MANIFEST, NODE_KEY_NOT_CURRENT, MANIFEST_TOO_LARGE,
+)
+# those of them that are judged once the hello is known to be the node's own
+_REFUSED_THE_NODE = frozenset({UNBOUND_MANIFEST, STOPPED})
 
 
 @dataclass(frozen=True)
@@ -71,14 +86,37 @@ class Admission:
     manifest: Mapping[str, Any] | None = None
     # of an admitted one: the welcome's catalogue, generation and positions
     welcome: Mapping[str, Any] | None = None
+    # an admitted hello's size, when the node still stands refused ``manifest_too_large``: `welcomed`
+    # writes it. None when the admission did
+    unshown: int | None = None
 
     @property
     def supersedes(self) -> bool:
         return self.outcome in _SUPERSEDING
 
+    @property
+    def contact(self) -> bool:
+        """Whether the node itself said it, by its installation and key, whatever it came to."""
+        return self.outcome in (*_SUPERSEDING, "dropped") or self.reason in _REFUSED_THE_NODE
 
-def apply_hello(ledger: Ledger, message: str | bytes) -> Admission:
-    """Judge one `hello` and commit, in one transition, all it calls for."""
+
+@dataclass(frozen=True)
+class Proven:
+    """What the opening of the `hello`'s connection proved: the id of the key, ``None`` for a link
+    without one, and the controller's `node_auth` mode."""
+
+    key: str | None = None
+    node_auth: str = "none"
+
+
+KEYLESS = Proven()
+
+
+def apply_hello(
+    ledger: Ledger, message: str | bytes, proven: Proven = KEYLESS, at: float | None = None
+) -> Admission:
+    """Judge one `hello` and commit, in one transition, all it calls for. An admitted one is a contact
+    with its node at the time `at` (E.5)."""
     try:
         if not isinstance(message, str):
             return Admission("unreadable")
@@ -91,14 +129,21 @@ def apply_hello(ledger: Ledger, message: str | bytes) -> Admission:
     except frames.FrameRefusal as refusal:
         return Admission("refused", refusal.reason)
     found: list[Admission] = []
+    size = len(message.encode("utf-8"))
 
     def decide(view: View) -> Decision:
-        outcome, reason, writes = _judge(view, frame.fields, manifest)
-        welcome = None
+        outcome, reason, writes = _judge(view, frame.fields, manifest, proven)
+        welcome = unshown = None
         if outcome == "admitted":
+            if at is not None:
+                writes.append(contacted(manifest["name"], at))
+            if _refused_at(view, manifest["name"]) is None:
+                writes.append(_manifest_size(manifest["name"], size, transport.MAX_FRAME_BYTES))
+            else:
+                unshown = size
             # nothing this transition writes moves a committed position
             welcome = {"catalogue": view.catalogue_id, "positions": welcome_positions(view, manifest)}
-        found.append(Admission(outcome, reason, manifest, welcome))
+        found.append(Admission(outcome, reason, manifest, welcome, unshown))
         return Decision(writes)
 
     committed = ledger.transition(decide)
@@ -108,7 +153,55 @@ def apply_hello(ledger: Ledger, message: str | bytes) -> Admission:
     return replace(admission, welcome={**admission.welcome, "generation": committed.generation})
 
 
-def _judge(view: View, hello: Mapping[str, Any], manifest: Mapping[str, Any]) -> tuple[str, str, list[Write]]:
+def _still_proven(view: View, node: str, proven: Proven) -> bool:
+    """Whether what the opening proved still holds of `node`: its key is the node's current one, or,
+    without a key, the node still never had one and the mode still asks for none."""
+    revoked = view.one("SELECT revoked_generation FROM nodes WHERE name = ?", (node,))
+    if revoked is None or revoked[0] is not None:
+        return False
+    current = view.one("SELECT key_id FROM node_keys WHERE node = ? AND current = 1", (node,))
+    if proven.key is None:
+        return current is None and proven.node_auth == "none"
+    return current is not None and current[0] == proven.key
+
+
+def welcomed(ledger: Ledger, admission: Admission) -> None:
+    """The welcome of an admitted hello was sent: its node stands refused ``manifest_too_large`` no
+    more, unless a notice came after the hello, and its size is the one `nodes` shows (C.3)."""
+    if admission.unshown is None:
+        return
+    manifest = admission.manifest
+
+    def decide(view: View) -> Decision:
+        refused = _refused_at(view, manifest["name"])
+        if refused is None:  # an earlier hello's welcome ended it: the newest one's size stays
+            newest = view.one("SELECT attempt FROM connection_attempts WHERE installation = ?", (manifest["identity"],))
+            superseded = newest is not None and newest[0] > manifest["attempt"]
+        else:
+            superseded = refused > admission.welcome["generation"]
+        if superseded:
+            return Decision()
+        return Decision([_manifest_size(manifest["name"], admission.unshown, transport.MAX_FRAME_BYTES)])
+
+    ledger.transition(decide)
+
+
+def _refused_at(view: View, node: str) -> int | None:
+    """The generation of the notice `node` stands refused for, None when it does not."""
+    return view.one("SELECT manifest_refused FROM nodes WHERE name = ?", (node,))[0]
+
+
+def _manifest_size(node: str, size: int, limit: int, *, refused: int | None = None) -> Write:
+    """What `nodes` shows of the node's last manifest (C.3); `refused` is a notice's generation."""
+    return Write(
+        "UPDATE nodes SET manifest_bytes = ?, manifest_limit = ?, manifest_refused = ? WHERE name = ?",
+        (size, limit, refused, node),
+    )
+
+
+def _judge(
+    view: View, hello: Mapping[str, Any], manifest: Mapping[str, Any], proven: Proven
+) -> tuple[str, str, list[Write]]:
     # 1. admission
     row = view.one("SELECT installation FROM nodes WHERE name = ?", (manifest["name"],))
     if row is None:
@@ -116,7 +209,9 @@ def _judge(view: View, hello: Mapping[str, Any], manifest: Mapping[str, Any]) ->
     installation = row[0]
     if manifest["identity"] != installation and seam.enabled("impostor_refused"):
         return "refused", IDENTITY_MISMATCH, []
-    if manifest["catalogue"] is None and manifest["entries"] and seam.enabled("first_binding_needs_empty_manifest"):
+    if not _still_proven(view, manifest["name"], proven) and seam.enabled("key_current_at_admission"):
+        return "refused", NODE_KEY_NOT_CURRENT, []
+    if manifest["catalogue"] is None and manifest.get("entries") and seam.enabled("first_binding_needs_empty_manifest"):
         return "refused", UNBOUND_MANIFEST, []
     last = view.one("SELECT attempt FROM connection_attempts WHERE installation = ?", (installation,))
     if last is not None and manifest["attempt"] <= last[0] and seam.enabled("drop_superseded_hello"):
@@ -124,7 +219,8 @@ def _judge(view: View, hello: Mapping[str, Any], manifest: Mapping[str, Any]) ->
     if stop_causes(view) and seam.enabled("stop_admission"):
         return "refused", STOPPED, []
 
-    verified = digest_verifies(hello)
+    notice = manifest["scan"] == MANIFEST_TOO_LARGE  # which has no manifest to digest
+    verified = notice or digest_verifies(hello)
     writes: list[Write] = []
     if (verified and manifest["scan"] == "ok") or seam.enabled("failed_scan_counts_attempt"):
         writes.append(
@@ -137,8 +233,15 @@ def _judge(view: View, hello: Mapping[str, Any], manifest: Mapping[str, Any]) ->
     if not verified:
         return "withdrawn", "bad_digest", writes
 
-    failed = manifest["scan"] != "ok" and seam.enabled("withdraw_on_failed_scan")
+    # a notice has no entry to read, whatever else: step 2 has its catalogue and generation alone to
+    # judge, and the link ends as at step 3
+    failed = notice or (manifest["scan"] != "ok" and seam.enabled("withdraw_on_failed_scan"))
     withdrawn = "launcher_mismatch" if manifest["scan"] == "launcher_mismatch" else "failed_scan"
+    if notice:
+        withdrawn = MANIFEST_TOO_LARGE
+        writes.append(
+            _manifest_size(manifest["name"], manifest["size"], manifest["limit"], refused=view.next_generation)
+        )
     if failed and not seam.enabled("header_before_withdrawal"):
         return "withdrawn", withdrawn, writes
     stops = header_stop_causes(view, manifest)  # 2
@@ -168,14 +271,14 @@ def header_stop_causes(view: View, manifest: Mapping[str, Any]) -> list[StopCaus
         stop("catalogue_mismatch", catalogue=manifest["catalogue"])
     if manifest["generation"] is not None and manifest["generation"] > view.generation:
         stop("gen_ahead", generation=manifest["generation"], committed=view.generation)
-    for mark in manifest["watermarks"]:
+    for mark in manifest.get("watermarks", ()):  # a notice has no position and no evidence
         row = view.one("SELECT cursor FROM event_cursors WHERE run_id = ? AND epoch = ?", (mark["run"], mark["epoch"]))
         committed = 0 if row is None else row[0]
         if mark["position"] > committed:
             stop("watermark_ahead", **mark, committed=committed)
         elif manifest["catalogue"] == view.catalogue_id and 0 < highest_epoch(view, mark["run"]) < mark["epoch"]:
             stop("unknown_assignment", **mark)
-    for logged in manifest["evidence"]:
+    for logged in manifest.get("evidence", ()):
         if logged["kind"] in STOP_CAUSES:
             stop(logged["kind"], logged=logged["id"], body=logged["body"])
         elif logged["kind"] == BINDING_REFUSAL_KIND:
@@ -234,10 +337,16 @@ def entry_stop_causes(view: View, manifest: Mapping[str, Any]) -> list[StopCause
 def _bound_as(view: View, command: str, binding: Mapping[str, Any]) -> bool:
     """Whether the catalogue binds the id `command`, and binds it as `binding` says."""
     row = view.one(
-        "SELECT run_id, epoch, assignment_id, kind, arguments FROM command_bindings WHERE command_id = ?",
+        "SELECT run_id, epoch, assignment_id, kind, arguments, principal, principal_name FROM command_bindings"
+        " WHERE command_id = ?",
         (command,),
     )
-    return row is not None and equality.same_binding(binding, dict(zip(equality.BINDING_FIELDS, row, strict=True)))
+    if row is None:
+        return False
+    *values, principal, name = row
+    bound = dict(zip(("run", "epoch", "assignment", "kind", "arguments"), values, strict=True))
+    bound["principal"] = None if principal is None else {"id": principal, "name": name}
+    return equality.same_binding(binding, bound)
 
 
 def _assignment(view: View, assignment: str) -> dict[str, Any] | None:

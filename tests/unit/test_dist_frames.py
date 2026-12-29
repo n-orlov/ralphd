@@ -10,6 +10,13 @@ from ralphd.dist.protocol.frames import FrameRefusal
 
 # the frame types P names, and which of them change durable state at the receiver (are numbered)
 EXPECTED_TYPES = {
+    "connect": False,
+    "join": False,
+    "challenge": False,
+    "proof": False,
+    "proceed": False,
+    "enrol": False,
+    "enrolled": False,
     "hello": False,
     "welcome": False,
     "assignment": True,
@@ -28,6 +35,13 @@ EXPECTED_TYPES = {
     "nack": False,
     "position_query": False,
     "heartbeat": False,
+    "open": False,
+    "grant": False,
+    "cancel": False,
+    "head": False,
+    "mark": False,
+    "end": False,
+    "error": False,
 }
 
 RUN = {"run": "run-1", "epoch": 1, "assignment": "asg-1"}
@@ -52,11 +66,12 @@ COMMAND = {
     "assignment": "asg-1",
     "kind": "note",
     "arguments": '{"text":"hi"}',
+    "principal": {"id": "local", "name": "local"},
     "generation": 5,
 }
 HELLO = {
     "type": "hello",
-    "version": 1,
+    "version": 2,
     "attempt": 1,
     "name": "node-a",
     "identity": "inst-a",
@@ -69,9 +84,18 @@ HELLO = {
     "digest": "0" * 64,
 }
 
+OPENING = {"version": 2, "name": "node-a", "identity": "inst-a", "key": "a" * 64}
+
 BODIES = {
+    "connect": OPENING,
+    "join": {**OPENING, "key": None},
+    "challenge": {"catalogue": "cat-1", "random": "b" * 64},
+    "proof": {"signature": "c" * 128},
+    "proceed": {"catalogue": "cat-1"},
+    "enrol": {"public_key": "d" * 64, "signature": "c" * 128, "token": "rdc_n_x"},
+    "enrolled": {},
     "hello": HELLO,
-    "welcome": {"version": 1, "catalogue": "cat-1", "generation": 4, "positions": []},
+    "welcome": {"version": 2, "catalogue": "cat-1", "generation": 4, "positions": []},
     "assignment": ASSIGNMENT,
     "resend": ASSIGNMENT,
     "command": COMMAND,
@@ -88,6 +112,13 @@ BODIES = {
     "nack": {"missing": 3},
     "position_query": {"run": "run-1", "epoch": 1},
     "heartbeat": {},
+    "open": {"call": 1, "operation": "status", "arguments": {"run": "run-1"}, "budget": 5000},
+    "grant": {"call": 1, "credit": 2},
+    "cancel": {"call": 1},
+    "head": {"call": 1, "length": None, "about": {}},
+    "mark": {"call": 1, "cursor": "c", "complete": None},
+    "end": {"call": 1},
+    "error": {"call": 1, "reason": "busy"},
 }
 
 
@@ -149,8 +180,10 @@ def test_every_missing_field_is_refused(frame_type: str) -> None:
 
 
 def test_only_a_hello_has_no_link_id() -> None:
-    assert not frames.SPECS["hello"].linked
-    assert all(frames.SPECS[t].linked for t in frames.FRAME_TYPES if t != "hello")
+    """And the frames of the opening, which come before it."""
+    unlinked = {"hello", "connect", "join", "challenge", "proof", "proceed", "enrol", "enrolled"}
+    assert set(frames.OPENING_TYPES) == unlinked - {"hello"}
+    assert {t for t in frames.FRAME_TYPES if not frames.SPECS[t].linked} == unlinked
     with pytest.raises(CodecError) as info:
         frames.decode_frame(frame_bytes("hello", link=1))
     assert info.value.reason == "unknown_field"
@@ -454,7 +487,8 @@ def test_hello_carries_the_protocol_version() -> None:
     frames.check_hello_version(hello)
 
 
-@pytest.mark.parametrize("version", [2, 3, 9999])
+# version 2 is this build's, so the case that was it takes another under the same id
+@pytest.mark.parametrize("version", [pytest.param(1, id="2"), 3, 9999])
 def test_an_unsupported_version_is_refused_with_a_reason(version: int) -> None:
     assert version not in frames.SUPPORTED_VERSIONS
     with pytest.raises(FrameRefusal) as info:
@@ -467,11 +501,11 @@ def test_an_unsupported_version_is_refused_with_a_reason(version: int) -> None:
 
 
 def test_a_hello_of_another_version_is_refused_by_version_even_with_other_fields() -> None:
-    future = codec.canonical_dumps({"type": "hello", "version": 2, "novelty": [1]})
+    future = codec.canonical_dumps({"type": "hello", "version": 3, "novelty": [1]})
     with pytest.raises(FrameRefusal) as info:
         frames.decode_frame(future)
     assert info.value.reason == "unsupported_version"
-    assert frames.PROTOCOL_VERSION == 1
+    assert frames.PROTOCOL_VERSION == 2
 
 
 def test_a_missing_or_malformed_version_is_a_codec_failure() -> None:
@@ -490,7 +524,7 @@ def test_the_version_check_names_a_non_hello() -> None:
 
 
 def test_the_welcome_echoes_a_version_too() -> None:
-    assert frames.decode_frame(frame_bytes("welcome"))["version"] == 1
+    assert frames.decode_frame(frame_bytes("welcome"))["version"] == 2
 
 
 # --- (3) the reserved types ---------------------------------------------------------------------

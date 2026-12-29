@@ -9,6 +9,9 @@ Three things hold of it:
   Those are called only where `ALONE` says, and the ledger's commit only under its lock;
 * the removal of any declared call, planted in a copy of its module, is reported.
 
+The last part holds this wave's checks (G.2): the new tables' writers, a principal for every write, a
+policy action for every route and verb, no way to a1's admission but the opening, and Decision 1's imports.
+
 The planted cases are many, so they are spread over modules that import the tables from here, each well
 under half its lane's limit: the removed calls here, the callees only named in
 `test_dist_structure_named.py` and `test_dist_structure_named_rest.py`, the removed guard asks in
@@ -37,8 +40,12 @@ from pathlib import Path
 
 import pytest
 
+from ralphd.dist.controller import policy
 from ralphd.dist.controller.guards import GUARDS
+from ralphd.dist.store import schema2
 from ralphd.dist.store.catalogue import CATALOGUE_TABLES
+from ralphd.testing.distfake import needs
+from tests.unit.test_dist_import_boundary import THIRD_PARTY_ALLOWED, _imports
 
 pytestmark = pytest.mark.component
 
@@ -536,19 +543,77 @@ def package_sources() -> dict[str, str]:
 # table itself, `_name[1]` the second column of one whose values are tuples
 CALLS: dict[str, str] = {
     # -- the controller: a worker's connection, its hello --
-    "controller.start.main": "&serve_forever _start",
-    "controller.start._start": ".serve",
+    "controller.start.main": "&serve_forever _start _recover controller.config.load_config",
+    "controller.start._start": "check_actions check_worker_listener check_directories open_catalogue .serve"
+    " controller.first_admin.start_step controller.refusals.Refusals.write_counts",
+    "controller.start._recover": "check_directories open_for_recovery controller.first_admin.recover",
+    "controller.first_admin.start_step": "_commit !no_token_per_restart",
+    "controller.first_admin.recover": "_commit",
+    "controller.first_admin._commit": "&_commit.record controller.ledger.Ledger.transition",
+    "controller.first_admin._commit.record": "controller.tokens.row_of controller.audit.acceptance_rows",
+    "controller.start.check_actions": "controller.policy.unlisted !unlisted_route_refused",
+    "controller.start.check_worker_listener": "!offloopback_needs_node_key",
+    "protocol.transport.dial": "!no_plaintext_off_loopback",
+    # -- the client of the API, a process of its own --
+    "client.cli.main": "_whoami _read _write",
+    "client.cli._write": "_session client.actions.perform",
+    "client.cli._session": "client.selection.select client.session.Session",
+    "client.cli._whoami": "_session client.session.Session.get",
+    "client.cli._read": "_session client.views.runs client.views.status client.views.tasks client.views.logs"
+    " client.views.iteration client.views.docs client.views.cost client.views.artifacts client.views.events"
+    " client.views.nodes client.views.wait _audit",
+    "client.cli._audit": "client.views.audit",
+    "client.views.runs": "_all",
+    "client.views.status": "client.session.Session.get*2",
+    "client.views.wait": "client.follow.Following.run client.session.Session.get",
+    "client.views.tasks": "client.session.Session.get",
+    "client.views.logs": "_tail _windows client.follow.Following.run",
+    "client.follow.Following.run": "Following._stream",
+    "client.views._tail": "_window",
+    "client.views._windows": "_window",
+    "client.views._window": "client.session.Session.open",
+    "client.views.iteration": "client.session.Session.pages _window _windows",
+    "client.views.docs": "client.session.Session.get client.session.Session.open",
+    "client.views.cost": "client.session.Session.get",
+    "client.views.artifacts": "client.pull.names_of client.pull.pull _show",
+    "client.views._show": "client.pull.download",
+    "client.views.events": "_all",
+    "client.views.nodes": "client.session.Session.get",
+    "client.views.audit": "_all",
+    "client.views._all": "client.session.Session.pages",
+    "client.follow.Following._stream": "client.session.Session.open",
+    "client.actions.perform": "_tokens client.writes.send",
+    "client.actions._tokens": "client.session.Session.pages",
+    "client.writes.send": "client.session.Session.reach client.session.Session.send",
+    "client.pull.pull": "names_of _file",
+    "client.pull._file": "download",
+    "client.pull.download": "client.session.Session.open",
+    "client.pull.names_of": "client.session.Session.pages",
+    "client.selection.select": "!token_stays_with_context",
+    "client.session.Session.get": "Session.open",
+    "client.session.Session.pages": "Session.get",
+    "client.session.Session.open": "Session.reach Session.send",
+    "client.session.Session.reach": "Session._same_controller client.connection.Connection.reach",
+    "client.session.Session.send": "client.connection.Connection.open",
+    "client.connection.Connection.reach": "Connection.connect",
+    "client.session.Session._same_controller": "client.connection.Connection.ask",
+    "client.connection.Connection.ask": "Connection.open Connection.read",
+    "client.connection.Connection.open": "Connection.connect",
+    "client.connection.Connection.connect": "!no_plaintext_off_loopback",
+    "controller.start.check_directories": "protocol.private.problem",
+    "protocol.private.problem": "!private_directories",
+    "protocol.names.too_long": "!node_names_are_bounded",
     "controller.start.serve_forever": "&controller.links.serve_link controller.admin_server.serve"
     " protocol.transport.listen",
-    "protocol.transport.listen": "&.handler",
-    "controller.links.serve_link": "accept_hello admit receive controller.delivery.end_link",
-    "controller.links.accept_hello": "controller.manifest_transition.apply_hello",
+    "protocol.transport.listen": "&.handler &listen.refuse_browser",
+    "controller.links.serve_link": "controller.opening.Openings.accepted _serve controller.opening.Openings.lost",
     "controller.manifest_transition.apply_hello": "&apply_hello.decide controller.ledger.Ledger.transition"
     " protocol.frames.decode_frame",
-    "controller.manifest_transition.apply_hello.decide": "_judge controller.manifest_entries.welcome_positions",
+    "controller.manifest_transition.apply_hello.decide":
+        "_judge controller.manifest_entries.welcome_positions controller.delivery.contacted",
     "controller.manifest_transition._judge": "header_stop_causes entry_stop_causes self_conflicts"
     " protocol.manifest.digest_verifies controller.manifest_entries.judge_entries controller.stop_holds.stop_writes"
-    " !impostor_refused !first_binding_needs_empty_manifest !drop_superseded_hello !stop_admission"
+    " !impostor_refused _still_proven !key_current_at_admission !first_binding_needs_empty_manifest !drop_superseded_hello !stop_admission"
     " !failed_scan_counts_attempt !withdraw_on_failed_scan !header_before_withdrawal !stop_records_every_cause"
     " !manifest_self_consistent",
     "controller.manifest_transition.header_stop_causes": "_bound_as",
@@ -593,6 +658,9 @@ CALLS: dict[str, str] = {
     " protocol.ordering.Inbound.offer protocol.ordering.Inbound.next !dispose_refused_frames",
     "controller.links._decoded": "protocol.frames.decode_frame",
     "controller.links._control": "controller.delivery.retransmit",
+    "controller.delivery.commit_contact.record": "contacted",
+    "controller.delivery.commit_contact": "&commit_contact.record controller.ledger.Ledger.transition",
+    "controller.delivery.record_contact": "commit_contact",
     "controller.assignments.receive_frame": "&receive_frame.stops &receive_frame.holds &receive_frame.duplicate"
     " &receive_frame.ordinary controller.classification.receive",
     "controller.classification.receive": "&receive.decide controller.ledger.Ledger.transition",
@@ -614,7 +682,8 @@ CALLS: dict[str, str] = {
     " !first_tuple_final",
     "controller.events.contradiction": "protocol.equality.same_event !seq_gap_is_contradiction !nothing_above_final",
     # -- the controller: the welcome, dispatch and sends --
-    "controller.links.admit": "welcome controller.assignments.resends_for controller.assignments.hand_out"
+    "controller.links.admit": "welcome controller.manifest_transition.welcomed controller.assignments.resends_for"
+    " controller.assignments.hand_out"
     " controller.commands.hand_out controller.assignments.dispatch controller.ledger.Ledger.read*2",
     "controller.assignments.dispatch": "_assign hand_out controller.ledger.Ledger.transition",
     "controller.assignments._assign": "!stop_admission !hold_admission !owner_check",
@@ -631,6 +700,8 @@ CALLS: dict[str, str] = {
     "controller.assignments.sendable": "_may_resend superseded",
     "controller.delivery.send_numbered": "arm",
     "controller.delivery.arm": "&_interval protocol.clock.SystemClock.call_later",
+    "controller.delivery.record_disconnect": "&record_disconnect.decide controller.ledger.Ledger.transition",
+    "controller.delivery.record_disconnect.decide": "_dial_is_due contacted !refused_dials_are_bounded",
     "protocol.clock.SystemClock.call_later": "&.callback",
     "controller.delivery._interval": "retransmit",
     "controller.delivery.retransmit": "&retransmit.look controller.ledger.Ledger.read",
@@ -645,23 +716,98 @@ CALLS: dict[str, str] = {
     # -- the controller: the admin verbs --
     "controller.admin_server.serve": "&_connection",
     "controller.admin_server._connection": "Admin.handle",
-    "controller.admin_server.Admin.handle": "Admin._verbs",
-    "controller.admin_server.Admin._verbs": "Admin._register Admin._submit Admin._resume Admin._command Admin._abort",
-    "controller.admin_server.Admin._register": "&Admin._register.decide controller.ledger.Ledger.transition",
-    "controller.admin_server.Admin._register.decide": "_refuse_under_stop",
+    "controller.admin_server.Admin.handle": "Admin._authenticate Admin._verbs",
+    "controller.admin_server.Admin._authenticate": "&Admin._authenticate.judged controller.ledger.Ledger.read"
+    " Admin._tally",
+    "controller.admin_server.Admin._authenticate.judged": "controller.credentials.judge !socket_needs_principal",
+    "controller.admin_server.Admin._snapshot": "&Admin._snapshot.judged controller.ledger.Ledger.read",
+    "controller.admin_server.Admin._snapshot.judged": "controller.authority.still_holds .look",
+    "controller.admin_server.Admin._list": "Admin._asked Admin._snapshot controller.reads.page",
+    "controller.admin_server.Admin._nodes": "Admin._asked Admin._snapshot controller.reads.nodes",
+    "controller.admin_server.Admin._catalogue": "Admin._asked Admin._snapshot &controller.reads.catalogue",
+    "controller.admin_server.Admin._asked": "Admin._authorize",
+    "controller.credentials.judge": "_refused*5 controller.authority.standing controller.tokens.match",
+    "controller.credentials._refused": "!one_credential",
+    "controller.authority.still_holds": "standing !authority_at_commit",
+    "controller.admin_server.Admin._authorize": "controller.policy.action_of controller.policy.allowed",
+    "controller.admin_server.Admin._read": "controller.writes.refused Admin._tally",
+    "controller.admin_server.Admin._tally": "controller.refusals.Refusals.tally",
+    # -- the controller: counted refusals --
+    "controller.refusals.Refusals.tally": "Refusals.write_counts Refusals._commit Refusals._arm",
+    "controller.refusals.Refusals.write_counts": "Refusals._commit",
+    "controller.refusals.Refusals._arm": "&Refusals._due protocol.clock.SystemClock.call_later",
+    "controller.refusals.Refusals._due": "Refusals._arm Refusals.write_counts",
+    "controller.refusals.Refusals._commit": "&Refusals._commit.decide controller.ledger.Ledger.transition",
+    "controller.refusals.Refusals._commit.decide": "controller.audit.refusal_rows",
+    "controller.admin_server.Admin._verbs": "Admin._write",
+    "controller.admin_server.Admin._write": "Admin._written Admin.perform !authorized_is_performed",
+    "controller.admin_server.Admin.perform": "Admin._effects Admin._bound",
+    "controller.admin_server.Admin._effects": "Admin._register Admin._submit Admin._resume Admin._backup",
+    "controller.admin_server.Admin._register": "&Admin._register.register Admin._commit controller.delivery.key_changed",
+    "controller.admin_server.Admin._register.register": "_refuse_under_stop controller.enrolment.close_open"
+    " !key_change_closes_tokens",
     "controller.admin_server._refuse_under_stop": "!stop_admission",
-    "controller.admin_server.Admin._submit": "&Admin._submit.decide controller.ledger.Ledger.transition"
+    "controller.admin_server.Admin._written": "Admin._authorize typed controller.writes.refused",
+    "controller.admin_server.typed": "_request",
+    "controller.admin_server._request": "protocol.names.too_long*3",
+    "controller.writes.refused": "&refused.row controller.ledger.Ledger.transition",
+    "controller.writes.refused.row": "controller.audit.refusal_rows",
+    "controller.admin_server.Admin._commit": "&Admin._commit.decide controller.writes.commit",
+    "controller.admin_server.Admin._commit.decide": "controller.writes.earlier .effect controller.audit.replay_rows"
+    " controller.audit.acceptance_rows",
+    "controller.writes.commit": "&commit.decide commit.decide"
+    " controller.ledger.Ledger.transition*3 !judged_in_one_step",
+    "controller.writes.commit.decide": "controller.authority.still_holds .judge controller.audit.refusal_rows",
+    "controller.writes.earlier": "!request_bound_once !retry_same_principal",
+    "controller.audit.acceptance_rows": "_row",
+    "controller.audit.replay_rows": "_row",
+    "controller.audit.refusal_rows": "_row",
+    "controller.audit.backup_started": "_row",
+    "controller.admin_server.Admin._backup": "&Admin._backup.begin controller.writes.commit",
+    "controller.admin_server.Admin._backup.begin": "controller.writes.earlier controller.audit.replay_rows"
+    " controller.audit.backup_started",
+    "controller.audit._row": "audit_row !audit_with_write",
+    "controller.admin_server.Admin._submit": "&Admin._submit.submit Admin._commit"
     " controller.assignments.dispatch",
-    "controller.admin_server.Admin._submit.decide": "_refuse_under_stop !hold_admission !owner_check",
-    "controller.admin_server.Admin._resume": "controller.assignments.resume",
-    "controller.assignments.resume": "_resume hand_out controller.ledger.Ledger.transition",
-    "controller.assignments._resume": "!stop_admission !hold_admission !owner_check !resume_needs_verdict",
-    "controller.admin_server.Admin._command": "Admin._bound",
-    "controller.admin_server.Admin._abort": "Admin._bound",
-    "controller.admin_server.Admin._bound": "controller.commands.request",
-    "controller.commands.request": "_bind hand_out controller.ledger.Ledger.transition",
-    "controller.commands._bind": "protocol.equality.same_binding !id_bound_once !stop_admission !hold_admission"
-    " !abort_needs_live_link !command_refused_offline",
+    "controller.admin_server.Admin._submit.submit": "_refuse_under_stop !hold_admission !owner_check",
+    "controller.admin_server.Admin._resume": "&Admin._resume.resume Admin._commit"
+    " controller.assignments.hand_out",
+    "controller.admin_server.Admin._resume.resume": "controller.assignments.resume_decision",
+    "controller.assignments.resume_decision":
+        "require_run !stop_admission !hold_admission !owner_check !resume_needs_verdict",
+    "controller.admin_server.Admin._bound": "controller.commands.bind",
+    "controller.commands.bind": "&bind.decide controller.writes.commit hand_out",
+    "controller.commands.bind.decide": "_bind",
+    "controller.commands._bind": "controller.writes.earlier protocol.equality.same_binding !id_bound_once"
+    " controller.assignments.require_run !stop_admission !hold_admission !abort_needs_live_link"
+    " !command_refused_offline"
+    " controller.audit.replay_rows controller.audit.acceptance_rows",
+    # -- the controller: the token writes --
+    "controller.api._create_token": "controller.tokens.create",
+    "controller.api._revoke_token": "controller.tokens.revoke",
+    # -- the controller: the writes the API shares with the socket, and its node writes --
+    "controller.api._perform": "controller.admin_server.Admin.perform",
+    "controller.api._submit_asked": "_as_line",
+    "controller.api._resume_asked": "_as_line",
+    "controller.api._abort_asked": "_as_line",
+    "controller.api._command_asked": "_as_line",
+    "controller.api._as_line": "controller.admin_server.typed",
+    "controller.api._issue_enrolment": "controller.enrolment.issue",
+    "controller.api._revoke_node": "controller.enrolment.revoke",
+    "controller.api._enrolment_asked": "controller.enrolment.shape",
+    "controller.tokens.create": "&create.judge controller.writes.commit",
+    "controller.tokens.create.judge": "controller.writes.earlier controller.audit.replay_rows"
+    " controller.policy.grants*3 !no_wider_delegation mint row_of controller.audit.acceptance_rows",
+    "controller.tokens.revoke": "&revoke.judge controller.writes.commit",
+    "controller.tokens.revoke.judge": "controller.writes.earlier controller.audit.replay_rows"
+    " controller.audit.acceptance_rows",
+    # -- the controller's start over a version 1 catalogue --
+    "controller.start.open_catalogue": "store.upgrading.inspect_upgrade &store.upgrading.check_migrated"
+    " store.catalogue.migrate",
+    "store.upgrading.check_migrated": "store.consistency.check_consistency",
+    "store.upgrading.inspect_upgrade": "&inspect_upgrade.then store.consistency.inspect",
+    "store.upgrading.inspect_upgrade.then": "judge",
+    "store.upgrading.judge": "!upgrade_needs_drain",
     # -- the protocol's own decisions --
     "protocol.equality.same_assignment": "_same",
     "protocol.equality.same_binding": "_same",
@@ -675,18 +821,33 @@ CALLS: dict[str, str] = {
     "protocol.ordering.Inbound.offer": "!link_order",
     "protocol.ordering.Inbound.next": "!link_order",
     # -- the worker: start, link and scan --
-    "worker.start.main": "sole_worker serve_forever",
+    "worker.start.main":
+        "load_config check_directories sole_worker check_installation serve_forever identify join",
+    "worker.start.identify": "sole_worker check_installation require_format worker.keys.registrable",
+    "worker.start.join": "sole_worker check_installation require_format worker.join.enrol",
+    "worker.join.enrol":
+        "worker.keys.new_candidate*2 _offer !dead_candidate_replaced worker.keys.promote",
+    "worker.join._offer": "worker.link.SocketLink.open worker.link.SocketLink.enrol",
+    "worker.link.SocketLink.enrol": "!token_withheld_on_mismatch",
+    "worker.start.load_config": "protocol.names.too_long",
+    "worker.start.check_directories": "protocol.private.problem",
+    "worker.start.check_installation": "_identity*2",
+    "worker.start._identity": "protocol.names.too_long",
     "worker.start.sole_worker": "!worker_locked",
     "worker.start.serve_forever": "&serve_forever.session worker.link.stay_linked"
     " worker.records.WorkerRecords.unfinish_begun"
     " &worker.launcher_client.LauncherClient.bind worker.commands.Commands.reissue worker.ingest.Ingestor.run"
-    " worker.launch.Launches.run",
+    " worker.launch.Launches.run &worker.keys.promote",
+    "worker.keys.promote": "!promote_only_proven",
     "worker.start.serve_forever.session": "worker.session.Session",
-    "worker.link.stay_linked": "worker.scan.greet .session SocketLink.serve &worker.session.Session.handle",
-    "worker.link.SocketLink.serve": ".handle",
+    "worker.link.stay_linked": "worker.scan.greet &stay_linked.dial .session SocketLink.serve &worker.session.Session.handle",
+    "worker.link.stay_linked.dial": "SocketLink.open SocketLink.authenticate",
+    "worker.link.SocketLink.open": "protocol.transport.dial",
+    "worker.link.SocketLink.serve": ".handle SocketLink._read SocketLink._serve_call SocketLink._start_writer",
     "worker.scan.greet": "Scanner.hello",
     "worker.scan.Scanner.hello": "Scanner._scan",
-    "worker.scan.Scanner._scan": ".bind Scanner._until_stable Scanner._entries !failed_scan_header_only",
+    "worker.scan.Scanner._scan": ".bind Scanner._until_stable Scanner._entries !failed_scan_header_only"
+    " !oversize_evidence_kept Scanner._fitted",
     "worker.scan.Scanner._until_stable": "Scanner._read*2 !scan_until_stable",
     "worker.scan.Scanner._read": "Scanner._observe",
     "worker.scan.Scanner._observe": "!log_every_foreign_lock !evidence_logged_before_send",
@@ -745,7 +906,8 @@ CALLS: dict[str, str] = {
     "worker.launch.Launches.run": "Launches.start_pending",
     "worker.launch.Launches.start_pending": "worker.records.superseded !no_start_without_frame",
     # -- the launcher --
-    "launcher.server.main": "serve_forever launcher.launcher.Launcher.open",
+    "launcher.server.main": "check_directories serve_forever launcher.launcher.Launcher.open",
+    "launcher.server.check_directories": "protocol.private.problem",
     "launcher.server.serve_forever": "serve _poll_forever",
     "launcher.server.serve": "&_connection",
     "launcher.server._connection": "launcher.launcher.Launcher.handle",
@@ -769,57 +931,301 @@ CALLS: dict[str, str] = {
     "launcher.launcher.Launcher._start": "Launcher._decide_never_started !starting_before_spawn",
     "launcher.launcher.Launcher._end_before_start": "Launcher._decide_never_started !probe_before_never_started",
     "launcher.launcher.Launcher._decide_never_started": "!lock_held_across_decision",
+    # -- the opening of a link (PRD C.2), at both ends --
+    "controller.links._serve": "controller.opening.hear accept_hello admit receive controller.delivery.end_link"
+    " controller.opening.count*3 controller.opening.Openings.welcomed controller.service.take_data _deliver"
+    " controller.delivery.record_contact controller.delivery.commit_contact",
+    # -- the run service's frames (PRD E.1) --
+    "controller.links.receive": "_take controller.service.take_text",
+    "controller.service.take_text": "controller.assignments.receive_frame !service_changes_nothing"
+    " controller.credit.Account.ended",
+    # -- the run service's credit (PRD E.2) --
+    "controller.service.take_data": "controller.credit.Account.received",
+    "controller.credit.Account.received": "Account._lend !credit_bounds_sender !credit_conserved",
+    "controller.credit.Account.ended": "Account._end Account._lend",
+    "controller.credit.Account._end": "Account._release !credit_freed_when_consumed",
+    "controller.credit.Account._lend": "Account._grant_one !credit_reserved_per_call",
+    "worker.link.SocketLink._read": "SocketLink._serve_call !service_passes_the_backlog",
+    # -- the run service's calls: their deadlines, disposal and one ending (E.1, E.2) --
+    "controller.links.accept_hello": "controller.delivery.record_disconnect controller.delivery.drop_link"
+    " controller.manifest_transition.apply_hello &_call_overdue",
+    "controller.links._call_overdue": "controller.delivery.end_link",
+    "controller.calling.LinkCalls.open": "Call._arm",
+    "controller.calling.Call._arm": "&Call._due protocol.clock.SystemClock.call_later",
+    "controller.calling.Call._due": "Call._dispose !cancel_is_bounded !unsent_open_is_bounded",
+    "controller.calling.Call.leave": "Call._dispose",
+    "controller.calling.Call._dispose": "!abandoned_call_is_disposed",
+    "controller.config.load_config": "!call_limit_covers_heartbeat",
+    # -- the worker's reading for a call (E.2) --
+    "worker.link.SocketLink._serve_call": "SocketLink.opener",
+    "worker.link.SocketLink.opener": "worker.reading.Readers.serve",
+    "worker.reading.Readers.serve": "_Reading.run",
+    "worker.reading._Reading.run": "_Reading._send",
+    "worker.reading._Reading._send": "_Reading._step*2",
+    "worker.reading._Reading._step": "Pool.drop !disk_read_is_bounded",
+    "worker.reading.Pool.drop": "!hung_read_keeps_its_thread",
+    # -- the history reads (E.4) --
+    "controller.history.Read.__call__": "Read._admit Read._answer Read._refuse controller.calling.Call.leave _leaving",
+    "controller.history.Read._refuse": "controller.history.refuse",
+    "controller.history.refuse": "!history_unavailable_is_said",
+    "controller.history.Read._answer": "!last_byte_waits_for_end",
+    "controller.history._leaving": "controller.calling.Call.leave",
+    "controller.history.Read._admit":
+        "&Read._admit.look controller.ledger.Ledger.read controller.calling.LinkCalls.open",
+    "controller.history.Read._admit.look": "controller.authority.still_holds",
+    "worker.history.File.head": "Run.open",
+    "worker.history.File.check": "_again",
+    "worker.history._again": "Run.open",
+    "worker.history.Window._open": "_sized _line_start _offset _after",
+    "worker.history._sized": "_latest _record _found",
+    "worker.history._found": "Run.open",
+    "worker.history._line_start": "_log_file",
+    "worker.history.Window.read": "_log_file Window.check",
+    "worker.history.Window.check": "_log_file",
+    "worker.history._log_file": "_again",
+    "worker.history._listing": "Run.open",
+    "worker.history._page": "_latest _record",
+    "worker.history._cost": "_latest _record",
+    "worker.history._latest": "_numbered",
+    "worker.history._numbered": "worker.confine.list_confined",
+    "worker.history._record": "_content _last_epoch",
+    "worker.history._last_epoch": "worker.confine.list_confined",
+    "worker.history._content": "Run.open",
+    "worker.history.Run.open": "worker.confine.open_confined",
+    # the follower of a run's logs, at both ends
+    "worker.following.Following._open": "worker.history._numbered worker.history._sized worker.history._line_start"
+    " Following._placed Following._before",
+    "worker.following.Following._placed":
+        "worker.history._numbered worker.history._record worker.history._found",
+    "worker.following.Following._before": "worker.history._found",
+    "worker.following.Following.read": "Following._look",
+    "worker.following.Following._look":
+        "worker.history._numbered worker.history._record Following._frame Following._over",
+    "worker.following.Following._frame": "worker.history.Run.open Following._cut",
+    "worker.following.Following._over": "!log_end_is_proven",
+    "controller.following.Follower.__init__": "Follower._look",
+    "controller.following.Follower.next": "Follower._step controller.calling.Call.take",
+    "controller.following.Follower.close": "controller.calling.Call.leave",
+    "controller.following.Follower._step":
+        "Follower._open Follower._over Follower._moved_on Follower._give_up Follower._wait",
+    "controller.following.Follower._over": "Follower._moved_on Follower._give_up",
+    "controller.following.Follower._moved_on": "Follower._look !late_error_is_for_its_epoch",
+    "controller.following.Follower._open": "Follower._look Follower._say controller.calling.LinkCalls.open",
+    "controller.following.Follower._give_up": "controller.calling.Call.leave",
+    "controller.following.Follower._look":
+        "&Follower._look.look controller.ledger.Ledger.read",
+    "controller.following.Follower._look.look": "controller.authority.still_holds",
+    # the log stream of the API
+    "controller.streaming.LogStream.__call__":
+        "controller.following.Follower controller.following.Follower.close controller.history.refuse"
+        " _Token.judged _Stall _Stall.watch _Viewer.run",
+    "controller.streaming._Token.judged": "_Token._look_later",
+    "controller.streaming._Token._look_later": "&_Token._look protocol.clock.SystemClock.call_later",
+    "controller.streaming._Token._look": "&_Token._look.look controller.ledger.Ledger.read _Token._look_later",
+    "controller.streaming._Token._look.look": "controller.authority.still_holds",
+    "controller.streaming._Viewer.run":
+        "controller.following.Follower.next controller.following.Follower.verdict _Viewer._tell",
+    "controller.streaming._Viewer._tell": "_cut !stream_resumes_exactly",
+    "controller.following.Follower.verdict": "&Follower.verdict.look controller.ledger.Ledger.read",
+    "controller.following.Follower.verdict.look": "controller.authority.still_holds",
+    # the event stream of the API
+    "controller.streaming.EventStream.__call__":
+        "EventStream._admit controller.history.refuse _Token.judged _Stall _Stall.watch _Events.run",
+    # the stall of a stream's viewer, which a timer of its own looks at
+    "controller.streaming._Stall.watch": "_Stall._look_later",
+    "controller.streaming._Stall._look_later": "&_Stall._look protocol.clock.SystemClock.call_later",
+    "controller.streaming._Stall._look": "_Stall.noticed _Stall._stalled _Stall._look_later",
+    "controller.streaming._Stall.noticed": "!stall_is_blocked_output",
+    "controller.streaming.EventStream._admit": "&EventStream._admit.look controller.ledger.Ledger.read",
+    "controller.streaming.EventStream._admit.look":
+        "controller.authority.still_holds controller.assignments.require_run",
+    "controller.streaming._Events.run": "_Events._read",
+    "controller.streaming._Events._read": "&_Events._read.look controller.ledger.Ledger.read",
+    "controller.streaming._Events._read.look": "controller.authority.still_holds",
+    "worker.confine.open_confined": "_walk !path_confined",
+    "worker.confine.list_confined": "!path_confined",
+    # -- the one writer of each side (E.3) --
+    "controller.links._deliver": "protocol.writer.Writer.run",
+    "worker.link.SocketLink._start_writer": "SocketLink._write",
+    "worker.link.SocketLink._write": "protocol.writer.Writer.run",
+    "protocol.writer.Writer.run": "Writer.next",
+    "protocol.writer.Writer.next": "!control_before_bulk !bulk_not_starved",
+    "controller.calling.LinkCalls.urgent": "Call.hand !endings_do_not_queue",
+    "worker.serving.ServedCalls.urgent": "ServedCall.turn ServedCalls._hand !endings_do_not_queue",
+    "worker.serving.ServedCalls.turn": "ServedCall.turn ServedCalls._hand",
+    "worker.serving.ServedCall.turn": "ServedCall.pop*2 !endings_do_not_queue",
+    "worker.serving.ServedCall.ready": "!endings_do_not_queue",
+    "worker.serving.ServedCall.take": "ServedCall.cancel",
+    "worker.serving.ServedCall.cancel": "ServedCall._decide",
+    "worker.serving.ServedCall._decide": "!call_ends_once",
+    "controller.opening.Openings.accepted": "count",
+    "controller.opening.count": "controller.refusals.Refusals.tally",
+    "controller.opening.hear": "_stages count",
+    "controller.opening._stages": "_staged*3 _judge _proves _send*4 controller.delivery.record_disconnect"
+    " controller.ledger.Ledger.read*2 controller.enrolment.enrol",
+    # -- enrolment (PRD C.4, C.5) --
+    "controller.enrolment.enrol": "_offered_key &enrol.decide enrol.decide controller.ledger.Ledger.transition*3"
+    " controller.delivery.key_changed !enrol_atomic",
+    "controller.enrolment.enrol.decide": "_presented controller.enrolment.close_open controller.audit.replay_rows"
+    " controller.audit.acceptance_rows !stop_admission !dead_key_stays_dead !key_change_closes_tokens",
+    "controller.enrolment.issue": "&issue.judge controller.writes.commit",
+    "controller.enrolment.issue.judge": "controller.writes.earlier controller.audit.replay_rows"
+    " controller.enrolment.close_open controller.audit.acceptance_rows !stop_admission !one_open_token",
+    "controller.enrolment.shape": "protocol.names.too_long",
+    "controller.enrolment.revoke": "&revoke.judge controller.writes.commit controller.delivery.key_changed",
+    "controller.enrolment.revoke.judge": "controller.writes.earlier controller.audit.replay_rows"
+    " controller.enrolment.close_open controller.audit.acceptance_rows !key_change_closes_tokens",
+    "controller.delivery.key_changed": "drop_link !key_change_ends_link",
+    "controller.opening._staged": "_version_1_hello protocol.frames.fits_the_opening protocol.frames.decode_frame",
+    "controller.opening._judge": "!impostor_refused",
+    "protocol.frames.fits_the_opening": "!opening_always_fits",
+    "protocol.transport.listen.refuse_browser": ".browser",
+    "worker.link.SocketLink.authenticate": "SocketLink._opening*2 !mismatch_reaches_the_stop",
+    "worker.link.SocketLink._opening": "protocol.frames.fits_the_opening protocol.frames.decode_frame",
+    "worker.scan.Scanner._fitted": "!oversize_notice_is_fixed_size",
 }
 
 # the required entry points, each with the guards it has to reach: what the outside world drives
 ENTRIES: dict[str, str] = {
+    # a command of the client
+    "client.cli.main":
+        "no_plaintext_off_loopback token_stays_with_context",
     # the controller process
     "controller.start.main":
-        "abort_bars_launch abort_needs_live_link causes_before_apply codec_before_compare command_refused_offline "
+        "abort_bars_launch abort_needs_live_link audit_with_write authority_at_commit authorized_is_performed bulk_not_starved control_before_bulk causes_before_apply "
+        "call_limit_covers_heartbeat codec_before_compare command_refused_offline credit_bounds_sender credit_conserved credit_freed_when_consumed credit_reserved_per_call "
+        "dead_key_stays_dead enrol_atomic key_change_closes_tokens key_change_ends_link "
         "command_state_at_send dispose_refused_frames drop_superseded_hello end_link_on_dead_frame "
         "entry_agrees_with_launcher epoch_check every_entry_cause failed_scan_counts_attempt final_not_below_buffered "
         "first_binding_needs_empty_manifest first_tuple_final frame_agrees_with_launcher header_before_withdrawal "
-        "held_evidence_still_judged hold_admission holds_never_lift id_bound_once impostor_refused ledger_atomic "
+        "held_evidence_still_judged hold_admission holds_never_lift id_bound_once impostor_refused "
+        "judged_in_one_step key_current_at_admission ledger_atomic "
         "link_order live_vs_completion_pending live_vs_never_started lock_read_by_holder manifest_digest_check "
         "manifest_self_consistent missing_check_own_only missing_record_after_tuple missing_record_holds "
-        "nothing_above_final observation_beside_any_record other_root_is_copy owned_by_reporter owner_check "
-        "readopt_pending_live record_equality resend_only_if_assignable resume_needs_verdict send_revalidates "
-        "seq_gap_is_contradiction settled_orphan_record_missing stop_admission stop_records_every_cause stop_terminal "
-        "tuple_validated unlisted_pair_holds welcome_names_own_only withdraw_on_failed_scan",
+        "no_token_per_restart node_names_are_bounded nothing_above_final observation_beside_any_record offloopback_needs_node_key "
+        "one_credential "
+        "opening_always_fits other_root_is_copy "
+        "owned_by_reporter owner_check private_directories "
+        "readopt_pending_live record_equality refused_dials_are_bounded request_bound_once resend_only_if_assignable resume_needs_verdict retry_same_principal send_revalidates "
+        "seq_gap_is_contradiction service_changes_nothing settled_orphan_record_missing socket_needs_principal stop_admission stop_records_every_cause stop_terminal "
+        "tuple_validated unlisted_pair_holds unlisted_route_refused upgrade_needs_drain welcome_names_own_only "
+        "withdraw_on_failed_scan",
     # a worker's connection
     "controller.links.serve_link":
-        "abort_bars_launch causes_before_apply codec_before_compare command_state_at_send dispose_refused_frames "
+        "abort_bars_launch causes_before_apply codec_before_compare command_state_at_send dispose_refused_frames credit_bounds_sender credit_conserved credit_freed_when_consumed credit_reserved_per_call "
+        "dead_key_stays_dead enrol_atomic key_change_closes_tokens key_change_ends_link stop_admission "
         "drop_superseded_hello end_link_on_dead_frame entry_agrees_with_launcher epoch_check every_entry_cause "
         "failed_scan_counts_attempt final_not_below_buffered first_binding_needs_empty_manifest first_tuple_final "
         "frame_agrees_with_launcher header_before_withdrawal held_evidence_still_judged hold_admission "
-        "holds_never_lift impostor_refused ledger_atomic link_order live_vs_completion_pending live_vs_never_started "
+        "holds_never_lift impostor_refused key_current_at_admission ledger_atomic link_order live_vs_completion_pending live_vs_never_started "
         "lock_read_by_holder manifest_digest_check manifest_self_consistent missing_check_own_only "
         "missing_record_after_tuple missing_record_holds nothing_above_final observation_beside_any_record "
-        "other_root_is_copy owned_by_reporter owner_check readopt_pending_live record_equality "
-        "resend_only_if_assignable send_revalidates seq_gap_is_contradiction settled_orphan_record_missing "
+        "opening_always_fits "
+        "other_root_is_copy owned_by_reporter owner_check readopt_pending_live record_equality refused_dials_are_bounded "
+        "resend_only_if_assignable send_revalidates seq_gap_is_contradiction service_changes_nothing settled_orphan_record_missing "
         "stop_admission stop_records_every_cause stop_terminal tuple_validated unlisted_pair_holds "
         "welcome_names_own_only withdraw_on_failed_scan",
     # an operator's request
     "controller.admin_server.Admin.handle":
-        "abort_bars_launch abort_needs_live_link command_refused_offline command_state_at_send end_link_on_dead_frame "
-        "epoch_check hold_admission id_bound_once ledger_atomic owner_check record_equality resend_only_if_assignable "
+        "abort_bars_launch abort_needs_live_link audit_with_write authority_at_commit authorized_is_performed "
+        "command_refused_offline command_state_at_send judged_in_one_step one_credential socket_needs_principal "
+        "end_link_on_dead_frame key_change_closes_tokens key_change_ends_link "
+        "epoch_check hold_admission id_bound_once ledger_atomic node_names_are_bounded owner_check record_equality "
+        "request_bound_once resend_only_if_assignable retry_same_principal "
         "resume_needs_verdict send_revalidates stop_admission",
+    # the reads, which the verb table holds as functions to run, one of them bound to its kind
+    "controller.admin_server.Admin._list": "authority_at_commit",
+    "controller.admin_server.Admin._nodes": "authority_at_commit",
+    "controller.admin_server.Admin._catalogue": "authority_at_commit",
+    # an operator's line that is refused before it is a request; `handle` declares what a request comes to
+    "controller.admin_server.Admin._read":
+        "audit_with_write ledger_atomic",
+    # the token writes, which the API alone offers
+    "controller.api._create_token":
+        "audit_with_write authority_at_commit judged_in_one_step ledger_atomic no_wider_delegation request_bound_once"
+        " retry_same_principal",
+    "controller.api._revoke_token":
+        "audit_with_write authority_at_commit judged_in_one_step ledger_atomic request_bound_once retry_same_principal",
+    # the writes the API shares with the socket: its shapes, and what performs them
+    "controller.api._submit_asked": "node_names_are_bounded",
+    "controller.api._resume_asked": "node_names_are_bounded",
+    "controller.api._abort_asked": "node_names_are_bounded",
+    "controller.api._command_asked": "node_names_are_bounded",
+    "controller.api._perform":
+        "abort_bars_launch abort_needs_live_link audit_with_write authority_at_commit command_refused_offline "
+        "command_state_at_send end_link_on_dead_frame epoch_check hold_admission id_bound_once judged_in_one_step "
+        "ledger_atomic owner_check record_equality request_bound_once resend_only_if_assignable "
+        "resume_needs_verdict retry_same_principal send_revalidates stop_admission",
+    # the issue of an enrolment token, which the API alone offers, and its shape
+    "controller.api._issue_enrolment":
+        "audit_with_write authority_at_commit judged_in_one_step ledger_atomic one_open_token request_bound_once retry_same_principal"
+        " stop_admission",
+    "controller.api._enrolment_asked":
+        "node_names_are_bounded",
+    # a node's revocation, which the API alone offers
+    "controller.api._revoke_node":
+        "audit_with_write authority_at_commit judged_in_one_step key_change_closes_tokens key_change_ends_link ledger_atomic"
+        " request_bound_once retry_same_principal",
+    # the offline recovery of an admin token
+    "controller.first_admin.recover":
+        "audit_with_write ledger_atomic",
+    # a refusal that is counted: of a read, or of a line by a caller who presents a credential
+    "controller.admin_server.Admin._tally":
+        "audit_with_write ledger_atomic",
     # the retransmission timer
     "controller.delivery._interval":
         "end_link_on_dead_frame",
+    # the run service's calls, which no route makes yet: a call, its client leaving, and a controller's frame
+    # a history read of the API, and the operations of a worker that answer it
+    # a follower of a run's logs, which the log stream of the API makes, and the worker's body that answers it
+    "controller.streaming.LogStream.__call__":
+        "abandoned_call_is_disposed authority_at_commit cancel_is_bounded history_unavailable_is_said "
+        "late_error_is_for_its_epoch stall_is_blocked_output stream_resumes_exactly unsent_open_is_bounded",
+    "controller.streaming.EventStream.__call__":
+        "authority_at_commit history_unavailable_is_said stall_is_blocked_output",
+    "controller.following.Follower.verdict": "authority_at_commit",
+    "controller.following.Follower.__init__": "authority_at_commit",
+    "controller.following.Follower.next":
+        "abandoned_call_is_disposed authority_at_commit cancel_is_bounded late_error_is_for_its_epoch "
+        "unsent_open_is_bounded",
+    "controller.following.Follower.close": "abandoned_call_is_disposed",
+    "worker.following.Following._open": "path_confined",
+    "worker.following.Following.read": "log_end_is_proven path_confined",
+    "controller.history.Read.__call__":
+        "abandoned_call_is_disposed authority_at_commit cancel_is_bounded history_unavailable_is_said "
+        "last_byte_waits_for_end unsent_open_is_bounded",
+    "worker.history.File.head": "path_confined",
+    "worker.history.File.check": "path_confined",
+    "worker.history._listing": "path_confined",
+    "worker.history._page": "path_confined",
+    "worker.history._cost": "path_confined",
+    "worker.history.Window._open": "path_confined",
+    "worker.history.Window.read": "path_confined",
+    "worker.history.Window.check": "path_confined",
+    "worker.serving.ServedCall.take": "call_ends_once",
+    # what each side's writer takes the run service's frames from
+    "controller.calling.LinkCalls.urgent": "endings_do_not_queue",
+    "worker.serving.ServedCalls.urgent": "endings_do_not_queue",
+    "worker.serving.ServedCalls.turn": "endings_do_not_queue",
+    "worker.serving.ServedCall.ready": "endings_do_not_queue",
     # the worker process
     "worker.start.main":
         "abort_reissued_at_start abort_request_retried ack_range_check ack_refusal_reported answer_from_evidence "
         "codec_before_compare command_admission completion_built_from_evidence durable_negative_answer epoch_check "
         "event_ack_recovery evidence_logged_before_send failed_scan_header_only final_mark_equals_source "
-        "finished_record_answer ingest_within_mark link_order log_every_foreign_lock mark_required "
-        "never_started_tuple no_start_without_frame orphan_command_entries payload_digest_check "
+        "finished_record_answer ingest_within_mark link_order mismatch_reaches_the_stop log_every_foreign_lock mark_required "
+        "never_started_tuple no_plaintext_off_loopback no_start_without_frame node_names_are_bounded opening_always_fits "
+        "orphan_command_entries oversize_evidence_kept oversize_notice_is_fixed_size "
+        "payload_digest_check private_directories promote_only_proven "
+        "dead_candidate_replaced token_withheld_on_mismatch "
         "prefix_verified_before_send record_equality reissue_every_start run_root_binding scan_until_stable "
+        "service_passes_the_backlog control_before_bulk bulk_not_starved "
+        "disk_read_is_bounded hung_read_keeps_its_thread "
         "unfinished_is_final welcome_binding welcome_catalogue_check worker_locked worker_refuses_live_predecessor",
     # a dial
     "worker.scan.Scanner.hello":
         "evidence_logged_before_send failed_scan_header_only log_every_foreign_lock orphan_command_entries "
-        "payload_digest_check scan_until_stable",
+        "oversize_evidence_kept oversize_notice_is_fixed_size payload_digest_check scan_until_stable",
     # a controller's frame
     "worker.session.Session.handle":
         "abort_request_retried ack_range_check ack_refusal_reported answer_from_evidence codec_before_compare "
@@ -839,7 +1245,7 @@ ENTRIES: dict[str, str] = {
     # the launcher process
     "launcher.server.main":
         "abort_effect_per_id launcher_probe_serialized launcher_scoped launcher_start_reconcile "
-        "lock_held_across_decision pidfd_signal probe_before_never_started retry_keeps_command_id run_root_binding "
+        "lock_held_across_decision pidfd_signal private_directories probe_before_never_started retry_keeps_command_id run_root_binding "
         "signal_proves_abort starting_before_spawn unmatched_exit_ambiguous",
     # a launcher start
     "launcher.launcher.Launcher.open":
@@ -854,27 +1260,41 @@ ENTRIES: dict[str, str] = {
         "signal_proves_abort unmatched_exit_ambiguous",
 }
 
+# -- the one transition a caller who was not authenticated reaches (B.7), in the module that has it --
+COUNTED = "controller.refusals.Refusals._commit.decide"
+# the one function it, or anything else of its module, may come to that writes, and what that writes
+COUNTED_WRITES = ("controller.audit.audit_row", "audit_log")
+
 # -- what writes the catalogue: each function that constructs a `Write`, and each that calls one --
 
 # handed to `.transition(` by the one function that calls it
 HANDED: dict[str, str] = {
-    "controller.admin_server.Admin._register.decide": "controller.admin_server.Admin._register",
-    "controller.admin_server.Admin._submit.decide": "controller.admin_server.Admin._submit",
+    "controller.admin_server.Admin._copy.finish": "controller.admin_server.Admin._copy",
     "controller.assignments._assign": "controller.assignments.dispatch",
-    "controller.assignments._resume": "controller.assignments.resume",
     "controller.classification.receive.decide": "controller.classification.receive",
-    "controller.commands._bind": "controller.commands.request",
+    "controller.delivery.commit_contact.record": "controller.delivery.commit_contact",
     "controller.delivery.record_disconnect.decide": "controller.delivery.record_disconnect",
+    "controller.enrolment.enrol.decide": "controller.enrolment.enrol",
+    "controller.first_admin._commit.record": "controller.first_admin._commit",
     "controller.manifest_transition.apply_hello.decide": "controller.manifest_transition.apply_hello",
+    "controller.manifest_transition.welcomed.decide": "controller.manifest_transition.welcomed",
+    "controller.refusals.Refusals._commit.decide": "controller.refusals.Refusals._commit",
+    "controller.start.recover_backups.record": "controller.start.recover_backups",
+    "controller.writes.commit.decide": "controller.writes.commit",
+    "controller.writes.refused.row": "controller.writes.refused",
 }
 # called only by the writers named
 CALLERS: dict[str, str] = {
     "controller.classification.classify": "receive.decide",
+    "controller.delivery.contacted": "commit_contact.record record_disconnect.decide"
+    " controller.manifest_transition.apply_hello.decide",
     "controller.manifest_transition._judge": "apply_hello.decide",
     "controller.manifest_entries.judge_entries": "controller.manifest_transition._judge",
     "controller.manifest_entries._Entries.apply": "_Entries.judge_records judge_entries",
     "controller.manifest_entries._Entries.judge_records": "judge_entries",
     "controller.stop_holds.stop_writes": "controller.classification.classify controller.manifest_transition._judge",
+    "controller.manifest_transition._manifest_size": "controller.manifest_transition._judge apply_hello.decide"
+    " welcomed.decide",
     "controller.stop_holds.hold_writes": "controller.classification.classify"
     " controller.manifest_entries.judge_entries",
     "controller.completion.advertise_writes": "controller.manifest_entries._Entries.apply",
@@ -885,12 +1305,50 @@ CALLERS: dict[str, str] = {
     "controller.events.commit_writes": "controller.assignments.receive_frame.ordinary",
     "controller.assignments._finished_writes": "receive_frame.ordinary",
     "controller.assignments._result_writes": "receive_frame.ordinary",
+    "controller.commands._bind": "controller.commands.bind.decide",
+    "controller.assignments.resume_decision": "controller.admin_server.Admin._resume.resume",
+    # the audit log's rows, backup's journal and a command's answer
+    "controller.audit.audit_row": "_row",
+    "controller.audit._row": "acceptance_rows replay_rows refusal_rows backup_started backup_finished",
+    "controller.audit.binding_row": "acceptance_rows backup_started",
+    "controller.audit.acceptance_rows": "controller.admin_server.Admin._commit.decide controller.commands._bind"
+    " controller.tokens.create.judge controller.tokens.revoke.judge controller.first_admin._commit.record"
+    " controller.enrolment.issue.judge controller.enrolment.enrol.decide controller.enrolment.revoke.judge",
+    "controller.audit.replay_rows": "controller.admin_server.Admin._commit.decide"
+    " controller.admin_server.Admin._backup.begin controller.commands._bind"
+    " controller.tokens.create.judge controller.tokens.revoke.judge"
+    " controller.enrolment.issue.judge controller.enrolment.enrol.decide controller.enrolment.revoke.judge",
+    "controller.tokens.row_of": "create.judge controller.first_admin._commit.record",
+    "controller.enrolment.close_open": "controller.admin_server.Admin._register.register"
+    " controller.enrolment.issue.judge controller.enrolment.enrol.decide controller.enrolment.revoke.judge",
+    "controller.audit.refusal_rows": "controller.writes.commit.decide controller.writes.refused.row"
+    " controller.refusals.Refusals._commit.decide",
+    "controller.audit.backup_started": "controller.admin_server.Admin._backup.begin",
+    "controller.audit.backup_finished": "backups_unfinished controller.admin_server.Admin._copy.finish",
+    "controller.audit.backups_unfinished": "controller.start.recover_backups.record",
+    "controller.audit.answer_writes": "controller.assignments._result_writes"
+    " controller.manifest_entries._Entries.apply",
 }
 # handed by the first function to the second as that keyword, which only writers there call
 CALLBACKS: dict[str, tuple[str, str, str]] = {
     "controller.assignments.receive_frame.ordinary": (
         "controller.assignments.receive_frame", "controller.classification.receive", "ordinary",
     ),
+    **{
+        f"controller.{function}.{name}": (f"controller.{function}", f"controller.{receiver}", parameter)
+        for function, name, receiver, parameter in (
+            ("admin_server.Admin._commit", "decide", "writes.commit", "judge"),
+            ("admin_server.Admin._backup", "begin", "writes.commit", "judge"),
+            ("commands.bind", "decide", "writes.commit", "judge"),
+            ("tokens.create", "judge", "writes.commit", "judge"),
+            ("tokens.revoke", "judge", "writes.commit", "judge"),
+            ("enrolment.issue", "judge", "writes.commit", "judge"),
+            ("enrolment.revoke", "judge", "writes.commit", "judge"),
+            ("admin_server.Admin._register", "register", "admin_server.Admin._commit", "effect"),
+            ("admin_server.Admin._submit", "submit", "admin_server.Admin._commit", "effect"),
+            ("admin_server.Admin._resume", "resume", "admin_server.Admin._commit", "effect"),
+        )
+    },
 }
 # an attribute of this class is one of any class that has its methods
 INTERFACES = {"protocol.clock.Clock"}
@@ -905,7 +1363,8 @@ ALONE: dict[str, str] = {
     LEDGER_COMMIT: "Ledger.transition",
     "controller.ledger.Ledger._abandon": "Ledger._commit",
     "controller.ledger._anything": "Ledger._commit Ledger._abandon",
-    "controller.ledger.Ledger": "controller.start._start controller.start.<body>",  # the latter in a type
+    "controller.ledger.Ledger": "controller.start._start controller.start._recover"
+    " controller.start.<body>",  # the last in a type
     ".set_authorizer": "controller.ledger.Ledger.__init__ controller.ledger.Ledger._commit"
     " controller.ledger.Ledger._abandon",
     "._conn": "controller.ledger.View.execute controller.ledger.View.catalogue_id controller.ledger.View.generation"
@@ -917,7 +1376,8 @@ ALONE: dict[str, str] = {
     ".?": "",
     "store.catalogue.create_catalogue": "controller.start.init_catalogue",
     "store.catalogue.migrate": "create_catalogue controller.start.open_catalogue",
-    "store.catalogue.open_connection": "create_catalogue controller.start.open_catalogue store.backup.backup",
+    "store.catalogue.open_connection": "create_catalogue controller.start.open_catalogue"
+    " controller.start.open_for_recovery store.backup.backup",
     "controller.start.init_catalogue": "_init",
     "controller.start.open_catalogue": "_start",
 }
@@ -1055,6 +1515,32 @@ def write_problems(package: Package) -> list[str]:
     return found
 
 
+def counted_problems(package: Package) -> list[str]:
+    """Each way the counted refusals' transition could write anything but audit rows of refusals."""
+    module = COUNTED.partition(".Refusals.")[0]
+    own = [name for name in package.functions if name.startswith(f"{module}.")]
+    found = [f"{name} hands a transition {reference}" for name in own
+             for reference in sorted(package.functions[name].transition_refs)
+             if reference in package.functions and reference != COUNTED]
+    seen: set[str] = set()
+    waiting = list(own)
+    while waiting:  # everything the module so much as names, the ledger's own writes apart
+        name = waiting.pop()
+        if name in seen or name.startswith("controller.ledger."):
+            continue
+        seen.add(name)
+        waiting += [full for reference in package.functions[name].refs
+                    if (full := package.defined_as(reference.removeprefix("&"))) in package.functions]
+    writer, table = COUNTED_WRITES
+    found += [f"{name} constructs a Write" for name in sorted(seen) if package.functions[name].names_write
+              and name != writer]
+    found += [f"{scope} writes {written}" for scope, written, _ in package.statements
+              if scope in seen and (scope, written) != COUNTED_WRITES]
+    if writer not in seen or (writer, table) not in {(scope, written) for scope, written, _ in package.statements}:
+        found.append(f"{COUNTED} no longer comes to {writer}")
+    return found
+
+
 @functools.cache
 def whole_package() -> Package:
     return Package(package_sources())
@@ -1075,6 +1561,41 @@ def test_each_entry_point_reaches_its_guards(package: Package) -> None:
 
 def test_each_writer_of_a_catalogue_table_is_called_only_from_a_transition(package: Package) -> None:
     assert write_problems(package) == []
+
+
+def test_the_transition_without_a_principal_writes_counted_refusal_rows_alone(package: Package) -> None:
+    assert counted_problems(package) == []
+
+
+@pytest.mark.parametrize(
+    "before, after, reported",
+    [
+        pytest.param(
+            "        def decide(view: View) -> Decision:\n",
+            "        def decide(view: View) -> Decision:\n            Write('DELETE FROM holds')\n",
+            "controller.refusals.Refusals._commit.decide writes holds",
+            id="a_write_of_its_own",
+        ),
+        pytest.param(
+            "                for one in counted\n",
+            "                for one in counted if audit.binding_row(one.request, state='final', outcome=1, generation=1)\n",
+            "controller.audit.binding_row writes request_bindings",
+            id="a_request_binding",
+        ),
+        pytest.param(
+            "        ledger.transition(decide)\n",
+            "        ledger.transition(decide)\n        ledger.transition(audit.backups_unfinished)\n",
+            "controller.refusals.Refusals._commit hands a transition controller.audit.backups_unfinished",
+            id="a_second_transition",
+        ),
+    ],
+)
+def test_a_write_planted_in_the_counted_transition_is_rejected(
+    package: Package, before: str, after: str, reported: str
+) -> None:
+    source = package.sources["controller.refusals"]
+    assert source.count(before) == 1
+    assert reported in counted_problems(package.changed("controller.refusals", source.replace(before, after)))
 
 
 def test_every_guard_is_required_of_an_entry_point(package: Package) -> None:
@@ -1269,7 +1790,10 @@ def test_a_call_removed_in_one_place_is_reported(
 def test_only_a_table_entry_is_called_elsewhere(package: Package) -> None:
     cut = {param.values[:2] for param in calls_to_cut()}
     entries = {param.values[0] for param in required_calls() if param.values not in cut}
-    assert entries == {"controller.admin_server.Admin._verbs", "controller.assignments._REPORTS[1]"}
+    assert entries == {
+        "controller.admin_server.Admin._verbs", "controller.admin_server.Admin._effects",
+        "controller.assignments._REPORTS[1]",
+    }
 
 
 def test_what_a_callback_is_handed_to_is_declared(package: Package) -> None:
@@ -1295,13 +1819,15 @@ def test_what_a_callback_is_handed_to_is_declared(package: Package) -> None:
 
 def test_a_verb_looked_up_and_not_run_is_reported(package: Package) -> None:
     source = package.sources["controller.admin_server"]
-    ran = "await self._verbs[verb](arguments)"
+    ran = "await self._verbs[verb](arguments, principal)"
     assert source.count(ran) == 1
     entry = "controller.admin_server.Admin.handle"
     for left in ("self._verbs[verb]", "(self._verbs[verb], arguments)", "dict(self._verbs, verb=arguments)"):
         copy = package.changed("controller.admin_server", source.replace(ran, left))
         assert call_problems(copy) == [f"{entry} no longer calls controller.admin_server.Admin._verbs"]
-        lost = {f"{entry} no longer reaches {guard}" for guard in ENTRIES[entry].split()}
+        # the judgement of the credential, and the count of its refusal, come before any verb is looked up
+        before = {"audit_with_write", "ledger_atomic", "one_credential", "socket_needs_principal"}
+        lost = {f"{entry} no longer reaches {guard}" for guard in set(ENTRIES[entry].split()) - before}
         assert lost <= set(reach_problems(copy))
 
 
@@ -1321,7 +1847,9 @@ def test_an_entry_point_cut_off_from_a_guard_is_reported(package: Package) -> No
     copy = without_call(package, "controller.assignments.dispatch", "controller.assignments._assign")
     # `submit` comes to it on its own way, a worker's link only through the dispatch
     assert reach_problems(copy) == ["controller.links.serve_link no longer reaches owner_check"]
-    copy = without_call(package, "controller.links.serve_link", "controller.links.accept_hello")
+    # the identity is judged at the `connect` and at the `hello`, so both ways are cut
+    copy = without_call(package, "controller.links._serve", "controller.links.accept_hello")
+    copy = without_call(copy, "controller.opening._stages", "controller.opening._judge")
     assert "controller.links.serve_link no longer reaches impostor_refused" in reach_problems(copy)
 
 
@@ -1545,3 +2073,377 @@ def test_a_write_planted_beside_the_declared_ones_is_reported(
 def test_a_planted_ask_no_table_names_is_reported(package: Package) -> None:
     copy = appended(package, "controller.delivery", "def sneak():\n    return seam.enabled('stop_admission')")
     assert call_problems(copy) == ["controller.delivery.sneak asks about stop_admission 1 times, not 0"]
+
+
+# ---- this wave's five checks (PRD G.2) -----------------------------------------------------------------
+#
+# Table writers (`write_problems` above, over the five new tables too), principals (the tables of
+# `test_dist_structure_principals`), the policy table, the way to a1's admission and Decision 1's imports.
+
+# ---- the new tables ------------------------------------------------------------------------------------
+
+
+def test_each_new_table_is_a_catalogue_table_that_only_declared_writers_write(package: Package) -> None:
+    writers = {*HANDED, *CALLERS, *CALLBACKS}
+    for table in schema2.TABLES:
+        found = [(scope, held) for scope, written, held in package.statements if written == table]
+        assert table in CATALOGUE_TABLES and found, table
+        assert [scope for scope, held in found if not held or scope not in writers] == [], table
+
+
+@pytest.mark.parametrize("table", schema2.TABLES)
+def test_a_planted_write_of_a_new_table_is_reported(package: Package, table: str) -> None:
+    copy = appended(package, "controller.reads", f"def sneak(conn):\n    conn.execute('DELETE FROM {table}')")
+    assert f"controller.reads.sneak writes {table} outside a Write" in write_problems(copy)
+
+
+# ---- principals ----------------------------------------------------------------------------------------
+
+
+def test_every_write_transition_takes_a_principal_but_d1s_named_exceptions(package: Package) -> None:
+    from tests.component.distributed.test_dist_structure_principals import principal_problems
+
+    assert principal_problems(package) == []
+
+
+def test_a_planted_transition_with_no_principal_is_reported(package: Package) -> None:
+    from tests.component.distributed.test_dist_structure_principals import principal_problems
+
+    copy = appended(package, "controller.delivery", "def sneak(ledger, decide):\n    ledger.transition(decide)")
+    assert principal_problems(copy) == [
+        "controller.delivery.sneak commits a transition and is not said to have a principal"
+    ]
+
+
+# ---- every route and verb is in the policy table -------------------------------------------------------
+
+API, ADMIN = "controller.api", "controller.admin_server"
+# what adds a route to an application beside the one loop over `ROUTES`
+_ADDS_A_ROUTE = frozenset({"add_route", "add_api_route", "add_websocket_route", "add_api_websocket_route",
+                           "include_router", "mount"})
+_DECORATES_A_ROUTE = frozenset({"get", "post", "put", "patch", "delete", "route", "api_route", "websocket"})
+
+
+def _done(action: object) -> bool:
+    return action in policy.ACTIONS and action not in policy.RESERVED
+
+
+def _stored(tree: ast.Module, name: str) -> list[ast.AST]:
+    """What is assigned or added to a name, or to an attribute of that name."""
+    found = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                of = target.value if isinstance(target, ast.Subscript) else target
+                if getattr(of, "id", getattr(of, "attr", None)) == name:
+                    found.append(node.value)
+    return found
+
+
+def read_routes(source: str) -> tuple[dict[str, object], list[str]]:
+    """`ROUTES` as the source writes it: ``METHOD path`` -> action, a route of `kinds` once for each."""
+    tree = ast.parse(source)
+    constants = {node.targets[0].id: node.value.value for node in tree.body
+                 if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
+                 and isinstance(node.value, ast.Constant)}
+    tables = _stored(tree, "ROUTES")
+    if len(tables) != 1 or not isinstance(tables[0], ast.Tuple):
+        return {}, [f"{API}.ROUTES is not one tuple written out"]
+    found: dict[str, object] = {}
+    problems = []
+    for row in tables[0].elts:
+        if not (isinstance(row, ast.Call) and getattr(row.func, "id", None) == "Route" and len(row.args) >= 3):
+            problems.append(f"{API}.ROUTES holds {ast.unparse(row)}, which is no route written out")
+            continue
+        method, path, action = (
+            constants.get(one.id) if isinstance(one, ast.Name) else getattr(one, "value", None)
+            for one in row.args[:3]
+        )
+        kinds = any(one.arg == "kinds" and getattr(one.value, "value", None) is True for one in row.keywords)
+        for kind in policy.KINDS if kinds else (None,):
+            name = f"{method} {path.replace('{kind:any}', kind) if kind else path}"
+            found[name] = kind or action
+    return found, problems
+
+
+def read_verbs(source: str) -> tuple[list[str], list[str]]:
+    """The verbs of the admin socket's table of what it dispatches."""
+    tree = ast.parse(source)
+    tables = _stored(tree, "_verbs")
+    changed = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+               and getattr(node.func, "attr", None) in ("update", "setdefault", "__setitem__")
+               and getattr(node.func.value, "attr", None) == "_verbs"]
+    if (len(tables) != 1 or changed or not isinstance(tables[0], ast.Dict)
+            or not all(isinstance(key, ast.Constant) for key in tables[0].keys)):
+        return [], [f"{ADMIN}: the verbs are not one table written out"]
+    return [key.value for key in tables[0].keys], []
+
+
+def policy_problems(package: Package) -> list[str]:
+    """Each route and verb, as the source writes them, that has no action in the policy table, and each
+    route served beside the table."""
+    routes, found = read_routes(package.sources[API])
+    verbs, unread = read_verbs(package.sources[ADMIN])
+    found += unread
+    found += [f"{API}: {name} names no action of the policy" for name, action in routes.items() if not _done(action)]
+    for verb in verbs:
+        asked = policy.KINDS if verb == "command" else (policy.VERB_ACTIONS.get(verb),)
+        if not all(map(_done, asked)):
+            found.append(f"{ADMIN}: the verb {verb} names no action of the policy")
+    served = []
+    for module, source in package.sources.items():
+        if not module.startswith("controller."):
+            continue
+        tree = ast.parse(source)
+        found += [f"{module} changes {name}, another module's table"
+                  for name, owner in (("ROUTES", API), ("_verbs", ADMIN)) if module != owner and _stored(tree, name)]
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                attr = getattr(node.func, "attr", None)
+                of = getattr(getattr(node.func, "value", None), "attr", None)
+                if attr in _ADDS_A_ROUTE or (of == "routes" and attr in ("append", "insert", "extend")):
+                    served.append(module)
+                if getattr(node.func, "attr", getattr(node.func, "id", None)) == "create_app" and (
+                        len(node.args) > 1 or node.keywords):
+                    found.append(f"{module} serves routes that are not ROUTES")
+            elif isinstance(node, _DEFS):
+                found += [f"{module}.{node.name} is a route ROUTES does not hold" for one in node.decorator_list
+                          if isinstance(one, ast.Call) and getattr(one.func, "attr", None) in _DECORATES_A_ROUTE]
+    if served != [API]:  # the one `append` of `create_app`
+        found.append(f"routes are added in {sorted(served)}, not by create_app alone")
+    return found
+
+
+def test_every_route_and_verb_is_in_the_policy_table(package: Package) -> None:
+    needs.require_websockets()
+    from ralphd.dist.controller import admin_server, api
+
+    assert policy_problems(package) == []
+    # the reading sees every route and verb the running code dispatches
+    assert read_routes(package.sources[API])[0] == api.dispatched()
+    assert sorted(read_verbs(package.sources[ADMIN])[0]) == sorted(admin_server.dispatched())
+
+
+_FIRST_ROUTE = '    Route(READ, "/healthz", "healthz", _healthz),\n'
+
+
+@pytest.mark.parametrize("module, before, after, reported", [
+    pytest.param(
+        API, _FIRST_ROUTE, _FIRST_ROUTE + '    Route(READ, "/planted", "planted", _healthz),\n',
+        f"{API}: GET /planted names no action of the policy", id="a_route_of_no_action",
+    ),
+    pytest.param(
+        API, _FIRST_ROUTE, _FIRST_ROUTE + '    Route("DELETE", "/planted", "delete", _healthz),\n',
+        f"{API}: DELETE /planted names no action of the policy", id="a_route_of_the_reserved_action",
+    ),
+    pytest.param(
+        API, "        app.router.routes.append(served)\n",
+        "        app.router.routes.append(served)\n    app.add_api_route('/planted', _healthz)\n",
+        f"routes are added in ['{API}', '{API}'], not by create_app alone", id="a_route_beside_the_table",
+    ),
+    pytest.param(
+        ADMIN, '            "runs": functools', '            "purge": self._write,\n            "runs": functools',
+        f"{ADMIN}: the verb purge names no action of the policy", id="a_verb_of_no_action",
+    ),
+    pytest.param(
+        ADMIN, "        # what performs each action", "        self._verbs['purge'] = self._write\n        # what performs",
+        f"{ADMIN}: the verbs are not one table written out", id="a_verb_added_to_the_table",
+    ),
+    pytest.param(
+        "controller.start", "def check_actions() -> None:\n",
+        "def check_actions() -> None:\n    api.ROUTES = ()\n",
+        "controller.start changes ROUTES, another module's table", id="the_routes_changed_elsewhere",
+    ),
+])
+def test_a_planted_route_or_verb_without_a_policy_row_is_reported(
+    package: Package, module: str, before: str, after: str, reported: str
+) -> None:
+    source = package.sources[module]
+    assert source.count(before) == 1
+    assert reported in policy_problems(package.changed(module, source.replace(before, after)))
+
+
+# ---- no path but C.2's opening reaches a1's admission --------------------------------------------------
+
+# what admits a worker's link, back to the listener: each is named by these alone
+ADMISSION: dict[str, set[str]] = {
+    "controller.manifest_transition.apply_hello": {"controller.links.accept_hello"},
+    "controller.manifest_transition.welcomed": {"controller.links.admit"},
+    "controller.links.accept_hello": {"controller.links._serve"},
+    "controller.links.admit": {"controller.links._serve"},
+    "controller.links._serve": {"controller.links.serve_link"},
+    "controller.links.serve_link": {"controller.start.serve_forever"},
+    "controller.opening.hear": {"controller.links._serve"},
+    "controller.opening._stages": {"controller.opening.hear"},
+}
+NODE_LINK = "controller.controller.NodeLink"  # its annotations name it; only the admission makes one
+
+
+def _function_of(source: str, name: str) -> ast.AsyncFunctionDef | None:
+    return next((node for node in ast.parse(source).body
+                 if isinstance(node, ast.AsyncFunctionDef) and node.name == name), None)
+
+
+def _given_by(function: ast.AsyncFunctionDef | None, taken_by: str | None) -> bool:
+    """Whether the function's own statements take a value from the opening, `await` of `taken_by`, first in a
+    ``try`` whose every handler returns, then return when it is ``None``, before anything uses it: and, for
+    ``_serve``, that what `accept_hello` is given is that value."""
+    if function is None:
+        return False
+    body = function.body
+    for at, statement in enumerate(body):
+        if isinstance(statement, ast.Try):
+            break
+    else:
+        return False
+    first, after = statement.body[0], body[at + 1:]
+    if not (isinstance(first, ast.Assign) and isinstance(first.value, ast.Await)
+            and isinstance(first.value.value, ast.Call) and ast.unparse(first.value.value.func) == taken_by
+            and isinstance(first.targets[0], ast.Name)):
+        return False
+    name = first.targets[0].id
+    if not all(isinstance(handler.body[-1], ast.Return) for handler in statement.handlers):
+        return False
+    refused = statement.body[1] if len(statement.body) > 1 else after[0] if after else None
+    return (isinstance(refused, ast.If) and ast.unparse(refused.test) == f"{name} is None"
+            and isinstance(refused.body[-1], ast.Return))
+
+
+def _admits_what_the_opening_gave(source: str) -> bool:
+    function = _function_of(source, "_serve")
+    if not _given_by(function, "opening.hear"):
+        return False
+    assert function is not None
+    at = next(i for i, one in enumerate(function.body) if isinstance(one, ast.Try))
+    message = function.body[at].body[0].targets[0].id
+    admissions = [node for node in ast.walk(function)
+                  if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "accept_hello"]
+    if len(admissions) != 1:
+        return False
+    for statement in function.body[at + 2:]:  # after the `try` and the `if`, up to the admission
+        if admissions[0] in ast.walk(statement):
+            given = admissions[0].args
+            return len(given) == 4 and getattr(given[2], "id", None) == message
+        if any(isinstance(node, ast.Name) and node.id == message and isinstance(node.ctx, ast.Store)
+               for node in ast.walk(statement)):
+            return False
+    return False
+
+
+def admission_problems(package: Package) -> list[str]:
+    """Each way to a1's admission that does not come through the opening of C.2."""
+    found = []
+    for callee, callers in ADMISSION.items():
+        found += [f"{other} reaches {callee}, past the opening" for other in sorted(package.who_calls(callee) - callers)]
+        found += [f"{caller} no longer calls {callee}" for caller in sorted(callers)
+                  if not (package.calls(caller, callee) or package.calls(caller, f"&{callee}"))]
+    found += [f"{name} makes a node's link, past the opening" for name in sorted(package.functions)
+              if package.calls(name, NODE_LINK) and name != "controller.links.accept_hello"]
+    if not _admits_what_the_opening_gave(package.sources["controller.links"]):
+        found.append("controller.links._serve admits a message that the opening did not give")
+    if not _given_by(_function_of(package.sources["controller.opening"], "hear"), "_stages"):
+        found.append("controller.opening.hear gives a message before the stages are passed")
+    return found
+
+
+def test_no_path_but_the_opening_reaches_a1s_admission(package: Package) -> None:
+    assert admission_problems(package) == []
+
+
+@pytest.mark.parametrize("code, reported", [
+    pytest.param(
+        "def sneak(controller, ledger, message, connection):\n"
+        "    return links.accept_hello(controller, ledger, message, connection)",
+        "controller.service.sneak reaches controller.links.accept_hello, past the opening", id="an_admission",
+    ),
+    pytest.param(
+        "def sneak(ledger, message):\n    return manifest_transition.apply_hello(ledger, message, None, 0)",
+        "controller.service.sneak reaches controller.manifest_transition.apply_hello, past the opening",
+        id="a_hello_applied",
+    ),
+    pytest.param(
+        "def sneak(controller, ledger, connection):\n    return getattr(links, '_serve')(controller, ledger)",
+        "controller.service.sneak reaches controller.links._serve, past the opening", id="looked_up_by_name",
+    ),
+    pytest.param(
+        "def sneak(controller, node):\n    controller.links[node] = NodeLink(1, eligible=True)",
+        "controller.service.sneak makes a node's link, past the opening", id="a_link_of_its_own",
+    ),
+])
+def test_a_planted_way_past_the_opening_is_reported(package: Package, code: str, reported: str) -> None:
+    imports_ = (
+        "from ralphd.dist.controller import links, manifest_transition\n"
+        "from ralphd.dist.controller.controller import NodeLink\n\n"
+    )
+    assert reported in admission_problems(appended(package, "controller.service", imports_ + code))
+
+
+_HEARD = "message = await opening.hear(controller, ledger, connection, watch, deadline)\n"
+_NONE_HEARD = "    if message is None:\n        return\n    admission, link = accept_hello("
+_NOT_GIVEN = "controller.links._serve admits a message that the opening did not give"
+
+
+@pytest.mark.parametrize("module, before, after, reported", [
+    pytest.param(
+        "controller.links", _HEARD, "message = await transport.recv_text(connection)\n", _NOT_GIVEN,
+        id="a_hello_that_was_not_opened",
+    ),
+    pytest.param(
+        "controller.links", _NONE_HEARD, "    admission, link = accept_hello(", _NOT_GIVEN,
+        id="a_refusal_not_heeded",
+    ),
+    pytest.param(
+        "controller.links", "    admission, link = accept_hello(",
+        "    message = await transport.recv_text(connection)\n    admission, link = accept_hello(", _NOT_GIVEN,
+        id="another_message_in_its_place",
+    ),
+    pytest.param(
+        "controller.links", "            message = await transport.recv_text(connection)\n",
+        "            message = await transport.recv_text(connection)\n"
+        "            accept_hello(controller, ledger, message, connection)\n",
+        _NOT_GIVEN, id="a_second_admission_of_a_later_frame",
+    ),
+    pytest.param(
+        "controller.opening", "        if proceeded is None:\n", "        if proceeded == 0:\n",
+        "controller.opening.hear gives a message before the stages are passed", id="stages_not_heeded",
+    ),
+])
+def test_a_planted_hole_in_the_opening_is_reported(
+    package: Package, module: str, before: str, after: str, reported: str
+) -> None:
+    source = package.sources[module]
+    assert source.count(before) == 1
+    assert reported in admission_problems(package.changed(module, source.replace(before, after)))
+
+
+# ---- fastapi, uvicorn and cryptography stay where Decision 1 puts them ---------------------------------
+
+
+def import_problems(package: Package) -> list[str]:
+    """Each import under `dist` of a module Decision 1 puts elsewhere, by the rule the unit layer states."""
+    found = []
+    for module, source in package.sources.items():
+        full = f"{PACKAGE}.{module}".removesuffix(".__init__")
+        for _, target, top in _imports(ast.parse(source), full, SOURCE / f"{module}.py"):
+            allowed = THIRD_PARTY_ALLOWED.get(top)
+            if allowed and not any(full == one or full.startswith(f"{one}.") for one in allowed):
+                found.append(f"{module} imports {target}, which Decision 1 puts elsewhere")
+    return found
+
+
+def test_fastapi_uvicorn_and_cryptography_stay_where_decision_1_puts_them(package: Package) -> None:
+    assert {"fastapi", "uvicorn", "cryptography"} <= set(THIRD_PARTY_ALLOWED)
+    assert import_problems(package) == []
+
+
+@pytest.mark.parametrize("module, line, target", [
+    ("worker.link", "import fastapi", "fastapi"),
+    ("protocol.frames", "def sneak():\n    import uvicorn", "uvicorn"),
+    ("client.cli", "from cryptography.hazmat import primitives", "cryptography.hazmat"),
+    ("launcher.server", "import importlib\nimportlib.import_module('cryptography')", "cryptography"),
+])
+def test_a_planted_import_out_of_its_place_is_reported(
+    package: Package, module: str, line: str, target: str
+) -> None:
+    reported = f"{module} imports {target}, which Decision 1 puts elsewhere"
+    assert import_problems(appended(package, module, line)) == [reported]

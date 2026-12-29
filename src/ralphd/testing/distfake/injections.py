@@ -175,7 +175,7 @@ def forge(hello: dict[str, Any], catalogue: Any, kind: str, run: str, node: str)
     elif kind == "unknown_binding":
         command = {
             "command": "c-forged", "state": "begin",
-            "binding": {**binding, "kind": "note", "arguments": "{}"}, "reply": None,
+            "binding": {**binding, "kind": "note", "arguments": "{}", "principal": None}, "reply": None,
         }
         _last(entries, {"entry": "orphan_command", "run": run, "assignment": name, "command": command})
     elif kind == "conflicting_copy":
@@ -247,7 +247,9 @@ def forge(hello: dict[str, Any], catalogue: Any, kind: str, run: str, node: str)
         entry = _entry(hello, catalogue, name)
         entry["commands"] = [one for one in entry["commands"] if one["command"] != command] + [{
             "command": command, "state": "done",
-            "binding": {**binding, "kind": bound["kind"], "arguments": bound["arguments"]},
+            "binding": {
+                **binding, "kind": bound["kind"], "arguments": bound["arguments"], "principal": bound["principal"],
+            },
             "reply": {"answer": "ok", "result": {"forged": True}, "source": "engine"},
         }]
     else:

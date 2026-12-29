@@ -26,6 +26,7 @@ from pathlib import Path
 
 import pytest
 
+from ralphd.testing.distfake import line as socket_line
 from ralphd.testing.distfake import needs
 
 needs.require_websockets()
@@ -75,16 +76,20 @@ class Served:
         self.id = start.init_catalogue(self.path)
         self.conn = start.open_catalogue(self.path)
         self.ledger = Ledger(self.conn, die=_die)
-        self.controller = Controller(clock=FakeClock())
+        self.controller = Controller(clock=FakeClock(), node_auth="none")
         self.admin = admin_server.Admin(self.controller, self.ledger, catalogue=self.path)
 
     def raw(self, line: bytes | str) -> dict:
         return asyncio.run(self.admin.handle(line))
 
     def ask(self, verb: str, **arguments) -> dict:
-        reply = self.raw(codec.canonical_dumps({**arguments, "verb": verb}))
+        reply = self.raw(socket_line.line({**arguments, "verb": verb}))
         codec.canonical_dumps(reply)  # every reply can be sent
         return reply
+
+    def audited(self) -> list[tuple]:
+        """The action, outcome and reason of every audit row, in their order."""
+        return self.ledger.read(lambda view: view.rows("SELECT action, outcome, reason FROM audit_log ORDER BY number"))
 
     def write(self, *statements: tuple[str, tuple]) -> None:
         self.ledger.transition(lambda view: Decision([Write(sql, params) for sql, params in statements]))
@@ -168,6 +173,8 @@ def _configure(directory: Path) -> Path:
                 "admin_socket": str(directory / "admin.sock"),
                 "heartbeat_interval": 5,
                 "heartbeat_deadline": 15,
+                "auth": "none",
+                "node_auth": "none",
             }
         )
     )
@@ -235,12 +242,11 @@ def test_the_admin_socket_is_private_and_takes_one_json_request_and_reply_per_li
     with _connect(path) as client:
         with client.makefile("rb") as replies:
             # three requests in one write are three replies, in order, on one connection
-            client.sendall(
-                b'{"verb":"register","node":"node-a","identity":"inst-a"}\nnot json\n{"verb":"nodes"}\n'
-            )
+            registering = socket_line.line({"verb": "register", "node": "node-a", "identity": "inst-a"})
+            client.sendall(registering + b'\nnot json\n' + socket_line.line({"verb": "nodes"}) + b'\n')
             answers = [json.loads(replies.readline()) for _ in range(3)]
             # a request with no end of line is none: nothing comes back
-            client.sendall(b'{"verb":"register","node":"node-b","identity":"inst-b"}')
+            client.sendall(socket_line.line({"verb": "register", "node": "node-b", "identity": "inst-b"}))
             client.shutdown(socket.SHUT_WR)
             assert replies.readline() == b""
     assert answers[:2] == [{"ok": True, "node": "node-a"}, refused("bad_request", 400)]
@@ -313,8 +319,8 @@ def test_a_request_too_long_to_store_is_refused_and_the_connection_ends(served, 
 
 def test_the_verbs_are_exactly_those_of_this_interface(served):
     assert set(admin.ADMIN_VERBS) == {
-        "register", "submit", "resume", "command", "abort", "runs", "jobs", "assignments", "events", "nodes", "catalogue",
-        "backup",
+        "register", "submit", "resume", "command", "abort", "runs", "jobs", "assignments", "events", "commands", "nodes",
+        "catalogue", "backup",
     }
     assert set(served.admin._verbs) == set(admin.ADMIN_VERBS)
 
@@ -340,9 +346,10 @@ def test_register_commits_the_identity_in_one_transition(served):
 )
 def test_register_refuses_a_second_registration(served, node, identity, reason):
     served.register()
-    before = (served.generation(), served.rows("SELECT * FROM nodes"))
+    generation, nodes = served.generation(), served.rows("SELECT * FROM nodes")
     assert served.ask("register", node=node, identity=identity) == refused(reason, 409)
-    assert (served.generation(), served.rows("SELECT * FROM nodes")) == before
+    assert (served.generation(), served.rows("SELECT * FROM nodes")) == (generation + 1, nodes)
+    assert served.audited()[1:] == [("register", "refused", reason)]
 
 
 def test_submit_queues_a_job_and_the_listing_shows_it(served):
@@ -384,14 +391,15 @@ def test_submit_queues_a_job_and_the_listing_shows_it(served):
 def test_submit_refuses_what_it_cannot_take(served, arguments, reason, status):
     before = served.generation()
     assert served.ask("submit", **arguments) == refused(reason, status)
-    assert (served.generation(), served.rows("SELECT * FROM jobs")) == (before, [])
+    assert (served.generation(), served.rows("SELECT * FROM jobs")) == (before + 1, [])
+    assert served.audited() == [("submit", "refused", reason)]
 
 
 @pytest.mark.parametrize("size", [48 << 10, 128 << 10, 5 << 20], ids=["48K", "128K", "5M"])
 def test_submit_takes_a_payload_of_any_size(served, size):
     """No size is refused here, over the socket or in the verb: the job is queued and stored whole."""
     payload = {"events": 1, "x": '"' * size}
-    request = codec.canonical_dumps({"verb": "submit", "run": "run-1", "payload": payload})
+    request = socket_line.line({"verb": "submit", "run": "run-1", "payload": payload})
 
     async def scenario():
         path = str(served.directory / "s")
@@ -414,7 +422,8 @@ def test_a_second_job_for_a_run_is_refused(served):
     for run in ("run-1", "run-2"):  # assigned, and only queued
         before = served.generation()
         assert served.ask("submit", run=run, payload={}) == refused("run_owned", 409)
-        assert served.generation() == before
+        assert served.generation() == before + 1
+        assert served.audited()[-1] == ("submit", "refused", "run_owned")
     seam.reset_hits()
     with seam.disabled("owner_check"):
         assert served.ask("submit", run="run-2", payload={})["ok"]
@@ -425,20 +434,37 @@ def test_a_held_run_takes_no_submission_and_others_do(served):
     served.hold("run-7")  # a run the catalogue knows by its hold alone
     before = served.generation()
     assert served.ask("submit", run="run-7", payload={}) == refused("held", 409)
-    assert served.generation() == before
+    assert served.generation() == before + 1
+    assert served.audited() == [("submit", "refused", "held")]
     assert served.ask("submit", run="run-8", payload={})["ok"]
     assert served.consistent() == []
 
 
-@pytest.mark.parametrize(
-    "line",
-    [b"[]", b"{}", b'{"verb":1}', b"", b'{"verb":"nodes","verb":"nodes"}', b'{"verb":"nodes","extra":1}',
-     b'{"verb":"register","node":"","identity":"i"}', b'{"verb":"register","node":"n","identity":""}'],
-)
-def test_a_malformed_request_is_bad_request(served, line):
+# each case under the id it had as a flat a1 line. A write refused for its shape has its row, and a
+# read its counted one; a line that names no verb has none
+_MALFORMED = {
+    "[]": (b"[]", 0),
+    "{}": (b"{}", 0),
+    '{"verb":1}': (b'{"verb":1,"args":{}}', 0),
+    "": (b"", 0),
+    '{"verb":"nodes","verb":"nodes"}': (b'{"verb":"nodes","verb":"nodes","args":{}}', 1),
+    '{"verb":"nodes","extra":1}': (b'{"verb":"nodes","args":{},"extra":1}', 1),
+    '{"verb":"register","node":"","identity":"i"}': (
+        socket_line.line({"verb": "register", "node": "", "identity": "i"}), 1
+    ),
+    '{"verb":"register","node":"n","identity":""}': (
+        socket_line.line({"verb": "register", "node": "n", "identity": ""}), 1
+    ),
+}
+
+
+@pytest.mark.parametrize(("line", "rows"), list(_MALFORMED.values()), ids=list(_MALFORMED))
+def test_a_malformed_request_is_bad_request(served, line, rows):
     before = served.generation()
     assert served.raw(line) == refused("bad_request", 400)
-    assert served.generation() == before
+    assert served.generation() == before + rows
+    action = "nodes" if b'"nodes"' in line else "register"
+    assert served.audited() == [(action, "refused", "bad_request")] * rows
 
 
 @pytest.mark.parametrize("verb", ["clear", "unhold", "init"])
@@ -511,7 +537,10 @@ def test_nodes_shows_identity_link_eligibility_and_the_last_64_disconnects(serve
     assert (a["node"], a["identity"], a["eligible"], a["link"]) == ("node-a", "inst-a", True, 72)
     assert [d["link"] for d in a["disconnects"]] == list(range(7, 71))
     assert a["disconnects"][-1] == {"link": 70, "cause": causes[70 % 4], "at": "t70"}
-    assert b == {"node": "node-b", "identity": "inst-b", "eligible": False, "link": None, "disconnects": []}
+    assert b == {
+        "node": "node-b", "identity": "inst-b", "revoked": False, "eligible": False, "link": None, "disconnects": [],
+        "manifest_bytes": None, "manifest_limit": 1024 * 1024, "manifest_warning": False, "refused": None,
+    }
     # an unregistered name is known by its history alone
     assert (x["node"], x["identity"], [d["link"] for d in x["disconnects"]]) == ("node-x", None, [71])
     served.controller.links["node-b"] = NodeLink(link=73, eligible=False)
@@ -582,6 +611,7 @@ _EVERY_VERB = {
     "jobs": {},
     "assignments": {},
     "events": {"run": "run-1"},
+    "commands": {"run": "run-1"},
     "nodes": {},
     "catalogue": {},
 }
@@ -591,7 +621,7 @@ def test_under_the_stop_mutating_verbs_are_refused_and_reads_answer(served):
     served.register()
     served.assign()
     served.stop()
-    before = served.generation()
+    before, rows = served.generation(), len(served.audited())
     assert set(_EVERY_VERB) | {"backup"} == set(admin.ADMIN_VERBS)
     for verb, arguments in _EVERY_VERB.items():
         reply = served.ask(verb, **arguments)
@@ -602,7 +632,13 @@ def test_under_the_stop_mutating_verbs_are_refused_and_reads_answer(served):
     assert served.ask("backup", path=str(served.directory / "copy.db"))["ok"]
     # the stop is told before anything else about the request
     assert served.ask("register", node="node-a", identity="inst-a") == refused("stopped", 503)
-    assert served.generation() == before
+    # a row for each refused write, and two for the backup, which the stop lets through
+    assert served.audited()[rows:] == [
+        ("register", "refused", "stopped"), ("submit", "refused", "stopped"), ("note", "refused", "stopped"),
+        ("abort", "refused", "stopped"), ("resume", "refused", "stopped"), ("backup", "started", None),
+        ("backup", "succeeded", None), ("register", "refused", "stopped"),
+    ]
+    assert served.generation() == before + 8
     seam.reset_hits()
     with seam.disabled("stop_admission"):
         assert served.ask("submit", run="run-new", payload={})["ok"]
@@ -636,7 +672,7 @@ def test_registration_crash(barrier, short, children):
     os.mkfifo(short / fake.RELEASE_FIFO)
     trapped = children(short, [*TRAP, str(short), barrier, str(config)])
     with _connect(path) as client:
-        client.sendall(b'{"verb":"register","node":"node-a","identity":"inst-a"}\n')
+        client.sendall(socket_line.line({"verb": "register", "node": "node-a", "identity": "inst-a"}) + b"\n")
         wait_for_event(lambda: (short / fake.REACHED_FILE).exists() or None, what=f"the {barrier} barrier")
         trapped.kill()
         assert client.recv(1) == b""  # no reply: the operator cannot know what became of it
@@ -645,7 +681,7 @@ def test_registration_crash(barrier, short, children):
 
     def ask(verb: str, **arguments) -> dict:
         with _connect(path) as client, client.makefile("rb") as replies:
-            client.sendall(codec.canonical_dumps({**arguments, "verb": verb}) + b"\n")
+            client.sendall(socket_line.line({**arguments, "verb": verb}) + b"\n")
             return json.loads(replies.readline())
 
     registered = [(n["node"], n["identity"]) for n in ask("nodes")["items"]]

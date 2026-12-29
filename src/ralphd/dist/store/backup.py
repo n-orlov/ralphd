@@ -50,6 +50,14 @@ def _resolved(path: str) -> str:
 
 def check_target(catalogue: str | Path, target: str | Path) -> str:
     """The target as a string if it may be written, else :class:`BackupRefused`; touches nothing."""
+    text = check_path(catalogue, target)
+    if os.path.lexists(text):
+        raise BackupRefused("the target already exists")
+    return text
+
+
+def check_path(catalogue: str | Path, target: str | Path) -> str:
+    """`check_target` but for whether a file is there: what the path alone is refused for."""
     text = os.fspath(target)
     if not text or "\x00" in text:
         raise BackupRefused("the target is not a usable path")
@@ -65,8 +73,6 @@ def check_target(catalogue: str | Path, target: str | Path) -> str:
     resolved = _resolved(text)
     if resolved in {_resolved(p) for p in protected}:
         raise BackupRefused("the target is the catalogue, its -wal, its -shm or its lock")
-    if os.path.lexists(text):
-        raise BackupRefused("the target already exists")
     return text
 
 

@@ -18,8 +18,9 @@ needs.require_websockets()
 from ralphd.dist.controller import admin_server
 from ralphd.dist.controller.controller import Controller, NodeLink
 from ralphd.dist.controller.ledger import Ledger
-from ralphd.dist.protocol import codec, seam
+from ralphd.dist.protocol import seam
 from ralphd.dist.store import catalogue as store
+from ralphd.testing.distfake import line as socket_line
 from ralphd.testing.distfake import manifests
 from ralphd.testing.distfake.clock import FakeClock
 
@@ -37,14 +38,14 @@ def served(tmp_path):
     conn.close()
     conn = store.open_connection(path)
     ledger = Ledger(conn, die=pytest.fail)
-    controller = Controller(clock=FakeClock())
+    controller = Controller(clock=FakeClock(), node_auth="none")
     yield controller, ledger, admin_server.Admin(controller, ledger, catalogue=str(path))
     conn.close()
 
 
 async def _asked(controller, admin) -> dict:
     """The reply to the `command` request. A bound one that nothing answers times out on the clock."""
-    asked = asyncio.create_task(admin.handle(codec.canonical_dumps(NOTE)))
+    asked = asyncio.create_task(admin.handle(socket_line.line(NOTE)))
     await asyncio.sleep(0)
     controller.clock.advance(controller.request_timeout)
     return await asked
@@ -62,7 +63,11 @@ def test_an_offline_command_binds_nothing_and_contacts_no_worker(served, link) -
 
     assert reply == {"ok": False, "status": 503, "reason": "node_unreachable"}
     assert ledger.read(lambda view: view.rows(BINDINGS)) == []
-    assert ledger.read(lambda view: view.generation) == before
+    # the refusal's own audit row is all it commits
+    assert ledger.read(lambda view: view.generation) == before + 1
+    assert ledger.read(lambda view: view.rows("SELECT action, request_id, outcome, reason FROM audit_log")) == [
+        ("note", "c-1", "refused", "node_unreachable")
+    ]
     assert link is None or (link.outbox.empty() and not link.unacked)
     assert seam.hits()["command_refused_offline"] > 0
 

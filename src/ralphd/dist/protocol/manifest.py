@@ -37,8 +37,9 @@ from ralphd.dist.protocol import codec, frames, seam
 from ralphd.dist.protocol.codec import ANY, POS, STR, UINT, CodecError, Field, nullable
 from ralphd.dist.protocol.frames import array_of, object_of, one_of
 
-# every result but ``ok`` is a failed scan; ``launcher_mismatch``: of a launcher on another run root
-SCAN_RESULTS: tuple[str, ...] = ("ok", "failed", "launcher_mismatch")
+# every result but ``ok`` is a failed scan; ``launcher_mismatch``: of a launcher on another run root.
+# ``manifest_too_large`` is the notice's, sent in place of a `hello` over the limit
+SCAN_RESULTS: tuple[str, ...] = ("ok", "failed", "launcher_mismatch", frames.MANIFEST_TOO_LARGE)
 RECORD_STATES: tuple[str, ...] = ("pending", "live", "finished", "never_started")
 # the record states that hold a completion tuple
 COMPLETE_STATES: tuple[str, ...] = ("finished", "never_started")
@@ -60,6 +61,7 @@ _BINDING: dict[str, Field] = {
     "assignment": STR,
     "kind": STR,
     "arguments": frames.ARGUMENTS,
+    "principal": frames.PRINCIPAL,
 }
 _REPLY: dict[str, Field] = {"answer": STR, "result": ANY, "source": STR}
 _COMMAND: dict[str, Field] = {
@@ -211,8 +213,11 @@ def _check_repeats(entries: list[Mapping[str, Any]]) -> None:
 
 
 def decode_manifest(hello: Mapping[str, Any]) -> dict[str, Any]:
-    """The fields of a decoded `hello` with its watermarks, evidence and entries typed."""
+    """The fields of a decoded `hello` with its watermarks, evidence and entries typed. A notice has
+    none of the three, and is given as it is, so that nothing takes it for an empty manifest."""
     one_of(SCAN_RESULTS).check(hello["scan"])
+    if hello["scan"] == frames.MANIFEST_TOO_LARGE:
+        return dict(hello)
     manifest = {
         **hello,
         "watermarks": array_of(object_of(_WATERMARK)).check(hello["watermarks"]),
@@ -229,6 +234,11 @@ def record_digest(payload: bytes, stored: str) -> str:
     if not seam.enabled("payload_digest_check"):
         return stored
     return hashlib.sha256(payload).hexdigest()
+
+
+def warns(size: int, limit: int) -> bool:
+    """Whether a manifest of `size` bytes is warned of: from half of the `limit` (PRD C.3)."""
+    return size * 2 >= limit
 
 
 def manifest_digest(hello: Mapping[str, Any]) -> str:

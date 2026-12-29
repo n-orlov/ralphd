@@ -13,6 +13,7 @@ import inspect
 import json
 import os
 import select
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -29,7 +30,7 @@ needs.require_websockets()
 from ralphd.dist.controller.ledger import Ledger
 from ralphd.dist.controller.manifest_transition import apply_hello
 from ralphd.dist.lock import try_lock_directory
-from ralphd.dist.protocol import seam
+from ralphd.dist.protocol import seam, upgrade
 from ralphd.dist.protocol.durable import UnreadableRecord
 from ralphd.dist.store import catalogue as store
 from ralphd.dist.worker import records as layout
@@ -54,7 +55,7 @@ FRAME = {
     "payload": PAYLOAD,
     "sha256": hashlib.sha256(PAYLOAD.encode()).hexdigest(),
 }
-BINDING = {"run": "run-1", "epoch": 1, "assignment": "a-1", "kind": "note", "arguments": "{}"}
+BINDING = {"run": "run-1", "epoch": 1, "assignment": "a-1", "kind": "note", "arguments": "{}", "principal": {"id": "local", "name": "local"}}
 REPLY = {"answer": "ok", "result": 1, "source": "engine"}
 EXITED = {"assignment": "a-1", "epoch": 1, "outcome": "succeeded", "evidence": "child", "final": 3}
 CANCELLED = {"assignment": "a-1", "epoch": 1, "outcome": "aborted", "evidence": "cancelled", "final": 0}
@@ -328,6 +329,12 @@ async def test_the_generation_is_kept_with_the_write_a_frame_causes(records, cau
 # ---- one serializer ------------------------------------------------------------------------------
 
 # every write, each on records prepared by `prepare`
+def _require_format_of_a_drained(records):
+    # it writes the mark only over a drained directory, and `prepare` leaves a pending record
+    shutil.rmtree(Path(records.state_dir) / "assignments")
+    return records.require_format()
+
+
 WRITES = {
     "bind": lambda r: r.bind(manifests.CATALOGUE, 30),
     "see_generation": lambda r: r.see_generation(30),
@@ -347,11 +354,14 @@ WRITES = {
     "buffer_event": lambda r: r.buffer_event(event(2)),
     "move_watermark": lambda r: r.move_watermark("run-1", 1, 1),
     "record_source": lambda r: r.record_source("run-1", 1, "1", "2"),
+    "require_format": lambda r: _require_format_of_a_drained(r),
 }
 READS = {
     "binding": (),
     "attempt": (),
     "assignment": ("a-1",),
+    "assignment_in_turns": ("a-1", 8),
+    "assignment_stamp": ("a-1",),
     "assignments": (),
     "command": ("c-1",),
     "commands": (),
@@ -405,7 +415,9 @@ async def test_no_write_runs_while_a_scan_is_open(tmp_path, write: str) -> None:
 @pytest.mark.parametrize("read", READS)
 async def test_a_read_writes_nothing(tmp_path, read: str) -> None:
     records, fs = await prepare(tmp_path)
-    getattr(records, read)(*READS[read])
+    found = getattr(records, read)(*READS[read])
+    if inspect.isgenerator(found):
+        assert list(found)  # to its end
     assert fs.ops == []
 
 
@@ -586,7 +598,9 @@ def test_a_second_worker_on_a_state_directory_is_refused(tmp_path, capsys) -> No
     with try_lock_directory(node.state):
         assert node.main() == worker_start.EXIT_REFUSED
         assert capsys.readouterr().err.startswith("worker: worker_locked: ")
-        assert node.served == [] and os.listdir(node.state) == [worker_start.IDENTITY_FILE]
+        assert node.served == []
+        assert sorted(os.listdir(node.state)) == [upgrade.STATE_MARK, worker_start.IDENTITY_FILE]
+        assert (node.state / upgrade.STATE_MARK).read_bytes() == b'{"format":2}'
     assert seam.hits()["worker_locked"] == 1
     assert node.main() == 0
     assert [records.state_dir for records in node.served] == [str(node.state)]
@@ -615,6 +629,7 @@ def test_a_running_worker_process_holds_its_state_directory_until_it_is_killed(t
 def test_a_missing_state_directory_is_still_installation_missing(tmp_path, capsys) -> None:
     node = Node(tmp_path)
     (node.state / worker_start.IDENTITY_FILE).unlink()
+    (node.state / upgrade.STATE_MARK).unlink()
     node.state.rmdir()
     assert node.main() == worker_start.EXIT_REFUSED
     assert "installation_missing" in capsys.readouterr().err

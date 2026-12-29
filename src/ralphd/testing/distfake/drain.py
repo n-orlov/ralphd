@@ -115,14 +115,15 @@ def refused(catalogue: observed.Catalogue, hello: dict[str, Any]) -> bool:
 
 
 def refused_nodes(driver: Driver) -> set[str]:
-    """The nodes whose last delivered `hello` the rules refuse."""
+    """The nodes whose last delivered `connect` or `hello` the rules refuse."""
     catalogue = driver.observer.catalogue()
     last = {
         record["frame"].get("name"): record["frame"]
         for record in driver.tap.records
         if record["event"] == "delivery" and record["actor"] == CONTROLLER and record["type"] == "hello"
     }
-    return {name for name, hello in last.items() if name in driver.nodes and refused(catalogue, hello)}
+    said = [*driver.announced.values(), *last.values()]
+    return {one.get("name") for one in said if one.get("name") in driver.nodes and refused(catalogue, one)}
 
 
 def settled(driver: Driver) -> list[str]:

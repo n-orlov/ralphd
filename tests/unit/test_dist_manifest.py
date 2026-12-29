@@ -11,7 +11,10 @@ import pytest
 from ralphd.dist.protocol import codec, frames, manifest, seam
 from ralphd.dist.protocol.codec import CodecError
 
-BINDING = {"run": "run-1", "epoch": 1, "assignment": "a-1", "kind": "note", "arguments": "{}"}
+BINDING = {
+    "run": "run-1", "epoch": 1, "assignment": "a-1", "kind": "note", "arguments": "{}",
+    "principal": {"id": "local", "name": "local"},
+}
 COMMAND = {"command": "c-1", "state": "done", "binding": BINDING, "reply": {"answer": "ok", "result": 1, "source": "r"}}
 ASSIGNMENT = {
     "entry": "assignment",
@@ -42,7 +45,7 @@ ORPHAN = {
 
 def hello(**override: Any) -> dict[str, Any]:
     fields = {
-        "version": 1,
+        "version": 2,
         "attempt": 3,
         "name": "node-a",
         "identity": "i-1",

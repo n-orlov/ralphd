@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import os
 import stat
@@ -14,7 +15,13 @@ import pytest
 from tests.event_wait import wait_bound
 from ralphd.dist.lock import LockState, lock_path, process_holds_lock, read_lock, try_lock
 from ralphd.dist.protocol import codec, durable
-from ralphd.dist.protocol.durable import UnreadableRecord, read_record, replace, write_record
+from ralphd.dist.protocol.durable import (
+    UnreadableRecord,
+    read_record,
+    read_record_in_turns,
+    replace,
+    write_record,
+)
 from ralphd.testing.distfake.fs import Op, RecordingFilesystem
 
 pytestmark = pytest.mark.component
@@ -272,6 +279,43 @@ def test_a_relative_path_is_replaced_in_the_current_directory(tmp_path, monkeypa
     assert (tmp_path / "r").read_bytes() == b"{}"
 
 
+def test_a_new_name_is_given_by_a_rename(tmp_path) -> None:
+    (tmp_path / "a").write_text("a")
+
+    durable.REAL.rename_new(str(tmp_path / "a"), str(tmp_path / "b"))
+
+    assert os.listdir(tmp_path) == ["b"]
+    assert (tmp_path / "b").read_text() == "a" and (tmp_path / "b").lstat().st_nlink == 1
+
+
+@pytest.mark.parametrize("there", ["file", "empty_file", "directory", "dangling"])
+def test_a_new_name_replaces_nothing(tmp_path, there: str) -> None:
+    source, target = tmp_path / "a", tmp_path / "b"
+    source.write_text("a")
+    {
+        "file": lambda: target.write_text("b"),
+        "empty_file": target.touch,
+        "directory": target.mkdir,
+        "dangling": lambda: target.symlink_to(tmp_path / "nothing"),
+    }[there]()
+    held = target.lstat()
+
+    with pytest.raises(FileExistsError):
+        durable.REAL.rename_new(str(source), str(target))
+
+    assert source.read_text() == "a" and target.lstat() == held
+
+
+def test_a_new_name_that_cannot_be_given_in_one_step_is_an_error(tmp_path, monkeypatch) -> None:
+    (tmp_path / "a").write_text("a")
+    monkeypatch.setattr(durable.ctypes, "CDLL", lambda name, use_errno: object())
+
+    with pytest.raises(OSError) as refused:
+        durable.REAL.rename_new(str(tmp_path / "a"), str(tmp_path / "b"))
+
+    assert refused.value.errno == errno.ENOSYS and os.listdir(tmp_path) == ["a"]
+
+
 def test_a_value_the_codec_refuses_touches_no_file(tmp_path) -> None:
     fs = RecordingFilesystem()
     with pytest.raises(codec.CodecError):
@@ -371,3 +415,76 @@ def test_an_io_error_is_unreadable(tmp_path) -> None:
     with pytest.raises(UnreadableRecord) as refused:
         read_record(tmp_path / "r", fs=Failing())
     assert refused.value.reason == "io_error"
+
+
+def _in_turns(path, limit: int, fs=durable.REAL):
+    """What `read_record_in_turns` returns, and how often it paused."""
+    reads = read_record_in_turns(path, limit, fs)
+    pauses = 0
+    while True:
+        try:
+            assert next(reads) == b""
+        except StopIteration as done:
+            return done.value, pauses
+        pauses += 1
+
+
+@pytest.mark.parametrize("limit", [1, 9, 10, 11, 19, 20, 21])
+def test_a_record_read_in_turns_is_the_record_and_no_turn_reads_past_its_limit(tmp_path, limit: int) -> None:
+    write_record(tmp_path / "r", {"note": "012345678"})
+    size = (tmp_path / "r").stat().st_size
+    assert size == 20
+    ranges = []
+
+    class Traced(durable.Filesystem):
+        def read_range(self, fd: int, start: int, stop: int) -> bytes:
+            ranges.append((start, stop))
+            return super().read_range(fd, start, stop)
+
+    record, pauses = _in_turns(tmp_path / "r", limit, Traced())
+
+    assert record == read_record(tmp_path / "r")
+    assert pauses == size // limit
+    assert ranges == [(start, start + limit) for start in range(0, size + 1, limit)]
+
+
+@pytest.mark.parametrize("kind", ["absent", "directory", "fifo", "dangling", "parent_is_a_file", "torn", "list"])
+def test_a_reading_in_turns_judges_what_is_there_as_one_at_once_does(tmp_path, kind: str) -> None:
+    path = tmp_path / "r"
+    if kind == "directory":
+        path.mkdir()
+    elif kind == "fifo":
+        os.mkfifo(path)
+    elif kind == "dangling":
+        path.symlink_to(tmp_path / "nothing")
+    elif kind == "parent_is_a_file":
+        path.touch()
+        path = path / "r"
+    elif kind != "absent":
+        path.write_bytes(b'{"state":"li' if kind == "torn" else b"[1,2,3]")
+    if kind == "absent":
+        assert _in_turns(path, 4) == (read_record(path), 0) == (None, 0)
+        return
+    with pytest.raises(UnreadableRecord) as at_once:
+        read_record(path)
+    with pytest.raises(UnreadableRecord) as in_turns:
+        _in_turns(path, 4)
+    assert (in_turns.value.path, in_turns.value.reason) == (at_once.value.path, at_once.value.reason)
+
+
+@pytest.mark.parametrize("then", ["replaced", "given_up"])
+def test_a_reading_in_turns_keeps_to_the_file_it_opened_and_closes_it(tmp_path, then: str) -> None:
+    write_record(tmp_path / "r", {"note": "old" * 10})
+    held = set(os.listdir("/proc/self/fd"))
+    reads = read_record_in_turns(tmp_path / "r", 8)
+    next(reads)
+
+    if then == "given_up":
+        reads.close()
+    else:
+        write_record(tmp_path / "r", {"note": "new" * 20})
+        with pytest.raises(StopIteration) as done:
+            while True:
+                next(reads)
+        assert done.value.value == {"note": "old" * 10}
+    assert set(os.listdir("/proc/self/fd")) == held

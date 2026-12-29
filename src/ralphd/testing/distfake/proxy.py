@@ -90,6 +90,10 @@ def of_type(*types: str) -> Match:
     return match
 
 
+# a frame of the opening, which comes before what a schedule or a rule for every frame acts on
+of_opening = of_type(*frames.OPENING_TYPES)
+
+
 def peer_of(sender: str) -> str:
     return frames.CONTROLLER if sender == frames.WORKER else frames.WORKER
 
@@ -309,6 +313,8 @@ class FrameProxy:
         for rule in self._rules:
             if rule.remaining == 0 or not _covers(rule.sender, rule.name, link, sender):
                 continue
+            if rule.match is None and of_opening(data):
+                continue  # a rule for every frame is for the link's: a match names one of the opening
             if rule.match is not None and not rule.match(data):
                 continue
             if rule.probability < 1.0 and self._random.random() >= rule.probability:
@@ -324,7 +330,8 @@ class FrameProxy:
         return "blackhole" if "blackhole" in modes else "stall" if modes else None
 
     def _transmit(self, link: Link, sender: str, data: Data) -> None:
-        outage = self._outage(link, sender)
+        # the opening passes a stall and a black hole: what they take is the link's, from its `hello` on
+        outage = None if of_opening(data) else self._outage(link, sender)
         if outage == "blackhole":
             self.lost.append(Lost(link, sender, data, "blackhole"))
         elif outage == "stall":

@@ -18,11 +18,13 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from ralphd.dist.store import schema2
+
 UNSUPPORTED = "catalogue_unsupported"
 SYNCHRONOUS_FULL = 2  # what ``PRAGMA synchronous`` reads back for FULL
 
-# The P.1 catalogue tables, one SQLite table each (the docs check names every one).
-CATALOGUE_TABLES: tuple[str, ...] = (
+# The P.1 catalogue tables, which migration 1 makes, one SQLite table each
+V1_TABLES: tuple[str, ...] = (
     "catalogue_meta",
     "runs",
     "jobs",
@@ -41,6 +43,8 @@ CATALOGUE_TABLES: tuple[str, ...] = (
     "run_summaries",
     "node_disconnects",
 )
+# every table of the catalogue this build keeps (the docs check names every one)
+CATALOGUE_TABLES: tuple[str, ...] = (*V1_TABLES, *schema2.TABLES)
 
 
 class CatalogueUnsupported(Exception):
@@ -62,6 +66,10 @@ class MigrationFailed(Exception):
         self.__cause__ = cause
 
 
+class CatalogueInconsistent(Exception):
+    """What the migrations made fails the consistency check."""
+
+
 @dataclass(frozen=True)
 class Migration:
     """One numbered forward step: its statements run in one transaction with the version bump."""
@@ -71,6 +79,7 @@ class Migration:
 
 
 Connect = Callable[..., sqlite3.Connection]
+Check = Callable[[sqlite3.Connection], None]
 
 
 def open_connection(path: str | Path, *, create: bool = False, connect: Connect = sqlite3.connect) -> sqlite3.Connection:
@@ -282,7 +291,7 @@ _SCHEMA_V1: tuple[str, ...] = (
     ) STRICT""",
 )
 
-MIGRATIONS: tuple[Migration, ...] = (Migration(1, _SCHEMA_V1),)
+MIGRATIONS: tuple[Migration, ...] = (Migration(1, _SCHEMA_V1), Migration(2, schema2.STATEMENTS))
 
 
 def _check_numbering(migrations: Sequence[Migration]) -> None:
@@ -362,12 +371,15 @@ def create_catalogue(
     return conn
 
 
-def migrate(conn: sqlite3.Connection, migrations: Sequence[Migration] = MIGRATIONS) -> int:
+def migrate(
+    conn: sqlite3.Connection, migrations: Sequence[Migration] = MIGRATIONS, *, check: Check | None = None
+) -> int:
     """Apply every migration above the file's version, one per transaction; return the new version.
 
     A file newer than the newest known migration is ``catalogue_unsupported`` and untouched. A
     migration whose statements fail is rolled back whole: the version stays where it was and
-    :class:`MigrationFailed` is raised.
+    :class:`MigrationFailed` is raised. `check` judges the result before the last migration commits; a
+    :class:`CatalogueInconsistent` it raises rolls that one back too.
     """
     _check_numbering(migrations)
     version = schema_version(conn)
@@ -382,8 +394,10 @@ def migrate(conn: sqlite3.Connection, migrations: Sequence[Migration] = MIGRATIO
             for statement in migration.statements:
                 conn.execute(statement)
             conn.execute("UPDATE catalogue_meta SET schema_version = ? WHERE id = 1", (migration.version,))
+            if check is not None and migration is migrations[-1]:
+                check(conn)
             conn.execute("COMMIT")
-        except CatalogueUnsupported:
+        except (CatalogueUnsupported, CatalogueInconsistent):
             conn.execute("ROLLBACK")
             raise
         except BaseException as exc:

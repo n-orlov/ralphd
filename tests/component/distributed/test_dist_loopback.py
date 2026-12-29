@@ -27,18 +27,22 @@ import socket
 import subprocess
 import sys
 import tempfile
+import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from ralphd.dist.protocol import line as wire
+from ralphd.testing.distfake import line as socket_line
 from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
 from ralphd.dist.lock import LockState, process_holds_lock, read_lock
 from ralphd.dist.protocol import codec, engine_records
+from ralphd.dist.worker import keys
 from ralphd.testing.distfake.engine import read_counter, read_oracle
 from ralphd.testing.distfake.proxy import FrameProxy
 from ralphd.testing.distfake.relay import FrameRelay, own_host
@@ -67,7 +71,10 @@ def _default_sigint() -> None:
 class Loopback:
     """One controller and node-a's worker and launcher, each a child process, and the relay."""
 
-    def __init__(self, directory: Path, relay: FrameRelay, *, heartbeat_deadline: int = 30) -> None:
+    def __init__(
+        self, directory: Path, relay: FrameRelay, *, heartbeat_deadline: int = 30, node_auth: str = "none"
+    ) -> None:
+        self.node_auth = node_auth
         self.directory = directory
         self.relay = relay
         self.admin = str(directory / "admin.sock")
@@ -83,6 +90,8 @@ class Loopback:
             admin_socket=self.admin,
             heartbeat_interval=1,
             heartbeat_deadline=heartbeat_deadline,
+            auth="none",
+            node_auth=node_auth,
         )
         self.configure(
             "worker",
@@ -151,10 +160,16 @@ class Loopback:
         self.relay.target = f"ws://{await wait_for_event_async(listening, what='the controller to listen')}"
 
     async def join(self) -> None:
-        """Provision and register node-a, then start its launcher and its worker."""
+        """Provision and register node-a, then start its launcher and its worker. Under `node_auth`
+        ``key`` it is registered with the public key of a key put into its state directory."""
         status, output = await self.run(*self.command_line("worker", "--init"))
         assert status == 0, output
-        await self.ask("register", node=NODE, identity=output.strip())
+        given = {}
+        if self.node_auth == "key":
+            key = keys.generate()
+            keys.write(self.directory / "state" / keys.CURRENT_FILE, key)
+            given["public_key"] = key.public_key
+        await self.ask("register", node=NODE, identity=output.strip(), **given)
         self.spawn("launcher")
         await wait_for_event_async(
             lambda: os.path.exists(self.directory / "launcher.sock") or None, what="the launcher's socket"
@@ -165,6 +180,8 @@ class Loopback:
 
     async def ask(self, verb: str, **arguments: Any) -> dict:
         """One verb through ``python -m ralphd.dist.admin``; the answer, a refusal included."""
+        if verb in wire.WRITE_VERBS:  # without an id the client says on stderr which one it made
+            arguments = {"id": uuid.uuid4().hex, **arguments}
         status, output = await self.run(
             sys.executable, "-m", "ralphd.dist.admin", self.admin, verb, codec.canonical_dumps(arguments).decode()
         )
@@ -178,7 +195,7 @@ class Loopback:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
             client.settimeout(wait_bound())
             client.connect(self.admin)
-            client.sendall(codec.canonical_dumps({**arguments, "verb": verb}) + b"\n")
+            client.sendall(socket_line.line({**arguments, "verb": verb}) + b"\n")
             with client.makefile("rb") as replies:
                 reply = json.loads(replies.readline())
         assert reply.pop("ok"), reply

@@ -30,7 +30,9 @@ def seed_catalogue(conn: sqlite3.Connection, *, bindings: Sequence[str] = (), de
     delivery is `delivery`: a manifest that lacks an accepted one holds its run.
     """
     for name, identity in NODES.items():
-        conn.execute("INSERT INTO nodes VALUES (?, ?, 1)", (name, identity))
+        conn.execute(
+            "INSERT INTO nodes (name, installation, registered_generation) VALUES (?, ?, 1)", (name, identity)
+        )
     for n in range(1, RUNS + 1):
         conn.execute("INSERT INTO jobs VALUES (?, ?, ?, 'node-a', ?, 1)", (f"job-{n}", PAYLOAD, SHA, f"run-{n}"))
         conn.execute("INSERT INTO runs VALUES (?, ?, 'node-a', 'inst-a', 1)", (f"run-{n}", f"job-{n}"))
@@ -38,9 +40,52 @@ def seed_catalogue(conn: sqlite3.Connection, *, bindings: Sequence[str] = (), de
             "INSERT INTO assignments VALUES (?, ?, ?, 1, 'node-a', 'inst-a', ?, 2, ?, ?, ?)",
             (f"a-{n}", f"run-{n}", f"job-{n}", CATALOGUE, PAYLOAD, SHA, delivery),
         )
+    version = conn.execute("SELECT schema_version FROM catalogue_meta WHERE id = 1").fetchone()[0]
     for command in bindings:
-        conn.execute("INSERT INTO command_bindings VALUES (?, 'run-1', 1, 'a-1', 'note', '{}', 3, NULL)", (command,))
+        if version == 1:  # a fixture of version 1 holds a1's row alone
+            conn.execute(
+                "INSERT INTO command_bindings VALUES (?, 'run-1', 1, 'a-1', 'note', '{}', 3, NULL)", (command,)
+            )
+        else:
+            bind(conn, command, run="run-1", assignment="a-1", generation=3)
     conn.execute("UPDATE catalogue_meta SET generation = 5")
+
+
+# who bound the seeded commands, as a binding, its frame and a worker's log hold it
+PRINCIPAL: dict[str, str] = {"id": "local", "name": "local"}
+
+
+def bound(
+    command: str, *, run: str, assignment: str, generation: int, epoch: int = 1, kind: str = "note",
+    arguments: str = "{}", answer: str | None = None,
+) -> list[tuple[str, tuple[Any, ...]]]:
+    """The statements of one bound command of `local`: its binding, its request binding and its audit
+    row, numbered after the last there is."""
+    digest = hashlib.sha256(arguments.encode("utf-8")).hexdigest()
+    state = "pending" if answer is None else "final"
+    return [
+        (
+            "INSERT INTO command_bindings VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'local', 'local', 0)",
+            (command, run, epoch, assignment, kind, arguments, generation, answer),
+        ),
+        (
+            "INSERT INTO request_bindings VALUES (?, 'local', ?, ?, ?, ?, NULL, ?)",
+            (command, kind, run, digest, state, generation),
+        ),
+        (
+            "INSERT INTO audit_log (number, at, principal, name, role, interface, action, target, request_id,"
+            " outcome, state, kind, arguments_sha256, arguments_length, count) VALUES ((SELECT"
+            " COALESCE(MAX(number), 0) + 1 FROM audit_log), '1970-01-01T00:00:00+00:00', 'local', 'local',"
+            " 'admin', 'socket', ?, ?, ?, 'accepted', ?, ?, ?, ?, 1)",
+            (kind, run, command, state, kind, digest, len(arguments.encode("utf-8"))),
+        ),
+    ]
+
+
+def bind(conn: sqlite3.Connection, command: str, **binding: Any) -> None:
+    """`bound`, on a connection that writes."""
+    for statement, parameters in bound(command, **binding):
+        conn.execute(statement, parameters)
 
 
 def assignment_frame(n: int = 1, *, epoch: int = 1, assignment: str | None = None) -> dict[str, Any]:
@@ -107,7 +152,10 @@ def command_entry(command: str = "c-1", *, result: Any = None, **changes: Any) -
     entry = {
         "command": command,
         "state": "begin" if result is None else "done",
-        "binding": {"run": "run-1", "epoch": 1, "assignment": "a-1", "kind": "note", "arguments": "{}"},
+        "binding": {
+            "run": "run-1", "epoch": 1, "assignment": "a-1", "kind": "note", "arguments": "{}",
+            "principal": dict(PRINCIPAL),
+        },
         "reply": None if result is None else {"answer": "ok", "result": result, "source": "engine"},
     }
     return {**entry, **changes}

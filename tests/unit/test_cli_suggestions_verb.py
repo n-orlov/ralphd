@@ -121,7 +121,8 @@ def _checkout(dest: Path) -> Path:
     for rel in image.IMAGE_INPUTS:
         src = REPO / rel
         if src.is_dir():
-            shutil.copytree(src, dest / rel, dirs_exist_ok=True)
+            shutil.copytree(src, dest / rel, dirs_exist_ok=True,
+                            ignore=shutil.ignore_patterns("__pycache__"))
         else:
             (dest / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dest / rel)

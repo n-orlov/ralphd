@@ -6,12 +6,17 @@ and names each witness in full: two scenarios of one guard may share a variant a
 event and command frames), so nothing less tells one from the other. `test_guard_inventory`
 calls each witness as pytest would, with its module's fixtures, and asks the seam whether the guard's
 decision was reached.
+
+The guards of the authenticated controller are held by one comparison more (G.3): their registry, their
+map here, the ids the page's section on P names, the guards' tables of that page and the ids the code
+asks about are one set.
 """
 
 from __future__ import annotations
 
 import ast
 import asyncio
+import functools
 import importlib
 import inspect
 import itertools
@@ -24,7 +29,14 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
-from ralphd.dist.controller.guards import CATEGORIES, GUARDS, REFUSAL, Witness
+from ralphd.dist.controller.guards import (
+    CATEGORIES,
+    GUARDS,
+    P_GUARDS,
+    REFUSAL,
+    WAVE_GUARDS,
+    Witness,
+)
 from ralphd.dist.protocol import seam
 
 pytestmark = pytest.mark.component
@@ -158,6 +170,75 @@ welcome_catalogue_check catalogue_mismatch refusals other_catalogue
 worker_locked worker_locked refusals second_worker
 """
 TABLE_WITNESSES = 77  # 76 rows, row 72 with a command variant beside its event one
+OUTSIDE_GUARDS = 31
+
+# the guards of the authenticated controller, an inventory of their own beside F.2's, in OUTSIDE's columns
+WAVE = """
+key_current_at_admission node_key_not_current opening a_key_changed_after_proceed
+mismatch_reaches_the_stop J7 opening another_catalogue
+promote_only_proven key opening a_welcome_without_a_key
+token_withheld_on_mismatch catalogue_mismatch enrolment another_than_the_token_s
+token_withheld_on_mismatch catalogue_mismatch enrolment another_than_the_bound_one
+dead_candidate_replaced drain enrolment a_candidate_revoked_since
+one_open_token enrolment_token_revoked enrolment a_second_token
+key_change_closes_tokens enrolment_token_revoked enrolment a_first_key_by_register
+key_change_closes_tokens enrolment_token_revoked enrolment a_revocation
+enrol_atomic enrolment_token_used enrolment two_enrols_with_one_token
+dead_key_stays_dead key_not_acceptable enrolment a_replaced_key_offered_again
+key_change_ends_link stale enrolment a_replacement_by_enrol
+key_change_ends_link stale enrolment a_revocation
+offloopback_needs_node_key worker_listener_needs_keys listener wildcard_and_proxy
+no_plaintext_off_loopback plaintext_off_loopback dial every_way_off_loopback
+no_plaintext_off_loopback plaintext_off_loopback client a_client_s_request
+token_stays_with_context leak client another_url_than_the_context_s
+opening_always_fits opening_too_long opening one_byte_past_the_bound
+private_directories directory_not_private closed controller_catalogue
+private_directories directory_not_private closed controller_admin_socket
+private_directories directory_not_private closed worker_state
+private_directories directory_not_private closed worker_run_root
+private_directories directory_not_private closed worker_launcher_socket
+private_directories directory_not_private closed launcher_socket
+private_directories directory_not_private closed launcher_run_root
+node_names_are_bounded bad_request closed a_byte_too_long
+oversize_notice_is_fixed_size manifest_too_large limit a_header_over_the_limit
+oversize_evidence_kept J7 limit a_position_left_out
+audit_with_write audit writes a_row_that_cannot_be_written
+request_bound_once command_id_reused writes another_run
+retry_same_principal command_id_reused writes another_principal
+upgrade_needs_drain upgrade_needs_drain writes queued_run
+no_wider_delegation not_allowed writes a_narrowed_creator
+authorized_is_performed audit writes a_verb_of_another_action
+unlisted_route_refused unlisted_route writes a_verb_without_an_action
+judged_in_one_step J7 writes a_stop_before_the_write
+one_credential invalid writes an_invalid_token
+authority_at_commit revoked writes a_revocation_before_the_write
+socket_needs_principal credential_required writes a_line_without_a_token
+refused_dials_are_bounded node_unknown writes a_name_again_and_one_name_too_many
+service_changes_nothing service service under_a_hold_and_the_stop
+service_passes_the_backlog service service two_grants_and_a_cancel
+credit_conserved service credit a_frame_its_client_has_not_taken
+credit_bounds_sender service credit a_frame_past_its_credit
+credit_reserved_per_call service credit every_other_call_full
+credit_freed_when_consumed service credit an_end_ahead_of_a_slow_client
+unsent_open_is_bounded service calls a_writer_that_never_takes_the_open
+cancel_is_bounded service calls a_cancel_never_answered
+call_limit_covers_heartbeat service calls a_limit_under_the_deadline
+abandoned_call_is_disposed service calls a_client_that_leaves_a_stream
+call_ends_once service calls a_cancel_behind_a_queued_end
+control_before_bulk service writer a1_frames_beside_a_waiting_call
+bulk_not_starved service writer a_call_behind_a_long_row
+endings_do_not_queue service writer a_cancel_behind_a_waiting_queue
+hung_read_keeps_its_thread service reading four_hung_reads_cancelled
+disk_read_is_bounded service reading a_hung_read
+path_confined service history links_and_names_out_of_an_operation_s_files
+last_byte_waits_for_end service history an_error_after_the_last_data_frame
+log_end_is_proven service history files_that_look_whole_under_a_live_record
+late_error_is_for_its_epoch service history not_recorded_behind_a_resume
+history_unavailable_is_said service history a_read_of_a_run_whose_node_is_away
+stream_resumes_exactly service history a_restart_from_the_first_piece_of_a_record
+stall_is_blocked_output service history an_idle_and_an_offline_stream
+no_token_per_restart mint writes a_restart_after_the_mark
+"""
 
 
 def table_rows() -> list[tuple[list[str], str, str]]:
@@ -171,14 +252,19 @@ def table_rows() -> list[tuple[list[str], str, str]]:
     return found
 
 
-def outside_rows() -> list[tuple[str, str, tuple[str, ...], str]]:
-    """The witnesses of the guards outside the table: guard, category, refusal codes and node."""
+def outside_rows(listed: str = OUTSIDE) -> list[tuple[str, str, tuple[str, ...], str]]:
+    """The witnesses of the guards outside the table (or of another list in its columns): guard,
+    category, refusal codes and node."""
     found = []
-    for line in OUTSIDE.strip().splitlines():
+    for line in listed.strip().splitlines():
         guard, shown, module, variant = line.split()
         category, codes = (shown, ()) if shown in CATEGORIES else (REFUSAL, tuple(shown.split(",")))
         found.append((guard, category, codes, f"test_dist_guards_{module}.py::test_guard_{guard}[{variant}]"))
     return found
+
+
+def wave_rows() -> list[tuple[str, str, tuple[str, ...], str]]:
+    return outside_rows(WAVE)
 
 
 def expected_map() -> dict[str, list[tuple]]:
@@ -187,10 +273,10 @@ def expected_map() -> dict[str, list[tuple]]:
     for ids, category, node in table_rows():
         for guard in ids:
             found.setdefault(guard, []).append((node, category, ()))
-    outside = outside_rows()
-    assert found.keys().isdisjoint(guard for guard, *_ in outside), "a guard of the table is listed again"
-    for guard, category, codes, node in outside:
-        found.setdefault(guard, []).append((node, category, codes))
+    for listed in (outside_rows(), wave_rows()):
+        assert found.keys().isdisjoint(guard for guard, *_ in listed), "a guard is listed again"
+        for guard, category, codes, node in listed:
+            found.setdefault(guard, []).append((node, category, codes))
     return found
 
 
@@ -220,6 +306,17 @@ def test_the_registry_and_the_expected_map_agree() -> None:
     assert {category for shown in expected.values() for _, category, _ in shown} == set(CATEGORIES)
     assert [guard for guard, shown in expected.items() if len(set(shown)) != len(shown)] == []
     assert differences(declared_map(GUARDS), expected) == []
+
+
+def test_this_wave_s_guards_are_an_inventory_beside_f2_s() -> None:
+    table = {guard for ids, _, _ in table_rows() for guard in ids}
+    outside = {guard for guard, *_ in outside_rows()}
+    wave = {guard for guard, *_ in wave_rows()}
+
+    assert (len(table_rows()), len(outside)) == (TABLE_WITNESSES, OUTSIDE_GUARDS)
+    assert wave and wave.isdisjoint(table | outside)
+    assert set(GUARDS) == table | outside | wave
+    assert (set(P_GUARDS), set(WAVE_GUARDS)) == (table | outside, wave)
 
 
 def altered(guard: str, index: int, **fields) -> tuple[Witness, ...]:
@@ -313,14 +410,27 @@ def asked_ids(source: str, name: str = "<source>") -> set[str]:
     return found
 
 
-def seam_calls() -> set[str]:
-    """Every id the package and its test support ask about (the fake engine holds one of P's)."""
-    found: set[str] = set()
-    for root in (SOURCE / "dist", SOURCE / "testing" / "distfake"):
-        for path in sorted(root.rglob("*.py")):
-            if path.name != "seam.py":
-                found |= asked_ids(path.read_text(encoding="utf-8"), str(path))
-    return found
+@functools.cache
+def seam_sources() -> dict[str, str]:
+    """The source of every module that may ask the seam."""
+    return {
+        str(path): path.read_text(encoding="utf-8")
+        for root in (SOURCE / "dist", SOURCE / "testing" / "distfake")
+        for path in sorted(root.rglob("*.py"))
+        if path.name != "seam.py"
+    }
+
+
+@functools.cache
+def asked_in(source: str, name: str) -> frozenset[str]:
+    return frozenset(asked_ids(source, name))
+
+
+def seam_calls(changed: dict[str, str] | None = None) -> set[str]:
+    """Every id the package and its test support ask about (the fake engine holds one of P's), with
+    the modules in `changed` read as they are given there."""
+    sources = {**seam_sources(), **(changed or {})}
+    return set().union(*(asked_in(source, name) for name, source in sources.items()))
 
 
 def unlisted(named: set[str], *maps: dict) -> list[str]:
@@ -352,6 +462,111 @@ def test_a_planted_seam_call_is_reported_in_either_form() -> None:
     assert unlisted(seam_calls() | asked_ids(planted), GUARDS) == ["first", "no_such_guard", "second"]
     with pytest.raises(AssertionError, match="not written out"):
         asked_ids("seam.enabled(chosen)\n")
+
+
+# ---- this wave's five lists of ids are one set --------------------------------------------------------
+
+FIVE = ("registry", "map", "section", "table", "code")
+# what heads a column of this wave's guards in the page's tables
+WAVE_COLUMN = "of the authenticated controller"
+
+
+def p_ids() -> set[str]:
+    """The ids of P's guards as the expected map has them: every other id is this wave's."""
+    return {guard for ids, _, _ in table_rows() for guard in ids} | {guard for guard, *_ in outside_rows()}
+
+
+def guards_table_lines(page: str) -> list[tuple[str, bool]]:
+    """The page's lines, each with whether it is a line of a guards' table."""
+    found, inside = [], False
+    for line in page.splitlines(keepends=True):
+        if line.startswith("##"):
+            inside = line.strip() == "### The guards"
+        found.append((line, inside and line.startswith("|")))
+    return found
+
+
+def prose_ids(page: str) -> set[str]:
+    """The ids the section on P names outside the guards' tables."""
+    return documented_ids("".join(line for line, listed in guards_table_lines(page) if not listed))
+
+
+def wave_table_ids(page: str) -> set[str]:
+    """The ids in the guards' column of the tables that list this wave's guards."""
+    found: set[str] = set()
+    section = re.search(r"^### The guards\n(.*?)(?=^##)", page, re.MULTILINE | re.DOTALL)
+    assert section, "the page has no section on the guards"
+    for table in re.findall(r"(?:^\|.*\n)+", section[1], re.MULTILINE):
+        head, _, *rows = ([cell.strip() for cell in line.strip("|").split("|")] for line in table.splitlines())
+        for column in (index for index, cell in enumerate(head) if WAVE_COLUMN in cell):
+            found |= {guard for row in rows for guard in re.findall(r"\[`([a-z0-9_]+)`\]", row[column])}
+    return found
+
+
+def five_lists(
+    registry: dict | None = None, listed: str = WAVE, page: str | None = None, code: set[str] | None = None
+) -> dict[str, set[str]]:
+    """This wave's ids as each of the five has them; an argument stands in for the live one."""
+    page = DOC.read_text(encoding="utf-8") if page is None else page
+    others = p_ids()
+    return dict(
+        zip(
+            FIVE,
+            (
+                set(WAVE_GUARDS if registry is None else registry),
+                {guard for guard, *_ in outside_rows(listed)},
+                prose_ids(page) - others,
+                wave_table_ids(page),
+                (seam_calls() if code is None else code) - others,
+            ),
+            strict=True,
+        )
+    )
+
+
+def five_differences(lists: dict[str, set[str]]) -> list[str]:
+    return [
+        f"{guard}: missing from {', '.join(lacking)}"
+        for guard in sorted(set().union(*lists.values()))
+        if (lacking := [name for name, ids in lists.items() if guard not in ids])
+    ]
+
+
+def without_id(source: str, guard: str) -> dict[str, set[str]]:
+    """The five lists with `guard` planted as missing from the one called `source` alone."""
+    if source == "registry":
+        return five_lists(registry={one: shown for one, shown in WAVE_GUARDS.items() if one != guard})
+    if source == "map":
+        return five_lists(listed="\n".join(line for line in WAVE.strip().splitlines() if line.split()[0] != guard))
+    if source == "code":
+        asks = {name: text for name, text in seam_sources().items() if f'"{guard}"' in text}
+        return five_lists(code=seam_calls({n: text.replace(f'"{guard}"', '"no_such_guard"') for n, text in asks.items()}))
+    return five_lists(
+        page="".join(
+            line.replace(f"[`{guard}`]", f"`{guard}`") if listed == (source == "table") else line
+            for line, listed in guards_table_lines(DOC.read_text(encoding="utf-8"))
+        )
+    )
+
+
+def test_this_wave_s_five_lists_of_ids_are_one_set() -> None:
+    lists = five_lists()
+
+    assert all(lists.values())
+    assert five_differences(lists) == []
+
+
+@pytest.mark.parametrize("source", FIVE)
+def test_an_id_missing_from_one_of_this_wave_s_five_lists_is_reported(source: str) -> None:
+    wrong = {}
+    for guard in WAVE_GUARDS:
+        expected = [f"{guard}: missing from {source}"]
+        if source == "code":  # the ask is still there, under a name no other list has
+            expected.append("no_such_guard: missing from registry, map, section, table")
+        reported = five_differences(without_id(source, guard))
+        if sorted(reported) != sorted(expected):
+            wrong[guard] = reported
+    assert wrong == {}
 
 
 # ---- each witness reaches its guard -------------------------------------------------------------------

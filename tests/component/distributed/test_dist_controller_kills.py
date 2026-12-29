@@ -24,6 +24,7 @@ import sys
 
 import pytest
 
+from ralphd.testing.distfake import line as socket_line
 from ralphd.testing.distfake import needs
 
 needs.require_websockets()
@@ -33,7 +34,7 @@ from ralphd.dist.controller.ledger import Decision, Write
 from ralphd.dist.protocol import codec, frames, transport
 from ralphd.dist.store import catalogue as store
 from ralphd.testing.distfake import children as fake
-from ralphd.testing.distfake import manifests
+from ralphd.testing.distfake import manifests, opening
 from tests.component.distributed import test_dist_admin as admin_tests
 from tests.component.distributed.test_dist_admin import (
     AFTER_COMMIT,
@@ -96,7 +97,7 @@ def test_a_submission_commit_survives_a_controller_kill(barrier, short, children
 
         def submit(_: Child) -> None:
             client.connect(str(short / "admin.sock"))
-            client.sendall(b'{"verb":"submit","run":"run-1","node":"node-a","payload":{}}\n')
+            client.sendall(socket_line.line({"verb": "submit", "run": "run-1", "node": "node-a", "payload": {}}) + b"\n")
 
         killed_at(barrier, "submit", short, children, submit)
         assert client.recv(1) == b""  # no reply: the operator cannot know what became of it
@@ -149,7 +150,7 @@ async def send_event(port: int, attempt: int):
     """node-a's hello, then run-1's first event on the welcomed link; the connection."""
     connection = await transport.dial(f"ws://127.0.0.1:{port}")
     entries = [manifests.assignment_entry(n) for n in (1, 2, 3)]
-    await transport.send_text(connection, manifests.hello(entries, attempt=attempt))
+    await opening.say_hello(connection, manifests.hello(entries, attempt=attempt))
     welcome = codec.decode(await asyncio.wait_for(transport.recv_text(connection), wait_bound()))
     assert welcome["type"] == "welcome"
     message = frames.encode_frame(

@@ -24,6 +24,7 @@ from pathlib import Path
 
 import pytest
 
+from ralphd.testing.distfake import line as socket_line
 from ralphd.testing.distfake import needs
 
 needs.require_websockets()
@@ -352,7 +353,7 @@ class Rig:
         self, command: str = "c-1", *, run: str = "run-1", kind: str = "note", arguments=None
     ) -> asyncio.Task[dict]:
         """A client's `command` request, run as far as it goes without an answer or the timeout."""
-        line = codec.canonical_dumps({
+        line = socket_line.line({
             "verb": "command", "id": command, "run": run, "kind": kind,
             "arguments": {} if arguments is None else arguments,
         })

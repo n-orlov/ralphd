@@ -3,10 +3,13 @@
 A link gets its id from the controller. A `hello` that passes admission
 (``ralphd.dist.controller.manifest_transition``) supersedes the node's live link, whose transport is
 ended; a refused or dropped one supersedes nothing. A link that ends is written to the node's
-disconnect history (``ralphd.dist.controller.delivery``), and so is the refusal of an unregistered
-name. After the welcome, `receive` takes the worker's frames in link order (P.11).
+disconnect history (``ralphd.dist.controller.delivery``), and so, bounded, is the refusal of an
+unregistered name. A connection refused before it is a link is counted
+(``ralphd.dist.controller.refusals``). After the welcome, `receive` takes the worker's frames in link
+order (P.11).
 
-A connection has the heartbeat deadline to say its `hello`, to take its welcome and, from then on,
+A connection has the heartbeat deadline, from its accept, to pass its opening
+(``ralphd.dist.controller.opening``), say its `hello` and take its welcome and, from then on, the same
 for each next frame; a `heartbeat` is queued on the link each heartbeat interval. A connection that
 misses the deadline is aborted, without a close handshake: ``handshake_timeout`` when nothing came
 after the hello, else ``heartbeat_timeout``. A superseded link's frame does not count: the worker is
@@ -18,18 +21,29 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import sys
+from functools import partial
 from typing import Any
 
 from websockets.exceptions import ConnectionClosed, ConnectionClosedOK
 
-from ralphd.dist.controller import assignments, commands, delivery, manifest_transition
+from ralphd.dist.controller import (
+    assignments,
+    audit,
+    calling,
+    commands,
+    credit,
+    delivery,
+    manifest_transition,
+    opening,
+    service,
+)
 from ralphd.dist.controller.classification import Classified
 from ralphd.dist.controller.controller import Controller, NodeLink
 from ralphd.dist.controller.delivery import end_link, record_disconnect
 from ralphd.dist.controller.events import committed_position
 from ralphd.dist.controller.ledger import Ledger, View
 from ralphd.dist.controller.manifest_transition import Admission
-from ralphd.dist.protocol import codec, frames, seam, transport
+from ralphd.dist.protocol import codec, frames, seam, transport, writer
 from ralphd.dist.protocol.ordering import LinkOrderBroken
 
 
@@ -41,27 +55,44 @@ def accept_hello(
     Returns the admission and the new link's id when this connection is the node's link now. It is
     not eligible: that is the welcome's to grant.
     """
-    admission = manifest_transition.apply_hello(ledger, message)
+    proven = manifest_transition.Proven(controller.proven.get(connection), controller.node_auth)
+    at = controller.clock.time()
+    admission = manifest_transition.apply_hello(ledger, message, proven, at)
     commands.wake(controller, ledger)  # a manifest may have brought answers
-    if admission.reason == manifest_transition.NODE_UNKNOWN:
-        record_disconnect(
-            controller, ledger, admission.manifest["name"], next(controller.link_ids), "closed"
-        )
+    # a name no row may hold leaves none
+    if admission.reason == manifest_transition.NODE_UNKNOWN and audit.is_node_name(admission.manifest["name"]):
+        name = admission.manifest["name"]
+        record_disconnect(controller, ledger, name, next(controller.link_ids), "closed", refused_dial=True)
     if not admission.supersedes:
         return admission, None
     node = admission.manifest["name"]
     link = next(controller.link_ids)
-    old = controller.links.pop(node, None)
-    if old is not None:
-        delivery.forget(old)
-        if old.connection is not None:
-            transport.abort(old.connection)
-        record_disconnect(controller, ledger, node, old.link, "closed")
+    delivery.drop_link(controller, ledger, node)
     if admission.outcome != "admitted":
         record_disconnect(controller, ledger, node, link, "closed")
         return admission, None
-    controller.links[node] = NodeLink(link, eligible=False, attempt=admission.manifest["attempt"], connection=connection)
+    current = controller.links[node] = NodeLink(
+        link, eligible=False, attempt=admission.manifest["attempt"], connection=connection,
+        contact=int(at),
+        credit=credit.Account(controller.link_max_calls, controller.link_credit_frames),
+    )
+    current.service = calling.LinkCalls(
+        current, clock=controller.clock, limit=controller.call_limit,
+        overdue=partial(_call_overdue, controller, ledger, node, current),
+    )
     return admission, link
+
+
+def _call_overdue(controller: Controller, ledger: Ledger, node: str, link: NodeLink, reason: str) -> None:
+    """An ending or a cancel's answer did not come in the call limit: the link ends (E.2), the reason
+    logged. The disconnect history records it as ``error``."""
+    if controller.links.get(node) is not link:
+        return
+    print(f"controller: link {link.link} of {node} ended: {reason}", file=sys.stderr, flush=True)
+    connection = link.connection
+    end_link(controller, ledger, node, link.link, "error")
+    if connection is not None:
+        transport.abort(connection)
 
 
 async def welcome(controller: Controller, admission: Admission, link: int, connection: Any) -> None:
@@ -79,15 +110,16 @@ async def welcome(controller: Controller, admission: Admission, link: int, conne
 
 async def admit(
     controller: Controller, ledger: Ledger, admission: Admission, link: int, connection: Any
-) -> asyncio.Queue[str] | None:
-    """Welcome an admitted hello, then queue the ack of each evidence entry its manifest carried, the
-    launch resends it calls for, the command or lookup of
-    each unanswered binding of its installation and whatever queued work the node can take. The link's
-    queue to send from, None when the link is no longer the node's."""
+) -> NodeLink | None:
+    """Welcome an admitted hello, whose sending ends the refusal of an earlier manifest over the limit,
+    then queue the ack of each evidence entry its manifest carried, the launch resends it calls for, the
+    command or lookup of each unanswered binding of its installation and whatever queued work the node
+    can take. The link whose writer is to start, None when it is no longer the node's."""
     manifest = admission.manifest
     # chosen with the welcome, and checked again as each is queued after it
     resends = ledger.read(lambda view: assignments.resends_for(view, manifest))
     await welcome(controller, admission, link, connection)
+    manifest_transition.welcomed(ledger, admission)
     current = controller.links.get(manifest["name"])
     if current is None or current.link != link:
         return None
@@ -99,7 +131,7 @@ async def admit(
     for command in ledger.read(lambda view: commands.deliveries(view, manifest["identity"])):
         commands.hand_out(controller, ledger, command)
     assignments.dispatch(controller, ledger)
-    return current.outbox
+    return current
 
 
 def _decoded(message: str) -> frames.Frame | None:
@@ -114,8 +146,11 @@ def receive(controller: Controller, ledger: Ledger, node: str, installation: str
 
     A numbered frame of the node's current link waits for its turn (``ralphd.dist.protocol.ordering``),
     is then classified, and is acknowledged with its disposition; a refused one advances the order too
-    [``dispose_refused_frames``]. Every other frame is classified as it arrives.
+    [``dispose_refused_frames``]. Every other frame is classified as it arrives, but for the run
+    service's, which leave P.3 (``ralphd.dist.controller.service``).
     """
+    if frames.service_type(message) is not None:
+        return service.take_text(controller, ledger, node, installation, message)
     kept = _take(controller, ledger, node, installation, message)
     commands.wake(controller, ledger)  # a `result` may have brought an answer
     return kept
@@ -196,11 +231,12 @@ def _control(
         _event_ack(ledger, link, installation, frame["run"], frame["epoch"])
 
 
-async def _deliver(connection: Any, outbox: asyncio.Queue[str]) -> None:
-    """Send what is queued on a link, in order, until the link ends."""
+async def _deliver(connection: Any, link: NodeLink) -> None:
+    """The link's writer (``ralphd.dist.protocol.writer``): send what is queued on the link and what
+    its run service's calls have waiting, until the link ends."""
     with contextlib.suppress(ConnectionClosed):
-        while True:
-            await transport.send_text(connection, await outbox.get())
+        writing = writer.Writer(transport.Wire(connection), link.outbox, link.service)
+        await writing.run()
 
 
 async def _beat(controller: Controller, node: str, link: int, interval: float) -> None:
@@ -213,6 +249,17 @@ async def _beat(controller: Controller, node: str, link: int, interval: float) -
         delivery.send(current, "heartbeat")
 
 
+def _heard(controller: Controller, node: str, link: NodeLink, message: str | bytes) -> bool:
+    """The link was heard, by `message`. Whether that may be recorded: a frame of the run service never
+    changes what is durable (E.1), so only the running controller knows of it."""
+    link.heard = controller.clock.monotonic()
+    at = controller.heard[node] = controller.clock.time()
+    if not isinstance(message, str) or frames.service_type(message) is not None:
+        return False
+    link.heard_at = at
+    return True
+
+
 async def serve_link(
     controller: Controller,
     ledger: Ledger,
@@ -220,28 +267,71 @@ async def serve_link(
     connection: Any,
     *,
     interval: float | None = None,
+    record_contacts: bool = False,
 ) -> None:
-    """One worker connection, from its `hello` to its end.
+    """One worker connection, from its opening (``ralphd.dist.controller.opening``) to its end.
 
     A refusal closes with its reason, a peer that does not answer the close being cut after
     `deadline` seconds. An admitted hello is answered with its welcome (`admit`), and a heartbeat
-    is queued each `interval` seconds (none without one). A connection silent for `deadline` seconds
-    is aborted. Of the worker's frames ``accepted``, ``live``, ``events``, ``finished``, ``result``, an
-    ``evidence`` report (unavailable history, a refused position, a refused resumed assignment) and
-    the link's own unnumbered ones are handled (``assignments.handles``): any other ends the link.
+    is queued each `interval` seconds (none without one). The connection has `deadline` seconds from
+    its accept to its welcome, and then as long for each next frame, or it is aborted. Of the worker's
+    frames ``accepted``, ``live``, ``events``, ``finished``, ``result``, an ``evidence`` report
+    (unavailable history, a refused position, a refused resumed assignment) and the link's own
+    unnumbered ones are handled (``assignments.handles``), and the run service's text and data frames
+    (``ralphd.dist.controller.service``): any other ends the link.
+
+    With `record_contacts`, which the process start gives, each second in which the link is heard by a
+    frame that is none of the run service's is committed as the node's last contact (E.5), before the frame
+    is handled, and so is a `hello` of the node's own that gets no link; without it, only an admitted
+    `hello` and the link's end are.
     """
-    watch = transport.Deadline(controller.clock, deadline, lambda: transport.abort(connection))
-    watch.arm()
-    try:
-        message = await connection.recv()
-    except ConnectionClosed:
-        if watch.passed:
-            print(f"controller: a connection ended: {transport.HANDSHAKE_TIMEOUT}", file=sys.stderr, flush=True)
+    openings = opening.Openings(controller, ledger, deadline)
+    watch = openings.accepted(connection)
+    if watch is None:
         return
+    try:
+        await _serve(controller, ledger, openings, watch, connection, interval, record_contacts)
     finally:
         watch.cancel()
+        openings.lost(connection)
+
+
+async def _serve(
+    controller: Controller,
+    ledger: Ledger,
+    openings: opening.Openings,
+    watch: transport.Deadline,
+    connection: Any,
+    interval: float | None,
+    record_contacts: bool,
+) -> None:
+    deadline = openings.deadline
+    try:
+        message = await opening.hear(controller, ledger, connection, watch, deadline)
+    except ConnectionClosed as closed:
+        if watch.passed:
+            print(f"controller: a connection ended: {transport.HANDSHAKE_TIMEOUT}", file=sys.stderr, flush=True)
+            opening.count(controller, ledger, connection, transport.HANDSHAKE_TIMEOUT)
+        elif closed.sent is not None and closed.sent.code in transport.UNREADABLE_CODES:
+            opening.count(controller, ledger, connection, opening.UNREADABLE)
+        return
+    if message is None:
+        return
     admission, link = accept_hello(controller, ledger, message, connection)
-    if admission.outcome in ("refused", "dropped"):
+    if record_contacts and link is None and admission.contact:  # heard, by a hello that got no link
+        delivery.commit_contact(ledger, admission.manifest["name"], controller.clock.time())
+    too_large = (admission.outcome, admission.reason) == ("withdrawn", manifest_transition.MANIFEST_TOO_LARGE)
+    if too_large or admission.outcome in ("unreadable", "refused", "dropped"):
+        name = None if admission.manifest is None else admission.manifest["name"]
+        opening.count(controller, ledger, connection, admission.reason or admission.outcome, name)
+    if too_large:  # the worker is told why, and dials no more
+        print(
+            f"controller: {admission.manifest['name']} is refused {admission.reason}: its manifest is"
+            f" {admission.manifest['size']} bytes of at most {admission.manifest['limit']}",
+            file=sys.stderr, flush=True,
+        )
+    if too_large or admission.outcome in ("refused", "dropped"):
+        watch.cancel()
         reason = admission.reason or admission.outcome
         await transport.refuse(connection, reason, clock=controller.clock, deadline=deadline)
         return
@@ -253,23 +343,33 @@ async def serve_link(
     heard = False
     tasks: list[asyncio.Task[None]] = []
     try:
-        watch.arm()
-        outbox = await admit(controller, ledger, admission, link, connection)
-        if outbox is not None:
-            tasks.append(asyncio.ensure_future(_deliver(connection, outbox)))
+        linked = await admit(controller, ledger, admission, link, connection)
+        openings.welcomed(connection)
+        transport.take_data_frames(connection)
+        if linked is not None:
+            tasks.append(asyncio.ensure_future(_deliver(connection, linked)))
             if interval is not None:
                 tasks.append(asyncio.ensure_future(_beat(controller, node, link, interval)))
         watch.arm()
         while True:
             message = await transport.recv_text(connection)
-            stale = frames.is_superseded(message, link=link, attempt=admission.manifest["attempt"])
+            if isinstance(message, str):
+                stale = frames.is_superseded(message, link=link, attempt=admission.manifest["attempt"])
+            else:  # a data frame is its connection's
+                stale = not service.is_welcomed(controller, node, connection)
             if not stale:
                 watch.cancel()
                 heard = True
                 current = controller.links.get(node)
                 if current is not None and current.link == link:
-                    current.heard = controller.clock.monotonic()
-            if not receive(controller, ledger, node, installation, message):
+                    may_record = _heard(controller, node, current, message)
+                    if may_record and record_contacts:
+                        delivery.record_contact(ledger, node, current)
+            if isinstance(message, str):
+                kept = receive(controller, ledger, node, installation, message)
+            else:
+                kept = service.take_data(controller, node, connection, message)
+            if not kept:
                 break
             if not stale:
                 watch.arm()

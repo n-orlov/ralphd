@@ -20,10 +20,12 @@ steps, stop between two of them or make one fail.
 from __future__ import annotations
 
 import contextlib
+import ctypes
+import errno
 import os
 import stat
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Generator, Mapping
 from typing import Any
 
 from ralphd.dist.lock import RunLock, try_lock
@@ -32,6 +34,8 @@ from ralphd.dist.protocol import codec
 MAX_NESTING = 100  # arrays and objects inside one another in a record, the record itself included
 
 _TEMP_SUFFIX = ".tmp"
+_AT_FDCWD = -100  # Linux: a relative path is resolved from the working directory
+_RENAME_NOREPLACE = 1  # Linux
 _READ_SIZE = 1 << 20  # the most bytes `read_range` asks for at once
 
 
@@ -87,6 +91,40 @@ class Filesystem:
 
     def rename(self, source: str, target: str) -> None:
         os.rename(source, target)
+
+    def rename_new(self, source: str, target: str) -> None:
+        """Rename `source` to `target` in one step; `FileExistsError` when anything is at `target`.
+
+        The file never has both names, as it would between a link and an unlink. `OSError` where the
+        C library or the filesystem cannot do it.
+        """
+        libc = ctypes.CDLL(None, use_errno=True)
+        if not hasattr(libc, "renameat2"):
+            raise OSError(errno.ENOSYS, "the C library has no renameat2", target)
+        done = libc.renameat2(
+            _AT_FDCWD, os.fsencode(source), _AT_FDCWD, os.fsencode(target), ctypes.c_uint(_RENAME_NOREPLACE)
+        )
+        if done != 0:
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code), source, None, target)
+
+    def lstat(self, path: str) -> os.stat_result:
+        return os.lstat(path)
+
+    def stat_at(self, name: str, directory: int) -> os.stat_result:
+        """The status of `name` in the open directory `directory`; of a link, its own."""
+        return os.stat(name, dir_fd=directory, follow_symlinks=False)
+
+    def read_link_at(self, name: str, directory: int) -> str:
+        return os.readlink(name, dir_fd=directory)
+
+    def open_at(self, name: str, flags: int, directory: int) -> int:
+        """The entry `name` of the open directory `directory`."""
+        return os.open(name, flags, dir_fd=directory)
+
+    def names_in(self, directory: int) -> list[str]:
+        """The names of the entries of the open directory `directory`."""
+        return os.listdir(directory)
 
     def fsync_dir(self, directory: str) -> None:
         fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
@@ -194,12 +232,44 @@ def read_record(
     name = os.fspath(path)
     try:
         data = fs.read(name)
-    except FileNotFoundError as exc:
-        if os.path.islink(name):  # something is there, pointing nowhere
-            raise UnreadableRecord(name, "io_error", str(exc)) from None
-        return None
     except OSError as exc:
+        _raise_unless_absent(name, exc)
+        return None
+    return _record_of(name, data, fields)
+
+
+def read_record_in_turns(
+    path: str | os.PathLike[str], limit: int, fs: Filesystem = REAL
+) -> Generator[bytes, None, dict[str, Any] | None]:
+    """`read_record` for a reader that may not read a whole record at once: at most `limit` bytes of it
+    are read between two yields, each of an empty piece. The file is opened once, so what replaces it
+    meanwhile does not mix in."""
+    name = os.fspath(path)
+    data = bytearray()
+    try:
+        fd, _ = fs.open_read(name)
+        try:
+            while piece := fs.read_range(fd, len(data), len(data) + limit):
+                data += piece
+                if len(piece) < limit:
+                    break
+                yield b""
+        finally:
+            fs.close(fd)
+    except OSError as exc:
+        _raise_unless_absent(name, exc)
+        return None
+    return _record_of(name, bytes(data), None)
+
+
+def _raise_unless_absent(name: str, exc: OSError) -> None:
+    """`UnreadableRecord` for a read that failed, unless `exc` says that nothing is at `name`."""
+    # a link there that points nowhere is something
+    if not isinstance(exc, FileNotFoundError) or os.path.islink(name):
         raise UnreadableRecord(name, "io_error", str(exc)) from None
+
+
+def _record_of(name: str, data: bytes, fields: Mapping[str, codec.Field] | None) -> dict[str, Any]:
     try:
         record = codec.decode_canonical(data)
         if not isinstance(record, dict):

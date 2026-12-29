@@ -105,7 +105,7 @@ CALL = "assert_delivered"
 # what delivers a message: the receivers above, and the harnesses' ways to them
 # by their methods' names. A function that calls one of these is found by reading it
 DELIVERS = frozenset({name for _, name, _ in RECEIVERS}) | {
-    "give_up", "give_down", "pump", "connect", "send", "send_text", "running", "ask", "ingestor.ingest",
+    "give_up", "give_down", "pump", "connect", "send", "send_text", "say_hello", "running", "ask", "ingestor.ingest",
 }
 # what a refusal assertion names: the holds' and the stop's tables and readers, what a close, an
 # exception or a classification said, and the refusals' words, every class, cause and reason the

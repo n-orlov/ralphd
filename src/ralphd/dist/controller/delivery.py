@@ -7,7 +7,8 @@ lock: a frame that would now be chosen otherwise, or fail that check, is not sen
 event acks, nacks) are queued once and never acknowledged.
 
 A link that ends is written to the node's disconnect history with its cause and the controller
-clock's time.
+clock's time. So is the refusal of an unregistered name, so that `nodes` shows it, but bounded, since
+whoever dials chooses the name (B.7) [``refused_dials_are_bounded``].
 """
 
 from __future__ import annotations
@@ -21,24 +22,98 @@ from ralphd.dist.controller.controller import Controller, NodeLink, Sent
 from ralphd.dist.controller.ledger import Decision, Ledger, View, Write
 from ralphd.dist.protocol import frames, seam, transport
 
+MAX_UNREGISTERED_NAMES = 100  # past which a refused dial brings no new name into the history
 
-def record_disconnect(controller: Controller, ledger: Ledger, node: str, link: int, cause: str) -> None:
-    at = datetime.fromtimestamp(controller.clock.time(), UTC).isoformat()
+# the distinct names of the history that are not registered, stepping the index from name to name
+_UNREGISTERED_NAMES = (
+    "WITH RECURSIVE named(node) AS (SELECT MIN(node) FROM node_disconnects UNION ALL"
+    " SELECT (SELECT MIN(node) FROM node_disconnects WHERE node > named.node) FROM named WHERE node IS NOT NULL)"
+    " SELECT COUNT(node) FROM named WHERE node NOT IN (SELECT name FROM nodes)"
+)
+
+
+def record_disconnect(
+    controller: Controller, ledger: Ledger, node: str, link: int, cause: str, *, refused_dial: bool = False,
+    heard: float | None = None,
+) -> None:
+    """A row of `node`'s disconnect history. That of a `refused_dial` is written only if it is due. With
+    `heard`, the link's `heard_at`, that is the node's last contact from here (E.5)."""
+    at = stamp(controller.clock.time())
 
     def decide(view: View) -> Decision:
-        return Decision([
+        if refused_dial and seam.enabled("refused_dials_are_bounded") and not _dial_is_due(view, node, at):
+            return Decision()
+        writes = [
             Write("INSERT INTO node_disconnects (node, link, cause, at) VALUES (?, ?, ?, ?)", (node, link, cause, at))
-        ])
+        ]
+        if heard is not None:
+            writes.append(contacted(node, heard))
+        return Decision(writes)
 
     ledger.transition(decide)
 
 
+def stamp(at: float) -> str:
+    """A time of the controller's clock as the catalogue holds it."""
+    return datetime.fromtimestamp(at, UTC).isoformat()
+
+
+def contact_time(at: float) -> str:
+    """The time of a contact with a node as it is held and told, in whole seconds (E.5)."""
+    return stamp(int(at))
+
+
+def contacted(node: str, at: float) -> Write:
+    """The controller had contact with `node` at `at`; an earlier time than the catalogue holds changes nothing."""
+    return Write(
+        "UPDATE nodes SET contact_at = MAX(COALESCE(contact_at, ''), ?) WHERE name = ?", (contact_time(at), node)
+    )
+
+
+def record_contact(ledger: Ledger, node: str, link: NodeLink) -> None:
+    """Commit the `heard_at` of `link`, if that is a later second than the catalogue holds, so that a
+    controller killed before the link's end leaves the time (E.5)."""
+    if link.heard_at is None or int(link.heard_at) <= link.contact:
+        return
+    link.contact = int(link.heard_at)
+    commit_contact(ledger, node, link.heard_at)
+
+
+def commit_contact(ledger: Ledger, node: str, at: float) -> None:
+    """Commit that `node` was heard at `at`, and nothing else."""
+
+    def record(view: View) -> Decision:
+        return Decision([contacted(node, at)])
+
+    ledger.transition(record)
+
+
+def _dial_is_due(view: View, node: str, at: str) -> bool:
+    """Whether the refusal of the unregistered name `node` at `at` leaves a row: not when the name has
+    one from the same UTC minute, and a name with none at all only while the history holds fewer than
+    `MAX_UNREGISTERED_NAMES` unregistered names. Both are read from the catalogue."""
+    # every time of the history is one UTC form, so its minute's are those between these two bounds
+    minute = at[: len("YYYY-MM-DDTHH:MM")]
+    if view.one(
+        "SELECT 1 FROM node_disconnects WHERE node = ? AND at >= ? AND at < ?", (node, f"{minute}:", f"{minute};")
+    ):
+        return False
+    if view.one("SELECT 1 FROM node_disconnects WHERE node = ?", (node,)):
+        return True
+    [[names]] = view.rows(_UNREGISTERED_NAMES)
+    return names < MAX_UNREGISTERED_NAMES
+
+
 def forget(link: NodeLink) -> None:
-    """Retransmit nothing more on a link that is no longer the node's."""
+    """Time nothing more of a link that is no longer the node's, and count its run service's calls
+    as lost with it."""
     if link.timer is not None:
         link.timer.cancel()
         link.timer = None
     link.unacked.clear()
+    if link.service is not None:
+        link.service.lose()
+    link.credit.lose()
 
 
 def end_link(controller: Controller, ledger: Ledger, node: str, link: int, cause: str) -> None:
@@ -48,7 +123,26 @@ def end_link(controller: Controller, ledger: Ledger, node: str, link: int, cause
         return
     del controller.links[node]
     forget(current)
-    record_disconnect(controller, ledger, node, link, cause)
+    record_disconnect(controller, ledger, node, link, cause, heard=current.heard_at)
+
+
+def drop_link(controller: Controller, ledger: Ledger, node: str) -> None:
+    """The node's link is its link no more: every frame of it not yet applied is stale, nothing more
+    is sent on it and its connection is cut."""
+    old = controller.links.pop(node, None)
+    if old is None:
+        return
+    forget(old)
+    if old.connection is not None:
+        transport.abort(old.connection)
+    record_disconnect(controller, ledger, node, old.link, "closed", heard=old.heard_at)
+
+
+def key_changed(controller: Controller, ledger: Ledger, node: str) -> None:
+    """`node`'s key has just changed, by whichever path (C.5): its link ends before anything else is
+    read on it [``key_change_ends_link``]. Call it right after the commit, nothing awaited between."""
+    if seam.enabled("key_change_ends_link"):
+        drop_link(controller, ledger, node)
 
 
 def send(link: NodeLink, frame_type: str, **fields: Any) -> None:

@@ -228,7 +228,7 @@ def restart_controller(wire: Wire) -> None:
     wire.controlling.conn.close()
     wire.controlling.conn = start.open_catalogue(database)
     wire.ledger = wire.controlling.ledger = Ledger(wire.controlling.conn, die=pytest.fail)
-    wire.controller = wire.controlling.controller = Controller(clock=FakeClock())
+    wire.controller = wire.controlling.controller = Controller(clock=FakeClock(), node_auth="none")
 
 
 async def started(wire: Wire, *, emitted: int) -> None:

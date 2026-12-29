@@ -17,20 +17,29 @@ import os
 
 import pytest
 
+from ralphd.testing.distfake import line as socket_line
 from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
 from websockets.exceptions import ConnectionClosed
 
-from ralphd.dist.controller import admin_server, assignments, commands, delivery, links
+from ralphd.dist.controller import (
+    admin_server,
+    assignments,
+    audit,
+    commands,
+    delivery,
+    links,
+    manifest_transition,
+)
 from ralphd.dist.controller.classification import CLASSES
 from ralphd.dist.controller.ledger import Decision
 from ralphd.dist.controller.stop_holds import HoldCause, StopCause, hold_writes, stop_writes
 from ralphd.dist.launcher.launcher import state_path
 from ralphd.dist.protocol import codec, frames, seam, transport
 from ralphd.dist.worker.session import Unacceptable
-from ralphd.testing.distfake import manifests
+from ralphd.testing.distfake import manifests, opening
 from ralphd.testing.distfake.arrivals import assert_delivered, hello_id, note
 from tests.component.distributed.test_dist_completion import restart_controller
 from tests.component.distributed.test_dist_links import (
@@ -124,6 +133,7 @@ async def before_reconciliation(node, controller) -> None:  # noqa: F811
 
     async def take_the_hello(connection) -> None:
         """A controller that has the manifest and has not answered it."""
+        await opening.answer(connection)
         heard.append(await connection.recv())
         note(heard[-1])
         await connection.wait_closed()
@@ -266,7 +276,7 @@ async def history_of_a_settled_epoch(wire: Resumable, *, resumed: bool) -> tuple
     await wire.ingest()
     events = [message for message in wire.up if decoded(message)["type"] == "events"]
     await wire.pump()
-    commands.request(wire.controller, wire.ledger, "c-1", "run-1", "note", "{}")
+    commands.request(wire.controller, wire.ledger, "c-1", "run-1", "note", "{}", principal=audit.LOCAL)
     [command] = wire.take_down()
     wire.end("run-1")
     await wire.ingest()
@@ -407,7 +417,7 @@ async def closed_with(connection) -> str:
 
 
 async def welcomed(connection, controller, *, attempt: int) -> frames.Frame:
-    await transport.send_text(connection, manifests.hello(HEALTHY, attempt=attempt))
+    await opening.say_hello(connection, manifests.hello(HEALTHY, attempt=attempt))
     welcome = await received(connection)
     assert (welcome.type, welcome.attempt) == ("welcome", attempt)
     await controller.welcomed()
@@ -422,7 +432,7 @@ async def withdrawn_hello(controller, url: str, link, welcome: frames.Frame, nam
     fields, reason = WITHDRAWN_HELLOS[name]
     async with transport.dial(url) as newer:
         sent = manifests.hello(attempt=2, **fields)
-        await transport.send_text(newer, sent)
+        await opening.say_hello(newer, sent)
         closed = await closed_with(newer)
     assert_delivered(sent)
     assert closed == ""  # cut: no welcome and no refusal reason
@@ -465,7 +475,7 @@ async def test_non_authoritative_report_withdraws_eligibility(controller, tmp_pa
 
         # until an accepted hello the node takes no work
         job = {"verb": "submit", "run": "run-9", "payload": {"events": 1}, "node": "node-a"}
-        request = codec.canonical_dumps(job)
+        request = socket_line.line(job)
         reply = await admin.handle(request)
         assert_delivered(request)
         assert reply["ok"], reply
@@ -484,6 +494,7 @@ async def test_non_authoritative_report_withdraws_eligibility(controller, tmp_pa
 # would stop the controller or hold the runs if it were applied: its first failing check is reported.
 # name -> (the hello's arguments, the reason it is closed with, the disconnects it adds)
 UNBOUND = {"catalogue": None, "generation": None}
+AT_CONNECT = ("identity_mismatch", "node_unknown")  # what the opening refuses before any `hello`
 IMPOSTORS = {
     "other_identity": (
         {"identity": "inst-z", "attempt": 9, "catalogue": "cat-other"}, "identity_mismatch", []
@@ -523,13 +534,19 @@ async def test_refuse_impostor_hello(controller, name: str) -> None:
 
         async with transport.dial(url) as other:
             sent = manifests.hello(**fields)
-            await transport.send_text(other, sent)
+            await opening.say_hello(other, sent)
             closed = await closed_with(other)
+
+        if reason in AT_CONNECT:  # refused at its `connect`; the admission's own check judges it too
+            last = manifest_transition.apply_hello(controller.ledger, sent)
+        else:
+            last = controller.admissions[-1]
 
         assert_delivered(sent)
         assert closed == reason
-
-        last = controller.admissions[-1]
+        if reason in AT_CONNECT:
+            announced = codec.decode(sent)
+            assert controller.connects[-1] == (announced["name"], announced["identity"], reason)
         assert (last.outcome, last.reason, last.supersedes) == ("refused", reason, False)
         assert kept() == before
         assert controller.ledger.read(lambda view: view.rows(disconnects)) == added
@@ -573,7 +590,7 @@ async def test_long_outage_never_authorizes_replacement(wire) -> None:
     )
     before = run_state(wire)
 
-    request = codec.canonical_dumps({"verb": "resume", "run": "run-1"})
+    request = socket_line.line({"verb": "resume", "run": "run-1"})
     reply = await admin.handle(request)
 
     assert_delivered(request)

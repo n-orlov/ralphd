@@ -40,6 +40,7 @@ from typing import Any
 
 import pytest
 
+from ralphd.testing.distfake import line as socket_line
 from ralphd.testing.distfake import needs
 
 needs.require_websockets()
@@ -254,7 +255,7 @@ class Cluster:
 
     async def admin(self, verb: str, **arguments: Any) -> dict:
         served = Admin(self.controller.controller, self.controller.ledger, catalogue=str(self.directory / "catalogue.db"))
-        reply = await served.handle(codec.canonical_dumps({"verb": verb, **arguments}))
+        reply = await served.handle(socket_line.line({"verb": verb, **arguments}))
         assert reply["ok"], reply
         return reply
 

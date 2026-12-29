@@ -25,7 +25,7 @@ ASSIGNMENT_FIELDS: tuple[str, ...] = (
     "generation",
     "sha256",
 )
-BINDING_FIELDS: tuple[str, ...] = ("run", "epoch", "assignment", "kind", "arguments")
+BINDING_FIELDS: tuple[str, ...] = ("run", "epoch", "assignment", "kind", "arguments", "principal")
 # the part of a binding a `result` names: what the command was bound to
 TARGET_FIELDS: tuple[str, ...] = ("run", "epoch", "assignment")
 

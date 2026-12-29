@@ -6,6 +6,9 @@ read the system through ``python -m ralphd.dist.admin`` in the controller's cont
 ``docker exec`` probes of a worker's: the engine's records, ``kill -0`` and ``/proc/<pid>/stat``, the
 run's lock owner, the oracle's lines and the containers' own logs.
 
+Each stack makes its own setup: a throwaway CA, over which the workers dial ``wss://``; a key of each
+worker's, registered with its node; and the first admin's token, which every admin line carries.
+
 A controller restart is a container restart, a worker restart a plain ``kill`` of the pid the loop
 wrote, and a cut is ``docker network disconnect``.
 """
@@ -16,6 +19,7 @@ import contextlib
 import errno
 import hashlib
 import json
+import math
 import os
 import resource
 import subprocess
@@ -29,7 +33,8 @@ from ralphd.dist.protocol import engine_records
 from ralphd.testing import l2
 from ralphd.testing.l2.docker import ROLE_LABEL, label_args
 from ralphd.testing.l2.images import ImageSet, build_wheel
-from tests.event_wait import scaled, wait_for_event
+from ralphd.testing.l2.stack import CA_FILE, FIRST_ADMIN, SCENARIO_DEADLINE_S, TLS_CERT, TLS_KEY
+from tests.event_wait import scaled, wait_for_event, wait_scale
 
 pytestmark = [pytest.mark.docker, pytest.mark.ambient]
 
@@ -40,27 +45,34 @@ CATALOGUE = "/state/catalogue.db"
 STATE = "/state/worker"
 RUNS = "/state/runs"
 PORT = 8765
-HEARTBEAT = 1
-DEADLINE = 3  # the heartbeat deadline, seconds
+# the one whole multiplier of the limits a scenario compares: the wait scale rounded up, at least 1
+SCALE = max(1, math.ceil(wait_scale()))
+HEARTBEAT = 1 * SCALE
+DEADLINE = 3 * SCALE  # the heartbeat deadline, seconds
 CUT_DEADLINES = 4
 LOG_TIME = 8  # seconds of the scenario kept for printing logs on a failure
 HOLD_AT = 2
 # the engine releases itself after `hold_timeout`, so one a failed test left behind ends
-HELD = {"events": 8, "hold_at": HOLD_AT, "hold_timeout": 600}
+HELD = {"events": 8, "hold_at": HOLD_AT, "hold_timeout": 600 * SCALE}
 CUT_EVENTS = 40  # more than the worker's window of unacknowledged frames
 
+# a token for every admin line and a key for every node
+AUTHENTICATED = {"auth": "token", "node_auth": "key", "first_admin_file": FIRST_ADMIN}
 CONTROLLER_CONFIG = {
     "listen_host": "0.0.0.0", "listen_port": PORT, "catalogue": CATALOGUE, "admin_socket": ADMIN,
     "heartbeat_interval": HEARTBEAT, "heartbeat_deadline": DEADLINE,
+    "tls_cert_file": TLS_CERT, "tls_key_file": TLS_KEY, **AUTHENTICATED,
 }
 LAUNCHER_CONFIG = {
     "socket": "/state/launcher.sock", "run_root": RUNS,
-    "engine_command": ["python", "-m", "ralphd.testing.distfake.engine"], "launch_timeout": 600,
+    "engine_command": ["python", "-m", "ralphd.testing.distfake.engine"], "launch_timeout": 600 * SCALE,
 }
 
-# writes the configurations it reads from stdin, then runs `python -m <module> --init <config>`
+# closes the volume to others, writes the configurations it reads from stdin, then runs
+# `python -m <module> --init <config>`
 PROVISION = """
-import json, subprocess, sys
+import json, os, subprocess, sys
+os.chmod("/state", 0o700)
 for name, config in json.load(sys.stdin).items():
     with open("/state/" + name + ".json", "w") as out:
         json.dump(config, out)
@@ -120,6 +132,9 @@ class Dist:
     def __init__(self, stack: l2.DistStack) -> None:
         self.stack = stack
         self.identities: dict[str, str] = {}  # by container: the installation `--init` made
+        self.enrolments: dict[str, dict] = {}  # by container: what `register` takes of it, its key too
+        self.token_file = FIRST_ADMIN  # in the controller's container: what every admin line carries
+        self.ca = ""  # the certificate of the CA that signed the controller's
 
     # ---- containers -------------------------------------------------------------------------------
 
@@ -163,6 +178,7 @@ class Dist:
         return done.stdout.strip()
 
     def start_controller(self) -> None:
+        self.ca = self.stack.make_ca(CONTROLLER)
         self.provision(CONTROLLER, {"controller": CONTROLLER_CONFIG}, "ralphd.dist.controller",
                        "controller")
         self.stack.run(CONTROLLER, "python", "-m", "ralphd.dist.controller", "/state/controller.json")
@@ -171,13 +187,16 @@ class Dist:
     def join(self, name: str) -> None:
         """Provision and register `name`'s node, then start its launcher and worker."""
         worker = {
-            "node": NODES[name], "controller_url": f"ws://{CONTROLLER}:{PORT}", "state_dir": STATE,
+            "node": NODES[name], "controller_url": f"wss://{CONTROLLER}:{PORT}", "ca_file": CA_FILE,
+            "state_dir": STATE,
             "run_root": RUNS, "launcher_socket": "/state/launcher.sock",
             "heartbeat_interval": HEARTBEAT, "heartbeat_deadline": DEADLINE,
             "backoff_base": 1, "backoff_ceiling": 2, "retransmit_interval": 2,
         }
+        self.stack.trust(name, self.ca)
         self.identities[name] = self.provision(
             name, {"worker": worker, "launcher": LAUNCHER_CONFIG}, "ralphd.dist.worker", "worker")
+        self.read_enrolment(name)
         self.register(name)
         self.stack.run(name, "sh", "-c", NODE_LOOP)
         self.linked(name)
@@ -186,8 +205,8 @@ class Dist:
 
     def ask(self, verb: str, **arguments) -> dict:
         """One verb through ``python -m ralphd.dist.admin``; the answer, a refusal included."""
-        done = self.stack.exec(CONTROLLER, "python", "-m", "ralphd.dist.admin", ADMIN, verb,
-                               json.dumps(arguments), check=False)
+        done = self.stack.exec(CONTROLLER, "python", "-m", "ralphd.dist.admin", "--token-file",
+                               self.token_file, ADMIN, verb, json.dumps(arguments), check=False)
         assert done.returncode in (0, 1), done.stdout + done.stderr
         return json.loads(done.stdout)
 
@@ -201,12 +220,19 @@ class Dist:
         assert reply["cursor"] is None
         return reply["items"]
 
+    def read_enrolment(self, name: str) -> None:
+        """Keep the node, identity and public key of `name`'s installation. Read before its worker
+        starts: ``identity`` takes the worker's lock."""
+        printed = self.stack.helper(name, "python", "-m", "ralphd.dist.worker", "identity",
+                                    "/state/worker.json").stdout
+        self.enrolments[name] = json.loads(printed)
+
     def register(self, name: str) -> None:
-        self.look("register", node=NODES[name], identity=self.identities[name])
+        self.look("register", **self.enrolments[name])
 
     def node(self, name: str) -> dict:
         return next((one for one in self.look("nodes")["items"] if one["node"] == NODES[name]),
-                    {"eligible": False, "link": None, "identity": None, "disconnects": []})
+                    {"eligible": False, "link": None, "identity": None, "revoked": False, "disconnects": []})
 
     def linked(self, name: str, *, other_than: int | None = None) -> int:
         """Wait for the node's welcomed link (not `other_than`); its id."""
@@ -312,7 +338,7 @@ class Dist:
 def distributed(built: tuple[l2.Placement, ImageSet]) -> Iterator[Dist]:
     """An initialised catalogue with its controller up. No node has joined."""
     placement, images = built
-    with l2.DistStack.up(placement, images) as stack:
+    with l2.DistStack.up(placement, images, deadline=scaled(SCENARIO_DEADLINE_S)) as stack:
         one = Dist(stack)
         try:
             one.start_controller()
@@ -399,7 +425,7 @@ def declaring(built, declared: list[str]) -> Iterator[tuple]:
     escaped = [path.replace("\\", "\\\\") for path in by_change]
     changes = [f"VOLUME {json.dumps(escaped[i:i + 100])}" for i in range(0, len(escaped), 100)]
     stack = l2.DistStack(placement, images, l2.attempt_id(), roles={"probe": "dist-worker"},
-                         records=images.records)
+                         records=images.records, deadline=scaled(SCENARIO_DEADLINE_S))
     d = l2.Stack.d(stack, stack.endpoint)
     stack.ensure_images(d)
     tag = f"ralphd-l2-fixture-volumes:{stack.attempt}"
@@ -611,8 +637,9 @@ def test_a_missing_catalogue_is_refused_and_a_fresh_one_stops_on_the_old_binding
 
         # a destructive fixture: a fresh catalogue, with node-a kept from reaching it
         one.stack.disconnect("worker-a")
-        one.stack.helper(CONTROLLER, "python", "-m", "ralphd.dist.controller", "--init",
-                         "/state/controller.json")
+        one.token_file = f"{FIRST_ADMIN}-fresh"  # the old file holds the lost catalogue's token
+        one.provision(CONTROLLER, {"controller": {**CONTROLLER_CONFIG, "first_admin_file": one.token_file}},
+                      "ralphd.dist.controller", "controller")
         one.stack.resume(CONTROLLER)
         one.listening(2)
         fresh = one.look("catalogue")["id"]

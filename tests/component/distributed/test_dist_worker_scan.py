@@ -422,7 +422,7 @@ async def test_probe_observation_lifetime(tmp_path, node) -> None:
 async def test_a_command_without_its_record_is_an_orphan_entry(node) -> None:
     await node.accept(1, "live")
     node.launcher.answers("run-1", "a-1", live("a-1"))
-    bound = {"run": "run-1", "epoch": 1, "assignment": "a-1", "kind": "note", "arguments": "{}"}
+    bound = {"run": "run-1", "epoch": 1, "assignment": "a-1", "kind": "note", "arguments": "{}", "principal": {"id": "local", "name": "local"}}
     lost = {**bound, "run": "run-2", "assignment": "a-2"}
     await node.records.begin_command("c-1", bound)
     await node.records.begin_command("c-2", lost)

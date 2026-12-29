@@ -1,21 +1,44 @@
 """How the controller starts (PRD Decision 8, P.14, D.3 rows 1-10).
 
-``python -m ralphd.dist.controller [--init] <config>``.
+``python -m ralphd.dist.controller [--init] <config>``, and
+``python -m ralphd.dist.controller --new-admin-token <config> --token-file <new path>``.
 
-The configuration is one JSON object: ``listen_host`` and ``listen_port`` (where workers connect),
-``catalogue`` (the catalogue file), ``admin_socket`` (an absolute path) and ``heartbeat_interval`` and
-``heartbeat_deadline`` (whole seconds, the deadline longer than the interval).
+The configuration is one JSON object (``ralphd.dist.controller.config``).
 
-Both forms first take the controller lock, a ``flock`` on ``<catalogue>.lock`` that the process keeps
+An ordinary start refuses, before it opens anything, a worker listener that another machine could
+reach without proving which node it is: outside loopback (``127.0.0.0/8``, ``::1``) it needs node
+keys, API tokens, and TLS or the declared proxy, and it is declared behind a TLS proxy only with node
+keys. A declared proxy is warned about at every start. Either `auth` mode and either `node_auth` mode
+start on loopback. A configuration that names the worker listener's certificate and key has it serve
+TLS with them; they are loaded before anything is opened, as the API listener's are. Both it and
+``--init`` refuse a directory of the catalogue or of the admin socket that is not the
+service's user's alone (``ralphd.dist.protocol.private``).
+
+A configuration that names an API address also opens the API listener, over TLS when it names the
+listener's certificate and key. A listener that cannot open,
+or that stops serving later, ends the controller with a status other than zero.
+
+With ``auth: token`` an ordinary start also mints the first admin's token once
+(``ralphd.dist.controller.first_admin``).
+
+Every form first takes the controller lock, a ``flock`` on ``<catalogue>.lock`` that the process keeps
 for its life. ``--init`` then creates the catalogue, and is the only path that ever does. An ordinary
 start classifies a private copy of the catalogue and only then, having passed every row, opens it,
-runs the migrations, gives that connection to the ledger and opens its listener and admin socket.
+runs the migrations, whose result passes the consistency check before it commits, gives that
+connection to the ledger and opens its listener and admin socket.
+
+A verb, command kind or API route that names no action of the policy stops an ordinary start before
+anything else [``unlisted_route_refused``].
+
+``--new-admin-token`` is the offline recovery of an admin token (``ralphd.dist.controller.first_admin``).
+It opens only a catalogue of this build's schema version, and migrates, serves and listens to nothing.
 """
 
 from __future__ import annotations
 
 import asyncio
 import functools
+import logging
 import os
 import sqlite3
 import sys
@@ -23,44 +46,62 @@ import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from ralphd.dist.controller import admin_server, links
+from ralphd.dist.controller import (
+    admin_server,
+    api,
+    audit,
+    first_admin,
+    links,
+    listeners,
+    node_keys,  # noqa: F401  (loaded at the start: without the `dist` extra it exits first)
+    opening,
+    policy,
+    tls,
+    writes,
+)
+from ralphd.dist.controller.config import (
+    PROXY_KEY,
+    BadConfig,
+    check_api_combinations,
+    check_combinations,
+    check_worker_combinations,
+    load_config,
+)
 from ralphd.dist.controller.controller import Controller
-from ralphd.dist.controller.ledger import Ledger
+from ralphd.dist.controller.ledger import Decision, Ledger, View
 from ralphd.dist.lock import RunLock, try_lock_file
-from ralphd.dist.protocol import codec, transport
+from ralphd.dist.protocol import private, seam, transport
 from ralphd.dist.protocol.clock import SystemClock
 from ralphd.dist.protocol.durable import REAL
 from ralphd.dist.store import catalogue as store
 from ralphd.dist.store import classify as cls
-from ralphd.dist.store.consistency import classify_with_consistency
+from ralphd.dist.store import consistency, upgrading
+from ralphd.dist.store.consistency import INCONSISTENT
 
 EXIT_REFUSED = 1
 EXIT_BAD_CONFIG = 2
 
 LOCK_SUFFIX = ".lock"
 
+WORKER_TLS = ("tls_cert_file", "tls_key_file")
+API_TLS = ("api_tls_cert_file", "api_tls_key_file")
+API_PROXY_KEY = "api_plaintext_behind_tls_proxy"
+_LOG = logging.getLogger("ralphd.dist.controller")
+
 CONTROLLER_LOCKED = "controller_locked"
 ALREADY_INITIALISED = "already_initialised"
+WORKER_LISTENER_NEEDS_KEYS = "worker_listener_needs_keys"
+UNLISTED_ROUTE = "unlisted_route"
 # the refusals of this module; the classifier's and the consistency check's are their own
-REFUSAL_REASONS: tuple[str, ...] = (CONTROLLER_LOCKED, ALREADY_INITIALISED)
-
-CONFIG_FIELDS: dict[str, codec.Field] = {
-    "listen_host": codec.STR,
-    "listen_port": codec.UINT,
-    "catalogue": codec.STR,
-    "admin_socket": codec.STR,
-    "heartbeat_interval": codec.POS,
-    "heartbeat_deadline": codec.POS,
-}
+REFUSAL_REASONS: tuple[str, ...] = (
+    CONTROLLER_LOCKED, ALREADY_INITIALISED, WORKER_LISTENER_NEEDS_KEYS, UNLISTED_ROUTE, private.NOT_PRIVATE,
+    first_admin.UNSAFE,
+)
 
 Serve = Callable[[Controller, dict[str, Any], Ledger], Awaitable[None]]
 
 # the ledger's lock, not the thread that opened the connection, is what serializes its use
 _connect = functools.partial(sqlite3.connect, check_same_thread=False)
-
-
-class BadConfig(Exception):
-    """The configuration cannot be used."""
 
 
 class StartRefused(Exception):
@@ -72,22 +113,30 @@ class StartRefused(Exception):
         self.detail = detail
 
 
-def load_config(path: str) -> dict[str, Any]:
-    try:
-        with open(path, "rb") as handle:
-            config = codec.decode_object(handle.read(), CONFIG_FIELDS)
-    except (OSError, codec.CodecError) as exc:
-        raise BadConfig(str(exc)) from None
-    for name in ("listen_host", "catalogue", "admin_socket"):
-        if not config[name] or "\0" in config[name]:
-            raise BadConfig(f"{name} is a non-empty string")
-    if not os.path.isabs(config["admin_socket"]):
-        raise BadConfig("admin_socket is an absolute path")
-    if config["heartbeat_deadline"] <= config["heartbeat_interval"]:
-        raise BadConfig("heartbeat_deadline is longer than heartbeat_interval")
-    if config["listen_port"] > 65535:
-        raise BadConfig("listen_port is at most 65535")
-    return config
+def check_actions() -> None:
+    """Refuse to serve a verb the admin socket dispatches, a command kind or a route of the API that names no
+    action of the policy."""
+    found = policy.unlisted(admin_server.dispatched(), policy.KINDS, api.dispatched())
+    if found and seam.enabled("unlisted_route_refused"):
+        raise StartRefused(UNLISTED_ROUTE, f"no action of the policy: {', '.join(found)}")
+
+
+def check_worker_listener(config: dict[str, Any]) -> None:
+    """Refuse a worker endpoint that another machine could reach without node authentication, naming
+    the key that Decisions 6-8 forbid."""
+    if seam.enabled("offloopback_needs_node_key"):
+        try:
+            check_worker_combinations(config)
+        except BadConfig as exc:
+            raise StartRefused(WORKER_LISTENER_NEEDS_KEYS, str(exc)) from None
+
+
+def check_directories(config: dict[str, Any]) -> None:
+    """Refuse a directory of the catalogue or of the admin socket that is not this user's alone."""
+    catalogue = config["catalogue"].rstrip(os.sep) or config["catalogue"]
+    why = private.problem((os.path.dirname(catalogue), os.path.dirname(config["admin_socket"])))
+    if why is not None:
+        raise StartRefused(private.NOT_PRIVATE, why)
 
 
 def lock_file(catalogue: str) -> str:
@@ -134,45 +183,144 @@ def init_catalogue(catalogue: str, *, connect: store.Connect = sqlite3.connect) 
     return new_id
 
 
-def open_catalogue(catalogue: str, **seams: Any) -> sqlite3.Connection:
+def open_catalogue(catalogue: str, *, also: upgrading.Also | None = None, **seams: Any) -> sqlite3.Connection:
     """An ordinary start's step under the lock: classify a private copy, then open and migrate.
 
-    `seams` are the classifier's (`connect`, `copier`). A refusal leaves the catalogue, its ``-wal``
-    and its ``-shm`` byte for byte as they were: nothing opens them before every row has passed.
+    `seams` are the classifier's (`connect`, `copier`), and `also` judges further the copy it read,
+    refusing by raising. A refusal leaves the catalogue, its ``-wal``
+    and its ``-shm`` byte for byte as they were: nothing opens them before every row has passed. A
+    migrated catalogue that fails the consistency check is refused before the migration commits, and the
+    file stays at its version.
     """
-    verdict = classify_with_consistency(catalogue, **seams)
+    verdict = upgrading.inspect_upgrade(catalogue, also=also, **seams)
     if verdict.reason is not None:
         raise StartRefused(verdict.reason, verdict.detail)
     try:
         conn = store.open_connection(catalogue, connect=seams.get("connect", _connect))
         try:
-            store.migrate(conn)
+            store.migrate(conn, check=upgrading.check_migrated)
         except BaseException:
             conn.close()
             raise
     except (store.CatalogueUnsupported, store.MigrationFailed) as exc:
         raise StartRefused(store.UNSUPPORTED, str(exc)) from None
+    except store.CatalogueInconsistent as exc:
+        raise StartRefused(INCONSISTENT, f"the migrated catalogue: {exc}") from None
     return conn
 
 
+def open_for_recovery(catalogue: str, token_file: str, **seams: Any) -> sqlite3.Connection:
+    """The offline recovery's open, under the lock: a catalogue that passes the classification and the
+    consistency check, holds this build's schema version, which nothing here changes, and whose token
+    file `first_admin.check_new` takes. A refusal leaves every file as it was."""
+
+    def then(copy: sqlite3.Connection, found: cls.Classification) -> cls.Classification:
+        if found.schema_version != store.latest_version():
+            return cls.Classification(
+                store.UNSUPPORTED,
+                f"schema version {found.schema_version} is not this build's {store.latest_version()},"
+                " and a recovery migrates nothing",
+            )
+        assert found.catalogue_id is not None
+        first_admin.check_new(copy, found.catalogue_id, token_file)
+        return found
+
+    verdict = consistency.inspect(catalogue, then=then, **seams)[0]
+    if verdict.reason is not None:
+        raise StartRefused(verdict.reason, verdict.detail)
+    try:
+        return store.open_connection(catalogue, connect=seams.get("connect", _connect))
+    except store.CatalogueUnsupported as exc:
+        raise StartRefused(store.UNSUPPORTED, str(exc)) from None
+
+
 async def serve_forever(controller: Controller, config: dict[str, Any], ledger: Ledger) -> None:
-    """Open the worker listener, then the admin socket (mode ``0600``), and serve until cancelled."""
+    """Open the worker listener, over TLS when the configuration names its certificate, the API listener if the configuration has one and the admin socket
+    (mode ``0600``), and serve until cancelled, or until one of them stops serving (`ListenerDied`)."""
     deadline = config["heartbeat_deadline"]
     handler = functools.partial(
-        links.serve_link, controller, ledger, deadline, interval=config["heartbeat_interval"]
+        links.serve_link, controller, ledger, deadline, interval=config["heartbeat_interval"], record_contacts=True
     )
+    context = tls.server_context(config, *WORKER_TLS)
     # the listener's own bound ends a connection that never finishes its upgrade
     async with transport.listen(
-        handler, config["listen_host"], config["listen_port"], open_timeout=deadline
+        handler, config["listen_host"], config["listen_port"], ssl=context, open_timeout=deadline,
+        watcher=opening.Openings(controller, ledger, deadline),
     ) as listener:
-        served = admin_server.Admin(controller, ledger, catalogue=config["catalogue"])
-        async with await admin_server.serve(served, config["admin_socket"]) as admin:
-            host, port = next(iter(listener.sockets)).getsockname()[:2]
+        host, port = next(iter(listener.sockets)).getsockname()[:2]
+        if config.get(PROXY_KEY):  # a composition of its own may name none
+            _LOG.warning(
+                "controller: warning: %s is set for the worker listener at %s:%s: a proxy is declared to terminate"
+                " TLS in front of it, and no untrusted process may read, change or inject into the path from it",
+                PROXY_KEY, host, port,
+            )
+        opened = admin = None
+        try:
+            if config.get("api_host") is not None:  # a composition of its own may name none
+                opened = await _open_api(controller, ledger, config)
+            served = admin_server.Admin(controller, ledger, catalogue=config["catalogue"])
+            admin = await admin_server.serve(served, config["admin_socket"])
             print(f"controller: listening on {host}:{port}", flush=True)
-            await admin.serve_forever()
+            serving = {"worker listener": listener.is_serving, "admin socket": admin.is_serving}
+            if opened is not None:
+                print(f"controller: API listening on {opened.url}", flush=True)
+                serving["API listener"] = opened.serving
+            # real sockets are looked at in real time, whatever times the protocol
+            await listeners.until_one_dies(serving, SystemClock())
+        except listeners.ListenerDied:
+            for connection in list(listener.connections):
+                transport.abort(connection)  # a worker that answers no close is not waited for
+            raise
+        finally:
+            if admin is not None:
+                admin.close()  # its clients are not waited for
+            if opened is not None:
+                await opened.close()
+
+
+async def _open_api(controller: Controller, ledger: Ledger, config: dict[str, Any]) -> Any:
+    # imported here: a controller without an API listener needs neither library
+    from ralphd.dist.controller import api_listener
+
+    context = tls.server_context(config, *API_TLS)
+    gate = api.Gate(
+        controller, ledger, host=config["api_host"], names=config["api_host_names"], max_body=config["max_body_bytes"]
+    )
+    opened = await api_listener.open_listener(api.create_app(gate), config["api_host"], config["api_port"], ssl=context)
+    if config[API_PROXY_KEY]:
+        _LOG.warning(
+            "controller: warning: %s is set for the API listener at %s: a proxy is declared to terminate TLS"
+            " in front of it, and no untrusted process may read, change or inject into the path from it",
+            API_PROXY_KEY, opened.url,
+        )
+    return opened
+
+
+def recover_backups(controller: Controller, ledger: Ledger) -> None:
+    """Record ``indeterminate`` for every backup an earlier process started and did not finish (PRD
+    B.7), before anything is served."""
+    pending = ledger.read(
+        lambda view: view.one("SELECT 1 FROM request_bindings WHERE action = 'backup' AND state = 'pending'")
+    )
+    if pending is None:  # most starts commit nothing here
+        return
+    at = writes.now(controller)
+
+    def record(view: View) -> Decision:
+        return Decision(audit.backups_unfinished(view, at=at))
+
+    ledger.transition(record)
 
 
 def _start(catalogue: str, config: dict[str, Any], serve: Serve, seams: dict[str, Any]) -> None:
+    check_actions()
+    check_worker_listener(config)  # before the lock file, the catalogue, a listener or a socket
+    check_api_combinations(config)
+    # files that cannot be loaded are refused before anything opens
+    tls.server_context(config, *WORKER_TLS)
+    if config["api_host"] is not None:
+        tls.server_context(config, *API_TLS)
+    check_directories(config)
     try:
         lock = take_lock(catalogue)
     except OSError as exc:
@@ -180,10 +328,44 @@ def _start(catalogue: str, config: dict[str, Any], serve: Serve, seams: dict[str
         reason = cls.classify(catalogue).reason or cls.UNREADABLE
         raise StartRefused(reason, f"cannot take the controller lock: {exc}") from None
     with lock:
-        conn = open_catalogue(catalogue, **seams)
+        tokens_on = config["auth"] == "token"
+
+        def first_admin_file(copy: sqlite3.Connection, found: cls.Classification) -> None:
+            assert found.catalogue_id is not None and found.schema_version is not None
+            first_admin.check(copy, found.catalogue_id, found.schema_version, config[first_admin.KEY])
+
         try:
-            controller = Controller(clock=SystemClock(), retransmit_interval=config["heartbeat_interval"])
-            asyncio.run(serve(controller, config, Ledger(conn)))
+            conn = open_catalogue(catalogue, also=first_admin_file if tokens_on else None, **seams)
+        except first_admin.FileUnsafe as exc:
+            raise StartRefused(first_admin.UNSAFE, str(exc)) from None
+        try:
+            controller = Controller(
+                clock=SystemClock(),
+                retransmit_interval=config["heartbeat_interval"],
+                request_timeout=config["request_timeout"],
+                token_default_days=config["token_default_days"],
+                token_max_days=config["token_max_days"],
+                node_auth=config["node_auth"],
+                auth=config["auth"],
+                max_unwelcomed=config["max_unwelcomed_connections"],
+                link_max_calls=config["link_max_calls"],
+                link_credit_frames=config["link_credit_frames"],
+                max_clients=config["max_clients"],
+                download_stall=config["download_stall_timeout"],
+                viewer_stall=config["viewer_stall_timeout"],
+                call_limit=config["call_limit"],
+            )
+            ledger = Ledger(conn)
+            recover_backups(controller, ledger)
+            if tokens_on:
+                try:
+                    first_admin.start_step(controller, ledger, config[first_admin.KEY])
+                except first_admin.FileUnsafe as exc:
+                    raise StartRefused(first_admin.UNSAFE, str(exc)) from None
+            try:
+                asyncio.run(serve(controller, config, ledger))
+            finally:
+                controller.refusals.write_counts(ledger)  # a stop loses no count, only a crash
         finally:
             conn.close()
 
@@ -198,27 +380,67 @@ def _init(catalogue: str, seams: dict[str, Any]) -> None:
     print(new_id, flush=True)
 
 
+def _recover(catalogue: str, config: dict[str, Any], token_file: str, seams: dict[str, Any]) -> None:
+    check_directories(config)
+    try:
+        lock = take_lock(catalogue)
+    except OSError as exc:
+        raise StartRefused(cls.UNREADABLE, f"cannot take the controller lock: {exc}") from None
+    with lock:
+        try:
+            conn = open_for_recovery(catalogue, token_file, **seams)
+            try:
+                controller = Controller(clock=SystemClock())
+                token_id = first_admin.recover(controller, Ledger(conn), token_file)
+            finally:
+                conn.close()
+        except first_admin.FileUnsafe as exc:
+            raise StartRefused(first_admin.UNSAFE, str(exc)) from None
+    print(token_id, flush=True)
+
+
+def _arguments(argv: list[str]) -> tuple[str, str, str | None] | None:
+    """The form of the command, its configuration and its token file; ``None`` when it is none."""
+    match argv:
+        case ["--new-admin-token", config, "--token-file", token_file] if token_file:
+            # made absolute without normalising, so that the system resolves what the caller wrote
+            return "recover", config, os.path.join(os.getcwd(), token_file)
+        case ["--init", config]:
+            return "init", config, None
+        case [config] if config not in ("--init", "--new-admin-token"):
+            return "start", config, None
+    return None
+
+
 def main(argv: list[str], *, serve: Serve = serve_forever, **seams: Any) -> int:
     """Run one form of the command; `serve` and the classifier's `seams` are a test's to replace."""
-    init = argv[:1] == ["--init"]
-    rest = argv[1:] if init else argv
-    if len(rest) != 1:
-        print("usage: python -m ralphd.dist.controller [--init] <config>", file=sys.stderr)
+    arguments = _arguments(argv)
+    if arguments is None:
+        print(
+            "usage: python -m ralphd.dist.controller [--init] <config>\n"
+            "       python -m ralphd.dist.controller --new-admin-token <config> --token-file <new path>",
+            file=sys.stderr,
+        )
         return EXIT_BAD_CONFIG
+    form, path, token_file = arguments
     try:
-        config = load_config(rest[0])
+        config = load_config(path)
+        if form == "init":
+            check_combinations(config)
+            check_directories(config)
+            _init(config["catalogue"], seams)
+        elif token_file is not None:
+            check_combinations(config)
+            _recover(config["catalogue"], config, token_file, seams)
+        else:
+            _start(config["catalogue"], config, serve, seams)
     except BadConfig as exc:
         print(f"controller: bad config: {exc}", file=sys.stderr)
         return EXIT_BAD_CONFIG
-    try:
-        if init:
-            _init(config["catalogue"], seams)
-        else:
-            _start(config["catalogue"], config, serve, seams)
     except StartRefused as exc:
         print(f"controller: {exc}", file=sys.stderr)
         return EXIT_REFUSED
-    except OSError as exc:  # the listener or the admin socket
+    except OSError as exc:  # a listener or the admin socket, at its opening or later
         print(f"controller: {exc}", file=sys.stderr)
         return EXIT_REFUSED
     return 0

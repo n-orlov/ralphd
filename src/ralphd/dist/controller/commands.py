@@ -1,9 +1,13 @@
 """Commands at the controller (PRD P.12, P.3 sends): the bindings, what is sent for one, its answer.
 
 A client id is bound once, in one transition, to the run, the epoch and id of its current assignment,
-the kind and the canonical arguments [``id_bound_once``]. A request with a bound id is judged as a
-retry first: with the same run, kind and arguments it reads that binding, whatever has happened to the
-run since, and with anything else it is refused ``command_id_reused``. A new id is refused under the
+the kind and the canonical arguments [``id_bound_once``], and the principal that asked, which the
+frames carry to the worker; the request binding and the audit row are the same transition's
+(``ralphd.dist.controller.writes``). A request reaches this judgement with its shape and kind accepted.
+Its id is looked up before the run's state: one a legacy command, another principal or a request of another
+sort has is refused ``command_id_reused``; with the same run, kind and arguments the request is a retry and
+reads that binding, whatever has happened to the run since, and with anything else it is refused
+``command_id_reused`` too. A new id is refused under the
 stop (``stopped``), under its run's hold (``held``), for a run with no assignment (``not_assigned``)
 and while its node has no welcomed link (``node_unreachable``) [``command_refused_offline``]: nothing is
 bound and no worker is contacted. An abort is bound only to a run's current assignment that has no
@@ -19,8 +23,9 @@ that has ended. Either carries the generation of the binding's own commit, howev
 `hand_out` sends a binding when it is made and, for every unanswered one of an installation
 (`deliveries`), at each welcome of it. A frame is retransmitted only while it would still be chosen.
 
-A request waits for its binding's answer for the controller's request timeout (`answered`), and
-`wake` releases those whose answer a transition has committed.
+A request waits for its binding's answer for the controller's request timeout (`answered`), outside
+every transition, and `wake` releases those whose answer a transition has committed. The one read that
+then takes the outcome judges the asking token again (``ralphd.dist.controller.authority``).
 
 The log (stderr) says which way an answer came: one line for each frame queued for a binding, with its
 type and link, and one for each request that found the answer already recorded.
@@ -35,7 +40,7 @@ from functools import partial
 from typing import Any
 
 from ralphd.dist import admin
-from ralphd.dist.controller import assignments, delivery
+from ralphd.dist.controller import assignments, audit, authority, delivery, writes
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Decision, Ledger, View, Write
 from ralphd.dist.controller.stop_holds import held_causes, stop_causes
@@ -50,16 +55,19 @@ MAX_COMMAND_BYTES = 256 * 1024
 
 
 def binding(view: View, command: str) -> dict[str, Any] | None:
-    """The binding of a command id, with the generation of its commit and its answer record; ``None``
-    when the id is unbound."""
+    """The binding of a command id, with its principal (``None`` for a legacy one), the generation of
+    its commit and its answer record; ``None`` when the id is unbound."""
     row = view.one(
-        "SELECT run_id, epoch, assignment_id, kind, arguments, bound_generation, answer"
+        "SELECT run_id, epoch, assignment_id, kind, arguments, bound_generation, answer, principal, principal_name"
         " FROM command_bindings WHERE command_id = ?",
         (command,),
     )
     if row is None:
         return None
-    return dict(zip((*equality.BINDING_FIELDS, "generation", "answer"), row, strict=True))
+    *values, principal, name = row
+    found = dict(zip(("run", "epoch", "assignment", "kind", "arguments", "generation", "answer"), values, strict=True))
+    found["principal"] = None if principal is None else {"id": principal, "name": name}
+    return found
 
 
 # ---- binding ------------------------------------------------------------------------------------
@@ -74,14 +82,21 @@ def _abort_refusal(view: View, assignment: str, delivered: str, offline: bool) -
     return "abort_unavailable_offline" if offline else None
 
 
-def _bind(view: View, controller: Controller, command: str, run: str, kind: str, arguments: str) -> Decision:
-    """The binding of a new id, its one effect being the id; nothing for a retry of a bound one."""
+def _bind(view: View, controller: Controller, request: audit.Request, at: str) -> Decision:
+    """The binding of a new id, with its request binding and audit row; a retry of a bound one has the
+    row of a replay alone."""
+    command, run, kind = request.request_id, request.target, request.action
+    arguments = request.arguments.decode("utf-8")
+    assert command is not None and run is not None and kind is not None
+    writes.earlier(view, request)
     bound = binding(view, command)
     if bound is not None:
         if equality.same_binding(bound, {**bound, "run": run, "kind": kind, "arguments": arguments}):
-            return Decision()
+            state = "pending" if bound["answer"] is None else "final"
+            return Decision(audit.replay_rows(request, at=at, state=state), [writes.Done(replayed=True)])
         if seam.enabled("id_bound_once"):
             raise admin.Refused("command_id_reused")
+    assignments.require_run(view, run)
     if stop_causes(view) and seam.enabled("stop_admission"):
         raise admin.Refused("stopped")
     if held_causes(view, run) and seam.enabled("hold_admission"):
@@ -101,27 +116,42 @@ def _bind(view: View, controller: Controller, command: str, run: str, kind: str,
             raise admin.Refused(refusal)
     elif offline and seam.enabled("command_refused_offline"):
         raise admin.Refused("node_unreachable")
-    # a bound id reaches this write only with its guard off, which then binds it anew
+    who = request.principal
+    assert who is not None
+    # a bound id reaches this write only with a guard of its reuse off, which then binds it anew
     return Decision(
         [
             Write(
                 "INSERT OR REPLACE INTO command_bindings"
-                " (command_id, run_id, epoch, assignment_id, kind, arguments, bound_generation, answer)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
-                (command, run, epoch, assignment, kind, arguments, view.next_generation),
-            )
+                " (command_id, run_id, epoch, assignment_id, kind, arguments, bound_generation, answer,"
+                " principal, principal_name, legacy) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 0)",
+                (command, run, epoch, assignment, kind, arguments, view.next_generation, who.id, who.name),
+            ),
+            *audit.acceptance_rows(view, request, at=at),
         ],
-        [command],
+        [writes.Done()],
     )
 
 
 def request(
-    controller: Controller, ledger: Ledger, command: str, run: str, kind: str, arguments: str
+    controller: Controller, ledger: Ledger, command: str, run: str, kind: str, arguments: str,
+    *, principal: audit.Principal, interface: str = "socket",
 ) -> None:
-    """Bind `command`, if it is new, and send it. `arguments` are canonical JSON."""
-    made = ledger.transition(lambda view: _bind(view, controller, command, run, kind, arguments))
-    for one in made.effects:
-        hand_out(controller, ledger, one)
+    """Bind `command` for `principal`, if it is new, and send it. `arguments` are canonical JSON."""
+    bind(controller, ledger, audit.Request(principal, interface, kind, run, arguments.encode("utf-8"), command))
+
+
+def bind(controller: Controller, ledger: Ledger, asked: audit.Request) -> None:
+    """Bind the id of `asked`, if it is new, to its run, kind and canonical arguments, and send it."""
+    command = asked.request_id
+    assert command is not None
+
+    def decide(view: View, at: str) -> Decision:
+        return _bind(view, controller, asked, at)
+
+    made = writes.commit(controller, ledger, asked, judge=decide)
+    if not made.replayed:
+        hand_out(controller, ledger, command)
 
 
 # ---- sends --------------------------------------------------------------------------------------
@@ -215,13 +245,18 @@ def _release(waiter: asyncio.Future[None]) -> None:
         waiter.set_result(None)
 
 
-async def answered(controller: Controller, ledger: Ledger, command: str) -> str | None:
+async def answered(controller: Controller, ledger: Ledger, command: str, principal: audit.Principal) -> str | None:
     """The answer record of a bound id, waiting for it within the request timeout; ``None`` when none
-    has come."""
-    found = ledger.read(partial(_answer, command=command))
-    if found is not None:
+    has come. However the wait ends, one read judges `principal` again and takes the outcome (B.4,
+    D.4): a token revoked or expired by then is `admin.Refused`, and the binding stands as it is."""
+
+    def taken(view: View) -> str | None:
+        authority.still_holds(view, principal, now=controller.clock.time())
+        return _answer(view, command)
+
+    if ledger.read(partial(_answer, command=command)) is not None:
         print(f"controller: command {command!r} is answered from the catalogue", file=sys.stderr, flush=True)
-        return found
+        return ledger.read(taken)
     waiter: asyncio.Future[None] = asyncio.get_running_loop().create_future()
     waiters = controller.awaited.setdefault(command, [])
     waiters.append(waiter)
@@ -234,7 +269,7 @@ async def answered(controller: Controller, ledger: Ledger, command: str) -> str 
             waiters.remove(waiter)
         if not waiters and controller.awaited.get(command) is waiters:
             del controller.awaited[command]
-    return ledger.read(partial(_answer, command=command))
+    return ledger.read(taken)
 
 
 def wake(controller: Controller, ledger: Ledger) -> None:

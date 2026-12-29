@@ -21,12 +21,14 @@ from pathlib import Path
 
 import pytest
 
+from ralphd.testing.distfake import line as socket_line
 from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
 from websockets.exceptions import ConnectionClosed
 
+from ralphd.dist.controller import manifest_transition
 from ralphd.dist.controller.admin_server import Admin
 from ralphd.dist.controller.ledger import Decision, Write
 from ralphd.dist.protocol import codec, frames, seam, transport
@@ -37,7 +39,7 @@ from ralphd.dist.worker.launch import Launches
 from ralphd.dist.worker.records import BINDING_FILE, ENTRY_DIRS, WorkerRecords
 from ralphd.dist.worker.session import Session, Unacceptable
 from ralphd.dist.worker.worker import Worker
-from ralphd.testing.distfake import manifests
+from ralphd.testing.distfake import manifests, opening
 from ralphd.testing.distfake.children import REACHED_FILE, RELEASE_FIFO, Barrier
 from ralphd.testing.distfake.clock import FakeClock
 from ralphd.testing.distfake.proxy import FrameProxy, of_type
@@ -90,7 +92,7 @@ def node(tmp_path):
 
 async def admin(controller: Admitting, path: Path, verb: str, **arguments) -> dict:
     served = Admin(controller.controller, controller.ledger, catalogue=str(path / "catalogue.db"))
-    return await served.handle(codec.canonical_dumps({"verb": verb, **arguments}))
+    return await served.handle(socket_line.line({"verb": verb, **arguments}))
 
 
 @pytest.fixture
@@ -316,6 +318,7 @@ async def test_a_bound_worker_closes_the_link_of_a_welcome_of_another_catalogue(
 
     async def stranger(connection) -> None:
         """A controller of another catalogue that welcomes whoever says hello."""
+        await opening.answer(connection)
         attempt = codec.decode(await transport.recv_text(connection))["attempt"]
         welcome = frames.encode_frame(
             "welcome", link=1, attempt=attempt, version=1, catalogue=OTHER, generation=9, positions=[]
@@ -357,6 +360,22 @@ def everything(path: Path) -> list[str]:
         return list(conn.iterdump())
 
 
+def generation_of(dumped: list[str]) -> int:
+    [row] = [line for line in dumped if line.startswith('INSERT INTO "catalogue_meta"')]
+    return int(row.split(",")[3])
+
+
+def assert_counted(before: list[str], after: list[str]) -> None:
+    """`after` is `before` with an impostor's counted refusal: its audit row and the generation of the
+    commit that wrote it."""
+    added = [line for line in after if line not in before]
+    [row] = [line for line in added if 'INSERT INTO "audit_log"' in line]
+    assert "NULL,NULL,NULL,'worker','127.0.0.1','connect','node-a',NULL,'refused','identity_mismatch'" in row
+    assert [line for line in added if "audit_log" not in line and "catalogue_meta" not in line] == []
+    assert len(after) == len(before) + 1
+    assert generation_of(after) == generation_of(before) + 1
+
+
 def genuine_hello(attempt: int = 3) -> str:
     return manifests.hello([manifests.assignment_entry(n) for n in (1, 2, 3)], attempt=attempt)
 
@@ -364,19 +383,19 @@ def genuine_hello(attempt: int = 3) -> str:
 @pytest.mark.parametrize("attempt", [1, 9], ids=["a-lower-attempt", "a-higher-attempt"])
 async def test_an_impostor_is_refused_and_the_live_link_kept(seeded, tmp_path, attempt: int) -> None:
     async with seeded.listening() as url, transport.dial(url) as genuine:
-        await transport.send_text(genuine, genuine_hello())
+        await opening.say_hello(genuine, genuine_hello())
         await seeded.welcomed()
         live = seeded.controller.links["node-a"].link
         before = everything(tmp_path)
 
         async with transport.dial(url) as impostor:
-            await transport.send_text(impostor, manifests.hello(attempt=attempt, identity="inst-z"))
+            await opening.say_hello(impostor, manifests.hello(attempt=attempt, identity="inst-z"))
             with pytest.raises(ConnectionClosed) as ended:
                 await asyncio.wait_for(impostor.recv(), wait_bound())
 
         assert ended.value.rcvd.reason == "identity_mismatch"
         assert seeded.controller.links["node-a"].link == live and seeded.eligible()
-        assert everything(tmp_path) == before
+        assert_counted(before, everything(tmp_path))
     assert seam.hits()["impostor_refused"] > 0
 
 
@@ -388,23 +407,35 @@ async def test_reregistered_name_inherits_nothing(seeded, tmp_path) -> None:
         new = Node(tmp_path / "replacement", Path(short), identity=None)
 
         def refusals() -> int:
-            return sum(one.reason == "identity_mismatch" for one in seeded.admissions)
+            # refused at its `connect`, which is where each of them arrives
+            return [(found, reason) for _, found, reason in seeded.connects].count((new.identity, "identity_mismatch"))
 
         try:
             async with new.launching(), seeded.listening() as url:
                 async with transport.dial(url) as old:
-                    await transport.send_text(old, genuine_hello())
+                    await opening.say_hello(old, genuine_hello())
                     await seeded.welcomed()
                     live = seeded.controller.links["node-a"].link
                     before = everything(tmp_path)
 
                     reply = await admin(seeded, tmp_path, "register", node="node-a", identity=new.identity)
                     assert (reply["ok"], reply["reason"]) == (False, "node_registered")
+                    # the refused register has its audit row, and nothing else changes from here on
+                    registered = everything(tmp_path)
+                    added = [line for line in registered if line not in before]
+                    assert sum('INSERT INTO "audit_log"' in line for line in added) == 1
+                    assert [line for line in added if "audit_log" not in line and "catalogue_meta" not in line] == []
+                    assert len(registered) == len(before) + 1
+                    before = registered
 
                     async with new.running(url):
                         await wait_for_event_async(lambda: refusals() == 1 or None, what="the refusal")
                         assert seeded.controller.links["node-a"].link == live
-                        assert everything(tmp_path) == before
+                        # counted once: the dials that follow are the rest of its minute, which the
+                        # fake clock never ends
+                        counted = everything(tmp_path)
+                        assert_counted(before, counted)
+                        before = counted
 
                         await old.close()
                         await wait_for_event_async(
@@ -416,10 +447,15 @@ async def test_reregistered_name_inherits_nothing(seeded, tmp_path) -> None:
                         await wait_for_event_async(lambda: refusals() == 2 or None, what="the next refusal")
 
             assert seeded.controller.links == {} and everything(tmp_path) == gone
+            # its `hello`, unbound and of a first attempt, is refused by the admission's own check too
+            said = manifests.hello(attempt=1, identity=new.identity, catalogue=None, generation=None)
+            admission = manifest_transition.apply_hello(seeded.ledger, said)
+            assert (admission.outcome, admission.reason) == ("refused", "identity_mismatch")
+            assert everything(tmp_path) == gone
             # it was welcomed to no catalogue and given no work, record or command
             assert new.records.binding() == {"catalogue": None, "generation": None}
             assert not any(os.path.exists(new.state / name) for name in ENTRY_DIRS)
-            assert new.verbs() == {"root"}
+            assert new.verbs() == set()  # refused before a scan: its launcher was asked nothing
         finally:
             for launcher in new.launchers:
                 launcher.close()
