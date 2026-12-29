@@ -1,0 +1,518 @@
+"""Every pair of failures over what a worker keeps: an operation of a use of its records fails, then an
+operation of the next use of the same files (``ralphd.testing.distfake.pairs``).
+
+Here are the uses and the workers they start from, and the pairs over the records that are replaced
+whole. Those over an event buffer are in ``test_dist_worker_fault_pairs_buffer``, ``..._link`` and
+``..._hello``.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from ralphd.testing.distfake import needs
+
+needs.require_websockets()
+
+from ralphd.dist.protocol import codec, manifest
+from ralphd.dist.protocol.durable import UnreadableRecord
+from ralphd.dist.worker.records import ScanFailed, WorkerRecords
+from ralphd.dist.worker.session import Unacceptable
+from ralphd.testing.distfake import manifests
+from ralphd.testing.distfake.launcher_answers import ScriptedLauncher, reply
+from ralphd.testing.distfake.pairs import PairFilesystem, Use, World, run_pairs
+from tests.component.distributed.test_dist_worker_buffer_facts import RUN, Link, event, line
+
+pytestmark = pytest.mark.component
+
+ROOT = "/nowhere"  # in memory: what looks past the filesystem seam finds nothing there
+STATE = f"{ROOT}/state"
+KIND = manifest.HISTORY_KIND
+SHOWN = {
+    "run": RUN, "epoch": 1, "assignment": "a-1", "kind": "note", "arguments": "{}",
+    "principal": {"id": "local", "name": "local"},
+}
+HELD = 3  # the events of a buffer at the start
+
+
+def outcome(assignment: str) -> dict:
+    return {"assignment": assignment, "epoch": 1, "outcome": "succeeded", "evidence": "child", "final": 0}
+
+
+def body(n: int) -> dict:
+    return {"run": f"run-{n}", "epoch": 1, "assignment": f"a-{n}", "case": "source_missing"}
+
+
+# ---- what is said, and what makes it true -----------------------------------------------------------
+
+
+def last_of(data: bytes | None) -> int:
+    """The seq of the last whole line of a buffer's bytes."""
+    lines = (data or b"").split(b"\n")[:-1]
+    return codec.decode(lines[-1])["seq"] if lines else 0
+
+
+def buffered(path: str, seq: int, run: str = RUN):
+    """The event `seq` is in the buffer, or was trimmed off below what is there."""
+
+    def claim(read) -> bool:
+        data = read(path) or b""
+        return line(seq, run=run) in data or (last_of(data) > seq and codec.decode(data.split(b"\n")[0])["seq"] > seq)
+
+    return claim
+
+
+def recorded(path: str, **fields):
+    """The record at `path` says at least `fields`."""
+
+    def claim(read) -> bool:
+        data = read(path)
+        return data is not None and fields.items() <= codec.decode(data).items()
+
+    return claim
+
+
+def moved(path: str, position: int):
+    return lambda read: read(path) is not None and codec.decode(read(path))["position"] >= position
+
+
+def in_state(path: str, state: str):
+    states = ("begin", "done") if state in ("begin", "done") else ("pending", "live", "finished")
+    return lambda read: read(path) is not None and codec.decode(read(path))["state"] in states[states.index(state) :]
+
+
+def told(world: World, frame: dict) -> None:
+    """A frame that a link sent."""
+    records = world.records
+    if frame["type"] == "events":
+        path, seq = records._buffer_path(frame["run"], 1), frame["events"][0]["seq"]
+        world.say(f"event {seq} sent", buffered(path, seq), path)
+    elif frame["type"] == "finished":
+        path = records._assignment_path(frame["tuple"]["assignment"])
+        # an outcome waits for each buffer that is owed its recovery
+        buffers = [one for one in world.fs.files() if one.endswith(".jsonl")]
+        world.say("finished sent", in_state(path, "finished"), path, *buffers)
+
+
+# ---- the uses ---------------------------------------------------------------------------------------
+
+
+def once(name: str, act):
+    """A use that is done once: later attempts of one that succeeded do it again, and it did."""
+
+    async def attempt(world: World) -> None:
+        world.of.pop(name, None)
+        await act(world)
+        world.of[name] = True
+
+    return Use(attempt, lambda world: world.of.get(name, False))
+
+
+async def append(world: World) -> None:
+    path = world.records._buffer_path(RUN, 1)
+    seq = world.of.setdefault("append", last_of(world.fs.data(path)) + 1)
+    await world.records.buffer_event(event(seq))
+    world.say(f"event {seq} buffered", buffered(path, seq), path)
+
+
+async def look_up(world: World) -> None:
+    path = world.records._buffer_path(RUN, 1)
+    last = world.records.last_buffered(RUN, 1)
+    if last is not None:
+        world.say(f"event {last['seq']} found last", buffered(path, last["seq"]), path)
+
+
+def link_of(world: World, window: int) -> Link:
+    link = Link(world.records, window=window, sent=lambda _: told(world, link.sent[-1]))
+    launcher = ScriptedLauncher()
+    launcher.answers("run-2", "a-2", reply("exited", outcome="succeeded", evidence="child"))
+    link.session.read_launcher = launcher.query
+    return link
+
+
+# what a session was given, which no attempt changes, and its timer and lock, which none waits for
+GIVEN = ("store", "launches", "send", "clock", "read_event", "read_launcher", "handled", "_publishing", "_timer")
+
+
+def shown(link: Link) -> list:
+    """All that a later use of the link can depend on."""
+    session = {name: value for name, value in vars(link.session).items() if name not in GIVEN}
+    session["_inbound"] = vars(link.session._inbound)
+    # a place in a buffer counts only as long as the facts it was read by are the ones that are held
+    held = [id(one) for one in link.session.store._held.values()]
+    session["current"] = {key: id(place.of) in held for key, place in link.session._places.items()}
+    return [link.sent, link.unacked, session]
+
+
+async def completed(world: World) -> None:
+    """A new process makes the completion durable again before it is reported, as the ingestor does."""
+    if world.records.completion_owed("a-2"):
+        await world.records.finish("a-2", outcome("a-2"))
+
+
+async def send(world: World) -> None:
+    """A new link sends all there is, the report of the finished run too."""
+    await completed(world)
+    link = world.of["link"] = link_of(world, 32)
+    await link.welcome()
+
+
+def all_sent(world: World) -> bool:
+    link = world.of.get("link")
+    if link is None:
+        return False
+    last = last_of(world.fs.data(world.records._buffer_path(RUN, 1)))
+    return (not last or last in link.events()) and any(one["type"] == "finished" for one in link.sent)
+
+
+async def welcomed(world: World) -> None:
+    """The link of the world is there: a new process has a new one."""
+    await completed(world)
+    if "open" not in world.of:
+        link = link_of(world, 32)
+        await link.welcome()
+        world.of["open"] = link
+
+
+async def send_on(world: World) -> None:
+    """The link that has sent the first event sends the others."""
+    await welcomed(world)
+    world.of["open"].session.window = 32
+    await world.of["open"].session.publish()
+
+
+def sent_on(world: World) -> bool:
+    last = last_of(world.fs.data(world.records._buffer_path(RUN, 1)))
+    return "open" in world.of and last in world.of["open"].events()
+
+
+async def repeat(world: World) -> None:
+    """The controller misses the report of the finished run, which goes out again as it was."""
+    await welcomed(world)
+    link = world.of["open"]
+    world.of["repeated"] = False
+    before = len(link.sent)
+    if number := next((one["number"] for one in link.sent if one["type"] == "finished"), None):
+        await link.handle("nack", missing=number)
+    else:  # it was held back at the welcome
+        await link.session.publish()
+    world.of["repeated"] = any(one["type"] == "finished" for one in link.sent[before:])
+
+
+async def hello(world: World) -> None:
+    """What a scan finds, as its `hello` carries it."""
+    records = world.records
+    async with records.scan() as scan:
+        found = scan.snapshot()
+    for (run, _), events in found.buffered.items():
+        path = records._buffer_path(run, 1)
+        world.say(f"{run} advertised to {events[-1]['seq']}", buffered(path, events[-1]["seq"], run), path)
+    for one in found.assignments:
+        path = records._assignment_path(one["assignment"])
+        world.say(f"{one['assignment']} advertised {one['state']}", in_state(path, one["state"]), path)
+    for one in found.watermarks:
+        path = records._watermark_path(one["run"], one["epoch"])
+        world.say(f"watermark {one['position']} advertised", moved(path, one["position"]), path)
+    for one in found.commands:
+        if one.entry["state"] != "unreadable":  # that says only that its log could not be read
+            path = records._command_path(one.entry["command"])
+            world.say(f"c-1 advertised {one.entry['state']}", in_state(path, one.entry["state"]), path)
+    for one in found.evidence:
+        path = records._evidence_path(one["id"])
+        world.say(f"evidence {one['id']} advertised", recorded(path, id=one["id"], kind=one["kind"]), path)
+
+
+def acknowledged(position: int):
+    async def act(world: World) -> None:
+        records = world.records
+        await records.move_watermark(RUN, 1, position, 6)
+        path = records._watermark_path(RUN, 1)
+        world.say(f"watermark {position} taken", moved(path, position), path)
+
+    return act
+
+
+async def position(world: World) -> None:
+    world.records.watermark(RUN, 1)
+
+
+async def log(world: World) -> None:
+    identity = await world.records.log_evidence(KIND, body(7))
+    path = world.records._evidence_path(identity)
+    world.say(f"evidence {identity} logged", recorded(path, id=identity, kind=KIND), path)
+
+
+async def ack_entry(world: World) -> None:
+    await world.records.ack_evidence(1, 6)
+    path = world.records._evidence_path(1)
+    world.say("evidence 1 acknowledged", recorded(path, acked=True), path)
+
+
+async def carry(world: World) -> None:
+    """The unacknowledged entries, as they are sent on a link."""
+    await world.records.settle_evidence()
+    for one in world.records.evidence(KIND, settled=True):
+        path = world.records._evidence_path(one["id"])
+        world.say(f"evidence {one['id']} sent", recorded(path, id=one["id"], kind=KIND), path)
+
+
+async def find(world: World) -> None:
+    identity = world.records.logged_evidence(KIND, body(2))
+    path = world.records._evidence_path(2)
+    assert identity == 2
+    world.say("evidence 2 found", recorded(path, id=2), path)
+
+
+def move(state: str):
+    async def act(world: World) -> None:
+        records = world.records
+        if state == "pending":
+            await records.accept(manifests.assignment_frame(3))
+        elif state == "live":
+            await records.mark_live("a-3")
+        else:
+            await records.finish("a-3", outcome("a-3"))
+        path = records._assignment_path("a-3")
+        world.say(f"a-3 {state}", in_state(path, state), path)
+
+    return act
+
+
+async def look_up_the_record(world: World) -> None:
+    found = world.records.durable_assignment("a-3")
+    if found is not None:
+        path = world.records._assignment_path("a-3")
+        world.say(f"a-3 found {found['state']}", in_state(path, found["state"]), path)
+
+
+def command(state: str):
+    async def act(world: World) -> None:
+        records = world.records
+        if state == "begin":
+            await records.begin_command("c-1", SHOWN)
+        else:
+            await records.answer_command("c-1", SHOWN, {"answer": "applied", "result": {}, "source": "live"})
+        path = records._command_path("c-1")
+        world.say(f"c-1 {state}", in_state(path, state), path)
+
+    return act
+
+
+async def source(world: World) -> None:
+    await world.records.record_source(RUN, 1, "8", "42")
+    path = world.records._source_path(RUN, 1)
+    world.say("source recorded", recorded(path, device="8", inode="42"), path)
+
+
+async def resume(world: World) -> None:
+    if (found := world.records.source(RUN, 1)) is not None:
+        path = world.records._source_path(RUN, 1)
+        world.say("source found", recorded(path, device=found[0], inode=found[1]), path)
+
+
+async def start(world: World) -> None:
+    """A new process over the same files. One that could not start is started again."""
+    try:
+        world.restart()
+    except OSError:
+        world.restart()
+        raise
+
+
+USES = {
+    "start": once("started", start),
+    "append": once("appended", append),
+    "look_up": once("looked_up", look_up),
+    "send": Use(send, all_sent),
+    "send_on": Use(send_on, sent_on),
+    "repeat": Use(repeat, lambda world: world.of.get("repeated", False)),
+    "hello": once("advertised", hello),
+    "trim": once("trimmed", acknowledged(2)),
+    "watermark": once("moved", acknowledged(5)),
+    "position": once("read", position),
+    "log": once("logged", log),
+    "ack_entry": once("entry_acked", ack_entry),
+    "carry": once("carried", carry),
+    "find": once("found", find),
+    "accept": once("accepted", move("pending")),
+    "live": once("live", move("live")),
+    "finish": once("finished", move("finished")),
+    "record": once("record", look_up_the_record),
+    "begin": once("begun", command("begin")),
+    "answer": once("answered", command("done")),
+    "source": once("sourced", source),
+    "resume": once("resumed", resume),
+}
+
+
+# ---- the worlds -------------------------------------------------------------------------------------
+
+
+async def base() -> World:
+    """A worker with a finished run beside the one that the uses are of; nothing is owed."""
+    fs = PairFilesystem(ROOT)
+    fs.make_dir(STATE)
+    fs.fsync_dir(ROOT)
+    records = WorkerRecords(STATE, fs=fs)
+    await records.bind(manifests.CATALOGUE, 5)
+    for number in (1, 2):
+        await records.accept(manifests.assignment_frame(number))
+    await records.finish("a-2", outcome("a-2"))
+    return World(records, fs, lambda fs: WorkerRecords(STATE, fs=fs), (ScanFailed, Unacceptable), shown={Link: shown})
+
+
+async def held() -> World:
+    """A buffer of three events, whose facts are held, and a link that sent the first of them and the
+    finished run's report."""
+    world = await base()
+    for seq in range(1, HELD + 1):
+        await world.records.buffer_event(event(seq))
+    world.of["open"] = link_of(world, 1)
+    await world.of["open"].welcome()
+    assert world.of["open"].events() == [1]
+    return world
+
+
+async def torn() -> World:
+    """The same buffer, ended by half a line of an append that failed."""
+    world = await held()
+    path, fs = world.records._buffer_path(RUN, 1), world.fs
+    fs.failing = lambda step, where: (step, where) == ("write", path)
+    with pytest.raises(OSError):
+        await world.records.buffer_event(event(HELD + 1))
+    fs.failing = lambda step, where: False
+    fs.tear(path, line(HELD + 1)[:40])
+    return world
+
+
+async def started() -> World:
+    """A new process over that buffer."""
+    world = await held()
+    world.restart()
+    return world
+
+
+async def logged() -> World:
+    """Two evidence entries that are not acknowledged."""
+    world = await base()
+    for n in (1, 2):
+        await world.records.log_evidence(KIND, body(n))
+    await world.records.settle_evidence()
+    return world
+
+
+async def accepted() -> World:
+    world = await base()
+    await world.records.accept(manifests.assignment_frame(3))
+    return world
+
+
+async def running() -> World:
+    world = await accepted()
+    await world.records.mark_live("a-3")
+    return world
+
+
+WORLDS = {
+    "base": base, "held": held, "torn": torn, "started": started, "logged": logged, "accepted": accepted,
+    "running": running,
+}
+
+
+async def another_run(world: World) -> None:
+    """What a run whose files are well does meanwhile."""
+    records, run = world.records, "run-9"
+    last = records.last_buffered(run, 1)
+    await records.buffer_event(event((last["seq"] if last else 0) + 1, run=run))
+
+
+async def every_pair(world: str, first: str, then: str) -> int:
+    count = await run_pairs(WORLDS[world], USES[first], USES[then], another_run)
+    assert count, "no operation of the two uses can fail"
+    print(f"{world}: {first}, then {then}: {count} pairs")
+    return count
+
+
+# ---- the pairs over what is replaced whole ------------------------------------------------------------
+
+RECORDS = {  # what the uses rest on -> (the workers they start from, the uses)
+    "watermark": (("base", "held"), ("watermark", "position", "hello")),
+    "evidence": (("logged",), ("log", "ack_entry", "carry", "find", "hello")),
+    "assignment": (("accepted", "running"), ("live", "finish", "record", "hello")),
+    "first_assignment": (("base",), ("accept", "record", "hello")),
+    "command": (("base",), ("begin", "answer", "hello")),
+    "source": (("base",), ("source", "resume", "hello")),
+}
+
+
+@pytest.mark.parametrize(
+    ("world", "name", "first"),
+    [
+        (world, name, first)
+        for name, (worlds, uses) in RECORDS.items()
+        for world in worlds
+        for first in ("start", *uses)
+    ],
+)
+async def test_no_pair_of_failures_makes_a_worker_rest_on_a_record_it_did_not_recover(
+    world: str, name: str, first: str
+) -> None:
+    for then in RECORDS[name][1]:
+        if (first, then) != ("finish", "live"):  # a finished record never moves back
+            await every_pair(world, first, then)
+
+
+# ---- the judge ----------------------------------------------------------------------------------------
+
+
+async def forgets(world: World) -> None:
+    """An append that a failed one before it does not concern."""
+    records, path = world.records, world.records._buffer_path(RUN, 1)
+    seq = world.of.setdefault("append", last_of(world.fs.data(path)) + 1)
+    facts = records._held.get(path)
+    try:
+        await records.buffer_event(event(seq))
+    except (OSError, UnreadableRecord):
+        if facts is not None:
+            records._held[path] = facts
+        raise
+    world.say(f"event {seq} buffered", buffered(path, seq), path)
+
+
+async def trusts_its_memory(world: World) -> None:
+    """A look-up that says what memory holds, whatever failed."""
+    path = world.records._buffer_path(RUN, 1)
+    world.say(f"event {HELD} found last", buffered(path, HELD), path)
+
+
+async def sends_first(world: World) -> None:
+    """The event is said to be buffered before it is."""
+    path = world.records._buffer_path(RUN, 1)
+    world.say(f"event {HELD + 1} buffered", buffered(path, HELD + 1), path)
+    await append(world)
+
+
+async def rewrites(world: World) -> None:
+    """A buffer that is cut short before the append that then fails."""
+    path = world.records._buffer_path(RUN, 1)
+    before = world.fs.data(path)
+    world.of.setdefault("append", last_of(before) + 1)
+    world.fs._at(path).data = before[:-1]
+    await append(world)
+    world.fs._at(path).data = before + world.fs.data(path)[len(before) - 1 :]
+
+
+WRONG = {
+    "keeps_what_it_held": (forgets, "not read well since it failed"),
+    "trusts_its_memory": (trusts_its_memory, "since it failed"),
+    "says_it_first": (sends_first, "which is not durable"),
+    "changes_the_file": (rewrites, "a file is not as it was"),
+}
+
+
+@pytest.mark.parametrize("name", WRONG)
+async def test_the_judge_finds_a_use_that(name: str) -> None:
+    attempt, said = WRONG[name]
+    use = once("wrong", attempt)
+    with pytest.raises(AssertionError, match=said):
+        await run_pairs(held, use if name != "trusts_its_memory" else USES["append"], use, another_run)
