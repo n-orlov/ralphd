@@ -1233,14 +1233,20 @@ class WorkerRecords:
         return {"id": record["id"], "kind": record["kind"], "body": body}
 
     def evidence(self, kind: str | None = None) -> list[dict[str, Any]]:
-        """Every unacked entry, or those of one `kind`, oldest first, as a manifest carries it. No
-        other entry is read."""
-        self._resolve_evidence()
+        """Every unacked entry, or those of one `kind`, oldest first, as a manifest carries it, as it
+        reads: what sends one calls `settle_evidence` first. Beside them only the owed ones are read."""
+        self._check(EVIDENCE_DIR)
+        if not self._evidence_loaded:
+            self._load_evidence()
         kinds = self._unacked if kind is None else (kind,)
+        identities = {identity for one in kinds for identity in self._unacked.get(one, ())}
+        identities.update(map(_identity, self._evidence_void))
         found = []
-        for identity in sorted(identity for one in kinds for identity in self._unacked.get(one, ())):
-            record = self._used_evidence(identity)
-            if record is not None and not record["acked"]:
+        for identity in sorted(identities):
+            record = self._read_evidence(identity)
+            if record is None:
+                self._note_evidence(identity, None)
+            elif not record["acked"] and kind in (None, record["kind"]):
                 found.append(self._as_sent(record))
         return found
 

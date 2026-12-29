@@ -81,12 +81,15 @@ async def bound(state: Path) -> tuple[WorkerRecords, Disk]:
     return records, disk
 
 
-async def sent(records: WorkerRecords, root: Path) -> list[dict]:
-    """What leaves the log now: by the ingestor's look and by a `hello`'s header."""
+async def sent(records: WorkerRecords, root: Path, disk: Disk | None = None) -> list[dict]:
+    """What leaves the log now: by the ingestor's look and by a `hello`'s header. `disk` notes where
+    among its operations the look sent each entry."""
     found: list[dict] = []
 
     async def report(one) -> None:
         found.append(dict(one))
+        if disk is not None:
+            disk.ops.append(Op("sent", str(one["id"])))
 
     async def query(run, assignment):
         raise AssertionError("there is no record to look at")
@@ -95,6 +98,16 @@ async def sent(records: WorkerRecords, root: Path) -> list[dict]:
     async with records.scan() as scan:
         found += scan.header().evidence
     return found
+
+
+def synced_before_sent(records: WorkerRecords, ops: list[Op], identity: int) -> None:
+    """In `ops`, the entry at `identity` was read again, then it and its directory were synced, and only
+    then was it sent."""
+    path = records._evidence_path(identity)
+    steps = [(op.op, op.path) for op in ops]
+    read, gone = steps.index(("read", path)), steps.index(("sent", str(identity)))
+    assert read < steps.index(("fsync", path)) < gone
+    assert read < steps.index(("fsync_dir", os.path.dirname(path))) < gone
 
 
 def before_next_write(records: WorkerRecords, ops: list[Op], identity: int, *, there: bool) -> None:
@@ -182,17 +195,13 @@ async def test_nothing_is_discharged_while_the_evidence_directory_is_not_there(s
     (tmp_path / "away").rename(state / "evidence")
     for _ in range(2):
         with pytest.raises(OSError):
-            records.evidence()
+            await records.settle_evidence()
         assert await sent(records, tmp_path) == []
 
     disk.failing = lambda step, path: False
     disk.ops.clear()
-    assert [one["id"] for one in records.evidence()] == [1]
-    path = records._evidence_path(1)
-    steps = [(op.op, op.path) for op in disk.ops]
-    read = steps.index(("read", path))
-    assert read < steps.index(("fsync", path))
-    assert read < steps.index(("fsync_dir", os.path.dirname(path)))
+    assert {one["id"] for one in await sent(records, tmp_path, disk)} == {1}
+    synced_before_sent(records, disk.ops, 1)
 
 
 async def test_an_entry_that_went_and_came_back_is_made_durable_before_it_is_sent(state, tmp_path) -> None:
@@ -207,11 +216,12 @@ async def test_an_entry_that_went_and_came_back_is_made_durable_before_it_is_sen
 
     disk.failing = of_evidence("fsync_dir")
     with pytest.raises(OSError):
-        records.evidence()
+        await records.settle_evidence()
+    assert await sent(records, tmp_path) == []
     disk.failing = lambda step, path: False
     disk.ops.clear()
-    assert [one["id"] for one in records.evidence()] == [1]
-    assert ("fsync", str(path)) in [(op.op, op.path) for op in disk.ops]
+    assert {one["id"] for one in await sent(records, tmp_path, disk)} == {1}
+    synced_before_sent(records, disk.ops, 1)
     assert await records.log_evidence(KIND, body(2)) == 2
 
 
