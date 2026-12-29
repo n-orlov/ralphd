@@ -1477,7 +1477,9 @@ for good, and the same frame again returns the record as it stands. A command lo
 or `unfinished`; a negative answer is written `done` without a `begin`. A write that would change a
 record otherwise is refused and leaves it as it stands.
 
-Every record but the buffer is replaced whole. The buffer is appended to, one fsync per event. A torn
+Every record but the buffer is replaced whole. The buffer is appended to, one fsync per event; the first
+append after a start, a trim or a failed write, and one that makes the file anew, syncs the events
+directory too. A torn
 last line was never sent: it is dropped, and reading of the source resumes at the previous record's end
 offset. A position the controller committed moves the watermark, never down, and trims the buffered
 events strictly below it: the event at the watermark stays, and so does the buffer's last record, even
@@ -1492,7 +1494,11 @@ record of another run. After a failed write or sync of a record the file is read
 directory are made durable before anything is decided by what it says, the refusal of a move included. A
 move to `live` or a completion tuple that is owed is made durable by writing that move again; until then
 only the run and epoch of a record that was durably there before the move are rested on. A directory
-whose creation was not confirmed is made durable before the next write in it.
+whose creation was not confirmed is made durable before the next write in it. What is owed after a
+failed write or sync goes only with the syncs that make it durable, or with a later write that is durable
+itself: while the directory is not there nothing can be synced, so it stays owed, and a `hello` is
+allowed all the same. A directory that was not there when the process started is synced before anything
+in it is used, with each assignment record or event buffer in it.
 
 One serializer (`ralphd.dist.worker.serializer`) carries every write. A scan holds it from its first
 query until its hello is sent: only the scan's own observations are appended meanwhile, and every other

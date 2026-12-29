@@ -30,8 +30,11 @@ failed write or sync of a record its facts are void: the file is read again, and
 are made durable before anything is decided by what it says (`durable_assignment`, `pending`). A move
 that is owed (`live_owed`, `completion_owed`) is made durable by the write that makes it again, and
 until then only the run and epoch of a record that was durably there before are rested on: any other
-move confirms the record before it is made or refused. A directory whose creation was not confirmed is
-confirmed before the next write in it.
+move confirms the record before it is made or refused. A directory whose creation was not confirmed,
+or that was not there when the process started, is made durable before the next use of what it holds.
+
+What is owed is removed by the syncs that make it durable (`WorkerRecords._discharge`) or by a write
+that is durable itself. With the directory not there nothing can be synced, so it stays owed.
 """
 
 from __future__ import annotations
@@ -231,7 +234,8 @@ class WorkerRecords:
         self._pending: set[str] = set()  # the paths of the records last found ``pending``
         # the record paths to read again and make durable before the next use, with their run where known
         self._void: dict[str, str | None] = {}
-        self._unconfirmed: set[str] = set()  # directories made and not yet seen durably there
+        # directories not made durable: made and not yet seen durably there, or not there at the start
+        self._unconfirmed: set[str] = set()
         self._loaded = False  # whether every record's facts were read
         self._settle()
         with contextlib.suppress(ScanFailed):  # listed again at the first use
@@ -242,14 +246,73 @@ class WorkerRecords:
         for name in ENTRY_DIRS:
             directory = self._path(name)
             if not os.path.isdir(directory):
+                self._unconfirmed.add(name)  # one that comes back is made durable before its use
                 continue
             if name == EVENTS_DIR:
-                for entry in self.fs.list_dir(directory):
-                    path = os.path.join(directory, entry)
-                    if _BUFFER.match(entry) and os.path.isfile(path):
-                        self._sync_file(path)
+                for path in self._buffers(self.fs.list_dir(directory)):
+                    self._sync_file(path)
             self.fs.fsync_dir(directory)
         self.fs.fsync_dir(self.state_dir)
+
+    def _buffers(self, entries: list[str]) -> list[str]:
+        paths = (self._path(EVENTS_DIR, entry) for entry in entries if _BUFFER.match(entry))
+        return [path for path in paths if os.path.isfile(path)]
+
+    def _discharge(
+        self,
+        name: str,
+        read: Mapping[str, Mapping[str, Any] | None] | None = None,
+        moved: Iterable[Mapping[str, Any]] = (),
+    ) -> None:
+        """Make durable what is owed in the directory `name`, and only then remove what was owed: a
+        durable write apart (`_write_assignment`), nothing else removes it.
+
+        `read` holds what each assignment record path was just read to hold, ``None`` for nothing.
+        Each record's file is synced, then the state directory and the directory. `moved` are those of
+        the records whose move, to ``live`` or to its tuple, these syncs make durable. With the
+        directory not there nothing is synced, so nothing is removed."""
+        read = read or {}
+        directory = self._path(name)
+        files = [path for path, record in read.items() if record is not None]
+        if not files and not os.path.isdir(directory):
+            return
+        unconfirmed = name in self._unconfirmed
+        entries = self.fs.list_dir(directory) if unconfirmed else []
+        # what a directory's sync does not cover, or what came with one that was not there
+        if name == EVENTS_DIR:
+            files += self._buffers(entries)
+        elif name == ASSIGNMENTS_DIR:
+            others = (os.path.join(directory, entry) for entry in entries if _HASHED.match(entry))
+            files += [p for p in others if p not in read and os.path.isfile(p) and not os.path.islink(p)]
+        for path in files:
+            self._sync_file(path)
+        self.fs.fsync_dir(self.state_dir)
+        if read or entries:  # a directory that was just made holds nothing to make durable
+            self.fs.fsync_dir(directory)
+        self._unconfirmed.discard(name)
+        if entries and name == ASSIGNMENTS_DIR:
+            self._loaded = False  # it may hold records that no fact is of
+        for path, record in read.items():
+            self._void.pop(path, None)
+            self._note(path, record)
+        for record in moved:
+            if record["state"] == "live":
+                self._marking.discard(record["assignment"])
+            elif record["state"] in manifest.COMPLETE_STATES:
+                self._completed.add(record["assignment"])
+
+    def _check(self, name: str) -> None:
+        """Before what the directory `name` holds is used."""
+        if name in self._unconfirmed:
+            self._discharge(name)
+
+    def _check_listed(self, name: str) -> None:
+        """`_check` before a listing: what cannot be made durable fails the scan, and is never taken
+        for a directory that holds nothing."""
+        try:
+            self._check(name)
+        except OSError as exc:
+            raise ScanFailed(f"{self._path(name)} cannot be made durable: {exc}") from None
 
     # ---- paths ----------------------------------------------------------------------------------
 
@@ -280,9 +343,7 @@ class WorkerRecords:
         if not os.path.isdir(directory):
             self._unconfirmed.add(name)
             self.fs.make_dir(directory)
-        if name in self._unconfirmed:
-            self.fs.fsync_dir(self.state_dir)
-            self._unconfirmed.discard(name)
+        self._check(name)
         return directory
 
     def _replace(self, path: str, record: Mapping[str, Any]) -> None:
@@ -304,6 +365,7 @@ class WorkerRecords:
     def _listing(self, name: str, pattern: re.Pattern[str]) -> list[re.Match[str]]:
         """The record names of one directory. One that is no such name fails the scan."""
         directory = self._path(name)
+        self._check_listed(name)
         try:
             entries = self.fs.list_dir(directory)
         except FileNotFoundError:
@@ -423,7 +485,8 @@ class WorkerRecords:
         if record is None:
             return None
         record = self._judged(path, record)
-        if path in self._void:  # this may run in a reader's thread, so the facts are left to the others
+        # this may run in a reader's thread, so what is owed is left to the others
+        if path in self._void or ASSIGNMENTS_DIR in self._unconfirmed:
             self._sync_file(path)
             self._confirm(path)
         return record
@@ -442,21 +505,19 @@ class WorkerRecords:
     ) -> dict[str, Any] | None:
         """The record at `path`, read from disk and noted. One whose facts are void is made durable
         before it is returned or found absent, unless `confirm` says that the caller does that itself:
-        its facts then stay void."""
-        record = read_record(path, None, self.fs)
-        if record is not None:
-            record = self._judged(path, record)
-        if path in self._void:
-            if record is not None:
-                if not confirm(record):
-                    return record
-                self._sync_file(path)
-            # a directory that went since the record was read confirms nothing
-            if record is not None or os.path.isdir(os.path.dirname(path)):
-                self._confirm(path)
-            del self._void[path]
-        self._note(path, record)
+        its facts then stay void. So do they while its directory is not there."""
+        record = self._read_assignment(path)
+        if path in self._void and record is not None and not confirm(record):
+            return record
+        if path in self._void or ASSIGNMENTS_DIR in self._unconfirmed:
+            self._discharge(ASSIGNMENTS_DIR, {path: record})
+        else:
+            self._note(path, record)
         return record
+
+    def _read_assignment(self, path: str) -> dict[str, Any] | None:
+        record = read_record(path, None, self.fs)
+        return None if record is None else self._judged(path, record)
 
     def _note(self, path: str, record: Mapping[str, Any] | None) -> None:
         """Keep the facts of the record found at `path`. One that is not there, ``None``, leaves those
@@ -474,13 +535,13 @@ class WorkerRecords:
         if record["state"] == "pending":
             self._pending.add(path)
 
-    def _load(self) -> None:
+    def _load(self, confirm: Callable[[Mapping[str, Any]], bool] = lambda record: True) -> None:
         """Read the facts of every assignment record. An unreadable one, whose run is unknown, is read
         again at each use of the facts."""
         for match in self._listing(ASSIGNMENTS_DIR, _HASHED):
             path = self._path(ASSIGNMENTS_DIR, match.string)
             try:
-                self._assignment_at(path)
+                self._assignment_at(path, confirm)
             except UnreadableRecord:
                 self._void.setdefault(path, None)
         self._loaded = True
@@ -488,8 +549,9 @@ class WorkerRecords:
     def _resolve(self, run: str | None, confirm: Callable[[Mapping[str, Any]], bool]) -> None:
         """Before the facts of `run` are used, those of every run when ``None``: read again each record
         whose facts are void and may be among them."""
+        self._check(ASSIGNMENTS_DIR)  # one that came back has its facts read anew
         if not self._loaded:
-            self._load()
+            self._load(confirm)
         for path, of in list(self._void.items()):
             if run is None or of is None or of == run:
                 self._assignment_at(path, confirm)
@@ -583,16 +645,18 @@ class WorkerRecords:
     def _write_assignment(self, path: str, record: Mapping[str, Any]) -> None:
         self._void[path] = record["run"]  # until the write is durable
         self._replace(path, record)
+        # the write is durable: what was owed of the record, and of the move it shows, is done
         del self._void[path]
+        if record["state"] == "live":
+            self._marking.discard(record["assignment"])
+        elif record["state"] in manifest.COMPLETE_STATES:
+            self._completed.add(record["assignment"])
         self._note(path, record)
 
-    def _confirm_assignment(self, path: str, record: Mapping[str, Any]) -> None:
-        if path in self._void:
-            self._sync_file(path)
-        self._void[path] = record["run"]  # until the sync succeeds
-        self._confirm(path)
-        del self._void[path]
-        self._note(path, record)
+    def _confirm_assignment(self, path: str, record: Mapping[str, Any], *, moved: bool = False) -> None:
+        """Make durable the `record` just read at `path`, and with it its move when `moved`."""
+        self._void[path] = record["run"]  # until the syncs succeed
+        self._discharge(ASSIGNMENTS_DIR, {path: record}, [record] if moved else ())
 
     def _move(self, assignment: str, state: str, *, again: bool = False, **changes: Any) -> dict[str, Any]:
         """Move the record to `state`. Whether it may is decided by a record that is durable: one whose
@@ -608,9 +672,13 @@ class WorkerRecords:
         held = self._assignment_at(path, confirm)
         if held is None:
             raise RecordConflict(f"no record of assignment {assignment}")
-        if held["state"] == state:
-            self._confirm_assignment(path, held)
         completion = changes.get("completion")
+        if held["state"] == state:
+            # confirmed whatever was asked; its move counts as made when it is this very one
+            same = completion is None or (
+                completion["epoch"] == held["epoch"] and equality.same_tuple(held["completion"], completion)
+            )
+            self._confirm_assignment(path, held, moved=same)
         if completion is not None and completion["epoch"] != held["epoch"]:
             raise RecordConflict(f"the tuple is not of a recorded assignment {assignment}")
         if held["state"] == state:
@@ -625,10 +693,8 @@ class WorkerRecords:
 
     def _mark_live(self, assignment: str) -> dict[str, Any]:
         again = self.live_owed(assignment)
-        self._marking.add(assignment)
-        record = self._move(assignment, "live", again=again)
-        self._marking.discard(assignment)
-        return record
+        self._marking.add(assignment)  # until the write or the syncs that make the move durable
+        return self._move(assignment, "live", again=again)
 
     async def mark_live(self, assignment: str) -> dict[str, Any]:
         return await self.serializer.write(lambda: self._mark_live(assignment))
@@ -646,34 +712,27 @@ class WorkerRecords:
     def _settle_moves(self, records: Iterable[Mapping[str, Any]]) -> None:
         """Make durable, for a `hello` to carry, every record that reads ``live`` after a failed
         `mark_live` and every completion tuple this process has not made durable yet."""
-        live, complete = set(), set()
+        moved = []
         for record in records:
             assignment = record["assignment"]
-            if record["state"] == "live" and self.live_owed(assignment):
-                live.add(assignment)
-            elif record["state"] in manifest.COMPLETE_STATES and self.completion_owed(assignment):
-                complete.add(assignment)
-        if live or complete or self._void:
-            directory = self._path(ASSIGNMENTS_DIR)
-            found = {self._assignment_path(record["assignment"]): record for record in records}
-            try:
-                for path in found.keys() & self._void.keys():
-                    self._sync_file(path)
-                # no directory is there when it could not be made for a first record; one that went
-                # after its records were read makes none of them durable
-                if found or os.path.isdir(directory):
-                    self.fs.fsync_dir(directory)
-                    self.fs.fsync_dir(self.state_dir)
-            except OSError as exc:
-                for path, record in found.items():
-                    if record["assignment"] in live | complete:
-                        self._void[path] = record["run"]
-                raise ScanFailed(f"{directory} cannot be made durable: {exc}") from None
-            for path in list(self._void):  # one not found is a new record whose write failed
-                del self._void[path]
-                self._note(path, found.get(path))
-            self._marking -= live
-            self._completed |= complete
+            if (record["state"] == "live" and self.live_owed(assignment)) or (
+                record["state"] in manifest.COMPLETE_STATES and self.completion_owed(assignment)
+            ):
+                moved.append(record)
+        if not moved and not self._void:
+            return
+        found = {self._assignment_path(record["assignment"]): record for record in records}
+        owed = {self._assignment_path(record["assignment"]): record for record in moved}
+        owed.update((path, found[path]) for path in found.keys() & self._void.keys())
+        try:
+            for path in sorted(self._void.keys() - found.keys()):  # the scan saw none: read it again
+                owed[path] = self._read_assignment(path)
+            self._discharge(ASSIGNMENTS_DIR, owed, moved)
+        except OSError as exc:
+            for path, record in owed.items():
+                if record is not None:
+                    self._void[path] = record["run"]
+            raise ScanFailed(f"{self._path(ASSIGNMENTS_DIR)} cannot be made durable: {exc}") from None
 
     def _complete(
         self, assignment: str, state: str, completion: Mapping[str, Any], reason: str | None
@@ -684,9 +743,7 @@ class WorkerRecords:
         forms = frames.EXIT_EVIDENCE if state == "finished" else tuple(frames.NEVER_STARTED_OUTCOME)
         if frames.tuple_form_cause(completion) is not None or completion["evidence"] not in forms:
             raise RecordConflict(f"no tuple of a {state} record: {completion['evidence']!r}")
-        record = self._move(assignment, state, completion=completion, reason=reason)
-        self._completed.add(assignment)
-        return record
+        return self._move(assignment, state, completion=completion, reason=reason)
 
     async def finish(self, assignment: str, completion: Mapping[str, Any]) -> dict[str, Any]:
         """``finished``, holding the complete tuple of an exit, durably before it is reported."""
@@ -704,6 +761,7 @@ class WorkerRecords:
 
     def _log_at(self, command: str) -> dict[str, Any] | None:
         """The log of `command`, ``None`` when it has none; `UnreadableRecord` when torn or wrong."""
+        self._check(COMMANDS_DIR)
         path = self._command_path(command)
         record = read_record(path, COMMAND_FIELDS, self.fs)
         if record is None:
@@ -825,6 +883,7 @@ class WorkerRecords:
         """Each command log that can be read and is filed under its command. `ScanFailed` when the
         log cannot be listed. An unreadable log stays as it is: the manifest says `unreadable`."""
         directory = self._path(COMMANDS_DIR)
+        self._check_listed(COMMANDS_DIR)
         try:
             entries = sorted(self.fs.list_dir(directory))
         except FileNotFoundError:
@@ -875,6 +934,7 @@ class WorkerRecords:
         return sorted(int(match[1]) for match in self._listing(EVIDENCE_DIR, _NUMBERED))
 
     def _evidence_at(self, identity: int) -> dict[str, Any]:
+        self._check(EVIDENCE_DIR)
         path = self._evidence_path(identity)
         record = read_record(path, EVIDENCE_FIELDS, self.fs)
         if record is None or record["id"] != identity:
@@ -929,10 +989,10 @@ class WorkerRecords:
         return not self._evidence_synced
 
     def _settle_evidence(self) -> None:
-        if not self._evidence_synced:
-            if os.path.isdir(self._path(EVIDENCE_DIR)):
-                self.fs.fsync_dir(self._path(EVIDENCE_DIR))
-                self.fs.fsync_dir(self.state_dir)
+        # with no directory there nothing is made durable, so it stays owed
+        if not self._evidence_synced and os.path.isdir(self._path(EVIDENCE_DIR)):
+            self.fs.fsync_dir(self._path(EVIDENCE_DIR))
+            self.fs.fsync_dir(self.state_dir)
             self._evidence_synced = True
 
     async def settle_evidence(self) -> None:
@@ -955,6 +1015,7 @@ class WorkerRecords:
     # ---- the event buffer and the watermarks ----------------------------------------------------
 
     def watermark(self, run: str, epoch: int) -> int:
+        self._check(WATERMARKS_DIR)
         record = read_record(self._watermark_path(run, epoch), WATERMARK_FIELDS, self.fs)
         return 0 if record is None else record["position"]
 
@@ -973,6 +1034,7 @@ class WorkerRecords:
 
         The file is read each time, but a line that was judged at the last read is not decoded again: a
         buffer is read for every frame of events and every ack, and may hold a long backlog."""
+        self._check(EVENTS_DIR)
         try:
             data = self.fs.read(path)
         except FileNotFoundError:
@@ -1016,7 +1078,8 @@ class WorkerRecords:
         record = codec.decode_object(dict(event), BUFFER_FIELDS)
         path = self._buffer_path(record["run"], record["epoch"])
         last = self._tails.pop(path, None)  # back only once this write is whole
-        if last is None:
+        cold = last is None  # at the start, after a trim or a failed write: the file may not be durably there
+        if cold:
             records, clean, data = self._read_buffer(path)
             last = records[-1] if records else None
             if data != clean:
@@ -1029,13 +1092,14 @@ class WorkerRecords:
         if last is not None and record["seq"] != last["seq"] + 1:
             raise RecordConflict(f"event {record['seq']} does not follow {last['seq']}")
         self._directory(EVENTS_DIR)
-        fd = self.fs.open_append(path) if os.path.lexists(path) else self.fs.create(path)
+        made = not os.path.lexists(path)
+        fd = self.fs.create(path) if made else self.fs.open_append(path)
         try:
             self.fs.write(fd, codec.canonical_dumps(record) + b"\n")
             self.fs.fsync(fd)
         finally:
             self.fs.close(fd)
-        if last is None:
+        if cold or made:
             self.fs.fsync_dir(os.path.dirname(path))
         self._tails[path] = record
 
@@ -1075,6 +1139,7 @@ class WorkerRecords:
     # ---- the event sources ------------------------------------------------------------------------
 
     def _source_at(self, path: str) -> dict[str, Any] | None:
+        self._check(SOURCES_DIR)
         record = read_record(path, SOURCE_FIELDS, self.fs)
         if record is not None and path != self._source_path(record["run"], record["epoch"]):
             raise UnreadableRecord(path, "misnamed")
