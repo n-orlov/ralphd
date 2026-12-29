@@ -537,6 +537,8 @@ def refused_too_late(step: str, of: str):
                 fs.close_read(fs.open_read(path)[0])
             elif step == "sync":
                 records._sync_file(path)
+            elif step == "sync_of_directory":
+                fs.fsync_dir(checked)
             elif step == "list":
                 fs.list_dir(checked)
             else:
@@ -562,6 +564,34 @@ async def writes_before_it_looks(world: World) -> None:
             finally:
                 fs.close(fd)
     await append(world)
+
+
+def synced_elsewhere(of: str, directory: bool):
+    """An append whose bytes are in the file, and not durable, when the sync of something that they do not
+    need refuses it: of the directory `of`, or of the record of the assignment `of`."""
+
+    async def attempt(world: World) -> None:
+        records, fs = world.records, world.fs
+        path = records._buffer_path(RUN, 1)
+        other = os.path.join(STATE, of) if directory else records._assignment_path(of)
+        seq = world.of.setdefault("append", last_of(fs.data(path)) + 1)
+        if last_of(fs.data(path)) < seq and path in records._held:
+            with records._owing(path):
+                opened = None if directory else fs.open_append(other)
+                fd = fs.open_append(path)
+                try:
+                    fs.write(fd, line(seq))
+                    if opened is None:
+                        fs.fsync_dir(other)
+                    else:
+                        fs.fsync(opened)
+                finally:
+                    fs.close(fd)
+                    if opened is not None:
+                        fs.close(opened)
+        await append(world)
+
+    return attempt
 
 
 async def writes_after_it_was_refused(world: World) -> None:
@@ -623,6 +653,16 @@ WRONG = {
     "makes_the_file_before_it_looks": (
         refused_too_late("look", "events"), "was changed, and a check of it failed: lstat", base, True
     ),
+    "appends_before_a_sync_of_another_directory": (
+        refused_too_late("sync_of_directory", "assignments"),
+        "was changed, and a check of it failed: fsync_dir", held, True,
+    ),
+    "writes_before_a_sync_of_another_directory": (
+        synced_elsewhere("assignments", True), "was changed, and a check of it failed: fsync_dir", held, True
+    ),
+    "writes_before_a_sync_of_a_record": (
+        synced_elsewhere("a-2", False), "was changed, and a check of it failed: fsync'", held, True
+    ),
     "writes_before_it_looks": (writes_before_it_looks, "was changed, and a check of it failed: lstat", held, True),
     "writes_after_it_was_refused": (writes_after_it_was_refused, "a check of it failed: lstat", held, True),
     "moves_before_it_reads": (moves_before_it_reads, "was changed, and a check of it failed: open_read", held, False),
@@ -662,3 +702,40 @@ async def test_the_judge_takes_a_torn_line_that_a_refused_append_dropped() -> No
     shorter = whole[: whole[:-1].rfind(b"\n") + 1]  # an event that was there is gone too
     assert left_wrong(before, {**dropped, path: shorter}, done, appends=True) == [path]
     assert left_wrong(before, {**dropped, path: whole.replace(b'"seq":2', b'"seq":7')}, done, appends=True) == [path]
+
+
+SYNCED = {  # what a failed sync is of -> the durability of the changed bytes in which it excuses the change
+    "the_file": (lambda records, path: path, {False}),  # once durable, a sync of it is one more
+    "its_directory": (lambda records, path: os.path.dirname(path), {False, True}),
+    "the_state_directory": (lambda records, path: STATE, {False}),
+    "the_directory_above_it": (lambda records, path: ROOT, {False}),
+    "another_directory": (lambda records, path: os.path.join(STATE, "assignments"), set()),
+    "a_record": (lambda records, path: records._assignment_path("a-2"), set()),
+    "the_buffer_of_another_run": (lambda records, path: records._buffer_path("run-9", 1), set()),
+}
+
+
+@pytest.mark.parametrize("durable", [False, True], ids=["not_durable", "durable"])
+@pytest.mark.parametrize("name", SYNCED)
+async def test_the_judge_excuses_a_changed_buffer_only_by_a_sync_that_it_needs(name: str, durable: bool) -> None:
+    of, excuses = SYNCED[name]
+    world = await held()
+    records, fs = world.records, world.fs
+    path = records._buffer_path(RUN, 1)
+    await another_run(world)
+    synced = of(records, path)
+    directory = fs._files[synced] is None
+    opened = None if directory else fs.open_append(synced)
+    fs.attempt(appends=True)
+    fd = fs.open_append(path)
+    fs.write(fd, line(HELD + 1))
+    if durable:  # the name is durable since the first event, and so are now the bytes
+        fs.fsync(fd)
+    assert (fs.durable(path) == fs.data(path)) is durable
+    step = "fsync_dir" if directory else "fsync"
+    fs.failing = lambda done, where: (done, where) == (step, synced)
+    with pytest.raises(OSError):
+        fs.fsync_dir(synced) if directory else fs.fsync(opened)
+    fs.over()
+    said = f"{os.path.relpath(path, ROOT)} was changed, and a check of it failed: {step}"
+    assert fs.wrong == ([] if durable in excuses else [said])

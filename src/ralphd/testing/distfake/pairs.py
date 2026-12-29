@@ -24,7 +24,10 @@ One judge decides every pair, whatever the uses are:
   look, a listing, an opening, a reading, and a sync that was done already since the change; what only
   prepares the change, as the making of its directory or of a temporary file, counts as one. One of a
   directory is a check of each buffer in it, and to an attempt that appends any check is one of the buffer.
-  Only a use that `reads_back` the record it made durable may fail in that;
+  Only a use that `reads_back` the record it made durable may fail in that. A failed sync excuses a change
+  only as one that the change needs: of that file, of its directory, or, while the change is not durable,
+  of a directory above, which leads to it. A sync of any other path excuses nothing, whether what was
+  changed is durable or not;
 * an attempt writes nothing more to a file once an operation on it, or a look at its directory, failed in
   that same attempt, also where it recovered the file since;
 * nothing is appended to a buffer, nothing of it is written anew, and no use says a thing (`World.say`:
@@ -189,8 +192,12 @@ class PairFilesystem(Filesystem):
         self.refused.clear()
 
     def _makes_durable(self, step: str, path: str, name: str) -> bool:
-        """Whether the sync just noted is of the last change of the file `name`, and not one more. A worker
-        that did not see the directory synced syncs it once after a change, also where it was durable."""
+        """Whether the sync just noted is one that the last change of the file `name` needs, and not one
+        more: of the file, of its directory, or of a directory above, which holds an entry that leads to it.
+        A worker that did not see the directory synced syncs it once after a change, also where it was
+        durable."""
+        if path != name and not name.startswith(path + os.sep):
+            return False
         if path not in (name, os.path.dirname(name)):
             return self.durable(name) != self.data(name)
         since = self.noted[:-1]
