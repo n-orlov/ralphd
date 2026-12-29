@@ -25,9 +25,9 @@ One judge decides every pair, whatever the uses are:
   prepares the change, as the making of its directory or of a temporary file, counts as one. One of a
   directory is a check of each buffer in it, and to an attempt that appends any check is one of the buffer.
   Only a use that `reads_back` the record it made durable may fail in that. A failed sync excuses a change
-  only as one that the change needs: of that file, of its directory, or, while the change is not durable,
-  of a directory above, which leads to it. A sync of any other path excuses nothing, whether what was
-  changed is durable or not;
+  only as one that the change needs: of that file, of its directory, or of a directory above while its
+  own entry that leads to the file is not durable. A sync of any other path excuses nothing, also of a
+  directory above whose entry is durable, whether what was changed is durable or not;
 * an attempt writes nothing more to a file once an operation on it, or a look at its directory, failed in
   that same attempt, also where it recovered the file since;
 * nothing is appended to a buffer, nothing of it is written anew, and no use says a thing (`World.say`:
@@ -127,7 +127,7 @@ class PairFilesystem(Filesystem):
         fault, at = self.fault, len(self.noted)
         self.noted.append((step, path))
         if fault is not None and fault.at == at:
-            assert (step, path) == (fault.step, os.path.join(self.root, fault.path)), (
+            assert (step, path) == (fault.step, os.path.normpath(os.path.join(self.root, fault.path))), (
                 f"{fault} is now {step} {path}: the attempts are not alike"
             )
             self.fired = True
@@ -193,13 +193,13 @@ class PairFilesystem(Filesystem):
 
     def _makes_durable(self, step: str, path: str, name: str) -> bool:
         """Whether the sync just noted is one that the last change of the file `name` needs, and not one
-        more: of the file, of its directory, or of a directory above, which holds an entry that leads to it.
-        A worker that did not see the directory synced syncs it once after a change, also where it was
-        durable."""
+        more: of the file, of its directory, or of a directory above whose entry that leads to the file is
+        not durable. A worker that did not see the file's directory synced syncs it once after a change, also
+        where it was durable."""
         if path != name and not name.startswith(path + os.sep):
             return False
         if path not in (name, os.path.dirname(name)):
-            return self.durable(name) != self.data(name)
+            return os.path.relpath(name, path).split(os.sep)[0] not in self._kept[path]
         since = self.noted[:-1]
         while since and not (since[-1][0] in WRITES and since[-1][1] == name):
             since.pop()
