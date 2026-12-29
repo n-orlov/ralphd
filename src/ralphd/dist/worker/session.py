@@ -31,7 +31,10 @@ carries that entry, and a refusal it recorded is not logged again.
 
 `publish` also sends a `finished` frame, once per link, for each record that holds a completion tuple:
 the tuple as recorded, and beside it the launcher's state, outcome, evidence and mark as read for that
-frame. A record written while there was no link has its frame sent after the next `welcome`. A
+frame. A record written while there was no link has its frame sent after the next `welcome`. While an event
+buffer, assignment record or evidence entry that was found unreadable has not been read well again, no
+`finished` frame is sent, of any run; one already numbered is sent again as every unacknowledged frame
+is. A
 launcher that cannot be read is asked again each retransmit interval, and a record whose write has
 not succeeded is not reported.
 
@@ -121,7 +124,7 @@ class Session:
     ) -> None:
         """One link's, `send` writing to it; `node` and `identity` are this installation's. Without
         `read_event` no event is sent, and without `read_launcher` no `finished` frame. `handled` is
-        told after each frame but a heartbeat. Without `heartbeat_interval` no heartbeat is sent.
+        told after each frame but a heartbeat, and once what held a report back reads well again. Without `heartbeat_interval` no heartbeat is sent.
         `attempt` is the number of the dial whose `hello` went over this link, which every frame of it
         names; without it the first `welcome` is taken for the link's. Without `commands` a `command` or
         `lookup` is acknowledged and not handled."""
@@ -152,7 +155,8 @@ class Session:
         self._refused: list[Mapping[str, Any]] = []  # logged refusals of positions, not yet sent
         self._running: dict[str, Mapping[str, Any]] = {}  # records whose `live` frame is not yet sent
         self._finished: set[str] = set()  # assignments whose `finished` frame was sent on this link
-        self._unread = False  # a `finished` frame waits for the launcher to be read
+        self._unread = False  # a `finished` frame waits, to be asked about at the next interval
+        self._withheld = False  # something found unreadable held a report back
         self._publishing = asyncio.Lock()
         self._timer: Timer | None = None
         self._again: set[asyncio.Task[None]] = set()
@@ -246,17 +250,25 @@ class Session:
                         await self._report_finished(record)
             except (ScanFailed, UnreadableRecord, OSError) as exc:
                 print(f"worker: events are not sent: {exc}", file=sys.stderr, flush=True)
+                self._unread = True  # what reads well again is then sent
+                if self.store.found_unreadable(again=False):
+                    self._withheld = True
             self._arm()
 
     async def _report_finished(self, record: Mapping[str, Any]) -> None:
         run, assignment = record["run"], record["assignment"]
-        if self.read_launcher is None or assignment in self._finished or self.store.completion_owed(assignment):
+        if self.read_launcher is None or assignment in self._finished:
+            return
+        if self._held_back() or self.store.completion_owed(assignment):
             return
         try:
             reply = launcher_wire.decode_query_reply(await self.read_launcher(run, assignment))
         except (OSError, EOFError, codec.CodecError, LauncherMismatch) as exc:
             print(f"worker: {assignment} is not reported finished: {exc}", file=sys.stderr, flush=True)
             self._unread = True
+            return
+        # asked again: the query was awaited. No await between this and the frame's number
+        if self._held_back() or self.store.completion_owed(assignment):
             return
         self._finished.add(assignment)
         await self._send_numbered(
@@ -265,6 +277,18 @@ class Session:
             tuple=record["completion"],
             launcher={name: reply[name] for name in frames.LAUNCHER_FIELDS},
         )
+
+    def _held_back(self) -> bool:
+        """Whether no outcome may be sent now: something found unreadable has not been read well
+        since. It is asked again each interval. Once all reads well, `handled` is told, for the
+        ingestor to write again a completion that the unreadable record owes."""
+        if self.store.found_unreadable():
+            self._unread = self._withheld = True
+            return True
+        if self._withheld:
+            self._withheld = False
+            self.handled()
+        return False
 
     async def _publish(self, record: Mapping[str, Any]) -> None:
         run, epoch, assignment = record["run"], record["epoch"], record["assignment"]

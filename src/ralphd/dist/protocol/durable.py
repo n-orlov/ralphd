@@ -145,10 +145,16 @@ class Filesystem:
         """The bytes of the regular file at `path`; `OSError` or `UnreadableRecord` otherwise."""
         fd, _ = self.open_read(path)
         try:
-            with os.fdopen(fd, "rb", closefd=True) as handle:
-                return handle.read()
+            return self.read_open(fd)
         except OSError as exc:  # the file was opened: whatever this says, it is no absence
             raise UnreadableRecord(path, "io_error", str(exc)) from None
+        finally:
+            os.close(fd)
+
+    def read_open(self, fd: int) -> bytes:
+        """The bytes of the file that `read` opened as `fd`."""
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            return handle.read()
 
     def open_read(self, path: str) -> tuple[int, os.stat_result]:
         """The regular file at `path`, open for reading, and its status; `OSError` or

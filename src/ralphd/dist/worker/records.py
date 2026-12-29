@@ -48,6 +48,9 @@ failed write or sync of an entry, or one found not there, its path is read again
 same way (where nothing is at it, by the directory's sync) before the next id is taken, any entry is written or anything of the log is sent; while it
 cannot be read, none of these is done (`_evidence_unsynced`). One that was durable and became unreadable
 stops only what is sent. A `hello` reads every entry.
+
+A buffer, assignment record or evidence entry that a read found unreadable is remembered until a read
+of it finds it whole or finds nothing there; meanwhile no outcome is sent (`found_unreadable`).
 """
 
 from __future__ import annotations
@@ -295,6 +298,8 @@ class WorkerRecords:
         # those of them that this process made, with nothing in them, and no write since was durable
         self._new: set[str] = set()
         self._loaded = False  # whether every record's facts were read
+        # the buffer, record and evidence entry paths found unreadable and not read well since
+        self._found_unreadable: set[str] = set()
         with contextlib.suppress(ScanFailed):  # listed again at the first use
             self._load(start=True)
         with contextlib.suppress(ScanFailed):  # as above
@@ -431,6 +436,8 @@ class WorkerRecords:
                     self.fs.read(path)
                 except (OSError, UnreadableRecord):
                     unread = True
+                    if _BUFFER.match(os.path.basename(path)):
+                        self._found_unreadable.add(path)
                 else:
                     files.append(path)
         return files, unread
@@ -657,6 +664,7 @@ class WorkerRecords:
                 record = self._judged(path, record)
         except UnreadableRecord:
             self._void[path] = None  # no fact of it is rested on until it is read and made durable
+            self._found_unreadable.add(path)
             raise
         if record is None:
             if path in self._assigned:
@@ -702,11 +710,14 @@ class WorkerRecords:
         """The record at `path` as it reads. One that cannot be read has no facts any more."""
         try:
             record = read_record(path, None, self.fs)
-            return None if record is None else self._judged(path, record)
+            record = None if record is None else self._judged(path, record)
         except UnreadableRecord:
             self._lose(path)
             self._void.setdefault(path, None)
+            self._found_unreadable.add(path)
             raise
+        self._found_unreadable.discard(path)
+        return record
 
     def _lose(self, path: str) -> None:
         """Drop the facts of a record that is not there or cannot be read. Its check is owed until a
@@ -1154,7 +1165,10 @@ class WorkerRecords:
             self._forget_evidence(identity)
             self._evidence_void.add(path)
             self._highest = max(self._highest, identity)
+            self._found_unreadable.add(path)
             raise
+        if record is None or record["acked"] or not acknowledging:  # else its body was not judged
+            self._found_unreadable.discard(path)
         return record
 
     def _owe_evidence(self, paths: Iterable[str]) -> None:
@@ -1398,6 +1412,16 @@ class WorkerRecords:
         return found
 
     def _read_buffer(self, path: str) -> tuple[list[dict[str, Any]], bytes, bytes]:
+        """`_judged_buffer`, noting whether the buffer could be read."""
+        try:
+            found = self._judged_buffer(path)
+        except UnreadableRecord:
+            self._found_unreadable.add(path)
+            raise
+        self._found_unreadable.discard(path)
+        return found
+
+    def _judged_buffer(self, path: str) -> tuple[list[dict[str, Any]], bytes, bytes]:
         """A buffer's records, its bytes up to the last of them and all its bytes.
 
         The file is read each time, but a line that was judged at the last read is not decoded again: a
@@ -1533,6 +1557,24 @@ class WorkerRecords:
     async def record_source(self, run: str, epoch: int, device: str, inode: str) -> None:
         """Keep which file the event source was at its first read. It never changes."""
         await self.serializer.write(lambda: self._record_source(run, epoch, device, inode))
+
+    # ---- what was found unreadable --------------------------------------------------------------
+
+    def found_unreadable(self, *, again: bool = True) -> bool:
+        """Whether a buffer, an assignment record or an evidence entry that was found unreadable has
+        not been read well since; while so, no outcome is sent. Each such is read again here, unless
+        `again` is false, and no other file: with none found, nothing is read. A read that finds nothing at the path is one that
+        reads well: a buffer or an entry may be found unreadable by a read that fails where nothing is."""
+        for path in sorted(self._found_unreadable) if again else ():
+            directory = os.path.basename(os.path.dirname(path))
+            with contextlib.suppress(OSError, UnreadableRecord, ScanFailed):
+                if directory == ASSIGNMENTS_DIR:
+                    self._read_assignment(path)
+                elif directory == EVIDENCE_DIR:
+                    self._read_evidence(_identity(path))
+                else:
+                    self._read_buffer(path)
+        return bool(self._found_unreadable)
 
     # ---- the scan -------------------------------------------------------------------------------
 

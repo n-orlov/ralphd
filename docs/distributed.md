@@ -1530,6 +1530,18 @@ is an `unreadable` entry, which the controller holds `command_unproven`. An unre
 record, evidence entry, watermark or event source, a command that cannot be named, a buffer line before the last that
 cannot be read, and a directory that cannot be listed or holds anything else, fail the scan.
 
+An event buffer, assignment record or evidence entry that becomes unreadable while the worker runs is
+found by the next read of it. A buffer is read when its events are published, when a committed position
+is checked or trims it, and when its source is ingested. An assignment record is read by every use that
+rests on it, and by each publish and each look of the ingestor. An unacknowledged evidence entry is read
+when the log's entries are sent; an acknowledged one by a refusal of the same observation. A `hello`
+reads them all, so each is found by the next one at the latest. From the moment one is found until it has
+been read well again no outcome is reported: no `finished` frame is sent, of that run or any other, and a
+`hello` fails its scan. A `finished` frame that was already numbered is sent again like every frame not
+yet link-acked. What was found is read again before each report, at the latest after a retransmission
+interval, and a read that finds nothing at its path ends the hold too. A torn last line of a buffer and
+an unreadable command entry that can be named hold nothing back.
+
 ### The launcher
 
 `ralphd.dist.launcher` is the one process on a node that starts engines; an engine is never the

@@ -362,6 +362,7 @@ READS = {
     "assignment": ("a-1",),
     "durable_assignment": ("a-1",),
     "assignment_in_turns": ("a-1", 8),
+    "found_unreadable": (),
     "assignment_stamp": ("a-1",),
     "assignments": (),
     "later": ("run-1", 0),
