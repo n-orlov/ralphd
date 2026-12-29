@@ -5,8 +5,12 @@ worker runs under a limit on its address space. The run is made once for the mod
 200 MB of logs between them and an artifact of 100 MB, beside a second, small run. Every item reads the
 two processes' memory when its reads are done, so it holds whatever items ran before it.
 
+What was written for the run is flushed to the disk before the first item. The controller syncs each
+commit, and on a slow disk a commit made while those 300 MB are written back waits for them, longer than
+the heartbeat deadline: the link is lost in the middle of an item's read.
+
 Run as a program, this module is the engine (``engine <launch argument>``): the package's own, whose files
-are not synced, so that 2,000 iterations are written in seconds. No item kills a machine.
+are not synced one by one, so that 2,000 iterations are written in seconds. No item kills a machine.
 """
 
 from __future__ import annotations
@@ -17,6 +21,7 @@ import hashlib
 import http.client
 import json
 import math
+import os
 import sqlite3
 import sys
 import tempfile
@@ -176,6 +181,12 @@ def pilot() -> Iterator[Pilot]:
             assert len(artifact) == ARTIFACT_BYTES
             artifact_hash = hashlib.sha256(artifact).hexdigest()
             del artifact
+            os.sync()  # here and not under an item's read (see above)
+            # a flush that took long has cost the link: an answer through the worker says it is there again
+            wait_for_event(
+                lambda: get(processes, f"/runs/{OTHER}/status")[0] == 200 or None,
+                what="the worker to answer after the flush",
+            )
             status, _, _ = get(processes, f"/runs/{OTHER}/status")
             assert status == 200
             yield Pilot(
