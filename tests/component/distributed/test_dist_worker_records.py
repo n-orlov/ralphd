@@ -360,6 +360,7 @@ READS = {
     "binding": (),
     "attempt": (),
     "assignment": ("a-1",),
+    "durable_assignment": ("a-1",),
     "assignment_in_turns": ("a-1", 8),
     "assignment_stamp": ("a-1",),
     "assignments": (),

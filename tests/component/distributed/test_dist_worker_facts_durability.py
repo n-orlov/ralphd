@@ -205,7 +205,10 @@ def read_in_turns(records: WorkerRecords) -> dict:
         return done.value
 
 
-@pytest.mark.parametrize("use", ["pending", "later", "at_epoch", "assignment", "assignments", "in_turns"])
+USES = ["pending", "later", "at_epoch", "assignment", "durable_assignment", "assignments", "in_turns"]
+
+
+@pytest.mark.parametrize("use", USES)
 async def test_nothing_rests_on_a_record_that_cannot_be_confirmed(state, use) -> None:
     disk = Disk()
     records = await bound(state, disk)
@@ -217,6 +220,7 @@ async def test_nothing_rests_on_a_record_that_cannot_be_confirmed(state, use) ->
         "later": lambda: records.later("run-1", 1),
         "at_epoch": lambda: records.at_epoch("run-1", 2),
         "assignment": lambda: records.assignment("a-1"),
+        "durable_assignment": lambda: records.durable_assignment("a-1"),
         "assignments": records.assignments,
         "in_turns": lambda: read_in_turns(records),
     }
@@ -253,6 +257,50 @@ async def test_a_new_record_whose_write_failed_is_read_again_before_it_counts_as
     disk.ops.clear()
     assert records.pending().count("a-1") == (1 if step == "fsync_dir" else 0)
     assert ("fsync_dir", str(state / "assignments")) in [(op.op, op.path) for op in disk.ops]
+
+
+async def test_no_command_is_answered_from_a_finished_record_that_is_not_durable(state, tmp_path) -> None:
+    disk = Disk()
+    records = await bound(state, disk)
+    await records.accept(assigned())
+    disk.failing = "fsync_dir"
+    with pytest.raises(OSError):
+        await records.finish("a-1", manifests.completion(1))
+    launcher = ScriptedLauncher()
+
+    async def answered(command, binding, found) -> None:
+        raise AssertionError("no execution runs here")
+
+    commands = Commands(
+        store=records, run_root=tmp_path / "runs", query=launcher.query, request=launcher.request,
+        clock=FakeClock(), answered=answered,
+    )
+    with pytest.raises(OSError):
+        await commands.receive("command", "c-1", BINDING, 6)
+    assert records.command("c-1") is None
+    disk.failing = None
+    disk.ops.clear()
+    assert (await commands.receive("command", "c-1", BINDING, 6))["answer"] == "engine_gone"
+    confirmed(records, disk.ops)
+
+
+async def test_no_predecessor_counts_as_over_from_a_tuple_that_is_not_durable(state) -> None:
+    disk = Disk()
+    records = await bound(state, disk)
+    await records.accept(assigned())
+    disk.failing = "fsync_dir"
+    with pytest.raises(OSError):
+        await records.finish("a-1", manifests.completion(1))
+    launcher = ScriptedLauncher()
+    launcher.answers("run-1", "a-1", reply("exited", outcome="succeeded", evidence="child"))
+    session = session_of(records, launcher)
+    with pytest.raises(OSError):
+        await session._predecessor(resumed_frame())
+    assert session._out_of_range("run-1", 1, 0) is None  # which its run and epoch alone decide
+    disk.failing = None
+    disk.ops.clear()
+    assert await session._predecessor(resumed_frame()) == (True, None)
+    confirmed(records, disk.ops)
 
 
 # ---- a directory whose creation was not confirmed -------------------------------------------------

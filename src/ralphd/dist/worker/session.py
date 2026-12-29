@@ -523,7 +523,7 @@ class Session:
         """Whether a resumed assignment is still to be launched and, when it is, what does not show
         its predecessor over: its `record`, its `launcher` state or the run's `lock` (P.4)."""
         run, epoch, assignment = frame["run"], frame["epoch"], frame["assignment"]
-        held = self.store.assignment(assignment)
+        held = self.store.durable_assignment(assignment)
         if held is not None and held["state"] != "pending":
             return False, None
         if superseded(frame.fields, self.store.later(run, epoch)):
@@ -532,6 +532,8 @@ class Session:
         if mine["state"] != "none":
             return False, None
         before = self.store.at_epoch(run, epoch - 1)
+        if before is not None:  # its state decides
+            before = self.store.durable_assignment(before["assignment"])
         unproven = await self._unproven(run, before, mine["lock"])
         # a start asked for before this frame may have been taken since: then the holder is its engine
         if unproven is not None and (await self._reading(run, assignment))["state"] != "none":

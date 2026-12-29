@@ -91,7 +91,7 @@ class Launches:
             if assignment not in self._authority and seam.enabled("no_start_without_frame"):
                 continue
             try:
-                record = self.store.assignment(assignment)
+                record = self.store.durable_assignment(assignment)
                 if record is None or record["state"] != "pending":
                     continue
                 if superseded(record, self.store.later(record["run"], record["epoch"])):

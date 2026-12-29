@@ -201,7 +201,7 @@ class Commands:
         run, assignment = binding["run"], binding["assignment"]
         while True:
             try:
-                record = self.store.assignment(assignment)
+                record = self.store.durable_assignment(assignment)
                 if record is None or record["state"] not in OPEN_RECORDS:
                     return
                 reading = launcher_wire.decode_query_reply(await self.query(run, assignment))
@@ -259,7 +259,7 @@ class Commands:
     async def _unlogged(
         self, frame_type: str, command: str, binding: Mapping[str, Any], generation: int
     ) -> dict[str, Any] | None:
-        record = self.store.assignment(binding["assignment"])
+        record = self.store.durable_assignment(binding["assignment"])
         if record is not None and (record["run"], record["epoch"]) != (binding["run"], binding["epoch"]):
             record = None
         if record is not None and frame_type == "command":
@@ -346,7 +346,7 @@ class Commands:
         reply was, is sent again with its id [``abort_request_retried``]; ``None`` when it is not."""
         if command in self._lost and not seam.enabled("abort_request_retried"):
             return None
-        record = self.store.assignment(binding["assignment"])
+        record = self.store.durable_assignment(binding["assignment"])
         pending = record is not None and record["state"] == "pending"
         try:
             reply = launcher_wire.decode_end_reply(await self.request({

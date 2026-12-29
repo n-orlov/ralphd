@@ -26,9 +26,11 @@ buffer alone is appended to: a torn last record was never sent, so reads drop it
 The files are the truth. Of each assignment record, memory holds where it is and its assignment, run,
 epoch and whether it is ``pending``, read from disk when the process starts and changed only once a
 write is durable. A fact says where to look: what rests on a record reads that one record. After a
-failed write or sync of a record its facts are void: before the next use the file is read again, and
-the file and its directory are made durable. A directory whose creation was not confirmed is confirmed
-before the next write in it.
+failed write or sync of a record its facts are void: the file is read again, and it and its directory
+are made durable before anything is decided by what it says (`durable_assignment`, `pending`). A move
+that is owed (`live_owed`, `completion_owed`) is made durable by the write that makes it again, and
+until then only the record's run and epoch are rested on. A directory whose creation was not confirmed
+is confirmed before the next write in it.
 """
 
 from __future__ import annotations
@@ -403,6 +405,13 @@ class WorkerRecords:
     # ---- assignment records ---------------------------------------------------------------------
 
     def assignment(self, assignment: str) -> dict[str, Any] | None:
+        """The record as it reads. One whose move is owed may not be durable yet: what decides
+        something by it asks `durable_assignment`."""
+        return self._assignment_at(self._assignment_path(assignment), self._not_owed)
+
+    def durable_assignment(self, assignment: str) -> dict[str, Any] | None:
+        """The record that a decision rests on: read from disk, and made durable first where a write
+        or sync of it failed."""
         return self._assignment_at(self._assignment_path(assignment))
 
     def assignment_in_turns(self, assignment: str, limit: int) -> Generator[bytes, None, dict[str, Any] | None]:
@@ -472,14 +481,14 @@ class WorkerRecords:
                 self._void.setdefault(path, None)
         self._loaded = True
 
-    def _resolve(self, run: str | None = None) -> None:
+    def _resolve(self, run: str | None, confirm: Callable[[Mapping[str, Any]], bool]) -> None:
         """Before the facts of `run` are used, those of every run when ``None``: read again each record
         whose facts are void and may be among them."""
         if not self._loaded:
             self._load()
         for path, of in list(self._void.items()):
             if run is None or of is None or of == run:
-                self._assignment_at(path)
+                self._assignment_at(path, confirm)
 
     def _judged(self, path: str, record: dict[str, Any]) -> dict[str, Any]:
         """The record read at `path`, when it is the assignment record that belongs there."""
@@ -495,38 +504,41 @@ class WorkerRecords:
 
     def later(self, run: str, epoch: int) -> list[dict[str, Any]]:
         """The record of the latest epoch of `run` above `epoch`, read from disk, alone in the list;
-        empty when there is none (`superseded`)."""
-        self._resolve(run)
+        empty when there is none (`superseded`). Its run and epoch can be rested on, its state as
+        `assignment` gives it."""
+        self._resolve(run, self._not_owed)
         found = [(self._assigned[path].epoch, path) for path in self._of_run.get(run, ())]
         for _, path in sorted((one for one in found if one[0] > epoch), reverse=True):
-            record = self._assignment_at(path)
+            record = self._assignment_at(path, self._not_owed)
             if record is not None and record["run"] == run and record["epoch"] > epoch:
                 return [record]
         return []
 
     def at_epoch(self, run: str, epoch: int) -> dict[str, Any] | None:
-        """The record of `run` at `epoch`, read from disk."""
-        self._resolve(run)
+        """The record of `run` at `epoch`, read from disk: as `later`'s, its run and epoch can be
+        rested on, its state as `assignment` gives it."""
+        self._resolve(run, self._not_owed)
         for path in sorted(path for path in self._of_run.get(run, ()) if self._assigned[path].epoch == epoch):
-            record = self._assignment_at(path)
+            record = self._assignment_at(path, self._not_owed)
             if record is not None and (record["run"], record["epoch"]) == (run, epoch):
                 return record
         return None
 
     def pending(self) -> list[str]:
         """The assignments whose record was last found ``pending``, in the order of `assignments`."""
-        self._resolve()
+        self._resolve(None, lambda record: True)  # the state decides here
         return [self._assigned[path].assignment for path in sorted(self._pending)]
 
     def assignments(self) -> list[dict[str, Any]]:
-        # a record whose move is owed is made durable by the write that makes the move again
-        return self._every_record(lambda record: not self._move_owed(record))
+        return self._every_record(self._not_owed)
 
-    def _move_owed(self, record: Mapping[str, Any]) -> bool:
+    def _not_owed(self, record: Mapping[str, Any]) -> bool:
+        """Whether a read confirms a void `record` itself. One whose move to ``live`` or whose tuple is
+        owed was durably there before that move: it is left to the write that makes the move again."""
         assignment = record["assignment"]
         if record["state"] in manifest.COMPLETE_STATES:
-            return self.completion_owed(assignment)
-        return self.live_owed(assignment)
+            return not self.completion_owed(assignment)
+        return not self.live_owed(assignment)
 
     def _every_record(self, confirm: Callable[[Mapping[str, Any]], bool]) -> list[dict[str, Any]]:
         records = []
