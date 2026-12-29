@@ -700,3 +700,195 @@ async def test_the_first_write_into_a_directory_it_made_leaves_nothing_owed(stat
     disk.ops.clear()
     assert USES[name](records)
     assert not [op for op in disk.ops if op.op in ("fsync", "fsync_dir")]
+
+
+# ---- the reading that the syncs follow ----------------------------------------------------------------
+
+
+class Turning(Disk):
+    """At the second read of the record at `path` from now on, `turn` happens to it first."""
+
+    path: str | None = None
+    turn: str = "unreadable"
+    reads = 0
+
+    def arm(self, records: WorkerRecords, turn: str = "unreadable") -> None:
+        self.path, self.turn, self.reads = records._assignment_path("a-1"), turn, 0
+
+    def open_read(self, path: str) -> tuple[int, os.stat_result]:
+        if path == self.path:
+            self.reads += 1
+            if self.reads == 2:
+                if self.turn == "unreadable":
+                    raise OSError(errno.EIO, "no read")
+                if self.turn == "gone":
+                    Path(path).rename(f"{path}.tmp")
+                else:  # it reads as another record would
+                    found = Path(path).read_bytes()
+                    Path(path).write_bytes(found.replace(b'"state":"live"', b'"state":"pending"'))
+        return super().open_read(path)
+
+
+TURNS = {"unreadable": UnreadableRecord, "gone": OSError, "otherwise": OSError}
+
+
+async def owed_by(state: Path, disk: Disk, owed: str) -> WorkerRecords:
+    """A record that reads ``live``, owed by itself or with its directory."""
+    if owed == "record":
+        return await owed_live_record(state, disk)
+    records = await durable_live_record(state, disk)
+    away(state)
+    assert records.durable_assignment("a-other") is None
+    back(state)
+    return records
+
+
+@pytest.mark.parametrize("turn", TURNS)
+@pytest.mark.parametrize("owed", ["record", "directory"])
+async def test_no_command_begins_on_a_reading_that_did_not_hold_when_read_again(state, tmp_path, owed, turn) -> None:
+    disk = Turning()
+    records = await owed_by(state, disk, owed)
+    commands = commands_of(records, tmp_path / "runs")
+    path = Path(records._assignment_path("a-1"))
+    found = path.read_bytes()
+    disk.arm(records, turn)
+    disk.ops.clear()
+    with pytest.raises(TURNS[turn]):
+        await commands.receive("command", "c-1", BINDING, 6)
+    assert disk.reads == 2 and records.command("c-1") is None and not commands.answering("a-1")
+    assert ("fsync", str(path)) not in [(op.op, op.path) for op in disk.ops]
+    disk.path = None
+    if turn == "gone":
+        Path(f"{path}.tmp").rename(path)
+    path.write_bytes(found)
+    await admits_only_what_is_durable(records, disk, tmp_path / "runs")
+
+
+@pytest.mark.parametrize("lookup", LOOKUPS)
+async def test_no_lookup_rests_on_a_record_that_cannot_be_read_again(state, lookup) -> None:
+    disk = Turning()
+    records = await owed_live_record(state, disk)
+    disk.arm(records)
+    if lookup == "assignment":  # left to the move's own write: it reads once and discharges nothing
+        assert records.assignment("a-1")["state"] == "live" and disk.reads == 1
+        return
+    with pytest.raises(UnreadableRecord):
+        LOOKUPS[lookup](records)
+    disk.path = None
+    disk.ops.clear()
+    assert LOOKUPS[lookup](records) or lookup == "pending"  # which names no live record
+    path = records._assignment_path("a-1")
+    steps = [(op.op, op.path) for op in disk.ops]
+    read = steps.index(("read", path))
+    assert read < steps.index(("fsync", path))
+    assert read < steps.index(("fsync_dir", os.path.dirname(path)))
+
+
+MOVING = {
+    "mark_live": lambda records: records.mark_live("a-1"),
+    "finish": lambda records: records.finish("a-1", manifests.completion(1)),
+    "never_start": lambda records: records.never_start(
+        "a-1", manifests.completion(1, outcome="failed", evidence="refused")
+    ),
+    "accept": lambda records: records.accept(assigned()),
+}
+
+
+@pytest.mark.parametrize("move", MOVING)
+async def test_nothing_is_written_over_a_record_that_cannot_be_read_again(state, move) -> None:
+    """The directory is owed and the move to ``live`` failed before it was made, so a `mark_live`
+    is made again on the record as it reads."""
+    disk = Turning()
+    records = await bound(state, disk)
+    await records.accept(assigned())
+    disk.failing = "rename"
+    with pytest.raises(OSError):
+        await records.mark_live("a-1")
+    disk.failing = None
+    away(state)
+    assert records.durable_assignment("a-other") is None
+    back(state)
+    path = Path(records._assignment_path("a-1"))
+    found = path.read_bytes()
+    disk.arm(records)
+    with pytest.raises(UnreadableRecord):
+        await MOVING[move](records)
+    assert disk.reads == 2 and path.read_bytes() == found and records.live_owed("a-1")
+    disk.path = None
+    assert await MOVING[move](records)
+
+
+@pytest.mark.parametrize("turn", ["unreadable", "gone"])
+@pytest.mark.parametrize("owed", ["tuple_of_an_earlier_process", "failed_tuple", "failed_move_to_live"])
+async def test_a_hello_reports_nothing_of_a_record_that_does_not_hold_when_read_again(
+    state, tmp_path, owed, turn
+) -> None:
+    disk = Turning()
+    records = await bound(state, disk)
+    await records.accept(assigned())
+    if owed == "tuple_of_an_earlier_process":
+        await records.finish("a-1", manifests.completion(1))
+        records = WorkerRecords(state, fs=disk)
+    else:
+        disk.failing = "fsync_dir"
+        with pytest.raises(OSError):
+            await (MOVING["finish"] if owed == "failed_tuple" else MOVING["mark_live"])(records)
+        disk.failing = None
+    (tmp_path / "runs").mkdir()
+    path = records._assignment_path("a-1")
+    disk.arm(records, turn)
+    found = await hello(records, tmp_path / "runs")
+    assert disk.reads >= 2 and (found["scan"], found["entries"]) == ("failed", [])
+    disk.path = None
+    if turn == "gone":
+        os.rename(f"{path}.tmp", path)
+    found = await hello(records, tmp_path / "runs")
+    state_held = "live" if owed == "failed_move_to_live" else "finished"
+    assert [(one["assignment"], one["state"]) for one in found["entries"]] == [("a-1", state_held)]
+
+
+class Leaving(Disk):
+    """Moves the `assignments` directory aside right after the next read of the record at `path`."""
+
+    path: str | None = None
+
+    def open_read(self, path: str) -> tuple[int, os.stat_result]:
+        found = super().open_read(path)
+        if path == self.path:
+            self.path = None
+            away(Path(path).parent.parent)
+        return found
+
+
+async def test_no_move_is_written_from_a_record_whose_directory_went_after_it_was_read(state) -> None:
+    disk = Leaving()
+    records = await bound(state, disk)
+    await records.accept(assigned())
+    disk.failing = "rename"
+    with pytest.raises(OSError):
+        await records.mark_live("a-1")
+    disk.failing = None
+    path = records._assignment_path("a-1")
+    disk.path = path
+    with pytest.raises(OSError):
+        await records.mark_live("a-1")
+    assert not os.path.exists(path) and records.live_owed("a-1")
+    (state / "assignments").rmdir()
+    back(state)
+    assert (await records.mark_live("a-1"))["state"] == "live"
+
+
+@pytest.mark.parametrize("lookup", ["pending", "later", "at_epoch"])
+async def test_records_that_a_start_could_not_list_are_read_for_the_facts_and_then_synced(state, lookup) -> None:
+    """With the directory itself confirmed, the first use of the facts reads each such record and
+    syncs it."""
+    await (await bound(state)).accept(assigned())
+    disk = Unlisted()
+    disk.blind = True
+    records = WorkerRecords(state, fs=disk)
+    disk.blind = False
+    disk.ops.clear()
+    assert LOOKUPS[lookup](records)
+    path = records._assignment_path("a-1")
+    steps = [(op.op, op.path) for op in disk.ops]
+    assert steps.index(("read", path)) < steps.index(("fsync", path))

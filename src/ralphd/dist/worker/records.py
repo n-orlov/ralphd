@@ -34,14 +34,17 @@ move confirms the record before it is made or refused. A directory whose creatio
 or that was once found not there, is made durable with what it holds before the next use of that.
 
 What is owed is removed by the syncs that make it durable, run after the path was read again
-(`WorkerRecords._discharge`), or by a write that is durable itself. With the directory not there
-nothing can be synced, so it stays owed. A record that was held and is found not there, or cannot be
+(`WorkerRecords._discharge`), or by a write that is durable itself. That last read is the one that
+counts: where it cannot read the record, or finds it otherwise than the caller did, nothing rests on
+the earlier reading and nothing is written over it. With the directory not there nothing can be
+synced, so it stays owed. A record that was held and is found not there, or cannot be
 read, has no facts any more: whatever is found at its path later is made durable before it is used.
 """
 
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import os
 import re
@@ -274,17 +277,19 @@ class WorkerRecords:
         moved: Iterable[Mapping[str, Any]] = (),
         *,
         logged: bool = False,
-    ) -> None:
+    ) -> dict[str, Mapping[str, Any] | None]:
         """Make durable what is owed in the directory `name`, and only then remove what was owed: a
         durable write apart (`_write_assignment`, `_written`), nothing else removes it.
 
-        `read` holds what each assignment record path was just read to hold, ``None`` for nothing.
-        Each record's file is synced, then the state directory and the directory. A directory that is
-        itself owed has all it holds read and synced with it. `moved` are those of the records whose
-        move, to ``live`` or to its tuple, these syncs make durable. `logged` says that the entries of
-        the evidence log are owed. A path with nothing there stays owed: what is found at it later may
-        not be durable. With the directory not there nothing is synced, so nothing is removed."""
-        found = dict(read or {})
+        `read` holds what the caller read at each assignment record path, ``None`` for nothing. Each
+        is read again here: one that cannot be read, or reads otherwise, raises with nothing removed
+        (`_read_again`). Each record's file is synced, then the state directory and the directory. A
+        directory that is itself owed has all it holds read and synced with it. `moved` are those of the
+        records whose move, to ``live`` or to its tuple, these syncs make durable. `logged` says that the
+        entries of the evidence log are owed. A path with nothing there stays owed: what is found at it
+        later may not be durable. With the directory not there nothing is synced, so nothing is removed.
+        What each path was last read to hold is returned."""
+        found = {path: self._read_again(path, was) for path, was in (read or {}).items()}
         directory = self._path(name)
         files = [path for path, record in found.items() if record is not None]
         if not os.path.isdir(directory):
@@ -292,13 +297,13 @@ class WorkerRecords:
             if not files:
                 for path in found:
                     self._lose(path)
-                return
+                return found
         unconfirmed, entries, unread = name in self._unconfirmed, [], False
         if unconfirmed:
             entries = [entry for entry in self.fs.list_dir(directory) if not is_temporary(entry)]
             if name == ASSIGNMENTS_DIR:
-                came = self._read_facts(os.path.join(directory, entry) for entry in entries if _HASHED.match(entry))
-                found.update(came)
+                listed = (os.path.join(directory, entry) for entry in entries if _HASHED.match(entry))
+                found.update(self._read_facts(path for path in listed if path not in found))
                 files = [path for path, record in found.items() if record is not None]
             else:
                 files, unread = self._read_files(os.path.join(directory, entry) for entry in entries)
@@ -322,6 +327,18 @@ class WorkerRecords:
                 self._marking.discard(record["assignment"])
             elif record["state"] in manifest.COMPLETE_STATES:
                 self._completed.add(record["assignment"])
+        return found
+
+    def _read_again(self, path: str, was: Mapping[str, Any] | None) -> dict[str, Any] | None:
+        """The record at `path`, which must read as `was`, in as much as `was` holds. No earlier
+        reading of one that cannot be read (`UnreadableRecord`), or reads otherwise (`OSError`), may be
+        acted on: it has no facts any more."""
+        record = self._read_assignment(path)
+        if (record is None) != (was is None) or any(record[name] != value for name, value in (was or {}).items()):
+            self._lose(path)
+            self._void[path] = None
+            raise OSError(errno.ESTALE, "the record reads otherwise than it just did", path)
+        return record
 
     def _read_facts(self, paths: Iterable[str]) -> dict[str, dict[str, Any] | None]:
         """What `_note` keeps of each assignment record. One that cannot be read becomes void."""
@@ -390,9 +407,10 @@ class WorkerRecords:
     def _source_path(self, run: str, epoch: int) -> str:
         return self._path(SOURCES_DIR, f"{_digest(run)}.{epoch}.json")
 
-    def _directory(self, name: str) -> None:
+    def _directory(self, name: str, read: Mapping[str, Mapping[str, Any] | None] | None = None) -> None:
         """Before a write into the directory `name`: it is durably there. One that this makes, and that
-        holds nothing, stays owed until that write is durable, which `_written` is then told."""
+        holds nothing, stays owed until that write is durable, which `_written` is then told. `read` is
+        `_discharge`'s: what the write rests on."""
         directory = self._path(name)
         if not os.path.isdir(directory):
             self._gone(name)
@@ -400,9 +418,11 @@ class WorkerRecords:
             if not self.fs.list_dir(directory):
                 self.fs.fsync_dir(self.state_dir)
                 self._new.add(name)
+                for path, was in (read or {}).items():
+                    self._read_again(path, was)  # what was read there went with the directory
                 return
         if name in self._unconfirmed:
-            self._discharge(name)
+            self._discharge(name, read)
 
     def _written(self, name: str) -> None:
         """A write into the directory `name` was just made durable: its file, then the directory. One
@@ -593,7 +613,7 @@ class WorkerRecords:
         if record is not None and self._void.get(path) is not None and not confirm(record):
             return record
         if path in self._void or ASSIGNMENTS_DIR in self._unconfirmed:
-            self._discharge(ASSIGNMENTS_DIR, {path: record})
+            return self._discharge(ASSIGNMENTS_DIR, {path: record})[path]
         else:
             self._note(path, record)
             if record is None:
@@ -740,7 +760,7 @@ class WorkerRecords:
         held = self._assignment_at(path)  # confirmed, where its facts were void
         if held is None:
             held = {**assigned, "state": "pending", "completion": None, "reason": None, "history": True}
-            self._write_assignment(path, held)
+            self._write_assignment(path, held, None)
             return held
         if not equality.same_assignment(_compared(held), _compared(assigned)):
             raise RecordConflict(f"assignment {assigned['assignment']} is recorded otherwise")
@@ -755,8 +775,12 @@ class WorkerRecords:
         """
         return await self.serializer.write(lambda: self._accept(frame))
 
-    def _write_assignment(self, path: str, record: Mapping[str, Any]) -> None:
-        self._directory(ASSIGNMENTS_DIR)  # which confirms what it holds, where it is itself owed
+    def _write_assignment(
+        self, path: str, record: Mapping[str, Any], held: Mapping[str, Any] | None
+    ) -> None:
+        """Write `record` over `held`, what was read at `path`."""
+        # which confirms what the directory holds, where it is itself owed
+        self._directory(ASSIGNMENTS_DIR, {path: held})
         self._void[path] = record["run"]  # until the write is durable
         self._put(path, record)
         # the write is durable: what was owed of the record, and of the move it shows, is done
@@ -802,7 +826,7 @@ class WorkerRecords:
         if state not in MOVES[held["state"]]:
             raise RecordConflict(f"assignment {assignment} cannot move from {held['state']} to {state}")
         record = {**held, **changes, "state": state}
-        self._write_assignment(path, record)
+        self._write_assignment(path, record, held)
         return record
 
     def _mark_live(self, assignment: str) -> dict[str, Any]:

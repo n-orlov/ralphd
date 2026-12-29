@@ -1496,7 +1496,9 @@ only the run and epoch of a record that was durably there before the move are re
 whose creation was not confirmed is made durable before the next write in it. What is owed after a
 failed write or sync goes only with the syncs that make it durable, run after the file was read again, or
 with a later write that is durable itself: while the directory is not there nothing can be synced, so it
-stays owed, and a `hello` is allowed all the same. The worker deletes no record. One that is found not
+stays owed, and a `hello` is allowed all the same. That last reading is the one that counts: where it
+fails, or the record reads otherwise than it did a moment before, the use fails and no command begins, no
+outcome is reported and nothing is written over the record. The worker deletes no record. One that is found not
 there, or that cannot be read, has no facts any more: it is looked for at each use of its run, and what is
 found in its place is read and made durable, file and directory, before anything rests on it. A directory
 that is found not there, at the start or later, has every file in it read and synced, and then itself,
