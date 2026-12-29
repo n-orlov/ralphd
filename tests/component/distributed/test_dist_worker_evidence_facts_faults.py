@@ -501,3 +501,189 @@ async def test_after_a_scan_could_not_list_the_log_it_is_not_used_until_it_is_li
     other.unlink()
     assert {one["id"] for one in await sent(records, tmp_path)} == {1}
     assert await records.log_evidence(KIND, body(2)) == 2
+
+
+# ---- only the path's status says that nothing is there --------------------------------------------
+
+
+def gone(path: str) -> FileNotFoundError:
+    return FileNotFoundError(errno.ENOENT, "No such file or directory", path)
+
+
+def failing_after_the_open(
+    patch: pytest.MonkeyPatch, disk: Disk, path: str, where: str, first=lambda: None
+) -> None:
+    """Every read of `path` opens the file and then fails with `ENOENT`, at `where`: for the content,
+    `first` runs before it fails."""
+
+    def is_it(fd: int) -> bool:
+        return os.path.realpath(f"/proc/self/fd/{fd}") == os.path.realpath(path)
+
+    if where == "seam":
+        read = disk.read
+
+        def refused(at: str) -> bytes:
+            if at != path:
+                return read(at)
+            os.close(disk.open_read(at)[0])
+            raise gone(at)
+
+        patch.setattr(disk, "read", refused)
+    elif where == "content":
+        fdopen = os.fdopen
+
+        class Unread:
+            def __init__(self, fd: int, *args, **kwargs) -> None:
+                self.held = fdopen(fd, *args, **kwargs)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc) -> None:
+                self.held.close()
+
+            def read(self) -> bytes:
+                first()
+                raise gone(path)
+
+        patch.setattr(os, "fdopen", lambda fd, *a, **kw: (Unread if is_it(fd) else fdopen)(fd, *a, **kw))
+    else:
+        fstat = os.fstat
+
+        def status(fd: int):
+            if is_it(fd):
+                raise gone(path)
+            return fstat(fd)
+
+        patch.setattr(os, "fstat", status)
+
+
+async def owed_entry(state: Path, records: WorkerRecords, disk: Disk, owed: str) -> int:
+    """An entry whose file is there and whose sync failed: of the evidence directory, or of the state
+    directory, which holds the new evidence directory. Its id is returned."""
+    identity = 1
+    if owed == "directory":
+        await records.log_evidence(KIND, body(1))
+        await records.settle_evidence()
+        identity, disk.failing = 2, of_evidence("fsync_dir")
+    else:
+        disk.failing = lambda step, path: step == "fsync_dir" and path == str(state)
+    with pytest.raises(OSError):
+        await records.log_evidence(KIND, body(identity))
+    disk.failing = lambda step, path: False
+    assert Path(records._evidence_path(identity)).is_file() == (owed == "directory")
+    if owed == "parent":  # the log writes no entry into such a directory itself: as it writes one
+        text = codec.canonical_dumps(body(identity)).decode()
+        write_record(records._evidence_path(identity), {"id": 1, "kind": KIND, "body": text, "acked": False}, disk)
+    return identity
+
+
+@pytest.mark.parametrize("first", ["allocation", "delivery"])
+@pytest.mark.parametrize("owed", ["directory", "parent"])
+@pytest.mark.parametrize("where", ["seam", "content", "status"])
+async def test_an_owed_entry_whose_read_fails_as_absent_after_the_open_stops_ids_and_sending(
+    state, tmp_path, where: str, owed: str, first: str
+) -> None:
+    records, disk = await bound(state)
+    identity = await owed_entry(state, records, disk, owed)
+    path = records._evidence_path(identity)
+    with pytest.MonkeyPatch.context() as patch:
+        failing_after_the_open(patch, disk, path, where)
+        disk.ops.clear()
+        for _ in range(2):
+            with pytest.raises(UnreadableRecord):
+                await records.log_evidence(KIND, body(7))
+            with pytest.raises(UnreadableRecord):
+                records.evidence(KIND, settled=True)
+            assert await sent(records, tmp_path) == []
+        assert written(disk) == [] and records.evidence_owed()
+
+    disk.ops.clear()
+    if first == "allocation":
+        assert await records.log_evidence(KIND, body(7)) == identity + 1
+        before_next_write(records, disk.ops, identity, there=True)
+        upto = next(at for at, op in enumerate(disk.ops) if op.op == "write")
+    else:
+        assert identity in {one["id"] for one in await sent(records, tmp_path, disk)}
+        synced_before_sent(records, disk.ops, identity)
+        upto = next(at for at, op in enumerate(disk.ops) if op.op == "sent")
+    steps = [(op.op, op.path) for op in disk.ops[:upto]]
+    assert steps.index(("read", path)) < steps.index(("fsync_dir", str(state))), "the parent too"
+
+
+async def test_an_entry_removed_while_it_is_read_is_unreadable_that_time(state, tmp_path) -> None:
+    """The read failed on an opened file, so it says nothing of the path; the next one looks again."""
+    records, disk = await bound(state)
+    identity = await owed_entry(state, records, disk, "directory")
+    path = records._evidence_path(identity)
+
+    with pytest.MonkeyPatch.context() as patch:
+        failing_after_the_open(patch, disk, path, "content", first=lambda: os.unlink(path))
+        with pytest.raises(UnreadableRecord):
+            await records.log_evidence(KIND, body(3))
+    assert not Path(path).exists() and records.evidence_owed()
+
+
+async def test_a_genuinely_absent_owed_entry_is_done_with_once_its_directory_is_synced(state, tmp_path) -> None:
+    records, disk = await bound(state)
+    identity = await owed_entry(state, records, disk, "directory")
+    Path(records._evidence_path(identity)).unlink()
+
+    (state / "evidence").rename(tmp_path / "away")
+    await records.settle_evidence()
+    assert records.evidence_owed(), "with no directory nothing was synced"
+    (tmp_path / "away").rename(state / "evidence")
+
+    disk.failing = of_evidence("fsync_dir")
+    with pytest.raises(OSError):
+        await records.settle_evidence()
+    assert records.evidence_owed()
+    disk.failing = lambda step, path: False
+    disk.ops.clear()
+    await records.settle_evidence()
+    steps = [(op.op, op.path) for op in disk.ops]
+    after = steps[steps.index(("read", records._evidence_path(identity))) :]
+    assert ("fsync_dir", str(state / "evidence")) in after and ("fsync_dir", str(state)) in after
+    assert not records.evidence_owed()
+    assert {one["id"] for one in await sent(records, tmp_path)} == {1}
+    assert await records.log_evidence(KIND, body(3)) == identity, "the next id is what disk says"
+
+
+async def test_a_listing_that_fails_as_absent_is_not_an_empty_log(state, tmp_path) -> None:
+    records, disk = await bound(state)
+    await records.log_evidence(KIND, body(1))
+    await records.settle_evidence()
+    listed = disk.list_dir
+
+    def refused(directory: str) -> list[str]:
+        if directory == str(state / "evidence"):
+            raise gone(directory)
+        return listed(directory)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(disk, "list_dir", refused)
+        async with records.scan() as scan:
+            with pytest.raises(ScanFailed):
+                scan.snapshot()
+    assert [one["id"] for one in await sent(records, tmp_path)] == [1, 1]
+
+
+async def test_no_id_is_taken_while_it_cannot_be_told_whether_the_next_one_is_free(state) -> None:
+    records, disk = await bound(state)
+    await records.log_evidence(KIND, body(1))
+    await records.settle_evidence()
+    path = records._evidence_path(2)
+    status = disk.lstat
+
+    def refused(at: str) -> os.stat_result:
+        if at == path:
+            raise OSError(errno.EIO, "no status", at)
+        return status(at)
+
+    disk.ops.clear()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(disk, "lstat", refused)
+        with pytest.raises(OSError):
+            await records.log_evidence(KIND, body(2))
+    assert written(disk) == []
+    assert await records.log_evidence(KIND, body(2)) == 2

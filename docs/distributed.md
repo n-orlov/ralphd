@@ -968,7 +968,8 @@ failed directory fsync is raised to the caller. A crash can leave a temporary fi
 `.<record>.<random>.tmp`, which is never read as a record. A record is one canonical JSON object whose
 arrays and objects nest at most 100 deep, itself included. That bound is the record's, not the codec's:
 a deeper value is refused before any file is touched, and a deeper file is unreadable. A
-missing path reads as no record. Anything else that cannot be read as that record is unreadable and
+missing path reads as no record. A path is missing only where its status says so: a read that fails with
+"no such file" while something is at the path, or after the file was opened, is unreadable. Anything else that cannot be read as that record is unreadable and
 is never replaced by a default: a torn, empty, non-canonical, too deeply nested or wrongly typed file,
 a directory, FIFO or dangling symlink at the path, or an I/O error. Each file operation goes through a filesystem seam,
 as do taking and releasing a run's lock, making a directory and creating a file that must be new, so a
@@ -1513,7 +1514,8 @@ acknowledged can be read only when its body can, whichever use reads it; the bod
 never sent again and is not judged. After a failed write or sync of an entry, and for one found not there or
 in a directory not yet made durable, the file is read again and made durable, as for a record above, before
 the next id is taken, any entry is written or anything of the log is sent; while it cannot be read, none of
-these is done. An entry that was durable and became unreadable keeps its id and does not stop a new entry
+these is done. Where nothing is at its path, the sync of the directory is all that is owed of it: an entry
+that turns up there later is read and made durable like any the worker does not know. An entry that was durable and became unreadable keeps its id and does not stop a new entry
 from being logged, but nothing of the log is sent until it has been read again and made durable, or its
 `evidence_ack` was recorded. It is found by the next use of it, and at the latest by the next `hello`, which
 reads every entry. After an evidence directory could not be listed, or held anything else, nothing is logged

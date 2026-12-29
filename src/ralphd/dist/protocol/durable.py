@@ -10,7 +10,8 @@ A record nests at most `MAX_NESTING` deep. `write_record` refuses a deeper value
 finds one unreadable. The bound is a record's alone: a frame carries any nesting the codec decodes.
 
 `read_record` returns the record, ``None`` when nothing is at the path, or raises
-`UnreadableRecord`. It never fills in a default: what an unreadable record means is its caller's rule
+`UnreadableRecord`. Nothing is at a path only where its status says so (`is_absent`), never by the
+error of a read alone. It never fills in a default: what an unreadable record means is its caller's rule
 (P.2: a held run, or a failed scan).
 
 Every file operation goes through a `Filesystem`, the seam that lets a test record the order of the
@@ -143,8 +144,11 @@ class Filesystem:
     def read(self, path: str) -> bytes:
         """The bytes of the regular file at `path`; `OSError` or `UnreadableRecord` otherwise."""
         fd, _ = self.open_read(path)
-        with os.fdopen(fd, "rb", closefd=True) as handle:
-            return handle.read()
+        try:
+            with os.fdopen(fd, "rb", closefd=True) as handle:
+                return handle.read()
+        except OSError as exc:  # the file was opened: whatever this says, it is no absence
+            raise UnreadableRecord(path, "io_error", str(exc)) from None
 
     def open_read(self, path: str) -> tuple[int, os.stat_result]:
         """The regular file at `path`, open for reading, and its status; `OSError` or
@@ -155,6 +159,9 @@ class Filesystem:
             status = os.fstat(fd)
             if not stat.S_ISREG(status.st_mode):
                 raise UnreadableRecord(path, "not_a_file")
+        except FileNotFoundError as exc:  # the file was opened: this is no absence
+            os.close(fd)
+            raise UnreadableRecord(path, "io_error", str(exc)) from None
         except BaseException:
             os.close(fd)
             raise
@@ -171,6 +178,16 @@ class Filesystem:
 
 
 REAL = Filesystem()
+
+
+def is_absent(path: str, fs: Filesystem = REAL) -> bool:
+    """Whether nothing is at `path`; a link there that points nowhere is something. `OSError` where
+    that cannot be told."""
+    try:
+        fs.lstat(path)
+    except FileNotFoundError:
+        return True
+    return False
 
 
 def is_temporary(name: str) -> bool:
@@ -237,7 +254,7 @@ def read_record(
     try:
         data = fs.read(name)
     except OSError as exc:
-        _raise_unless_absent(name, exc)
+        _raise_unless_absent(name, exc, fs)
         return None
     return _record_of(name, data, fields)
 
@@ -252,6 +269,10 @@ def read_record_in_turns(
     data = bytearray()
     try:
         fd, _ = fs.open_read(name)
+    except OSError as exc:
+        _raise_unless_absent(name, exc, fs)
+        return None
+    try:
         try:
             while piece := fs.read_range(fd, len(data), len(data) + limit):
                 data += piece
@@ -260,17 +281,18 @@ def read_record_in_turns(
                 yield b""
         finally:
             fs.close(fd)
-    except OSError as exc:
-        _raise_unless_absent(name, exc)
-        return None
+    except OSError as exc:  # the file was opened: whatever this says, it is no absence
+        raise UnreadableRecord(name, "io_error", str(exc)) from None
     return _record_of(name, bytes(data), None)
 
 
-def _raise_unless_absent(name: str, exc: OSError) -> None:
-    """`UnreadableRecord` for a read that failed, unless `exc` says that nothing is at `name`."""
-    # a link there that points nowhere is something
-    if not isinstance(exc, FileNotFoundError) or os.path.islink(name):
-        raise UnreadableRecord(name, "io_error", str(exc)) from None
+def _raise_unless_absent(name: str, exc: OSError, fs: Filesystem) -> None:
+    """`UnreadableRecord` for a read that failed, unless nothing is at `name`."""
+    if isinstance(exc, FileNotFoundError):
+        with contextlib.suppress(OSError):
+            if is_absent(name, fs):
+                return
+    raise UnreadableRecord(name, "io_error", str(exc)) from None
 
 
 def _record_of(name: str, data: bytes, fields: Mapping[str, codec.Field] | None) -> dict[str, Any]:

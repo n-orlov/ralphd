@@ -45,7 +45,7 @@ body, with the highest id seen: what finds a logged refusal, the unacked entries
 that no new entry, ack or refusal reads the log. An entry that is used is read from its file. An unacked
 one whose body cannot be read is unreadable, to every use (`_read_evidence`). After a
 failed write or sync of an entry, or one found not there, its path is read again and made durable the
-same way before the next id is taken, any entry is written or anything of the log is sent; while it
+same way (where nothing is at it, by the directory's sync) before the next id is taken, any entry is written or anything of the log is sent; while it
 cannot be read, none of these is done (`_evidence_unsynced`). One that was durable and became unreadable
 stops only what is sent. A `hello` reads every entry.
 """
@@ -66,6 +66,7 @@ from ralphd.dist.protocol.durable import (
     REAL,
     Filesystem,
     UnreadableRecord,
+    is_absent,
     is_temporary,
     read_record,
     read_record_in_turns,
@@ -334,9 +335,10 @@ class WorkerRecords:
         (`_read_again`). Each record's file is synced, then the state directory and the directory. A
         directory that is itself owed has all it holds read and synced with it. `moved` are those of the
         records whose move, to ``live`` or to its tuple, these syncs make durable. `logged` says that the
-        evidence log as a whole is owed. A path with nothing there stays owed: what is found at it
-        later may not be durable. With the directory not there nothing is synced, so nothing is removed.
-        What each path was last read to hold is returned."""
+        evidence log as a whole is owed. An evidence entry path with nothing there is done with once its
+        directory is synced; an assignment record path with nothing there stays owed: what is found at
+        it later may not be durable. With the directory not there nothing is synced, so nothing is
+        removed. What each path was last read to hold is returned."""
         found = {path: self._read_again(name, path, was) for path, was in (read or {}).items()}
         directory = self._path(name)
         files = [path for path, record in found.items() if record is not None]
@@ -374,12 +376,11 @@ class WorkerRecords:
         elif unconfirmed and name == EVIDENCE_DIR:
             self._lose_unlisted_evidence(entries)
         for path, record in found.items():
-            if record is not None:
-                if name == EVIDENCE_DIR:
-                    self._evidence_durable(path)
-                else:
-                    self._void.pop(path, None)
-            self._note_at(name, path, record)
+            self._note_at(name, path, record)  # before the removal: it owes a held entry that went
+            if name == EVIDENCE_DIR:
+                self._evidence_durable(path)  # nothing there too: the directory's sync made that durable
+            elif record is not None:
+                self._void.pop(path, None)
         if logged and not unread:
             self._evidence_synced = True
         for record in moved:
@@ -523,18 +524,24 @@ class WorkerRecords:
         finally:
             self.fs.close(fd)
 
+    def _entries(self, directory: str) -> list[str]:
+        """The names in `directory`, none where it is not there. A listing that fails for a directory
+        that is there fails the scan, whatever its error says."""
+        try:
+            try:
+                return self.fs.list_dir(directory)
+            except FileNotFoundError:
+                if is_absent(directory, self.fs):
+                    return []
+                raise
+        except OSError as exc:
+            raise ScanFailed(f"{directory} cannot be listed: {exc}") from None
+
     def _listing(self, name: str, pattern: re.Pattern[str]) -> list[re.Match[str]]:
         """The record names of one directory. One that is no such name fails the scan."""
         directory = self._path(name)
         self._check_listed(name)
-        try:
-            entries = self.fs.list_dir(directory)
-        except FileNotFoundError:
-            if os.path.islink(directory):
-                raise ScanFailed(f"{directory} points nowhere") from None
-            return []
-        except OSError as exc:
-            raise ScanFailed(f"{directory} cannot be listed: {exc}") from None
+        entries = self._entries(directory)
         found = []
         for entry in sorted(entries):
             if is_temporary(entry):
@@ -1093,15 +1100,7 @@ class WorkerRecords:
         log cannot be listed. An unreadable log stays as it is: the manifest says `unreadable`."""
         directory = self._path(COMMANDS_DIR)
         self._check_listed(COMMANDS_DIR)
-        try:
-            entries = sorted(self.fs.list_dir(directory))
-        except FileNotFoundError:
-            if os.path.islink(directory):
-                raise ScanFailed(f"{directory} points nowhere") from None
-            return
-        except OSError as exc:
-            raise ScanFailed(f"{directory} cannot be listed: {exc}") from None
-        for entry in entries:
+        for entry in sorted(self._entries(directory)):
             match = _HASHED.match(entry)
             if match is None:
                 continue
@@ -1166,7 +1165,8 @@ class WorkerRecords:
         self._evidence_unsynced |= paths
 
     def _evidence_durable(self, path: str) -> None:
-        """The entry at `path` was just made durable, by `_discharge` or by its own write."""
+        """What `path` holds, an entry or nothing, was just made durable: by `_discharge`, or by the
+        entry's own write."""
         self._evidence_void.discard(path)
         self._evidence_unsynced.discard(path)
 
@@ -1324,7 +1324,7 @@ class WorkerRecords:
     def _next_evidence_id(self) -> int:
         self._resolve_before_write()
         # an id is never used again, whether or not its record can be read
-        while os.path.lexists(path := self._evidence_path(self._highest + 1)):
+        while not is_absent(path := self._evidence_path(self._highest + 1), self.fs):
             self._highest += 1
             self._evidence_void.add(path)  # nothing is known of it
             self._resolve_before_write()
@@ -1405,12 +1405,10 @@ class WorkerRecords:
         self._check(EVENTS_DIR)
         try:
             data = self.fs.read(path)
-        except FileNotFoundError:
-            if os.path.islink(path):
-                raise UnreadableRecord(path, "io_error", "points nowhere") from None
-            return [], b"", b""
         except OSError as exc:
-            raise UnreadableRecord(path, "io_error", str(exc)) from None
+            if not (isinstance(exc, FileNotFoundError) and is_absent(path, self.fs)):
+                raise UnreadableRecord(path, "io_error", str(exc)) from None
+            return [], b"", b""
         *lines, rest = data.split(b"\n")
         records: list[dict[str, Any]] = []
         judged = self._lines.get(path, {})
