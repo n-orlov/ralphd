@@ -38,7 +38,8 @@ that left the record reading as complete, is made again first.
 A history that is **unavailable** is never taken short: nothing more of it is buffered, and the
 report, one of `CASES`, goes to the evidence log and from there to the controller, on the live link
 at once and in every `hello` until it is acknowledged. The controller holds the run
-``history_unavailable``.
+``history_unavailable``. An assignment has one such report: a look, a link or a new process that finds the
+loss again logs no other (`WorkerRecords.log_lost_history`).
 
 A link that finds a history unavailable while it sends logs that within `history_lost`: from the moment it
 finds it, no event more of that assignment is buffered and no tuple is built on it, by a look that is under
@@ -371,7 +372,7 @@ class Ingestor:
             )
         except HistoryUnavailable as lost:
             body = {"run": run, "epoch": epoch, "assignment": assignment, "case": lost.case}
-            await self.store.log_evidence(HISTORY_KIND, body)
+            await self.store.log_lost_history(body)
             self._done.add(assignment)
             return False
         await self.store.record_source(run, epoch, *identity)

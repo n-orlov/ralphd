@@ -1572,9 +1572,10 @@ fails, the use fails like one whose read failed, nothing is written or sent on i
 owed.
 
 Memory also holds, of each evidence entry, its kind, whether it is acknowledged and a digest of its kind and
-body, with the highest id seen, read from disk when the process starts and changed only once a write is
-durable. A new entry, an `evidence_ack` and a refusal read no other entry, so their cost does not grow with
-the acknowledged ones: a refusal that was logged before is found by its digest and is not logged again,
+body, of a report of unavailable history the assignment it names, and with them the highest id seen, read
+from disk when the process starts and changed only once a write is durable. A new entry, an `evidence_ack`
+and a refusal read no other entry, and a lost history only the report its assignment has, so their cost
+does not grow with the acknowledged ones: a refusal that was logged before is found by its digest and is not logged again,
 acknowledged or not, and only the unacked entries that are to be sent are read. An entry that is not
 acknowledged can be read only when its body can, whichever use reads it; the body of an acknowledged one is
 never sent again and is not judged. After a failed write or sync of an entry, and for one found not there or
@@ -1867,7 +1868,8 @@ and builds no completion tuple for it as long as its process lives, also where a
 where the report is acknowledged before the next one. A tuple that was built by then and waits to be
 written is written before the report. Where the report cannot be logged, the ingestor goes on with the
 assignment, and the link reads the event back again each time it sends events, at the next interval at
-the latest.
+the latest. An entry that the failed write left in the log is the report once it reads well: it is made
+durable and sent, the ingestor's next look ends the taking of that assignment, and no second is logged.
 
 **The record goes `live`.** When the launcher reads the engine of a `pending` record `live`, the worker
 first writes the record `live`, durably, then sends one `live` frame on its welcomed link, and only then
@@ -1892,7 +1894,11 @@ engine is buffered, and a scan that meets such a record makes it durable before 
 or fails.
 
 A history that is unavailable is never taken short: nothing more of it is buffered, and the worker logs
-one `history_unavailable` evidence entry, its body the run, epoch, assignment and case:
+one `history_unavailable` evidence entry, its body the run, epoch, assignment and case as first found. A
+look, a later link or a new process that finds the history of that assignment unavailable again logs no
+other, whatever case it finds: the entry that is there is the report, and once it is acknowledged none is
+sent. While that entry cannot be read, or one that the process has never read well, which may be it, no
+report of the assignment is logged, and nothing more of it is sent or buffered. The cases:
 
 | Case | The worker finds |
 |---|---|

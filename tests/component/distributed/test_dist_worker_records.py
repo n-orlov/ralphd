@@ -57,6 +57,7 @@ FRAME = {
 }
 BINDING = {"run": "run-1", "epoch": 1, "assignment": "a-1", "kind": "note", "arguments": "{}", "principal": {"id": "local", "name": "local"}}
 REPLY = {"answer": "ok", "result": 1, "source": "engine"}
+LOST_HISTORY = {"run": "run-1", "epoch": 1, "assignment": "a-1", "case": "source_missing"}
 EXITED = {"assignment": "a-1", "epoch": 1, "outcome": "succeeded", "evidence": "child", "final": 3}
 CANCELLED = {"assignment": "a-1", "epoch": 1, "outcome": "aborted", "evidence": "cancelled", "final": 0}
 
@@ -356,6 +357,7 @@ WRITES = {
     "mark_unfinished": lambda r: r.mark_unfinished("c-1"),
     "unfinish_begun": lambda r: r.unfinish_begun(),
     "log_evidence": lambda r: r.log_evidence("kind", {}),
+    "log_lost_history": lambda r: r.log_lost_history(LOST_HISTORY),
     "settle_evidence": lambda r: r.settle_evidence(),
     "ack_evidence": lambda r: r.ack_evidence(1),
     "buffer_event": lambda r: r.buffer_event(event(2)),

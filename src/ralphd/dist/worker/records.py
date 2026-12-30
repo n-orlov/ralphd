@@ -73,6 +73,10 @@ same way (where nothing is at it, by the directory's sync) before the next id is
 cannot be read, none of these is done (`_evidence_unsynced`). One that was durable and became unreadable
 stops only what is sent. A `hello` reads every entry.
 
+Of the entries that report a lost history, memory also holds which assignment each is of. A loss is
+logged once for an assignment, whatever its case and whoever finds it (`log_lost_history`): an entry that
+is there, from a write that failed at its sync or from an earlier link or process, is that report.
+
 A buffer, assignment record or evidence entry that a read found unreadable is remembered until a read
 of it finds it whole or finds nothing there; meanwhile no outcome is sent (`found_unreadable`).
 """
@@ -440,6 +444,8 @@ class WorkerRecords:
         self._same: dict[str, set[int]] = {}  # `_sameness` -> the ids of its entries
         self._unacked: dict[str, set[int]] = {}  # kind -> the ids of its unacked entries
         self._highest = 0  # the highest id of an entry seen or durably written
+        self._losses: dict[str, int] = {}  # assignment -> the id of the entry that reports its history lost
+        self._seen: set[int] = set()  # the ids of the entries whose facts this process has once held
         self._evidence_void: set[str] = set()  # the entry paths to read again and make durable
         # those of them that a power loss may take back: nothing is written while one cannot be read
         self._evidence_unsynced: set[str] = set()
@@ -1516,6 +1522,11 @@ class WorkerRecords:
         if not entry.acked:
             self._unacked.setdefault(entry.kind, set()).add(identity)
         self._highest = max(self._highest, identity)
+        self._seen.add(identity)
+        if entry.kind == manifest.HISTORY_KIND:
+            with contextlib.suppress(codec.CodecError):  # an acked one's body is not judged
+                lost = manifest.decode_history(_body_of(entry.kind, record["body"]))
+                self._losses.setdefault(lost["assignment"], identity)
 
     def _lose_unlisted_evidence(self, entries: Iterable[str]) -> None:
         """Each entry that is held and not among the `entries` of its directory is not there."""
@@ -1663,6 +1674,31 @@ class WorkerRecords:
     async def log_evidence(self, kind: str, body: Any) -> int:
         """Append an observation, durably before it is sent, and return its id."""
         return await self.serializer.write(lambda: self._log_evidence(kind, body))
+
+    @_writes
+    def _log_lost_history(self, body: Mapping[str, Any]) -> dict[str, Any] | None:
+        assignment = body["assignment"]
+
+        def passing(path: str) -> bool:
+            """An entry that cannot be read stops this one too where it may be the report of this loss."""
+            identity = _identity(path)
+            unlike = identity in self._seen and identity != self._losses.get(assignment)
+            return unlike and path not in self._evidence_unsynced
+
+        self._resolve_evidence(passing)
+        known = self._losses.get(assignment)
+        record = None if known is None else self._used_evidence(known)
+        if record is None:
+            self._losses.pop(assignment, None)  # nothing is there any more
+            return {"id": self._log_evidence(manifest.HISTORY_KIND, body), "kind": manifest.HISTORY_KIND, "body": body}
+        if self.evidence_owed():
+            self._settle_evidence()
+        return None if record["acked"] else self._as_sent(record)
+
+    async def log_lost_history(self, body: Mapping[str, Any]) -> dict[str, Any] | None:
+        """The durable entry that reports the history of `body`'s assignment lost, to be sent: the one
+        that was logged for it before, else a new one with this `body`. ``None`` once it is acknowledged."""
+        return await self.serializer.write(lambda: self._log_lost_history(body))
 
     def evidence_owed(self) -> bool:
         """Whether an entry may be logged and not durable: from a write whose directory sync failed,

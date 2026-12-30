@@ -16,6 +16,7 @@ from ralphd.testing.distfake import needs
 needs.require_websockets()
 
 from ralphd.dist.protocol import engine_records, frames
+from ralphd.dist.protocol.durable import REAL, Filesystem
 from ralphd.dist.worker.ingest import INGEST_PAUSE, HistoryUnavailable
 from ralphd.dist.worker.session import EVENT_WINDOW
 from ralphd.testing.distfake import manifests
@@ -37,10 +38,10 @@ async def wired(tmp_path, monkeypatch):
     await found.stop()
 
 
-async def full(wired: Wired, new: int = 3) -> None:
+async def full(wired: Wired, new: int = 3, fs: Filesystem = REAL) -> None:
     """A link whose window is full, before an event whose line is then changed, and `new` events that
     the engine wrote since the last look, before its last one."""
-    records = await wired.open()
+    records = await wired.open(fs)
     await records.accept(manifests.assignment_frame(1))
     engine = wired.engine(1, BUFFERED + new + 1, hold_at=BUFFERED + new + 1)
     for _ in range(BUFFERED):

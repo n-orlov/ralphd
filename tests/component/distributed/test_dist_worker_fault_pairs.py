@@ -323,6 +323,16 @@ async def log(world: World) -> None:
     world.say(f"evidence {identity} logged", recorded(path, id=identity, kind=KIND), path)
 
 
+async def lose(world: World) -> None:
+    """The report of a lost history, of which the log holds one however often it was tried."""
+    entry = await world.records.log_lost_history(body(8))
+    path = world.records._evidence_path(entry["id"])
+    world.say(f"loss {entry['id']} logged", recorded(path, id=entry["id"], kind=KIND, acked=False), path)
+    directory = os.path.dirname(path)
+    held = [codec.decode(world.fs.data(one)) for one in world.fs.files() if os.path.dirname(one) == directory]
+    assert [one["id"] for one in held if codec.decode(one["body"].encode()) == body(8)] == [entry["id"]]
+
+
 async def ack_entry(world: World) -> None:
     await world.records.ack_evidence(1, 6)
     path = world.records._evidence_path(1)
@@ -416,6 +426,7 @@ USES = {
     "watermark": once("moved", acknowledged(5)),
     "position": once("read", position),
     "log": once("logged", log),
+    "lose": once("lost", lose),
     "ack_entry": once("entry_acked", ack_entry),
     "carry": once("carried", carry),
     "find": once("found", find),
@@ -535,7 +546,7 @@ def in_parts(cases: list[tuple[str, ...]], parts: dict[tuple[str, ...], int]) ->
 
 RECORDS = {  # what the uses rest on -> (the workers they start from, the uses)
     "watermark": (("base", "held"), ("watermark", "position", "hello", "trim")),
-    "evidence": (("logged",), ("log", "ack_entry", "carry", "find", "hello")),
+    "evidence": (("logged",), ("log", "lose", "ack_entry", "carry", "find", "hello")),
     "assignment": (("accepted", "running"), ("live", "finish", "record", "hello")),
     "first_assignment": (("base",), ("accept", "record", "hello")),
     "command": (("base",), ("begin", "answer", "hello")),

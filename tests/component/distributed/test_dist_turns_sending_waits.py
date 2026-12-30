@@ -123,15 +123,15 @@ async def test_a_link_that_ends_while_a_record_is_written(worker) -> None:
     """A history that is lost is logged before it is reported, and the link ends during that write."""
     await worker.ready()
     worker.lost = True
-    write, logged = worker.records.log_evidence, []
+    write, logged = worker.records.log_lost_history, []
 
-    async def written_and_ended(kind, body):
-        found = await write(kind, body)
+    async def written_and_ended(body):
+        found = await write(body)
         logged.append(found)
         worker.end()
         return found
 
-    worker.records.log_evidence = written_and_ended
+    worker.records.log_lost_history = written_and_ended
     await worker.session.publish()
     assert len(logged) == 1 and not worker.asked
     await worker.over_for_good(0, 0)

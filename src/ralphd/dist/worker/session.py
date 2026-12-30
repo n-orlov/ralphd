@@ -478,9 +478,10 @@ class Session:
         except HistoryUnavailable as lost:
             body = {"run": run, "epoch": epoch, "assignment": assignment, "case": lost.case}
             with self.history_lost(assignment):  # with no await since it was found
-                found = await self.store.log_evidence(manifest.HISTORY_KIND, body)
+                entry = await self.store.log_lost_history(body)
             self._lost.add(key)  # one that was not logged is found again at the run's next turn
-            await self.report({"id": found, "kind": manifest.HISTORY_KIND, "body": body})
+            if entry is not None:
+                await self.report(entry)
             return None
         return assignment, event, content
 
