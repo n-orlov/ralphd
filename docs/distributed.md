@@ -2442,7 +2442,10 @@ may take is judged by the deadlines of the [link](#links) alone. Three things fo
   keeps coming back, cuts and reconnects can repeat, and a follower may make no progress. `call_limit` must
   exceed the longest such exchange that the installation expects: the longer of the two
   `heartbeat_deadline`s alone is no guarantee. The remedy is a smaller backlog, or a longer `call_limit`
-  where that exchange is bounded. No finite value covers every delay.
+  where that exchange is bounded. No finite value covers every delay. That advice still holds for a backlog
+  of buffered events. A worker does not put all of them on the way at once, for at most 32 of its `events`
+  frames are [unacknowledged](#links) at a time, but a larger backlog keeps the link filled for longer, and
+  after a cut the new link fills with it again.
 * **A finite read other than a download, whose next grant waits.** Once its head has come, a read whose
   next grant waits behind a blocked writer has no deadline of its own, whatever `call_limit` says: it ends
   with the link, or when its client gives up.
@@ -3368,6 +3371,9 @@ The limits of the guarantee, one sentence each.
 - The package runs no real engine.
 - An event whose `events` frame would pass the controller's 1 MiB limit cannot be delivered: the controller
   ends the node's link each time it is sent, so its run gets no verdict.
+- The turns that runs take keep one run's backlog from delaying another, but they make no link faster, so
+  for a `cancel` whose time a backlog uses up the advice of [The run service's calls](#the-run-services-calls),
+  a smaller backlog or a longer `call_limit`, still holds.
 
 ### Outside the guarantee
 
