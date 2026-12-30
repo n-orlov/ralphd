@@ -2230,10 +2230,12 @@ retransmit interval. Once the link is over, whatever the sending waited for, no 
 nothing is handed to it. `finished` and `live` frames wait neither for an event ack nor for room in the
 window. `finished` reports take turns with the runs: between two of them, each run and epoch with an
 event to send and room in the window gets one `events` frame, also where a report's launcher query got no
-usable answer. So after a welcome with many finished runs their reports do not hold back another run's
-events, nor do a long backlog's events hold back the other reports. A run's own `finished` frame goes
-after its events while they can get a frame, and before the rest of them once the window is full; the
-controller then keeps the completion pending until they are committed. A lost
+usable answer. Whether one is owed that frame is asked before the launcher is, and again once it has
+answered: where a link ack made room meanwhile, the events go first and the report follows with the answer
+it has, without a second query. So after a welcome with many finished runs their reports do not hold back
+another run's events, nor do a long backlog's events hold back the other reports. A run's own `finished`
+frame goes after its events while they can get a frame, and before the rest of them once the window is
+full; the controller then keeps the completion pending until they are committed. A lost
 history, a source that cannot be read and a launcher's refusal cost their own run its turn or its report,
 not another's.
 

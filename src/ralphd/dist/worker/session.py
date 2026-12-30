@@ -39,14 +39,16 @@ for the next `publish`: the other runs go on, and that `publish` sends no `finis
 
 `publish` also sends a `finished` frame, once per link, for each record that holds a completion tuple.
 It waits neither for an event ack nor for room in the window. Reports take turns with the runs: between
-two of them, each run with an event to send and room in the window gets one frame, so a launcher query
-is followed by the runs' turns whether or not it is answered. A run's own report goes after its events
-while they can get a frame, and before the rest of them once the window is full. The frame carries
-the tuple as recorded, and beside it the launcher's state, outcome, evidence and mark as read for that
-frame. A record written while there was no link has its frame sent after the next `welcome`. While an event
-buffer, assignment record or evidence entry that was found unreadable has not been read well again, or an
-event buffer in which a step failed has not been recovered, no `finished` frame is sent, of any run: none
-is numbered, and one already numbered is not sent again, at an interval or for a `nack`, until then. A launcher that cannot be read is asked again each retransmit
+two of them, each run with an event to send and room in the window gets one frame. That is asked before
+the launcher is and again once it has answered, for an ack may have made room meanwhile: the answer then
+waits for those turns. A query without a usable answer is a report's turn too. A run's own report goes
+after its events while they can get a frame, and before the rest of them once the window is full. The
+frame carries the tuple as recorded, and beside it the launcher's state, outcome, evidence and mark as
+read for that frame. A record written while there was no link has its frame sent after the next `welcome`.
+While an event buffer, assignment record or evidence entry that was found unreadable has not been read
+well again, or an event buffer in which a step failed has not been recovered, no `finished` frame is sent,
+of any run: none is numbered, and one already numbered is not sent again, at an interval or for a `nack`,
+until then. A launcher that cannot be read is asked again each retransmit
 interval, and a record whose write has not succeeded is not reported.
 
 `Session.live` sends the `live` frame of a record written ``live``, ahead of its assignment's events:
@@ -175,7 +177,8 @@ class Session:
         self._served: dict[tuple[str, int], int] = {}  # the number of the last `events` frame of each
         self._entries = 0  # how many times one was queued
         self._due: dict[str, None] = {}  # finished assignments whose report is still to send, in order
-        self._reported_at = 0  # the first frame number after the last report's turn began, 0 before any
+        self._reported_at = 0  # the next frame number when the last report's turn ended, 0 before any
+        self._answers: dict[str, dict[str, Any]] = {}  # the launcher's, for reports this pass has still to send
         self._mark: int | None = None  # how far the records' changes are taken in; None: nothing read
         self._uncovered: dict[tuple[str, int], set[int]] = {}  # applied, and no event ack covers them
         self._lost: set[tuple[str, int]] = set()  # histories that can no longer be read back
@@ -282,14 +285,19 @@ class Session:
             failed: list[tuple[str, int]] = []  # whose turn failed: not asked again by this call
             reports = OrderedDict.fromkeys(self._due)  # those this call has still to try
             behind: dict[str, None] = {}  # of those, the ones whose run has events to send first
+            ahead: str | None = None  # the one that need not wait for runs that had no turn before any report
             try:
                 while not self._over():  # the link may have ended while a send or the launcher was awaited
                     self._take_in(reports)
                     # an outcome waits for the run that a turn failed at
-                    if reports and not failed and not self._turn_owed(max(self._reported_at, 1)):
-                        assignment = reports.popitem(last=False)[0]
-                        if await self._report_finished(assignment):
-                            behind[assignment] = None
+                    first = next(iter(reports), None)
+                    since = self._reported_at if first == ahead else max(self._reported_at, 1)
+                    if first is not None and not failed and not self._turn_owed(since):
+                        del reports[first]
+                        if await self._report_finished(first):
+                            behind[first] = None
+                        elif first in self._answers:  # who is owed a turn is asked again: the query was awaited
+                            ahead = self._put_first(first, reports)
                     elif (key := await self._turn(failed)) is None:
                         if failed or not behind:
                             break
@@ -299,18 +307,23 @@ class Session:
                         assignment = self.store.assigned(*key)  # all its events went
                         if assignment in behind:
                             del behind[assignment]
-                            reports[assignment] = None
-                            reports.move_to_end(assignment, last=False)
+                            self._put_first(assignment, reports)
                         # behind its last event, unless other runs are owed a turn since the last report
                         if assignment in reports and not self._turn_owed(self._reported_at):
-                            del reports[assignment]
-                            await self._report_finished(assignment)
+                            ahead = self._put_first(assignment, reports)
             except (ScanFailed, UnreadableRecord, OSError) as exc:
                 self._not_sent(exc)
             finally:
+                self._answers.clear()
                 for key in failed:
                     self._queue(key)
             self._arm()
+
+    @staticmethod
+    def _put_first(assignment: str, reports: OrderedDict[str, None]) -> str:
+        reports[assignment] = None
+        reports.move_to_end(assignment, last=False)
+        return assignment
 
     def _not_sent(self, exc: Exception) -> None:
         print(f"worker: events are not sent: {exc}", file=sys.stderr, flush=True)
@@ -422,9 +435,12 @@ class Session:
         return assignment, event, content
 
     async def _report_finished(self, assignment: str) -> bool:
-        """The `finished` frame of one assignment that is due; where it cannot be sent now it stays due.
-        Whether it waits for events of its own run, which can take a turn: nothing was asked then. A
-        launcher query is a report's turn, answered or not: the runs have theirs before the next one."""
+        """One step of the report of an assignment that is due: the launcher is asked and its answer kept,
+        or, where an answer is kept, the `finished` frame is sent. Where it cannot be sent now it stays due.
+        Whether it waits for events of its own run, which can take a turn. A query without a usable
+        answer is a report's turn: the runs have theirs before the next one."""
+        if (answer := self._answers.pop(assignment, None)) is not None:
+            self._reported_at = self._number + 1  # its turn ends here, whatever comes of it
         if self._held_back() or self.store.completion_owed(assignment):
             return False
         try:
@@ -437,25 +453,24 @@ class Session:
             return False
         run = record["run"]
         if (run, record["epoch"]) in self._queued and self._can_turn():
+            if answer is not None:
+                self._answers[assignment] = answer
             return True
-        self._reported_at = self._number + 1
-        try:
-            reply = launcher_wire.decode_query_reply(await self.read_launcher(run, assignment))
-        except (OSError, EOFError, codec.CodecError, LauncherMismatch) as exc:
-            print(f"worker: {assignment} is not reported finished: {exc}", file=sys.stderr, flush=True)
-            self._unread = True
+        if answer is None:
+            try:
+                reply = launcher_wire.decode_query_reply(await self.read_launcher(run, assignment))
+            except (OSError, EOFError, codec.CodecError, LauncherMismatch) as exc:
+                print(f"worker: {assignment} is not reported finished: {exc}", file=sys.stderr, flush=True)
+                self._unread = True
+                self._reported_at = self._number + 1
+                return False
+            # sent by the next step, which asks all of the above again: the query was awaited
+            self._answers[assignment] = {name: reply[name] for name in frames.LAUNCHER_FIELDS}
             return False
-        # asked again: the query was awaited. No await between this and the frame's number
-        if self._held_back() or self.store.completion_owed(assignment) or self._over():
-            return False
+        # no await between those questions and the frame's number
         del self._due[assignment]
         self._finished.add(assignment)
-        await self._send_numbered(
-            "finished",
-            run=run,
-            tuple=record["completion"],
-            launcher={name: reply[name] for name in frames.LAUNCHER_FIELDS},
-        )
+        await self._send_numbered("finished", run=run, tuple=record["completion"], launcher=answer)
         return False
 
     def _held_back(self) -> bool:

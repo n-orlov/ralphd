@@ -46,6 +46,8 @@ class Worker:
         self.log: list[tuple[str, str]] = []  # frames and launcher queries, in order: what, and whose
         self.refused: set[str] = set()  # runs for which the launcher answers with an error
         self.after_report = None
+        self.while_asked = None  # called while a launcher query is open
+        self.frames: dict[int, str] = {}  # event frames that are not acked: the run of each, by number
         self.acks: list[asyncio.Task] = []
         self.buffered: dict[str, int] = {}
         self.session = Session(
@@ -65,6 +67,8 @@ class Worker:
     async def send(self, message: str) -> None:
         frame = codec.decode(message)
         self.sent.append(frame)
+        if frame["type"] == "events":
+            self.frames[frame["number"]] = frame["run"]
         whose = frame["tuple"]["assignment"] if frame["type"] == "finished" else frame.get("run", "")
         self.log.append((frame["type"], whose))
         if self.prompt and "number" in frame:
@@ -78,7 +82,20 @@ class Worker:
         self.log.append(("query", assignment))
         if run in self.refused:
             return {"ok": False, "reason": "unknown_run"}
+        if self.while_asked is not None:
+            await self.while_asked()
         return reply("exited", outcome="succeeded", evidence="child")
+
+    async def ack(self, most: int = 1) -> None:
+        """A link ack of the `most` oldest event frames that have none. The pass that waits for the
+        launcher holds the session's lock, so the handler takes them out of the window and then waits."""
+        numbers = sorted(self.frames)[:most]
+        for number in numbers:
+            del self.frames[number]
+        dispositions = [{"number": number, "disposition": "applied"} for number in numbers]
+        if dispositions:
+            self.acks.append(asyncio.ensure_future(self.handle("link_ack", dispositions=dispositions)))
+            await asyncio.sleep(0)
 
     async def assign(self, n: int) -> str:
         await self.records.accept(manifests.assignment_frame(n))
@@ -226,6 +243,115 @@ async def test_between_two_reports_each_run_with_an_event_to_send_gets_a_frame(w
             assert not reports or not waiting, f"report {reports + 1} goes while {waiting} had no frame"
             since, reports = set(), reports + 1
     assert reports == 23 and not any(left.values())
+
+
+async def test_room_that_opens_while_the_launcher_is_asked_goes_to_the_waiting_event_first(
+    worker, monkeypatch
+) -> None:
+    """The window fills, one more report goes, and one link ack comes while the next one's query is open."""
+    monkeypatch.setattr(os, "fsync", lambda fd: None)
+    live = await many_finished(worker)
+    await worker.buffer(live, 40)
+    opened: list[int] = []
+
+    async def one_slot() -> None:
+        if len(worker.frames) == 32 and worker.log[-2][0] == "finished" and not opened:
+            opened.append(len(worker.log))
+            await worker.ack()
+
+    worker.while_asked = one_slot
+    await worker.welcome()
+    await worker.drained()
+
+    before, after = worker.log[: opened[0]], worker.log[opened[0]:]
+    assert before[-1][0] == "query" and after[0] == ("events", live), after[:3]
+    assert after[1] == ("finished", before[-1][1]), "then the report, with the answer it has"
+    asked = [whose for kind, whose in worker.log if kind == "query"]
+    assert len(asked) == len(set(asked)) == len(worker.reported()) == FINISHED
+    assert worker.events(live) == list(range(1, 34)), "one slot, one event"
+
+
+async def test_a_window_that_only_queries_make_room_in_still_gives_each_run_its_frame(
+    worker, monkeypatch
+) -> None:
+    """Every link ack comes while a query is open. Two live runs with backlogs, and ended runs with
+    none, one or three events, whose own reports were asked for with the window full."""
+    monkeypatch.setattr(os, "fsync", lambda fd: None)
+    left = {}
+    for n in range(1, 63):
+        run = await worker.assign(n)
+        left[run] = 90 if n < 3 else (0, 1, 3)[n % 3]
+        await worker.buffer(run, left[run])
+        if n > 2:
+            await worker.finish(n)
+    room: dict[int, int] = {}  # what the window had left as each frame went, by its place in `sent`
+    hand_over = worker.session.send
+
+    async def send(message: str) -> None:
+        room[len(worker.sent)] = 32 - len(worker.frames)
+        await hand_over(message)
+
+    worker.session.send = send
+    worker.while_asked = lambda: worker.ack(3)
+    await worker.welcome()
+    await worker.drained()
+    for _ in range(100):  # what no query makes room for any more
+        if not worker.frames:
+            break
+        await worker.ack(32)
+        await worker.drained()
+
+    since, reports = set(), 0
+    for place, frame in enumerate(worker.sent):
+        if frame["type"] == "events":
+            left[frame["run"]] -= 1
+            since.add(frame["run"])
+        elif frame["type"] == "finished":
+            waiting = {run for run, count in left.items() if count} - since
+            assert not (reports and room[place] and waiting), f"report {reports + 1} goes before {waiting}"
+            since, reports = set(), reports + 1
+    asked = [whose for kind, whose in worker.log if kind == "query"]
+    assert reports == len(asked) == len(set(asked)) == 60 and not any(left.values())
+
+
+async def test_a_run_whose_window_opens_while_its_report_is_asked_for_sends_its_events_first(worker) -> None:
+    run, other = [await worker.assign(n) for n in (1, 2)]
+    await worker.buffer(run, 40)
+    for n in (1, 2):
+        await worker.finish(n)
+    worker.refused = {other}  # and keeps no answer of its own
+    worker.while_asked = lambda: worker.ack(32)
+    await worker.welcome()
+    await worker.drained()
+
+    kinds = [kind for kind, whose in worker.log if whose in (run, "a-1")]
+    assert kinds == ["events"] * 32 + ["query"] + ["events"] * 8 + ["finished"]
+
+
+async def test_an_answer_is_not_used_once_the_report_is_withheld(worker) -> None:
+    """A slot opens during the query, and the turn it goes to meets a damaged assignment record: the
+    report that has its answer stays back too, and goes once the record reads well again."""
+    _, live, _ = [await worker.assign(n) for n in (1, 2, 3)]
+    await worker.finish(3)
+    await worker.welcome()
+    assert worker.reported() == ["a-3"], "a report that the next one takes turns after"
+    worker.log.clear()
+    record = Path(worker.records._assignment_path("a-2"))
+    good = record.read_bytes()
+    await worker.finish(1)
+
+    async def event_and_damage() -> None:
+        await worker.buffer(live)
+        record.write_bytes(b"{")
+
+    worker.while_asked = event_and_damage
+    await worker.session.publish()
+    assert worker.log == [("query", "a-1")], "neither the event nor the outcome"
+
+    record.write_bytes(good)
+    worker.while_asked = None
+    await worker.session.publish()
+    assert worker.events(live) == [1] and worker.reported() == ["a-3", "a-1"]
 
 
 async def sick_beside_healthy(worker: Worker) -> tuple[str, str]:
