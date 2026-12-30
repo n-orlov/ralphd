@@ -42,6 +42,7 @@ pytestmark = pytest.mark.component
 
 HELD = 4000  # events at the start, of which a trim to the middle still leaves more than 64 KiB
 PIECE = 128 * 1024  # what a trim copies in one step
+SCAN_PARTS = 3  # of the steps that a scan is asked for during, so that none of the items runs long
 SUCCEEDED = {"epoch": 1, "outcome": "succeeded", "evidence": "child"}
 
 
@@ -199,20 +200,41 @@ async def scanned_during(root: Path, events: list[dict], step: int):
     return found
 
 
+async def left_by_each_step(root: Path, events: list[dict]) -> list[int]:
+    """How many events the file holds after each step of that trim, where no scan is asked for."""
+    records, path = await buffer_of(root, events, fs=Unsynced())
+    advance = records._trim_step
+    left: list[int] = []
+
+    def counted(trimmed, job):
+        more = advance(trimmed, job)
+        left.append(path.read_bytes().count(b"\n"))
+        return more
+
+    records._trim_step = counted
+    await records.move_watermark(RUN, 1, events[-1]["seq"])
+    await settled(records)
+    return left
+
+
+@pytest.mark.parametrize("part", range(SCAN_PARTS))
 async def test_a_scan_asked_for_during_any_step_of_a_trim_gets_the_next_turn_and_sees_one_whole_file(
-    tmp_path,
+    tmp_path, part: int
 ) -> None:
     # fewer and longer events than `HELD`, to the same bytes: a step costs its bytes and its lines
     events = [padded(seq, 1000) for seq in range(FIRST, FIRST + HELD // 4)]
-    seen: set[int] = set()  # how many events the scans found
-    for step in passes(100, "a trim that has fewer steps than the scan waits for"):
-        if (during := await scanned_during(tmp_path / str(step), events, step + 1)) is None:
-            break
+    left = await left_by_each_step(tmp_path / "clean", events)
+    assert {len(events), 1} < set(left), left  # the old one, the last one, and one between
+    assert left[part::SCAN_PARTS], f"no step of the {len(left)} is left for this part"
+    for step in range(part + 1, len(left) + 1, SCAN_PARTS):
+        during = await scanned_during(tmp_path / str(step), events, step)
+        assert during is not None, f"the trim has no step {step}"
         at, found, held = during
-        assert at == step + 1  # it waited for the running step and for no other
+        assert at == step  # it waited for the running step and for no other
         assert encoded(found) == held and found == events[-len(found) :], step  # one file, whole
-        seen.add(len(found))
-    assert {len(events), 1} < seen, seen  # the old one, the last one, and one between
+        assert len(found) == left[step - 1], step  # as that step left it
+    past = len(left) + 1  # and there is no step that no part asks during
+    assert await scanned_during(tmp_path / str(past), events, past) is None
 
 
 # ---- a link that is revoked during a trim ----------------------------------------------------------------

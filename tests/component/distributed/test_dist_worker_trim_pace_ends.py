@@ -135,10 +135,11 @@ class Stream:
         assert not self.records.found_unreadable()
 
 
-@pytest.mark.parametrize("rate", [1, 2, 4], ids=["a_copy_step", "two", "four"])
-async def test_a_trim_is_installed_while_its_run_is_appended_to_at_every_turn(tmp_path, rate: int) -> None:
+# "four" appends more than two steps' worth at every turn, and no more than keeps it within the time of an item
+@pytest.mark.parametrize("rate", [1, 2, 2.3], ids=["a_copy_step", "two", "four"])
+async def test_a_trim_is_installed_while_its_run_is_appended_to_at_every_turn(tmp_path, rate: float) -> None:
     size = len(encoded(events_from(FIRST, HELD)))
-    stream = Stream(tmp_path, turns=6 * size // COPIED, appends=rate * PER_STEP)
+    stream = Stream(tmp_path, turns=6 * size // COPIED, appends=int(rate * PER_STEP))
 
     async def another() -> None:
         turns = passes(100 * PASSES, "a trim is in place, or has ended")

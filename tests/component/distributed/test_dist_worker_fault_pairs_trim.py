@@ -31,18 +31,30 @@ PAIRS = [
 ] + [("only_torn", first, "trim_the_tail") for first in ("append", "look_up")]
 # the long ones, by the number of their items
 PARTS = {
-    ("longer_torn", "trim_later", "send"): 2,
-    ("longer_started", "trim_later", "send"): 2,
-    ("longer_held", "trim_later", "send"): 2,
-    ("longer_started", "trim_later", "repeat"): 2,
-    ("longer_started", "trim_later", "send_on"): 2,
+    (f"longer_{world}", "trim_later", then): of
+    for world, then, of in (
+        ("held", "send", 6),
+        ("started", "repeat", 8), ("started", "send", 12), ("started", "send_on", 12), ("started", "trim_later", 2),
+        ("torn", "send", 12),
+    )
 }
 
 
-@pytest.mark.parametrize(("world", "first", "then", "part"), in_parts(PAIRS, PARTS))
-async def test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_that_a_late_trim_left_unrecovered(
-    monkeypatch, world: str, first: str, then: str, part: tuple[int, int]
-) -> None:
+def cases_of(sends: bool) -> list:
+    """The items of the pairs that have a send beside the trim, or of all others."""
+    cases = [(world, first, then) for world, first, then in PAIRS if ("send" in (first, then)) == sends]
+    assert cases
+    return in_parts(cases, PARTS)
+
+
+async def trimmed_late(monkeypatch, world: str, first: str, then: str, part: tuple[int, int]) -> None:
     monkeypatch.setattr(layout, "TRIM_AT_ONCE", 0)
     monkeypatch.setattr(layout, "TRIM_STEP", STEP)
     await every_pair(world, first, then, part)
+
+
+@pytest.mark.parametrize(("world", "first", "then", "part"), cases_of(sends=False))
+async def test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_that_a_late_trim_left_unrecovered(
+    monkeypatch, world: str, first: str, then: str, part: tuple[int, int]
+) -> None:
+    await trimmed_late(monkeypatch, world, first, then, part)

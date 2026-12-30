@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import functools
+import json
 import sys
 from collections import OrderedDict
 from pathlib import Path
@@ -31,10 +33,22 @@ COLLABORATORS = {
 }
 # objects that keep nothing for an event
 OPAQUE = {"Lock", "FakeTimer", "Task"}
+SCALARS = frozenset({type(None), bool, int, float, str, bytes, bytearray})
+# of the moments at which what is stored is measured, so that none of the items runs long: together
+# they measure at every moment
+PARTS = 8
+
+
+@functools.cache
+def fields_of(kind: type) -> tuple[str, ...]:
+    # a buffer's `Place.of` is the records' own facts
+    return tuple(field.name for field in dataclasses.fields(kind) if field.name != "of")
 
 
 def stored(value: object) -> tuple[int, int]:
     """The entries that `value` keeps, and their bytes."""
+    if type(value) in SCALARS:
+        return 0, sys.getsizeof(value)
     if isinstance(value, dict):
         parts = [*dict.keys(value), *dict.values(value)]
         entries = len(value)
@@ -42,24 +56,46 @@ def stored(value: object) -> tuple[int, int]:
         kind = next(base for base in (list, tuple, set, frozenset) if isinstance(value, base))
         parts = list(kind.__iter__(value))
         entries = len(parts)
-    elif value is None or isinstance(value, (bool, int, float, str, bytes, bytearray)):
+    elif isinstance(value, (bool, int, float, str, bytes, bytearray)):
         return 0, sys.getsizeof(value)
     elif dataclasses.is_dataclass(value):
-        # a buffer's `Place.of` is the records' own facts
-        parts = [getattr(value, field.name) for field in dataclasses.fields(value) if field.name != "of"]
+        parts = [getattr(value, name) for name in fields_of(type(value))]
         entries = 0
     elif isinstance(value, Inbound):
         parts, entries = list(vars(value).values()), 0
     else:
         assert type(value).__name__ in OPAQUE, f"unmeasured: {value!r}"
         return 0, 0
-    found = [stored(part) for part in parts]
-    return entries + sum(one for one, _ in found), sum(size for _, size in found)
+    size = 0
+    for part in parts:
+        if type(part) in SCALARS:  # most are: no call for each
+            size += sys.getsizeof(part)
+        else:
+            more, its = stored(part)
+            entries += more
+            size += its
+    return entries, size
 
 
 def everything(session: object) -> tuple[int, int]:
     found = [stored(value) for name, value in vars(session).items() if name not in COLLABORATORS]
     return sum(one for one, _ in found), sum(size for _, size in found)
+
+
+def compact(message: dict) -> bytes:
+    """`message` as the codec writes it, where it is plain ASCII and whole numbers."""
+    return json.dumps(message, sort_keys=True, separators=(",", ":")).encode()
+
+
+class Peak(Worker):
+    """The same worker, for which the harness's own reading and writing costs less. The session and the
+    records judge every frame and line that is given to them as they do any."""
+
+    read = staticmethod(json.loads)
+    line = staticmethod(compact)
+
+    async def handle(self, frame_type: str, **fields) -> None:
+        await self.session.handle(compact({"type": frame_type, "link": 1, "attempt": 1, **fields}).decode())
 
 
 class Visits:
@@ -113,19 +149,25 @@ class Visits:
 
 
 class Measured:
-    def __init__(self) -> None:
+    def __init__(self, part: int) -> None:
+        self.part, self.moment = part, 0  # this part measures at every `PARTS`th moment
+        self.measured = 0  # how many moments those were
         self.entries = self.bytes = 0  # the most that was stored
         self.of: dict[str, int] = {"link_ack": 0, "event_ack": 0}  # the most visited for one
 
     def look(self, session: object) -> None:
+        self.moment += 1
+        if self.moment % PARTS != self.part:
+            return
+        self.measured += 1
         entries, size = everything(session)
         self.entries, self.bytes = max(self.entries, entries), max(self.bytes, size)
 
 
-async def drain(root: Path, count: int, *, event_acks: bool) -> Measured:
+async def drain(root: Path, count: int, part: int, *, event_acks: bool) -> Measured:
     """All `count` events are sent and get their link ack, one at a time. With `event_acks` one follows
     every 50, 20 events behind; without, the only ones come once all is sent."""
-    worker, found = Worker(root, {RUN: count}), Measured()
+    worker, found = Peak(root, {RUN: count}), Measured(part)
     await worker.start()
     visits = Visits(worker.session)
     worker.on_send = lambda: found.look(worker.session)
@@ -154,11 +196,15 @@ async def drain(root: Path, count: int, *, event_acks: bool) -> Measured:
     return found
 
 
+@pytest.mark.parametrize("part", range(PARTS))
 @pytest.mark.parametrize("event_acks", [True, False], ids=["event_acks_arrive", "event_acks_lost"])
 async def test_the_session_keeps_and_visits_the_same_at_1000_and_4000_buffered_events(
-    tmp_path, event_acks: bool
+    tmp_path, event_acks: bool, part: int
 ) -> None:
-    small, large = [await drain(tmp_path / str(count), count, event_acks=event_acks) for count in SIZES]
+    small, large = [
+        await drain(tmp_path / str(count), count, part, event_acks=event_acks) for count in SIZES
+    ]
+    assert small.measured >= SIZES[0] // PARTS and large.measured >= SIZES[1] // PARTS, (small.measured, large.measured)
     assert large.entries == small.entries, (small.entries, large.entries)
     # the frames of the window name higher numbers, which is a few digits of each
     assert large.bytes <= small.bytes + 1024, (small.bytes, large.bytes)

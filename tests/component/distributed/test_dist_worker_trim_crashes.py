@@ -48,6 +48,7 @@ HELD = 50  # the events of the buffer: each phase of its trim takes more than on
 TAKEN = FIRST + 28  # the position that makes the trim due
 SENT = 4  # the events that were sent and committed before the trim runs, and whose acks never came
 TRIMS = ("create_temp", "write", "fsync", "rename", "fsync_dir")
+PARTS = 3  # of the steps of a test, so that none of its items runs long: together they run all of them
 
 
 def longer(seq: int) -> dict:
@@ -411,26 +412,34 @@ async def nothing_is_lost(world: World, records: WorkerRecords, *, in_flight: bo
     return more
 
 
+@pytest.mark.parametrize("part", range(PARTS))
 @pytest.mark.parametrize("outcome", OUTCOMES)
 async def test_a_worker_that_ends_at_a_step_of_a_trim_has_every_event_after_its_start(
-    tmp_path, monkeypatch, outcome: str
+    tmp_path, monkeypatch, outcome: str, part: int
 ) -> None:
     recorded, steps = await clean(tmp_path / "clean")
     # before each step, and after it: before whatever is done next
     ends = sorted({at + after for at in steps for after in (0, 1)})
-    left = 0
-    for at in ends:
+    # from the making of each new file to its rename
+    new_files = list(zip(
+        *([at for at in steps if recorded.fs.tried[at][0] == step] for step in ("create_temp", "rename")),
+        strict=True,
+    ))
+    assert new_files
+    assert ends[part::PARTS], f"no end of the {len(ends)} is left for this part"
+    for at in ends[part::PARTS]:
         world = await World(tmp_path / str(at)).open()
         world.fs.at, world.fs.ends = at, True
         with contextlib.suppress(Gone):
             world.trim()
         assert world.fs.dead, f"the process did not end at {recorded.operations()[at - recorded.from_here]}"
         world.fs.lose_power(outcome)
-        left += bool(leftovers(world))
+        # the new file is left behind by an end after its making and before its rename, where names are kept
+        between = any(made < at <= renamed for made, renamed in new_files)
+        assert bool(leftovers(world)) == (OUTCOMES[outcome][0] and between), at
         records = await start(world, monkeypatch)
         assert leftovers(world) == [], recorded.operations()[at - recorded.from_here]
         await nothing_is_lost(world, records, in_flight=True)
-    assert left or not OUTCOMES[outcome][0], "no end left the new file behind"
 
 
 async def failing_steps(root: Path) -> tuple[World, list[int]]:
@@ -441,15 +450,17 @@ async def failing_steps(root: Path) -> tuple[World, list[int]]:
     return recorded, sorted({*steps, appends[0], appends[-1]})
 
 
+@pytest.mark.parametrize("part", range(PARTS))
 @pytest.mark.parametrize("outcome", OUTCOMES)
 @pytest.mark.parametrize("when", ["at_once", "after_more_events"])
 async def test_a_failed_step_of_a_trim_and_then_a_power_loss_lose_nothing(
-    tmp_path, monkeypatch, when: str, outcome: str
+    tmp_path, monkeypatch, when: str, outcome: str, part: int
 ) -> None:
     recorded, steps = await failing_steps(tmp_path / "clean")
-    unconfirmed = 0
     # the last is the rename once more: it says it failed, and was done
-    for case, at in enumerate([*steps, None]):
+    cases = list(enumerate([*steps, None]))[part::PARTS]
+    assert cases, f"no step of the {len(steps) + 1} is left for this part"
+    for case, at in cases:
         name = "a rename that was done" if at is None else recorded.operations()[at - recorded.from_here]
         world = await World(tmp_path / str(case)).open()
         if at is None:
@@ -466,6 +477,7 @@ async def test_a_failed_step_of_a_trim_and_then_a_power_loss_lose_nothing(
         world.fs.lose_power(outcome)
         records = await start(world, monkeypatch)
         # the append that failed may have left its line, which was never sent
-        unconfirmed += await nothing_is_lost(world, records, in_flight=when == "at_once")
-    # a line whose sync failed is there after the loss that keeps it, and only then
-    assert bool(unconfirmed) == (when == "at_once" and OUTCOMES[outcome][1])
+        unconfirmed = await nothing_is_lost(world, records, in_flight=when == "at_once")
+        # a line whose sync failed is there after the loss that keeps it, and only then
+        of_an_append = at is not None and recorded.fs.tried[at] == ("fsync", recorded.buffer)
+        assert unconfirmed == (when == "at_once" and OUTCOMES[outcome][1] and of_an_append), name
