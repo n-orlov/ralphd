@@ -1501,15 +1501,16 @@ was when it started reading. If so it removes what it has read, also where the w
 then. It first judges, as a read does, each line it is going to remove, also one that was read before the
 trim was due. It then copies the rest into a new file, up to the end of the old one, and judges each of
 these lines too, and that a torn line after them is one still. An event that is appended during the copy
-goes to the old file as ever, is judged there and copied like the others; but once it is durable, as many
-bytes are copied on as it added, at most 256 KiB at one turn, before the next event is appended. So what
-is left to copy does not grow, whatever the length and number of the events, and other writes and the trim
-itself get turns between them. A damaged line, the last one included, stops the trim, which changes
-nothing, and the buffer is found unreadable, as it is where the file is not as long as what was appended
-to it: so the last event that can be read is never trimmed away. Where such a line is found by what is
-copied on after an append, that event is buffered, and the next append is refused, as after any failed
-read of the buffer. The new file is synced piece by piece and put in the buffer's place with one rename
-and a sync of the directory, so a reader sees the old file or the new one.
+goes to the old file as ever and is copied like the others; but before it is written, at least as many
+bytes of what the file already holds are copied on as it adds, in whole lines, each judged, at most
+256 KiB at one turn. So what is left to copy does not grow, whatever the length and number of the events,
+and other writes and the trim itself get turns between those turns. Where that reaches the end of the
+file, the new file takes the buffer's place before the event is written. A damaged line, the last one
+included, stops the trim, which changes nothing, and the buffer is found unreadable, as it is where the
+file is not as long as what was appended to it: so the last event that can be read is never trimmed away.
+Where an append meets such a line, or fails to read the buffer, on the way, it is refused and writes
+nothing. The new file is synced piece by piece and put in the buffer's place with one rename and a sync
+of the directory, so a reader sees the old file or the new one.
 
 Once that is done it looks at the watermark again and goes on where another trim is due: by the same rule,
 or where what is left is at most 64 KiB. A trim that stopped short of the watermark is besides followed by

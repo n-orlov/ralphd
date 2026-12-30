@@ -258,23 +258,30 @@ def trimmed_later(world: World) -> bool:
 
 
 async def append_and_copy(world: World, seq: int) -> None:
-    """Append the event `seq`. It is durable before the trim copies on for it, which is a step of the trim:
-    what fails there is none of the append."""
-    records, path, said = world.records, world.records._buffer_path(RUN, 1), []
-    copy = records._copy_after
+    """Append the event `seq`. The trim copies on for it before, which is a step of the trim: a check that
+    fails there refuses the append, which changes nothing. Its turns are the append's but for that copying,
+    and what runs between them and after them is the trim's."""
+    records, path = world.records, world.records._buffer_path(RUN, 1)
+    copy, turn = records._copy_for, records._buffer_event
 
-    def after_the_append(*given) -> int:
-        if not said:
-            said.append(seq)
-            world.say(f"event {seq} buffered", buffered(path, seq), path)
+    def copying(*given) -> int:
         world.fs.between(appends=False)
-        return copy(*given)
+        left = copy(*given)
+        world.fs.between(appends=True)
+        return left
 
-    records._copy_after = after_the_append
+    def appending(*given) -> int:
+        world.fs.between(appends=True)
+        left = turn(*given)
+        world.fs.between(appends=False)
+        return left
+
+    records._copy_for, records._buffer_event = copying, appending
     try:
         await records.buffer_event(event(seq))
     finally:
-        del records._copy_after
+        del records._copy_for, records._buffer_event
+    world.say(f"event {seq} buffered", buffered(path, seq), path)
 
 
 async def trim_while_appending(world: World) -> None:
@@ -291,9 +298,7 @@ async def trim_while_appending(world: World) -> None:
             job = records._trims.get(path)
             if first or (job is not None and job.fd is not None):
                 seq = last_of(world.fs.data(path)) + 1
-                world.fs.between(appends=True)  # the append and the steps before it are each a whole step
-                await append_and_copy(world, seq)
-                world.fs.between(appends=False)
+                await append_and_copy(world, seq)  # its turns and the steps between them are whole steps
             first = False
             await asyncio.sleep(0)  # the trim takes its step
     finally:
