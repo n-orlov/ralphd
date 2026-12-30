@@ -256,6 +256,7 @@ async def test_a_link_that_is_revoked_during_a_trim_sends_no_frame_and_takes_no_
         revoke()
     elif revoked_at == "a_launcher_query":
         session.window = 0  # no event goes, so the query comes before any frame
+        session.clock.advance(session.retransmit_interval)  # the query that failed is due again
         await session.publish()
     else:
         await link.ack()  # the window opens, and the send of the next event meets the revocation

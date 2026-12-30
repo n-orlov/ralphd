@@ -23,6 +23,7 @@ from ralphd.dist.worker.records import WorkerRecords
 from ralphd.dist.worker.session import Session
 from ralphd.testing.distfake import manifests
 from ralphd.testing.distfake.clock import FakeClock
+from ralphd.testing.distfake.counting import passes
 from ralphd.testing.distfake.launcher_answers import reply
 
 pytestmark = pytest.mark.component
@@ -124,9 +125,21 @@ class Worker:
         return f"a-{n}"
 
     async def drained(self) -> None:
+        """One `publish`, then until no query of the launcher is open and nothing that an ack or an
+        answer started still runs."""
         await self.session.publish()
-        while self.acks:
-            await self.acks.pop()
+        await self.idle()
+
+    async def idle(self) -> None:
+        for _ in passes(2000, "no query open and no publish left"):
+            running = [*self.acks, *self.session._again]
+            if self.session._asking is not None:
+                running.append(self.session._asking[1])
+            if not running:
+                return
+            self.acks.clear()
+            await asyncio.gather(*running)
+            await asyncio.sleep(0)  # a task that has ended leaves the session's set
 
     def events(self, run: str) -> list[int]:
         return [one["events"][0]["seq"] for one in self.sent if one["type"] == "events" and one["run"] == run]

@@ -1915,8 +1915,8 @@ makes it durable or fails. A restart changes none of this: a tuple a process fin
 whose directory sync failed before it started, so no `hello` or `finished` frame of that process carries it
 until that process has synced the record itself. It is reported two ways: in the record's entry of every `hello`, and in a
 `finished` frame once per welcomed link, each beside the launcher's state, outcome, evidence and mark as
-read for that delivery. A launcher that cannot be read is asked again each retransmit interval before the
-frame is sent.
+read for that delivery. A launcher that cannot be read is asked again at the next retransmit interval, at no
+acknowledgement, and the frame is sent once it answers ("Links", paragraph "Events").
 
 **The controller's checks** (`ralphd.dist.controller.completion`) are the same for a manifest entry and a
 `finished` frame, each against the tuple's own assignment:
@@ -2238,6 +2238,14 @@ frame goes after its events while they can get a frame, and before the rest of t
 full; the controller then keeps the completion pending until they are committed. A lost
 history, a source that cannot be read and a launcher's refusal cost their own run its turn or its report,
 not another's.
+
+A report's query to the launcher is made apart from the sending, one at a time. Neither the handling of the
+link's frames nor the ingestor waits for its answer: while it is open, events are sent as the window allows,
+acknowledgements take effect, frames are repeated and positions asked, and the query is not made again. The
+report goes once it is answered. A query without a usable answer is due again at the next retransmit
+interval, never at an acknowledgement. When a link's connection ends, its open query is given up at once,
+also while the handling of a frame waits for the launcher behind it, so the next link's scan is not held up
+by it, and a late answer sends nothing.
 
 The controller sends the committed position in an `event_ack` after applying events, and in answer to a
 `position_query` of the installation's own assignment. A query changes nothing, so it is answered under a

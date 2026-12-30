@@ -53,7 +53,8 @@ class Dialled:
 
 
 async def controller_end(connection, peers: list) -> None:
-    """The opening and the welcome, and then nothing: no frame of the worker's is acknowledged."""
+    """The opening, the welcome and a resumed assignment, whose predecessor the worker's handler asks the
+    launcher about, and then nothing: no frame of the worker's is acknowledged."""
     await connection.recv()
     await connection.send(frames.encode_frame("proceed", catalogue=manifests.CATALOGUE).decode())
     await connection.recv()
@@ -62,13 +63,17 @@ async def controller_end(connection, peers: list) -> None:
         positions=[],
     )
     await connection.send(welcome.decode())
+    resumed = frames.encode_frame(
+        "assignment", link=1, attempt=1, number=1, **manifests.assignment_frame(2, epoch=2)
+    )
+    await connection.send(resumed.decode())
     peers.append(connection)
     await connection.wait_closed()
 
 
 async def all_there_is_to_say(session: Session) -> None:
     """Each frame that a session sends by itself or for the ingestor and the commands."""
-    await session.publish()  # after the handler, which has the turn
+    await session.publish()
     await session.report({"id": 1, "kind": manifest.HISTORY_KIND, "body": {}})
     await session.live(BINDING)
     await session.result("c-1", BINDING, {"answer": "applied", "result": {}, "source": "live"})
@@ -102,14 +107,16 @@ async def test_a_connection_that_goes_during_a_trim_and_a_launcher_query_takes_n
             read_out.set()
 
     async def query(run: str, assignment: str) -> dict:
-        asked.set()
+        if run != RUN:  # the handler's: it waits, the report's query open beside it
+            asked.set()
         await answered.wait()
         return reply("exited", outcome="succeeded", evidence="child")
 
     def session(send) -> Session:
         sessions.append(
             Session(
-                store=records, launches=None, send=send, node="node-a", identity="inst-a", clock=scanner.clock,
+                store=records, launches=SimpleNamespace(revoke=lambda _: None, grant=lambda _: None),
+                send=send, node="node-a", identity="inst-a", clock=scanner.clock,
                 retransmit_interval=5, read_event=lambda record: {"n": record["seq"]}, read_launcher=query,
                 heartbeat_interval=5,
             )
@@ -128,7 +135,7 @@ async def test_a_connection_that_goes_during_a_trim_and_a_launcher_query_takes_n
         try:
             await wait_for_event_async(lambda: asked.is_set() or None, what="the launcher query")
             (link,), (one,), (peer,) = links, sessions, peers
-            assert one._number == EVENT_WINDOW  # the handler of the welcome waits, its events sent
+            assert one._number == EVENT_WINDOW  # the welcome's events are sent, and the handler waits
             await records.move_watermark(RUN, 1, MIDDLE)
             await copying(records, path)
             async with records.serializer.scan():  # no step of the trim runs until the link has ended

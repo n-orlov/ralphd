@@ -696,7 +696,7 @@ async def _keys_named(controller, held, dials: int) -> list:
             "backoff_base": 1, "backoff_ceiling": 1,
         }
         dialling = asyncio.ensure_future(worker_link.stay_linked(
-            scanner, config, lambda send: SimpleNamespace(handle=handled, close=lambda: None),
+            scanner, config, lambda send: SimpleNamespace(handle=handled, let_go=lambda: None, close=lambda: None),
             jitter=lambda: 0.0, keys=lambda: held,
         ))
         try:

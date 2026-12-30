@@ -651,6 +651,9 @@ async def test_one_timeout_covers_the_upgrade_the_hello_and_the_welcome(capsys) 
             async def handle(self, message: str) -> None:
                 raise AssertionError(message)
 
+            def let_go(self) -> None:
+                pass
+
             def close(self) -> None:
                 pass
 
