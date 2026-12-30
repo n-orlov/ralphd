@@ -1,5 +1,9 @@
 """The worker's ingestion of an engine's events into its buffer (PRD P.10).
 
+A look reads the records that owe something (`WorkerRecords.owing`): the ``pending`` and ``live``
+ones, and those whose completion tuple is not yet made durable. No finished assignment besides is read
+or asked about.
+
 For each ``pending`` or ``live`` record whose engine the launcher identifies (``live``, or ``exited``
 even where the worker never read ``live``; a ``starting`` one is waited for), `read_history` takes the
 source's new complete lines up to the engine's durable mark [``ingest_within_mark``] and recomputes
@@ -21,8 +25,10 @@ A launcher state that only a manifest can tell the controller of has no frame of
 and never again for that assignment.
 
 `Ingestor.run` looks again every `INGEST_PAUSE` seconds for as long as an engine is starting or live,
-or something could not be read, and otherwise sleeps until it is woken: by a launcher that took a
-start, or by a frame of a link. An exited engine's source is read once.
+the launcher cannot tell what became of one, something could not be read or written, a ``pending`` record that never started lacks a condition of
+its tuple, or a `hello` is still due, and otherwise sleeps until it is woken: by a launcher that took
+a start, a command answered, a welcomed link, an assignment or command applied, or a record that owes
+its completion again. No acknowledgement wakes it. An exited engine's source is read once.
 
 After each look `Ingestor` asks for the completion tuple (``ralphd.dist.worker.completion``), of an
 exited engine and of an assignment the launcher never started, and writes it into the record before
@@ -33,6 +39,9 @@ A history that is **unavailable** is never taken short: nothing more of it is bu
 report, one of `CASES`, goes to the evidence log and from there to the controller, on the live link
 at once and in every `hello` until it is acknowledged. The controller holds the run
 ``history_unavailable``.
+
+A link that finds a history unavailable while it sends tells `history_lost`, so that nothing more of it
+is taken whether or not the report is acknowledged before the next look.
 
 `read_event` reads one buffered event back to send it (``ralphd.dist.worker.session``).
 """
@@ -249,6 +258,10 @@ class Ingestor:
         """Look again now."""
         self._wake.set()
 
+    def history_lost(self, assignment: str) -> None:
+        """A link has logged the history of `assignment` unavailable: nothing more of it is taken."""
+        self._done.add(assignment)
+
     async def run(self) -> None:
         """Ingest at once, at each `wake` and, while `ingest` asks for it, after every
         `INGEST_PAUSE` seconds, until cancelled."""
@@ -262,11 +275,11 @@ class Ingestor:
                     timer.cancel()
 
     async def ingest(self) -> bool:
-        """One look at every record that may have events to take, then every unacknowledged report
+        """One look at every record that owes something, then every unacknowledged report
         handed to `report`. Whether to look again without being woken: what cannot be read or written
         now is tried again, and a starting or live engine may have more."""
         try:
-            records = self.store.assignments()
+            records = self.store.owing()
             self._done.update(entry["body"]["assignment"] for entry in self._reports())
         except (OSError, ScanFailed, UnreadableRecord) as exc:
             print(f"worker: nothing is ingested: {exc}", file=sys.stderr, flush=True)
@@ -316,10 +329,11 @@ class Ingestor:
             record = self.store.durable_assignment(assignment) or record
         self._tell(record, reply["state"])
         if reply["state"] in frames.NEVER_STARTED_OUTCOME:
-            await self._complete(record, reply)
-            return False
+            # a tuple that lacks a condition is still owed: the next look asks again
+            return not await self._complete(record, reply) and record["state"] == "pending"
         if reply["state"] not in ("live", "exited"):
-            return reply["state"] == "starting"
+            # what the launcher cannot tell now may be told at a later look, at no other bidding
+            return reply["state"] == "starting" or reply["state"] in UNPROVEN
         if self.store.live_owed(assignment) or (reply["state"] == "live" and record["state"] == "pending"):
             # no await between the write and `live`: a write that waited for a scan's turn then
             # finds the session of that scan's link
@@ -346,6 +360,8 @@ class Ingestor:
         await self.store.record_source(run, epoch, *identity)
         for event in events:
             await self.store.buffer_event(event)
+        if assignment in self._done:  # a link found the history lost meanwhile: no tuple is built on it
+            return False
         await self._complete(record, reply)
         if reply["state"] == "live":
             return True
@@ -357,14 +373,15 @@ class Ingestor:
         alone."""
         assignment = record["assignment"]
         lost = record["state"] == "live" and (state == "none" or state in frames.NEVER_STARTED_OUTCOME)
-        if self.unproven is None or assignment in self._told | self._due or not (state in UNPROVEN or lost):
+        asked = assignment in self._told or assignment in self._due
+        if self.unproven is None or asked or not (state in UNPROVEN or lost):
             return
         self._due.add(assignment)
         print(f"worker: a new hello is due: the launcher reads {assignment} {state}", file=sys.stderr, flush=True)
 
-    async def _complete(self, record: Mapping[str, Any], reply: Mapping[str, Any]) -> None:
+    async def _complete(self, record: Mapping[str, Any], reply: Mapping[str, Any]) -> bool:
         """Write the completion tuple of `record` into it, when `reply` and what was ingested give
-        one."""
+        one; whether they did."""
         run, epoch = record["run"], record["epoch"]
         built = completion.construct(
             record,
@@ -375,6 +392,7 @@ class Ingestor:
         )
         if built is not None:
             await self._write_completion(record, *built, reply["reason"])
+        return built is not None
 
     async def _write_completion(
         self, record: Mapping[str, Any], state: str, held: Mapping[str, Any], reason: str | None

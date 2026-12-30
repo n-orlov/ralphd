@@ -26,7 +26,9 @@ pytestmark = pytest.mark.component
 RUN = ("run-1", 1)
 SIZES = (1000, 4000)
 # what the session is given: what these keep is theirs
-COLLABORATORS = {"store", "launches", "send", "clock", "read_event", "read_launcher", "commands", "handled", "over"}
+COLLABORATORS = {
+    "store", "launches", "send", "clock", "read_event", "read_launcher", "commands", "handled", "history_lost", "over",
+}
 # objects that keep nothing for an event
 OPAQUE = {"Lock", "FakeTimer", "Task"}
 

@@ -432,6 +432,9 @@ class WorkerRecords:
         self._lines: dict[str, dict[bytes, dict[str, Any]]] = {}
         self._marking: set[str] = set()  # assignments whose `mark_live` has not succeeded yet
         self._completed: set[str] = set()  # those whose completion tuple this process made durable
+        # told when a record that could not be read, or was not there, leaves such a tuple to be made
+        # durable again
+        self.owed_again: Callable[[], None] | None = None
         self._evidence_synced = False  # whether this process made the logged entries durable
         self._evidence: dict[int, _Entry] = {}  # id -> its facts
         self._same: dict[str, set[int]] = {}  # `_sameness` -> the ids of its entries
@@ -444,6 +447,8 @@ class WorkerRecords:
         self._assigned: dict[str, _Assigned] = {}  # assignment record path -> its facts
         self._of_run: dict[str, set[str]] = {}  # run -> the paths of its records
         self._pending: set[str] = set()  # the paths of the records last found ``pending``
+        # the paths of the records a look may have something to do for (`owing`)
+        self._to_visit: set[str] = set()
         # the record paths to read again and make durable before the next use, with their run where known
         self._void: dict[str, str | None] = {}
         # directories not made durable: made and not yet seen durably there, or found not there
@@ -574,6 +579,7 @@ class WorkerRecords:
                 self._marking.discard(record["assignment"])
             elif record["state"] in manifest.COMPLETE_STATES:
                 self._completed.add(record["assignment"])
+                self._to_visit.discard(self._assignment_path(record["assignment"]))
         return found
 
     def _note_at(self, name: str, path: str, record: Mapping[str, Any] | None) -> None:
@@ -989,7 +995,10 @@ class WorkerRecords:
         held = self._forget(path)
         if held is not None:
             self._void[path] = held.run
-            self._completed.discard(held.assignment)
+            if held.assignment in self._completed:
+                self._completed.discard(held.assignment)
+                if self.owed_again is not None:
+                    self.owed_again()
 
     def _lose_unlisted(self, entries: Iterable[str]) -> None:
         """`_lose` each record that is held and not among the `entries` of its directory."""
@@ -1001,6 +1010,7 @@ class WorkerRecords:
         held = self._assigned.pop(path, None)
         if held is not None:
             self._pending.discard(path)
+            self._to_visit.discard(path)
             self._of_run[held.run].discard(path)
             if not self._of_run[held.run]:
                 del self._of_run[held.run]
@@ -1016,6 +1026,8 @@ class WorkerRecords:
         self._of_run.setdefault(record["run"], set()).add(path)
         if record["state"] == "pending":
             self._pending.add(path)
+        if record["state"] not in manifest.COMPLETE_STATES or self.completion_owed(record["assignment"]):
+            self._to_visit.add(path)
 
     def _load(self, *, start: bool = False) -> None:
         """Read the facts of every assignment record that has none, and make those records durable: at
@@ -1089,6 +1101,14 @@ class WorkerRecords:
 
     def assignments(self) -> list[dict[str, Any]]:
         return self._every_record(self._not_owed)
+
+    def owing(self) -> list[dict[str, Any]]:
+        """The records a look may have something to do for, in the order of `assignments`: those last
+        found ``pending`` or ``live``, and those with a tuple this process has not made durable. Each is
+        read from disk. Of the others, only one that is owed a new reading is read."""
+        self._resolve(None, self._not_owed)
+        found = [self._assignment_at(path, self._not_owed) for path in sorted(self._to_visit)]
+        return [record for record in found if record is not None]
 
     def _not_owed(self, record: Mapping[str, Any]) -> bool:
         """Whether a read confirms a void `record` itself. One whose move to ``live`` or whose tuple is

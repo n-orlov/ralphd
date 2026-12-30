@@ -453,7 +453,8 @@ async def serve_forever(worker: Worker, config: dict[str, Any], installation: In
             read_event=read,
             read_launcher=launcher.query,
             attempt=worker.store.attempt(),  # the dial that has just said its `hello`
-            handled=ingestor.wake,  # a welcomed link may have reports to carry
+            handled=ingestor.wake,  # what was applied, never an acknowledgement
+            history_lost=ingestor.history_lost,
             heartbeat_interval=config["heartbeat_interval"],
             commands=commands,
         )
@@ -472,6 +473,7 @@ async def serve_forever(worker: Worker, config: dict[str, Any], installation: In
         await commands.reissue(marked)
         async with asyncio.TaskGroup() as running:
             worker.store.task_group = running  # a delayed trim ends with this worker
+            worker.store.owed_again = ingestor.wake
             running.create_task(launches.run())
             running.create_task(ingestor.run())
             running.create_task(
@@ -485,6 +487,7 @@ async def serve_forever(worker: Worker, config: dict[str, Any], installation: In
             )
     finally:
         worker.store.task_group = None
+        worker.store.owed_again = None
         readers.pool.close()
         commands.close()
         await launcher.close()

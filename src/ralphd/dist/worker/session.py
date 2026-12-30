@@ -139,6 +139,7 @@ class Session:
         retransmit_interval: float,
         read_event: ReadEvent | None = None,
         handled: Callable[[], None] = lambda: None,
+        history_lost: Callable[[str], None] = lambda assignment: None,
         window: int = EVENT_WINDOW,
         heartbeat_interval: float | None = None,
         read_launcher: ReadLauncher | None = None,
@@ -147,7 +148,10 @@ class Session:
     ) -> None:
         """One link's, `send` writing to it; `node` and `identity` are this installation's. Without
         `read_event` no event is sent, and without `read_launcher` no `finished` frame. `handled` is
-        told after each frame but a heartbeat, and once what held a report back reads well again. Without
+        told of what may give a look of the ingestor work: a welcome, an assignment made durable, a
+        command answered at once, and once what held a report back reads well again; never of an
+        acknowledgement. `history_lost` is told of each assignment whose history was logged
+        unavailable while its events were sent. Without
         `heartbeat_interval` no heartbeat is sent.
         `attempt` is the number of the dial whose `hello` went over this link, which every frame of it
         names; without it the first `welcome` is taken for the link's. Without `commands` a `command` or
@@ -164,6 +168,7 @@ class Session:
         self.attempt = attempt
         self.commands = commands
         self.handled = handled
+        self.history_lost = history_lost
         self.window = window
         self.heartbeat_interval = heartbeat_interval
         self._beat: Timer | None = None  # of the next heartbeat
@@ -232,7 +237,6 @@ class Session:
         ) as exc:
             # an unreadable record is left as it is: the next scan meets it and fails
             raise Unacceptable(str(exc)) from None
-        self.handled()
 
     def owes_answer(self) -> bool:
         """Whether a command's answer sent on this link, still up, awaits its link ack."""
@@ -473,7 +477,12 @@ class Session:
         except HistoryUnavailable as lost:
             self._lost.add(key)
             body = {"run": run, "epoch": epoch, "assignment": assignment, "case": lost.case}
-            found = await self.store.log_evidence(manifest.HISTORY_KIND, body)
+            try:
+                found = await self.store.log_evidence(manifest.HISTORY_KIND, body)
+            except (ScanFailed, UnreadableRecord, OSError):
+                self.handled()  # a look sends what did get written, and meets the loss itself otherwise
+                raise
+            self.history_lost(assignment)
             await self.report({"id": found, "kind": manifest.HISTORY_KIND, "body": body})
             return None
         return assignment, event, content
@@ -677,8 +686,11 @@ class Session:
         self._catalogue = catalogue
         self._link = (frame.link, frame.attempt)
         self._next_beat()  # before anything that may wait on the peer
-        await self._report_refused()
-        await self.publish()
+        try:
+            await self._report_refused()
+            await self.publish()
+        finally:
+            self.handled()  # a look sends the evidence that was due before this welcome
 
     async def _numbered(self, frame: frames.Frame, message: str) -> None:
         again = self._inbound.offer(frame.number, message)
@@ -711,7 +723,10 @@ class Session:
         except OSError as exc:  # what cannot be recorded is not acknowledged: the welcome brings it again
             raise Unacceptable(f"command {frame['command']!r} cannot be recorded: {exc}") from None
         if reply is not None:
-            await self.result(frame["command"], binding, reply)
+            try:
+                await self.result(frame["command"], binding, reply)
+            finally:
+                self.handled()
 
     async def _link_acked(self, frame: frames.Frame) -> None:
         for one in frame["dispositions"]:
@@ -798,8 +813,12 @@ class Session:
                 return
         await self.store.accept(frame.fields)
         binding = {name: frame[name] for name in ("run", "epoch", "assignment")}
-        if await self._send_numbered("accepted", **binding) and launchable:  # one that did not go grants no launch
-            self.launches.grant(frame["assignment"])
+        try:
+            # one that did not go grants no launch
+            if await self._send_numbered("accepted", **binding) and launchable:
+                self.launches.grant(frame["assignment"])
+        finally:
+            self.handled()  # the record is durable, whatever became of `accepted` and of the launch
 
     async def _predecessor(self, frame: frames.Frame) -> tuple[bool, str | None]:
         """Whether a resumed assignment is still to be launched and, when it is, what does not show

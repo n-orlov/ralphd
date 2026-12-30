@@ -1602,7 +1602,8 @@ of a buffer is read when its event is sent. The whole file is read when it is tr
 than 64 KiB is only once its trim is due, and at the first use of which memory holds nothing. An
 assignment record is read by every use that rests on it, each new `events` frame of its run and epoch and
 its `finished` report among them, by the first sending of events on a link, and by each look of the
-ingestor. An unacknowledged evidence entry
+ingestor while the record is `pending` or `live` or its tuple is still to be made durable. An
+unacknowledged evidence entry
 is read when the log's entries are sent; an acknowledged one by a refusal of the same observation. A
 `hello` reads them all, so each is found by the next one at the latest. From the moment one is found until it has been read well again no outcome is reported: no
 `finished` frame is handed to the link, of that run or any other, and a `hello` fails its scan. One that
@@ -1841,9 +1842,26 @@ bytes past it are (`final_mark_equals_source`). It checks that the source is the
 file the mark names, and the one it read first, which it records, and recomputes the chained hash from the last buffered
 event up to the mark, which it must equal, before it buffers any of the new lines
 (`prefix_verified_before_send`). Each buffered record keeps the line's offsets, hash and chain, so a
-restarted worker, or one that trimmed its buffer, goes on from verified state. It looks again every
-second while an engine is starting or live or something cannot be read, and reads an exited engine's
-source once.
+restarted worker, or one that trimmed its buffer, goes on from verified state. It reads an exited
+engine's source once.
+
+**What a look visits.** A look reads the records that owe something: the `pending` and `live` ones, and
+those whose completion tuple this process has not yet made durable. It also hands every unacknowledged
+history report to the link and asks for each `hello` that is still due. No other finished assignment is
+read from disk, asked of the launcher or walked in memory. A new process owes every recorded tuple one
+such confirmation, by its first look or a `hello`'s scan.
+
+**What wakes the ingestor.** It looks at its start and again every second while an engine is starting or
+live, the launcher reads one `ambiguous` or `unreadable`, something cannot be read or written, a
+`pending` record whose engine never started lacks a condition of its tuple, or a `hello` is still due.
+Otherwise it sleeps until it is woken: by a launcher that took a start; by a welcomed link; by an
+assignment made durable, launched or not, also where its `accepted` could not be sent; by a command's
+answer, given at once or by its execution; by an abort that a new process sent again and the launcher
+took; by a record that becomes unreadable or missing after its tuple was durable; by a history report
+that a link could not write; and once what held a report back reads well again. No link ack, event ack
+or other acknowledgement wakes it. A wake during a look is followed by another look. A link that finds a
+history unavailable while it sends events tells the ingestor, which takes nothing more of that
+assignment, also where the report is acknowledged before the next look.
 
 **The record goes `live`.** When the launcher reads the engine of a `pending` record `live`, the worker
 first writes the record `live`, durably, then sends one `live` frame on its welcomed link, and only then
