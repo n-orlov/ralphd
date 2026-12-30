@@ -100,6 +100,7 @@ class PairFilesystem(Filesystem):
         self._kept: dict[str, dict[str, _File | None]] = {root: {}}  # directory -> its synced entries
         self._open: dict[int, tuple[str, _File]] = {}
         self._made = 0
+        self._wrote: dict[int, int] = {}  # a new file that `write` goes on in -> how far it is
         self.failing: Callable[[str, str], bool] = lambda step, path: False  # each time, with EIO
         self.noted: list[tuple[str, str]] = []  # (step, path), of one attempt
         self.fault: Fault | None = None
@@ -123,7 +124,10 @@ class PairFilesystem(Filesystem):
         self.refused.clear()
 
     def _try(self, step: str, path: str) -> None:
+        # on a new file that has not taken the place of one that is appended to, which stays as it was
+        beside = step == "create_temp" or (step != "rename" and path in self._target)
         path = self._target.get(path, path)
+        beside = beside and path.endswith(APPENDED)
         fault, at = self.fault, len(self.noted)
         self.noted.append((step, path))
         if fault is not None and fault.at == at:
@@ -131,10 +135,12 @@ class PairFilesystem(Filesystem):
                 f"{fault} is now {step} {path}: the attempts are not alike"
             )
             self.fired = True
-            self._failed(step, path)
+            if not beside:
+                self._failed(step, path)
             raise (_HalfDone if fault.part else OSError)(errno.EIO, f"no {step}", path)
         if self.failing(step, path):  # as the making of a world has it
-            self._failed(step, path)
+            if not beside:
+                self._failed(step, path)
             raise OSError(errno.EIO, f"no {step}", path)
         if step in WRITES and (path in self.ended or os.path.dirname(path) in self.ended):
             self.wrong.append(f"{step} of {os.path.relpath(path, self.root)} by the attempt that failed on it")
@@ -175,6 +181,13 @@ class PairFilesystem(Filesystem):
             )
         }
         self.refused.append((step, path, done))
+
+    def between(self, appends: bool) -> None:
+        """One of the whole steps of an attempt that has several is done: what a failed check of it
+        refuses is judged now, and is none of the next, which appends to a buffer or does not."""
+        self.over()
+        self.before, self.appends = self.files(), appends
+        self.ended.clear()
 
     def over(self) -> None:
         """The attempt ended: find each file that it changed although a check of it failed, whether before
@@ -304,16 +317,31 @@ class PairFilesystem(Filesystem):
         self._try("create_temp", os.path.join(directory, name))
         path = os.path.join(directory, f".{name}.{self._made}.tmp")
         self._target[path] = os.path.join(directory, name)
-        return self._new(path), path
+        fd = self._new(path)
+        self._wrote[fd] = 0
+        return fd, path
 
     def write(self, fd: int, data: bytes) -> None:
+        at = self._wrote.get(fd)
+        self._put(fd, at, data)
+        if at is not None:
+            self._wrote[fd] = at + len(data)
+
+    def write_at(self, fd: int, offset: int, data: bytes) -> None:
+        self._put(fd, offset, data)
+
+    def _put(self, fd: int, offset: int | None, data: bytes) -> None:
+        """Write `data` to the file of `fd`, at `offset` or at its end."""
         path, file = self._open[fd]
+        half = None
         try:
             self._try("write", path)
         except _HalfDone as exc:
-            file.data += data[: len(data) // 2]
-            raise OSError(exc.errno, exc.strerror, exc.filename) from None
-        file.data += data
+            data, half = data[: len(data) // 2], exc
+        at = len(file.data) if offset is None else offset
+        file.data = file.data[:at].ljust(at, b"\0") + data + file.data[at + len(data) :]
+        if half is not None:
+            raise OSError(half.errno, half.strerror, half.filename) from None
 
     def fsync(self, fd: int) -> None:
         path, file = self._open[fd]
@@ -321,6 +349,7 @@ class PairFilesystem(Filesystem):
         file.synced = file.data
 
     def close(self, fd: int) -> None:
+        self._wrote.pop(fd, None)
         os.close(fd)  # also where it then says it failed
         self._try("close", self._open.pop(fd)[0])
 
@@ -457,19 +486,33 @@ def _whole(path: str, data: bytes | None) -> bytes:
     return data[: data.rfind(b"\n") + 1] if path.endswith(APPENDED) else data
 
 
+def _on_the_way(found: bytes, was: bytes, wanted: bytes) -> bool:
+    """Whether `found` is on the way from `was` to `wanted` in a file that is appended to and trimmed in
+    one use: it has all of `was` and a part of what `wanted` appends, trimmed off as far as `wanted` is,
+    or not yet."""
+    at = 0  # where in `was` the lines start that `wanted` begins with: what is below is trimmed off
+    while at < len(was) and not wanted.startswith(was[at:]):
+        at = was.index(b"\n", at) + 1
+    if at == len(was) and was:  # nothing of `was` is in `wanted`
+        return found.startswith(was) and wanted.startswith(found)
+    history = was + wanted[len(was) - at :]
+    return any(history[cut:].startswith(found) and cut + len(found) >= len(was) for cut in (0, at))
+
+
 def left_wrong(
     before: dict[str, bytes], now: dict[str, bytes], after: dict[str, bytes], appends: bool
 ) -> list[str]:
     """The files that an attempt which a failure ended left neither as they were in `before`, nor as they
     are `after` the use succeeds. A file that is appended to may be on the way there, by the attempt of a
-    use that `appends`: without the torn last line it had, and with a part of what comes after."""
+    use that `appends`: without the torn last line it had, and with a part of what comes after. One that
+    trims too may leave that part without its trim."""
     wrong = []
     for path in before.keys() | now.keys():
         was, found, wanted = before.get(path), now.get(path), after.get(path)
         if found in (was, wanted):
             continue
-        on_the_way = found is not None and found.startswith(_whole(path, was)) and (wanted or b"").startswith(found)
-        if not (appends and path.endswith(APPENDED) and on_the_way):
+        if not (appends and path.endswith(APPENDED) and found is not None
+                and _on_the_way(found, _whole(path, was), wanted or b"")):
             wrong.append(path)
     return wrong
 

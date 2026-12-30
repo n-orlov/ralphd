@@ -68,6 +68,10 @@ class RecordingFilesystem(Filesystem):
         super().write(fd, data)
         self.ops.append(Op("write", self._open[fd]))
 
+    def write_at(self, fd: int, offset: int, data: bytes) -> None:
+        super().write_at(fd, offset, data)
+        self.ops.append(Op("write", self._open[fd]))
+
     def fsync(self, fd: int) -> None:
         super().fsync(fd)
         self.ops.append(Op("fsync", self._open[fd]))

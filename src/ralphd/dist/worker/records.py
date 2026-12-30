@@ -34,10 +34,12 @@ on top of it (`WorkerRecords._recover_buffer`). With them the last event is know
 A committed position trims a buffer file of at most `TRIM_AT_ONCE` bytes at once. A longer one is
 trimmed by a task of its own (`WorkerRecords._trim_later`), in steps that each take the serializer's
 turn and read or write at most `TRIM_STEP` bytes of it: they find how much is below the watermark, and
-once that is half of the file, or all but the last event, judge every line of it from the first, copy
-what stays into a new file and put that in the buffer's place. So until then events below the watermark
-stay in the file. What an earlier trim read says only where to read on: a line is judged by the trim
-that removes it.
+once what they found is half of the file, or all but the last event, judge every line of it from the
+first, copy what stays into a new file and put that in the buffer's place. No phase chases what goes on
+meanwhile: half is of the file as it was when the finding started, what goes is what was found by then,
+and the copy ends where the file ended when it started, a later append writing its line into the new
+file too. So until then events below the watermark stay in the file. What an earlier trim read says only
+where to read on: a line is judged by the trim that removes it.
 
 The files are the truth. Of each assignment record, memory holds where it is and its assignment, run,
 epoch and whether it is ``pending``, read from disk when the process starts and changed only once a
@@ -278,10 +280,17 @@ class _Trim:
     of: _Buffer | None = None  # the facts it goes by: with others, it starts over
     carry: bytes = b""  # the start of a line that it has not read whole yet, past the lines it has judged
     until: int | None = None  # the seq of the first line that stays, once it is due
+    size: int = 0  # the file's length when it started to measure for the end it is after
+    aim: int = 0  # where the watermark was when an end was fixed: it goes on until the file starts there
     judged: _Front = field(default_factory=_Front)  # what it has judged of the lines before that
     temp: str = ""  # the new file, while it is not in place
     fd: int | None = None  # that file, while it is written
     at: int = 0  # how far it is copied, counting the bytes trimmed off before
+    # where the copy ends, and its last whole line, as the file was when the copy started: an append
+    # after that puts its line into the new file itself (`WorkerRecords._copy_appended`)
+    stop: int = 0
+    whole: int = 0
+    end: int = 0  # the seq of that line
     kept: _Front = field(default_factory=_Front)  # what it has judged of the lines that stay, as it copies them
     last: Mapping[str, Any] | None = None  # the last of those
 
@@ -1857,6 +1866,18 @@ class WorkerRecords:
             self._held[path] = held
             if held.size > KEPT_LINES:
                 self._lines.pop(path, None)
+            if (job := self._trims.get(path)) is not None and job.fd is not None and job.of is held:
+                self._copy_appended(path, job, held.size - len(line) - job.judged.size, line)
+
+    def _copy_appended(self, path: str, job: _Trim, offset: int, line: bytes) -> None:
+        """Put `line`, just appended to the buffer at `path`, at its place in the new file of the trim
+        that is copying: that copy ends where the buffer ended when it started. A failure ends the trim,
+        and is none of the buffer."""
+        try:
+            self.fs.write_at(job.fd, offset, line)
+        except OSError as exc:  # the next committed position tries again
+            print(f"worker: {path} is not trimmed: {exc}", file=sys.stderr, flush=True)
+            self._drop_trim(path)
 
     async def buffer_event(self, event: Mapping[str, Any]) -> None:
         """Append one event's record (`BUFFER_FIELDS`), durably before the event is sent."""
@@ -1940,6 +1961,8 @@ class WorkerRecords:
         return more
 
     def _advance_trim(self, path: str, job: _Trim) -> bool:
+        """One step of one phase of `job`: measure, judge or copy. Each phase has an end that is fixed
+        when it starts, or one that neither an append nor a committed position moves on without bound."""
         held = self._facts(path)
         if held is None or held.last is None:  # what recovers the buffer comes first
             return False
@@ -1947,34 +1970,38 @@ class WorkerRecords:
             self._discard(job)
             job.of = held
         if job.until is None:
+            job.size = job.size or held.size
             last = held.last["seq"]
             target = min(self.watermark(job.run, job.epoch), last)
             if held.first + held.below.lines < target:
                 with self._owing(path):
                     self._read_below(path, held.first, held.below, target, job)
-                return True
-            if not self._trim_due(held, whole=target == last):
-                return False
-            job.until = target
-        with self._owing(path):
-            if held.first + job.judged.lines < job.until:
+            # asked after each piece: positions that are committed as fast as it reads do not put it off
+            end = held.first + held.below.lines
+            if not (held.first < job.aim <= end or self._trim_due(held, job.size, whole=end == last)):
+                return end < target
+            job.until, job.carry = end, b""
+            job.aim = job.aim if job.aim > end else target
+        elif held.first + job.judged.lines < job.until:
+            with self._owing(path):
                 self._read_below(path, held.first, job.judged, job.until, job)
-                return True
+        else:
             self._copy_above(path, held, job)
-        if job.fd is not None:
+        if job.until is not None:
             return True
         return held.first < min(self.watermark(job.run, job.epoch), held.last["seq"])
 
-    def _trim_due(self, held: _Buffer, *, whole: bool) -> bool:
-        """Whether a delayed trim of the buffer is due, where `held.below` is all that lies below the
+    def _trim_due(self, held: _Buffer, size: int, *, whole: bool) -> bool:
+        """Whether a delayed trim of the buffer is due by what `held.below` says lies below the
         watermark. `whole`: that is all but the last event, so nothing but this event stays, and no torn
-        line after it either."""
+        line after it either. `size` is the file's length when the measuring started: what half is
+        measured against, so that what is appended meanwhile does not put the trim off."""
         if whole and held.torn:
             return True
         if not held.below.lines:
             return False
         # one that a trim before this has made short is trimmed at once, as any short one
-        return whole or 2 * held.below.size >= held.size or held.size <= TRIM_AT_ONCE
+        return whole or 2 * held.below.size >= size or held.size <= TRIM_AT_ONCE
 
     def _read_below(self, path: str, first: int, front: _Front, until: int, job: _Trim) -> None:
         """Move `front` on over the next lines of those from the seq `first` up to `until`, that one not
@@ -2008,44 +2035,52 @@ class WorkerRecords:
         return record
 
     def _copy_above(self, path: str, held: _Buffer, job: _Trim) -> None:
-        """Copy the next piece of what stays of the buffer into the new file, and sync it. What is
-        appended meanwhile stays too. Each line that stays is judged like one that goes: a file is not
-        cut down to lines that cannot be read. A torn line after them is read too, and left out. After the
-        last piece the new file takes the buffer's place."""
-        cut, end = held.gone + job.judged.size, held.gone + held.size
-        whole = end - held.torn
+        """Copy the next piece of what stays of the buffer into the new file, and sync it. The copy ends
+        where the file ended when it started; what is appended meanwhile is put into the new file by the
+        append. Each line that stays is judged like one that goes: a file is not cut down to lines that
+        cannot be read. A torn line after them is read too, and left out. After the last piece the new
+        file takes the buffer's place. An error on the new file is none of the buffer."""
+        cut = held.gone + job.judged.size
         if job.fd is None:
             job.fd, job.temp = self.fs.create_temp(os.path.dirname(path), os.path.basename(path))
-            job.at = cut
-        start, stop = job.at, min(job.at + TRIM_STEP, whole if job.at < whole else end)
-        with ranges_of(path, self.fs) as read:
-            data = b"" if read is None else read(start - held.gone, stop - held.gone)
-            more = b"" if read is None or stop < end else read(held.size, held.size + 1)
-        if len(data) != stop - start or more:  # what would be lost of it may be its last event
-            raise UnreadableRecord(path, "io_error", "it is not as long as what was appended")
-        if start < whole:
-            *lines, job.carry = (job.carry + data).split(b"\n")
-            job.last = self._pass_lines(path, held.first + job.judged.lines, job.kept, lines)
-            if stop == whole and (job.carry or job.last is None or job.last["seq"] != held.last["seq"]):
-                raise UnreadableRecord(path, "io_error", "it does not end with the last event")
+            job.at, job.stop, job.end = cut, held.gone + held.size, held.last["seq"]
+            job.whole = job.stop - held.torn
+        start, stop = job.at, min(job.at + TRIM_STEP, job.whole if job.at < job.whole else job.stop)
+        with self._owing(path):
+            with ranges_of(path, self.fs) as read:
+                data = b"" if read is None else read(start - held.gone, stop - held.gone)
+                # at the end: the file is as long as what was appended to it, no more and no less
+                ends = b"" if read is None or stop < job.stop else read(held.size - 1, held.size + 1)
+            # what would be lost of a file of another length may be its last event
+            if len(data) != stop - start or (stop == job.stop and len(ends) != 1):
+                raise UnreadableRecord(path, "io_error", "it is not as long as what was appended")
+            if start < job.whole:
+                *lines, job.carry = (job.carry + data).split(b"\n")
+                job.last = self._pass_lines(path, held.first + job.judged.lines, job.kept, lines)
+                if stop == job.whole and (job.carry or job.last is None or job.last["seq"] != job.end):
+                    raise UnreadableRecord(path, "io_error", "it does not end with the last event")
+            else:  # the torn line, which does not stay
+                job.carry += data
+        if start < job.whole:
             self.fs.write(job.fd, data)
             self.fs.fsync(job.fd)
-        else:  # the torn line, which does not stay
-            job.carry += data
         job.at = stop
-        if stop < end:
+        if stop < job.stop:
             return
-        if held.torn:
-            self._judge_torn(path, job.carry)
+        if held.torn:  # nothing was appended since: an append to such a file recovers the buffer
+            with self._owing(path):
+                self._judge_torn(path, job.carry)
         fd, job.fd = job.fd, None
         self.fs.close(fd)
-        self._held.pop(path, None)  # back only once the new file is durably there
-        self.fs.rename(job.temp, path)
-        job.temp = ""
-        self.fs.fsync_dir(os.path.dirname(path))
-        held.first, held.last = held.first + job.judged.lines, job.last
-        held.size, held.torn, held.gone = whole - cut, 0, cut
-        held.below, job.judged, job.kept, job.until = _Front(), _Front(), _Front(), None
+        with self._owing(path):
+            self._held.pop(path, None)  # back only once the new file is durably there
+            self.fs.rename(job.temp, path)
+            job.temp = ""
+            self.fs.fsync_dir(os.path.dirname(path))
+        held.first += job.judged.lines
+        held.size, held.torn, held.gone = held.size - job.judged.size - held.torn, 0, cut
+        held.below, job.judged, job.kept, job.until, job.size = _Front(), _Front(), _Front(), None, 0
+        job.carry = b""  # the torn line, if there was one
         self._held[path] = held
         self._lines.pop(path, None)
 
@@ -2069,7 +2104,7 @@ class WorkerRecords:
     def _discard(self, job: _Trim) -> None:
         """Let go of what `job` has read, and made and not put in place."""
         fd, temp, job.fd, job.temp, job.carry = job.fd, job.temp, None, "", b""
-        job.until, job.judged, job.kept = None, _Front(), _Front()
+        job.until, job.judged, job.kept, job.size, job.aim = None, _Front(), _Front(), 0, 0
         if fd is not None:
             with contextlib.suppress(OSError):
                 self.fs.close(fd)

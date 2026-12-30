@@ -250,8 +250,35 @@ async def trim_later(world: World) -> None:
 
 
 def trimmed_later(world: World) -> bool:
+    """What is below the position went, or is less than half of the buffer, as after appends to it."""
     data = world.fs.data(world.records._buffer_path(RUN, 1)) or b""
-    return b"\n" in data and codec.decode(data.split(b"\n")[0])["seq"] >= LONGER - 1
+    lines = data.split(b"\n")[:-1]
+    below = sum(len(one) + 1 for one in lines if codec.decode(one)["seq"] < LONGER - 1)
+    return bool(lines) and (not below or 2 * below < len(data))
+
+
+async def trim_while_appending(world: World) -> None:
+    """A position past half of the buffer, taken where it counts as a long one, and events of the same
+    run appended between the steps of the trim: one before its first step, one between each two steps of
+    its copy."""
+    records = world.records
+    path = records._buffer_path(RUN, 1)
+    world.fs.between(appends=False)
+    await acknowledged(LONGER - 1)(world)
+    try:
+        first = True
+        while records._trimming:
+            job = records._trims.get(path)
+            if first or (job is not None and job.fd is not None):
+                seq = last_of(world.fs.data(path)) + 1
+                world.fs.between(appends=True)  # the append and the steps before it are each a whole step
+                await records.buffer_event(event(seq))
+                world.say(f"event {seq} buffered", buffered(path, seq), path)
+                world.fs.between(appends=False)
+            first = False
+            await asyncio.sleep(0)  # the trim takes its step
+    finally:
+        await settled(records)
 
 
 async def trim_the_tail(world: World) -> None:
@@ -363,6 +390,7 @@ USES = {
     # with `TRIM_AT_ONCE` at 0; its steps read the watermark again that it made durable
     "trim_later": Use(trim_later, trimmed_later, reads_back=True),
     "trim_the_tail": Use(trim_the_tail, without_a_tail, reads_back=True),
+    "trim_while_appending": Use(trim_while_appending, trimmed_later, appends=True, reads_back=True),
     "watermark": once("moved", acknowledged(5)),
     "position": once("read", position),
     "log": once("logged", log),

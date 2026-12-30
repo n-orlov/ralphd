@@ -89,6 +89,13 @@ class Filesystem:
         while view:
             view = view[os.write(fd, view) :]
 
+    def write_at(self, fd: int, offset: int, data: bytes) -> None:
+        """Write `data` at `offset` of the file, also past its end, and leave where `write` goes on."""
+        view = memoryview(data)
+        while view:
+            done = os.pwrite(fd, view, offset)
+            view, offset = view[done:], offset + done
+
     def fsync(self, fd: int) -> None:
         os.fsync(fd)
 

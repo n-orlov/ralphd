@@ -424,6 +424,9 @@ class _Filesystem(Filesystem):
     def write(self, fd: int, data: bytes) -> None:
         self.inner.write(fd, data)
 
+    def write_at(self, fd: int, offset: int, data: bytes) -> None:
+        self.inner.write_at(fd, offset, data)
+
     def fsync(self, fd: int) -> None:
         self.inner.fsync(fd)
 

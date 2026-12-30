@@ -1493,16 +1493,23 @@ below the watermark, or every event but the last does; then a torn line after th
 long file may hold events below the watermark: up to about half of it, more while a trim runs. None of
 them gets a new `events` frame; a frame that already has its number is sent again as it was until its link
 ack. The task works in steps of at most 128 KiB, and between two of them other writes and a scan take
-their turn. It first judges, as a read does, each line it is going to remove, also one that was read
-before the trim was due. It then copies the rest into a new file, what is appended meanwhile included, and
-judges each of these lines too, and that a torn line after them is one still. A damaged line, the last one
-included, stops the trim, which changes nothing, and the buffer is found unreadable, as it is where the
-file is not as long as what was appended to it: so the last event that can be read is never trimmed away.
-The new file is synced piece by piece and put in the buffer's place with one rename and a sync of the
-directory, so a reader sees the old file or the new one. Once that is done it looks at the watermark again
-and goes on where another trim is due: by the same rule, or up to the watermark where what is left is at
-most 64 KiB. A trim that a failed step stops is started again by the next committed position, after the
-buffer is recovered where the step was one on the buffer.
+their turn.
+
+Neither appends nor later positions put a trim off. It reads on from the front of the file and asks after
+each step whether what it has read below the watermark is enough, where half means half of the file as it
+was when it started reading. If so it removes what it has read, also where the watermark is further on by
+then. It first judges, as a read does, each line it is going to remove, also one that was read before the
+trim was due. It then copies the rest into a new file, up to where the file ended when the copy started,
+and judges each of these lines too, and that a torn line after them is one still. An event that is appended
+during the copy is written to the old file as ever, and at its place in the new file. A damaged line, the
+last one included, stops the trim, which changes nothing, and the buffer is found unreadable, as it is
+where the file is not as long as what was appended to it: so the last event that can be read is never
+trimmed away. The new file is synced piece by piece and put in the buffer's place with one rename and a
+sync of the directory, so a reader sees the old file or the new one. Once that is done it looks at the
+watermark again and goes on where another trim is due: by the same rule, up to where the watermark was when
+it stopped short of it, or up to the watermark where what is left is at most 64 KiB. A trim that a failed
+step stops is started again by the next committed position. A failure on the new file leaves the buffer as
+it was; after one on the buffer it is recovered first.
 
 Of each buffer memory holds the seq of its first line, its last record, its length and whether a torn line
 ends it, so the last buffered event, where reading of the source resumes, is what a completion counts and

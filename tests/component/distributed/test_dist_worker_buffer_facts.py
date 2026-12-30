@@ -79,6 +79,10 @@ class Watching(CountingFilesystem):
         self.work["bytes_written"] += len(data)
         super().write(fd, data)
 
+    def write_at(self, fd, offset, data):
+        self.work["bytes_written"] += len(data)
+        super().write_at(fd, offset, data)
+
     def fsync(self, fd):
         self.work["files_synced"] += 1
         super().fsync(fd)
