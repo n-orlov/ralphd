@@ -539,10 +539,12 @@ async def _attempt(world: World, use: Use, fault: Fault | None = None) -> bool:
 
 
 async def run_pairs(
-    make: Callable[[], Awaitable[World]], first: Use, then: Use, other: Callable[[World], Awaitable[None]]
+    make: Callable[[], Awaitable[World]], first: Use, then: Use, other: Callable[[World], Awaitable[None]],
+    part: tuple[int, int] = (0, 1),
 ) -> int:
     """Run and judge every pair of `first` and `then`; how many there are. `other` is what another run
-    does, whose files are well: it raises where that does not go on."""
+    does, whose files are well: it raises where that does not go on. With `part`, `(i, k)`, only the
+    pairs of the i-th of every k first failures: the k parts together are all of them."""
 
     async def after_the_first(fault: Fault) -> World:
         world = await make()
@@ -575,7 +577,7 @@ async def run_pairs(
     count = 0
     ran: dict[Any, int] = {}  # what a first failure left -> the pairs it has
     passed: set[Any] = set()  # what a second one left, and what was there before it
-    for one in faults:
+    for one in faults[part[0] :: part[1]]:
         world = await after_the_first(one)
         # a failure that leaves the very same worker and files as one before has the same pairs
         if (left := _state(world)) in ran:

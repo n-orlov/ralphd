@@ -513,11 +513,22 @@ async def another_run(world: World) -> None:
     await records.buffer_event(event((last["seq"] if last else 0) + 1, run=run))
 
 
-async def every_pair(world: str, first: str, then: str) -> int:
-    count = await run_pairs(WORLDS[world], USES[first], USES[then], another_run)
+async def every_pair(world: str, first: str, then: str, part: tuple[int, int] = (0, 1)) -> int:
+    count = await run_pairs(WORLDS[world], USES[first], USES[then], another_run, part)
     assert count, "no operation of the two uses can fail"
-    print(f"{world}: {first}, then {then}: {count} pairs")
+    print(f"{world}: {first}, then {then}, part {part[0] + 1} of {part[1]}: {count} pairs")
     return count
+
+
+def in_parts(cases: list[tuple[str, ...]], parts: dict[tuple[str, ...], int]) -> list:
+    """The parameters of `cases`, each with the part that its item runs. A case named in `parts` has
+    that many items, so that none runs long: together they run all its pairs."""
+    return [
+        pytest.param(*case, (at, of), id="-".join(case) + (f"-{at + 1}of{of}" if of > 1 else ""))
+        for case in cases
+        for of in [parts.get(case, 1)]
+        for at in range(of)
+    ]
 
 
 # ---- the pairs over what is replaced whole ------------------------------------------------------------
