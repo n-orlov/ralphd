@@ -2181,7 +2181,7 @@ class WorkerRecords:
                 if lines:
                     job.last = self._pass_lines(path, held.first + job.judged.lines, job.kept, lines)
                     job.out += taken[: len(taken) - len(job.carry)]
-                if stop == whole and (job.carry or job.last is None or job.last["seq"] != held.last["seq"]):
+                if stop == whole and (job.carry or job.last != held.last):  # the whole record, not its seq alone
                     raise UnreadableRecord(path, "io_error", "it does not end with the last event")
             else:  # the torn line, which does not stay
                 job.carry += data

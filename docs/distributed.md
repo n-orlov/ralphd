@@ -1508,6 +1508,8 @@ and other writes and the trim itself get turns between those turns. Where that r
 file, the new file takes the buffer's place before the event is written. A damaged line, the last one
 included, stops the trim, which changes nothing, and the buffer is found unreadable, as it is where the
 file is not as long as what was appended to it: so the last event that can be read is never trimmed away.
+The last line it copies it compares whole with the last record it holds of the buffer: one that differs,
+also with the same seq, is a damaged line.
 Where an append meets such a line, or fails to read the buffer, on the way, it is refused and writes
 nothing. It judges each line as the file holds it by then: one that the trim had only begun to read it reads
 again from its start, and one that was judged but is not all in the new file, as a line that takes several
