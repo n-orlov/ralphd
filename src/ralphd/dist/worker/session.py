@@ -239,14 +239,17 @@ class Session:
     async def publish(self) -> None:
         """Send the `live` frames still to send, then for each record the buffered events that were
         not sent on this link and that no event ack covers, as far as the window allows, and its
-        `finished` frame if that was not sent on this link. Nothing before the welcome."""
-        if self._link is None:
+        `finished` frame if that was not sent on this link. Nothing before the welcome, and nothing
+        once the link is over."""
+        if self._link is None or self._closed:
             return
         async with self._publishing:
             await self._announce()
             self._unread = False
             try:
                 for record in self.store.assignments():
+                    if self._closed:  # the link ended while a send or the launcher was awaited
+                        break
                     if self.read_event is not None:
                         await self._publish(record)
                     if record["state"] in manifest.COMPLETE_STATES:
@@ -299,7 +302,7 @@ class Session:
         if key in self._lost:
             return
         place = self._places.setdefault(key, Place())
-        while sum(one.event is not None for one in self._unacked.values()) < self.window:
+        while not self._closed and sum(one.event is not None for one in self._unacked.values()) < self.window:
             # asked again for each: a send was awaited, and nothing below the watermark gets a frame
             after = max(self._sent.get(key, 0), self.store.watermark(run, epoch))
             if (event := self.store.next_buffered(run, epoch, after, place)) is None:
@@ -327,8 +330,10 @@ class Session:
         **fields: Any,
     ) -> None:
         """The next numbered frame of this welcomed link; its number is taken as it is handed over,
-        and the frame is kept until its link ack."""
+        and the frame is kept until its link ack. A link that is over takes no number."""
         assert self._link is not None
+        if self._closed:  # asked here: whoever numbers may have awaited since the link was current
+            return
         link, attempt = self._link
         self._number += 1
         message = frames.encode_frame(frame_type, link=link, attempt=attempt, number=self._number, **fields)
@@ -342,8 +347,10 @@ class Session:
                   file=sys.stderr, flush=True)
 
     async def _send(self, frame_type: str, **fields: Any) -> None:
-        """One unnumbered frame."""
+        """One unnumbered frame; none once the link is over."""
         assert self._link is not None
+        if self._closed:
+            return
         link, attempt = self._link
         await self.send(frames.encode_frame(frame_type, link=link, attempt=attempt, **fields).decode("utf-8"))
 
@@ -402,7 +409,7 @@ class Session:
         that is held back stays numbered and unacknowledged, and waits for a later interval."""
         held = False
         for number in numbers:
-            if (one := self._unacked.get(number)) is None:
+            if self._closed or (one := self._unacked.get(number)) is None:
                 continue
             # asked before each until one is held, for each send was awaited: no await from here to the send
             if one.outcome and (held := held or self._held_back()):
@@ -554,7 +561,7 @@ class Session:
                 return
         await self.store.accept(frame.fields)
         await self._send_numbered("accepted", **{name: frame[name] for name in ("run", "epoch", "assignment")})
-        if launchable:
+        if launchable and not self._closed:  # an acceptance that did not go grants no launch
             self.launches.grant(frame["assignment"])
 
     async def _predecessor(self, frame: frames.Frame) -> tuple[bool, str | None]:
