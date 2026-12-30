@@ -896,11 +896,15 @@ CALLS: dict[str, str] = {
     "worker.ingest.Ingestor.ingest": "Ingestor._take_turns",
     "worker.ingest.Ingestor._take_turns": "Ingestor._turn",
     "worker.ingest.Ingestor._turn": "Ingestor._go_on Ingestor._take Ingestor._write_completion",
-    "worker.ingest.Ingestor._take": "read_history Ingestor._buffer Ingestor._complete",
-    "worker.ingest.Ingestor._go_on": "Ingestor._buffer",
+    "worker.ingest.Ingestor._take": "read_history Ingestor._lose Ingestor._accept Ingestor._complete",
+    "worker.ingest.Ingestor._go_on": "Ingestor._buffer Ingestor._verify",
+    "worker.ingest.Ingestor._verify": "Ingestor._lose Ingestor._accept",
+    "worker.ingest.Ingestor._accept": "Ingestor._buffer",
     "worker.ingest.Ingestor._buffer": "Ingestor._complete",
-    "worker.ingest.read_history": "!mark_required !final_mark_equals_source !ingest_within_mark"
+    "worker.ingest.read_history": "_verification",
+    "worker.ingest._verification": "_check_length*2 !mark_required !ingest_within_mark"
     " !prefix_verified_before_send",
+    "worker.ingest._check_length": "!final_mark_equals_source",
     "worker.ingest.Ingestor._complete": "worker.completion.construct Ingestor._write_completion",
     "worker.ingest.Ingestor._write_completion": "worker.records.WorkerRecords.finish",
     "worker.records.WorkerRecords.finish": "WorkerRecords._complete worker.serializer.Serializer.write",

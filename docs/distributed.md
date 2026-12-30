@@ -1846,14 +1846,23 @@ event up to the mark, which it must equal, before it buffers any of the new line
 restarted worker, or one that trimmed its buffer, goes on from verified state. It reads an exited
 engine's source once.
 
+**Verification in steps.** A source is verified in steps of at most 64 KiB, so a line may take several,
+and the link and the other runs have their turn between two of them. One mark, read first, and one open
+file serve all the steps, so they find what one read of the source finds, and no line is buffered before
+the last of them. After more than one step the worker asks again, without waiting in between, before it
+accepts the lines: that the path still holds the file it opened, that this is no shorter than the mark
+and what is buffered, after the exit no longer than the mark, and that the last buffered line has not
+changed. A source that fails one of these is unavailable history with that case. Where the last buffered
+event itself is another one between two steps, nothing is lost: the verification begins anew.
+
 **What a look visits.** A look reads the records that owe something: the `pending` and `live` ones, and
 those whose completion tuple this process has not yet made durable. It also hands every unacknowledged
 history report to the link and asks for each `hello` that is still due. No other finished assignment is
 read from disk, asked of the launcher or walked in memory. A new process owes every recorded tuple one
 such confirmation, by its first look or a `hello`'s scan.
 
-**Turns.** In a look the runs take turns, first in, first out: at its turn a run buffers at most 32
-events, and what was buffered or completed is handed to the link before the next run's turn, without
+**Turns.** In a look the runs take turns, first in, first out: at its turn a run reads one step of its
+source or buffers at most 32 events, and what was buffered or completed is handed to the link before the next run's turn, without
 waiting for the end of the look, a history found unavailable first. So one run's long new history does
 not hold back another run. A run that is accepted, that the launcher takes a start of or whose command is
 answered while the look goes on, in a turn or while what a turn gave is handed to the link, joins the next
@@ -1864,8 +1873,8 @@ run's history keeps a look going for longer than a second, the runs that a later
 asked again in this one, at most once a second. That is a first turn anew: the launcher is asked, the mark
 read and the source verified up to it, and the run waits behind the others. Such runs do not keep a look
 going: it ends with the last turn of the others, and if one of them still waits for a turn then, the next
-look follows at once and gives every run its turn again. A run's source is verified at its first turn, and the
-verified lines are held only until they are buffered. At a later turn the worker reads the run's record
+look follows at once and gives every run its turn again. The verification of a run's source begins at its
+first turn, and the verified lines are held only until they are buffered. At a later turn the worker reads the run's record
 again, and where the last buffered event is no longer the one that the next line follows, it drops what
 it holds and verifies the run anew. A run that cannot be read or written loses its own turn: the others
 have theirs, and a later look tries it again.
