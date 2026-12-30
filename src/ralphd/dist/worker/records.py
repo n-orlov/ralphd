@@ -1923,7 +1923,7 @@ class WorkerRecords:
         event, and one that is longer than what is copied at one turn is appended after the turns that copy as
         much: so events of any number and length that follow each other do not put the trim off."""
         owed = None
-        while owed := await self.serializer.write(functools.partial(self._buffer_event, event, owed)):
+        while owed := await self.serializer.write(lambda: self._buffer_event(event, owed)):
             await asyncio.sleep(0)
         job = self._trims.get(self._buffer_path(event["run"], event["epoch"]))
         if job is not None and job.appended >= _TOGETHER:
