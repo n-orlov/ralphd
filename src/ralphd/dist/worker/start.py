@@ -36,7 +36,8 @@ seen) and, in `ENTRY_DIRS`, everything the worker records about work: assignment
 log, the evidence log, the event buffer, the welcome watermarks and the event sources first read
 (``ralphd.dist.worker.records``). A start takes the state directory's lock before it reads anything.
 
-A start that passed its checks (`serve_forever`) makes every ``begin`` without a ``done``
+A start that passed its checks (`serve_forever`) removes the temporary files that trims of event buffers
+left behind (no other form of the command does), makes every ``begin`` without a ``done``
 ``unfinished``, sends the launcher each unfinished abort on an open record again, then dials, scans
 and says hello (``ralphd.dist.worker.link``), ingests its engines' events
 (``ralphd.dist.worker.ingest``), sends them on the link (``ralphd.dist.worker.session``) and handles
@@ -357,6 +358,7 @@ async def serve_forever(worker: Worker, config: dict[str, Any], installation: In
     except OSError as exc:  # an ssl.SSLError is one
         raise BadConfig(f"ca_file cannot be loaded: {exc}") from None
     await require_format(worker.store)
+    await worker.store.drop_trim_leftovers()  # the lock is held, and nothing else has begun
     print(f"worker: installation {installation.identity} checked", flush=True)
     try:
         marked = await worker.store.unfinish_begun()

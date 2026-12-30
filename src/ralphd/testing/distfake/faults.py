@@ -50,8 +50,8 @@ READ = (("open_read", False),)
 class FaultingFilesystem(RecordingFilesystem):
     """Notes every operation that is tried in `tried`, and fails those it is told to."""
 
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, *args) -> None:  # `args`: of the filesystem it is mixed over
+        super().__init__(*args)
         self.tried: list[tuple[str, str]] = []
         self.failing: Callable[[str, str], bool] = lambda step, path: False  # each time, with EIO
         self.failed: int | None = None  # where in `tried` the fault of `fail_once` came

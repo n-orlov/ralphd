@@ -1526,6 +1526,11 @@ trims of a backlog read and write stays in proportion to it. A trim that a faile
 again by the next committed position. A failure on the new file leaves the buffer as it was; after one on
 the buffer it is recovered first.
 
+A process that ends during a trim leaves the old file or the new one, and may leave the temporary file of
+the new one, which no reader takes for a buffer. The worker's start removes those of buffers, and no other
+temporary file, once it holds the state directory's lock and the format is admitted and before it does
+anything else. Opening the records, `identity` and `join` remove nothing.
+
 Of each buffer memory holds the seq of its first line, its last record, its length and whether a torn line
 ends it, so the last buffered event, where reading of the source resumes, is what a completion counts and
 bounds a committed position, is known without reading the file. These are held only while the file and its

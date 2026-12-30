@@ -228,6 +228,8 @@ _HASHED = re.compile(r"([0-9a-f]{64})\.json\Z")
 _KEYED = re.compile(r"([0-9a-f]{64})\.(json|key)\Z")
 _NUMBERED = re.compile(r"([1-9][0-9]*)\.json\Z")
 _BUFFER = re.compile(r"[0-9a-f]{64}\.[1-9][0-9]*\.jsonl\Z")
+# the temporary file that a replacement of a buffer writes, and a crash of its process leaves behind
+_TRIM_LEFTOVER = re.compile(r"\.[0-9a-f]{64}\.[1-9][0-9]*\.jsonl\.[a-z0-9_]+\.tmp\Z")
 _WATERMARK = re.compile(r"[0-9a-f]{64}\.[1-9][0-9]*\.json\Z")
 
 
@@ -831,6 +833,29 @@ class WorkerRecords:
         return what keeps one that is not from being marked, changing nothing. A marked directory is
         not looked into."""
         return await self.serializer.write(self._require_format)
+
+    # ---- what a process before this one left ----------------------------------------------------
+
+    def _drop_trim_leftovers(self) -> None:
+        directory = self._path(EVENTS_DIR)
+        try:
+            entries = self.fs.list_dir(directory)
+        except FileNotFoundError:
+            return
+        except OSError as exc:  # no reader takes one for a buffer: the next start tries again
+            print(f"worker: {directory} is not listed: {exc}", file=sys.stderr, flush=True)
+            return
+        for path in (os.path.join(directory, entry) for entry in entries if _TRIM_LEFTOVER.match(entry)):
+            try:
+                self.fs.unlink(path)
+            except OSError as exc:  # as above
+                print(f"worker: {path} is not removed: {exc}", file=sys.stderr, flush=True)
+
+    async def drop_trim_leftovers(self) -> None:
+        """Remove the files that trims of buffers left behind when their process ended. Only the start of
+        the worker process calls this, under its lock and with the format admitted: another process's trim
+        may be writing such a file, and opening the records removes nothing."""
+        await self.serializer.write(self._drop_trim_leftovers)
 
     # ---- the binding and the attempt number -----------------------------------------------------
 

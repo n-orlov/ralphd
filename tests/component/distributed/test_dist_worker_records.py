@@ -329,6 +329,13 @@ async def test_the_generation_is_kept_with_the_write_a_frame_causes(records, cau
 # ---- one serializer ------------------------------------------------------------------------------
 
 # every write, each on records prepared by `prepare`
+def _drop_a_trim_leftover(records):
+    # it writes only where a trim left a file behind
+    path = Path(records._buffer_path("run-1", 1))
+    (path.parent / f".{path.name}.left.tmp").write_bytes(b"")
+    return records.drop_trim_leftovers()
+
+
 def _require_format_of_a_drained(records):
     # it writes the mark only over a drained directory, and `prepare` leaves a pending record
     shutil.rmtree(Path(records.state_dir) / "assignments")
@@ -355,6 +362,7 @@ WRITES = {
     "move_watermark": lambda r: r.move_watermark("run-1", 1, 1),
     "record_source": lambda r: r.record_source("run-1", 1, "1", "2"),
     "require_format": lambda r: _require_format_of_a_drained(r),
+    "drop_trim_leftovers": lambda r: _drop_a_trim_leftover(r),
 }
 READS = {
     "binding": (),

@@ -523,7 +523,7 @@ async def every_pair(world: str, first: str, then: str) -> int:
 # ---- the pairs over what is replaced whole ------------------------------------------------------------
 
 RECORDS = {  # what the uses rest on -> (the workers they start from, the uses)
-    "watermark": (("base", "held"), ("watermark", "position", "hello")),
+    "watermark": (("base", "held"), ("watermark", "position", "hello", "trim")),
     "evidence": (("logged",), ("log", "ack_entry", "carry", "find", "hello")),
     "assignment": (("accepted", "running"), ("live", "finish", "record", "hello")),
     "first_assignment": (("base",), ("accept", "record", "hello")),
