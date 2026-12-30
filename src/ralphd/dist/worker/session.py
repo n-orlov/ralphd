@@ -29,6 +29,13 @@ logged (stderr) as it is sent and again at its link ack. An `evidence_ack`
 marks the logged entry it names acknowledged, durably, before its link ack: no later `hello` or frame
 carries that entry, and a refusal it recorded is not logged again.
 
+Runs take turns at sending: each run and epoch with a buffered event still to send gets one `events`
+frame, then the one of those whose last frame on this link is the oldest, one that had none first. Which
+that is is kept in memory and no record is read to choose it: the assignment records are read once on a
+link, by the first `publish` after its welcome, and what is buffered or completed later is noted by the
+records (`WorkerRecords.changed_since`). A turn that fails at a file of the worker's own leaves its run
+for the next `publish`: the other runs go on, and that `publish` sends no `finished` frame.
+
 `publish` also sends a `finished` frame, once per link, for each record that holds a completion tuple:
 the tuple as recorded, and beside it the launcher's state, outcome, evidence and mark as read for that
 frame. A record written while there was no link has its frame sent after the next `welcome`. While an event
@@ -47,7 +54,7 @@ answer to: the link's deadline (``ralphd.dist.worker.link``) is what listens.
 The worker numbers what it sends from 1 and keeps each numbered frame until the controller's link ack,
 sending it again, byte for byte the same, each retransmit interval, but for a `finished` frame that is held
 back as above. `publish` sends the buffered
-events, read forward from the buffer, one to a frame, at most `EVENT_WINDOW` of them unacknowledged at a time. An event stays
+events, read forward from each buffer, one to a frame, at most `EVENT_WINDOW` of them unacknowledged at a time. An event stays
 buffered until an event ack covers it, which alone moves the watermark. One whose frame was applied
 and is not yet covered is asked after with a position query each interval [``event_ack_recovery``];
 one whose frame was refused is not asked after and is sent again only on a later link.
@@ -66,7 +73,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import heapq
 import sys
+from collections import deque
 from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -149,10 +158,19 @@ class Session:
         self._catalogue: str | None = None  # the welcome's
         self._number = 0  # of the last numbered frame sent
         self._unacked: dict[int, _Unacked] = {}  # by number
+        self._in_window = 0  # how many of them carry an event
         self._inbound = Inbound()
         self._reported: set[int] = set()  # the evidence entries sent on this link
         self._sent: dict[tuple[str, int], int] = {}  # the last seq sent on this link
         self._places: dict[tuple[str, int], Place] = {}  # how far each buffer was read on this link
+        # the runs and epochs that may have an event to send, the one whose turn is next first: a heap of
+        # (the number of its last `events` frame, the order it was queued in, run and epoch)
+        self._turns: list[tuple[int, int, tuple[str, int]]] = []
+        self._queued: set[tuple[str, int]] = set()  # those in it
+        self._served: dict[tuple[str, int], int] = {}  # the number of the last `events` frame of each
+        self._entries = 0  # how many times one was queued
+        self._due: dict[str, None] = {}  # finished assignments whose report is still to send, in order
+        self._mark: int | None = None  # how far the records' changes are taken in; None: nothing read
         self._uncovered: dict[tuple[str, int], set[int]] = {}  # applied, and no event ack covers them
         self._lost: set[tuple[str, int]] = set()  # histories that can no longer be read back
         self._refused: list[Mapping[str, Any]] = []  # logged refusals of positions, not yet sent
@@ -244,36 +262,148 @@ class Session:
         )
 
     async def publish(self) -> None:
-        """Send the `live` frames still to send, then for each record the buffered events that were
-        not sent on this link and that no event ack covers, as far as the window allows, and its
-        `finished` frame if that was not sent on this link. Nothing before the welcome, and nothing
+        """Send the `live` frames still to send, then the buffered events that were not sent on this
+        link and that no event ack covers, the runs taking turns as far as the window allows, and then
+        each `finished` frame that was not sent on this link. Nothing before the welcome, and nothing
         once the link is over."""
         if self._link is None or self._over():
             return
         async with self._publishing:
             await self._announce()
             self._unread = False
+            failed: list[tuple[str, int]] = []  # whose turn failed: not asked again by this call
+            reports = deque(self._due)
             try:
-                for record in self.store.assignments():
-                    if self._over():  # the link ended while a send or the launcher was awaited
+                while not self._over():  # the link may have ended while a send or the launcher was awaited
+                    self._take_in(reports)
+                    if await self._turn(failed):
+                        continue
+                    if failed or not reports:  # an outcome waits for the run that a turn failed at
                         break
-                    if self.read_event is not None:
-                        await self._publish(record)
-                    if record["state"] in manifest.COMPLETE_STATES:
-                        await self._report_finished(record)
+                    await self._report_finished(reports.popleft())
             except (ScanFailed, UnreadableRecord, OSError) as exc:
-                print(f"worker: events are not sent: {exc}", file=sys.stderr, flush=True)
-                self._unread = True  # what reads well again is then sent
-                if self.store.found_unreadable(again=False):
-                    self._withheld = True
+                self._not_sent(exc)
+            finally:
+                for key in failed:
+                    self._queue(key)
             self._arm()
 
-    async def _report_finished(self, record: Mapping[str, Any]) -> None:
-        run, assignment = record["run"], record["assignment"]
-        if self.read_launcher is None or assignment in self._finished:
+    def _not_sent(self, exc: Exception) -> None:
+        print(f"worker: events are not sent: {exc}", file=sys.stderr, flush=True)
+        self._unread = True  # what reads well again is then sent
+        if self.store.found_unreadable(again=False):
+            self._withheld = True
+
+    def _take_in(self, reports: deque[str]) -> None:
+        """Queue the runs that have an event to send and the reports that are due: the first time from
+        every assignment record, and after that from what the records noted since. `reports` gets those
+        that are new."""
+        if self._mark is None:
+            mark = self.store.changed_since(0)[0]  # what was noted until now, the records show
+            for record in self.store.assignments():
+                key = (record["run"], record["epoch"])
+                if self._may_have_unsent(key):
+                    self._queue(key)
+                if record["state"] in manifest.COMPLETE_STATES:
+                    self._report_due(record["assignment"], reports)
+            self._mark = mark
             return
+        self._mark, buffered, completed = self.store.changed_since(self._mark)
+        for key in buffered:
+            self._queue(key)
+        for assignment in completed:
+            self._report_due(assignment, reports)
+
+    def _may_have_unsent(self, key: tuple[str, int]) -> bool:
+        try:
+            after = max(self._sent.get(key, 0), self.store.watermark(*key))
+        except (UnreadableRecord, OSError):
+            return True  # its turn meets it
+        return self.store.more_buffered(*key, after)
+
+    def _queue(self, key: tuple[str, int]) -> None:
+        if key in self._queued or key in self._lost:
+            return
+        self._queued.add(key)
+        self._entries += 1
+        heapq.heappush(self._turns, (self._served.get(key, 0), self._entries, key))
+
+    def _report_due(self, assignment: str, reports: deque[str]) -> None:
+        if self.read_launcher is None or assignment in self._finished or assignment in self._due:
+            return
+        self._due[assignment] = None
+        reports.append(assignment)
+
+    async def _turn(self, failed: list[tuple[str, int]]) -> bool:
+        """The turn of the next run: one `events` frame, or none where it has nothing to send. False
+        when no run is queued or the window has no room."""
+        if self.read_event is None or not self._turns or self._in_window >= self.window:
+            return False
+        key = heapq.heappop(self._turns)[2]
+        self._queued.remove(key)
+        try:
+            found = await self._next_event(key)
+        except (ScanFailed, UnreadableRecord, OSError) as exc:
+            self._not_sent(exc)
+            failed.append(key)
+            return True
+        if found is None or self._over():
+            return True
+        assignment, event, content = found
+        run, epoch = key
+        seq = event["seq"]
+        self._sent[key] = seq
+        self._served[key] = self._number + 1  # the number this frame takes
+        if self.store.more_buffered(run, epoch, seq):
+            self._queue(key)
+        await self._send_numbered(
+            "events",
+            carries=(run, epoch, seq),
+            run=run,
+            epoch=epoch,
+            assignment=assignment,
+            events=[{"seq": seq, "content": content}],
+        )
+        return True
+
+    async def _next_event(self, key: tuple[str, int]) -> tuple[str, Mapping[str, Any], Any] | None:
+        """The assignment, record and content of the next event of one run and epoch to send, None
+        when there is none or its history is lost, which is logged."""
+        run, epoch = key
+        if key in self._lost:
+            return None
+        assignment = self.store.assigned(run, epoch)
+        if assignment is None:  # nothing is held of the record: it is read
+            if (record := self.store.at_epoch(run, epoch)) is None:
+                return None
+            assignment = record["assignment"]
+        # asked at each turn: a send was awaited, and nothing below the watermark gets a frame
+        after = max(self._sent.get(key, 0), self.store.watermark(run, epoch))
+        if (event := self.store.next_buffered(run, epoch, after, self._places.setdefault(key, Place()))) is None:
+            return None
+        try:
+            content = self.read_event(event)
+        except HistoryUnavailable as lost:
+            self._lost.add(key)
+            body = {"run": run, "epoch": epoch, "assignment": assignment, "case": lost.case}
+            found = await self.store.log_evidence(manifest.HISTORY_KIND, body)
+            await self.report({"id": found, "kind": manifest.HISTORY_KIND, "body": body})
+            return None
+        return assignment, event, content
+
+    async def _report_finished(self, assignment: str) -> None:
+        """The `finished` frame of one assignment that is due; where it cannot be sent now it stays due."""
         if self._held_back() or self.store.completion_owed(assignment):
             return
+        try:
+            record = self.store.durable_assignment(assignment)
+        except (ScanFailed, UnreadableRecord, OSError) as exc:
+            self._not_sent(exc)
+            return
+        if record is None or record["state"] not in manifest.COMPLETE_STATES:
+            del self._due[assignment]
+            return
+        run = record["run"]
         try:
             reply = launcher_wire.decode_query_reply(await self.read_launcher(run, assignment))
         except (OSError, EOFError, codec.CodecError, LauncherMismatch) as exc:
@@ -281,8 +411,9 @@ class Session:
             self._unread = True
             return
         # asked again: the query was awaited. No await between this and the frame's number
-        if self._held_back() or self.store.completion_owed(assignment):
+        if self._held_back() or self.store.completion_owed(assignment) or self._over():
             return
+        del self._due[assignment]
         self._finished.add(assignment)
         await self._send_numbered(
             "finished",
@@ -303,35 +434,6 @@ class Session:
             self.handled()
         return False
 
-    async def _publish(self, record: Mapping[str, Any]) -> None:
-        run, epoch, assignment = record["run"], record["epoch"], record["assignment"]
-        key = (run, epoch)
-        if key in self._lost:
-            return
-        place = self._places.setdefault(key, Place())
-        while not self._over() and sum(one.event is not None for one in self._unacked.values()) < self.window:
-            # asked again for each: a send was awaited, and nothing below the watermark gets a frame
-            after = max(self._sent.get(key, 0), self.store.watermark(run, epoch))
-            if (event := self.store.next_buffered(run, epoch, after, place)) is None:
-                return
-            try:
-                content = self.read_event(event)
-            except HistoryUnavailable as lost:
-                self._lost.add(key)
-                body = {"run": run, "epoch": epoch, "assignment": assignment, "case": lost.case}
-                found = await self.store.log_evidence(manifest.HISTORY_KIND, body)
-                await self.report({"id": found, "kind": manifest.HISTORY_KIND, "body": body})
-                return
-            self._sent[key] = event["seq"]
-            await self._send_numbered(
-                "events",
-                carries=(run, epoch, event["seq"]),
-                run=run,
-                epoch=epoch,
-                assignment=assignment,
-                events=[{"seq": event["seq"], "content": content}],
-            )
-
     async def _send_numbered(
         self, frame_type: str, *, carries: tuple[str, int, int] | None = None, answers: str | None = None,
         **fields: Any,
@@ -348,6 +450,7 @@ class Session:
         text = message.decode("utf-8")
         number = self._number
         self._unacked[number] = _Unacked(text, carries, answers, outcome=frame_type == "finished")
+        self._in_window += carries is not None
         self._arm()
         await self.send(text)
         if answers is not None:
@@ -486,6 +589,7 @@ class Session:
     async def _link_acked(self, frame: frames.Frame) -> None:
         for one in frame["dispositions"]:
             sent = self._unacked.pop(one["number"], None)
+            self._in_window -= sent is not None and sent.event is not None
             if sent is not None and sent.command is not None:
                 print(f"worker: result of command {sent.command!r} acknowledged on link {self._link[0]}: "
                       f"{one['disposition']}", file=sys.stderr, flush=True)

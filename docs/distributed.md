@@ -1600,10 +1600,10 @@ An event buffer, assignment record or evidence entry that becomes unreadable whi
 found by the next read of it, also where the look at its directory fails before the file is read. A line
 of a buffer is read when its event is sent. The whole file is read when it is trimmed, which one of more
 than 64 KiB is only once its trim is due, and at the first use of which memory holds nothing. An
-assignment record is read by every use that rests on it, and by each publish and each look of the
-ingestor. An unacknowledged evidence entry is read when the log's entries are sent; an acknowledged one by
-a refusal of the same observation. A `hello` reads them all, so each is found by the next one at the
-latest. From the moment one is found until it has been read well again no outcome is reported: no
+assignment record is read by every use that rests on it, a `finished` report of its run among them, by
+the first sending of events on a link, and by each look of the ingestor. An unacknowledged evidence entry
+is read when the log's entries are sent; an acknowledged one by a refusal of the same observation. A
+`hello` reads them all, so each is found by the next one at the latest. From the moment one is found until it has been read well again no outcome is reported: no
 `finished` frame is handed to the link, of that run or any other, and a `hello` fails its scan. One that
 was already numbered and is not yet link-acked is not sent again either, at an interval or for a `nack`:
 it keeps its number and goes out again with the same bytes once all reads well. If it was lost on its way,
@@ -2214,9 +2214,22 @@ unacknowledged at once (the window *W*). An event stays buffered until an `event
 an `event_ack` or a welcome position moves the watermark. An event whose frame was applied and is not yet
 covered has left the window, and the worker asks after it with a `position_query` each interval
 (`event_ack_recovery`); a refused one stays buffered, is not asked after, and is sent again only on a
-later link, from the welcome's position. The controller sends the committed position in an `event_ack`
-after applying events, and in answer to a `position_query` of the installation's own assignment. A query
-changes nothing, so it is answered under a hold and under the stop too.
+later link, from the welcome's position.
+
+Runs take turns: each run and epoch with a buffered event still to send gets one `events` frame at a
+time, and the next one goes to the one of them that has had none on this link, or else whose last is the
+oldest. So between two `events` frames of one run, every other run and epoch with an event to send gets
+one while the window has room: one that becomes ready in the middle, and an earlier epoch whose events are
+still buffered beside its successor's, too. Choosing reads no assignment record: the records are read once
+on a link, after its welcome, and from then on the worker notes in memory what it buffers and completes.
+A run whose turn fails at a file of the worker's own loses that turn alone; the others go on, no
+`finished` frame is sent by that pass, and the run is tried again at the next, at the latest after a
+retransmit interval. Once the link is over, whatever the sending waited for, no number is taken and
+nothing is handed to it.
+
+The controller sends the committed position in an `event_ack` after applying events, and in answer to a
+`position_query` of the installation's own assignment. A query changes nothing, so it is answered under a
+hold and under the stop too.
 
 **Committing events** (`ralphd.dist.controller.events`). The committed history of a (run, epoch) is its
 events 1 to the cursor, with no gap, and an applied `events` frame adds the next ones and moves the cursor

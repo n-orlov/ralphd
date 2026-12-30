@@ -391,6 +391,9 @@ READS = {
     "source": ("run-1", 1),
     "live_owed": ("a-1",),
     "completion_owed": ("a-1",),
+    "assigned": ("run-1", 1),
+    "more_buffered": ("run-1", 1, 0),
+    "changed_since": (0,),
 }
 
 

@@ -421,6 +421,10 @@ class WorkerRecords:
         self._held: dict[str, _Buffer] = {}  # buffer path -> its facts, while it is durably as they say
         self._trims: dict[str, _Trim] = {}  # buffer path -> its delayed trim, while one runs
         self._trimming: set[asyncio.Task[None]] = set()  # the tasks of those
+        # what a link may have to send anew, each at the count of its latest change (`changed_since`)
+        self._changes = 0
+        self._appended: dict[tuple[str, int], int] = {}  # run and epoch an event was appended for
+        self._completions: dict[str, int] = {}  # assignment a completion tuple was written for
         # where those tasks run, so that they end with what made this; None: in the running loop
         self.task_group: asyncio.TaskGroup | None = None
         # buffer path -> each line it held when last read -> the record that line was found to be; of a
@@ -1070,6 +1074,14 @@ class WorkerRecords:
                 return record
         return None
 
+    def assigned(self, run: str, epoch: int) -> str | None:
+        """The assignment of `run` at `epoch` as the facts have it, None where they have none: no file is
+        read."""
+        for path in sorted(self._of_run.get(run, ())):
+            if self._assigned[path].epoch == epoch:
+                return self._assigned[path].assignment
+        return None
+
     def pending(self) -> list[str]:
         """The assignments whose record was last found ``pending``, in the order of `assignments`."""
         self._resolve(None, lambda record: True)  # the state decides here
@@ -1233,6 +1245,7 @@ class WorkerRecords:
         forms = frames.EXIT_EVIDENCE if state == "finished" else tuple(frames.NEVER_STARTED_OUTCOME)
         if frames.tuple_form_cause(completion) is not None or completion["evidence"] not in forms:
             raise RecordConflict(f"no tuple of a {state} record: {completion['evidence']!r}")
+        self._note_change(self._completions, assignment)  # also of a write that fails: it is made again
         return self._move(assignment, state, completion=completion, reason=reason)
 
     async def finish(self, assignment: str, completion: Mapping[str, Any]) -> dict[str, Any]:
@@ -1817,6 +1830,31 @@ class WorkerRecords:
         last = self._buffered(self._buffer_path(run, epoch)).last
         return None if last is None else dict(last)
 
+    def more_buffered(self, run: str, epoch: int, after: int) -> bool:
+        """Whether there may be an event above `after` in the buffer, by what is held of it: True where
+        nothing is. No file is read."""
+        held = self._held.get(self._buffer_path(run, epoch))
+        return held is None or (held.last is not None and held.last["seq"] > after)
+
+    def _note_change(self, changed: dict[Any, int], key: Any) -> None:
+        self._changes += 1
+        changed.pop(key, None)  # the latest last
+        changed[key] = self._changes
+
+    def changed_since(self, mark: int) -> tuple[int, list[tuple[str, int]], list[str]]:
+        """What this process changed after `mark`, the oldest change first: the runs and epochs an event
+        was appended for, and the assignments a completion tuple was written for. With them the mark to
+        ask from the next time. The work is that of what changed."""
+        found: list[list[Any]] = []
+        for changed in (self._appended, self._completions):
+            newer = []
+            for key, at in reversed(changed.items()):
+                if at <= mark:
+                    break
+                newer.append(key)
+            found.append(newer[::-1])
+        return self._changes, found[0], found[1]
+
     def next_buffered(self, run: str, epoch: int, after: int, place: Place) -> dict[str, Any] | None:
         """The first buffered event above `after`, ``None`` when there is none, read forward from
         `place`, which moves past it: each line on the way is judged, as of this run and epoch and
@@ -1900,6 +1938,8 @@ class WorkerRecords:
                     job.at, job.carry, job.seen = job.at - len(job.carry), b"", 0
                 if owed := self._copy_for(path, len(line) if owed is None else owed):
                     return owed
+            # noted before the write: also one that fails may leave the event in the file
+            self._note_change(self._appended, (record["run"], record["epoch"]))
             self._held.pop(path, None)  # back only once this write is whole
             if record == last:
                 self._sync_file(path)

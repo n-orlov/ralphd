@@ -234,7 +234,9 @@ async def test_a_link_that_is_revoked_during_a_trim_sends_no_frame_and_takes_no_
         at_revocation.append((len(link.sent), session._number))
 
     async def query(run: str, assignment: str) -> dict:
-        if armed and revoked_at == "a_launcher_query":
+        if not armed:
+            raise OSError("the launcher does not answer")  # so the link has its report still to make
+        if revoked_at == "a_launcher_query":
             revoke()
         return reply("exited", outcome="succeeded", evidence="child")
 
@@ -245,7 +247,6 @@ async def test_a_link_that_is_revoked_during_a_trim_sends_no_frame_and_takes_no_
     session.read_launcher = query
     link.noted = noted
     await link.welcome()
-    session._finished.clear()  # a report that the link has still to make, as after a launcher that did not answer
 
     await link.handle("event_ack", run=RUN, epoch=1, position=FIRST + HELD // 2, generation=5)
     await copying(records, path)
@@ -260,7 +261,7 @@ async def test_a_link_that_is_revoked_during_a_trim_sends_no_frame_and_takes_no_
     assert at_revocation and records._trimming  # the link ended while the trim ran
 
     session.window = 32
-    session._unacked.clear()  # room in the window for all there is
+    await link.ack()  # room in the window for all there is
     await session.publish()
     await session.report({"id": 1, "kind": manifest.HISTORY_KIND, "body": {}})
     await session.live({"run": RUN, "epoch": 1, "assignment": "a-1"})
