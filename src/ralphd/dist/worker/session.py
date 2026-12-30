@@ -31,9 +31,10 @@ carries that entry, and a refusal it recorded is not logged again.
 
 Runs take turns at sending: each run and epoch with a buffered event still to send gets one `events`
 frame, then the one of those whose last frame on this link is the oldest, one that had none first. Which
-that is is kept in memory and no record is read to choose it: the assignment records are read once on a
+that is is kept in memory and no record is read to choose it: all assignment records are read once on a
 link, by the first `publish` after its welcome, and what is buffered or completed later is noted by the
-records (`WorkerRecords.changed_since`). A turn that fails at a file of the worker's own leaves its run
+records (`WorkerRecords.changed_since`). The record of the run and epoch that is chosen is read at each of
+its turns, for what its frame says of the assignment. A turn that fails at a file of the worker's own leaves its run
 for the next `publish`: the other runs go on, and that `publish` sends no `finished` frame.
 
 `publish` also sends a `finished` frame, once per link, for each record that holds a completion tuple,
@@ -376,11 +377,10 @@ class Session:
         run, epoch = key
         if key in self._lost:
             return None
-        assignment = self.store.assigned(run, epoch)
-        if assignment is None:  # nothing is held of the record: it is read
-            if (record := self.store.at_epoch(run, epoch)) is None:
-                return None
-            assignment = record["assignment"]
+        # read at each turn: the frame is bound to what the record says now, and damage to it is found here
+        if (record := self.store.at_epoch(run, epoch)) is None:
+            return None
+        assignment = record["assignment"]
         # asked at each turn: a send was awaited, and nothing below the watermark gets a frame
         after = max(self._sent.get(key, 0), self.store.watermark(run, epoch))
         if (event := self.store.next_buffered(run, epoch, after, self._places.setdefault(key, Place()))) is None:

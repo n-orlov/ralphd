@@ -1,9 +1,9 @@
-"""A long run does not hold back short ones beside it, wherever it stands in the worker's records
-(PRD C.1): a real worker, its engines and a real controller, with every frame delivered.
+"""A long run does not hold back finished short ones beside it, wherever it stands in the worker's
+records (PRD C.1): a real worker, its engines and a real controller, with every frame delivered.
 
 The long run's 1000 events are buffered and fill the window before the five short runs have anything to
-send. From that moment on, each short run's five events are committed, with their content, before the
-long run has sent 64 more.
+send; those have ended by then. From that moment on, each short run's five events are committed, with
+their content, and its verdict stands with final 5, before the long run has sent 64 more.
 """
 
 from __future__ import annotations
@@ -43,12 +43,19 @@ def sent_events(rig: Rig, since: int, run: str) -> int:
     return sum(one["run"] == run for one in rig.frames_sent(frames.WORKER, "events")[since:])
 
 
-def all_committed(rig: Rig, run: str) -> bool:
-    return rig.committed(run) == list(range(1, SHORT + 1))
+def state(rig: Rig, run: str) -> str:
+    (record,) = [record for record in rig.records.assignments() if record["run"] == run]
+    return record["state"]
+
+
+def settled(rig: Rig, run: str) -> bool:
+    """Whether the run's five events are committed and its verdict stands at the last of them."""
+    verdict = rig.rows(f"SELECT outcome, final_position FROM verdicts WHERE run_id = '{run}'")
+    return rig.committed(run) == list(range(1, SHORT + 1)) and verdict == [("succeeded", SHORT)]
 
 
 @pytest.mark.parametrize("position", range(1, 7))
-async def test_short_runs_are_committed_before_the_long_run_sends_64_more(
+async def test_finished_short_runs_are_committed_before_the_long_run_sends_64_more(
     make, monkeypatch, position: int  # noqa: F811
 ) -> None:
     monkeypatch.setattr(os, "fsync", lambda fd: None)  # a thousand events are set up: durability is not asked
@@ -68,16 +75,19 @@ async def test_short_runs_are_committed_before_the_long_run_sends_64_more(
     assert sent_events(rig, 0, long) == len(rig.frames_sent(frames.WORKER, "events")) == 32
     for run in short:
         emit(rig, run, SHORT)
+        rig.engines[run].release()
+        assert rig.engines[run].step() and rig.engines[run].done
     since = len(rig.frames_sent(frames.WORKER, "events"))
     await rig.ingest()
+    assert [state(rig, run) for run in short] == ["finished"] * 5 and state(rig, long) != "finished"
 
     waiting = set(short)
-    step = passes(2000, "every short run is committed")
+    step = passes(2000, "every short run has its verdict")
     while waiting:
         next(step)
         await rig.pump(steps=1)
         more = sent_events(rig, since, long)
-        done = {run for run in waiting if all_committed(rig, run)}
+        done = {run for run in waiting if settled(rig, run)}
         assert more <= MORE or waiting <= done, f"the long run sent {more} more, and {waiting - done} wait"
         waiting -= done
     for run in short:

@@ -1,6 +1,7 @@
 """Choosing the next run to send reads no assignment record (PRD C.1, A.1): the work of a link ack and
 of one more buffered event, on a link that has reported its finished runs, is the same with 10 and with
-1000 of them.
+1000 of them. The one record that is read for each `events` frame is that of the run chosen, for the
+frame to rest on; where the window has no room, nothing is chosen and nothing read.
 
 The work is counted through the filesystem seam; set-up and what the welcome reads are not counted.
 """
@@ -78,7 +79,7 @@ async def set_up(root: Path, finished: int) -> tuple[WorkerRecords, Counting]:
     return records, fs
 
 
-async def measured(root: Path, finished: int) -> tuple[Counter, Counter, list[str], int]:
+async def measured(root: Path, finished: int) -> tuple[Counter, Counter, list[str], list[str], int]:
     records, fs = await set_up(root, finished)
     sent: list[dict] = []
     unacked: list[int] = []
@@ -113,21 +114,26 @@ async def measured(root: Path, finished: int) -> tuple[Counter, Counter, list[st
     with counted(fs) as ack_work:
         await ack(unacked[:8])
     assert [one["type"] for one in sent[before:]] == ["events"] * 8
+    reads = [path for path in fs.opened if "/assignments/" in path]
+    chosen = [records._assignment_path(one["assignment"]) for one in sent[before:]]
+    assert reads == chosen and len(set(chosen)) == 2, "the record of each frame's own run, and no other"
+    fs.opened.clear()
     with counted(fs) as append_work:
         await records.buffer_event(event(LIVE[0], 61))
         await session.publish()
-    reads = [path for path in fs.opened if "/assignments/" in path]
+    assert len(sent) == before + 8, "the window is full"
+    unasked = [path for path in fs.opened if "/assignments/" in path]
 
     turn = passes(1000, "every event is sent")
     while unacked:
         next(turn)
         await ack(unacked[:8])
     events = sum(one["type"] == "events" for one in sent)
-    return ack_work, append_work, reads, events
+    return ack_work, append_work, [Path(path).name for path in reads], unasked, events
 
 
 async def test_the_next_run_is_chosen_without_a_record_at_10_and_1000_finished_runs(tmp_path) -> None:
     few, many = [await measured(tmp_path / str(size), size) for size in SIZES]
-    assert few[2] == many[2] == [], "no assignment record is read"
+    assert few[2] == many[2] and few[3] == many[3] == [], "nothing is read to choose a run"
     assert few[0] == many[0] and few[1] == many[1], (few[:2], many[:2])
-    assert few[0]["files_opened"] and few[3] == many[3] == 121
+    assert few[0]["files_opened"] and few[4] == many[4] == 121
