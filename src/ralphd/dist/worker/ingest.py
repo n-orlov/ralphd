@@ -40,8 +40,9 @@ report, one of `CASES`, goes to the evidence log and from there to the controlle
 at once and in every `hello` until it is acknowledged. The controller holds the run
 ``history_unavailable``.
 
-A link that finds a history unavailable while it sends tells `history_lost`, so that nothing more of it
-is taken whether or not the report is acknowledged before the next look.
+A link that finds a history unavailable while it sends logs that within `history_lost`: from the moment it
+finds it, no event more of that assignment is buffered and no tuple is built on it, by a look that is under
+way either and whether or not the report is acknowledged before the next one.
 
 `read_event` reads one buffered event back to send it (``ralphd.dist.worker.session``).
 """
@@ -49,10 +50,11 @@ is taken whether or not the report is acknowledged before the next look.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import os
 import sys
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from typing import Any
 
 from ralphd.dist.protocol import codec, engine_records, frames, launcher_wire, seam
@@ -252,15 +254,28 @@ class Ingestor:
         self.clock = clock
         self.fs = fs
         self._done: set[str] = set()  # assignments with nothing more to take: ended, or reported lost
+        self._losing: set[str] = set()  # those a link has found lost and is still logging
         self._wake = asyncio.Event()
 
     def wake(self) -> None:
         """Look again now."""
         self._wake.set()
 
-    def history_lost(self, assignment: str) -> None:
-        """A link has logged the history of `assignment` unavailable: nothing more of it is taken."""
-        self._done.add(assignment)
+    @contextlib.contextmanager
+    def history_lost(self, assignment: str) -> Iterator[None]:
+        """Around a link's logging that the history of `assignment` is unavailable: nothing more of it is
+        taken meanwhile, nor once that is logged. A look that this held up is followed by another, for
+        one that could not be logged; the link then finds it again."""
+        self._losing.add(assignment)
+        try:
+            yield
+            self._done.add(assignment)
+        finally:
+            self._losing.discard(assignment)
+
+    def _lost(self, assignment: str) -> bool:
+        """Whether nothing more of `assignment` is taken now. A link may find its history lost at any await."""
+        return assignment in self._done or assignment in self._losing
 
     async def run(self) -> None:
         """Ingest at once, at each `wake` and, while `ingest` asks for it, after every
@@ -324,6 +339,8 @@ class Ingestor:
         except (EOFError, codec.CodecError, LauncherMismatch) as exc:
             print(f"worker: the launcher's state of {assignment} cannot be read: {exc}", file=sys.stderr, flush=True)
             return True
+        if self._lost(assignment):
+            return assignment not in self._done
         if reply["state"] not in ("live", "exited") and self.store.live_owed(assignment):
             # the move is not made again below, so what follows rests on the record's own state
             record = self.store.durable_assignment(assignment) or record
@@ -359,9 +376,10 @@ class Ingestor:
             return False
         await self.store.record_source(run, epoch, *identity)
         for event in events:
-            await self.store.buffer_event(event)
-        if assignment in self._done:  # a link found the history lost meanwhile: no tuple is built on it
-            return False
+            if not await self.store.buffer_event(event, unless=lambda: self._lost(assignment)):
+                return assignment not in self._done
+        if self._lost(assignment):  # no tuple is built on a lost history
+            return assignment not in self._done
         await self._complete(record, reply)
         if reply["state"] == "live":
             return True

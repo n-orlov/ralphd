@@ -90,6 +90,7 @@ import heapq
 import sys
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import Any
 
@@ -139,7 +140,7 @@ class Session:
         retransmit_interval: float,
         read_event: ReadEvent | None = None,
         handled: Callable[[], None] = lambda: None,
-        history_lost: Callable[[str], None] = lambda assignment: None,
+        history_lost: Callable[[str], AbstractContextManager[None]] = contextlib.nullcontext,
         window: int = EVENT_WINDOW,
         heartbeat_interval: float | None = None,
         read_launcher: ReadLauncher | None = None,
@@ -150,8 +151,8 @@ class Session:
         `read_event` no event is sent, and without `read_launcher` no `finished` frame. `handled` is
         told of what may give a look of the ingestor work: a welcome, an assignment made durable, a
         command answered at once, and once what held a report back reads well again; never of an
-        acknowledgement. `history_lost` is told of each assignment whose history was logged
-        unavailable while its events were sent. Without
+        acknowledgement. An assignment whose history is found unavailable while its events are sent is
+        logged so within `history_lost`, which is told of it before that waits for anything. Without
         `heartbeat_interval` no heartbeat is sent.
         `attempt` is the number of the dial whose `hello` went over this link, which every frame of it
         names; without it the first `welcome` is taken for the link's. Without `commands` a `command` or
@@ -475,14 +476,10 @@ class Session:
         try:
             content = self.read_event(event)
         except HistoryUnavailable as lost:
-            self._lost.add(key)
             body = {"run": run, "epoch": epoch, "assignment": assignment, "case": lost.case}
-            try:
+            with self.history_lost(assignment):  # with no await since it was found
                 found = await self.store.log_evidence(manifest.HISTORY_KIND, body)
-            except (ScanFailed, UnreadableRecord, OSError):
-                self.handled()  # a look sends what did get written, and meets the loss itself otherwise
-                raise
-            self.history_lost(assignment)
+            self._lost.add(key)  # one that was not logged is found again at the run's next turn
             await self.report({"id": found, "kind": manifest.HISTORY_KIND, "body": body})
             return None
         return assignment, event, content

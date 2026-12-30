@@ -1857,11 +1857,17 @@ live, the launcher reads one `ambiguous` or `unreadable`, something cannot be re
 Otherwise it sleeps until it is woken: by a launcher that took a start; by a welcomed link; by an
 assignment made durable, launched or not, also where its `accepted` could not be sent; by a command's
 answer, given at once or by its execution; by an abort that a new process sent again and the launcher
-took; by a record that becomes unreadable or missing after its tuple was durable; by a history report
-that a link could not write; and once what held a report back reads well again. No link ack, event ack
-or other acknowledgement wakes it. A wake during a look is followed by another look. A link that finds a
-history unavailable while it sends events tells the ingestor, which takes nothing more of that
-assignment, also where the report is acknowledged before the next look.
+took; by a record that becomes unreadable or missing after its tuple was durable; and once what held a
+report back reads well again. No link ack, event ack or other acknowledgement wakes it. A wake during a
+look is followed by another look.
+
+**A history lost in sending.** A link that finds a history unavailable while it sends events tells the
+ingestor before it logs the report. From then on the ingestor buffers no further event of that assignment
+and builds no completion tuple for it as long as its process lives, also where a look is under way and
+where the report is acknowledged before the next one. A tuple that was built by then and waits to be
+written is written before the report. Where the report cannot be logged, the ingestor goes on with the
+assignment, and the link reads the event back again each time it sends events, at the next interval at
+the latest.
 
 **The record goes `live`.** When the launcher reads the engine of a `pending` record `live`, the worker
 first writes the record `live`, durably, then sends one `live` frame on its welcomed link, and only then

@@ -2022,18 +2022,23 @@ class WorkerRecords:
         self._install_trim(path, held, job)
         return 0
 
-    async def buffer_event(self, event: Mapping[str, Any]) -> None:
+    async def buffer_event(self, event: Mapping[str, Any], *, unless: Callable[[], bool] = lambda: False) -> bool:
         """Append one event's record (`BUFFER_FIELDS`), durably before the event is sent. While a trim of the
         buffer runs, that and the rest of the loop get a turn after `_TOGETHER` bytes of events at most, or one
         event, and one that is longer than what is copied at one turn is appended after the turns that copy as
-        much: so events of any number and length that follow each other do not put the trim off."""
-        owed = None
-        while owed := await self.serializer.write(lambda: self._buffer_event(event, owed)):
+        much: so events of any number and length that follow each other do not put the trim off. `unless` is
+        asked in each of the writer's turns that this waits for: once it is true, nothing is appended. Whether
+        the event is in the buffer."""
+        owed: int | None = None
+        while (owed := await self.serializer.write(lambda: None if unless() else self._buffer_event(event, owed))) != 0:
+            if owed is None:
+                return False
             await asyncio.sleep(0)
         job = self._trims.get(self._buffer_path(event["run"], event["epoch"]))
         if job is not None and job.appended >= _TOGETHER:
             job.appended = 0
             await asyncio.sleep(0)  # a write that need not wait does not yield by itself
+        return True
 
     @_writes
     def _move_watermark(self, run: str, epoch: int, position: int, generation: int | None) -> None:

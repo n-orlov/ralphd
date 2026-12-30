@@ -50,6 +50,7 @@ class Launcher:
         self.takes = False
         self.end: dict | Exception | None = None
         self.on_query: Callable[[], None] = lambda: None
+        self.hold: asyncio.Event | None = None  # a query is answered once this is set
 
     async def bind(self) -> None:
         return None
@@ -57,7 +58,10 @@ class Launcher:
     async def query(self, run: str, assignment: str) -> dict:
         self.asked.append(assignment)
         self.on_query()
-        return dict(self.readings.get(assignment, reply()))
+        answer = dict(self.readings.get(assignment, reply()))
+        if self.hold is not None:
+            await self.hold.wait()
+        return answer
 
     async def request(self, message) -> dict:
         if message["verb"] == "start":
