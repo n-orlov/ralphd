@@ -1852,7 +1852,8 @@ file serve all the steps, so they find what one read of the source finds, and no
 the last of them. After more than one step the worker asks again, without waiting in between, before it
 accepts the lines: that the path still holds the file it opened, that this is no shorter than the mark
 and what is buffered, after the exit no longer than the mark, and that the last buffered line has not
-changed. A source that fails one of these is unavailable history with that case. Where the last buffered
+changed since the steps read it. That line is read again only where the steps found it whole and the
+hashes right, so nothing past the mark is read here either. A source that fails one of these is unavailable history with that case. Where the last buffered
 event itself is another one between two steps, nothing is lost: the verification begins anew.
 
 **What a look visits.** A look reads the records that owe something: the `pending` and `live` ones, and

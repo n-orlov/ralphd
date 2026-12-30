@@ -248,14 +248,17 @@ def _verification(
             if (str(now.st_dev), str(now.st_ino)) != found:
                 raise HistoryUnavailable("source_replaced")
             _check_length(now.st_size, offset, mark["length"], exited)
-            if last is not None and hashlib.sha256(_read_source(fd, start, offset, fs)).hexdigest() != last["sha256"]:
+        if last is not None and buffered.hexdigest() != last["sha256"]:
+            raise HistoryUnavailable("hash_differs")
+        if reached != (mark["count"], mark["chain"]) and seam.enabled("prefix_verified_before_send"):
+            raise HistoryUnavailable("hash_differs")
+        # Only a line that the steps found whole is read again: it lies before `stop`, so this reads
+        # nothing past the mark, and what the steps found wrong is reported without another read.
+        if stepped and last is not None:
+            if hashlib.sha256(_read_source(fd, start, offset, fs)).hexdigest() != last["sha256"]:
                 raise HistoryUnavailable("hash_differs")
     finally:
         os.close(fd)
-    if last is not None and buffered.hexdigest() != last["sha256"]:
-        raise HistoryUnavailable("hash_differs")
-    if reached != (mark["count"], mark["chain"]) and seam.enabled("prefix_verified_before_send"):
-        raise HistoryUnavailable("hash_differs")
     if exited and final is not None:
         verified = {"device": found[0], "inode": found[1], "length": end, "count": count, "chain": chain}
         # `final` is what the launcher said, judged as its bytes: never compared as a value

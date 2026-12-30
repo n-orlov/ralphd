@@ -377,6 +377,63 @@ def test_steps_report_the_case_that_one_read_reports(tmp_path, name: str) -> Non
     assert [result(tmp_path, step, last=last, **asked) for step in STEPS] == [case] * len(STEPS)
 
 
+class Furthest(Filesystem):
+    """How far the source is read; a read past `mark` fails."""
+
+    def __init__(self, mark: int) -> None:
+        self.mark, self.stop, self.bytes = mark, 0, 0
+
+    def read_range(self, fd: int, start: int, stop: int) -> bytes:
+        self.stop = max(self.stop, stop)
+        if stop > self.mark:
+            raise OSError(5, "input/output error")
+        data = super().read_range(fd, start, stop)
+        self.bytes += len(data)
+        return data
+
+
+# where a damaged mark ends, for a last buffered line of three steps that follows a short one
+SHORT = lines_of(1, 1)[0]
+LONG = lines_of(2, 2, pad=3 * STEP)[0]
+MARKS = {
+    "before_the_last_buffered_line": len(SHORT) - 1,
+    "within_its_first_step": len(SHORT) + 1,
+    "one_step_into_it": len(SHORT) + STEP,
+    "a_byte_past_a_step_into_it": len(SHORT) + STEP + 1,
+    "a_byte_before_its_end": len(SHORT) + len(LONG) - 1,
+    "at_its_end_with_another_chain": len(SHORT) + len(LONG),
+    "within_a_new_line": len(SHORT) + len(LONG) + 1,
+}
+
+
+@pytest.mark.parametrize("name", MARKS)
+def test_no_step_reads_past_a_mark_that_ends_within_what_is_buffered(tmp_path, name: str) -> None:
+    lines = [SHORT, LONG, *lines_of(3, 5)]
+    mark = {**written(tmp_path, lines), "length": MARKS[name]}
+    write_record(engine_records.mark_path(tmp_path, 1), mark)
+    last = records_of(tmp_path, lines, 0)[1]
+
+    for step in STEPS:
+        reads = Furthest(mark["length"])
+        assert result(tmp_path, step, last=last, fs=reads) == "hash_differs", step
+        assert reads.stop <= mark["length"], step
+        # what the steps found wrong is not read again
+        assert reads.bytes == max(0, mark["length"] - len(SHORT)), step
+
+
+@pytest.mark.parametrize("state", ["live", "nothing_new"])
+def test_the_line_that_is_read_again_lies_before_the_mark(tmp_path, state: str) -> None:
+    lines = [SHORT, LONG, *lines_of(3, 5)][: 2 if state == "nothing_new" else None]
+    mark = written(tmp_path, lines)
+    appended(tmp_path, b"".join(lines_of(6, 40)))
+
+    reads = Furthest(mark["length"])
+    found = result(tmp_path, STEP, last=records_of(tmp_path, lines, 0)[1], fs=reads)
+    assert found == records_of(tmp_path, lines, 2)
+    assert reads.stop == mark["length"]
+    assert reads.bytes == mark["length"] - len(SHORT) + len(LONG)  # the last buffered line twice
+
+
 @pytest.mark.parametrize("after", [0, BUFFERED, TOTAL], ids=["from_the_start", "after_two", "nothing_new"])
 @pytest.mark.parametrize("state", ["live", "live_with_more_than_the_mark", "exited", "exited_with_its_final_mark"])
 def test_steps_give_the_records_that_one_read_gives(tmp_path, state: str, after: int) -> None:
