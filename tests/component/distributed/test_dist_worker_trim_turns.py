@@ -202,7 +202,8 @@ async def scanned_during(root: Path, events: list[dict], step: int):
 async def test_a_scan_asked_for_during_any_step_of_a_trim_gets_the_next_turn_and_sees_one_whole_file(
     tmp_path,
 ) -> None:
-    events = usual(HELD)
+    # fewer and longer events than `HELD`, to the same bytes: a step costs its bytes and its lines
+    events = [padded(seq, 1000) for seq in range(FIRST, FIRST + HELD // 4)]
     seen: set[int] = set()  # how many events the scans found
     for step in passes(100, "a trim that has fewer steps than the scan waits for"):
         if (during := await scanned_during(tmp_path / str(step), events, step + 1)) is None:
@@ -211,7 +212,7 @@ async def test_a_scan_asked_for_during_any_step_of_a_trim_gets_the_next_turn_and
         assert at == step + 1  # it waited for the running step and for no other
         assert encoded(found) == held and found == events[-len(found) :], step  # one file, whole
         seen.add(len(found))
-    assert {HELD, 1} < seen, seen  # the old one, the last one, and one between
+    assert {len(events), 1} < seen, seen  # the old one, the last one, and one between
 
 
 # ---- a link that is revoked during a trim ----------------------------------------------------------------
