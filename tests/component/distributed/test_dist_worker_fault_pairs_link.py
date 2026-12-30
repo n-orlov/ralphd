@@ -18,7 +18,7 @@ THEN = ("append", "look_up", "send", "send_on", "repeat", "hello", "trim")  # al
 
 
 # the long ones, by the number of their items
-PARTS = {("send", "send"): 3, ("send_on", "send"): 2, ("send", "send_on"): 2}
+PARTS = {("send", "send"): 18, ("send_on", "send"): 8, ("send", "send_on"): 8, ("send", "hello"): 6}
 
 
 @pytest.mark.parametrize(
