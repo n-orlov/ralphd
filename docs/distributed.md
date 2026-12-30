@@ -1859,7 +1859,10 @@ not hold back another run. A run that is accepted, that the launcher takes a sta
 answered while the look goes on has its turn before any other run has a second one. Nothing tells the
 worker of an engine's exit, or of what a live engine has written since its mark was read: while another
 run's history keeps a look going for longer than a second, the runs that a later look would see again are
-asked again in this one, at most once a second. A run's source is verified at its first turn, and the
+asked again in this one, at most once a second. That is a first turn anew: the launcher is asked, the mark
+read and the source verified up to it, and the run waits behind the others. Such runs do not keep a look
+going: it ends with the last turn of the others, and if one of them still waits for a turn then, the next
+look follows at once and gives every run its turn again. A run's source is verified at its first turn, and the
 verified lines are held only until they are buffered. At a later turn the worker reads the run's record
 again, and where the last buffered event is no longer the one that the next line follows, it drops what
 it holds and verifies the run anew. A run that cannot be read or written loses its own turn: the others

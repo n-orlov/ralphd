@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import os
 import weakref
+from pathlib import Path
 
 import pytest
 
@@ -18,7 +19,7 @@ from ralphd.testing.distfake import needs
 needs.require_websockets()
 
 from ralphd.dist.protocol import engine_records, frames
-from ralphd.dist.protocol.durable import Filesystem
+from ralphd.dist.protocol.durable import Filesystem, read_record
 from ralphd.dist.worker import ingest
 from ralphd.testing.distfake import manifests
 from ralphd.testing.distfake.counting import passes
@@ -248,6 +249,164 @@ async def test_an_engine_that_exits_in_a_long_look_is_completed_before_the_look_
     sent = [frame["run"] for frame in wired.of("finished")]
     assert sent == ["run-2", "run-9"]
     assert finals(wired) == {"run-9": 4 * LONG, "run-2": 8}
+
+
+class Reads(Filesystem):
+    """What is read of each engine's source: up to where, and what its mark covered then."""
+
+    def __init__(self) -> None:
+        self.of: dict[str, list[tuple[int, int]]] = {}
+
+    def read_range(self, fd: int, start: int, stop: int) -> bytes:
+        found = super().read_range(fd, start, stop)
+        path = Path(os.readlink(f"/proc/self/fd/{fd}"))
+        run_dir = path.parent.parent
+        if str(path) == engine_records.source_path(str(run_dir), 1):
+            mark = read_record(engine_records.mark_path(str(run_dir), 1), engine_records.MARK_FIELDS)
+            self.of.setdefault(run_dir.name, []).append((start + len(found), mark["length"]))
+        return found
+
+
+def writes(wired: Wired, n: int, events: int) -> None:
+    """The live engine of run `n`, past its hold, writes that many events more."""
+    wired.engines[n].release()
+    before = wired.engines[n].count
+    for _ in range(events):
+        assert wired.engines[n].step()
+    assert wired.engines[n].count == before + events
+
+
+async def test_what_a_live_run_writes_in_a_long_look_is_committed_before_the_long_run_is_through(
+    wired, monkeypatch
+) -> None:
+    """It is asked again as at a first turn, behind the runs that wait: the launcher, a new mark, and
+    nothing past that mark, 32 events at a turn."""
+    reads = Reads()
+    await wired.open(reads)
+    await wired.serve()
+    await wired.link()
+    prompt_acks(wired)
+    await engine(wired, 9, MANY)
+    await engine(wired, 2, 500, exits=False, hold_at=3)
+    appends = Appends(wired, monkeypatch)
+    committed: list[tuple[int, int]] = []  # position of run 2 that is durable at the controller, events of run 9
+    ack = wired.on_send
+
+    async def controller(frame: dict) -> None:
+        await ack(frame)
+        if frame["type"] == "events" and frame["run"] == "run-2":
+            position = frame["events"][-1]["seq"]
+            await say(wired, "event_ack", run="run-2", epoch=1, position=position, generation=5)
+            committed.append((wired.records.watermark("run-2", 1), appends.count("run-9")))
+
+    wired.on_send = controller
+    asked: list[int] = []  # events of run 2 buffered when the launcher is asked for it
+    wired.launcher.on_query = lambda: (
+        asked.append(appends.count("run-2")) if wired.launcher.asked[-1] == "a-2" else None
+    )
+
+    async def more() -> None:
+        writes(wired, 2, 40)
+        wired.clock.advance(ingest.INGEST_PAUSE)
+
+    async def past_the_mark() -> None:
+        assert len(asked) == 2, "the mark of the second asking is read"
+        writes(wired, 2, 5)
+
+    async def once_more() -> None:
+        assert appends.count("run-2") == 43, "what lies past the mark is no part of what was verified"
+        wired.clock.advance(ingest.INGEST_PAUSE)
+
+    appends.at["run-9", 100] = more
+    appends.at["run-2", 10] = past_the_mark
+    appends.at["run-9", 500] = once_more
+    looks = wired.ingestor.looks
+    await look(wired)
+
+    assert wired.ingestor.looks == looks + 1
+    assert asked == [0, 3, 43]  # each a turn of its own, and none between
+    assert appends.count("run-2") == 48 and appends.count("run-9") == MANY
+    assert appends.longest("run-2", 0, len(appends.done)) == TURN
+    first, last = (appends.done.index(("run-2", seq)) for seq in (4, 43))
+    assert first < 3 + 100 + TURN  # in the round after it wrote them
+    assert appends.longest("run-9", first, last) == TURN  # and run 9 has its turn between
+    # committed, and not only buffered, while run 9 still has events to come
+    assert [position for position, _ in committed] == list(range(1, 49))
+    assert dict(committed)[43] < 500 and dict(committed)[48] < 500 + 3 * TURN
+    assert reads.of["run-2"] and all(stop <= mark for stop, mark in reads.of["run-2"])
+
+
+@pytest.mark.parametrize("named", [False, True], ids=["asked_again", "and_named_meanwhile"])
+async def test_a_look_beside_engines_that_go_on_writing_ends_with_the_other_run(
+    wired, named: bool, monkeypatch
+) -> None:
+    """Runs that are only asked again keep no look going, though each always has more than one turn's."""
+    await wired.open()
+    await wired.serve()
+    await engine(wired, 9, LONG)
+    for n in (2, 3):
+        await engine(wired, n, 2000, exits=False, hold_at=40)
+    appends = Appends(wired, monkeypatch)
+    append, ended = wired.records.buffer_event, []
+
+    async def buffer_event(event, **asked) -> bool:
+        found = await append(event, **asked)
+        n = int(event["run"][4:])
+        if n != 9 and not ended and wired.engines[n].count < 1000:  # and past that the look has not ended
+            writes(wired, n, 1)
+            wired.clock.advance(ingest.INGEST_PAUSE)
+        return found
+
+    monkeypatch.setattr(wired.records, "buffer_event", buffer_event)
+    ingested = wired.ingestor.ingest
+
+    async def one_look() -> bool:
+        again = await ingested()
+        ended.append(len(appends.done))
+        return again
+
+    monkeypatch.setattr(wired.ingestor, "ingest", one_look)
+
+    async def answered() -> None:
+        for n in (2, 3):
+            wired.ingestor.wake(f"a-{n}")
+
+    if named:  # as by a command that is answered, once both had a whole first history
+        appends.at["run-9", 70] = answered
+    await look(wired)
+
+    assert appends.count("run-9") == LONG
+    assert min(appends.count("run-2"), appends.count("run-3")) > 40, "both were asked again"
+    assert appends.done[ended[0] - 1] == ("run-9", LONG), "the look ended with the turn of its last run"
+    # and what they had left waits for no interval
+    for n in (2, 3):
+        assert appends.count(f"run-{n}") == wired.engines[n].count < 1000
+
+
+async def test_what_a_live_run_wrote_in_a_look_holds_no_other_live_run_back(wired, monkeypatch) -> None:
+    """The long new history is that of a run which was only asked again."""
+    await wired.open()
+    await wired.serve()
+    await engine(wired, 9, 100)
+    for n in (2, 3):
+        await engine(wired, n, 2000, exits=False, hold_at=3)
+    appends = Appends(wired, monkeypatch)
+
+    async def much() -> None:
+        writes(wired, 2, 600)
+        wired.clock.advance(ingest.INGEST_PAUSE)
+
+    async def little() -> None:
+        assert appends.count("run-9") == 100
+        writes(wired, 3, 5)
+        wired.clock.advance(ingest.INGEST_PAUSE)
+
+    appends.at["run-9", 40] = much
+    appends.at["run-2", 200] = little
+    await look(wired)
+
+    assert appends.count("run-2") == 603 and appends.count("run-3") == 8
+    assert appends.done.index(("run-3", 8)) < appends.done.index(("run-2", 200 + 3 * TURN))
 
 
 async def test_a_runs_events_are_sent_before_the_next_runs_turn(wired, monkeypatch) -> None:
