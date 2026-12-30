@@ -31,8 +31,9 @@ held until they are (`_Pass`). Between two turns anything may happen, so a later
 record, for a lost history, and whether the last buffered event is still the one that the next line
 follows: if not, what is held is dropped and the run verified anew. A tuple is built only once the last
 verified event is the last durably buffered one. A run that is accepted, that the launcher takes a start
-of or that a command is answered for while the look goes on has its turn before any run has a second one;
-while another run's history keeps the look going for longer than `INGEST_PAUSE`, the runs that a later
+of or that a command is answered for while the look goes on, in a turn or while what a turn gave is sent,
+waits for the runs that already wait and goes before the one whose turn is the latest: from then on no run
+has two turns before it has one. While another run's history keeps the look going for longer than `INGEST_PAUSE`, the runs that a later
 look would see again are asked again in this one, each as at a first turn. They do not keep the look
 going: it ends with the last of the other runs, and the next one follows at once if one of them still
 waited for a turn.
@@ -356,8 +357,9 @@ class Ingestor:
 
     async def _take_turns(self, records: dict[str, Mapping[str, Any]]) -> bool:
         """Give each run of `records` its turn, first in first out, until none of them is left, nor any
-        that was named meanwhile; whether to look again. A run that is named goes before the one whose
-        turn has just ended, so no run has a second turn before it has one.
+        that was named meanwhile; whether to look again. A run that is named, by the time the next turn
+        is given, goes before the one whose turn was the latest: from then on no run has two turns
+        before it has one.
 
         While they keep the look going for longer than `INGEST_PAUSE`, the runs that have to be seen
         again are asked again, behind those that wait. These keep no look going: what is left of them
@@ -368,50 +370,58 @@ class Ingestor:
         later: dict[str, None] = {}  # those a later look has to see again; none of them is in `turns`
         elapsed = asyncio.Event()
         pause: Timer | None = None
+
+        def join(ended: str) -> None:
+            """Queue the runs that became ready until now, before `ended`, whose turn was the latest."""
+            nonlocal again, later, pause
+            named = self._named()
+            repeated: dict[str, None] = {}
+            if elapsed.is_set() and first:
+                repeated, later = later, {}
+                elapsed.clear()
+                pause = None
+            if pause is None and first:
+                pause = self.clock.call_later(INGEST_PAUSE, elapsed.set)
+            for name in {**named, **repeated}:
+                queued = turns.get(name)
+                if isinstance(queued, _Pass):
+                    self._joining[name] = None  # asked about once its pass is over
+                    continue
+                if queued is None:
+                    try:
+                        record = self.store.assignment(name)
+                    except _FAILURES as exc:
+                        self._not_ingested(name, exc)
+                        again = True
+                        continue
+                    if record is None or not (self._owed(record) or self._open(record)):
+                        continue
+                    turns[name] = record
+                    later.pop(name, None)
+                if name in named:
+                    first.add(name)
+            if ended in turns:
+                turns.move_to_end(ended)
+
         try:
             while first:
-                if self._news:  # not held back until the look ends, and the link gets its turn
-                    await self._publish_turn()
-                    await asyncio.sleep(0)
                 assignment, item = turns.popitem(last=False)
                 try:
                     rest = await self._turn(item)
                 except _FAILURES as exc:
                     self._not_ingested(assignment, exc)
                     again, rest = True, False
-                unfinished = None if rest is True or rest is False else rest
-                if unfinished is None:
+                if rest is True or rest is False:
                     first.discard(assignment)
-                if rest is True:
-                    again, later[assignment] = True, None
-                named = self._named()
-                repeated: dict[str, None] = {}
-                if elapsed.is_set() and first:
-                    repeated, later = later, {}
-                    elapsed.clear()
-                    pause = None
-                if pause is None and first:
-                    pause = self.clock.call_later(INGEST_PAUSE, elapsed.set)
-                for name in {**named, **repeated}:
-                    queued = unfinished if name == assignment else turns.get(name)
-                    if isinstance(queued, _Pass):
-                        self._joining[name] = None  # asked about once its pass is over
-                        continue
-                    if queued is None:
-                        try:
-                            record = self.store.assignment(name)
-                        except _FAILURES as exc:
-                            self._not_ingested(name, exc)
-                            again = True
-                            continue
-                        if record is None or not (self._owed(record) or self._open(record)):
-                            continue
-                        turns[name] = record
-                        later.pop(name, None)
-                    if name in named:
-                        first.add(name)
-                if unfinished is not None:
-                    turns[assignment] = unfinished
+                    if rest:
+                        again, later[assignment] = True, None
+                else:
+                    turns[assignment] = rest
+                join(assignment)
+                if self._news and first:  # not held back until the look ends, and the link gets its turn
+                    await self._publish_turn()
+                    await asyncio.sleep(0)
+                    join(assignment)  # and what came meanwhile goes before a second turn, too
         finally:
             if pause is not None:
                 pause.cancel()

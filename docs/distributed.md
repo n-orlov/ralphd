@@ -1856,7 +1856,9 @@ such confirmation, by its first look or a `hello`'s scan.
 events, and what was buffered or completed is handed to the link before the next run's turn, without
 waiting for the end of the look, a history found unavailable first. So one run's long new history does
 not hold back another run. A run that is accepted, that the launcher takes a start of or whose command is
-answered while the look goes on has its turn before any other run has a second one. Nothing tells the
+answered while the look goes on, in a turn or while what a turn gave is handed to the link, joins the next
+round: it waits behind the runs that already wait and goes before the one whose turn was the latest, so
+from then on no other run has two turns before it has its own. Nothing tells the
 worker of an engine's exit, or of what a live engine has written since its mark was read: while another
 run's history keeps a look going for longer than a second, the runs that a later look would see again are
 asked again in this one, at most once a second. That is a first turn anew: the launcher is asked, the mark

@@ -223,6 +223,106 @@ async def test_a_start_that_the_launcher_takes_in_the_middle_of_a_look_joins_the
     assert finals(wired) == {"run-9": LONG, "run-4": 3}
 
 
+@pytest.mark.parametrize(
+    ("how", "turns"),
+    [("accepted", 1), ("accepted", 3), ("start_taken", 3)],  # one accepted before has a turn in the first round
+    ids=["accepted_after_a_first_turn", "accepted_after_a_later_one", "start_taken"],
+)
+@pytest.mark.parametrize("waiting", [0, 1], ids=["alone", "beside_another"])
+async def test_a_run_that_becomes_ready_while_a_turns_events_are_sent_goes_before_another_turn_of_that_run(
+    wired, how: str, turns: int, waiting: int, monkeypatch
+) -> None:
+    """The turn is over and its publication is not: the next turn is still to be given."""
+    await wired.open()
+    await wired.serve()
+    await wired.link()
+    prompt_acks(wired)
+    if how == "start_taken":  # accepted before, and read `none` until the launcher has its start
+        wired.number += 1
+        await wired.handle("assignment", number=wired.number, **manifests.assignment_frame(1))
+    for n in (9, 8)[: 1 + waiting]:
+        await engine(wired, n, LONG)
+    appends = Appends(wired, monkeypatch)
+    at: list[int] = []
+    tasks: list[asyncio.Task] = []
+    publish = wired.ingestor.buffered
+
+    async def published() -> None:
+        latest = appends.done[-1][0] if appends.done else None
+        if not at and latest == "run-9" and appends.count("run-9") == turns * TURN:
+            wired.engine(1, 5)
+            wired.exits(1)
+            if how == "accepted":
+                wired.number += 1
+                frame = manifests.assignment_frame(1)
+                tasks.append(asyncio.ensure_future(say(wired, "assignment", number=wired.number, **frame)))
+            else:
+                wired.launcher.takes = True
+                wired.clock.advance(BACKOFF)
+            at.append(len(appends.done))
+            for _ in passes(200, "the run is accepted and its start taken"):
+                if wired.records.assignment("a-1") is not None and (how == "accepted" or wired.launcher.started):
+                    break
+                await asyncio.sleep(0)
+            assert len(appends.done) == at[0], "nothing is buffered while a turn's events are sent"
+        await publish()
+
+    monkeypatch.setattr(wired.ingestor, "buffered", published)
+    await look(wired)
+    await asyncio.gather(*tasks)
+
+    assert at, "the run became ready between two turns"
+    after = [run for run, _ in appends.done[at[0] :]]
+    before_it = after[: after.index("run-1")]
+    assert before_it == ["run-8"] * TURN * waiting  # the one that waited, and none of run 9
+    assert after[len(before_it) : len(before_it) + 5] == ["run-1"] * 5
+    assert finals(wired) == {"run-1": 5, **{f"run-{n}": LONG for n in (9, 8)[: 1 + waiting]}}
+
+
+@pytest.mark.parametrize("sends", [1, 2, 20, 33, 60, 64, 65, 66, 90, 129])
+async def test_wherever_a_look_is_when_a_run_is_accepted_no_other_run_has_two_turns_before_it(
+    wired, sends: int, monkeypatch
+) -> None:
+    """The real assignment comes with the frame of that number that the look has sent."""
+    await wired.open()
+    await wired.serve()
+    await wired.link()
+    prompt_acks(wired)
+    for n in (9, 8):
+        await engine(wired, n, LONG)
+    appends = Appends(wired, monkeypatch)
+    ack, seen, at = wired.on_send, [], []
+    tasks: list[asyncio.Task] = []
+
+    async def noted(frame: dict) -> None:
+        await ack(frame)
+        seen.append(frame["type"])
+        if len(seen) == sends:
+            wired.engine(1, 5)
+            wired.exits(1)
+            wired.number += 1
+            tasks.append(
+                asyncio.ensure_future(
+                    say(wired, "assignment", number=wired.number, **manifests.assignment_frame(1))
+                )
+            )
+            for _ in passes(200, "the run is accepted"):
+                if wired.records.assignment("a-1") is not None:
+                    break
+                await asyncio.sleep(0)
+            at.append(len(appends.done))
+
+    wired.on_send = noted
+    await look(wired)
+    await asyncio.gather(*tasks)
+
+    assert at[0] < 2 * (LONG - TURN), "both long runs still had more than a turn's events to come"
+    after = [run for run, _ in appends.done[at[0] :]]
+    before_it = after[: after.index("run-1")]
+    assert max(before_it.count("run-8"), before_it.count("run-9")) <= TURN
+    assert finals(wired) == {"run-1": 5, "run-8": LONG, "run-9": LONG}
+
+
 async def test_an_engine_that_exits_in_a_long_look_is_completed_before_the_look_ends(
     wired, monkeypatch
 ) -> None:
