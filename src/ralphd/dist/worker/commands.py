@@ -151,7 +151,7 @@ class Commands:
         request: Request,
         clock: Clock,
         answered: Answered,
-        acted: Callable[[], None] = lambda: None,
+        acted: Callable[[str], None] = lambda assignment: None,
         fs: Filesystem = REAL,
     ) -> None:
         """`acted` is told of each abort sent at the start that the launcher took: its assignment may
@@ -211,7 +211,7 @@ class Commands:
                 if ending is None:
                     return
                 if ending["effect"] is not None:
-                    self.acted()
+                    self.acted(assignment)
                     return
             except _ASKED_AGAIN as exc:
                 print(f"worker: abort {command!r} is not sent yet: {exc}", file=sys.stderr, flush=True)

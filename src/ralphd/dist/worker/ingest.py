@@ -24,13 +24,24 @@ A launcher state that only a manifest can tell the controller of has no frame of
 `Ingestor` then asks for a new `hello` (`unproven`), which carries it, at each look until one is due,
 and never again for that assignment.
 
+A look gives the runs **turns**, first in first out: at its turn a run buffers at most `INGEST_TURN`
+events, and what was buffered or completed is sent before the next turn, without waiting for the end of
+the look. The source is verified at the run's first turn, and its lines that are not buffered yet are
+held until they are (`_Pass`). Between two turns anything may happen, so a later turn asks again for the
+record, for a lost history, and whether the last buffered event is still the one that the next line
+follows: if not, what is held is dropped and the run verified anew. A tuple is built only once the last
+verified event is the last durably buffered one. A run that is accepted, that the launcher takes a start
+of or that a command is answered for while the look goes on has its turn before any run has a second one;
+while another run's history keeps the look going for longer than `INGEST_PAUSE`, the runs that a later
+look would see again are asked again in this one.
+
 `Ingestor.run` looks again every `INGEST_PAUSE` seconds for as long as an engine is starting or live,
 the launcher cannot tell what became of one, something could not be read or written, a ``pending`` record that never started lacks a condition of
 its tuple, or a `hello` is still due, and otherwise sleeps until it is woken: by a launcher that took
 a start, a command answered, a welcomed link, an assignment or command applied, or a record that owes
 its completion again. No acknowledgement wakes it. An exited engine's source is read once.
 
-After each look `Ingestor` asks for the completion tuple (``ralphd.dist.worker.completion``), of an
+Once a run's history is buffered `Ingestor` asks for the completion tuple (``ralphd.dist.worker.completion``), of an
 exited engine and of an assignment the launcher never started, and writes it into the record before
 `buffered` is told, so a link sends no tuple its record does not hold. A write that failed, even one
 that left the record reading as complete, is made again first.
@@ -55,11 +66,13 @@ import contextlib
 import hashlib
 import os
 import sys
+from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable, Iterator, Mapping
+from dataclasses import dataclass
 from typing import Any
 
 from ralphd.dist.protocol import codec, engine_records, frames, launcher_wire, seam
-from ralphd.dist.protocol.clock import Clock
+from ralphd.dist.protocol.clock import Clock, Timer
 from ralphd.dist.protocol.durable import REAL, Filesystem, UnreadableRecord, read_record
 from ralphd.dist.protocol.manifest import COMPLETE_STATES, HISTORY_KIND
 from ralphd.dist.worker import completion
@@ -68,6 +81,8 @@ from ralphd.dist.worker.records import RecordConflict, ScanFailed, WorkerRecords
 
 # the seconds between two looks at the sources, while one may have more to give
 INGEST_PAUSE = 1
+# the most events of one run that a look buffers at one turn
+INGEST_TURN = 32
 # why a history is unavailable
 CASES: tuple[str, ...] = (
     "source_missing",
@@ -88,6 +103,8 @@ Query = Callable[[str, str], Awaitable[Mapping[str, Any]]]
 Report = Callable[[Mapping[str, Any]], Awaitable[None]]
 # the launcher states that prove nothing of an assignment (P.8 row 1)
 UNPROVEN: tuple[str, ...] = ("ambiguous", "unreadable")
+# what costs one run its turn and no other
+_FAILURES = (OSError, UnreadableRecord, ScanFailed, RecordConflict)
 
 
 class HistoryUnavailable(Exception):
@@ -226,6 +243,21 @@ def read_event(run_dir: str, event: Mapping[str, Any], fs: Filesystem = REAL) ->
         raise HistoryUnavailable("unreadable") from None
 
 
+@dataclass
+class _Pass:
+    """A run between two of its turns in a look: the verified events that are not buffered yet."""
+
+    record: Mapping[str, Any]  # as read at its latest turn
+    reply: Mapping[str, Any]  # the launcher's, of its first
+    events: deque[dict[str, Any]]
+    last: Mapping[str, Any] | None  # the buffered event that the next of them follows
+
+
+# what a turn leaves of its run: whether a later look has to see it again, or, for its next turn, its
+# pass, or its record where it is to be asked about and verified anew
+_Rest = bool | _Pass | Mapping[str, Any]
+
+
 class Ingestor:
     def __init__(
         self,
@@ -240,8 +272,8 @@ class Ingestor:
         unproven: Callable[[str], bool] | None = None,
         fs: Filesystem = REAL,
     ) -> None:
-        """`fs` reads the engines' files. `buffered` is told after each look, for the link to send
-        what there now is. `live` is told of each record once it is written ``live``. `unproven` is
+        """`fs` reads the engines' files. `buffered` is told after each look, and after each turn that
+        gave something before another turn follows, for the link to send what there now is. `live` is told of each record once it is written ``live``. `unproven` is
         asked for a new `hello` on behalf of an assignment, and is false while it cannot give one."""
         self.store = store
         self.query = query
@@ -257,9 +289,15 @@ class Ingestor:
         self._done: set[str] = set()  # assignments with nothing more to take: ended, or reported lost
         self._losing: set[str] = set()  # those a link has found lost and is still logging
         self._wake = asyncio.Event()
+        self._joining: dict[str, None] = {}  # assignments a look under way is to ask about (again)
+        self._accepted = 0  # how far the records' accepted assignments are taken in
+        self._news = False  # whether the latest turns left something to send
+        self._reports_due = False  # and the look has a lost history to send first
 
-    def wake(self) -> None:
-        """Look again now."""
+    def wake(self, assignment: str | None = None) -> None:
+        """Look again now. `assignment` names one that a look under way takes into its turns."""
+        if assignment is not None:
+            self._joining[assignment] = None
         self._wake.set()
 
     @contextlib.contextmanager
@@ -291,36 +329,21 @@ class Ingestor:
                     timer.cancel()
 
     async def ingest(self) -> bool:
-        """One look at every record that owes something, then every unacknowledged report
-        handed to `report`. Whether to look again without being woken: what cannot be read or written
-        now is tried again, and a starting or live engine may have more."""
+        """One look at every record that owes something, the runs taking turns, then every
+        unacknowledged report handed to `report`. Whether to look again without being woken: what cannot
+        be read or written now is tried again, and a starting or live engine may have more."""
         try:
+            self._accepted = self.store.accepted_since(self._accepted)[0]
+            self._joining.clear()  # what was named until now, the records show
             records = self.store.owing()
             self._done.update(entry["body"]["assignment"] for entry in self._reports())
         except (OSError, ScanFailed, UnreadableRecord) as exc:
             print(f"worker: nothing is ingested: {exc}", file=sys.stderr, flush=True)
             return True
-        again = False
-        for record in records:
-            owed = self.store.completion_owed(record["assignment"]) and record["state"] in COMPLETE_STATES
-            if owed or (record["state"] in ("pending", "live") and record["assignment"] not in self._done):
-                try:
-                    if owed:
-                        await self._write_completion(record, record["state"], record["completion"], record["reason"])
-                    else:
-                        again = await self._take(record) or again
-                except (OSError, UnreadableRecord, ScanFailed, RecordConflict) as exc:
-                    print(f"worker: {record['assignment']} is not ingested: {exc}", file=sys.stderr, flush=True)
-                    again = True
-        try:
-            if self.store.evidence_owed():
-                await self.store.settle_evidence()
-            reports = self.store.evidence(HISTORY_KIND, settled=True)
-        except (OSError, ScanFailed, UnreadableRecord) as exc:
-            print(f"worker: no evidence is sent: {exc}", file=sys.stderr, flush=True)
+        self._news, self._reports_due = False, True
+        again = await self._take_turns({record["assignment"]: record for record in records})
+        if not await self._send_reports():
             return True
-        for entry in reports:
-            await self.report(entry)
         if self.buffered is not None:
             await self.buffered()
         for assignment in sorted(self._due):
@@ -329,11 +352,120 @@ class Ingestor:
                 self._told.add(assignment)
         return again or bool(self._due)
 
+    async def _take_turns(self, records: dict[str, Mapping[str, Any]]) -> bool:
+        """Give each run of `records` its turn, first in first out, until none is left; whether to
+        look again. A run that is named meanwhile goes before the one whose turn has just ended, so no
+        run has a second turn before it has one."""
+        turns: OrderedDict[str, _Pass | Mapping[str, Any]] = OrderedDict(records)
+        again = False
+        later: dict[str, None] = {}  # those a later look has to see again
+        repeats: set[str] = set()  # those of `turns` that are there because time went by
+        elapsed = asyncio.Event()
+        pause: Timer | None = None
+        try:
+            while turns:
+                if self._news:  # not held back until the look ends, and the link gets its turn
+                    await self._publish_turn()
+                    await asyncio.sleep(0)
+                assignment, item = turns.popitem(last=False)
+                try:
+                    rest = await self._turn(item)
+                except _FAILURES as exc:
+                    self._not_ingested(assignment, exc)
+                    again, rest = True, False
+                if rest is True:
+                    again = later[assignment] = True
+                unfinished = None if rest is True or rest is False else rest
+                if unfinished is None:
+                    repeats.discard(assignment)
+                named = self._named()
+                # another run's history keeps the look going: the others are not left waiting for its end
+                original = unfinished is not None and assignment not in repeats
+                if elapsed.is_set() and (original or turns.keys() - repeats):
+                    repeats.update(later.keys() - turns.keys())
+                    named.update(later)
+                    later.clear()
+                    elapsed.clear()
+                    pause = None
+                if pause is None and (turns or unfinished is not None):
+                    pause = self.clock.call_later(INGEST_PAUSE, elapsed.set)
+                for name in named:
+                    queued = unfinished if name == assignment else turns.get(name)
+                    if isinstance(queued, _Pass):
+                        self._joining[name] = None  # asked about once its pass is over
+                    elif queued is None:
+                        try:
+                            record = self.store.assignment(name)
+                        except _FAILURES as exc:
+                            self._not_ingested(name, exc)
+                            again = True
+                            continue
+                        if record is not None and (self._owed(record) or self._open(record)):
+                            turns[name] = record
+                if unfinished is not None:
+                    turns[assignment] = unfinished
+        finally:
+            if pause is not None:
+                pause.cancel()
+        return again
+
+    @staticmethod
+    def _not_ingested(assignment: str, exc: Exception) -> None:
+        print(f"worker: {assignment} is not ingested: {exc}", file=sys.stderr, flush=True)
+
+    def _named(self) -> dict[str, None]:
+        """The assignments accepted or woken by name since the look began or last asked this."""
+        self._accepted, accepted = self.store.accepted_since(self._accepted)
+        woken, self._joining = self._joining, {}
+        return {**dict.fromkeys(accepted), **woken}
+
+    def _owed(self, record: Mapping[str, Any]) -> bool:
+        """Whether the completion tuple in `record` is still to be made durable."""
+        return record["state"] in COMPLETE_STATES and self.store.completion_owed(record["assignment"])
+
+    def _open(self, record: Mapping[str, Any]) -> bool:
+        """Whether the engine of `record` may still give something."""
+        return record["state"] in ("pending", "live") and record["assignment"] not in self._done
+
+    async def _turn(self, item: _Pass | Mapping[str, Any]) -> _Rest:
+        """One run's turn: of a pass, its next events; of a record, what is owed to it."""
+        if isinstance(item, _Pass):
+            return await self._go_on(item)
+        if self._owed(item):
+            await self._write_completion(item, item["state"], item["completion"], item["reason"])
+            return False
+        return await self._take(item) if self._open(item) else False
+
+    async def _publish_turn(self) -> None:
+        """Have what the turns gave sent, a lost history before anything more."""
+        self._news = False
+        if self._reports_due and not await self._send_reports():
+            return
+        if self.buffered is not None:
+            await self.buffered()
+
+    async def _send_reports(self) -> bool:
+        """Every unacknowledged report handed to `report`, durably logged; false where one cannot be."""
+        self._reports_due = False
+        try:
+            if self.store.evidence_owed():
+                await self.store.settle_evidence()
+            for entry in self.store.evidence(HISTORY_KIND, settled=True):
+                # asked for each: the one before was awaited
+                if not self.store.evidence_acknowledged(HISTORY_KIND, entry["body"]):
+                    await self.report(entry)
+        except (OSError, ScanFailed, UnreadableRecord) as exc:
+            print(f"worker: no evidence is sent: {exc}", file=sys.stderr, flush=True)
+            self._reports_due = True
+            return False
+        return True
+
     def _reports(self) -> list[dict[str, Any]]:
         return self.store.evidence(HISTORY_KIND)
 
-    async def _take(self, record: Mapping[str, Any]) -> bool:
-        """Buffer what one record's source newly gives; whether it may give more later."""
+    async def _take(self, record: Mapping[str, Any]) -> _Rest:
+        """A run's first turn: read the launcher, verify what the source newly gives and buffer the
+        first of it."""
         run, assignment, epoch = record["run"], record["assignment"], record["epoch"]
         try:
             reply = launcher_wire.decode_query_reply(await self.query(run, assignment))
@@ -355,7 +487,7 @@ class Ingestor:
         if self.store.live_owed(assignment) or (reply["state"] == "live" and record["state"] == "pending"):
             # no await between the write and `live`: a write that waited for a scan's turn then
             # finds the session of that scan's link
-            written = await self.store.mark_live(assignment)
+            written = record = await self.store.mark_live(assignment)
             if self.live is not None:
                 await self.live(written)
         last = self.store.last_buffered(run, epoch)
@@ -374,15 +506,43 @@ class Ingestor:
             body = {"run": run, "epoch": epoch, "assignment": assignment, "case": lost.case}
             await self.store.log_lost_history(body)
             self._done.add(assignment)
+            self._news = self._reports_due = True
             return False
+        held = _Pass(record, reply, deque(events), last)
+        del events  # held only until they are buffered
         await self.store.record_source(run, epoch, *identity)
-        for event in events:
-            if not await self.store.buffer_event(event, unless=lambda: self._lost(assignment)):
+        return await self._buffer(held)
+
+    async def _go_on(self, held: _Pass) -> _Rest:
+        """A run's later turn. All may have happened since the one before."""
+        assignment = held.record["assignment"]
+        if self._lost(assignment):
+            return assignment not in self._done
+        record = self.store.assignment(assignment)
+        if record is None or record["state"] not in ("pending", "live"):
+            return True
+        if self.store.last_buffered(record["run"], record["epoch"]) != held.last:
+            return record  # what is held does not follow the buffer any more
+        held.record = record
+        return await self._buffer(held)
+
+    async def _buffer(self, held: _Pass) -> _Rest:
+        """Buffer up to `INGEST_TURN` of the events of `held`; after the last of them, its tuple."""
+        record, events = held.record, held.events
+        run, assignment, epoch = record["run"], record["assignment"], record["epoch"]
+        for _ in range(min(INGEST_TURN, len(events))):
+            if not await self.store.buffer_event(events[0], unless=lambda: self._lost(assignment)):
                 return assignment not in self._done
+            held.last = dict(events.popleft())
+            self._news = True
+        if events:
+            return held
         if self._lost(assignment):  # no tuple is built on a lost history
             return assignment not in self._done
-        await self._complete(record, reply)
-        if reply["state"] == "live":
+        if self.store.last_buffered(run, epoch) != held.last:
+            return record  # the verified history is not what is durably buffered: `final` is not known
+        await self._complete(record, held.reply)
+        if held.reply["state"] == "live":
             return True
         self._done.add(assignment)
         return False
@@ -411,6 +571,7 @@ class Ingestor:
         )
         if built is not None:
             await self._write_completion(record, *built, reply["reason"])
+            self._news = True
         return built is not None
 
     async def _write_completion(

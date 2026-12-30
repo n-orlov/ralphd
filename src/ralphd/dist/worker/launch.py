@@ -37,7 +37,7 @@ class Launches:
         request: Request,
         clock: Clock,
         delay: Callable[[int], float],
-        taken: Callable[[], None] = lambda: None,
+        taken: Callable[[str], None] = lambda assignment: None,
     ) -> None:
         """`delay(n)` is the wait before asking again after `n` failed passes in a row. `taken` is
         told of each start the launcher takes."""
@@ -112,7 +112,7 @@ class Launches:
                 reply = f"the launcher cannot be reached: {exc}"
             if isinstance(reply, dict) and reply.get("ok") is True:
                 self._taken.add(assignment)
-                self.taken()
+                self.taken(assignment)
             else:
                 done = False
                 print(f"worker: start of {assignment} not taken: {reply}", file=sys.stderr, flush=True)

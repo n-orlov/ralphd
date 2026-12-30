@@ -429,6 +429,7 @@ class WorkerRecords:
         self._changes = 0
         self._appended: dict[tuple[str, int], int] = {}  # run and epoch an event was appended for
         self._completions: dict[str, int] = {}  # assignment a completion tuple was written for
+        self._accepted: dict[str, int] = {}  # assignment a frame made or confirmed a record of
         # where those tasks run, so that they end with what made this; None: in the running loop
         self.task_group: asyncio.TaskGroup | None = None
         # buffer path -> each line it held when last read -> the record that line was found to be; of a
@@ -1149,10 +1150,11 @@ class WorkerRecords:
         if held is None:
             held = {**assigned, "state": "pending", "completion": None, "reason": None, "history": True}
             self._write_assignment(path, held, None)
-            return held
-        if not equality.same_assignment(_compared(held), _compared(assigned)):
-            raise RecordConflict(f"assignment {assigned['assignment']} is recorded otherwise")
-        self._confirm_assignment(path, held)
+        else:
+            if not equality.same_assignment(_compared(held), _compared(assigned)):
+                raise RecordConflict(f"assignment {assigned['assignment']} is recorded otherwise")
+            self._confirm_assignment(path, held)
+        self._note_change(self._accepted, assigned["assignment"])
         return held
 
     async def accept(self, frame: Mapping[str, Any]) -> dict[str, Any]:
@@ -1901,15 +1903,21 @@ class WorkerRecords:
         """What this process changed after `mark`, the oldest change first: the runs and epochs an event
         was appended for, and the assignments a completion tuple was written for. With them the mark to
         ask from the next time. The work is that of what changed."""
-        found: list[list[Any]] = []
-        for changed in (self._appended, self._completions):
-            newer = []
-            for key, at in reversed(changed.items()):
-                if at <= mark:
-                    break
-                newer.append(key)
-            found.append(newer[::-1])
-        return self._changes, found[0], found[1]
+        return self._changes, self._newer(self._appended, mark), self._newer(self._completions, mark)
+
+    def accepted_since(self, mark: int) -> tuple[int, list[str]]:
+        """The assignments that an `assignment` or `resend` frame made a durable record of, or found one,
+        after `mark`, the oldest first, with the mark to ask from the next time (as `changed_since`)."""
+        return self._changes, self._newer(self._accepted, mark)
+
+    @staticmethod
+    def _newer(changed: Mapping[Any, int], mark: int) -> list[Any]:
+        newer = []
+        for key, at in reversed(changed.items()):
+            if at <= mark:
+                break
+            newer.append(key)
+        return newer[::-1]
 
     def next_buffered(self, run: str, epoch: int, after: int, place: Place) -> dict[str, Any] | None:
         """The first buffered event above `after`, ``None`` when there is none, read forward from

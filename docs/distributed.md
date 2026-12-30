@@ -1852,6 +1852,19 @@ history report to the link and asks for each `hello` that is still due. No other
 read from disk, asked of the launcher or walked in memory. A new process owes every recorded tuple one
 such confirmation, by its first look or a `hello`'s scan.
 
+**Turns.** In a look the runs take turns, first in, first out: at its turn a run buffers at most 32
+events, and what was buffered or completed is handed to the link before the next run's turn, without
+waiting for the end of the look, a history found unavailable first. So one run's long new history does
+not hold back another run. A run that is accepted, that the launcher takes a start of or whose command is
+answered while the look goes on has its turn before any other run has a second one. Nothing tells the
+worker of an engine's exit, or of what a live engine has written since its mark was read: while another
+run's history keeps a look going for longer than a second, the runs that a later look would see again are
+asked again in this one, at most once a second. A run's source is verified at its first turn, and the
+verified lines are held only until they are buffered. At a later turn the worker reads the run's record
+again, and where the last buffered event is no longer the one that the next line follows, it drops what
+it holds and verifies the run anew. A run that cannot be read or written loses its own turn: the others
+have theirs, and a later look tries it again.
+
 **What wakes the ingestor.** It looks at its start and again every second while an engine is starting or
 live, the launcher reads one `ambiguous` or `unreadable`, something cannot be read or written, a
 `pending` record whose engine never started lacks a condition of its tuple, or a `hello` is still due.
@@ -1924,7 +1937,7 @@ the catalogue lacks, or a future epoch, is `unknown_assignment` stop evidence.
 ### Completion
 
 The worker builds an assignment's completion tuple (assignment, epoch, outcome, evidence, `final`) in one
-step (`ralphd.dist.worker.completion`), after each look at the launcher and the source. It has two forms,
+step (`ralphd.dist.worker.completion`), once the look at the launcher and the source has buffered what there is. It has two forms,
 and a missing precondition builds nothing:
 
 | Record | Precondition | Tuple |
@@ -1936,6 +1949,10 @@ An exited engine's history is complete only against its final mark, the exit rec
 record, the last mark written: ingestion reads to it and the count, byte length and chained hash there must
 be the same. A source longer than it is an uncertain tail, not history (`final_mark_equals_source`), and a
 missing mark is never read as 0 (`mark_required`). A proven empty source settles at 0 from its zero mark.
+The tuple of an exited engine is written only once the whole verified history is durably buffered, which
+may take several turns of a look ("Ingesting events"): `final` is the `seq` of the last of those events.
+A worker that stops between two turns leaves no tuple, and its next process goes on from the last
+buffered event.
 A precondition that can no longer be met is a case of unavailable history ("Ingesting events"): no tuple
 is built, and the report goes out on the live link at once and in every later `hello`.
 

@@ -395,7 +395,7 @@ async def serve_forever(worker: Worker, config: dict[str, Any], installation: In
                 await newest.live(record)
 
     async def answered(command, binding, reply):
-        ingestor.wake()  # an abort may have ended an assignment, which its record is to say
+        ingestor.wake(binding["assignment"])  # an abort may have ended it, which its record is to say
         if newest is not None:
             with contextlib.suppress(*transport.LINK_ERRORS, transport.TransportRefusal):
                 await newest.result(command, binding, reply)
@@ -407,7 +407,7 @@ async def serve_forever(worker: Worker, config: dict[str, Any], installation: In
         request=launcher.request,
         clock=worker.clock,
         answered=answered,
-        acted=lambda: ingestor.wake(),
+        acted=lambda assignment: ingestor.wake(assignment),
     )
     renewal = Renewal()
 
