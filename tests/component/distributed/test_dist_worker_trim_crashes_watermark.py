@@ -21,14 +21,18 @@ from ralphd.testing.distfake import manifests
 from ralphd.testing.distfake.counting import passes
 from ralphd.testing.distfake.faults import EFFECTS, RECOVERY
 from tests.component.distributed.test_dist_worker_buffer_facts import RUN
-from tests.component.distributed.test_dist_worker_trim_crashes import ByHand, Disk, longer
-from tests.component.distributed.test_dist_worker_trim_pace import FIRST, encoded
+from tests.component.distributed.test_dist_worker_trim_crashes import OUTCOMES, ByHand, Disk
+from tests.component.distributed.test_dist_worker_trim_pace import FIRST, encoded, padded
 
 pytestmark = pytest.mark.component
 
 SHORT, LONG = 10, 500  # the events of a buffer that an ack trims itself, and of one that is trimmed later
 FAILS = (OSError, UnreadableRecord, ScanFailed)
 FAULTS = ("write", "fsync", "rename", "rename_done", "fsync_dir")
+
+
+def longer(seq: int) -> dict:
+    return padded(seq, 700)
 
 
 class World:
@@ -153,7 +157,7 @@ def whole_after_a_power_loss(world: World, outcome: str) -> None:
     assert not position or found[0]["seq"] <= position, "the event at the watermark is gone"
 
 
-@pytest.mark.parametrize("outcome", ["lost", "renamed"])
+@pytest.mark.parametrize("outcome", OUTCOMES)
 @pytest.mark.parametrize("record", ["held", "first"])
 @pytest.mark.parametrize("fault", FAULTS)
 async def test_a_power_loss_before_a_failed_watermark_record_is_confirmed_takes_nothing_rested_on(
@@ -173,7 +177,7 @@ async def test_a_failed_watermark_record_is_confirmed_before_it_is_used(
     if use == "delayed" and record == "first":
         return  # no trim runs before a first position was taken
     act, held = USES[use]
-    for outcome in ("lost", "renamed"):
+    for outcome in OUTCOMES:
         world = await World(tmp_path / outcome, held).open(taken=record == "held")
         await world.fail(fault)
         there, start = os.path.exists(world.record), len(world.fs.tried)

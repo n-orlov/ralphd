@@ -2,6 +2,8 @@
 that fails while it lives on, loses nothing that was acknowledged or sent.
 
 The steps are those that a clean trim is recorded to take, with events of the run appended between them.
+The worker is linked to a real controller, one before the trim and one after the restart: what is
+committed is what the controller's catalogue holds.
 """
 
 from __future__ import annotations
@@ -10,6 +12,7 @@ import asyncio
 import contextlib
 import errno
 import os
+from collections import deque
 from pathlib import Path
 
 import pytest
@@ -18,25 +21,32 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
+from ralphd.dist.controller import links
 from ralphd.dist.protocol import codec
-from ralphd.dist.protocol.durable import UnreadableRecord
+from ralphd.dist.protocol.durable import Filesystem, UnreadableRecord
 from ralphd.dist.worker import start as worker_start
 from ralphd.dist.worker.records import WorkerRecords
+from ralphd.dist.worker.scan import Scanner
+from ralphd.dist.worker.session import Session
 from ralphd.dist.worker.worker import Worker
 from ralphd.testing.distfake import manifests
 from ralphd.testing.distfake.clock import FakeClock
-from ralphd.testing.distfake.counting import passes
+from ralphd.testing.distfake.counting import passes, settled
 from ralphd.testing.distfake.faults import FaultingFilesystem
 from ralphd.testing.distfake.fs import PowerLossFilesystem
-from tests.component.distributed.test_dist_worker_buffer_facts import RUN, Link
-from tests.component.distributed.test_dist_worker_trim_pace import FIRST, encoded, padded
+from ralphd.testing.distfake.launcher_answers import ScriptedLauncher, live
+from tests.component.distributed.test_dist_controller_queries import Connection, Plane
+from tests.component.distributed.test_dist_worker_buffer_facts import RUN
+from tests.component.distributed.test_dist_worker_trim_pace import Unsynced, encoded, padded
 from tests.event_wait import wait_for_event_async
 
 pytestmark = pytest.mark.component
 
-LONG = 700  # the lines are this much longer than usual, so that few of them make a long buffer
-HELD = 500  # the events of the buffer: each phase of its trim takes more than one step
-TAKEN = FIRST + 280  # the position that makes the trim due
+FIRST = 1_000  # so that every seq here has the same width
+LONG = 9_700  # the lines are this much longer than usual, so that few of them make a long buffer
+HELD = 50  # the events of the buffer: each phase of its trim takes more than one step
+TAKEN = FIRST + 28  # the position that makes the trim due
+SENT = 4  # the events that were sent and committed before the trim runs, and whose acks never came
 TRIMS = ("create_temp", "write", "fsync", "rename", "fsync_dir")
 
 
@@ -48,7 +58,17 @@ class Gone(BaseException):
     """The worker process ends here: nothing of it runs any further."""
 
 
-class Disk(FaultingFilesystem, PowerLossFilesystem):
+class Unasked(Filesystem):
+    """Makes no sync of its own: a `Disk` says itself what one keeps, and there are many."""
+
+    def fsync(self, fd: int) -> None:
+        pass
+
+    def fsync_dir(self, directory: str) -> None:
+        pass
+
+
+class Disk(FaultingFilesystem, PowerLossFilesystem, Unasked):
     """A disk that knows what a power loss leaves of it. At the operation `at`, counted in `tried`, that
     operation fails, or with `ends` the process ends before it."""
 
@@ -58,6 +78,12 @@ class Disk(FaultingFilesystem, PowerLossFilesystem):
         super().__init__(root)
         self.at: int | None = None
         self.ends = self.dead = False
+        self._written: dict[object, bytes] = {}  # file -> what was written to it, synced or not
+
+    def write(self, fd: int, data: bytes) -> None:
+        super().write(fd, data)
+        file = self._files[os.fstat(fd).st_ino]
+        self._written[file] = self._written.get(file, file.content) + data
 
     def _try(self, step: str, path: str) -> None:
         if self.dead:
@@ -82,17 +108,25 @@ class Disk(FaultingFilesystem, PowerLossFilesystem):
             raise OSError(errno.EIO, "no rename", target)
 
     def lose_power(self, outcome: str) -> None:
-        """`lost`: what was never confirmed goes. `renamed`: so does the content that was never synced,
-        but each name in the directories of records stays as it is, a rename or a new file included.
-        `kept`: nothing goes, as when the process alone ends."""
-        if outcome == "kept":
-            return
-        if outcome == "renamed":
+        """A power loss that keeps or loses each kind of what was never confirmed (`OUTCOMES`): the names in
+        the directories of records, a rename or a new file among them, and what was written to a file."""
+        names, contents = OUTCOMES[outcome]
+        if names:
             for name in ("events", "watermarks"):
                 directory = os.path.join(self.root, "state", name)
                 if os.path.isdir(directory):
                     self._entries[directory] = self._listed(directory)
+        if contents:
+            for file, content in self._written.items():
+                file.content = content
         self.power_loss()
+        self._written.clear()
+
+
+# what a power loss keeps of what was never confirmed: (the names, what was written to the files)
+OUTCOMES = {
+    "kept": (True, True), "lost": (False, False), "renamed": (True, False), "written": (False, True),
+}
 
 
 class ByHand:
@@ -106,8 +140,114 @@ class ByHand:
         pass
 
 
+class Held(Connection):
+    """The controller's end of a connection: what it sends directly, its `welcome`, is kept."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.messages: list[str] = []
+
+    async def send(self, message, text=None) -> None:
+        self.messages.append(message)
+
+
+class Committing:
+    """A real controller, whose catalogue has the events of `RUN` up to `TAKEN` committed, and the links
+    to it of the workers that hold the run one after the other."""
+
+    def __init__(self, directory: Path) -> None:
+        directory.mkdir()
+        self.plane = Plane(directory)
+        with self.plane.plans as conn:
+            conn.executemany(
+                "INSERT INTO events (run_id, epoch, seq, content) VALUES (?, 1, ?, ?)",
+                [(RUN, seq, content(seq)) for seq in range(1, TAKEN + 1)],
+            )
+            conn.execute("INSERT INTO event_cursors (run_id, epoch, cursor) VALUES (?, 1, ?)", (RUN, TAKEN))
+
+    async def link(self, records: WorkerRecords, runs: Path, *, window: int) -> Linked:
+        """A new welcomed link of the worker with `records`, its `hello` that of a real scan."""
+        launcher = ScriptedLauncher()
+        launcher.answers(RUN, "a-1", live("a-1"))
+        clock = FakeClock()
+        scanner = Scanner(
+            store=records, bind=launcher.bind, query=launcher.query, run_root=runs, node="node-a",
+            identity="inst-a", clock=clock,
+        )
+        said: list[str] = []
+
+        async def dialled(attempt: int) -> int:
+            return attempt
+
+        async def say(message: str) -> None:
+            said.append(message)
+
+        scanned = await scanner.hello(await records.dial(dialled), say)
+        assert scanned.failed is None, scanned.failed
+        plane, connection = self.plane, Held()
+        admission, link = links.accept_hello(plane.controller, plane.ledger, said[0], connection)
+        assert admission.outcome == "admitted", admission
+        await links.admit(plane.controller, plane.ledger, admission, link, connection)
+        linked = Linked(plane, records, clock, window)
+        [welcome] = connection.messages
+        await linked.session.handle(welcome)
+        return linked
+
+    def committed(self) -> int:
+        """The last committed event of `RUN`, all of them from the first on being there once each."""
+        rows = self.plane.rows("SELECT seq, content FROM events WHERE run_id = ? AND epoch = 1 ORDER BY seq", (RUN,))
+        assert [tuple(row) for row in rows] == [(seq, content(seq)) for seq in range(1, len(rows) + 1)]
+        assert self.plane.rows("SELECT cursor FROM event_cursors WHERE run_id = ?", (RUN,)) == [(len(rows),)]
+        return len(rows)
+
+
+def content(seq: int) -> str:
+    return f'{{"n":{seq}}}'
+
+
+class Linked:
+    """The worker's end of one link to the controller of `plane`."""
+
+    def __init__(self, plane: Plane, records: WorkerRecords, clock: FakeClock, window: int) -> None:
+        self.plane = plane
+        self.sent: list[int] = []  # the event of each `events` frame
+        self.waiting: deque[str] = deque()  # what the controller has not received yet
+        self.session = Session(
+            store=records, launches=None, send=self.send, node="node-a", identity="inst-a", clock=clock,
+            retransmit_interval=5, window=window, read_event=lambda record: {"n": record["seq"]},
+        )
+
+    async def send(self, message: str) -> None:
+        frame = codec.decode(message)
+        if frame["type"] == "events":
+            self.sent += [one["seq"] for one in frame["events"]]
+        self.waiting.append(message)
+
+    def received(self) -> list[str]:
+        """The controller takes what was sent, and applies each frame; its answers."""
+        answers = []
+        while self.waiting:
+            message = self.waiting.popleft()
+            assert links.receive(self.plane.controller, self.plane.ledger, "node-a", "inst-a", message)
+            outbox = self.plane.controller.links["node-a"].outbox
+            while not outbox.empty():
+                answer = outbox.get_nowait()
+                for one in codec.decode(answer).get("dispositions", ()):
+                    assert one["disposition"] == "applied", (answer, message)
+                answers.append(answer)
+        return answers
+
+    async def drain(self) -> None:
+        """Until neither end has anything left to say."""
+        turns = passes(1000, "every event is committed and acknowledged")
+        while answers := self.received():
+            next(turns)
+            for answer in answers:
+                await self.session.handle(answer)
+
+
 class World:
-    """An installation whose worker holds a long buffer of `RUN`, on a `Disk`."""
+    """An installation whose worker holds a long buffer of `RUN`, on a `Disk`, and its controller."""
 
     def __init__(self, root: Path) -> None:
         self.root = root
@@ -116,11 +256,13 @@ class World:
         worker_start.init_installation(str(self.state), str(self.runs))
         self.sent = [longer(seq) for seq in range(FIRST, FIRST + HELD)]  # what was buffered durably
         self.next = FIRST + HELD
+        self.controller = Committing(root.parent / f"{root.name}-controller")
 
     async def open(self) -> World:
         first = WorkerRecords(self.state)
         await first.bind(manifests.CATALOGUE, 5)
         await first.accept(manifests.assignment_frame(1))
+        await first.mark_live("a-1")
         (self.state / "events").mkdir()
         self.buffer = first._buffer_path(RUN, 1)
         Path(self.buffer).write_bytes(encoded(self.sent))
@@ -129,8 +271,18 @@ class World:
         assert self.records.last_buffered(RUN, 1) == self.sent[-1]
         self.records.task_group = ByHand()
         await self.records.move_watermark(RUN, 1, TAKEN)  # acknowledged, and the trim is due
+        self.linked = await self.controller.link(self.records, self.runs, window=0)
+        await self.send(SENT)
         self.from_here = len(self.fs.tried)
         return self
+
+    async def send(self, window: int) -> None:
+        """Send events above the watermark until `window` of them were sent on this link. The controller
+        commits them, and none of its acks comes back."""
+        self.linked.session.window = window
+        await self.linked.session.publish()
+        self.linked.received()
+        self.committed = self.controller.committed()
 
     def append(self) -> None:
         """Buffer the run's next event, turn after turn. One that was refused is tried again."""
@@ -192,6 +344,7 @@ async def clean(root: Path) -> tuple[World, list[int]]:
     assert taken[-2:] == ["rename", "fsync_dir"]
     assert Path(world.buffer).read_bytes() == encoded(world.sent[TAKEN - FIRST :])
     assert len(world.sent) > HELD + 3, "nothing was appended during the trim"
+    world.controller.plane.close()
     return world, steps
 
 
@@ -200,7 +353,8 @@ def leftovers(world: World) -> list[str]:
 
 
 async def start(world: World, monkeypatch) -> WorkerRecords:
-    """A new worker process over what is there, started as `serve_forever` starts one, up to its link."""
+    """A new worker process over what is there, started as `serve_forever` starts one, up to its link.
+    Nothing ends this one, so its syncs are not made."""
     linked = asyncio.Event()
 
     async def link(*args, **kwargs) -> None:
@@ -208,7 +362,7 @@ async def start(world: World, monkeypatch) -> WorkerRecords:
         await asyncio.Event().wait()
 
     monkeypatch.setattr(worker_start, "stay_linked", link)
-    records = WorkerRecords(world.state)
+    records = WorkerRecords(world.state, fs=Unsynced())
     config = {
         "node": "node-a", "controller_url": "ws://127.0.0.1:9", "state_dir": str(world.state),
         "run_root": str(world.runs), "launcher_socket": str(world.root / "launcher.sock"), "ca_file": None,
@@ -227,28 +381,37 @@ async def start(world: World, monkeypatch) -> WorkerRecords:
     return records
 
 
-async def nothing_is_lost(world: World, records: WorkerRecords, *, in_flight: bool) -> None:
+async def nothing_is_lost(world: World, records: WorkerRecords, *, in_flight: bool) -> bool:
     """The position that was acknowledged and every event from it on are there once and in order, and the
-    events above it are sent once each. `in_flight`: the event that was being appended may be there too."""
+    controller commits each event above it once, the next one of the run too. `in_flight`: the event that
+    was being appended may be there as well; whether it is."""
     position = records.watermark(RUN, 1)
     assert position == TAKEN
     held = Path(records._buffer_path(RUN, 1)).read_bytes()
     found = [codec.decode(line) for line in held.split(b"\n")[:-1]]
     wanted = [longer(seq) for seq in range(found[0]["seq"], world.next)]
     assert found[0]["seq"] <= position
-    assert found == wanted or (in_flight and found == [*wanted, longer(world.next)]), (
-        [one["seq"] for one in found], world.next)
+    more = in_flight and found == [*wanted, longer(world.next)]
+    assert found == wanted or more, ([one["seq"] for one in found], world.next)
     assert wanted == world.sent[found[0]["seq"] - FIRST :]
-    link = Link(records, window=10)
-    await link.welcome()
-    turns = passes(1000, "every event is acknowledged")
-    while link.unacked:
-        next(turns)
-        await link.ack()
-    assert link.events() == list(range(position + 1, found[-1]["seq"] + 1))
+    world.linked.session.close()
+    last = found[-1]["seq"] + 1
+    await records.buffer_event(longer(last))
+    before = world.controller.committed()
+    assert before == world.committed >= TAKEN + SENT
+    linked = await world.controller.link(records, world.runs, window=32)
+    await linked.drain()
+    linked.session.close()
+    await settled(records)
+    # none that is committed is sent again, and none is sent twice
+    assert linked.sent == list(range(before + 1, last + 1))
+    assert world.controller.committed() == records.watermark(RUN, 1) == last
+    assert Path(records._buffer_path(RUN, 1)).read_bytes() == encoded([longer(last)])
+    world.controller.plane.close()
+    return more
 
 
-@pytest.mark.parametrize("outcome", ["kept", "lost", "renamed"])
+@pytest.mark.parametrize("outcome", OUTCOMES)
 async def test_a_worker_that_ends_at_a_step_of_a_trim_has_every_event_after_its_start(
     tmp_path, monkeypatch, outcome: str
 ) -> None:
@@ -267,7 +430,7 @@ async def test_a_worker_that_ends_at_a_step_of_a_trim_has_every_event_after_its_
         records = await start(world, monkeypatch)
         assert leftovers(world) == [], recorded.operations()[at - recorded.from_here]
         await nothing_is_lost(world, records, in_flight=True)
-    assert left or outcome == "lost", "no end left the new file behind"
+    assert left or not OUTCOMES[outcome][0], "no end left the new file behind"
 
 
 async def failing_steps(root: Path) -> tuple[World, list[int]]:
@@ -278,12 +441,13 @@ async def failing_steps(root: Path) -> tuple[World, list[int]]:
     return recorded, sorted({*steps, appends[0], appends[-1]})
 
 
-@pytest.mark.parametrize("outcome", ["lost", "renamed"])
+@pytest.mark.parametrize("outcome", OUTCOMES)
 @pytest.mark.parametrize("when", ["at_once", "after_more_events"])
 async def test_a_failed_step_of_a_trim_and_then_a_power_loss_lose_nothing(
-    tmp_path, when: str, outcome: str
+    tmp_path, monkeypatch, when: str, outcome: str
 ) -> None:
     recorded, steps = await failing_steps(tmp_path / "clean")
+    unconfirmed = 0
     # the last is the rename once more: it says it failed, and was done
     for case, at in enumerate([*steps, None]):
         name = "a rename that was done" if at is None else recorded.operations()[at - recorded.from_here]
@@ -297,7 +461,11 @@ async def test_a_failed_step_of_a_trim_and_then_a_power_loss_lose_nothing(
             before = world.next
             world.append()
             assert world.next == before + 1, f"nothing is appended after {name}"
+            await world.send(2 * HELD)  # all there are
+            assert world.committed == world.next - 1, f"not every event is sent after {name}"
         world.fs.lose_power(outcome)
-        records = WorkerRecords(world.state)
+        records = await start(world, monkeypatch)
         # the append that failed may have left its line, which was never sent
-        await nothing_is_lost(world, records, in_flight=True)
+        unconfirmed += await nothing_is_lost(world, records, in_flight=when == "at_once")
+    # a line whose sync failed is there after the loss that keeps it, and only then
+    assert bool(unconfirmed) == (when == "at_once" and OUTCOMES[outcome][1])
