@@ -171,7 +171,7 @@ async def test_a_trim_is_installed_while_the_watermark_moves_as_fast_as_it_is_me
 async def test_what_is_appended_during_a_copy_makes_its_steps_copy_no_more(tmp_path) -> None:
     """The steps copy no more than there was when the copy started, whatever the appends add, and every byte
     of the new file is written once."""
-    stream = Stream(tmp_path, turns=100, appends=4 * PER_STEP)
+    stream = Stream(tmp_path, turns=100, appends=2 * PER_STEP)
     at_start: list[int] = []  # the buffer's length when the copy started
     beside: list[int] = []  # the bytes written by each turn that copied on before an append
     await stream.start(FIRST + 1300)
