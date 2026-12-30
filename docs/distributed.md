@@ -2225,7 +2225,8 @@ on a link, after its welcome, and from then on the worker notes in memory what i
 A run whose turn fails at a file of the worker's own loses that turn alone; the others go on, no
 `finished` frame is sent by that pass, and the run is tried again at the next, at the latest after a
 retransmit interval. Once the link is over, whatever the sending waited for, no number is taken and
-nothing is handed to it.
+nothing is handed to it. A run's `finished` frame follows the last buffered event of it that gets a frame
+in the same pass, and goes without waiting for events that the window has no room for.
 
 The controller sends the committed position in an `event_ack` after applying events, and in answer to a
 `position_query` of the installation's own assignment. A query changes nothing, so it is answered under a

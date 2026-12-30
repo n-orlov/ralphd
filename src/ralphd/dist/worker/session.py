@@ -36,7 +36,8 @@ link, by the first `publish` after its welcome, and what is buffered or complete
 records (`WorkerRecords.changed_since`). A turn that fails at a file of the worker's own leaves its run
 for the next `publish`: the other runs go on, and that `publish` sends no `finished` frame.
 
-`publish` also sends a `finished` frame, once per link, for each record that holds a completion tuple:
+`publish` also sends a `finished` frame, once per link, for each record that holds a completion tuple,
+behind the last buffered event of its run where the window has room for it and at once where not:
 the tuple as recorded, and beside it the launcher's state, outcome, evidence and mark as read for that
 frame. A record written while there was no link has its frame sent after the next `welcome`. While an event
 buffer, assignment record or evidence entry that was found unreadable has not been read well again, or an
@@ -75,7 +76,7 @@ import asyncio
 import contextlib
 import heapq
 import sys
-from collections import deque
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -263,24 +264,28 @@ class Session:
 
     async def publish(self) -> None:
         """Send the `live` frames still to send, then the buffered events that were not sent on this
-        link and that no event ack covers, the runs taking turns as far as the window allows, and then
-        each `finished` frame that was not sent on this link. Nothing before the welcome, and nothing
-        once the link is over."""
+        link and that no event ack covers, the runs taking turns as far as the window allows, and each
+        `finished` frame that was not sent on this link: behind the last buffered event of its run, or
+        once no run's turn can be taken. Nothing before the welcome, and nothing once the link is over."""
         if self._link is None or self._over():
             return
         async with self._publishing:
             await self._announce()
             self._unread = False
             failed: list[tuple[str, int]] = []  # whose turn failed: not asked again by this call
-            reports = deque(self._due)
+            reports = OrderedDict.fromkeys(self._due)  # those this call has still to try
             try:
                 while not self._over():  # the link may have ended while a send or the launcher was awaited
                     self._take_in(reports)
-                    if await self._turn(failed):
-                        continue
-                    if failed or not reports:  # an outcome waits for the run that a turn failed at
-                        break
-                    await self._report_finished(reports.popleft())
+                    if (key := await self._turn(failed)) is None:
+                        if failed or not reports:  # an outcome waits for the run that a turn failed at
+                            break
+                        await self._report_finished(reports.popitem(last=False)[0])
+                    elif not (failed or key in self._queued or self._over()) and (
+                        (assignment := self.store.assigned(*key)) in reports  # all its events went
+                    ):
+                        del reports[assignment]
+                        await self._report_finished(assignment)
             except (ScanFailed, UnreadableRecord, OSError) as exc:
                 self._not_sent(exc)
             finally:
@@ -294,7 +299,7 @@ class Session:
         if self.store.found_unreadable(again=False):
             self._withheld = True
 
-    def _take_in(self, reports: deque[str]) -> None:
+    def _take_in(self, reports: OrderedDict[str, None]) -> None:
         """Queue the runs that have an event to send and the reports that are due: the first time from
         every assignment record, and after that from what the records noted since. `reports` gets those
         that are new."""
@@ -328,17 +333,16 @@ class Session:
         self._entries += 1
         heapq.heappush(self._turns, (self._served.get(key, 0), self._entries, key))
 
-    def _report_due(self, assignment: str, reports: deque[str]) -> None:
+    def _report_due(self, assignment: str, reports: OrderedDict[str, None]) -> None:
         if self.read_launcher is None or assignment in self._finished or assignment in self._due:
             return
-        self._due[assignment] = None
-        reports.append(assignment)
+        self._due[assignment] = reports[assignment] = None
 
-    async def _turn(self, failed: list[tuple[str, int]]) -> bool:
-        """The turn of the next run: one `events` frame, or none where it has nothing to send. False
-        when no run is queued or the window has no room."""
+    async def _turn(self, failed: list[tuple[str, int]]) -> tuple[str, int] | None:
+        """The turn of the next run: one `events` frame, or none where it has nothing to send. The run
+        and epoch whose turn it was, None when no run is queued or the window has no room."""
         if self.read_event is None or not self._turns or self._in_window >= self.window:
-            return False
+            return None
         key = heapq.heappop(self._turns)[2]
         self._queued.remove(key)
         try:
@@ -346,9 +350,9 @@ class Session:
         except (ScanFailed, UnreadableRecord, OSError) as exc:
             self._not_sent(exc)
             failed.append(key)
-            return True
+            return key
         if found is None or self._over():
-            return True
+            return key
         assignment, event, content = found
         run, epoch = key
         seq = event["seq"]
@@ -364,7 +368,7 @@ class Session:
             assignment=assignment,
             events=[{"seq": seq, "content": content}],
         )
-        return True
+        return key
 
     async def _next_event(self, key: tuple[str, int]) -> tuple[str, Mapping[str, Any], Any] | None:
         """The assignment, record and content of the next event of one run and epoch to send, None
