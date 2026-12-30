@@ -1996,6 +1996,8 @@ class WorkerRecords:
                 raise RecordConflict(f"event {record['seq']} does not follow {last['seq']}")
             line = codec.canonical_dumps(record) + b"\n"
             if record != last:
+                # the last look that can refuse this append comes before the copy can replace the buffer
+                made = not is_there(path, self.fs)
                 if owed is None and (job := self._trims.get(path)) is not None and job.fd is not None:
                     # what the trim has read and not all written may not be what the file holds by now: a line
                     # that is begun, and those that wait to be written
@@ -2010,7 +2012,6 @@ class WorkerRecords:
                 self.fs.fsync_dir(os.path.dirname(path))
                 self._held[path] = held
                 return 0
-            made = not is_there(path, self.fs)
             fd = self.fs.create(path) if made else self.fs.open_append(path)
             try:
                 self.fs.write(fd, line)
