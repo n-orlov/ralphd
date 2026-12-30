@@ -192,7 +192,7 @@ class Session:
         self._asking: tuple[str, asyncio.Task[None]] | None = None
         self._reported_at = 0  # the next frame number when the last report's turn ended, 0 before any
         self._mark: int | None = None  # how far the records' changes are taken in; None: nothing read
-        self._uncovered: dict[tuple[str, int], set[int]] = {}  # applied, and no event ack covers them
+        self._uncovered: dict[tuple[str, int], int] = {}  # the highest applied seq no event ack covers
         self._lost: set[tuple[str, int]] = set()  # histories that can no longer be read back
         self._refused: list[Mapping[str, Any]] = []  # logged refusals of positions, not yet sent
         self._running: dict[str, Mapping[str, Any]] = {}  # records whose `live` frame is not yet sent
@@ -724,7 +724,7 @@ class Session:
                 continue  # a refused event leaves the window and is not asked after
             run, epoch, seq = sent.event
             if seq > self.store.watermark(run, epoch):
-                self._uncovered.setdefault((run, epoch), set()).add(seq)
+                self._uncovered[run, epoch] = max(seq, self._uncovered.get((run, epoch), 0))
         self._arm()
         await self.publish()
 
@@ -741,10 +741,7 @@ class Session:
             return
         if position > 0:
             await self.store.move_watermark(run, epoch, position, generation)
-        waiting = {seq for seq in self._uncovered.get((run, epoch), ()) if seq > position}
-        if waiting:
-            self._uncovered[run, epoch] = waiting
-        else:
+        if self._uncovered.get((run, epoch), 0) <= position:  # it covers all that was applied
             self._uncovered.pop((run, epoch), None)
 
     def _out_of_range(self, run: str, epoch: int, position: int) -> str | None:
