@@ -2227,8 +2227,15 @@ Once a run and epoch is chosen, its own record is read before its frame is made,
 A run whose turn fails at a file of the worker's own loses that turn alone; the others go on, no
 `finished` frame is sent by that pass, and the run is tried again at the next, at the latest after a
 retransmit interval. Once the link is over, whatever the sending waited for, no number is taken and
-nothing is handed to it. A run's `finished` frame follows the last buffered event of it that gets a frame
-in the same pass, and goes without waiting for events that the window has no room for.
+nothing is handed to it. `finished` and `live` frames wait neither for an event ack nor for room in the
+window. `finished` reports take turns with the runs: between two of them, each run and epoch with an
+event to send and room in the window gets one `events` frame, also where a report's launcher query got no
+usable answer. So after a welcome with many finished runs their reports do not hold back another run's
+events, nor do a long backlog's events hold back the other reports. A run's own `finished` frame goes
+after its events while they can get a frame, and before the rest of them once the window is full; the
+controller then keeps the completion pending until they are committed. A lost
+history, a source that cannot be read and a launcher's refusal cost their own run its turn or its report,
+not another's.
 
 The controller sends the committed position in an `event_ack` after applying events, and in answer to a
 `position_query` of the installation's own assignment. A query changes nothing, so it is answered under a

@@ -1,6 +1,10 @@
 """An `events` frame rests on the assignment record of the run chosen for it, so that record is read at
 each turn: one that became unreadable since the link read the records is found there (PRD A.4, C.1). Its
-run gets no further frame, no run is reported, and every other run keeps its turns, until it reads well.
+run gets no further frame, no outcome is sent once it was found, and every other run keeps its turns, until
+it reads well.
+
+Reports take turns with the runs, so one may leave between two turns of the affected run, before the
+second has found its record damaged.
 """
 
 from __future__ import annotations
@@ -52,11 +56,16 @@ class Damage:
     def sent(self, run: str) -> list[int]:
         return [one["events"][0]["seq"] for one in self.worker.sent if one["type"] == "events" and one["run"] == run]
 
-    async def held_until_it_reads(self, before: list[int]) -> None:
-        """Only `before` of the affected run was sent and no report, now and at the next intervals;
-        then the rest of it and the report."""
+    def outcomes(self) -> int:
+        """How many `finished` frames were handed over, repeats among them."""
+        return sum(one["type"] == "finished" for one in self.worker.sent)
+
+    async def held_until_it_reads(self, before: list[int], *, reported: int = 0) -> None:
+        """Only `before` of the affected run was sent, and `reported` reports, which left before the damage
+        was found: no other and no repeat of one, now or at the next intervals. Then the rest of the run
+        and the report."""
         for _ in range(3):
-            assert self.worker.records.found_unreadable() and self.worker.reported() == set()
+            assert self.worker.records.found_unreadable() and self.outcomes() == reported
             assert set(self.sent(self.worker.run)) == set(before) and set(self.sent(self.other)) == {1, 2, 3}
             await self.worker.interval()
         self.path.write_bytes(self.held)
@@ -89,4 +98,6 @@ async def test_a_record_damaged_between_two_turns_of_its_run_is_found_at_the_sec
     damage.worker.session.send = struck_after_the_first
     await damage.worker.session.publish()
     assert damage.sent(damage.worker.run) == [1]
-    await damage.held_until_it_reads([1])
+    # the report's turn came between the two of the affected run, when nothing had been found yet
+    assert [one["type"] for one in damage.worker.sent[:3]] == ["events", "events", "finished"]
+    await damage.held_until_it_reads([1], reported=1)
