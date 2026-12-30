@@ -8,7 +8,6 @@ from __future__ import annotations
 import asyncio
 import errno
 import os
-from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -17,6 +16,7 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
+from ralphd.dist.protocol.durable import UnreadableRecord
 from ralphd.dist.worker.records import WorkerRecords
 from tests.component.distributed.test_dist_worker_buffer_facts import RUN, event, line
 from tests.component.distributed.test_dist_worker_trim_pace import (
@@ -56,7 +56,7 @@ class Stream:
         self.position = 0
         self.others = 0  # events of another run that were buffered meanwhile
         self.seen: list[int] = []  # of those, after each step before the trim was in place
-        self.before_step: Callable[[], None] = lambda: None
+        self.appending = False
 
     async def start(self, position: int) -> None:
         self.records, self.path = await buffer_of(self.root, self.all, fs=self.fs)
@@ -66,7 +66,6 @@ class Stream:
         advance = self.records._trim_step
 
         def step(path: str, job) -> bool:
-            self.before_step()
             inode = os.stat(self.path).st_ino
             read, written = self.fs.work["bytes_read"], self.fs.work["bytes_written"]
             more = advance(path, job)
@@ -84,9 +83,11 @@ class Stream:
         await self.records.move_watermark(RUN, 1, position)
 
     def go_on(self) -> None:
+        self.appending = True
         for one in events_from(FIRST + len(self.all), self.appends):
             self.records._buffer_event(one)
             self.all.append(one)
+        self.appending = False
         if self.moves:
             self.position = min(self.position + self.moves, self.all[-1]["seq"])
             self.records._move_watermark(RUN, 1, self.position, None)
@@ -137,7 +138,7 @@ async def test_a_trim_is_installed_while_the_watermark_moves_as_fast_as_it_is_me
 
 
 async def test_what_is_appended_during_a_copy_is_read_by_no_step_of_it(tmp_path) -> None:
-    """The copy ends where the file ended when it started."""
+    """The steps copy as many bytes as there were when the copy started, and the appends the others."""
     stream = Stream(tmp_path, turns=100, appends=4 * PER_STEP)
     await stream.start(FIRST + 1300)
     await settled(stream.records)
@@ -165,21 +166,21 @@ async def test_a_committed_position_that_was_passed_is_reached_after_an_early_en
     assert stream.path.read_bytes() == encoded(stream.all[1300:])
 
 
-@pytest.mark.parametrize("step", ["write_at", "write"], ids=["by_an_append", "by_a_copy_step"])
-async def test_an_error_on_the_new_file_ends_the_trim_and_is_none_of_the_buffer(tmp_path, step: str) -> None:
+@pytest.mark.parametrize("appending", [True, False], ids=["by_an_append", "by_a_copy_step"])
+async def test_an_error_on_the_new_file_ends_the_trim_and_is_none_of_the_buffer(tmp_path, appending: bool) -> None:
     stream = Stream(tmp_path, turns=100, appends=3)
     failed = []
-    real = getattr(stream.fs, step)
+    real = stream.fs.write
 
-    def failing(fd, *args):
+    def failing(fd, data):
         name = os.readlink(f"/proc/self/fd/{fd}")
         new = "/events/" in name and name.endswith(".tmp")
-        if new and not failed:
+        if new and stream.appending is appending and not failed:
             failed.append(len(stream.steps))
             raise OSError(errno.ENOSPC, "no space left")
-        real(fd, *args)
+        real(fd, data)
 
-    setattr(stream.fs, step, failing)
+    stream.fs.write = failing
     await stream.start(FIRST + 1300)
     await settled(stream.records)
     assert failed and stream.installed is None
@@ -193,3 +194,108 @@ async def test_an_error_on_the_new_file_ends_the_trim_and_is_none_of_the_buffer(
     await settled(stream.records)
     stream.position = FIRST + 1301
     assert stream.path.read_bytes() == encoded(stream.all[1301:])
+
+
+async def test_a_trim_is_installed_while_one_line_longer_than_a_copy_step_comes_at_every_turn(tmp_path) -> None:
+    """What an append leaves to copy is its own line, which one step takes whole."""
+    size = len(encoded(events_from(FIRST, HELD)))
+    stream = Stream(tmp_path, turns=6 * size // COPIED, appends=0)
+
+    def go_on() -> None:
+        one = padded(FIRST + len(stream.all), COPIED + 1000)
+        stream.records._buffer_event(one)
+        stream.all.append(one)
+
+    stream.go_on = go_on
+    await stream.start(FIRST + 1300)
+    await settled(stream.records)
+    stream.check()
+    assert len(stream.all) > HELD + 10
+
+
+# ---- what is appended meanwhile is judged too ------------------------------------------------------------
+
+
+@pytest.mark.parametrize("wanted", [b"[", b'{"seq":1,'], ids=["no_record", "another_record"])
+@pytest.mark.parametrize("which", [0, PER_STEP // 2, PER_STEP - 1], ids=["first", "middle", "last"])
+@pytest.mark.parametrize("found_by", ["a_step", "an_append"])
+async def test_an_event_appended_during_a_copy_and_damaged_since_stops_the_trim(
+    tmp_path, which: int, wanted: bytes, found_by: str
+) -> None:
+    """A step of the trim finds it where nothing else is appended, and refuses nothing. An append finds it
+    where so much is appended at once that the copy gets there, and is refused."""
+    stream = Stream(tmp_path, turns=100, appends=PER_STEP)
+    left: list[bytes] = []  # the file when it was damaged, or the append was refused
+    on = stream.go_on
+
+    def go_on() -> None:
+        copying = any(one.name.startswith(".") for one in stream.path.parent.iterdir())
+        if left:
+            return
+        on()
+        if not copying:
+            return
+        one = encoded(stream.all[-PER_STEP:][which : which + 1])
+        data = stream.path.read_bytes()
+        assert data.count(one) == 1
+        left.append(data.replace(one, (wanted + one[1:])[: len(one) - 1] + b"\n"))
+        stream.path.write_bytes(left[0])
+        if found_by == "an_append":
+            with pytest.raises(UnreadableRecord):
+                for _ in range(100):
+                    on()
+            left[0] = stream.path.read_bytes()
+            assert left[0].endswith(encoded(stream.all[-1:])) and left[0].count(b"\n") == len(stream.all)
+
+    stream.go_on = go_on
+    await stream.start(FIRST + 1300)
+    await settled(stream.records)
+    assert left and stream.installed is None
+    assert stream.path.read_bytes() == left[0]
+    assert stream.records.found_unreadable(again=False)
+    assert [one.name for one in stream.path.parent.iterdir()] == [stream.path.name]
+
+
+# ---- the work of a whole drain ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("appends", [0, 1], ids=["alone", "while_appending"])
+@pytest.mark.parametrize("length", [COPIED, 5000], ids=["of_a_step", "short"])
+async def test_a_position_after_each_installation_makes_a_drain_no_dearer(tmp_path, length: int, appends: int) -> None:
+    """Each trim finds, once it is in place, that the watermark has moved on by some 128 KiB. What each byte
+    costs does not grow with the backlog."""
+    per_byte = []
+    for size in (3 * 1024 * 1024, 12 * 1024 * 1024):
+        events = [padded(FIRST + one, length) for one in range(size // length)]
+        records, path = await buffer_of(tmp_path / str(size), events, fs=(fs := Unsynced()))
+        enough = 3 * len(events) // 2
+        position, moved, installed = FIRST, 0, 0
+
+        def move() -> None:
+            nonlocal position, moved
+            if appends and len(events) < enough:
+                for _ in range(max(1, COPIED // length // 2)):
+                    events.append(padded(FIRST + len(events), length))
+                    records._buffer_event(events[-1])
+            position, moved = min(position + max(1, COPIED // length), events[-1]["seq"]), moved + 1
+            records._move_watermark(RUN, 1, position, None)
+
+        def step(path_: str, job) -> bool:
+            nonlocal installed
+            inode = os.stat(path).st_ino
+            more = advance(path_, job)
+            if os.stat(path).st_ino != inode:
+                installed += 1
+                move()  # before the trim's next step
+            return more
+
+        advance, records._trim_step = records._trim_step, step
+        before = fs.work["bytes_read"] + fs.work["bytes_written"]
+        while position < events[-1]["seq"]:
+            move()  # where none is due
+            await settled(records)
+        assert path.read_bytes() == encoded(events[-1:])
+        work = fs.work["bytes_read"] + fs.work["bytes_written"] - before
+        per_byte.append(work / len(encoded(events)))
+        assert installed > 2 and moved > installed
+    assert per_byte[1] <= 1.5 * per_byte[0], per_byte

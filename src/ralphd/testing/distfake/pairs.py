@@ -100,7 +100,6 @@ class PairFilesystem(Filesystem):
         self._kept: dict[str, dict[str, _File | None]] = {root: {}}  # directory -> its synced entries
         self._open: dict[int, tuple[str, _File]] = {}
         self._made = 0
-        self._wrote: dict[int, int] = {}  # a new file that `write` goes on in -> how far it is
         self.failing: Callable[[str, str], bool] = lambda step, path: False  # each time, with EIO
         self.noted: list[tuple[str, str]] = []  # (step, path), of one attempt
         self.fault: Fault | None = None
@@ -317,31 +316,16 @@ class PairFilesystem(Filesystem):
         self._try("create_temp", os.path.join(directory, name))
         path = os.path.join(directory, f".{name}.{self._made}.tmp")
         self._target[path] = os.path.join(directory, name)
-        fd = self._new(path)
-        self._wrote[fd] = 0
-        return fd, path
+        return self._new(path), path
 
     def write(self, fd: int, data: bytes) -> None:
-        at = self._wrote.get(fd)
-        self._put(fd, at, data)
-        if at is not None:
-            self._wrote[fd] = at + len(data)
-
-    def write_at(self, fd: int, offset: int, data: bytes) -> None:
-        self._put(fd, offset, data)
-
-    def _put(self, fd: int, offset: int | None, data: bytes) -> None:
-        """Write `data` to the file of `fd`, at `offset` or at its end."""
         path, file = self._open[fd]
-        half = None
         try:
             self._try("write", path)
         except _HalfDone as exc:
-            data, half = data[: len(data) // 2], exc
-        at = len(file.data) if offset is None else offset
-        file.data = file.data[:at].ljust(at, b"\0") + data + file.data[at + len(data) :]
-        if half is not None:
-            raise OSError(half.errno, half.strerror, half.filename) from None
+            file.data += data[: len(data) // 2]
+            raise OSError(exc.errno, exc.strerror, exc.filename) from None
+        file.data += data
 
     def fsync(self, fd: int) -> None:
         path, file = self._open[fd]
@@ -349,7 +333,6 @@ class PairFilesystem(Filesystem):
         file.synced = file.data
 
     def close(self, fd: int) -> None:
-        self._wrote.pop(fd, None)
         os.close(fd)  # also where it then says it failed
         self._try("close", self._open.pop(fd)[0])
 

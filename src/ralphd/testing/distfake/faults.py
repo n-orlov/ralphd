@@ -120,10 +120,6 @@ class FaultingFilesystem(RecordingFilesystem):
         self._try("write", self._open[fd])
         super().write(fd, data)
 
-    def write_at(self, fd: int, offset: int, data: bytes) -> None:
-        self._try("write", self._open[fd])
-        super().write_at(fd, offset, data)
-
     def fsync(self, fd: int) -> None:
         self._try("fsync", self._open[fd])
         super().fsync(fd)
