@@ -257,6 +257,26 @@ def trimmed_later(world: World) -> bool:
     return bool(lines) and (not below or 2 * below < len(data))
 
 
+async def append_and_copy(world: World, seq: int) -> None:
+    """Append the event `seq`. It is durable before the trim copies on for it, which is a step of the trim:
+    what fails there is none of the append."""
+    records, path, said = world.records, world.records._buffer_path(RUN, 1), []
+    copy = records._copy_after
+
+    def after_the_append(*given) -> int:
+        if not said:
+            said.append(seq)
+            world.say(f"event {seq} buffered", buffered(path, seq), path)
+        world.fs.between(appends=False)
+        return copy(*given)
+
+    records._copy_after = after_the_append
+    try:
+        await records.buffer_event(event(seq))
+    finally:
+        del records._copy_after
+
+
 async def trim_while_appending(world: World) -> None:
     """A position past half of the buffer, taken where it counts as a long one, and events of the same
     run appended between the steps of the trim: one before its first step, one between each two steps of
@@ -272,8 +292,7 @@ async def trim_while_appending(world: World) -> None:
             if first or (job is not None and job.fd is not None):
                 seq = last_of(world.fs.data(path)) + 1
                 world.fs.between(appends=True)  # the append and the steps before it are each a whole step
-                await records.buffer_event(event(seq))
-                world.say(f"event {seq} buffered", buffered(path, seq), path)
+                await append_and_copy(world, seq)
                 world.fs.between(appends=False)
             first = False
             await asyncio.sleep(0)  # the trim takes its step

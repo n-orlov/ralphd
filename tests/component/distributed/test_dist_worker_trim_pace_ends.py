@@ -196,21 +196,170 @@ async def test_an_error_on_the_new_file_ends_the_trim_and_is_none_of_the_buffer(
     assert stream.path.read_bytes() == encoded(stream.all[1301:])
 
 
-async def test_a_trim_is_installed_while_one_line_longer_than_a_copy_step_comes_at_every_turn(tmp_path) -> None:
-    """What an append leaves to copy is its own line, which one step takes whole."""
-    size = len(encoded(events_from(FIRST, HELD)))
-    stream = Stream(tmp_path, turns=6 * size // COPIED, appends=0)
+def long_lines(stream: Stream, sizes: list[int]) -> None:
+    """At every turn `stream` appends one line that is longer by the next of `sizes`, around and around,
+    and notes the bytes that are read and written beside it, for the trim."""
+    stream.copied = []
 
     def go_on() -> None:
-        one = padded(FIRST + len(stream.all), COPIED + 1000)
+        one = padded(FIRST + len(stream.all), sizes[len(stream.copied) % len(sizes)])
+        read, written = stream.fs.work["bytes_read"], stream.fs.work["bytes_written"]
         stream.records._buffer_event(one)
         stream.all.append(one)
+        written += len(encoded([one]))
+        stream.copied.append((stream.fs.work["bytes_read"] - read, stream.fs.work["bytes_written"] - written))
 
     stream.go_on = go_on
+
+
+async def test_a_trim_is_installed_while_one_line_longer_than_a_copy_step_comes_at_every_turn(tmp_path) -> None:
+    size = len(encoded(events_from(FIRST, HELD)))
+    stream = Stream(tmp_path, turns=6 * size // COPIED, appends=0)
+    long_lines(stream, [COPIED + 1000])
     await stream.start(FIRST + 1300)
     await settled(stream.records)
     stream.check()
     assert len(stream.all) > HELD + 10
+
+
+@pytest.mark.parametrize(
+    "sizes",
+    [[STEP - 5000], [STEP - 1000], [STEP], [300 * 1024], [1, 300 * 1024], [300 * 1024, 1, 1000]],
+    ids=["a_turn", "over_a_turn", "the_limit", "over_the_limit", "short_and_long", "long_and_short"],
+)
+async def test_a_trim_is_installed_while_one_long_line_comes_at_every_turn(tmp_path, sizes: list[int]) -> None:
+    """What an append adds is copied by the appends, whatever the length of its line, and none copies more
+    than a step may."""
+    size = len(encoded(events_from(FIRST, HELD)))
+    stream = Stream(tmp_path, turns=6 * size // COPIED, appends=0)
+    long_lines(stream, sizes)
+    await stream.start(FIRST + 1300)
+    await settled(stream.records)
+    stream.check()
+    assert len(stream.all) > HELD + 10
+    assert max(max(one) for one in stream.copied) <= STEP, stream.copied
+
+
+@pytest.mark.parametrize("length", [600 * 1024, 1024 * 1024], ids=["600_kib", "1_mib"])
+async def test_a_line_of_any_length_is_copied_in_turns_of_its_own(tmp_path, length: int) -> None:
+    """One such line after the other, each as soon as the one before is buffered: at no turn of the
+    serializer is more copied than a step may, and another run is served between two of them."""
+    size = len(encoded(events_from(FIRST, HELD)))
+    stream = Stream(tmp_path, turns=6 * size // COPIED, appends=0)
+    stream.go_on = lambda: None
+    fs, turns, copying = stream.fs, [], []
+    others = 0
+
+    def going_on() -> bool:
+        return stream.installed is None and len(stream.steps) < stream.bound and bool(stream.records._trimming)
+
+    async def long_ones() -> None:
+        copy = stream.records._copy_after
+
+        def counted(path: str, size: int) -> int:
+            read, written = fs.work["bytes_read"], fs.work["bytes_written"]
+            left = copy(path, size)
+            if path == str(stream.path):  # and not the other run's buffer, which no trim copies
+                turns.append((fs.work["bytes_read"] - read, fs.work["bytes_written"] - written))
+                copying.append((left, others))
+            return left
+
+        stream.records._copy_after = counted
+        while going_on():
+            one = padded(FIRST + len(stream.all), length)
+            await stream.records.buffer_event(one)
+            stream.all.append(one)
+
+    async def another() -> None:
+        nonlocal others
+        while going_on():
+            await stream.records.buffer_event(event(others + 1, run="run-2"))
+            others += 1
+            await asyncio.sleep(0)
+
+    await stream.start(FIRST + 1300)
+    await asyncio.gather(long_ones(), another())
+    await settled(stream.records)
+    stream.check()
+    assert max(max(one) for one in turns) <= STEP, turns
+    waited = [(one, two) for (left, one), (_, two) in zip(copying, copying[1:], strict=False) if left]
+    assert len(waited) > 10  # turns that copied on for a line which an earlier one had begun
+    assert all(one < two for one, two in waited), waited
+
+
+async def test_a_burst_of_appends_leaves_the_trim_and_other_runs_their_turns(tmp_path) -> None:
+    """Events that are buffered one after the other, with nothing awaited between them, as those of one look
+    of the ingestor: a trim that runs meanwhile takes its steps between them, and is in place before they end.
+    What is copied for them between two turns of the loop is no more than a step may."""
+    stream = Stream(tmp_path, turns=200, appends=0)
+    stream.go_on = lambda: None
+    await stream.start(FIRST + 1800)  # more than half, also with what comes before the trim's first step
+    served = copied = 0
+    block: list[int] = []  # the bytes copied for appends since the loop had a turn before
+    copy = stream.records._copy_after
+
+    def counted(path: str, size: int) -> int:
+        nonlocal copied
+        read = stream.fs.work["bytes_read"]
+        left = copy(path, size)
+        copied += stream.fs.work["bytes_read"] - read
+        return left
+
+    stream.records._copy_after = counted
+
+    async def another() -> None:
+        nonlocal served, copied
+        while stream.installed is None:
+            block.append(copied)
+            copied = 0
+            await stream.records.buffer_event(event(served + 1, run="run-2"))
+            served += 1
+            await asyncio.sleep(0)
+
+    other = asyncio.create_task(another())
+    turn = 0
+    for one in events_from(FIRST + HELD, HELD):
+        turn += 1
+        if turn % 3 == 0:  # as long as one turn copies, between short ones
+            one = padded(one["seq"], STEP - 5000)
+        await stream.records.buffer_event(one)
+        stream.all.append(one)
+        if stream.installed is not None:
+            break
+    assert stream.installed is not None and len(stream.all) < HELD + 200
+    assert 0 < max(block) <= STEP, block
+    await asyncio.gather(other, settled(stream.records))
+    stream.check()
+    assert served >= stream.installed - 1
+
+
+async def test_a_line_that_an_append_finds_damaged_when_it_copies_on_does_not_refuse_it(tmp_path) -> None:
+    """The append was durable by then. The trim ends, and the next use finds the buffer unreadable."""
+    stream = Stream(tmp_path, turns=100, appends=0)
+    stream.go_on = lambda: None
+    await stream.start(FIRST + 1300)
+    while not any(job.fd is not None for job in stream.records._trims.values()):
+        await asyncio.sleep(0)
+    copy, left = stream.records._copy_after, []
+
+    def damaged(path: str, size: int) -> int:
+        if not left:
+            data, one = stream.path.read_bytes(), encoded(stream.all[-1:])
+            assert data.count(one) == 1
+            left.append(data.replace(one, b"[" + one[1:]))
+            stream.path.write_bytes(left[0])
+        return copy(path, size)
+
+    stream.records._copy_after = damaged
+    await stream.records.buffer_event(padded(FIRST + HELD, 2 * 1024 * 1024))
+    await settled(stream.records)
+    assert left and stream.installed is None
+    assert stream.path.read_bytes() == left[0]
+    assert stream.records.found_unreadable(again=False)
+    assert [one.name for one in stream.path.parent.iterdir()] == [stream.path.name]
+    with pytest.raises(UnreadableRecord):
+        await stream.records.buffer_event(padded(FIRST + HELD + 1, 1))
+    assert stream.path.read_bytes() == left[0]
 
 
 # ---- what is appended meanwhile is judged too ------------------------------------------------------------
@@ -223,7 +372,7 @@ async def test_an_event_appended_during_a_copy_and_damaged_since_stops_the_trim(
     tmp_path, which: int, wanted: bytes, found_by: str
 ) -> None:
     """A step of the trim finds it where nothing else is appended, and refuses nothing. An append finds it
-    where so much is appended at once that the copy gets there, and is refused."""
+    where so much is appended at once that the copy gets there, and the next one is refused."""
     stream = Stream(tmp_path, turns=100, appends=PER_STEP)
     left: list[bytes] = []  # the file when it was damaged, or the append was refused
     on = stream.go_on

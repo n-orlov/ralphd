@@ -35,3 +35,11 @@ async def test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_w
     monkeypatch.setattr(layout, "TRIM_AT_ONCE", 0)
     monkeypatch.setattr(layout, "TRIM_STEP", STEP)
     await every_pair(world, first, then)
+
+
+@pytest.mark.parametrize("then", ["append", "repeat", "trim_later", "trim_while_appending"])
+async def test_no_pair_of_failures_does_where_an_append_is_copied_in_turns_of_its_own(monkeypatch, then: str) -> None:
+    monkeypatch.setattr(layout, "TRIM_AT_ONCE", 0)
+    monkeypatch.setattr(layout, "TRIM_STEP", STEP)
+    monkeypatch.setattr(layout, "_LONGEST_PIECE", STEP // 2)  # less than a line
+    await every_pair("longer_held", "trim_while_appending", then)
