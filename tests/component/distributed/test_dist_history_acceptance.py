@@ -256,7 +256,9 @@ async def test_the_catalogue_s_acceptance_names_the_new_epoch(world, node, aroun
         await api_.answers(run, ["a-1"])
 
         if recorded_by == "accepted":
-            [held] = api_.proxy.held()
+            holding = api_.proxy.held()  # the worker may have repeated the frame behind a gap
+            assert len({(one.data, one.link) for one in holding}) == 1  # at least one, all alike
+            held = holding[0]
             api_.proxy.release(held)
         else:
             await lost_in_transit(api_, "accepted")
@@ -296,7 +298,9 @@ async def test_iterations_the_new_epoch_wrote_are_listed_once_it_is_accepted(wor
         # a page that ends with the epoch cannot tell, so the next one is empty
         assert ([one["number"] for one in first["items"]], second) == ([1, 2], {"items": [], "cursor": None})
 
-        [held] = api_.proxy.held()
+        holding = api_.proxy.held()  # the worker may have repeated the frame behind a gap
+        assert len({(one.data, one.link) for one in holding}) == 1  # at least one, all alike
+        held = holding[0]
         api_.proxy.release(held)
         await api_.accepted(assignment)
 

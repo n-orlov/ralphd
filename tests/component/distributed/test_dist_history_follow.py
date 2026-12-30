@@ -634,7 +634,9 @@ async def test_a_record_lost_after_the_acceptance_is_history_incomplete(world, n
         await wait_for_event_async(lambda: node.records.assignment(assignment), what="the worker's record")
         await wait_for_event_async(lambda: api_.proxy.held() or None, what="the acceptance in transit")
         api_.lose_record(assignment)
-        [held] = api_.proxy.held()
+        holding = api_.proxy.held()  # the worker may have repeated the frame behind a gap
+        assert len({(one.data, one.link) for one in holding}) == 1  # at least one, all alike
+        held = holding[0]
         api_.proxy.release(held)
 
         assert await followed.until(lambda item: True) == following.Failed("history_incomplete")
