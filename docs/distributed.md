@@ -2182,7 +2182,10 @@ changes.
 **Numbers and order.** Each end numbers the frames it queues from 1 after the welcome and sends them in
 that order. A frame's final check against the live catalogue (the assignment, its node's installation,
 its verdict, a hold, the stop and the link) and its hand-off to that queue happen under the ledger lock
-with no commit between (`send_revalidates`). The receiver (`ralphd.dist.protocol.ordering`) applies only
+with no commit between (`send_revalidates`). The worker asks whether the link's connection still stands
+before each frame that it queues, after whatever it waited for: from the moment the connection is gone, or
+its close has begun, it takes no further number and queues nothing on that link, also while the handling of
+an earlier frame still waits for the launcher. The receiver (`ralphd.dist.protocol.ordering`) applies only
 the next number, *h*+1. It keeps a higher one until the gap fills and answers it with a `nack` naming the
 first missing number. A number that arrives again must be byte for byte what arrived first, else the link
 ends (`link_order`); a repeat of one already disposed is acknowledged again. Each frame taken in its turn

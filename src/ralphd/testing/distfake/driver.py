@@ -40,6 +40,7 @@ from pathlib import Path
 from typing import Any
 
 from websockets.exceptions import ConnectionClosedError
+from websockets.protocol import State
 
 from ralphd.dist.lock import LockState, RunLock, read_lock
 from ralphd.dist.protocol import codec, engine_records, transport
@@ -1538,6 +1539,13 @@ class _End:
             self.dead = True
             self.inbox.put_nowait(_CLOSED)
             self.wire.link.close(self.side)
+
+    def is_closing(self) -> bool:
+        return self.dead
+
+    @property
+    def state(self) -> State:
+        return State.CLOSED if self.dead else State.OPEN
 
     async def close(self, *args: Any) -> None:
         self.abort()

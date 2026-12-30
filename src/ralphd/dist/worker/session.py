@@ -163,6 +163,8 @@ class Session:
         self._publishing = asyncio.Lock()
         self._timer: Timer | None = None
         self._again: set[asyncio.Task[None]] = set()
+        # whether the connection beneath is gone, which its link knows before it closes the session
+        self.over: Callable[[], bool] = lambda: False
         self._closed = False
 
     async def handle(self, message: str) -> None:
@@ -195,7 +197,7 @@ class Session:
 
     def owes_answer(self) -> bool:
         """Whether a command's answer sent on this link, still up, awaits its link ack."""
-        return not self._closed and any(one.command is not None for one in self._unacked.values())
+        return not self._over() and any(one.command is not None for one in self._unacked.values())
 
     def close(self) -> None:
         """The link is over: nothing more is sent on it."""
@@ -205,6 +207,11 @@ class Session:
             self._beat.cancel()
         for task in self._again:
             task.cancel()
+
+    def _over(self) -> bool:
+        """Whether the link is over. Its connection is asked each time: `close` waits for the frame in
+        hand, which may itself wait on the launcher."""
+        return self._closed or self.over()
 
     async def report(self, entry: Mapping[str, Any]) -> None:
         """Send one logged evidence entry on this link, once; nothing before the welcome."""
@@ -241,14 +248,14 @@ class Session:
         not sent on this link and that no event ack covers, as far as the window allows, and its
         `finished` frame if that was not sent on this link. Nothing before the welcome, and nothing
         once the link is over."""
-        if self._link is None or self._closed:
+        if self._link is None or self._over():
             return
         async with self._publishing:
             await self._announce()
             self._unread = False
             try:
                 for record in self.store.assignments():
-                    if self._closed:  # the link ended while a send or the launcher was awaited
+                    if self._over():  # the link ended while a send or the launcher was awaited
                         break
                     if self.read_event is not None:
                         await self._publish(record)
@@ -302,7 +309,7 @@ class Session:
         if key in self._lost:
             return
         place = self._places.setdefault(key, Place())
-        while not self._closed and sum(one.event is not None for one in self._unacked.values()) < self.window:
+        while not self._over() and sum(one.event is not None for one in self._unacked.values()) < self.window:
             # asked again for each: a send was awaited, and nothing below the watermark gets a frame
             after = max(self._sent.get(key, 0), self.store.watermark(run, epoch))
             if (event := self.store.next_buffered(run, epoch, after, place)) is None:
@@ -328,12 +335,13 @@ class Session:
     async def _send_numbered(
         self, frame_type: str, *, carries: tuple[str, int, int] | None = None, answers: str | None = None,
         **fields: Any,
-    ) -> None:
+    ) -> bool:
         """The next numbered frame of this welcomed link; its number is taken as it is handed over,
-        and the frame is kept until its link ack. A link that is over takes no number."""
+        and the frame is kept until its link ack. A link that is over takes no number. Whether the frame
+        was handed over."""
         assert self._link is not None
-        if self._closed:  # asked here: whoever numbers may have awaited since the link was current
-            return
+        if self._over():  # asked here: whoever numbers may have awaited since the link was current
+            return False
         link, attempt = self._link
         self._number += 1
         message = frames.encode_frame(frame_type, link=link, attempt=attempt, number=self._number, **fields)
@@ -345,11 +353,12 @@ class Session:
         if answers is not None:
             print(f"worker: result of command {answers!r} sent on link {link} as frame {number}",
                   file=sys.stderr, flush=True)
+        return True
 
     async def _send(self, frame_type: str, **fields: Any) -> None:
         """One unnumbered frame; none once the link is over."""
         assert self._link is not None
-        if self._closed:
+        if self._over():
             return
         link, attempt = self._link
         await self.send(frames.encode_frame(frame_type, link=link, attempt=attempt, **fields).decode("utf-8"))
@@ -365,7 +374,7 @@ class Session:
         )
 
     def _arm(self) -> None:
-        if self._closed or not self._waiting():
+        if self._over() or not self._waiting():
             if self._timer is not None:
                 self._timer.cancel()
                 self._timer = None
@@ -378,7 +387,7 @@ class Session:
         self._spawn(self._repeat())
 
     def _next_beat(self) -> None:
-        if self.heartbeat_interval is not None and not self._closed:
+        if self.heartbeat_interval is not None and not self._over():
             self._beat = self.clock.call_later(self.heartbeat_interval, self._heartbeat)
 
     def _heartbeat(self) -> None:
@@ -409,7 +418,7 @@ class Session:
         that is held back stays numbered and unacknowledged, and waits for a later interval."""
         held = False
         for number in numbers:
-            if self._closed or (one := self._unacked.get(number)) is None:
+            if self._over() or (one := self._unacked.get(number)) is None:
                 continue
             # asked before each until one is held, for each send was awaited: no await from here to the send
             if one.outcome and (held := held or self._held_back()):
@@ -560,8 +569,8 @@ class Session:
                     await self.report(entry)
                 return
         await self.store.accept(frame.fields)
-        await self._send_numbered("accepted", **{name: frame[name] for name in ("run", "epoch", "assignment")})
-        if launchable and not self._closed:  # an acceptance that did not go grants no launch
+        binding = {name: frame[name] for name in ("run", "epoch", "assignment")}
+        if await self._send_numbered("accepted", **binding) and launchable:  # one that did not go grants no launch
             self.launches.grant(frame["assignment"])
 
     async def _predecessor(self, frame: frames.Frame) -> tuple[bool, str | None]:

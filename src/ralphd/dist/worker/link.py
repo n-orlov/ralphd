@@ -15,8 +15,9 @@ other frame in the place of the `welcome` ends the link, which was then never we
 
 Frames are read apart from their handling and reading never waits for it, however far it is behind,
 so a handler that is slow is no silence of the controller's and one stuck in a send to a dead peer is
-cut. A link that misses either deadline is aborted, without a close handshake. It ends the link and
-nothing else.
+cut. The frames read before a link ended are still handled; what handles them sends nothing and takes no
+number once the connection is gone (`SocketLink.over`). A link that misses either deadline is aborted,
+without a close handshake. It ends the link and nothing else.
 
 The run service's frames do not wait for the handler [``service_passes_the_backlog``]: from the welcome
 on, the reader gives each that is not of a superseded link to the call it names
@@ -63,6 +64,8 @@ class OtherCatalogue(Exception):
 
 class Linked(Protocol):
     """What holds one link's end of the protocol (``ralphd.dist.worker.session.Session``)."""
+
+    over: Callable[[], bool]  # given by the link: whether its connection is gone (`SocketLink.over`)
 
     async def handle(self, message: str) -> None: ...
 
@@ -326,6 +329,11 @@ class SocketLink:
         if self.connection is not None:
             transport.abort(self.connection)
 
+    def over(self) -> bool:
+        """Whether the connection is gone or going, at either end's wish. It is true before the reader
+        has met the end, and while a handler that waits keeps `serve` from returning."""
+        return self.connection.transport.is_closing() or self.connection.state.name != "OPEN"
+
     async def serve(self, handle: Handle, *first: str) -> bool:
         """Hand every frame of this link to `handle` until it ends, `first` (its `welcome`) before
         those still to be read; whether there was any."""
@@ -467,6 +475,7 @@ async def stay_linked(
             try:
                 link = await greet(scanner, dial, delay=delay)
                 linked = session(link.send)
+                linked.over = link.over
                 try:
                     welcome = await link.welcome()
                     failures = 0
