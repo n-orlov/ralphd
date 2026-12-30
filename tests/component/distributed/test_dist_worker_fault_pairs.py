@@ -23,6 +23,7 @@ from ralphd.dist.protocol.durable import UnreadableRecord
 from ralphd.dist.worker.records import ScanFailed, WorkerRecords
 from ralphd.dist.worker.session import Unacceptable
 from ralphd.testing.distfake import manifests
+from ralphd.testing.distfake.counting import passes, settled
 from ralphd.testing.distfake.launcher_answers import ScriptedLauncher, reply
 from ralphd.testing.distfake.pairs import PairFilesystem, Use, World, left_wrong, run_pairs
 from tests.component.distributed.test_dist_worker_buffer_facts import RUN, Link, event, line
@@ -237,12 +238,6 @@ def acknowledged(position: int):
     return act
 
 
-async def settled(records: WorkerRecords) -> None:
-    """Until no delayed trim runs."""
-    while records._trimming:
-        await asyncio.wait(records._trimming)
-
-
 async def trim_later(world: World) -> None:
     """A position past more than half of the buffer, taken where the buffer counts as a long one."""
     await acknowledged(LONGER - 1)(world)
@@ -293,8 +288,9 @@ async def trim_while_appending(world: World) -> None:
     world.fs.between(appends=False)
     await acknowledged(LONGER - 1)(world)
     try:
-        first = True
+        first, turn = True, passes(1000, "the trim that is appended to has ended")
         while records._trimming:
+            next(turn)
             job = records._trims.get(path)
             if first or (job is not None and job.fd is not None):
                 seq = last_of(world.fs.data(path)) + 1

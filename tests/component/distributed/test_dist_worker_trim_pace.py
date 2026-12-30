@@ -16,6 +16,7 @@ needs.require_websockets()
 from ralphd.dist.protocol import codec
 from ralphd.dist.worker.records import WorkerRecords
 from ralphd.dist.worker.serializer import Serializer
+from ralphd.testing.distfake.counting import settled
 from tests.component.distributed.test_dist_worker_buffer_facts import RUN, Watching, event, line
 
 pytestmark = pytest.mark.component
@@ -23,12 +24,6 @@ pytestmark = pytest.mark.component
 AT_ONCE = 64 * 1024  # the largest buffer file that is trimmed by the ack itself
 STEP = 256 * 1024  # what no step of a trim may read, or write, more than
 FIRST = 10_000  # so that every seq here has the same width, and every line the same length
-
-
-async def settled(records: WorkerRecords) -> None:
-    """Until no delayed trim runs."""
-    while running := getattr(records, "_trimming", None):
-        await asyncio.wait(running)
 
 
 def padded(seq: int, length: int) -> dict:

@@ -28,6 +28,7 @@ from ralphd.dist.worker.scan import Scanner
 from ralphd.dist.worker.session import Session
 from ralphd.testing.distfake import manifests
 from ralphd.testing.distfake.clock import FakeClock
+from ralphd.testing.distfake.counting import passes
 from ralphd.testing.distfake.fs import Op, RecordingFilesystem
 from ralphd.testing.distfake.launcher_answers import ScriptedLauncher, drive, reply
 
@@ -202,7 +203,7 @@ def read_in_turns(records: WorkerRecords) -> dict:
     """What a reader thread gets of `a-1`'s record."""
     turns = records.assignment_in_turns("a-1", 1 << 20)
     try:
-        while True:
+        for _ in passes(1000, "the record is read"):
             next(turns)
     except StopIteration as done:
         return done.value

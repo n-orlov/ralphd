@@ -31,6 +31,7 @@ from ralphd.dist.protocol.durable import (
 )
 from ralphd.dist.worker.records import ENTRY_DIRS, ScanFailed, WorkerRecords
 from ralphd.testing.distfake import manifests
+from ralphd.testing.distfake.counting import passes
 from ralphd.testing.distfake.faults import FaultingFilesystem
 from tests.component.distributed.test_dist_worker_buffer_facts import RUN, event
 
@@ -39,7 +40,7 @@ pytestmark = pytest.mark.component
 
 def in_turns(path: str, fs: Filesystem) -> dict | None:
     turns = read_record_in_turns(path, 4, fs)
-    while True:
+    for _ in passes(1000, "the record is read"):
         try:
             next(turns)
         except StopIteration as done:
@@ -337,8 +338,8 @@ async def test_a_reader_beside_a_worker_that_writes_its_first_records_sees_none_
             (root / "part").write_bytes(data)
             (root / "part").rename(root / relative)
 
-    seen, nth = [], 0
-    while True:
+    seen = []
+    for nth in passes(1000, "the read ends before the operation that the write comes before"):
         nth += 1
         root = tmp_path / f"{nth}"
         root.mkdir()

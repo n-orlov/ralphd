@@ -1492,8 +1492,8 @@ later, by a task of its own that the ack does not wait for, once at least half o
 below the watermark, or every event but the last does; then a torn line after the last one goes too. So a
 long file may hold events below the watermark: up to about half of it, more while a trim runs. None of
 them gets a new `events` frame; a frame that already has its number is sent again as it was until its link
-ack. The task works in steps of at most 128 KiB, or 256 KiB after a longer line was appended meanwhile,
-and between two of them other writes and a scan take their turn.
+ack. The task works in steps of at most 128 KiB, or 256 KiB where it takes that to get to the end of a line
+or a longer line was appended meanwhile, and between two of them other writes and a scan take their turn.
 
 Neither appends nor later positions put a trim off. It reads on from the front of the file and asks after
 each step whether what it has read below the watermark is enough, where half means half of the file as it
@@ -1509,7 +1509,9 @@ file, the new file takes the buffer's place before the event is written. A damag
 included, stops the trim, which changes nothing, and the buffer is found unreadable, as it is where the
 file is not as long as what was appended to it: so the last event that can be read is never trimmed away.
 Where an append meets such a line, or fails to read the buffer, on the way, it is refused and writes
-nothing. The new file is synced piece by piece and put in the buffer's place with one rename and a sync
+nothing. It judges each line as the file holds it by then: one that the trim had only begun to read it reads
+again from its start. And it writes nothing to the new file while it has only begun a line, so a failure
+there does not let it pass over what it has read. The new file is synced piece by piece and put in the buffer's place with one rename and a sync
 of the directory, so a reader sees the old file or the new one.
 
 Once that is done it looks at the watermark again and goes on where another trim is due: by the same rule,

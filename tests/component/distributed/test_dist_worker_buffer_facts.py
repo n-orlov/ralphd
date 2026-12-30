@@ -24,7 +24,7 @@ from ralphd.dist.worker.scan import Scanner
 from ralphd.dist.worker.session import Session
 from ralphd.testing.distfake import manifests
 from ralphd.testing.distfake.clock import FakeClock
-from ralphd.testing.distfake.counting import CountingFilesystem, counted
+from ralphd.testing.distfake.counting import CountingFilesystem, counted, passes
 from ralphd.testing.distfake.engine import FakeEngine
 from ralphd.testing.distfake.faults import FaultingFilesystem
 from ralphd.testing.distfake.launcher_answers import ScriptedLauncher, drive, live, reply
@@ -138,7 +138,9 @@ class Link:
 
     async def drain(self) -> None:
         await self.welcome()
+        turn = passes(10_000, "every frame is acknowledged")
         while self.unacked:
+            next(turn)
             await self.ack()
 
     def events(self) -> list[int]:
@@ -206,8 +208,9 @@ async def test_the_resume_point_and_a_completions_final_are_known_without_a_read
     assert fs.opened_of[buffer] == 0
     assert [one["seq"] for one in WorkerRecords.buffer(records, RUN, 1)] == [1, 2, 3, 4]
 
+    turn = passes(1000, "the engine has ended")
     while engine.step():
-        pass
+        next(turn)
     fs.opened_of.clear()
     await ingestor.ingest()
     assert records.assignment("a-1")["completion"]["final"] == 4
@@ -252,7 +255,9 @@ async def assert_the_planted_line_is_not_sent(records: WorkerRecords, path: Path
     lines = path.read_bytes().split(b"\n")
     lines[at - 1] = damage(lines[at - 1] + b"\n").rstrip(b"\n")
     path.write_bytes(b"\n".join(lines))
+    turn = passes(1000, "every frame is acknowledged")
     while link.unacked:
+        next(turn)
         await link.ack()
     assert link.events() == list(range(1, at))
     assert records.found_unreadable()
@@ -304,7 +309,9 @@ async def test_an_event_buffered_and_a_trim_between_two_sends_lose_no_place(tmp_
     await records.buffer_event(event(11))
     await link.ack()
     await records.move_watermark(RUN, 1, 8)  # trims past what was read
+    turn = passes(1000, "every frame is acknowledged")
     while link.unacked:
+        next(turn)
         await link.ack()
     assert link.events() == [1, 2, 3, 4, 9, 10, 11]  # nothing below the watermark gets a frame
     assert not records.found_unreadable()
@@ -350,8 +357,9 @@ async def test_what_the_records_store_does_not_grow_with_the_buffered_events(tmp
         look()
         link = Link(records)
         await link.welcome()
-        committed = 0
+        committed, turn = 0, passes(10 * count, "every frame is acknowledged")
         while link.unacked:
+            next(turn)
             await link.ack()
             look()
             if link.events()[-1] >= committed + 100:
@@ -366,8 +374,9 @@ async def test_what_the_records_store_does_not_grow_with_the_buffered_events(tmp
 
 async def test_judged_lines_go_when_an_append_takes_the_file_past_64_kib(tmp_path) -> None:
     records, path = await backlog(tmp_path, 1)
-    seq = 1
+    seq, turn = 1, passes(KEPT, "the file has 64 KiB")
     while path.stat().st_size + len(line(seq + 1)) <= KEPT:
+        next(turn)
         seq += 1
         await records.buffer_event(event(seq))
     records.buffer(RUN, 1)

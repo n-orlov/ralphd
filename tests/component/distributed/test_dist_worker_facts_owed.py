@@ -23,6 +23,7 @@ from ralphd.dist.worker.commands import Commands
 from ralphd.dist.worker.records import ENTRY_DIRS, RecordConflict, ScanFailed, WorkerRecords
 from ralphd.testing.distfake import manifests
 from ralphd.testing.distfake.clock import FakeClock
+from ralphd.testing.distfake.counting import passes
 from ralphd.testing.distfake.fs import RecordingFilesystem
 from ralphd.testing.distfake.launcher_answers import ScriptedLauncher
 from tests.component.distributed.test_dist_worker_facts_durability import (
@@ -314,7 +315,7 @@ def moved_in(records: WorkerRecords, state: Path, assignment: str = "a-1") -> No
 
 def in_turns(records: WorkerRecords, assignment: str = "a-1") -> dict | None:
     turns = records.assignment_in_turns(assignment, 1 << 20)
-    while True:
+    for _ in passes(1000, "the record is read"):
         try:
             next(turns)
         except StopIteration as done:

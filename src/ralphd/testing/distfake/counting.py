@@ -2,15 +2,18 @@
 
 `CountingFilesystem` counts the files opened and the bytes read and written through the seam.
 `counted` adds the directories listed, however they are listed, the names `os.listdir` gives, and the
-records and frames decoded, while one piece of code runs. Nothing here measures time.
+records and frames decoded, while one piece of code runs. `passes` counts those of a loop that waits
+for a state, and `settled` waits for a worker's delayed trims by it. Nothing here measures time.
 """
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import os
 from collections import Counter
 from collections.abc import Iterator
+from typing import Any
 
 from ralphd.dist.protocol import codec
 from ralphd.dist.protocol.durable import Filesystem
@@ -51,6 +54,20 @@ class CountingFilesystem(Filesystem):
         data = super().read_range(fd, start, stop)
         self.work[READ] += len(data)
         return data
+
+
+def passes(most: int, awaited: str) -> Iterator[int]:
+    """`next` of it is for each pass of a loop that waits for a state, `awaited`: it fails after `most`."""
+    yield from range(most)
+    raise AssertionError(f"{most} passes, and still not so: {awaited}")
+
+
+async def settled(records: Any, most: int = 100_000) -> None:
+    """Until no delayed trim of a worker's `records` runs: each takes a step in one or two passes."""
+    turn = passes(most, "no delayed trim runs")
+    while getattr(records, "_trimming", None):
+        next(turn)
+        await asyncio.sleep(0)
 
 
 @contextlib.contextmanager

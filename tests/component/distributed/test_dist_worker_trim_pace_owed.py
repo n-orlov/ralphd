@@ -16,9 +16,10 @@ needs.require_websockets()
 from ralphd.dist.protocol.durable import UnreadableRecord
 from ralphd.dist.worker.records import WorkerRecords
 from ralphd.testing.distfake import manifests
+from ralphd.testing.distfake.counting import settled
 from ralphd.testing.distfake.faults import EFFECTS, FaultingFilesystem
 from tests.component.distributed.test_dist_worker_buffer_facts import RUN, Link, event, line
-from tests.component.distributed.test_dist_worker_trim_pace import FIRST, encoded, settled, usual
+from tests.component.distributed.test_dist_worker_trim_pace import FIRST, encoded, usual
 from tests.component.distributed.test_dist_worker_unreadable_faults import worker
 
 pytestmark = pytest.mark.component
