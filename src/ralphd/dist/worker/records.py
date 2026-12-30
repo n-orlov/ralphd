@@ -300,9 +300,12 @@ class _Trim:
     temp: str = ""  # the new file, while it is not in place
     fd: int | None = None  # that file, while it is written
     at: int = 0  # how far it is read for the copy, `carry` included, counting the bytes trimmed off before
-    # lines that it has judged and not written yet: the rest of one longer than a piece, or those of an append's
-    # turn that ended in a line
+    # lines that it has judged and not written yet, or not all of them: they end where `carry` starts
     out: bytes = b""
+    # how much of `out` was read by the turn that wrote it, as it was judged. An append starts over with that,
+    # also over what is written
+    seen: int = 0
+    wrote: int = 0  # how much of `out` is in the new file
     piece: int = 0  # the bytes that a step copies: more once a longer line was appended meanwhile
     kept: _Front = field(default_factory=_Front)  # what it has judged of the lines that stay, as it copies them
     last: Mapping[str, Any] | None = None  # the last of those
@@ -1867,8 +1870,9 @@ class WorkerRecords:
             line = codec.canonical_dumps(record) + b"\n"
             if record != last:
                 if owed is None and (job := self._trims.get(path)) is not None and job.fd is not None:
-                    # a line that the trim has begun: what it read may not be what the file holds by now
-                    job.at, job.carry = job.at - len(job.carry), b""
+                    # what the trim has read and not all written may not be what the file holds by now: a line
+                    # that is begun, and those that wait to be written
+                    job.at, job.carry, job.seen = job.at - len(job.carry), b"", 0
                 if owed := self._copy_for(path, len(line) if owed is None else owed):
                     return owed
             self._held.pop(path, None)  # back only once this write is whole
@@ -1903,8 +1907,9 @@ class WorkerRecords:
         """Before `size` bytes are appended to the buffer at `path`: where a trim is copying it, copy as many
         on of what is there, in whole lines that are judged first. One turn copies `_LONGEST_PIECE` bytes at
         most and the rest of a line; how many are left for the next ones, at least one while a line is only
-        begun or not all written. Where that reaches the end of the file, the new file takes its place now:
-        what is left to copy is not moved further on.
+        begun or not all written. What an earlier turn has judged and not all written comes first: it is
+        compared with the buffer (`_compare`). Where that reaches the end of the file, the new file takes its
+        place now: what is left to copy is not moved further on.
 
         This is a step of the trim. A buffer that cannot be read ends the trim and refuses the append; what
         fails on the new file ends the trim alone, and the append copies no further. As nothing is done to the
@@ -2102,18 +2107,40 @@ class WorkerRecords:
         return record
 
     def _copy_piece(self, path: str, held: _Buffer, job: _Trim, most: int, *, appending: bool = False) -> int:
-        """One turn of the copy: write on what is judged, or read and judge the next lines and write them.
-        How many bytes of the buffer were read. While a line is only begun nothing is written, also of the
-        lines before it: it is judged before the new file can fail."""
-        read = 0
+        """One turn of the copy: read and judge the next lines, or go on with those that are judged, and
+        write them. How many bytes of the buffer were read. What a turn writes it has read from the buffer
+        itself: what only an earlier turn has read is compared with the buffer first, as much as one turn may
+        read. While a line is only begun nothing is written, also of the lines before it: it is judged before
+        the new file can fail."""
+        read, limit = 0, _LONGEST_PIECE + _LINE_REST
         if job.carry or not job.out:
+            fresh = not job.carry
             read = self._read_on(path, held, job, most, appending=appending)
-        if job.out and not job.carry:
-            limit = _LONGEST_PIECE + _LINE_REST
-            data, job.out = job.out[:limit], job.out[limit:]
+            job.seen = len(job.out) if fresh and not job.carry else 0
+        if not job.carry and job.seen < len(job.out) and read < limit:
+            read += self._compare(path, held, job, limit - read)
+        if not job.carry and (data := job.out[job.wrote : min(job.seen, job.wrote + limit)]):
             with self._new_file():
                 self.fs.write(job.fd, data)
+            job.wrote += len(data)
+        if job.wrote == len(job.out):
+            job.out, job.seen, job.wrote = b"", 0, 0
         return read
+
+    def _compare(self, path: str, held: _Buffer, job: _Trim, most: int) -> int:
+        """Find the next `most` bytes of `job.out` in the buffer, as they were when they were judged, and
+        the buffer's end where they are its last. How many bytes were read."""
+        wanted = job.out[job.seen : job.seen + most]
+        stop = job.at - len(job.out) + job.seen + len(wanted)
+        beyond = 1 if stop == held.gone + held.size else 0
+        with self._owing(path):
+            with ranges_of(path, self.fs) as read:
+                start = stop - len(wanted) - held.gone
+                data = b"" if read is None else read(start, stop + beyond - held.gone)
+            if data != wanted:
+                raise UnreadableRecord(path, "io_error", "it does not hold what was read of it any more")
+        job.seen += len(wanted)
+        return len(data)
 
     def _read_on(self, path: str, held: _Buffer, job: _Trim, most: int, *, appending: bool) -> int:
         """Read the next lines of what stays of the buffer, `most` bytes and on to the end of the line they
@@ -2232,6 +2259,7 @@ class WorkerRecords:
         """Let go of what `job` has read, and made and not put in place."""
         fd, temp, job.fd, job.temp, job.carry, job.out = job.fd, job.temp, None, "", b"", b""
         job.until, job.judged, job.kept, job.size, job.aim = None, _Front(), _Front(), 0, 0
+        job.seen = job.wrote = 0
         if fd is not None:
             with contextlib.suppress(OSError):
                 self.fs.close(fd)

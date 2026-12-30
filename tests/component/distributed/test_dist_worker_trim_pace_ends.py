@@ -578,7 +578,7 @@ async def test_no_append_goes_through_after_it_read_a_damaged_byte(
 ) -> None:
     """The copy is a number of steps on its way through `LINES`, the line that comes next or the one after it
     is damaged, and all writes on the new file fail but the first `written`. The append meets the first of
-    the two, unless the new file fails before anything is read, on what a step left to be written. The
+    the two, unless the new file fails before that is read, on what a step left to be written. The
     other one refuses it if it read of that. Where the trim takes a step `between` each two turns of the
     append, that may meet it too."""
     for steps in range(4):
@@ -598,7 +598,9 @@ async def test_no_append_goes_through_after_it_read_a_damaged_byte(
                 data[where] = 0xFF
                 stream.path.write_bytes(data)
 
-                reads, writes, new, meets = [], [], job.fd, not ahead and not (job.out and written == 0)
+                reads, writes, new = [], [], job.fd
+                before = -(-(len(job.out) - job.wrote) // TURN)  # the writes that come before it reads on
+                meets = not ahead and (written is None or before <= written)
                 read, write = stream.fs.read_range, stream.fs.write
 
                 def noted(fd, start, stop, read=read, reads=reads):
@@ -632,6 +634,170 @@ async def test_no_append_goes_through_after_it_read_a_damaged_byte(
                 assert refused or not meets, case
                 assert refused or not any(start <= where < stop for start, stop in reads), case
                 assert stream.path.read_bytes() == (data if refused else data + encoded([one])), case
+
+
+PENDING = 1200 * 1024  # a line that is written in some turns after it was judged
+
+
+async def judged_and_waiting(root: Path, last: bool, written: int) -> tuple[Stream, _Trim, int, int]:
+    """A trim held where a line was judged and `written` of its turns are written: where the line starts in the
+    buffer, and how far it is written. `last`: it is the buffer's last one."""
+    stream, job = await copying_long_lines(root, [1000, PENDING, *([] if last else [1000, 5000])])
+    at = len(encoded(stream.all[: BELOW + 1]))
+    stream.step_until(job, at + PENDING, "the line is judged")
+    assert not job.carry and job.at - job.of.gone == len(encoded(stream.all[: BELOW + 2]))
+    turns = passes(PASSES, "so much of the line is written")
+    new = Path(job.temp)
+    before = len(encoded(stream.all[BELOW : BELOW + 1]))
+    while (size := new.stat().st_size - before) < written * TURN:
+        next(turns)
+        assert stream.records._trim_step(str(stream.path), job)
+    assert 0 <= size < PENDING - TURN and job.out and stream.installed is None
+    return stream, job, at, at + size
+
+
+def damaged(stream: Stream, where: int, wanted: bytes) -> bytes:
+    data = bytearray(stream.path.read_bytes())
+    assert data[where : where + len(wanted)] != wanted
+    data[where : where + len(wanted)] = wanted
+    stream.path.write_bytes(data)
+    return bytes(data)
+
+
+WAITS = ["to_write", "amid_the_rest", "end"]
+
+
+@pytest.mark.parametrize("last", [False, True], ids=["amid", "last"])
+@pytest.mark.parametrize("written", [1, 2])
+@pytest.mark.parametrize(
+    ("found_by", "place"),
+    [(one, place) for one in ("short", "long") for place in (*WAITS, "written")] + [("a_step", one) for one in WAITS],
+)
+async def test_a_judged_line_that_waits_to_be_written_is_read_again_before_it_is(
+    tmp_path, place: str, written: int, last: bool, found_by: str
+) -> None:
+    """The line was read whole and judged, a part of it is in the new file and the rest waits. A byte that is
+    damaged by then refuses the next append, whatever its length, also where it is in the part that is written:
+    the append finishes that line. A step of the trim finds it in what it writes. Nothing is put in place."""
+    stream, job, at, done = await judged_and_waiting(tmp_path, last, written)
+    end = at + len(encoded(stream.all[BELOW + 1 : BELOW + 2]))
+    where = {"to_write": done, "amid_the_rest": (done + end) // 2, "end": end - 2, "written": at + 600}[place]
+    left = damaged(stream, where, b"\xff")
+    if found_by == "a_step":
+        with pytest.raises(UnreadableRecord):
+            for _ in passes(PASSES, "a step has met the damage"):
+                stream.records._trim_step(str(stream.path), job)
+    else:
+        one = padded(stream.all[-1]["seq"] + 1, 1 if found_by == "short" else 600 * 1024)
+        with pytest.raises(UnreadableRecord):
+            await stream.records.buffer_event(one)
+    refused_and_untouched(stream, left)
+    stream.resumed()
+    stream.gate.set()
+    await settled(stream.records)
+    refused_and_untouched(stream, left)
+
+
+@pytest.mark.parametrize("how", ["another_record", "cut_short", "made_longer", "read_error"])
+async def test_an_append_does_not_finish_a_line_that_the_buffer_does_not_end_with_any_more(tmp_path, how: str) -> None:
+    """What waits to be written is the end of the buffer, and the file is not what was read of it: it holds a
+    record that can be read but another one, or less, or more, or it cannot be read."""
+    stream, job, at, _ = await judged_and_waiting(tmp_path, True, 1)
+    data = left = stream.path.read_bytes()
+    if how == "another_record":
+        field = data.index(b'"start":', at) + len(b'"start":')
+        left = damaged(stream, field, b"7" if data[field : field + 1] != b"7" else b"8")
+    elif how == "read_error":
+        real = stream.fs.read_range
+
+        def failing(fd, start, stop):
+            if stop > len(data) - 1000:
+                raise OSError(errno.EIO, "unreadable")
+            return real(fd, start, stop)
+
+        stream.fs.read_range = failing
+    else:
+        left = data[:-1] if how == "cut_short" else data + b"{"
+        stream.path.write_bytes(left)
+    with pytest.raises(UnreadableRecord):
+        await stream.records.buffer_event(padded(stream.all[-1]["seq"] + 1, 1))
+    refused_and_untouched(stream, left)
+
+
+@pytest.mark.parametrize("place", ["lines_before", "start", "read_last"])
+async def test_an_append_of_some_turns_writes_nothing_that_was_damaged_between_them(tmp_path, place: str) -> None:
+    """Its first turn reads short lines and begins a long one. Either is damaged before its next turn."""
+    stream, job = await copying_long_lines(tmp_path, [1000, 5000, 5000, PENDING, 1000])
+    at = len(encoded(stream.all[: BELOW + 1]))
+    stream.step_until(job, at - COPIED, "the copy is near the lines")
+    one = padded(stream.all[-1]["seq"] + 1, 600 * 1024)
+    begun = len(encoded(stream.all[: BELOW + 3]))
+    owed, where = stream.records._buffer_event(one), job.at - job.of.gone
+    assert owed and job.carry and job.out and begun < where < begun + PENDING
+    left = damaged(stream, {"lines_before": at + 600, "start": begun + 600, "read_last": where - 1}[place], b"\xff")
+    with pytest.raises(UnreadableRecord):
+        stream.append_the_rest(one, owed)
+    refused_and_untouched(stream, left)
+
+
+@pytest.mark.parametrize("appended", [0, 1, 200 * 1024, 600 * 1024], ids=["alone", "short", "a_turn", "long"])
+async def test_what_a_turn_writes_to_the_new_file_it_has_read_from_the_buffer_itself(tmp_path, appended: int) -> None:
+    """Lines of many lengths, and an append after each step or none: no turn writes a byte on what another one
+    has read, so none that was damaged between two of them."""
+    lengths = [1000, PENDING, 5000, 200 * 1024, 300 * 1024, 1000, TURN - 100, TURN + 6000, 5000]
+    stream, job = await copying_long_lines(tmp_path, lengths)
+    first = len(encoded(stream.all[:BELOW]))
+    base, path, turn, written = job.of.gone, str(stream.path), [], []
+    size = Path(job.temp).stat().st_size  # what is written of the buffer from `first` on
+    read, write = stream.fs.read_range, stream.fs.write
+
+    def reading(fd, start, stop):
+        if os.readlink(f"/proc/self/fd/{fd}") == path:
+            turn.append((start, stop))
+        return read(fd, start, stop)
+
+    def writing(fd, data):
+        nonlocal size
+        if fd == job.fd:
+            at, size = first + size, size + len(data)
+            for start, stop in sorted(turn):
+                if start <= at:
+                    at = max(at, stop)
+            assert at >= first + size, (written, turn)
+            written.append(len(data))
+        write(fd, data)
+
+    stream.fs.read_range, stream.fs.write = reading, writing
+    for _ in passes(PASSES, "the trim is in place"):
+        turn.clear()
+        stream.records._trim_step(path, job)
+        if appended and stream.installed is None:
+            one, owed = padded(stream.all[-1]["seq"] + 1, appended), None
+            for _ in passes(PASSES, "the event is buffered"):
+                turn.clear()
+                if not (owed := stream.records._buffer_event(one, owed)):
+                    break
+            stream.all.append(one)
+        if stream.installed is not None:
+            break
+    assert base == 0 and len(written) > 5 and max(written) <= STEP
+    stream.fs.read_range, stream.fs.write = read, write
+    assert stream.path.read_bytes() == encoded(stream.all[BELOW:])
+
+
+@pytest.mark.parametrize("last", [False, True], ids=["amid", "last"])
+@pytest.mark.parametrize("appended", [1, 600 * 1024], ids=["short", "long"])
+async def test_an_append_finishes_a_line_that_waits_to_be_written(tmp_path, appended: int, last: bool) -> None:
+    """What waits is as it was judged: the append goes through, and the trim ends with each event once."""
+    stream, _, _, _ = await judged_and_waiting(tmp_path, last, 2)
+    one = padded(stream.all[-1]["seq"] + 1, appended)
+    await stream.records.buffer_event(one)
+    stream.all.append(one)
+    stream.resumed()
+    stream.gate.set()
+    await settled(stream.records)
+    stream.check()
+    assert stream.path.read_bytes() == encoded(stream.all[BELOW:])
 
 
 @pytest.mark.parametrize("place", ["start", "read_last"])

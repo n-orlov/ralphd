@@ -1510,9 +1510,12 @@ included, stops the trim, which changes nothing, and the buffer is found unreada
 file is not as long as what was appended to it: so the last event that can be read is never trimmed away.
 Where an append meets such a line, or fails to read the buffer, on the way, it is refused and writes
 nothing. It judges each line as the file holds it by then: one that the trim had only begun to read it reads
-again from its start. And it writes nothing to the new file while it has only begun a line, so a failure
-there does not let it pass over what it has read. The new file is synced piece by piece and put in the buffer's place with one rename and a sync
-of the directory, so a reader sees the old file or the new one.
+again from its start, and one that was judged but is not all in the new file, as a line that takes several
+turns, it compares whole with the file. No turn, of an append or of the trim, writes to the new file what
+only an earlier turn has read: it reads that again and compares, so a damage since then stops the trim. And
+an append writes nothing to the new file while it has only begun a line, so a failure there does not let it
+pass over what it has read. The new file is synced piece by piece and put in the buffer's place with one
+rename and a sync of the directory, so a reader sees the old file or the new one.
 
 Once that is done it looks at the watermark again and goes on where another trim is due: by the same rule,
 or where what is left is at most 64 KiB. A trim that stopped short of the watermark is besides followed by
