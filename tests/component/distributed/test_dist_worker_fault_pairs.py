@@ -137,7 +137,9 @@ def link_of(world: World, window: int) -> Link:
 
 
 # what a session was given, which no attempt changes, and its timer and lock, which none waits for
-GIVEN = ("store", "launches", "send", "clock", "read_event", "read_launcher", "handled", "_publishing", "_timer")
+GIVEN = (
+    "store", "launches", "send", "clock", "read_event", "read_launcher", "handled", "over", "_publishing", "_timer",
+)
 
 
 def shown(link: Link) -> list:
