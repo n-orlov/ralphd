@@ -175,18 +175,30 @@ def _string_constants(node: ast.AST) -> set[str]:
     }
 
 
-def _schema_validator_shaped_functions(tree: ast.AST) -> list[ast.FunctionDef]:
-    hits = []
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            if _SCHEMA_SHAPE_MARKERS.issubset(_string_constants(node)):
-                hits.append(node)
-    return hits
-
-
-def _named_validate_payload(tree: ast.AST) -> list[ast.FunctionDef]:
+def _schema_validator_shaped_functions(
+        tree: ast.AST, nodes: list[ast.AST] | None = None
+) -> list[ast.FunctionDef]:
+    nodes = list(ast.walk(tree)) if nodes is None else nodes
+    # A function holds no string its module lacks, so most modules need no
+    # second walk of their functions. That keeps the scan of the whole tree
+    # well inside the per-test limit on a slow, traced agent.
+    if not _SCHEMA_SHAPE_MARKERS.issubset(
+            n.value for n in nodes
+            if isinstance(n, ast.Constant) and isinstance(n.value, str)):
+        return []
     return [
-        n for n in ast.walk(tree)
+        n for n in nodes
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and _SCHEMA_SHAPE_MARKERS.issubset(_string_constants(n))
+    ]
+
+
+def _named_validate_payload(
+        tree: ast.AST, nodes: list[ast.AST] | None = None
+) -> list[ast.FunctionDef]:
+    nodes = list(ast.walk(tree)) if nodes is None else nodes
+    return [
+        n for n in nodes
         if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
         and n.name == "validate_payload"
     ]
@@ -201,14 +213,15 @@ def _display_path(path: Path) -> str:
 
 def _offences(path: Path) -> list[str]:
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    nodes = list(ast.walk(tree))
     offences = []
-    for fn in _schema_validator_shaped_functions(tree):
+    for fn in _schema_validator_shaped_functions(tree, nodes):
         offences.append(
             f"{_display_path(path)}:{fn.lineno}: {fn.name}() looks "
             "like a second schema validator (references required/"
             "properties/type together) -- use "
             "ralphd.engine.contracts.validate_payload instead")
-    for fn in _named_validate_payload(tree):
+    for fn in _named_validate_payload(tree, nodes):
         offences.append(
             f"{_display_path(path)}:{fn.lineno}: a second "
             "validate_payload() -- only engine/contracts.py may define one")
