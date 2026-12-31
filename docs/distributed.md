@@ -901,6 +901,76 @@ position however many rows arrive later, across a controller restart too. A toke
 that was made for another listing, filter or order, is refused `bad_cursor`. The last page carries no
 cursor. A page is one read snapshot, and listing never writes.
 
+## The journal and the mark
+
+`ralphd.dist.store.journal` and `ralphd.dist.store.mark` hold the two stores that record what the
+controller has decided, beside the catalogue: the journal, an append-only file of every catalogue change,
+and the mark, which says how much of it counts. The controller writes neither yet. All their file work goes
+through the seam of [durable writes](#durable-writes).
+
+### The journal's entry
+
+The journal is one file, `journal.jsonl`, of JSON lines that can be read without this program. A line is
+one entry, which is all or nothing: a canonical JSON object, ended by a newline, with these members.
+
+| Member | Value |
+|---|---|
+| `position` | 1, 2, 3 …: the journal's only counter, which never restarts |
+| `previous` | the digest of the line before, `null` in the first |
+| `digest` | the SHA-256 (hex) of the canonical JSON of the object without `digest` |
+| `format` | the journal's format, 1 |
+| `clock` | the clock reading, in whole microseconds |
+| `statements` | the statements of one catalogue change, each `{"sql", "params", "counted"}`; `counted` is `false` for one that writes what is not a counted change. A parameter of bytes is `{"bytes": <base64>}` |
+| `facts` | what the change means, each an object with its name in `fact` |
+
+The first entry holds the one fact `init`, with the journal id (`journal`), the catalogue id (`catalogue`)
+and the format version (`version`), and no other entry holds it. A position is a positive integer. So is an
+epoch: a fact names it in its member `epoch` (`null` where what it speaks of has no epoch) or lists several
+in `epochs`. A boolean or a string is neither. A change that no fact describes has statements and no fact.
+
+### The facts
+
+The facts say in words what the statements do, so that a later version can read old entries without
+knowing the old tables. The list is closed (`journal.FACTS`): `init`, `schema`, `node`, `reserve`,
+`accept`, `verdict`, `outage`, `outage_end`, `command`, `command_answer`, `abort_intent`,
+`abort_disposition`, `hold`, `hold_end`, `hold_resolved`, `restriction`, `restriction_cleared`,
+`gone_confirmed`, `gone_refuted`, `remove_node`, `orphan`, `orphan_stop`, `orphan_gone`.
+
+### Reading the journal
+
+`journal.scan` takes the lines in order. An entry is a line that is canonical, carries its own digest,
+stands at the next position, chains to the digest before it and holds only what is described above. The
+first line that is none ends the reading and is reported with the entry it stands at. A whole line with an
+unknown fact or a greater format or version is one of a newer version of the journal; every format keeps a
+line a canonical object with `format` and `digest`, so that an older version can tell it from damage.
+
+What follows the last entry is a **torn tail**, which counts as never written, only if the mark does not
+count it and no whole line (canonical, with its own digest) is in it: a piece of a line, a line without its
+newline, a line of rubbish. A whole line is never part of a torn tail, whatever else is wrong with it.
+
+A writer appends one line and fsyncs it. When the write or the fsync fails, that writer takes no further
+entry: what reached the file is for the next reading to judge. An entry that no reading would take is
+refused before anything is written.
+
+### The mark and its three states
+
+The mark is one file, `mark.json`, replaced whole by a [durable write](#durable-writes): that replacement
+is what commits an entry. It holds `format` (1), `state`, the journal id (`journal`), the number of
+committed entries (`entries`) and the digest at that number (`digest`).
+
+| `state` | `entries`, `digest` | `catalogue` |
+|---|---|---|
+| `ready` | at least 1, and that entry's digest | absent |
+| `initialising` | 0, `null` | the catalogue id, so that every retry of an initialisation uses the same two ids |
+| `upgrading` | 0, `null` | absent |
+
+A temporary file of a replacement is never read as the mark. A replacement that fails before the rename
+leaves the old mark. One whose directory sync fails after the rename has failed too, and nothing rests on
+it: a power loss may leave the old mark or the new one, each of them whole. "No mark" means that nothing is
+at the path. A mark that may be there and cannot be looked at, opened, read or closed, or whose content is
+not one of the three forms, is refused `mark_unreadable`, naming the file; a greater `format` is refused
+`mark_newer_schema`.
+
 ## The protocol P
 
 The sections of the protocol: records and fields, durable writes, the ledger and the codec,
