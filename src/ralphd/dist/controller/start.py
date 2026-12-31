@@ -22,10 +22,14 @@ With ``auth: token`` an ordinary start also mints the first admin's token once
 (``ralphd.dist.controller.first_admin``).
 
 Every form first takes the controller lock, a ``flock`` on ``<catalogue>.lock`` that the process keeps
-for its life. ``--init`` then creates the catalogue, and is the only path that ever does. An ordinary
-start classifies a private copy of the catalogue and only then, having passed every row, opens it,
-runs the migrations, whose result passes the consistency check before it commits, gives that
-connection to the ledger and opens its listener and admin socket.
+for its life. Where it is given the directories of the journal and of the mark (`Stores`), both are held
+to the same rule as the catalogue's, ``--init`` makes a missing one closed, and every form takes a lock
+in the journal's directory before the catalogue's [``journal_lock``].
+
+``--init`` then creates the catalogue, and is the only path that ever does. An ordinary start classifies
+a private copy of the catalogue and only then, having passed every row, opens it, runs the migrations,
+whose result passes the consistency check before it commits, gives that connection to the ledger and
+opens its listener and admin socket.
 
 A verb, command kind or API route that names no action of the policy stops an ordinary start before
 anything else [``unlisted_route_refused``].
@@ -37,6 +41,7 @@ It opens only a catalogue of this build's schema version, and migrates, serves a
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import logging
 import os
@@ -44,6 +49,7 @@ import sqlite3
 import sys
 import uuid
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import Any
 
 from ralphd.dist.controller import (
@@ -69,13 +75,13 @@ from ralphd.dist.controller.config import (
 )
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Decision, Ledger, View
-from ralphd.dist.lock import RunLock, try_lock_file
+from ralphd.dist.lock import RunLock, lock_path, try_lock_file
 from ralphd.dist.protocol import private, seam, transport
 from ralphd.dist.protocol.clock import SystemClock
-from ralphd.dist.protocol.durable import REAL
+from ralphd.dist.protocol.durable import REAL, Filesystem
 from ralphd.dist.store import catalogue as store
 from ralphd.dist.store import classify as cls
-from ralphd.dist.store import consistency, upgrading
+from ralphd.dist.store import consistency, initialise, upgrading
 from ralphd.dist.store.consistency import INCONSISTENT
 
 EXIT_REFUSED = 1
@@ -102,6 +108,16 @@ Serve = Callable[[Controller, dict[str, Any], Ledger], Awaitable[None]]
 
 # the ledger's lock, not the thread that opened the connection, is what serializes its use
 _connect = functools.partial(sqlite3.connect, check_same_thread=False)
+
+
+@dataclass(frozen=True)
+class Stores:
+    """The directories of the journal and of the mark, which no configuration names yet; `fs` is a
+    test's."""
+
+    journal_dir: str
+    marks_dir: str
+    fs: Filesystem = REAL
 
 
 class StartRefused(Exception):
@@ -131,10 +147,14 @@ def check_worker_listener(config: dict[str, Any]) -> None:
             raise StartRefused(WORKER_LISTENER_NEEDS_KEYS, str(exc)) from None
 
 
-def check_directories(config: dict[str, Any]) -> None:
-    """Refuse a directory of the catalogue or of the admin socket that is not this user's alone."""
+def check_directories(config: dict[str, Any], stores: Stores | None = None) -> None:
+    """Refuse a directory of the catalogue, of the admin socket, of the journal or of the mark that is
+    not this user's alone."""
     catalogue = config["catalogue"].rstrip(os.sep) or config["catalogue"]
-    why = private.problem((os.path.dirname(catalogue), os.path.dirname(config["admin_socket"])))
+    directories = [os.path.dirname(catalogue), os.path.dirname(config["admin_socket"])]
+    if stores is not None:
+        directories += [stores.journal_dir, stores.marks_dir]
+    why = private.problem(directories)
     if why is not None:
         raise StartRefused(private.NOT_PRIVATE, why)
 
@@ -150,6 +170,36 @@ def take_lock(catalogue: str) -> RunLock:
     if lock is None:
         raise StartRefused(CONTROLLER_LOCKED, f"another process holds {lock_file(catalogue)}")
     return lock
+
+
+def journal_lock(stores: Stores | None) -> contextlib.AbstractContextManager[object]:
+    """The lock in the journal's directory, held for the block, or ``controller_locked``. It is taken
+    before any store is read and before the catalogue's lock, so a second controller on the journal
+    writes nothing, whatever catalogue it names. `OSError` when the lock file cannot be opened."""
+    if stores is None:
+        return contextlib.nullcontext()
+    path = lock_path(stores.journal_dir)
+    lock = try_lock_file(path)
+    if lock is None and seam.enabled("journal_lock"):
+        raise StartRefused(CONTROLLER_LOCKED, f"another process holds {path}")
+    return lock or contextlib.nullcontext()
+
+
+def _lock_to_start(catalogue: str) -> RunLock:
+    try:
+        return take_lock(catalogue)
+    except OSError as exc:
+        # no lock, so no start either way: say what is wrong with the catalogue when it has a reason
+        reason = cls.classify(catalogue).reason or cls.UNREADABLE
+        raise StartRefused(reason, f"cannot take the controller lock: {exc}") from None
+
+
+def _lock_to_write(catalogue: str) -> RunLock:
+    """The controller lock for ``--init`` and the recovery."""
+    try:
+        return take_lock(catalogue)
+    except OSError as exc:
+        raise StartRefused(cls.UNREADABLE, f"cannot take the controller lock: {exc}") from None
 
 
 def _exists(path: str) -> bool:
@@ -312,7 +362,9 @@ def recover_backups(controller: Controller, ledger: Ledger) -> None:
     ledger.transition(record)
 
 
-def _start(catalogue: str, config: dict[str, Any], serve: Serve, seams: dict[str, Any]) -> None:
+def _start(
+    catalogue: str, config: dict[str, Any], serve: Serve, seams: dict[str, Any], stores: Stores | None = None
+) -> None:
     check_actions()
     check_worker_listener(config)  # before the lock file, the catalogue, a listener or a socket
     check_api_combinations(config)
@@ -320,14 +372,8 @@ def _start(catalogue: str, config: dict[str, Any], serve: Serve, seams: dict[str
     tls.server_context(config, *WORKER_TLS)
     if config["api_host"] is not None:
         tls.server_context(config, *API_TLS)
-    check_directories(config)
-    try:
-        lock = take_lock(catalogue)
-    except OSError as exc:
-        # no lock, so no start either way: say what is wrong with the catalogue when it has a reason
-        reason = cls.classify(catalogue).reason or cls.UNREADABLE
-        raise StartRefused(reason, f"cannot take the controller lock: {exc}") from None
-    with lock:
+    check_directories(config, stores)
+    with journal_lock(stores), _lock_to_start(catalogue):
         tokens_on = config["auth"] == "token"
 
         def first_admin_file(copy: sqlite3.Connection, found: cls.Classification) -> None:
@@ -370,23 +416,27 @@ def _start(catalogue: str, config: dict[str, Any], serve: Serve, seams: dict[str
             conn.close()
 
 
-def _init(catalogue: str, seams: dict[str, Any]) -> None:
-    try:
-        lock = take_lock(catalogue)
-    except OSError as exc:
-        raise StartRefused(cls.UNREADABLE, f"cannot take the controller lock: {exc}") from None
-    with lock:
+def _init(catalogue: str, seams: dict[str, Any], stores: Stores | None = None) -> None:
+    if stores is not None:
+        initialise.make_directories(stores.journal_dir, fs=stores.fs)  # the journal's lock is a file in it
+    with journal_lock(stores):
+        # the mark's only now: an `--init` beside a running controller makes nothing
+        if stores is not None:
+            initialise.make_directories(stores.marks_dir, fs=stores.fs)
+        _create(catalogue, seams)
+
+
+def _create(catalogue: str, seams: dict[str, Any]) -> None:
+    with _lock_to_write(catalogue):
         new_id = init_catalogue(catalogue, connect=seams.get("connect", sqlite3.connect))
     print(new_id, flush=True)
 
 
-def _recover(catalogue: str, config: dict[str, Any], token_file: str, seams: dict[str, Any]) -> None:
-    check_directories(config)
-    try:
-        lock = take_lock(catalogue)
-    except OSError as exc:
-        raise StartRefused(cls.UNREADABLE, f"cannot take the controller lock: {exc}") from None
-    with lock:
+def _recover(
+    catalogue: str, config: dict[str, Any], token_file: str, seams: dict[str, Any], stores: Stores | None = None
+) -> None:
+    check_directories(config, stores)
+    with journal_lock(stores), _lock_to_write(catalogue):
         try:
             conn = open_for_recovery(catalogue, token_file, **seams)
             try:
@@ -412,8 +462,11 @@ def _arguments(argv: list[str]) -> tuple[str, str, str | None] | None:
     return None
 
 
-def main(argv: list[str], *, serve: Serve = serve_forever, **seams: Any) -> int:
-    """Run one form of the command; `serve` and the classifier's `seams` are a test's to replace."""
+def main(
+    argv: list[str], *, serve: Serve = serve_forever, stores: Stores | None = None, **seams: Any
+) -> int:
+    """Run one form of the command; `serve`, `stores` and the classifier's `seams` are a test's to
+    give."""
     arguments = _arguments(argv)
     if arguments is None:
         print(
@@ -427,13 +480,13 @@ def main(argv: list[str], *, serve: Serve = serve_forever, **seams: Any) -> int:
         config = load_config(path)
         if form == "init":
             check_combinations(config)
-            check_directories(config)
-            _init(config["catalogue"], seams)
+            check_directories(config, stores)
+            _init(config["catalogue"], seams, stores)
         elif token_file is not None:
             check_combinations(config)
-            _recover(config["catalogue"], config, token_file, seams)
+            _recover(config["catalogue"], config, token_file, seams, stores)
         else:
-            _start(config["catalogue"], config, serve, seams)
+            _start(config["catalogue"], config, serve, seams, stores)
     except BadConfig as exc:
         print(f"controller: bad config: {exc}", file=sys.stderr)
         return EXIT_BAD_CONFIG

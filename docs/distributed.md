@@ -648,14 +648,18 @@ others [`private_directories`]:
 
 | Process | Directories |
 |---|---|
-| controller | the one of `catalogue`, the one of `admin_socket` |
+| controller | the one of `catalogue`, the one of `admin_socket`, the journal's (`journal_dir`), the mark's (`marks_dir`) |
 | worker | `state_dir` itself, `run_root` itself, the one of `launcher_socket` |
 | launcher | the one of `socket`, `run_root` itself |
 
 A start that finds one of them open to group or others (any of the mode bits `077`), or owned by another
 user, is refused `directory_not_private`, naming it, before it opens anything: no lock file, catalogue,
-listener or socket. `--init` of the controller and of the worker checks the same directories first. A
-directory that is not there is left to whatever needs it, which refuses or creates it: the worker's
+listener or socket. `--init` of the controller and of the worker checks the same directories first, and
+so does [the offline recovery](#recovering-an-admin-token). A
+directory that is not there is left to whatever needs it, which refuses or creates it: the controller's
+`--init` creates a missing journal's or mark's directory mode `0700` whatever the umask, every missing
+level of it, each durable in its parent before a file in it is used, and no other form creates one. The
+worker's
 `--init` creates the state directory, the run root and every missing parent of either mode `0700`
 whatever the umask, and so does a launcher that has to make its run root. The files the controller's
 `--init` creates, and the admin and launcher sockets, are mode `0600`. To close a directory:
@@ -680,10 +684,12 @@ error and exits 1.
 
 Every form of the command, [the offline recovery](#recovering-an-admin-token) included, first takes the
 controller lock, a `flock` on `<catalogue>.lock` that the process holds for its life; the kernel drops it
-when the process dies. A second controller, and an `--init` or a recovery beside a running one,
-is refused `controller_locked` before it looks at the catalogue. The lock file is the one thing a refused
-command leaves behind. When it cannot be opened at all (no such directory), nothing starts and nothing is
-created: an ordinary start gives the file's own reason from the classification below, `--init` and a
+when the process dies. Before that one, every form takes a `flock` on `.lock` in the journal's directory
+[`journal_lock`] and holds it as long. A second controller, and an `--init` or a recovery beside a running
+one, is refused `controller_locked` before it looks at the catalogue, also where it names another
+catalogue beside the same journal, and then it writes nothing. A lock file is the one thing a refused
+command leaves behind. When a lock file cannot be opened at all (no such directory), nothing starts and no
+file is created; where it is the catalogue's, an ordinary start gives the file's own reason from the classification below, `--init` and a
 recovery `catalogue_unreadable`.
 
 `--init` is the only path that creates a catalogue. It refuses a path that is not the one allowed form
@@ -3248,6 +3254,7 @@ The guards of the journal and of the fencing of launches are a third inventory:
 | Category of the kill | Guards of the journal and of fencing |
 |---|---|
 | the drain contract | [`controller_time`] |
+| refusal: `controller_locked` | [`journal_lock`] |
 
 A guard whose kill is none of those has a category named for what breaks:
 

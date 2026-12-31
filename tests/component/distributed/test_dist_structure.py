@@ -543,10 +543,12 @@ def package_sources() -> dict[str, str]:
 # table itself, `_name[1]` the second column of one whose values are tuples
 CALLS: dict[str, str] = {
     # -- the controller: a worker's connection, its hello --
-    "controller.start.main": "&serve_forever _start _recover controller.config.load_config",
-    "controller.start._start": "check_actions check_worker_listener check_directories open_catalogue .serve"
+    "controller.start.main": "&serve_forever _start _recover _init controller.config.load_config",
+    "controller.start._start": "check_actions check_worker_listener check_directories journal_lock open_catalogue .serve"
     " controller.first_admin.start_step controller.refusals.Refusals.write_counts",
-    "controller.start._recover": "check_directories open_for_recovery controller.first_admin.recover",
+    "controller.start._recover": "check_directories journal_lock open_for_recovery controller.first_admin.recover",
+    "controller.start._init": "journal_lock",
+    "controller.start.journal_lock": "!journal_lock",
     "controller.first_admin.start_step": "_commit !no_token_per_restart",
     "controller.first_admin.recover": "_commit",
     "controller.first_admin._commit": "&_commit.record controller.ledger.Ledger.transition",
@@ -1111,7 +1113,7 @@ ENTRIES: dict[str, str] = {
         "entry_agrees_with_launcher epoch_check every_entry_cause failed_scan_counts_attempt final_not_below_buffered "
         "first_binding_needs_empty_manifest first_tuple_final frame_agrees_with_launcher header_before_withdrawal "
         "held_evidence_still_judged hold_admission holds_never_lift id_bound_once impostor_refused "
-        "judged_in_one_step key_current_at_admission ledger_atomic "
+        "journal_lock judged_in_one_step key_current_at_admission ledger_atomic "
         "link_order live_vs_completion_pending live_vs_never_started lock_read_by_holder manifest_digest_check "
         "manifest_self_consistent missing_check_own_only missing_record_after_tuple missing_record_holds "
         "no_token_per_restart node_names_are_bounded nothing_above_final observation_beside_any_record offloopback_needs_node_key "
@@ -1394,7 +1396,7 @@ ALONE: dict[str, str] = {
     "store.catalogue.migrate": "create_catalogue controller.start.open_catalogue",
     "store.catalogue.open_connection": "create_catalogue controller.start.open_catalogue"
     " controller.start.open_for_recovery store.backup.backup store.reading._fits",
-    "controller.start.init_catalogue": "_init",
+    "controller.start.init_catalogue": "_create",
     "controller.start.open_catalogue": "_start",
     "store.startup.apply_entry": "apply_last_entry store.reading._fits",  # the latter on a private copy
     "store.startup.set_position": "apply_entry store.initialise._make_catalogue store.reading._made",

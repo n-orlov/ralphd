@@ -245,6 +245,7 @@ no_token_per_restart mint writes a_restart_after_the_mark
 # the guards of the journal and of fencing, in OUTSIDE's columns
 FENCING = """
 controller_time drain time a_wall_clock_set_back
+journal_lock controller_locked closed a_second_controller_on_the_journal
 """
 
 

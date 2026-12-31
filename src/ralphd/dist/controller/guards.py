@@ -424,6 +424,11 @@ WAVE_GUARDS: dict[str, tuple[Witness, ...]] = {
 
 FENCING_GUARDS: dict[str, tuple[Witness, ...]] = {
     "controller_time": (_row("time", "controller_time", "a_wall_clock_set_back", DRAIN),),
+    "journal_lock": (
+        _row("closed", "journal_lock", "a_second_controller_on_the_journal", REFUSAL)._replace(
+            codes=("controller_locked",)
+        ),
+    ),
 }
 
 GUARDS: dict[str, tuple[Witness, ...]] = {**P_GUARDS, **WAVE_GUARDS, **FENCING_GUARDS}

@@ -9,7 +9,9 @@ The mark that says ``initialising`` stays until both stores are there, and every
 ids. A retry first makes durable what it found, and, only after the start table has accepted both stores
 as this initialisation's, removes them and makes them anew.
 
-The caller holds the controller's locks, and the directories of the three files are there.
+The journal's and the mark's directories are made first, where they are missing, by `make_directories`:
+closed, and durable in their parents. The caller does that before it takes the controller's locks, one
+of which is a file in the journal's directory, and holds the locks for `init`.
 """
 
 from __future__ import annotations
@@ -18,11 +20,13 @@ import errno
 import functools
 import os
 import sqlite3
+import stat
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import NoReturn
 
+from ralphd.dist.protocol import private
 from ralphd.dist.protocol.durable import REAL, Filesystem, is_absent, is_temporary
 from ralphd.dist.store import catalogue as store
 from ralphd.dist.store import journal as journal_mod
@@ -38,6 +42,43 @@ class _Making:
     now: Callable[[], int]
     fs: Filesystem
     connect: store.Connect
+
+
+def make_directories(*directories: str, fs: Filesystem = REAL) -> None:
+    """Make each of `directories` that is missing closed to group and others (mode 0700), every new
+    level of it, and each level durable in its parent before the next is made.
+
+    A level that was there may be one that an earlier try made and did not sync: the parent of each that
+    this user could have made (its own, closed, in a directory it may write) is synced again. An
+    `OSError` leaves what was made, and the next call finishes it.
+    """
+    for directory in directories:
+        level = directory.rstrip(os.sep) or os.sep
+        missing = []
+        while is_absent(level, fs):
+            missing.append(level)
+            level = os.path.dirname(level)
+        with private.creating_closed():
+            for new in reversed(missing):
+                fs.make_dir(new)
+                fs.fsync_dir(os.path.dirname(new))
+        while _may_have_been_made(level, fs):
+            parent = os.path.dirname(level)
+            try:
+                fs.fsync_dir(parent)
+            except PermissionError:
+                if os.access(parent, os.W_OK):
+                    raise
+                break  # this user made no entry there
+            level = parent
+
+
+def _may_have_been_made(path: str, fs: Filesystem) -> bool:
+    """Whether what is at `path` could be a directory that `make_directories` made."""
+    if path == os.path.dirname(path):
+        return False
+    found = fs.lstat(path)
+    return stat.S_ISDIR(found.st_mode) and found.st_uid == os.geteuid() and not found.st_mode & 0o077
 
 
 def init(

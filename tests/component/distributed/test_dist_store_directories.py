@@ -1,0 +1,292 @@
+"""The directories of the journal and of the mark (A.3, P.1.5): `--init` makes a missing one closed and
+durable, an open one is refused, and a second controller on the journal directory writes nothing.
+
+The two directories are given to the controller's `main`, as no configuration names them yet.
+"""
+
+from __future__ import annotations
+
+import errno
+import os
+import stat
+from pathlib import Path
+
+import pytest
+
+from ralphd.testing.distfake import needs
+
+needs.require_websockets()
+
+from ralphd.dist.controller import start
+from ralphd.dist.lock import lock_path
+from ralphd.dist.protocol import codec
+from ralphd.dist.protocol.durable import REAL, Filesystem
+from ralphd.dist.store import initialise, journal, mark, startup
+from ralphd.testing.distfake.crashes import LOST, CrashFilesystem, Killed, Point
+from tests.component.distributed.test_dist_init import MIGRATIONS
+
+pytestmark = pytest.mark.component
+
+STORES = ("journal", "marks")
+
+
+class Site:
+    """A controller's directories under `root`. Those of the journal and of the mark are under `disk`,
+    which can lose power; the catalogue's and the admin socket's are beside it."""
+
+    def __init__(self, root: Path, journal: str = "journal", marks: str = "marks", fs: Filesystem | None = None):
+        self.root = root.resolve()
+        self.disk = self.root / "disk"
+        for directory in ("data", "admin", "disk"):
+            (self.root / directory).mkdir(mode=0o700, exist_ok=True)
+        # open, so that the syncs of what may have been made go no higher than this directory
+        self.root.chmod(0o755)
+        self.fs = fs if fs is not None else CrashFilesystem(self.disk)
+        self.directories = {"journal": self.disk / journal, "marks": self.disk / marks}
+        self.served = 0
+
+    @property
+    def stores(self) -> start.Stores:
+        return start.Stores(*(str(self.directories[name]) for name in STORES), fs=self.fs)
+
+    def levels(self) -> list[Path]:
+        """Every directory below `disk` on the way to the two, the shallowest first."""
+        found = {
+            path for one in self.directories.values() for path in (one, *one.parents) if self.disk in path.parents
+        }
+        return sorted(found, key=lambda path: len(path.parts))
+
+    def modes(self) -> list[int | None]:
+        return [stat.S_IMODE(path.stat().st_mode) if path.is_dir() else None for path in self.levels()]
+
+    async def _serve(self, controller, config, ledger) -> None:
+        self.served += 1
+
+    def run(self, form: str, catalogue: str = "catalogue.db", serve=None) -> int:
+        """`form` of the controller's command: ``start``, ``init`` or ``recover``."""
+        config = {
+            "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": str(self.root / "data" / catalogue),
+            "admin_socket": str(self.root / "admin" / "s"), "heartbeat_interval": 5, "heartbeat_deadline": 15,
+            "auth": "none", "node_auth": "none",
+        }
+        path = self.root / "controller.json"
+        path.write_bytes(codec.canonical_dumps(config))
+        argv = {
+            "start": [str(path)],
+            "init": ["--init", str(path)],
+            "recover": ["--new-admin-token", str(path), "--token-file", str(self.root / "admin-token")],
+        }[form]
+        return start.main(argv, serve=serve or self._serve, stores=self.stores)
+
+    def tree(self) -> dict[str, tuple[int, bytes | None]]:
+        return {
+            str(path.relative_to(self.root)): (path.lstat().st_mode, path.read_bytes() if path.is_file() else None)
+            for path in self.root.rglob("*")
+            if path.name != "controller.json"
+        }
+
+    def forget_locks(self) -> None:
+        """Remove the lock files, so that a command that makes one shows."""
+        for path in self.root.rglob("*.lock"):
+            path.unlink()
+
+
+@pytest.fixture
+def open_umask():
+    """A creation that names no mode is open to group and others."""
+    previous = os.umask(0)
+    yield
+    os.umask(previous)
+
+
+# --- a missing directory is made closed, and durable --------------------------------------------------
+
+
+@pytest.mark.parametrize("nested", ["", "new/deeper/"], ids=["one-level", "three-levels"])
+@pytest.mark.parametrize("which", STORES)
+def test_init_makes_a_missing_directory_closed_and_durable_before_it_uses_it(
+    tmp_path, monkeypatch, open_umask, which, nested
+):
+    site = Site(tmp_path, **{which: f"{nested}{which}"})
+    synced_at_the_lock: list[set[str]] = []
+    real = start.try_lock_file
+
+    def locking(path: str):
+        if path == lock_path(site.directories["journal"]):
+            synced_at_the_lock.append({op.path for op in site.fs.ops if op.op == "fsync_dir"})
+        return real(path)
+
+    monkeypatch.setattr(start, "try_lock_file", locking)
+
+    assert site.run("init") == 0
+
+    assert site.modes() == [0o700] * len(site.levels())
+    # the journal's levels were durable in their parents before the lock, a file in the last, was taken
+    journal_dir = site.directories["journal"]
+    parents = {str(path.parent) for path in (journal_dir, *journal_dir.parents) if site.disk in path.parents}
+    assert [parents - synced for synced in synced_at_the_lock] == [set()]
+    site.fs.power_loss(LOST)
+    assert site.modes() == [0o700] * len(site.levels())
+
+
+@pytest.mark.parametrize("which", STORES)
+def test_the_stores_made_in_new_directories_outlive_a_power_loss(tmp_path, open_umask, which):
+    site = Site(tmp_path, **{which: f"new/deeper/{which}"})
+    directories = site.stores.journal_dir, site.stores.marks_dir
+    paths = startup.Paths(
+        mark.path_in(site.stores.marks_dir), journal.path_in(site.stores.journal_dir),
+        str(site.root / "data" / "new.db"),
+    )
+
+    initialise.make_directories(*directories, fs=site.fs)
+    initialise.init(paths, migrations=MIGRATIONS, now=lambda: 7, fs=site.fs)
+    site.fs.power_loss(LOST)
+
+    assert site.modes() == [0o700] * len(site.levels())
+    assert mark.read(paths.mark).state == mark.READY
+    assert len(journal.read(paths.journal).entries) == 1
+
+
+# each level of three below `disk` on each side, killed after it is made and before its parent is synced
+INTERRUPTIONS = [
+    Point(f"{step}-{name}", step, name, before=step == "fsync_dir")
+    for name in ("j1", "j2", "journal", "m1", "m2", "marks")
+    for step in ("make_dir", "fsync_dir")
+]
+
+
+@pytest.mark.parametrize("point", INTERRUPTIONS, ids=lambda point: point.name)
+def test_an_init_after_a_kill_syncs_what_the_killed_one_made(tmp_path, point):
+    site = Site(tmp_path, journal="j1/j2/journal", marks="m1/m2/marks")
+    site.fs.arm(point)
+    with pytest.raises(Killed):
+        site.run("init")
+    site.fs.restart()
+
+    assert site.run("init") == 0, "the retry failed"
+
+    site.fs.power_loss(LOST)
+    assert site.modes() == [0o700] * 6
+
+
+class Failing(CrashFilesystem):
+    """One operation on one path fails for as long as `broken` names it."""
+
+    broken: tuple[str, str] | None = None
+
+    def _at(self, step: str, path: str, before: bool) -> None:
+        if before and self.broken == (step, path):
+            raise OSError(errno.EIO, f"no {step}", path)
+        super()._at(step, path, before)
+
+
+@pytest.mark.parametrize("step", ["lstat", "make_dir", "fsync_dir"])
+@pytest.mark.parametrize("which", STORES)
+def test_a_step_of_the_making_that_fails_leaves_nothing_relied_on(tmp_path, capsys, which, step):
+    site = Site(tmp_path, **{which: f"new/{which}"})
+    site.fs = Failing(site.disk)
+    directory = site.directories[which]
+    # the parent of the deepest level is what is synced for it
+    site.fs.broken = (step, str(directory.parent if step == "fsync_dir" else directory))
+
+    for _ in range(2):  # also while it still fails, when the level may be there already
+        assert site.run("init") == start.EXIT_REFUSED
+        assert f"no {step}" in capsys.readouterr().err
+        assert not (site.root / "data" / "catalogue.db").exists()
+        assert not Path(lock_path(directory)).exists()
+
+    site.fs.broken = None
+    assert site.run("init") == 0
+    site.fs.power_loss(LOST)
+    assert site.modes() == [0o700] * len(site.levels())
+
+
+@pytest.mark.parametrize("writable", [False, True])
+def test_a_parent_that_cannot_be_read_fails_the_making_only_if_an_entry_could_be_made_there(
+    tmp_path, monkeypatch, writable
+):
+    directory = tmp_path / "journal"
+    directory.mkdir(mode=0o700)
+
+    class Unreadable(Filesystem):
+        def fsync_dir(self, path: str) -> None:
+            if path == str(tmp_path):
+                raise PermissionError(errno.EACCES, "not to be read", path)
+            REAL.fsync_dir(path)
+
+    monkeypatch.setattr(os, "access", lambda path, mode: writable)
+
+    if writable:
+        with pytest.raises(PermissionError):
+            initialise.make_directories(str(directory), fs=Unreadable())
+    else:
+        initialise.make_directories(str(directory), fs=Unreadable())
+
+
+@pytest.mark.parametrize("form", ["start", "recover"])
+def test_no_other_form_makes_a_missing_journal_directory(tmp_path, form):
+    site = Site(tmp_path)
+    before = site.tree()
+
+    assert site.run(form) == start.EXIT_REFUSED
+
+    assert (site.tree(), site.served) == (before, 0)
+
+
+# --- an open directory is refused ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("form", ["start", "init", "recover"])
+@pytest.mark.parametrize("which", STORES)
+def test_an_open_directory_is_refused_and_nothing_is_written(tmp_path, capsys, which, form):
+    site = Site(tmp_path)
+    assert site.run("init") == 0
+    if form == "init":  # over nothing, and the other directory is not there to be made
+        other = "marks" if which == "journal" else "journal"
+        site.directories[other] = site.disk / "not-there" / other
+    site.forget_locks()
+    capsys.readouterr()
+    directory = site.directories[which]
+
+    for mode in (0o750, 0o705):
+        directory.chmod(mode)
+        before = site.tree()
+
+        status = site.run(form, catalogue="fresh.db" if form == "init" else "catalogue.db")
+
+        assert status == start.EXIT_REFUSED
+        assert f"controller: directory_not_private: {directory} " in capsys.readouterr().err
+        assert (site.tree(), site.served) == (before, 0)
+        directory.chmod(0o700)
+
+    # closed again, the same command goes through
+    assert site.run(form, catalogue="fresh.db" if form == "init" else "catalogue.db") == 0, capsys.readouterr().err
+
+
+# --- one controller on a journal ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("catalogue", ["catalogue.db", "other.db", "not-a-database.db"])
+@pytest.mark.parametrize("form", ["start", "init", "recover"])
+def test_a_second_controller_on_the_journal_is_refused_and_writes_nothing(tmp_path, capsys, form, catalogue):
+    site = Site(tmp_path)
+    assert site.run("init") == 0
+    assert site.run("init", catalogue="other.db") == 0
+    (site.root / "data" / "not-a-database.db").write_bytes(b"not a database" * 100)
+    seen: list[tuple[int, str, bool]] = []
+
+    async def serving(controller, config, ledger) -> None:
+        # beside the first controller, as it serves
+        (site.root / "data" / "other.db.lock").unlink(missing_ok=True)
+        capsys.readouterr()
+        before = site.tree()
+        status = site.run(form, catalogue=catalogue)
+        seen.append((status, capsys.readouterr().err, site.tree() == before))
+
+    assert site.run("start", serve=serving) == 0
+
+    held = lock_path(site.directories["journal"])
+    refusal = f"controller: controller_locked: another process holds {held}\n"
+    assert seen == [(start.EXIT_REFUSED, refusal, True)]
+    # the lock goes with its holder
+    assert site.run("start") == 0

@@ -1,5 +1,5 @@
-"""The witnesses of ``private_directories`` and ``node_names_are_bounded``: the real start of each
-process, with only its serving replaced, and the real admin interface."""
+"""The witnesses of ``private_directories``, ``node_names_are_bounded`` and ``journal_lock``: the real
+start of each process, with only its serving replaced, and the real admin interface."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ needs.require_websockets()
 
 from ralphd.dist.controller import start
 from ralphd.dist.launcher import server
+from ralphd.dist.lock import lock_path, try_lock_file
 from ralphd.dist.protocol import codec
 from ralphd.dist.worker import start as worker_start
 from ralphd.testing.distfake import nominated
@@ -54,13 +55,13 @@ class Processes:
         path.write_bytes(codec.canonical_dumps(config))
         return str(path)
 
-    def controller(self, *flags: str, catalogue: str = "catalogue.db") -> int:
+    def controller(self, *flags: str, catalogue: str = "catalogue.db", stores: start.Stores | None = None) -> int:
         config = {
             "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": str(self.root / "data" / catalogue),
             "admin_socket": str(self.root / "admin" / "s"), "heartbeat_interval": 5, "heartbeat_deadline": 15,
             "auth": "none", "node_auth": "none",
         }
-        return start.main([*flags, self._written("controller", config)], serve=self._controller)
+        return start.main([*flags, self._written("controller", config)], serve=self._controller, stores=stores)
 
     def worker(self, *flags: str, state: str = "state", run_root: str = "worker-runs", node: str = "node-a") -> int:
         config = {
@@ -210,3 +211,23 @@ def test_guard_node_names_are_bounded(short, capsys, monkeypatch, variant: str) 
         assert one.served == ["worker"]
     finally:
         served.conn.close()
+
+
+@pytest.mark.parametrize("variant", ["a_second_controller_on_the_journal"])
+def test_guard_journal_lock(short, capsys, monkeypatch, variant: str) -> None:  # noqa: F811
+    """Refusal: beside a controller that holds the journal, another with a catalogue of its own."""
+    one = Processes(short, monkeypatch)
+    stores = start.Stores(str(short / "journal"), str(short / "marks"))
+    assert one.controller("--init", stores=stores) == 0
+    capsys.readouterr()
+
+    with try_lock_file(lock_path(stores.journal_dir)):
+        before = one.tree()
+        with nominated.transition():
+            status = one.controller("--init", catalogue="other.db", stores=stores)
+        named = "controller: controller_locked: " in capsys.readouterr().err
+        unchanged = one.tree() == before
+
+    assert (status, named, unchanged) == (start.EXIT_REFUSED, True, True), (
+        "refusal: a second controller on the journal was not refused controller_locked"
+    )

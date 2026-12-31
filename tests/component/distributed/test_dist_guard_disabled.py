@@ -302,6 +302,8 @@ NOMINATED_WAVE: dict[tuple[str, str], str] = {
 NOMINATED_FENCING: dict[tuple[str, str], str] = {
     ("controller_time", "a_wall_clock_set_back"):
         "drain: a wall clock set back left a stored expiry undue after its grace had passed",
+    ("journal_lock", "a_second_controller_on_the_journal"):
+        "refusal: a second controller on the journal was not refused controller_locked",
 }
 
 
