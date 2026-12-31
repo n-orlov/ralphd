@@ -367,12 +367,13 @@ ROWS: tuple[Row, ...] = (
 
 def _for_init(found: Found, verdict: Verdict) -> Verdict:
     """A.3, past the rows that read the mark's own states: `--init` makes stores where none is, answers
-    with the id of finished ones that hold nothing but `init`, and refuses over any other."""
+    with the id of finished ones that hold nothing but `init`, in the catalogue's rows too, and refuses
+    over any other."""
     catalogue = found.catalogue
     nothing = catalogue.reason == cls.MISSING and not catalogue.wal_alone
     if found.mark is None and found.journal is None and nothing:
         return Verdict(verdict.row, INITIALISE)
-    if verdict.action == START and _end(found) == 1:
+    if verdict.action == START and _end(found) == 1 and catalogue.initial:
         return Verdict(verdict.row, KEEP)
     if verdict.reason is not None:  # with all that the row compared
         start_says = f"refuses {verdict.reason}: {verdict.detail.removesuffix(UNCHANGED)}"
@@ -425,6 +426,11 @@ def start(found: Found, fs: Filesystem = REAL) -> journal_mod.Reading:
     return settled
 
 
+def set_position(conn: sqlite3.Connection, position: int, digest: str) -> None:
+    """The last entry that the catalogue of `conn` holds, in the caller's transaction, if it has one."""
+    conn.execute("UPDATE catalogue_meta SET position = ?, digest = ?", (position, digest))
+
+
 def apply_entry(conn: sqlite3.Connection, entry: journal_mod.Entry) -> None:
     """All statements of `entry`, the excepted ones too, and the catalogue's new position, in one
     transaction of a connection in autocommit mode."""
@@ -432,7 +438,7 @@ def apply_entry(conn: sqlite3.Connection, entry: journal_mod.Entry) -> None:
     try:
         for statement in entry.statements:
             conn.execute(statement.sql, statement.params)
-        conn.execute("UPDATE catalogue_meta SET position = ?, digest = ?", (entry.position, entry.digest))
+        set_position(conn, entry.position, entry.digest)
         conn.execute("COMMIT")
     finally:
         if conn.in_transaction:

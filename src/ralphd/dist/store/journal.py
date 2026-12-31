@@ -210,6 +210,20 @@ def settle(path: str, reading: Reading, committed: int, fs: Filesystem = REAL) -
     return Reading(reading.entries, reading.end)
 
 
+def make(path: str, temporary: str, data: bytes, fs: Filesystem = REAL) -> None:
+    """A new journal of the lines `data` at `path`, where nothing may be: written whole and synced under
+    the name `temporary` in the same directory, then named, never over a file, and the name synced. An
+    `OSError` leaves no journal at `path`, or, where the directory's sync failed, one that may be lost."""
+    fd = fs.create(temporary)
+    try:
+        fs.write(fd, data)
+        fs.fsync(fd)
+    finally:
+        fs.close(fd)
+    fs.rename_new(temporary, path)
+    fs.fsync_dir(os.path.dirname(path))
+
+
 class Writer:
     """Appends to the journal at `path`, whose whole content `reading` is: no bad line, nothing to cut.
 

@@ -1368,9 +1368,10 @@ INTERFACES = {"protocol.clock.Clock"}
 ENGINE_GUARDS = {"source_before_identity"}
 # the statements no `Write` holds: the ledger's own generation, and what runs before there is a ledger.
 # They write no other table that their own source names; the start table's row 14 runs those of the
-# journal's last entry
+# journal's last entry, and it and `--init` write the position of the last entry a catalogue holds
 OUTSIDE_THE_LEDGER = (
-    LEDGER_COMMIT, "store.catalogue.create_catalogue", "store.catalogue.migrate", "store.startup.apply_entry")
+    LEDGER_COMMIT, "store.catalogue.create_catalogue", "store.catalogue.migrate", "store.startup.apply_entry",
+    "store.startup.set_position")
 # those, what else could write past a transition, and the only functions that may name each. `.name` is an
 # attribute of whatever holds it
 ALONE: dict[str, str] = {
@@ -1388,13 +1389,15 @@ ALONE: dict[str, str] = {
     ".executemany": "",
     ".backup": "store.backup.backup",
     ".?": "",
-    "store.catalogue.create_catalogue": "controller.start.init_catalogue",
+    "store.catalogue.create_catalogue": "controller.start.init_catalogue store.initialise._make_catalogue"
+    " store.reading._made",
     "store.catalogue.migrate": "create_catalogue controller.start.open_catalogue",
     "store.catalogue.open_connection": "create_catalogue controller.start.open_catalogue"
-    " controller.start.open_for_recovery store.backup.backup",
+    " controller.start.open_for_recovery store.backup.backup store.reading._fits",
     "controller.start.init_catalogue": "_init",
     "controller.start.open_catalogue": "_start",
-    "store.startup.apply_entry": "apply_last_entry",
+    "store.startup.apply_entry": "apply_last_entry store.reading._fits",  # the latter on a private copy
+    "store.startup.set_position": "apply_entry store.initialise._make_catalogue store.reading._made",
     "store.startup.apply_last_entry": "",
 }
 # what runs a statement its own source does not show to be a read: a `Write`'s, a `View`'s (which SQLite
@@ -1402,7 +1405,7 @@ ALONE: dict[str, str] = {
 RUNS_UNSAID = {
     LEDGER_COMMIT, "controller.ledger.View.execute", "store.catalogue.create_catalogue", "store.catalogue.migrate",
     "store.catalogue._pragma", "store.catalogue._probe_writable", "store.listing.list_page",
-    "store.startup.apply_entry",
+    "store.startup.apply_entry", "store.startup.set_position",
 }
 
 

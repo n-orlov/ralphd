@@ -194,7 +194,8 @@ CASES: dict[str, tuple[Found, int, str, str | None]] = {
     "one past the mark": (found(ready(2), THREE, at(3)), 15, S.START, None),
     "a torn tail": (found(ready(3), reading(3, tail=TORN), at(3)), 15, S.START, None),
     # --init past the mark's own states
-    "init over finished empty stores": (found(ready(1), INIT, at(1), init=True), 15, S.KEEP, None),
+    "init over finished empty stores": (found(ready(1), INIT, at(1, initial=True), init=True), 15, S.KEEP, None),
+    "init over finished stores with rows": (found(ready(1), INIT, at(1), init=True), 15, R, "already_initialised"),
     "init over stores in use": (found(ready(3), THREE, at(3), init=True), 15, R, "already_initialised"),
     "init over one past the mark": (found(ready(1), reading(2), at(2), init=True), 15, R, "already_initialised"),
     "init over a rolled back journal": (

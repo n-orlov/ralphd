@@ -1004,13 +1004,31 @@ count, and one whole entry past the mark counts as if the mark were on it.
 A refusal names the case, both positions where it compares them and that nothing was changed; where a1's
 checks refused the catalogue, their reason stands underneath. Past rows 0 to 2, `--init` makes the stores
 (`initialise`) where no mark, journal, catalogue or `-wal` is; over finished stores that match and hold
-nothing but `init` it answers with their catalogue id (`keep`) and changes nothing; over anything else it
-refuses `already_initialised`, and says what a start would do there: the reason it refuses with and all that
-it compared, both positions included, or that it would take or upgrade the stores.
+nothing but `init`, in the catalogue's rows too, it answers with their catalogue id (`keep`) and changes
+nothing; over anything else it refuses `already_initialised`, and says what a start would do there: the
+reason it refuses with and all that it compared, both positions included, or that it would take or upgrade
+the stores.
 
 Before `start` or `apply_last_entry` acts, the torn tail is cut, the journal is synced again and the mark
 is moved to its end. Row 14 then applies all statements of the entry, the excepted ones too, and the
 catalogue's new position in one transaction.
+
+### How the stores are made
+
+`ralphd.dist.store.initialise` makes the stores; the controller's `--init` does not call it yet. It writes
+the mark as `initialising` with two new ids, then the journal with its `init` entry, then the catalogue
+with all its migrations at position 1, then the mark as `ready`. The journal and the catalogue are each
+made whole under a temporary name in their own directory, `.journal-init.<journal id>.tmp` and
+`.catalogue-init.<catalogue id>.tmp`, synced (the catalogue closed and without a `-wal`), and only then
+named, never over a file. The name is synced before the next step, so under its name a store is finished
+or not there.
+
+A retry of an unfinished one keeps the mark's two ids. It first writes the mark again and syncs the
+stores' directories. After row 1 has accepted both stores it removes what the earlier try left: the
+temporary files, then the catalogue's side files, then the catalogue, then the journal, each removal
+synced before the next, and it makes both stores anew. The mark stays `initialising` until both are
+there. Over finished stores that hold nothing it changes nothing and syncs the three directories before
+it answers. A step that fails ends the `--init`, and the next one finishes.
 
 ## The protocol P
 
