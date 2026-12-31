@@ -19,6 +19,7 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
+from ralphd.dist.protocol import frames
 from ralphd.dist.protocol.ordering import Inbound
 from ralphd.testing.distfake.counting import settled
 from tests.component.distributed.test_dist_session_memory import Worker
@@ -82,20 +83,22 @@ def everything(session: object) -> tuple[int, int]:
     return sum(one for one, _ in found), sum(size for _, size in found)
 
 
-def compact(message: dict) -> bytes:
-    """`message` as the codec writes it, where it is plain ASCII and whole numbers."""
-    return json.dumps(message, sort_keys=True, separators=(",", ":")).encode()
+class Given(Worker):
+    """The same worker, to which the harness writes the acks that it gives by hand with less work of its
+    own. They are the codec's bytes, which the first one of each type is compared for; the session judges
+    each as it does any, and what the session sends is read as strictly as `Worker` reads it."""
 
-
-class Peak(Worker):
-    """The same worker, for which the harness's own reading and writing costs less. The session and the
-    records judge every frame and line that is given to them as they do any."""
-
-    read = staticmethod(json.loads)
-    line = staticmethod(compact)
+    def __init__(self, *args) -> None:
+        super().__init__(*args)
+        self.compared: set[str] = set()  # the types
 
     async def handle(self, frame_type: str, **fields) -> None:
-        await self.session.handle(compact({"type": frame_type, "link": 1, "attempt": 1, **fields}).decode())
+        frame = {"type": frame_type, "link": 1, "attempt": 1, **fields}
+        message = json.dumps(frame, sort_keys=True, separators=(",", ":"))
+        if frame_type not in self.compared:
+            self.compared.add(frame_type)
+            assert message == frames.encode_frame(frame_type, link=1, attempt=1, **fields).decode()
+        await self.session.handle(message)
 
 
 class Visits:
@@ -167,7 +170,7 @@ class Measured:
 async def drain(root: Path, count: int, part: int, *, event_acks: bool) -> Measured:
     """All `count` events are sent and get their link ack, one at a time. With `event_acks` one follows
     every 50, 20 events behind; without, the only ones come once all is sent."""
-    worker, found = Peak(root, {RUN: count}), Measured(part)
+    worker, found = Given(root, {RUN: count}), Measured(part)
     await worker.start()
     visits = Visits(worker.session)
     worker.on_send = lambda: found.look(worker.session)

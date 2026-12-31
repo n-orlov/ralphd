@@ -49,9 +49,6 @@ def buffered(run: str, epoch: int, seq: int) -> dict:
 
 
 class Worker:
-    read = staticmethod(codec.decode)  # of a frame that was sent
-    line = staticmethod(codec.canonical_dumps)  # of an event of the backlog
-
     def __init__(self, root: Path, backlog: dict[tuple[str, int], int]) -> None:
         """`backlog` events are buffered for each run and epoch."""
         self.root, self.backlog = root, backlog
@@ -70,7 +67,7 @@ class Worker:
         for n, (run, epoch) in enumerate(sorted(self.backlog), 1):
             await first.accept({**manifests.assignment_frame(n), "run": run, "epoch": epoch})
             lines = (
-                self.line(buffered(run, epoch, seq)) + b"\n"
+                codec.canonical_dumps(buffered(run, epoch, seq)) + b"\n"
                 for seq in range(1, self.backlog[run, epoch] + 1)
             )
             Path(first._buffer_path(run, epoch)).write_bytes(b"".join(lines))
@@ -86,7 +83,7 @@ class Worker:
         )
 
     async def send(self, message: str) -> None:
-        frame = self.read(message)
+        frame = codec.decode(message)
         self.said.append(message)
         if frame["type"] == "events" and message not in self.numbered:
             self.numbered.add(message)
