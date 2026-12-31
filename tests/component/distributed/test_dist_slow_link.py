@@ -24,6 +24,7 @@ from ralphd.testing.distfake import needs
 needs.require_websockets()
 
 from websockets.exceptions import ConnectionClosedError
+from websockets.protocol import State
 
 from ralphd.dist.controller import admin_server, calling, config, links
 from ralphd.dist.protocol import codec, engine_records, frames, transport, writer
@@ -130,6 +131,10 @@ class End:
 
     def is_closing(self) -> bool:
         return self.closed
+
+    @property
+    def state(self) -> State:
+        return State.CLOSED if self.closed else State.OPEN
 
     def abort(self) -> None:
         """Both ends are over, and what is in flight is lost."""

@@ -35,7 +35,7 @@ from ralphd.dist.protocol.durable import UnreadableRecord
 from ralphd.dist.store import catalogue as store
 from ralphd.dist.worker import records as layout
 from ralphd.dist.worker import start as worker_start
-from ralphd.dist.worker.records import RecordConflict, ScanFailed, WorkerRecords
+from ralphd.dist.worker.records import Place, RecordConflict, ScanFailed, WorkerRecords
 from ralphd.testing.distfake import manifests
 from ralphd.testing.distfake.fs import RecordingFilesystem
 
@@ -57,6 +57,7 @@ FRAME = {
 }
 BINDING = {"run": "run-1", "epoch": 1, "assignment": "a-1", "kind": "note", "arguments": "{}", "principal": {"id": "local", "name": "local"}}
 REPLY = {"answer": "ok", "result": 1, "source": "engine"}
+LOST_HISTORY = {"run": "run-1", "epoch": 1, "assignment": "a-1", "case": "source_missing"}
 EXITED = {"assignment": "a-1", "epoch": 1, "outcome": "succeeded", "evidence": "child", "final": 3}
 CANCELLED = {"assignment": "a-1", "epoch": 1, "outcome": "aborted", "evidence": "cancelled", "final": 0}
 
@@ -329,6 +330,13 @@ async def test_the_generation_is_kept_with_the_write_a_frame_causes(records, cau
 # ---- one serializer ------------------------------------------------------------------------------
 
 # every write, each on records prepared by `prepare`
+def _drop_a_trim_leftover(records):
+    # it writes only where a trim left a file behind
+    path = Path(records._buffer_path("run-1", 1))
+    (path.parent / f".{path.name}.left.tmp").write_bytes(b"")
+    return records.drop_trim_leftovers()
+
+
 def _require_format_of_a_drained(records):
     # it writes the mark only over a drained directory, and `prepare` leaves a pending record
     shutil.rmtree(Path(records.state_dir) / "assignments")
@@ -349,32 +357,47 @@ WRITES = {
     "mark_unfinished": lambda r: r.mark_unfinished("c-1"),
     "unfinish_begun": lambda r: r.unfinish_begun(),
     "log_evidence": lambda r: r.log_evidence("kind", {}),
+    "log_lost_history": lambda r: r.log_lost_history(LOST_HISTORY),
     "settle_evidence": lambda r: r.settle_evidence(),
     "ack_evidence": lambda r: r.ack_evidence(1),
     "buffer_event": lambda r: r.buffer_event(event(2)),
     "move_watermark": lambda r: r.move_watermark("run-1", 1, 1),
     "record_source": lambda r: r.record_source("run-1", 1, "1", "2"),
     "require_format": lambda r: _require_format_of_a_drained(r),
+    "drop_trim_leftovers": lambda r: _drop_a_trim_leftover(r),
 }
 READS = {
     "binding": (),
     "attempt": (),
     "assignment": ("a-1",),
+    "durable_assignment": ("a-1",),
     "assignment_in_turns": ("a-1", 8),
+    "found_unreadable": (),
     "assignment_stamp": ("a-1",),
     "assignments": (),
+    "owing": (),
+    "later": ("run-1", 0),
+    "at_epoch": ("run-1", 1),
+    "pending": (),
     "command": ("c-1",),
     "commands": (),
     "unfinished_commands": (),
     "evidence": (),
     "evidence_owed": (),
     "evidence_acknowledged": ("ack_refusal", {}),
+    "logged_evidence": ("ack_refusal", {}),
     "watermark": ("run-1", 1),
     "watermarks": (),
     "buffer": ("run-1", 1),
+    "last_buffered": ("run-1", 1),
+    "next_buffered": ("run-1", 1, 0, Place()),
     "source": ("run-1", 1),
     "live_owed": ("a-1",),
     "completion_owed": ("a-1",),
+    "assigned": ("run-1", 1),
+    "more_buffered": ("run-1", 1, 0),
+    "changed_since": (0,),
+    "accepted_since": (0,),
 }
 
 

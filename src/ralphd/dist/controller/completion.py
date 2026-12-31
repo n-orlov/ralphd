@@ -12,6 +12,8 @@ stop, which the callers see to by writing nothing ordinary of such a run.
 below it cannot be the whole history [``final_not_below_buffered``].
 
 The functions here only read a ledger transition's view; the writes are the caller's to commit.
+`completion_pending` and `verdicts` keep a row of every finished run, so each is looked up by a key
+it has: by assignment or by (run, epoch), and for the other through the row of `assignments`.
 """
 
 from __future__ import annotations
@@ -29,16 +31,30 @@ def committed_tuple(view: View, assignment: str) -> Mapping[str, Any] | None:
     """The tuple the catalogue committed for an assignment, pending or settled."""
     row = view.one(
         "SELECT tuple_json FROM completion_pending WHERE assignment_id = ?"
-        " UNION ALL SELECT tuple_json FROM verdicts WHERE assignment_id = ?",
+        " UNION ALL SELECT v.tuple_json FROM assignments a CROSS JOIN verdicts v"
+        " ON v.run_id = a.run_id AND v.epoch = a.epoch AND v.assignment_id = a.assignment_id"
+        " WHERE a.assignment_id = ?",
         (assignment, assignment),
     )
     return None if row is None else codec.decode_canonical(row[0].encode("utf-8"))
 
 
+def has_verdict(view: View, assignment: str) -> bool:
+    """Whether the assignment has its verdict."""
+    row = view.one(
+        "SELECT 1 FROM assignments a CROSS JOIN verdicts v"
+        " ON v.run_id = a.run_id AND v.epoch = a.epoch AND v.assignment_id = a.assignment_id"
+        " WHERE a.assignment_id = ?",
+        (assignment,),
+    )
+    return row is not None
+
+
 def committed_final(view: View, run: str, epoch: int) -> int | None:
     """The final of the pending or settled completion of (run, epoch), None when it has none."""
     row = view.one(
-        "SELECT final_position FROM completion_pending WHERE run_id = ? AND epoch = ?"
+        "SELECT p.final_position FROM assignments a CROSS JOIN completion_pending p"
+        " ON p.assignment_id = a.assignment_id WHERE a.run_id = ? AND a.epoch = ?"
         " UNION ALL SELECT final_position FROM verdicts WHERE run_id = ? AND epoch = ?",
         (run, epoch, run, epoch),
     )
@@ -144,8 +160,8 @@ def commit_writes(
 def reached_writes(view: View, run: str, epoch: int, position: int) -> list[Write]:
     """The verdict that falls due as the committed history of (run, epoch) reaches `position`."""
     row = view.one(
-        "SELECT assignment_id, tuple_json FROM completion_pending"
-        " WHERE run_id = ? AND epoch = ? AND final_position = ?",
+        "SELECT p.assignment_id, p.tuple_json FROM assignments a CROSS JOIN completion_pending p"
+        " ON p.assignment_id = a.assignment_id WHERE a.run_id = ? AND a.epoch = ? AND p.final_position = ?",
         (run, epoch, position),
     )
     if row is None:

@@ -151,7 +151,7 @@ class Commands:
         request: Request,
         clock: Clock,
         answered: Answered,
-        acted: Callable[[], None] = lambda: None,
+        acted: Callable[[str], None] = lambda assignment: None,
         fs: Filesystem = REAL,
     ) -> None:
         """`acted` is told of each abort sent at the start that the launcher took: its assignment may
@@ -201,7 +201,7 @@ class Commands:
         run, assignment = binding["run"], binding["assignment"]
         while True:
             try:
-                record = self.store.assignment(assignment)
+                record = self.store.durable_assignment(assignment)
                 if record is None or record["state"] not in OPEN_RECORDS:
                     return
                 reading = launcher_wire.decode_query_reply(await self.query(run, assignment))
@@ -211,7 +211,7 @@ class Commands:
                 if ending is None:
                     return
                 if ending["effect"] is not None:
-                    self.acted()
+                    self.acted(assignment)
                     return
             except _ASKED_AGAIN as exc:
                 print(f"worker: abort {command!r} is not sent yet: {exc}", file=sys.stderr, flush=True)
@@ -259,12 +259,13 @@ class Commands:
     async def _unlogged(
         self, frame_type: str, command: str, binding: Mapping[str, Any], generation: int
     ) -> dict[str, Any] | None:
-        record = self.store.assignment(binding["assignment"])
+        record = self.store.durable_assignment(binding["assignment"])
         if record is not None and (record["run"], record["epoch"]) != (binding["run"], binding["epoch"]):
             record = None
         if record is not None and frame_type == "command":
             running = ("pending", "live") if binding["kind"] == frames.ABORT_KIND else ("live",)
-            admitted = record["state"] in running and not superseded(record, self.store.assignments())
+            later = self.store.later(record["run"], record["epoch"]) if record["state"] in running else []
+            admitted = record["state"] in running and not superseded(record, later)
             if admitted or not seam.enabled("command_admission"):
                 await self._start(command, binding, generation)
                 return None
@@ -283,13 +284,12 @@ class Commands:
         kind = manifest.BINDING_REFUSAL_KIND
         body = {"command": command, "logged": dict(logged), "received": dict(received)}
         # every delivery of the frame is refused: one entry for one refusal
-        wanted = codec.canonical_dumps(body)
-        if any(
-            one["kind"] == kind and codec.canonical_dumps(one["body"]) == wanted for one in self.store.evidence()
-        ):
-            await self.store.settle_evidence()
-        else:
+        if self.store.evidence_acknowledged(kind, body):
+            return
+        if self.store.logged_evidence(kind, body) is None:
             await self.store.log_evidence(kind, body)
+        else:
+            await self.store.settle_evidence()
 
     # ---- execution -------------------------------------------------------------------------------
 
@@ -345,7 +345,7 @@ class Commands:
         reply was, is sent again with its id [``abort_request_retried``]; ``None`` when it is not."""
         if command in self._lost and not seam.enabled("abort_request_retried"):
             return None
-        record = self.store.assignment(binding["assignment"])
+        record = self.store.durable_assignment(binding["assignment"])
         pending = record is not None and record["state"] == "pending"
         try:
             reply = launcher_wire.decode_end_reply(await self.request({

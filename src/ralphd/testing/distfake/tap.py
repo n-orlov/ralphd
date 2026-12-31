@@ -433,6 +433,9 @@ class _Filesystem(Filesystem):
     def fsync_dir(self, directory: str) -> None:
         self.inner.fsync_dir(directory)
 
+    def list_dir(self, directory: str) -> list[str]:
+        return self.inner.list_dir(directory)
+
     def unlink(self, path: str) -> None:
         self.inner.unlink(path)
         self.tap.written += 1

@@ -968,9 +968,12 @@ failed directory fsync is raised to the caller. A crash can leave a temporary fi
 `.<record>.<random>.tmp`, which is never read as a record. A record is one canonical JSON object whose
 arrays and objects nest at most 100 deep, itself included. That bound is the record's, not the codec's:
 a deeper value is refused before any file is touched, and a deeper file is unreadable. A
-missing path reads as no record. Anything else that cannot be read as that record is unreadable and
-is never replaced by a default: a torn, empty, non-canonical, too deeply nested or wrongly typed file,
-a directory, FIFO or dangling symlink at the path, or an I/O error. Each file operation goes through a filesystem seam,
+missing path reads as no record. "Not found" from a look, a listing or an opening says that nothing is
+there. Every other error of a look or a read is a failure, and so is any error once the file was opened,
+whatever it says, that of closing it after a good read included. Where the opening finds nothing and a look
+then a file, another process has just made it: it is opened once more. Anything else that cannot be read as that record is unreadable and is never
+replaced by a default: a torn, empty, non-canonical, too deeply nested or wrongly typed file, a directory,
+FIFO or dangling symlink at the path, or an I/O error. Each file operation goes through a filesystem seam,
 as do taking and releasing a run's lock, making a directory and creating a file that must be new, so a
 test can record the order of the steps or make one fail.
 
@@ -1477,11 +1480,113 @@ for good, and the same frame again returns the record as it stands. A command lo
 or `unfinished`; a negative answer is written `done` without a `begin`. A write that would change a
 record otherwise is refused and leaves it as it stands.
 
-Every record but the buffer is replaced whole. The buffer is appended to, one fsync per event. A torn
+Every record but the buffer is replaced whole. The buffer is appended to, one fsync per event; an append
+that makes the file anew syncs the events directory too. A torn
 last line was never sent: it is dropped, and reading of the source resumes at the previous record's end
-offset. A position the controller committed moves the watermark, never down, and trims the buffered
-events strictly below it: the event at the watermark stays, and so does the buffer's last record, even
-below the watermark.
+offset. A position the controller committed moves the watermark, never down, and the buffered events
+strictly below it are trimmed: the event at the watermark stays, and so does the buffer's last record,
+even below the watermark.
+
+A buffer file of at most 64 KiB is trimmed by the ack that moves the watermark. A longer one is trimmed
+later, by a task of its own that the ack does not wait for, once at least half of the file's bytes lie
+below the watermark, or every event but the last does; then a torn line after the last one goes too. So a
+long file may hold events below the watermark: up to about half of it, more while a trim runs. None of
+them gets a new `events` frame; a frame that already has its number is sent again as it was until its link
+ack. The task works in steps of at most 128 KiB, or 256 KiB where it takes that to get to the end of a line
+or a longer line was appended meanwhile, and between two of them other writes and a scan take their turn.
+
+Neither appends nor later positions put a trim off. It reads on from the front of the file and asks after
+each step whether what it has read below the watermark is enough, where half means half of the file as it
+was when it started reading. If so it removes what it has read, also where the watermark is further on by
+then. It first judges, as a read does, each line it is going to remove, also one that was read before the
+trim was due. It then copies the rest into a new file, up to the end of the old one, and judges each of
+these lines too, and that a torn line after them is one still. An event that is appended during the copy
+goes to the old file as ever and is copied like the others; but before it is written, at least as many
+bytes of what the file already holds are copied on as it adds, in whole lines, each judged, at most
+256 KiB at one turn. So what is left to copy does not grow, whatever the length and number of the events,
+and other writes and the trim itself get turns between those turns. Where that reaches the end of the
+file, the new file takes the buffer's place before the event is written. A damaged line, the last one
+included, stops the trim, which changes nothing, and the buffer is found unreadable, as it is where the
+file is not as long as what was appended to it: so the last event that can be read is never trimmed away.
+The last line it copies it compares whole with the last record it holds of the buffer: one that differs,
+also with the same seq, is a damaged line.
+Where an append meets such a line, or fails to read the buffer, on the way, it is refused and writes
+nothing. It judges each line as the file holds it by then: one that the trim had only begun to read it reads
+again from its start, and one that was judged but is not all in the new file, as a line that takes several
+turns, it compares whole with the file. No turn, of an append or of the trim, writes to the new file what
+only an earlier turn has read: it reads that again and compares, so a damage since then stops the trim. And
+an append writes nothing to the new file while it has only begun a line, so a failure there does not let it
+pass over what it has read. The new file is synced piece by piece and put in the buffer's place with one
+rename and a sync of the directory, so a reader sees the old file or the new one.
+
+Once that is done it looks at the watermark again and goes on where another trim is due: by the same rule,
+or where what is left is at most 64 KiB. A trim that stopped short of the watermark is besides followed by
+one up to where the watermark was then; positions committed since do not make another one due, so what all
+trims of a backlog read and write stays in proportion to it. A trim that a failed step stops is started
+again by the next committed position. A failure on the new file leaves the buffer as it was; after one on
+the buffer it is recovered first.
+
+A process that ends during a trim leaves the old file or the new one, and may leave the temporary file of
+the new one, which no reader takes for a buffer. The worker's start removes those of buffers, and no other
+temporary file, once it holds the state directory's lock and the format is admitted and before it does
+anything else. Opening the records, `identity` and `join` remove nothing.
+
+Of each buffer memory holds the seq of its first line, its last record, its length and whether a torn line
+ends it, so the last buffered event, where reading of the source resumes, is what a completion counts and
+bounds a committed position, is known without reading the file. These are held only while the file and its
+directory are durably as they say. At the first use after a start, after a failed write or sync, after a
+read found the buffer unreadable, and at an append over a torn line, the file is read whole and it and its
+directory are synced before anything is appended, advertised or sent on top of it. What was held goes
+before that begins, so a step of it that fails ends that use, and the next one, whichever it is, starts
+over. An append looks at the events directory before it reads or changes the buffer, so a look that fails
+there leaves the file as it was; after one, or after a listing of the directory that failed, every buffer
+is recovered before its next use. A look at the buffer's file that fails refuses the append too: the file
+keeps its bytes, but for a torn last line that the append may already have dropped. Each buffer is recovered by itself, also after the events directory was once not
+there, so one that cannot be read ends the uses of that buffer, and any scan, and costs another run
+nothing. Events are sent by reading the file forward, once over a link, each line judged when it is read.
+Judged lines are kept only for a file of at most 64 KiB.
+
+Memory holds a few facts per assignment record (its assignment, run, epoch and whether it is
+`pending`), read from disk when the process starts and changed only once a write is durable. They say
+where to look: a decision that rests on a record reads that one record, so that the admission of a
+command, the checks of an `assignment` frame and of a committed position and a launch retry read no
+record of another run. After a failed write or sync of a record the file is read again, and it and its
+directory are made durable before anything is decided by what it says, the refusal of a move included. A
+move to `live` or a completion tuple that is owed is made durable by writing that move again; until then
+only the run and epoch of a record that was durably there before the move are rested on. A directory
+whose creation was not confirmed is made durable before the next write in it. What is owed after a
+failed write or sync goes only with the syncs that make it durable, run after the file was read again, or
+with a later write that is durable itself: while the directory is not there nothing can be synced, so it
+stays owed, and a `hello` is allowed all the same. That last reading is the one that counts: where it
+fails, or the record reads otherwise than it did a moment before, the use fails and no command begins, no
+outcome is reported and nothing is written over the record. The worker deletes no record. One that is found not
+there, or that cannot be read, has no facts any more: it is looked for at each use of its run, and what is
+found in its place is read and made durable, file and directory, before anything rests on it. A directory
+that is found not there, at the start or later, has every file in it read and synced, and then itself,
+before anything in it is used again or it counts as holding nothing; of the event buffers, each is read
+and synced by itself before it is used. After a failed read, write or sync of a watermark, an event source, or
+a command's log or key, that file is read again, and it and its directory are synced, before the next use
+of it, a `hello` included. No step that writes a record writes over a file that it failed to read, also
+where it read it well after that. Where the look at a directory, a watermark, the binding or a buffer
+fails, the use fails like one whose read failed, nothing is written or sent on it and what is owed stays
+owed.
+
+Memory also holds, of each evidence entry, its kind, whether it is acknowledged and a digest of its kind and
+body, of a report of unavailable history the assignment it names, and with them the highest id seen, read
+from disk when the process starts and changed only once a write is durable. A new entry, an `evidence_ack`
+and a refusal read no other entry, and a lost history only the report its assignment has, so their cost
+does not grow with the acknowledged ones: a refusal that was logged before is found by its digest and is not logged again,
+acknowledged or not, and only the unacked entries that are to be sent are read. An entry that is not
+acknowledged can be read only when its body can, whichever use reads it; the body of an acknowledged one is
+never sent again and is not judged. After a failed write or sync of an entry, and for one found not there or
+in a directory not yet made durable, the file is read again and made durable, as for a record above, before
+the next id is taken, any entry is written or anything of the log is sent; while it cannot be read, none of
+these is done. Where nothing is at its path, the sync of the directory is all that is owed of it: an entry
+that turns up there later is read and made durable like any the worker does not know. An entry that was durable and became unreadable keeps its id and does not stop a new entry
+from being logged, but nothing of the log is sent until it has been read again and made durable, or its
+`evidence_ack` was recorded. It is found by the next use of it, and at the latest by the next `hello`, which
+reads every entry. After an evidence directory could not be listed, or held anything else, nothing is logged
+or sent until it has been listed again.
 
 One serializer (`ralphd.dist.worker.serializer`) carries every write. A scan holds it from its first
 query until its hello is sent: only the scan's own observations are appended meanwhile, and every other
@@ -1491,6 +1596,25 @@ A record that cannot be read is never defaulted. A command whose log is torn, or
 is an `unreadable` entry, which the controller holds `command_unproven`. An unreadable assignment
 record, evidence entry, watermark or event source, a command that cannot be named, a buffer line before the last that
 cannot be read, and a directory that cannot be listed or holds anything else, fail the scan.
+
+An event buffer, assignment record or evidence entry that becomes unreadable while the worker runs is
+found by the next read of it, also where the look at its directory fails before the file is read. A line
+of a buffer is read when its event is sent. The whole file is read when it is trimmed, which one of more
+than 64 KiB is only once its trim is due, and at the first use of which memory holds nothing. An
+assignment record is read by every use that rests on it, each new `events` frame of its run and epoch and
+its `finished` report among them, by the first sending of events on a link, and by each look of the
+ingestor while the record is `pending` or `live` or its tuple is still to be made durable. An
+unacknowledged evidence entry
+is read when the log's entries are sent; an acknowledged one by a refusal of the same observation. A
+`hello` reads them all, so each is found by the next one at the latest. From the moment one is found until it has been read well again no outcome is reported: no
+`finished` frame is handed to the link, of that run or any other, and a `hello` fails its scan. One that
+was already numbered and is not yet link-acked is not sent again either, at an interval or for a `nack`:
+it keeps its number and goes out again with the same bytes once all reads well. If it was lost on its way,
+the controller applies the frames behind it only then. An event buffer in which a look, a read, a write or
+a sync failed holds outcomes back in the same way until it has been recovered. What was found is read
+again, and such a buffer recovered, before each report and each repeat of one, at the latest after a
+retransmission interval, and a read that finds nothing at its path ends the hold too. A torn last line of
+a buffer and an unreadable command entry that can be named hold nothing back.
 
 ### The launcher
 
@@ -1719,9 +1843,61 @@ bytes past it are (`final_mark_equals_source`). It checks that the source is the
 file the mark names, and the one it read first, which it records, and recomputes the chained hash from the last buffered
 event up to the mark, which it must equal, before it buffers any of the new lines
 (`prefix_verified_before_send`). Each buffered record keeps the line's offsets, hash and chain, so a
-restarted worker, or one that trimmed its buffer, goes on from verified state. It looks again every
-second while an engine is starting or live or something cannot be read, and reads an exited engine's
-source once.
+restarted worker, or one that trimmed its buffer, goes on from verified state. It reads an exited
+engine's source once.
+
+**Verification in steps.** A source is verified in steps of at most 64 KiB, so a line may take several,
+and the link and the other runs have their turn between two of them. One mark, read first, and one open
+file serve all the steps, so they find what one read of the source finds, and no line is buffered before
+the last of them. After more than one step the worker asks again, without waiting in between, before it
+accepts the lines: that the path still holds the file it opened, that this is no shorter than the mark
+and what is buffered, after the exit no longer than the mark, and that the last buffered line has not
+changed since the steps read it. That line is read again only where the steps found it whole and the
+hashes right, so nothing past the mark is read here either. A source that fails one of these is unavailable history with that case. Where the last buffered
+event itself is another one between two steps, nothing is lost: the verification begins anew.
+
+**What a look visits.** A look reads the records that owe something: the `pending` and `live` ones, and
+those whose completion tuple this process has not yet made durable. It also hands every unacknowledged
+history report to the link and asks for each `hello` that is still due. No other finished assignment is
+read from disk, asked of the launcher or walked in memory. A new process owes every recorded tuple one
+such confirmation, by its first look or a `hello`'s scan.
+
+**Turns.** In a look the runs take turns, first in, first out: at its turn a run reads one step of its
+source or buffers at most 32 events, and what was buffered or completed is handed to the link before the next run's turn, without
+waiting for the end of the look, a history found unavailable first. So one run's long new history does
+not hold back another run. A run that is accepted, that the launcher takes a start of or whose command is
+answered while the look goes on, in a turn or while what a turn gave is handed to the link, joins the next
+round: it waits behind the runs that already wait and goes before the one whose turn was the latest, so
+from then on no other run has two turns before it has its own. Nothing tells the
+worker of an engine's exit, or of what a live engine has written since its mark was read: while another
+run's history keeps a look going for longer than a second, the runs that a later look would see again are
+asked again in this one, at most once a second. That is a first turn anew: the launcher is asked, the mark
+read and the source verified up to it, and the run waits behind the others. Such runs do not keep a look
+going: it ends with the last turn of the others, and if one of them still waits for a turn then, the next
+look follows at once and gives every run its turn again. The verification of a run's source begins at its
+first turn, and the verified lines are held only until they are buffered. At a later turn the worker reads the run's record
+again, and where the last buffered event is no longer the one that the next line follows, it drops what
+it holds and verifies the run anew. A run that cannot be read or written loses its own turn: the others
+have theirs, and a later look tries it again.
+
+**What wakes the ingestor.** It looks at its start and again every second while an engine is starting or
+live, the launcher reads one `ambiguous` or `unreadable`, something cannot be read or written, a
+`pending` record whose engine never started lacks a condition of its tuple, or a `hello` is still due.
+Otherwise it sleeps until it is woken: by a launcher that took a start; by a welcomed link; by an
+assignment made durable, launched or not, also where its `accepted` could not be sent; by a command's
+answer, given at once or by its execution; by an abort that a new process sent again and the launcher
+took; by a record that becomes unreadable or missing after its tuple was durable; and once what held a
+report back reads well again. No link ack, event ack or other acknowledgement wakes it. A wake during a
+look is followed by another look.
+
+**A history lost in sending.** A link that finds a history unavailable while it sends events tells the
+ingestor before it logs the report. From then on the ingestor buffers no further event of that assignment
+and builds no completion tuple for it as long as its process lives, also where a look is under way and
+where the report is acknowledged before the next one. A tuple that was built by then and waits to be
+written is written before the report. Where the report cannot be logged, the ingestor goes on with the
+assignment, and the link reads the event back again each time it sends events, at the next interval at
+the latest. An entry that the failed write left in the log is the report once it reads well: it is made
+durable and sent, the ingestor's next look ends the taking of that assignment, and no second is logged.
 
 **The record goes `live`.** When the launcher reads the engine of a `pending` record `live`, the worker
 first writes the record `live`, durably, then sends one `live` frame on its welcomed link, and only then
@@ -1746,7 +1922,11 @@ engine is buffered, and a scan that meets such a record makes it durable before 
 or fails.
 
 A history that is unavailable is never taken short: nothing more of it is buffered, and the worker logs
-one `history_unavailable` evidence entry, its body the run, epoch, assignment and case:
+one `history_unavailable` evidence entry, its body the run, epoch, assignment and case as first found. A
+look, a later link or a new process that finds the history of that assignment unavailable again logs no
+other, whatever case it finds: the entry that is there is the report, and once it is acknowledged none is
+sent. While that entry cannot be read, or one that the process has never read well, which may be it, no
+report of the assignment is logged, and nothing more of it is sent or buffered. The cases:
 
 | Case | The worker finds |
 |---|---|
@@ -1772,7 +1952,7 @@ the catalogue lacks, or a future epoch, is `unknown_assignment` stop evidence.
 ### Completion
 
 The worker builds an assignment's completion tuple (assignment, epoch, outcome, evidence, `final`) in one
-step (`ralphd.dist.worker.completion`), after each look at the launcher and the source. It has two forms,
+step (`ralphd.dist.worker.completion`), once the look at the launcher and the source has buffered what there is. It has two forms,
 and a missing precondition builds nothing:
 
 | Record | Precondition | Tuple |
@@ -1784,6 +1964,10 @@ An exited engine's history is complete only against its final mark, the exit rec
 record, the last mark written: ingestion reads to it and the count, byte length and chained hash there must
 be the same. A source longer than it is an uncertain tail, not history (`final_mark_equals_source`), and a
 missing mark is never read as 0 (`mark_required`). A proven empty source settles at 0 from its zero mark.
+The tuple of an exited engine is written only once the whole verified history is durably buffered, which
+may take several turns of a look ("Ingesting events"): `final` is the `seq` of the last of those events.
+A worker that stops between two turns leaves no tuple, and its next process goes on from the last
+buffered event.
 A precondition that can no longer be met is a case of unavailable history ("Ingesting events"): no tuple
 is built, and the report goes out on the live link at once and in every later `hello`.
 
@@ -1793,8 +1977,8 @@ makes it durable or fails. A restart changes none of this: a tuple a process fin
 whose directory sync failed before it started, so no `hello` or `finished` frame of that process carries it
 until that process has synced the record itself. It is reported two ways: in the record's entry of every `hello`, and in a
 `finished` frame once per welcomed link, each beside the launcher's state, outcome, evidence and mark as
-read for that delivery. A launcher that cannot be read is asked again each retransmit interval before the
-frame is sent.
+read for that delivery. A launcher that cannot be read is asked again at the next retransmit interval, at no
+acknowledgement, and the frame is sent once it answers ("Links", paragraph "Events").
 
 **The controller's checks** (`ralphd.dist.controller.completion`) are the same for a manifest entry and a
 `finished` frame, each against the tuple's own assignment:
@@ -2066,7 +2250,10 @@ changes.
 **Numbers and order.** Each end numbers the frames it queues from 1 after the welcome and sends them in
 that order. A frame's final check against the live catalogue (the assignment, its node's installation,
 its verdict, a hold, the stop and the link) and its hand-off to that queue happen under the ledger lock
-with no commit between (`send_revalidates`). The receiver (`ralphd.dist.protocol.ordering`) applies only
+with no commit between (`send_revalidates`). The worker asks whether the link's connection still stands
+before each frame that it queues, after whatever it waited for: from the moment the connection is gone, or
+its close has begun, it takes no further number and queues nothing on that link, also while the handling of
+an earlier frame still waits for the launcher. The receiver (`ralphd.dist.protocol.ordering`) applies only
 the next number, *h*+1. It keeps a higher one until the gap fills and answers it with a `nack` naming the
 first missing number. A number that arrives again must be byte for byte what arrived first, else the link
 ends (`link_order`); a repeat of one already disposed is acknowledged again. Each frame taken in its turn
@@ -2076,22 +2263,55 @@ held run or under the stop, does not end the link and advances the order like an
 
 **Retransmission.** A sender keeps each numbered frame until its `link_ack` and sends it again, byte for
 byte the same, on the same link each retransmit interval: the worker's is `retransmit_interval`, the
-controller's its `heartbeat_interval`. A `nack` has the missing frame sent at once. Before the controller
-repeats a frame it checks it again (`ralphd.dist.controller.delivery`): one that would now not be sent, its
-assignment's run held or settled, its epoch superseded, an abort bound or the catalogue stopped, is not
+controller's its `heartbeat_interval`. A `nack` has the missing frame sent at once. The worker holds a
+`finished` frame back from both while a file it found unreadable has not read well again ("The worker's
+records"). Before the controller repeats a frame it checks it again (`ralphd.dist.controller.delivery`): one
+that would now not be sent, its assignment's run held or settled, its epoch superseded, an abort bound or the catalogue stopped, is not
 repeated and the controller ends the link (`end_link_on_dead_frame`). The next `hello` shows whether it
 landed, and the frames behind it are sent again on the new link as far as they still may be.
 
 **Events** (`ralphd.dist.worker.session`). The worker sends the buffered events past the watermark, one to
-an `events` frame, reading each line back from the source at the offsets its record keeps and checking its
+an `events` frame, reading the buffer forward, and each event's line back from the source at the offsets its record keeps and checking its
 hash; a line it cannot read back is reported as unavailable history. At most 32 event frames are
 unacknowledged at once (the window *W*). An event stays buffered until an `event_ack` covers it, and only
 an `event_ack` or a welcome position moves the watermark. An event whose frame was applied and is not yet
 covered has left the window, and the worker asks after it with a `position_query` each interval
 (`event_ack_recovery`); a refused one stays buffered, is not asked after, and is sent again only on a
-later link, from the welcome's position. The controller sends the committed position in an `event_ack`
-after applying events, and in answer to a `position_query` of the installation's own assignment. A query
-changes nothing, so it is answered under a hold and under the stop too.
+later link, from the welcome's position.
+
+Runs take turns: each run and epoch with a buffered event still to send gets one `events` frame at a
+time, and the next one goes to the one of them that has had none on this link, or else whose last is the
+oldest. So between two `events` frames of one run, every other run and epoch with an event to send gets
+one while the window has room: one that becomes ready in the middle, and an earlier epoch whose events are
+still buffered beside its successor's, too. Choosing reads no assignment record: all of them are read once
+on a link, after its welcome, and from then on the worker notes in memory what it buffers and completes.
+Once a run and epoch is chosen, its own record is read before its frame is made, and no other.
+A run whose turn fails at a file of the worker's own loses that turn alone; the others go on, no
+`finished` frame is sent by that pass, and the run is tried again at the next, at the latest after a
+retransmit interval. Once the link is over, whatever the sending waited for, no number is taken and
+nothing is handed to it. `finished` and `live` frames wait neither for an event ack nor for room in the
+window. `finished` reports take turns with the runs: between two of them, each run and epoch with an
+event to send and room in the window gets one `events` frame, also where a report's launcher query got no
+usable answer. Whether one is owed that frame is asked before the launcher is, and again once it has
+answered: where a link ack made room meanwhile, the events go first and the report follows with the answer
+it has, without a second query. So after a welcome with many finished runs their reports do not hold back
+another run's events, nor do a long backlog's events hold back the other reports. A run's own `finished`
+frame goes after its events while they can get a frame, and before the rest of them once the window is
+full; the controller then keeps the completion pending until they are committed. A lost
+history, a source that cannot be read and a launcher's refusal cost their own run its turn or its report,
+not another's.
+
+A report's query to the launcher is made apart from the sending, one at a time. Neither the handling of the
+link's frames nor the ingestor waits for its answer: while it is open, events are sent as the window allows,
+acknowledgements take effect, frames are repeated and positions asked, and the query is not made again. The
+report goes once it is answered. A query without a usable answer is due again at the next retransmit
+interval, never at an acknowledgement. When a link's connection ends, its open query is given up at once,
+also while the handling of a frame waits for the launcher behind it, so the next link's scan is not held up
+by it, and a late answer sends nothing.
+
+The controller sends the committed position in an `event_ack` after applying events, and in answer to a
+`position_query` of the installation's own assignment. A query changes nothing, so it is answered under a
+hold and under the stop too.
 
 **Committing events** (`ralphd.dist.controller.events`). The committed history of a (run, epoch) is its
 events 1 to the cursor, with no gap, and an applied `events` frame adds the next ones and moves the cursor
@@ -2222,7 +2442,10 @@ may take is judged by the deadlines of the [link](#links) alone. Three things fo
   keeps coming back, cuts and reconnects can repeat, and a follower may make no progress. `call_limit` must
   exceed the longest such exchange that the installation expects: the longer of the two
   `heartbeat_deadline`s alone is no guarantee. The remedy is a smaller backlog, or a longer `call_limit`
-  where that exchange is bounded. No finite value covers every delay.
+  where that exchange is bounded. No finite value covers every delay. That advice still holds for a backlog
+  of buffered events. A worker does not put all of them on the way at once, for at most 32 of its `events`
+  frames are [unacknowledged](#links) at a time, but a larger backlog keeps the link filled for longer, and
+  after a cut the new link fills with it again.
 * **A finite read other than a download, whose next grant waits.** Once its head has come, a read whose
   next grant waits behind a blocked writer has no deadline of its own, whatever `call_limit` says: it ends
   with the link, or when its client gives up.
@@ -3148,6 +3371,9 @@ The limits of the guarantee, one sentence each.
 - The package runs no real engine.
 - An event whose `events` frame would pass the controller's 1 MiB limit cannot be delivered: the controller
   ends the node's link each time it is sent, so its run gets no verdict.
+- The turns that runs take keep one run's backlog from delaying another, but they make no link faster, so
+  for a `cancel` whose time a backlog uses up the advice of [The run service's calls](#the-run-services-calls),
+  a smaller backlog or a longer `call_limit`, still holds.
 
 ### Outside the guarantee
 

@@ -40,7 +40,7 @@ from functools import partial
 from typing import Any
 
 from ralphd.dist import admin
-from ralphd.dist.controller import assignments, audit, authority, delivery, writes
+from ralphd.dist.controller import assignments, audit, authority, completion, delivery, writes
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Decision, Ledger, View, Write
 from ralphd.dist.controller.stop_holds import held_causes, stop_causes
@@ -75,7 +75,7 @@ def binding(view: View, command: str) -> dict[str, Any] | None:
 
 def _abort_refusal(view: View, assignment: str, delivered: str, offline: bool) -> str | None:
     """Why no abort of the run's current assignment is bound, ``None`` when one may be."""
-    if view.one("SELECT 1 FROM verdicts WHERE assignment_id = ?", (assignment,)):
+    if completion.has_verdict(view, assignment):
         return "already_finished"
     if delivered != "accepted":
         return "abort_not_accepted"
@@ -170,9 +170,7 @@ def _chosen(view: View, command: str) -> tuple[str, dict[str, Any], dict[str, An
     assigned = assignments.assignment_row(view, bound["assignment"])
     if assigned is None:
         return None
-    ended = assignments.superseded(view, assigned) or view.one(
-        "SELECT 1 FROM verdicts WHERE assignment_id = ?", (bound["assignment"],)
-    )
+    ended = assignments.superseded(view, assigned) or completion.has_verdict(view, bound["assignment"])
     # disabled, the frame the binding was made for is sent whatever has become of its authority
     frame_type = LOOKUP if ended and seam.enabled("command_state_at_send") else COMMAND
     return frame_type, bound, assigned

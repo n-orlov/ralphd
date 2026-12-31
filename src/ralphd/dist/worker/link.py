@@ -15,8 +15,11 @@ other frame in the place of the `welcome` ends the link, which was then never we
 
 Frames are read apart from their handling and reading never waits for it, however far it is behind,
 so a handler that is slow is no silence of the controller's and one stuck in a send to a dead peer is
-cut. A link that misses either deadline is aborted, without a close handshake. It ends the link and
-nothing else.
+cut. The frames read before a link ended are still handled; what handles them sends nothing and takes no
+number once the connection is gone (`SocketLink.over`). As soon as the reader meets that end, the
+session lets go of what it only awaits for the link (`SocketLink.lost`), for a handler may wait for it.
+A link that misses either deadline is aborted, without a close handshake. It ends the link and nothing
+else.
 
 The run service's frames do not wait for the handler [``service_passes_the_backlog``]: from the welcome
 on, the reader gives each that is not of a superseded link to the call it names
@@ -64,7 +67,13 @@ class OtherCatalogue(Exception):
 class Linked(Protocol):
     """What holds one link's end of the protocol (``ralphd.dist.worker.session.Session``)."""
 
+    over: Callable[[], bool]  # given by the link: whether its connection is gone (`SocketLink.over`)
+
     async def handle(self, message: str) -> None: ...
+
+    def let_go(self) -> None:
+        """The connection has ended, though frames may still be handled: give up what is only awaited
+        for it."""
 
     def close(self) -> None:
         """The link is over: send nothing more on it."""
@@ -113,6 +122,7 @@ class SocketLink:
         self.welcomed = False
         self.proven: NodeKey | None = None  # the key this link's `proof` was made with, if any
         self.cause: str | None = None  # why this end aborted it for silence
+        self.lost: Callable[[], None] = lambda: None  # told when the reader meets the connection's end
         self.heard: float | None = None  # when its last frame came, from the welcome on, on the clock
         self.calls = calls.Calls()  # the run service's on this link
         self.served = serving.ServedCalls(self.calls, lambda: {"link": self.number, "attempt": self.attempt})
@@ -326,6 +336,11 @@ class SocketLink:
         if self.connection is not None:
             transport.abort(self.connection)
 
+    def over(self) -> bool:
+        """Whether the connection is gone or going, at either end's wish. It is true before the reader
+        has met the end, and while a handler that waits keeps `serve` from returning."""
+        return self.connection.transport.is_closing() or self.connection.state.name != "OPEN"
+
     async def serve(self, handle: Handle, *first: str) -> bool:
         """Hand every frame of this link to `handle` until it ends, `first` (its `welcome`) before
         those still to be read; whether there was any."""
@@ -383,6 +398,7 @@ class SocketLink:
             self.watch.cancel()  # the connection is over: no silence is left to find
             if isinstance(exc, Unacceptable):
                 self.abort()  # a frame of the run service's that ends the link does so now
+            self.lost()  # at once: the handler may be waiting for what the session is to let go of
             inbox.put_nowait(exc)
 
     def _serve_call(self, message: str) -> None:
@@ -467,6 +483,8 @@ async def stay_linked(
             try:
                 link = await greet(scanner, dial, delay=delay)
                 linked = session(link.send)
+                linked.over = link.over
+                link.lost = linked.let_go
                 try:
                     welcome = await link.welcome()
                     failures = 0

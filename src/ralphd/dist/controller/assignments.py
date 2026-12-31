@@ -137,8 +137,10 @@ def dispatch(controller: Controller, ledger: Ledger) -> None:
 
 def require_run(view: View, run: str) -> None:
     """Refuse ``run_not_found`` what names a run that no row of `jobs` or of `runs` names (B.2)."""
-    named = view.one("SELECT 1 FROM jobs WHERE run_id = ? UNION ALL SELECT 1 FROM runs WHERE run_id = ?", (run, run))
-    if named is None:
+    # `runs` is asked by its key; only a run it does not name is looked for in `jobs`, which has none
+    if view.one("SELECT 1 FROM runs WHERE run_id = ?", (run,)) is not None:
+        return
+    if view.one("SELECT 1 FROM jobs WHERE run_id = ?", (run,)) is None:
         raise admin.Refused("run_not_found")
 
 
@@ -203,7 +205,7 @@ def _barred(view: View, assigned: Mapping[str, Any]) -> bool:
     return bool(
         stop_causes(view)
         or held_causes(view, assigned["run"])
-        or view.one("SELECT 1 FROM verdicts WHERE assignment_id = ?", (assigned["assignment"],))
+        or completion.has_verdict(view, assigned["assignment"])
     )
 
 

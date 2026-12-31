@@ -4,6 +4,8 @@
 real filesystem; `ops` lists each one that returned, in order, with the path it acted on (a rename
 also carries its target).
 
+`PowerLossFilesystem` also keeps what a power loss would leave, and leaves that when told to.
+
 `StandInLock` is for a fake engine that runs in the test's process under a stand-in process's pid. It
 makes the stand-in a real holder of the run's lock, as an engine's own process is.
 """
@@ -12,6 +14,7 @@ from __future__ import annotations
 
 import fcntl
 import os
+import shutil
 from typing import NamedTuple
 
 from ralphd.dist.lock import RunLock, lock_path
@@ -89,6 +92,81 @@ class RecordingFilesystem(Filesystem):
     def unlink(self, path: str) -> None:
         super().unlink(path)
         self.ops.append(Op("unlink", path))
+
+
+class _Synced:
+    """One file, with its content as last synced."""
+
+    def __init__(self, content: bytes = b"") -> None:
+        self.content = content
+
+
+class PowerLossFilesystem(RecordingFilesystem):
+    """What a power loss leaves of the tree under `root`: of a directory the entries it had at its last
+    `fsync_dir`, of a file the content it had at its last `fsync`.
+
+    What is there when this is made counts as durable, and `root` itself always is. Only what goes
+    through this object is synced: a file written past it is lost unless it was there at the start.
+    """
+
+    def __init__(self, root: str | os.PathLike[str]) -> None:
+        super().__init__()
+        self.root = os.path.abspath(root)
+        self._take_as_durable()
+
+    def _take_as_durable(self) -> None:
+        self._files: dict[int, _Synced] = {}  # inode -> the file that has it now
+        # directory -> the entries a power loss leaves: a file, or None for a directory
+        self._entries: dict[str, dict[str, _Synced | None]] = {}
+        for directory, _, names in os.walk(self.root):
+            for name in names:
+                path = os.path.join(directory, name)
+                with open(path, "rb") as handle:
+                    self._files[os.stat(path).st_ino] = _Synced(handle.read())
+            self._entries[directory] = self._listed(directory)
+
+    def _listed(self, directory: str) -> dict[str, _Synced | None]:
+        with os.scandir(directory) as entries:
+            return {
+                entry.name: None if entry.is_dir() else self._files.setdefault(entry.inode(), _Synced())
+                for entry in entries
+            }
+
+    def create(self, path: str) -> int:
+        fd = super().create(path)
+        self._files[os.fstat(fd).st_ino] = _Synced()  # a new file, even where its inode was another's
+        return fd
+
+    def create_temp(self, directory: str, name: str) -> tuple[int, str]:
+        fd, path = super().create_temp(directory, name)
+        self._files[os.fstat(fd).st_ino] = _Synced()
+        return fd, path
+
+    def fsync(self, fd: int) -> None:
+        super().fsync(fd)
+        with open(self._open[fd], "rb") as handle:
+            self._files.setdefault(os.fstat(fd).st_ino, _Synced()).content = handle.read()
+
+    def fsync_dir(self, directory: str) -> None:
+        super().fsync_dir(directory)
+        self._entries[os.path.abspath(directory)] = self._listed(directory)
+
+    def power_loss(self) -> None:
+        """Leave under `root` only what is durable."""
+        shutil.rmtree(self.root)
+        os.mkdir(self.root)
+        self._restore(self.root)
+        self._take_as_durable()
+
+    def _restore(self, directory: str) -> None:
+        for name, file in self._entries.get(directory, {}).items():
+            path = os.path.join(directory, name)
+            if file is None:
+                os.mkdir(path)
+                self._restore(path)
+            else:
+                with open(path, "wb") as handle:
+                    handle.write(file.content)
 
 
 class _SharedLock(RunLock):
