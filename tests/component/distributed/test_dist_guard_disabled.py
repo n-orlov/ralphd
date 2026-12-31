@@ -28,6 +28,7 @@ from ralphd.dist.protocol import seam
 from ralphd.testing.distfake import nominated
 from tests.component.distributed.test_dist_guard_inventory import (
     MODULES,
+    fencing_rows,
     outside_rows,
     run_witness,
     table_rows,
@@ -297,6 +298,12 @@ NOMINATED_WAVE: dict[tuple[str, str], str] = {
         "service: a history read's 503 did not say that the history is unavailable",
 }
 
+# the guards of the journal and of fencing, in the same columns
+NOMINATED_FENCING: dict[tuple[str, str], str] = {
+    ("controller_time", "a_wall_clock_set_back"):
+        "drain: a wall clock set back left a stored expiry undue after its grace had passed",
+}
+
 
 def kill_problems(
     category: str, guards: list[str], nominated: str, failed: list[AssertionError], bypassed: dict[str, int]
@@ -392,11 +399,12 @@ def test_every_guard_outside_the_table_has_its_nomination_in_its_category() -> N
 
 def wave() -> list:
     found = []
-    for guard, category, codes, node in wave_rows():
-        variant = node.rpartition("[")[2].rstrip("]")
-        found.append(
-            pytest.param(guard, category, codes, node, NOMINATED_WAVE[guard, variant], id=f"{guard}-{variant}")
-        )
+    for listed, nominations in ((wave_rows(), NOMINATED_WAVE), (fencing_rows(), NOMINATED_FENCING)):
+        for guard, category, codes, node in listed:
+            variant = node.rpartition("[")[2].rstrip("]")
+            found.append(
+                pytest.param(guard, category, codes, node, nominations[guard, variant], id=f"{guard}-{variant}")
+            )
     return found
 
 

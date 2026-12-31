@@ -1091,10 +1091,14 @@ CALLS: dict[str, str] = {
     "worker.link.SocketLink.authenticate": "SocketLink._opening*2 !mismatch_reaches_the_stop",
     "worker.link.SocketLink._opening": "protocol.frames.fits_the_opening protocol.frames.decode_frame",
     "worker.scan.Scanner._fitted": "!oversize_notice_is_fixed_size",
+    "protocol.clock.ControllerTime.now": "!controller_time",
 }
 
 # the required entry points, each with the guards it has to reach: what the outside world drives
 ENTRIES: dict[str, str] = {
+    # a reading of the controller's time, which no process takes yet
+    "protocol.clock.ControllerTime.now":
+        "controller_time",
     # a command of the client
     "client.cli.main":
         "no_plaintext_off_loopback token_stays_with_context",

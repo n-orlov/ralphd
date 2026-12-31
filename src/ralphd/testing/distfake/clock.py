@@ -10,6 +10,9 @@ A callback runs inline. A coroutine that a timer wakes (from `sleep`) resumes on
 loop next turns, so a timer it arms then is measured from the time the clock has reached by then:
 to follow a periodic coroutine, step with `advance_to_next_deadline()` and let the loop turn
 between steps.
+
+`suspend(seconds)` suspends the machine: `boottime_ns()` and `time()` move on, while `monotonic()` and
+the timers stand still.
 """
 
 from __future__ import annotations
@@ -36,6 +39,7 @@ class FakeClock:
         """`start` is the first `monotonic()` reading and `epoch` the first `time()` reading."""
         self._start = self._now = float(start)
         self._epoch = float(epoch)
+        self._suspended = 0.0
         self._armed: list[tuple[float, int, FakeTimer]] = []
         self._order = itertools.count()
 
@@ -43,7 +47,15 @@ class FakeClock:
         return self._now
 
     def time(self) -> float:
-        return self._epoch + (self._now - self._start)
+        return self._epoch + (self._now - self._start) + self._suspended
+
+    def boottime_ns(self) -> int:
+        return round((self._now + self._suspended) * 1_000_000_000)
+
+    def suspend(self, seconds: float) -> None:
+        if not (math.isfinite(seconds) and seconds >= 0):
+            raise ValueError(f"time only moves forward, by a finite amount: {seconds!r}")
+        self._suspended += seconds
 
     def call_later(self, delay: float, callback: Callable[[], object]) -> FakeTimer:
         """A delay of zero or less is due now, but still runs only at the next advance."""

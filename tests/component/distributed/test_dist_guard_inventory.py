@@ -9,7 +9,8 @@ decision was reached.
 
 The guards of the authenticated controller are held by one comparison more (G.3): their registry, their
 map here, the ids the page's section on P names, the guards' tables of that page and the ids the code
-asks about are one set.
+asks about are one set. The guards of the journal and of fencing are a third inventory, `FENCING_GUARDS`,
+with witnesses in the same form.
 """
 
 from __future__ import annotations
@@ -31,6 +32,7 @@ needs.require_websockets()
 
 from ralphd.dist.controller.guards import (
     CATEGORIES,
+    FENCING_GUARDS,
     GUARDS,
     P_GUARDS,
     REFUSAL,
@@ -240,6 +242,11 @@ stall_is_blocked_output service history an_idle_and_an_offline_stream
 no_token_per_restart mint writes a_restart_after_the_mark
 """
 
+# the guards of the journal and of fencing, in OUTSIDE's columns
+FENCING = """
+controller_time drain time a_wall_clock_set_back
+"""
+
 
 def table_rows() -> list[tuple[list[str], str, str]]:
     """F.2's table in its own order: each row's guards, its category and its witness's node."""
@@ -267,13 +274,17 @@ def wave_rows() -> list[tuple[str, str, tuple[str, ...], str]]:
     return outside_rows(WAVE)
 
 
+def fencing_rows() -> list[tuple[str, str, tuple[str, ...], str]]:
+    return outside_rows(FENCING)
+
+
 def expected_map() -> dict[str, list[tuple]]:
     """Guard id -> what the registry must say of each of its witnesses: (node, category, codes)."""
     found: dict[str, list[tuple]] = {}
     for ids, category, node in table_rows():
         for guard in ids:
             found.setdefault(guard, []).append((node, category, ()))
-    for listed in (outside_rows(), wave_rows()):
+    for listed in (outside_rows(), wave_rows(), fencing_rows()):
         assert found.keys().isdisjoint(guard for guard, *_ in listed), "a guard is listed again"
         for guard, category, codes, node in listed:
             found.setdefault(guard, []).append((node, category, codes))
@@ -312,11 +323,13 @@ def test_this_wave_s_guards_are_an_inventory_beside_f2_s() -> None:
     table = {guard for ids, _, _ in table_rows() for guard in ids}
     outside = {guard for guard, *_ in outside_rows()}
     wave = {guard for guard, *_ in wave_rows()}
+    fencing = {guard for guard, *_ in fencing_rows()}
 
     assert (len(table_rows()), len(outside)) == (TABLE_WITNESSES, OUTSIDE_GUARDS)
     assert wave and wave.isdisjoint(table | outside)
-    assert set(GUARDS) == table | outside | wave
-    assert (set(P_GUARDS), set(WAVE_GUARDS)) == (table | outside, wave)
+    assert fencing and fencing.isdisjoint(table | outside | wave)
+    assert set(GUARDS) == table | outside | wave | fencing
+    assert (set(P_GUARDS), set(WAVE_GUARDS), set(FENCING_GUARDS)) == (table | outside, wave, fencing)
 
 
 def altered(guard: str, index: int, **fields) -> tuple[Witness, ...]:
@@ -508,7 +521,7 @@ def five_lists(
 ) -> dict[str, set[str]]:
     """This wave's ids as each of the five has them; an argument stands in for the live one."""
     page = DOC.read_text(encoding="utf-8") if page is None else page
-    others = p_ids()
+    others = p_ids() | {guard for guard, *_ in fencing_rows()}
     return dict(
         zip(
             FIVE,

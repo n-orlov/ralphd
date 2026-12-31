@@ -23,8 +23,8 @@ classification of a frame the codec refuses, ``stale`` that of a frame of a link
 the node's).
 
 The guards of the authenticated controller (ids of the v1.0-b1 contract) are an inventory of their
-own, `WAVE_GUARDS`, beside `P_GUARDS`: each has witnesses of the same form and the same categories, and
-`GUARDS` holds both.
+own, `WAVE_GUARDS`, beside `P_GUARDS`: each has witnesses of the same form and the same categories. Those of
+the journal and of the fencing of launches are a third, `FENCING_GUARDS`. `GUARDS` holds all three.
 
 This module is data. Nothing in the package reads it, and it names tests without importing them.
 """
@@ -422,4 +422,8 @@ WAVE_GUARDS: dict[str, tuple[Witness, ...]] = {
     ),
 }
 
-GUARDS: dict[str, tuple[Witness, ...]] = {**P_GUARDS, **WAVE_GUARDS}
+FENCING_GUARDS: dict[str, tuple[Witness, ...]] = {
+    "controller_time": (_row("time", "controller_time", "a_wall_clock_set_back", DRAIN),),
+}
+
+GUARDS: dict[str, tuple[Witness, ...]] = {**P_GUARDS, **WAVE_GUARDS, **FENCING_GUARDS}

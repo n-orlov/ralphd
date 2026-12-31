@@ -1058,7 +1058,29 @@ default, so a composition that leaves it out fails instead of running on real ti
 `ralphd.dist.protocol.clock` defines it: monotonic seconds for every deadline and interval, wall-clock
 seconds for a time an operator reads, one-shot timers that can be cancelled and a sleep. `SystemClock`
 is the real one. The test support's `ralphd.testing.distfake.clock` stands still until a test moves it,
-by a number of seconds or to the next armed deadline, and runs timers in deadline order only then.
+by a number of seconds or to the next armed deadline, and runs timers in deadline order only then. It can
+also be suspended: its boot-time reading and wall clock move on while its monotonic seconds and timers
+stand still.
+
+#### Controller time
+
+Every reading the journal keeps, and every deadline that outlives a process, is in **controller time**:
+`ralphd.dist.protocol.clock.ControllerTime`, in whole microseconds since the Unix epoch. No controller
+takes it yet. At its start the wall clock is read once, and the later of that and the journal's last
+reading is taken. From then on the time that has passed is added by a clock that also counts suspension
+(`CLOCK_BOOTTIME` on Linux, the `boottime_ns` of `Clock`; the monotonic clock leaves suspension out). So
+controller time never goes back, survives a restart and a reboot, and compares with a stored expiry; a
+wall clock that is set while the process runs does not move it [`controller_time`]. A controller machine
+whose wall clock is wrong at a start is outside this guarantee.
+
+A timer for an expiry is set to the difference and reads controller time again when it fires, so it never
+runs before the expiry. The loop's timers stand still while the machine is suspended and nothing tells a
+process that it woke, so the timer is set to at most 5 seconds at a time: an expiry that passed during a
+suspension is seen within 5 seconds after the wake.
+
+Intervals inside one process (heartbeats, backoff, retransmission) stay on the monotonic seconds. No
+other module of `ralphd.dist` reads a clock that did not already before the journal, which
+`tests/unit/test_dist_clock_readers.py` holds.
 
 ### The run-dir lock
 
@@ -3165,6 +3187,12 @@ The guards of the authenticated controller are an inventory of their own beside 
 | [`upgrade_needs_drain`] | `upgrade_needs_drain` |
 | [`unlisted_route_refused`] | `unlisted_route` |
 
+The guards of the journal and of the fencing of launches are a third inventory:
+
+| Category of the kill | Guards of the journal and of fencing |
+|---|---|
+| the drain contract | [`controller_time`] |
+
 A guard whose kill is none of those has a category named for what breaks:
 
 | Category of the kill | Guards of the authenticated controller |
@@ -3212,7 +3240,8 @@ Each other guard has its own such scenario, `test_guard_<guard>[<variant>]`, and
 binding, the target a result names, an event and a completion tuple. The same test module runs each
 one clean and then with its guard switched off, and a kill also needs the guard to have been asked at
 the transition the scenario nominates. The authenticated controller's guards have such scenarios too, in
-the registry, the test's map and the disabled runs, and are counted apart from P's.
+the registry, the test's map and the disabled runs, and are counted apart from P's. So are those of the
+journal and of fencing, whose registry is `FENCING_GUARDS`.
 
 ## The refusal and hold matrix (D.3)
 
