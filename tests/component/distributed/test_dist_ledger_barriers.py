@@ -305,6 +305,12 @@ async def node(point: str, *, kind: type[Node] = Node, engine: list[str] = proce
             one.close()
 
 
+async def shown_records(one: Node) -> list[dict]:
+    """The worker's records, from one listing that shows any: a listing of the directory can miss a
+    file that a live worker is replacing at that moment."""
+    return await wait_for_event_async(lambda: one.records() or None, what="a listing that shows the record")
+
+
 KILLS = [
     (BEFORE_COMMIT, False),
     (BEFORE_SEND, False),
@@ -348,7 +354,7 @@ async def test_a_controller_killed_at_an_assignment_boundary(point: str, worker_
         if point == BEFORE_RECORD:
             assert [frame["type"] for frame in one.sent] == ["assignment"] and one.records() == []
         if point == BEFORE_ACCEPTED:
-            assert [record["state"] for record in one.records()] == ["pending"] and one.answered == []
+            assert [record["state"] for record in await shown_records(one)] == ["pending"] and one.answered == []
         before, asked = len(one.sent), one.asked(FAULTED)
 
         await one.start_controller("none", port)
@@ -385,7 +391,7 @@ async def test_a_controller_killed_at_an_assignment_boundary(point: str, worker_
             (assignment, FAULTED, 1, PAYLOAD)
         ]
         assert {frame["assignment"] for frame in one.sent} == {assignment}
-        assert [record["assignment"] for record in one.records()] == [assignment]
+        assert [record["assignment"] for record in await shown_records(one)] == [assignment]
         assert (one.spawned(FAULTED), len(one.oracle(FAULTED, "start")), len(one.oracle(FAULTED, "lock"))) == (1, 1, 1)
         assert one.rows("SELECT * FROM holds") == [] and one.rows("SELECT * FROM stop") == []
 
