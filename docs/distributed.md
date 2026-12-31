@@ -974,6 +974,43 @@ at the path. A mark that may be there and cannot be looked at, opened, read or c
 not one of the three forms, is refused `mark_unreadable`, naming the file; a greater `format` is refused
 `mark_newer_schema`.
 
+### The start table
+
+`ralphd.dist.store.startup` says what a start does with the journal, the mark and the catalogue it found.
+The controller's start does not ask it yet. `decide` is a pure function over what was read, all of it
+before anything is written: the first row that matches decides. The **torn tail** of the journal (what
+follows its last entry, if the mark doesn't count it and no whole line comes after it) is left out of the
+count, and one whole entry past the mark counts as if the mark were on it.
+
+| # | Found | Action | Refusal |
+|---|---|---|---|
+| 0 | a mark that is there, or may be, and can't be read or is damaged, or has a newer format; also for `--init` and an upgrade | none | `mark_unreadable`, `mark_newer_schema` |
+| 1 | the mark says `initialising` | `--init` begins again (`begin_again`), if the journal is missing or has the mark's journal id and no entry but `init`, and the catalogue is missing or exactly the initial one with the mark's catalogue id and no later change (what is only in a `-wal` counts as there, a `-wal` without its catalogue as a later change) | `init_unfinished` |
+| 2 | the mark says `upgrading` | `continue_upgrade`, if the journal is missing or has the mark's journal id, and the catalogue passes a1's checks and is b1's or carries that id | `upgrade_unfinished` |
+| 3 | no mark and no journal | `upgrade` for a catalogue of b1's version (2) that passes a1's checks | `not_initialised` with no catalogue, `mark_missing` with any other (a version 1 catalogue is said to be upgraded by b1's version first) |
+| 4 | no journal | none | `journal_missing` |
+| 5 | a journal whose first bad line has a newer format or an unknown fact, or that can't be read, breaks the chain of digests or has no `init` where it must be | none | `journal_newer_schema`, `journal_unreadable` |
+| 6 | no mark, or one of another journal id | none | `mark_missing` |
+| 7 | fewer entries than the mark counts, or another digest at that count | none | `journal_rolled_back` |
+| 8 | more than one entry past the mark | none | `mark_behind` |
+| 9 | no catalogue, or an empty one (a1's `catalogue_empty`) | none | `catalogue_missing` |
+| 10 | a catalogue that a1's checks refuse for another reason | none | `catalogue_unusable` |
+| 11 | another catalogue id, or a position the journal has with another digest | none | `catalogue_foreign` |
+| 12 | a position past the journal's end | none | `catalogue_ahead` |
+| 13 | an earlier version, or more than one entry behind | none | `catalogue_old` |
+| 14 | exactly one entry behind | `apply_last_entry`, if every statement of that entry applies to a private copy that then passes the consistency check | `catalogue_old` |
+| 15 | anything else | `start` | |
+
+A refusal names the case, both positions where it compares them and that nothing was changed; where a1's
+checks refused the catalogue, their reason stands underneath. Past rows 0 to 2, `--init` makes the stores
+(`initialise`) where no mark, journal, catalogue or `-wal` is; over finished stores that match and hold
+nothing but `init` it answers with their catalogue id (`keep`) and changes nothing; over anything else it
+refuses `already_initialised`.
+
+Before `start` or `apply_last_entry` acts, the torn tail is cut, the journal is synced again and the mark
+is moved to its end. Row 14 then applies all statements of the entry, the excepted ones too, and the
+catalogue's new position in one transaction.
+
 ## The protocol P
 
 The sections of the protocol: records and fields, durable writes, the ledger and the codec,

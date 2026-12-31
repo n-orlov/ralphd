@@ -1367,8 +1367,10 @@ INTERFACES = {"protocol.clock.Clock"}
 # the fake engine stands for the engine, so no line of the package asks about these
 ENGINE_GUARDS = {"source_before_identity"}
 # the statements no `Write` holds: the ledger's own generation, and what runs before there is a ledger.
-# They write no other table
-OUTSIDE_THE_LEDGER = (LEDGER_COMMIT, "store.catalogue.create_catalogue", "store.catalogue.migrate")
+# They write no other table that their own source names; the start table's row 14 runs those of the
+# journal's last entry
+OUTSIDE_THE_LEDGER = (
+    LEDGER_COMMIT, "store.catalogue.create_catalogue", "store.catalogue.migrate", "store.startup.apply_entry")
 # those, what else could write past a transition, and the only functions that may name each. `.name` is an
 # attribute of whatever holds it
 ALONE: dict[str, str] = {
@@ -1392,12 +1394,15 @@ ALONE: dict[str, str] = {
     " controller.start.open_for_recovery store.backup.backup",
     "controller.start.init_catalogue": "_init",
     "controller.start.open_catalogue": "_start",
+    "store.startup.apply_entry": "apply_last_entry",
+    "store.startup.apply_last_entry": "",
 }
 # what runs a statement its own source does not show to be a read: a `Write`'s, a `View`'s (which SQLite
 # holds to reads), the schema's, and a read put together or handed in
 RUNS_UNSAID = {
     LEDGER_COMMIT, "controller.ledger.View.execute", "store.catalogue.create_catalogue", "store.catalogue.migrate",
     "store.catalogue._pragma", "store.catalogue._probe_writable", "store.listing.list_page",
+    "store.startup.apply_entry",
 }
 
 

@@ -1,0 +1,467 @@
+"""The start table (P.3) as a pure function, `store/startup.py`, and the actions it has of its own."""
+
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+import errno
+import hashlib
+import os
+import re
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from ralphd.dist.protocol import codec
+from ralphd.dist.protocol.durable import UnreadableRecord
+from ralphd.dist.store import classify as cls
+from ralphd.dist.store import journal, mark, startup
+from ralphd.dist.store.journal import Statement
+from ralphd.dist.store.mark import Mark, MarkRefused
+from ralphd.dist.store.startup import Catalogue, Found, Paths
+from ralphd.testing.distfake.faults import FaultingFilesystem
+from ralphd.testing.distfake.fs import PowerLossFilesystem
+
+JOURNAL = "1" * 32
+CATALOGUE = "0" * 32
+OTHER = "2" * 32
+PATHS = Paths("/marks/mark.json", "/journal/journal.jsonl", "/state/catalogue.db")
+
+
+def lines(count: int, journal_id: str = JOURNAL) -> list[bytes]:
+    """A journal of `count` entries: `init`, then changes of one table."""
+    previous, out = None, []
+    for position in range(1, count + 1):
+        if position == 1:
+            statements, facts = [], [journal.init_fact(journal_id, CATALOGUE)]
+        else:
+            statements = [Statement("INSERT INTO t VALUES (?)", (position,))]
+            facts = [{"fact": "reserve", "run": f"run-{position}", "epoch": 1}]
+        entry, line = journal.encode(position, previous, position, statements, facts)
+        previous = entry.digest
+        out.append(line)
+    return out
+
+
+def reading(count: int, journal_id: str = JOURNAL, tail: bytes = b"") -> journal.Reading:
+    return journal.scan(b"".join(lines(count, journal_id)) + tail)
+
+
+THREE = reading(3)
+INIT = reading(1)
+TORN = b'{"half'
+
+
+def ready(entries: int, journal_id: str = JOURNAL, digest: str | None = None) -> Mark:
+    return Mark(mark.READY, journal_id, entries, digest or THREE.entries[entries - 1].digest)
+
+
+INITIALISING = Mark(mark.INITIALISING, JOURNAL, catalogue=CATALOGUE)
+UPGRADING = Mark(mark.UPGRADING, JOURNAL)
+
+
+def at(position: int, **changes) -> Catalogue:
+    """A usable catalogue of this wave at `position` of `THREE`."""
+    digest = THREE.entries[position - 1].digest if 0 < position <= 3 else "f" * 64
+    found = Catalogue(None, catalogue_id=CATALOGUE, schema_version=3, position=position, digest=digest)
+    return dataclasses.replace(found, **changes)
+
+
+MISSING = Catalogue(cls.MISSING)
+EMPTY = Catalogue(cls.EMPTY, "zero-length file")
+CORRUPT = Catalogue(cls.CORRUPT, "integrity_check")
+B1 = Catalogue(None, catalogue_id=CATALOGUE, schema_version=2)
+A1 = Catalogue(None, catalogue_id=CATALOGUE, schema_version=1)
+INITIAL = Catalogue(None, catalogue_id=CATALOGUE, schema_version=3, position=1, initial=True)
+MIGRATED = Catalogue(None, catalogue_id=CATALOGUE, schema_version=3, journal_id=JOURNAL)
+
+
+def found(mark_found, journal_found, catalogue=MISSING, *, init=False) -> Found:
+    return Found(PATHS, mark_found, journal_found, catalogue, init)
+
+
+UNREADABLE_MARK = MarkRefused(mark.UNREADABLE, PATHS.mark, "cut")
+NEWER_MARK = MarkRefused(mark.NEWER, PATHS.mark, "format 2")
+UNREADABLE_JOURNAL = UnreadableRecord(PATHS.journal, "unreadable", "EIO")
+BAD_MIDDLE = journal.scan(lines(3)[0] + b"rubbish\n" + lines(3)[2])
+COUNTED_TORN = journal.scan(b"".join(lines(2)) + TORN)
+NOT_INIT = journal.scan(lines(2)[1])
+
+
+def newer_line() -> bytes:
+    """A whole line of a newer format, after `init`."""
+    body = {"position": 2, "previous": INIT.entries[0].digest, "format": 2, "clock": 2}
+    body["digest"] = hashlib.sha256(codec.canonical_dumps(body)).hexdigest()
+    return codec.canonical_dumps(body) + b"\n"
+
+
+NEWER_JOURNAL = journal.scan(lines(1)[0] + newer_line())
+
+R, S = startup.REFUSE, startup
+# name: what was found, the row that decides, the action, the refusal
+CASES: dict[str, tuple[Found, int, str, str | None]] = {
+    "mark unreadable": (found(UNREADABLE_MARK, THREE, at(3)), 0, R, "mark_unreadable"),
+    "mark newer": (found(NEWER_MARK, THREE, at(3)), 0, R, "mark_newer_schema"),
+    "mark unreadable beside no journal": (found(UNREADABLE_MARK, None, at(3)), 0, R, "mark_unreadable"),
+    "mark unreadable, init": (found(UNREADABLE_MARK, None, init=True), 0, R, "mark_unreadable"),
+    # row 1
+    "initialising, a start": (found(INITIALISING, None), 1, R, "init_unfinished"),
+    "initialising, init over nothing": (found(INITIALISING, None, init=True), 1, S.BEGIN_AGAIN, None),
+    "initialising, init over both": (found(INITIALISING, INIT, INITIAL, init=True), 1, S.BEGIN_AGAIN, None),
+    "initialising, init beside a torn tail": (
+        found(INITIALISING, reading(1, tail=TORN), init=True), 1, S.BEGIN_AGAIN, None),
+    "initialising, a later entry": (found(INITIALISING, reading(2), init=True), 1, R, "init_unfinished"),
+    "initialising, another journal": (found(INITIALISING, reading(1, OTHER), init=True), 1, R, "init_unfinished"),
+    "initialising, an empty journal": (found(INITIALISING, journal.scan(b""), init=True), 1, R, "init_unfinished"),
+    "initialising, an unreadable journal": (
+        found(INITIALISING, UNREADABLE_JOURNAL, init=True), 1, R, "init_unfinished"),
+    "initialising, a later change": (
+        found(INITIALISING, INIT, dataclasses.replace(INITIAL, initial=False), init=True), 1, R, "init_unfinished"),
+    "initialising, another catalogue": (
+        found(INITIALISING, INIT, dataclasses.replace(INITIAL, catalogue_id=OTHER), init=True),
+        1, R, "init_unfinished"),
+    "initialising, a -wal alone": (
+        found(INITIALISING, INIT, Catalogue(cls.MISSING, wal_alone=True), init=True), 1, R, "init_unfinished"),
+    "initialising, an empty catalogue": (found(INITIALISING, INIT, EMPTY, init=True), 1, R, "init_unfinished"),
+    # row 2
+    "upgrading, b1 untouched": (found(UPGRADING, None, B1), 2, S.CONTINUE_UPGRADE, None),
+    "upgrading, migrated": (found(UPGRADING, None, MIGRATED), 2, S.CONTINUE_UPGRADE, None),
+    "upgrading, both written": (found(UPGRADING, reading(2), MIGRATED), 2, S.CONTINUE_UPGRADE, None),
+    "upgrading, catalogue lost": (found(UPGRADING, reading(2), MISSING), 2, R, "upgrade_unfinished"),
+    "upgrading, catalogue corrupt": (found(UPGRADING, None, CORRUPT), 2, R, "upgrade_unfinished"),
+    "upgrading, another upgrade's catalogue": (
+        found(UPGRADING, None, dataclasses.replace(MIGRATED, journal_id=OTHER)), 2, R, "upgrade_unfinished"),
+    "upgrading, another journal": (found(UPGRADING, reading(2, OTHER), MIGRATED), 2, R, "upgrade_unfinished"),
+    "upgrading, an unreadable journal": (
+        found(UPGRADING, UNREADABLE_JOURNAL, MIGRATED), 2, R, "upgrade_unfinished"),
+    "upgrading, init": (found(UPGRADING, None, B1, init=True), 2, R, "upgrade_unfinished"),
+    # row 3
+    "nothing": (found(None, None), 3, R, "not_initialised"),
+    "b1": (found(None, None, B1), 3, S.UPGRADE, None),
+    "a1": (found(None, None, A1), 3, R, "mark_missing"),
+    "a catalogue of this wave alone": (found(None, None, at(3)), 3, R, "mark_missing"),
+    "a corrupt catalogue alone": (found(None, None, CORRUPT), 3, R, "mark_missing"),
+    "nothing, init": (found(None, None, init=True), 3, S.INITIALISE, None),
+    "b1, init": (found(None, None, B1, init=True), 3, R, "already_initialised"),
+    "a -wal alone, init": (
+        found(None, None, Catalogue(cls.MISSING, wal_alone=True), init=True), 3, R, "already_initialised"),
+    # rows 4 to 8
+    "journal missing beside an intact catalogue": (found(ready(3), None, at(3)), 4, R, "journal_missing"),
+    "journal of a newer format": (found(ready(1), NEWER_JOURNAL, at(1)), 5, R, "journal_newer_schema"),
+    "a bad line in the middle": (found(ready(3), BAD_MIDDLE, at(3)), 5, R, "journal_unreadable"),
+    "a counted line torn": (found(ready(3), COUNTED_TORN, at(3)), 5, R, "journal_unreadable"),
+    "no init first": (found(ready(1), NOT_INIT, at(1)), 5, R, "journal_unreadable"),
+    "journal unreadable": (found(ready(3), UNREADABLE_JOURNAL, at(3)), 5, R, "journal_unreadable"),
+    "a bad line and no mark": (found(None, BAD_MIDDLE, at(3)), 5, R, "journal_unreadable"),
+    "no mark beside a journal": (found(None, THREE, at(3)), 6, R, "mark_missing"),
+    "a torn journal and no mark": (found(None, journal.scan(TORN), at(3)), 6, R, "mark_missing"),
+    "another journal's mark": (found(ready(3, OTHER), THREE, at(3)), 6, R, "mark_missing"),
+    "another journal, and short": (found(ready(3, OTHER), reading(2), at(2)), 6, R, "mark_missing"),
+    "rolled back": (found(ready(3), reading(2), at(2)), 7, R, "journal_rolled_back"),
+    "another digest at the count": (found(ready(2, digest="e" * 64), THREE, at(3)), 7, R, "journal_rolled_back"),
+    "an empty journal": (found(ready(1), journal.scan(b""), at(1)), 7, R, "journal_rolled_back"),
+    "rolled back beside no catalogue": (found(ready(3), reading(2), MISSING), 7, R, "journal_rolled_back"),
+    "another digest, and two past": (found(ready(1, digest="e" * 64), THREE, at(3)), 7, R, "journal_rolled_back"),
+    "mark behind": (found(ready(1), THREE, at(3)), 8, R, "mark_behind"),
+    "mark behind, no catalogue": (found(ready(1), THREE, MISSING), 8, R, "mark_behind"),
+    # rows 9 to 12
+    "no catalogue": (found(ready(3), THREE, MISSING), 9, R, "catalogue_missing"),
+    "an empty catalogue": (found(ready(3), THREE, EMPTY), 9, R, "catalogue_missing"),
+    **{
+        f"a1 refuses: {reason}": (found(ready(3), THREE, Catalogue(reason, "why")), 10, R, "catalogue_unusable")
+        for reason in (
+            cls.CORRUPT, "catalogue_inconsistent", cls.UNREADABLE, cls.TOO_NEW, cls.UNSUPPORTED, cls.PATH_UNSUPPORTED)
+    },
+    "unusable, and another id": (
+        found(ready(3), THREE, dataclasses.replace(CORRUPT, catalogue_id=OTHER)), 10, R, "catalogue_unusable"),
+    "another id": (found(ready(3), THREE, at(3, catalogue_id=OTHER)), 11, R, "catalogue_foreign"),
+    "another digest": (found(ready(3), THREE, at(2, digest="e" * 64)), 11, R, "catalogue_foreign"),
+    "another id, and ahead": (found(ready(3), THREE, at(4, catalogue_id=OTHER)), 11, R, "catalogue_foreign"),
+    "another id, and old": (found(ready(3), THREE, at(1, catalogue_id=OTHER)), 11, R, "catalogue_foreign"),
+    "ahead": (found(ready(3), THREE, at(4)), 12, R, "catalogue_ahead"),
+    "ahead, of an earlier version": (found(ready(3), THREE, at(4, schema_version=2)), 12, R, "catalogue_ahead"),
+    # rows 13 to 15
+    "b1's beside a journal": (found(ready(3), THREE, B1), 13, R, "catalogue_old"),
+    "an earlier version, one behind": (
+        found(ready(3), THREE, at(2, schema_version=2, fits=True)), 13, R, "catalogue_old"),
+    "two behind": (found(ready(3), THREE, at(1, fits=True)), 13, R, "catalogue_old"),
+    "one behind": (found(ready(3), THREE, at(2, fits=True)), 14, S.APPLY_LAST_ENTRY, None),
+    "one behind, past the mark": (found(ready(2), THREE, at(2, fits=True)), 14, S.APPLY_LAST_ENTRY, None),
+    "one behind, does not fit": (found(ready(3), THREE, at(2, fits=False)), 14, R, "catalogue_old"),
+    "one behind, not tried": (found(ready(3), THREE, at(2)), 14, R, "catalogue_old"),
+    "at the mark": (found(ready(3), THREE, at(3)), 15, S.START, None),
+    "one past the mark": (found(ready(2), THREE, at(3)), 15, S.START, None),
+    "a torn tail": (found(ready(3), reading(3, tail=TORN), at(3)), 15, S.START, None),
+    # --init past the mark's own states
+    "init over finished empty stores": (found(ready(1), INIT, at(1), init=True), 15, S.KEEP, None),
+    "init over stores in use": (found(ready(3), THREE, at(3), init=True), 15, R, "already_initialised"),
+    "init over one past the mark": (found(ready(1), reading(2), at(2), init=True), 15, R, "already_initialised"),
+    "init over a rolled back journal": (
+        found(ready(3), reading(1), at(1), init=True), 7, R, "already_initialised"),
+    "init over a mark alone": (found(ready(1), None, init=True), 4, R, "already_initialised"),
+}
+
+
+def outcome(case: Found, rows=startup.ROWS):
+    try:
+        verdict = startup.decide(case, rows)
+    except Exception as exc:  # a table with a row gone may fail instead of answering
+        return type(exc).__name__
+    return verdict.row, verdict.action, verdict.reason
+
+
+@pytest.mark.parametrize("name", CASES)
+def test_the_first_matching_row_decides(name):
+    case, row, action, reason = CASES[name]
+    assert outcome(case) == (row, action, reason)
+
+
+def test_every_row_and_every_reason_has_a_case():
+    assert {row for _, row, _, _ in CASES.values()} == set(range(16))
+    assert {reason for _, _, _, reason in CASES.values() if reason} == set(startup.START_REASONS)
+    assert {action for _, _, action, _ in CASES.values()} == {
+        S.REFUSE, S.INITIALISE, S.BEGIN_AGAIN, S.UPGRADE, S.CONTINUE_UPGRADE, S.APPLY_LAST_ENTRY, S.START, S.KEEP}
+
+
+def test_the_rows_are_in_the_tables_order():
+    assert [row.__name__ for row in startup.ROWS] == [f"_row_{number}" for number in range(16)]
+
+
+@pytest.mark.parametrize("gone", range(16))
+def test_a_table_without_one_row_decides_a_case_otherwise(gone):
+    rows = startup.ROWS[:gone] + startup.ROWS[gone + 1:]
+    assert any(outcome(case, rows) != outcome(case) for case, *_ in CASES.values())
+
+
+def matching(case: Found) -> set[int]:
+    """The rows that would take `case` if they were asked first."""
+    out = set()
+    for number, row in enumerate(startup.ROWS):
+        with contextlib.suppress(Exception):  # a row that needs what an earlier one refused
+            if row(case) is not None:
+                out.add(number)
+    return out
+
+
+# pairs of rows that one state matches both, which the cases must therefore hold
+OVERLAPS = [(0, 4), (0, 15), (3, 4), (4, 9), (4, 15), (5, 6), (6, 7), (7, 8), (7, 9), (8, 9), (9, 10), (10, 11),
+            (11, 12), (11, 13), (12, 13), (13, 14), (13, 15), (14, 15)]
+
+
+@pytest.mark.parametrize("first, second", OVERLAPS)
+def test_two_rows_swapped_decide_a_case_otherwise(first, second):
+    assert any({first, second} <= matching(case) and min(matching(case)) == first for case, *_ in CASES.values())
+    rows = list(startup.ROWS)
+    rows[first], rows[second] = rows[second], rows[first]
+    assert any(outcome(case, tuple(rows)) != outcome(case) for case, *_ in CASES.values())
+
+
+@pytest.mark.parametrize("catalogue, row, reason", [
+    (MISSING, 9, "catalogue_missing"),
+    (EMPTY, 9, "catalogue_missing"),
+    (CORRUPT, 10, "catalogue_unusable"),
+    (at(3, catalogue_id=OTHER), 11, "catalogue_foreign"),
+    (at(4), 12, "catalogue_ahead"),
+    (at(1), 13, "catalogue_old"),
+    (at(2, fits=False), 14, "catalogue_old"),
+], ids=["missing", "empty", "unusable", "foreign", "ahead", "old", "does-not-fit"])
+def test_a_torn_tail_is_left_out_before_the_catalogue_is_judged(catalogue, row, reason):
+    torn = reading(3, tail=TORN)
+    assert torn.torn_tail(3)
+    assert outcome(found(ready(3), torn, catalogue)) == (row, S.REFUSE, reason)
+
+
+@pytest.mark.parametrize("name", [name for name, case in CASES.items() if case[3]])
+def test_a_refusal_names_the_case_and_says_that_nothing_was_changed(name):
+    case, *_, reason = CASES[name]
+    verdict = startup.decide(case)
+    with pytest.raises(startup.Refused) as refused:
+        startup.refuse(verdict)
+    assert str(refused.value).startswith(f"{reason}: ")
+    assert str(refused.value).endswith("; nothing was changed")
+    assert refused.value.reason == reason
+    underneath = case.catalogue.reason
+    if refused.value.underneath is not None:
+        assert refused.value.underneath == underneath
+
+
+@pytest.mark.parametrize("name, said", [
+    ("rolled back", ("counts 3 entries", "holds 2")),
+    ("another digest at the count", ("counts 2 entries", "holds 3", "at entry 2")),
+    ("mark behind", ("holds 3 entries", "counts 1")),
+    ("another digest", ("at position 2", "ends at 3")),
+    ("ahead", ("at position 4", "ends at 3")),
+    ("two behind", ("at position 1", "ends at 3")),
+    ("b1's beside a journal", ("holds no position", "ends at 3")),
+    ("one behind, does not fit", ("at position 2", "ends at 3")),
+    ("a1", ("b1's version upgrades it first",)),
+    ("initialising, a start", ("`--init` begins it again", PATHS.mark)),
+    ("initialising, a later entry", ("`--init` can't begin it again", PATHS.journal)),
+    ("mark unreadable", (PATHS.mark,)),
+    ("a bad line in the middle", ("at entry 2",)),
+    ("a corrupt catalogue alone", ("catalogue_corrupt: integrity_check",)),
+    ("a1 refuses: catalogue_too_new", ("catalogue_too_new: why",)),
+    ("init over a rolled back journal", ("journal_rolled_back",)),
+])
+def test_a_refusal_says_what_it_compared(name, said):
+    detail = startup.decide(CASES[name][0]).detail
+    for part in said:
+        assert part in detail
+
+
+# --- the actions -------------------------------------------------------------------------------------
+
+
+class Disk(FaultingFilesystem, PowerLossFilesystem):
+    pass
+
+
+def stores(root: Path) -> Found:
+    """A journal of three entries and a torn tail, under a mark that counts two."""
+    paths = Paths(str(root / "marks" / "mark.json"), str(root / "journal" / "journal.jsonl"), str(root / "catalogue.db"))
+    for one in (paths.mark, paths.journal):
+        Path(one).parent.mkdir()
+    Path(paths.journal).write_bytes(b"".join(lines(3)) + TORN)
+    mark.replace(paths.mark, ready(2))
+    return read(paths)
+
+
+def read(paths: Paths) -> Found:
+    return Found(paths, mark.read(paths.mark), journal.read(paths.journal), at(3))
+
+
+def test_a_start_cuts_the_torn_tail_and_moves_the_mark(tmp_path):
+    settled = startup.start(stores(tmp_path))
+    assert len(settled.entries) == 3
+    assert (tmp_path / "journal" / "journal.jsonl").read_bytes() == b"".join(lines(3))
+    assert mark.read(str(tmp_path / "marks" / "mark.json")) == ready(3)
+    assert os.listdir(tmp_path / "journal") == ["journal.jsonl"]
+    assert os.listdir(tmp_path / "marks") == ["mark.json"]
+
+
+def steps_of_a_start(root: Path) -> list[str]:
+    case = stores(root)
+    disk = Disk(root)
+    startup.start(case, disk)
+    return [step for step, _ in disk.tried]
+
+
+def test_a_start_that_fails_at_any_step_leaves_what_the_next_one_finishes(tmp_path):
+    (tmp_path / "clean").mkdir()
+    steps = steps_of_a_start(tmp_path / "clean")
+    assert {"truncate", "fsync", "fsync_dir", "write", "rename"} <= set(steps)
+    for number, step in enumerate(steps):
+        for lose in (False, True):
+            root = tmp_path / f"{number}-{lose}"
+            root.mkdir()
+            case = stores(root)
+            disk = Disk(root)
+            disk.failing = lambda at_step, path, disk=disk, number=number: len(disk.tried) - 1 == number
+            with pytest.raises(OSError) as raised:
+                startup.start(case, disk)
+            assert raised.value.errno == errno.EIO, step
+            if lose:
+                disk.power_loss()
+            again = read(case.paths)
+            assert startup.decide(again).action == S.START, (number, step, lose)
+            startup.start(again)
+            assert read(case.paths).journal == reading(3)
+            assert mark.read(case.paths.mark) == ready(3)
+
+
+@pytest.mark.parametrize("lose, left", [(False, 3), (True, 2)], ids=["the new mark stays", "the old mark is back"])
+def test_a_failed_directory_sync_after_the_marks_rename_leaves_either_mark(tmp_path, lose, left):
+    case = stores(tmp_path)
+    disk = Disk(tmp_path)
+    disk.failing = lambda step, path: step == "fsync_dir" and path == os.path.dirname(case.paths.mark)
+    with pytest.raises(OSError):
+        startup.start(case, disk)
+    assert [step for step, _ in disk.tried][-2:] == ["rename", "fsync_dir"]
+    if lose:
+        disk.power_loss()
+    again = read(case.paths)
+    assert again.mark == ready(left)
+    assert startup.decide(again).action == S.START
+    startup.start(again)
+    assert mark.read(case.paths.mark) == ready(3)
+
+
+def a_catalogue() -> sqlite3.Connection:
+    conn = sqlite3.connect(":memory:", isolation_level=None)
+    conn.execute("CREATE TABLE catalogue_meta (position INTEGER, digest TEXT)")
+    conn.execute("INSERT INTO catalogue_meta VALUES (2, 'two')")
+    conn.execute("CREATE TABLE t (x INTEGER PRIMARY KEY)")
+    conn.execute("INSERT INTO t VALUES (2)")
+    return conn
+
+
+def rows_of(conn: sqlite3.Connection) -> tuple[list, list]:
+    return (conn.execute("SELECT * FROM catalogue_meta").fetchall(), conn.execute("SELECT x FROM t").fetchall())
+
+
+def test_the_last_entry_is_applied_after_the_start_step(tmp_path):
+    case = stores(tmp_path)
+    conn = a_catalogue()
+    startup.apply_last_entry(case, conn)
+    assert rows_of(conn) == ([(3, THREE.entries[2].digest)], [(2,), (3,)])
+    assert mark.read(case.paths.mark) == ready(3)
+
+
+def test_an_entry_is_applied_whole_or_not_at_all():
+    conn = a_catalogue()
+    entry, _ = journal.encode(
+        4, "0" * 64, 4,
+        [Statement("INSERT INTO t VALUES (?)", (4,), counted=False), Statement("INSERT INTO t VALUES (?)", (2,))],
+        [],
+    )
+    with pytest.raises(sqlite3.IntegrityError):
+        startup.apply_entry(conn, entry)
+    assert rows_of(conn) == ([(2, "two")], [(2,)])
+    assert not conn.in_transaction
+    startup.apply_entry(conn, dataclasses.replace(entry, statements=entry.statements[:1]))
+    assert rows_of(conn) == ([(4, entry.digest)], [(2,), (4,)])
+
+
+NAMES = ("initialise", "begin_again", "upgrade", "continue_upgrade", "apply_last_entry", "start", "keep")
+
+
+@pytest.mark.parametrize("name", CASES)
+def test_the_one_function_of_the_action_is_called(name):
+    case, _, action, reason = CASES[name]
+    called = []
+    actions = startup.Actions(**{one: lambda given, one=one: called.append((one, given)) for one in NAMES})
+    if reason is None:
+        startup.perform(case, actions)
+        assert called == [(action, case)]
+    else:
+        with pytest.raises(startup.Refused):
+            startup.perform(case, actions)
+        assert called == []
+
+
+def test_keeping_finished_stores_answers_with_their_id():
+    assert startup.keep_id(CASES["init over finished empty stores"][0]) == CATALOGUE
+    assert [field.name for field in dataclasses.fields(startup.Actions)] == list(NAMES)
+
+
+# --- the page ----------------------------------------------------------------------------------------
+
+
+def documented() -> list[list[str]]:
+    page = (Path(__file__).resolve().parents[3] / "docs" / "distributed.md").read_text(encoding="utf-8")
+    section = page.split("\n### The start table\n", 1)[1].split("\n### ", 1)[0].split("\n## ", 1)[0]
+    return [re.split(r"(?<!\\)\|", line)[1:-1] for line in section.splitlines() if re.match(r"\| \d", line)]
+
+
+def test_the_page_has_the_table_with_the_reasons_of_the_code():
+    table = documented()
+    assert [int(row[0]) for row in table] == list(range(16))
+    named = {reason for row in table for reason in re.findall(r"`([a-z_]+)`", row[3])}
+    assert named | {startup.ALREADY_INITIALISED} == set(startup.START_REASONS)
+    by_row: dict[int, set[str]] = {}
+    for case, row, _, reason in CASES.values():
+        if reason and not case.init:
+            by_row.setdefault(row, set()).add(reason)
+    assert {number: set(re.findall(r"`([a-z_]+)`", row[3])) for number, row in enumerate(table)} == {
+        number: by_row.get(number, set()) for number in range(16)}
