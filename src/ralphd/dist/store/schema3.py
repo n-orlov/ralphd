@@ -229,7 +229,8 @@ STATEMENTS: tuple[str, ...] = (
         (ended = 'aborted' AND owner_job IS NOT NULL AND node IS NULL AND installation IS NULL))""",
     """ALTER TABLE runs ADD COLUMN ended_generation INTEGER CHECK
         ((ended_generation IS NULL) = (ended IS NULL) AND (ended_generation IS NULL OR ended_generation >= 1))""",
-    # P.9: an installation has at most one open outage; each epoch it covers has its own expiry
+    # P.9: an installation has at most one open outage; each epoch it covers has its own expiry,
+    # and is covered until its verdict
     """CREATE TABLE outages (
         outage_id INTEGER PRIMARY KEY CHECK (outage_id >= 1),
         installation TEXT NOT NULL REFERENCES nodes (installation),

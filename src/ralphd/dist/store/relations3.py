@@ -10,7 +10,8 @@ One that is not yet on is not checked; that package switches it on.
     such a binding. (The schema holds the rest of the form; ``pins`` refuses an assignment of such a
     run.)
 ``outage_cover``
-    an outage covers only epochs of its installation's assignments, and an open one only live epochs.
+    an outage, open or ended, covers only live epochs of its installation's assignments: a verdict takes
+    its epoch out of every outage. An ended one still covers a live epoch, which may be due by it.
     That a live epoch without a link has an outage is **no** relation of the store: a start finds none
     after an ordinary crash, and opens it.
 ``settled_intent``
@@ -31,7 +32,9 @@ from collections.abc import Callable, Iterator, Mapping
 from typing import Any, NamedTuple
 
 from ralphd.dist.protocol.causes import HOLD_CAUSES
+from ralphd.dist.protocol.codec import canonical_dumps
 from ralphd.dist.protocol.frames import ABORT_KIND
+from ralphd.dist.store.schema3 import ABORTED_ANSWER
 
 
 class Rule(NamedTuple):
@@ -74,7 +77,8 @@ def check(data: Data) -> Found:
 def permitted_under_a_hold(data: Data) -> Callable[[str, Mapping[str, Any]], bool]:
     """Whether a row of `table` may be written under a hold of its run (B.6): an abort's binding, and a
     verdict of P.10's rules 1 to 4. An assignment never, nor a holder's own outcome."""
-    intents = {(i["run_id"], i["epoch"]) for i in data["intents"]}
+    answered = {b["command_id"] for b in data["command_bindings"] if b["answer"] == ABORTED_ANSWER}
+    aborted = {(i["run_id"], i["epoch"]) for i in data["intents"] if i["command_id"] in answered}
     held = {(h["run_id"], h["cause"]) for table in ("holds", "hold_resolutions") for h in data[table]}
 
     def permitted(table: str, row: Mapping[str, Any]) -> bool:
@@ -86,10 +90,17 @@ def permitted_under_a_hold(data: Data) -> Callable[[str, Mapping[str, Any]], boo
             return True
         if row["cause"] in HOLD_CAUSES:  # rule 4, with the cause of a hold of this run
             return (row["run_id"], row["cause"]) in held
-        # rule 3
-        return row["cause"] is None and row["outcome"] == "aborted" and (row["run_id"], row["epoch"]) in intents
+        # rule 3: the holder answered an intent `aborted`, and no process was made (P.8.4). The outcome of
+        # an engine that ran, `aborted` by its signal included, is the holder's own (rule 5)
+        return (row["run_id"], row["epoch"]) in aborted and row["tuple_json"] == _never_started(row)
 
     return permitted
+
+
+def _never_started(row: Mapping[str, Any]) -> str:
+    """The one completion tuple of an abort that left no process, for the epoch of the verdict `row`."""
+    of = {"assignment": row["assignment_id"], "epoch": row["epoch"]}
+    return canonical_dumps({**of, "outcome": "aborted", "evidence": "cancelled", "final": 0}).decode()
 
 
 def _order(data: Data) -> Found:
@@ -153,8 +164,8 @@ def _outage_cover(data: Data) -> Iterator[str]:
         ident = f"outage {covered['outage_id']} covers run {key[0]} epoch {key[1]}"
         if assignment["installation"] != outage["installation"]:
             yield f"{ident}, which is not of its installation {outage['installation']}"
-        elif outage["ended"] is None and key in verdicts:
-            yield f"{ident}, which has its verdict, and is open"
+        elif key in verdicts:
+            yield f"{ident}, which has its verdict"
 
 
 def _settled_intent(data: Data) -> Iterator[str]:

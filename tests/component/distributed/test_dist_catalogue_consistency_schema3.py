@@ -24,6 +24,7 @@ from tests.component.distributed import test_dist_schema2 as version2
 pytestmark = pytest.mark.component
 
 ABORTED = '{"answer":"aborted","result":null}'
+ALREADY_EXITED = '{"answer":"already_exited","result":null}'
 PREPARED = ("outage_cover", "settled_intent", "restricted_run")
 
 
@@ -91,6 +92,20 @@ def _command(command: str, run: str, assignment: str | None, kind: str, answer: 
         ),
         version2._audit(audit, "local", kind, run, command),
     )
+
+
+def _answered(command: str, answer: str | None) -> tuple[str, ...]:
+    """`command` with another answer, its request binding in the state that goes with it."""
+    state = "pending" if answer is None else "final"
+    return (
+        f"UPDATE command_bindings SET answer = {_q(answer)} WHERE command_id = '{command}'",
+        f"UPDATE request_bindings SET state = '{state}' WHERE request_id = '{command}'",
+    )
+
+
+def _own_aborted(evidence: str) -> str:
+    """run-2's verdict as the holder's own `aborted`, of an engine that ran."""
+    return f"UPDATE verdicts SET tuple_json = '{_tuple('a-2', 'aborted', evidence, 0)}' WHERE run_id = 'run-2'"
 
 
 def _intent(command: str, run: str, assignment: str | None, disposition: str | None,
@@ -177,7 +192,9 @@ ROWS: tuple[str, ...] = (
     _insert("outages", "outage_id, installation, started, expiry, ended", 1, "inst-a", 100, 200, None),
     _covers(1, "run-1"),
     _insert("outages", "outage_id, installation, started, expiry, ended", 2, "inst-old", 50, 200, 70),
-    _covers(2, "run-o"),
+    # ended, and it still covers an epoch that is live
+    _insert("outages", "outage_id, installation, started, expiry, ended", 3, "inst-a", 20, 120, 40),
+    _covers(3, "run-1"),
     _restriction("run-2", 1, None),
     _restriction("run-3", 1, 5),
     _insert(
@@ -281,6 +298,13 @@ FIXTURES: tuple[tuple[tuple[str, ...], str, tuple[str, ...]], ...] = (
     (("held_run_frozen",), "aborted_without_an_intent", (
         f"UPDATE verdicts SET outcome = 'aborted', cause = NULL, final_position = 0,"
         f" tuple_json = '{_tuple('a-3', 'aborted', 'cancelled', 0)}' WHERE run_id = 'run-3'",)),
+    # P.10 rule 3 asks for P.8.4's answer and for an epoch that no process was made of
+    (("held_run_frozen",), "aborted_and_the_answer_is_pending", _answered("ab-2", None)),
+    (("held_run_frozen",), "aborted_and_another_answer", _answered("ab-2", ALREADY_EXITED)),
+    (("held_run_frozen",), "a_childs_aborted_and_the_answer_is_pending", (
+        *_answered("ab-2", None), _own_aborted("child"))),
+    (("held_run_frozen",), "a_childs_aborted_beside_the_answer", (_own_aborted("child"),)),
+    (("held_run_frozen",), "a_records_aborted_beside_the_answer", (_own_aborted("record"),)),
     (("held_run_frozen",), "uncertain", (_hold("run-u", "launch_ambiguous", None, 5),)),
     (("held_run_frozen",), "a_cause_no_hold_of_the_run_has", (
         "UPDATE verdicts SET cause = 'command_conflict' WHERE run_id = 'run-3'",)),
@@ -288,6 +312,11 @@ FIXTURES: tuple[tuple[tuple[str, ...], str, tuple[str, ...]], ...] = (
     (("held_run_frozen",), "an_assignment", ("UPDATE holds SET generation = 2 WHERE run_id = 'run-3'",)),
     (("outage_cover",), "an_epoch_of_another_installation", (_covers(2, "run-1"),)),
     (("outage_cover",), "a_settled_epoch_of_an_open_outage", (_covers(1, "run-3"),)),
+    (("outage_cover",), "a_settled_epoch_of_an_ended_outage", (_covers(3, "run-3"),)),
+    (("outage_cover",), "an_epoch_settled_before_its_ended_outage", (
+        "UPDATE verdicts SET clock = 90 WHERE run_id = 'run-3'",
+        _insert("outages", "outage_id, installation, started, expiry, ended", 4, "inst-a", 100, 200, 110),
+        _covers(4, "run-3"))),
     (("settled_intent",), "settled_without_a_disposition", (
         "UPDATE intents SET disposition = NULL WHERE command_id = 'ab-2'",)),
     (("settled_intent",), "a_disposition_before_the_verdict", (
@@ -345,6 +374,8 @@ def test_a_verdict_of_the_rules_1_to_4_stands_under_a_hold(tmp_path, all_on, cau
 @pytest.mark.parametrize("statements", [
     pytest.param(("DELETE FROM outage_epochs", "DELETE FROM outages"), id="a_live_epoch_without_an_outage"),
     pytest.param(("UPDATE verdicts SET final_position = 1 WHERE run_id = 'run-o'",), id="the_final_is_known"),
+    pytest.param((_own_aborted("child"), "UPDATE verdicts SET committed_generation = 9 WHERE run_id = 'run-2'"),
+                 id="a_holders_aborted_before_the_hold"),
     pytest.param((_restriction("run-1", 1, 4),), id="a_live_epoch_whose_restriction_is_over"),
 ])
 def test_what_is_no_relation_of_the_store_passes(tmp_path, all_on, statements):

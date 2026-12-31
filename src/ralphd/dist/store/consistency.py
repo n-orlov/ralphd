@@ -88,7 +88,8 @@ A version 3 file is checked against version 3's tables and types, the same relat
 ``pins``, ``registrations``, ``node_keys``
     a machine is its installation: several may have had one name.
 ``held_run_frozen``
-    an abort may be bound under a hold, and a verdict committed by P.10's rules 1 to 4.
+    an abort may be bound under a hold, and a verdict committed by P.10's rules 1 to 4; by rule 3 only
+    with an abort's intent, its answer ``aborted`` and the tuple of an epoch that never started.
 
 ``classify_with_consistency`` runs :func:`classify_copy` and then this check on one private copy, in
 that order, so ``catalogue_inconsistent`` is only ever the answer for a file every earlier row passed.

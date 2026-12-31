@@ -608,7 +608,7 @@ Its new tables are:
 | Table | One row for |
 |---|---|
 | `outages` | an outage of an installation: start, expiry and end; at most one is open |
-| `outage_epochs` | an epoch that an outage covers, with its own expiry |
+| `outage_epochs` | a live epoch that an outage covers, with its own expiry; its verdict takes it out of every outage |
 | `intents` | a durable abort, and whether the verdict `honoured` or `superseded` it |
 | `restrictions` | a copy of a run and one occurrence of it: the journal positions that opened it, saw it live last and accounted for it, and how |
 | `orphans` | an assignment a machine reports and the controller's journal does not know |
@@ -916,14 +916,14 @@ tables above, of which these hold in another form, since a machine is its instal
 | `bindings` | an abort's intent has its binding's run, assignment and epoch; a command without an assignment is `queued_abort`'s |
 | `completion_pending_tuple`, `verdict_tuple` | the `uncertain` form is valid, with outcome `failed` and a final that may be below the committed position, and a verdict has it exactly with the cause `indeterminate`; a verdict without a tuple is of its assignment's run and epoch and was committed after the assignment was issued |
 | `verdict_history_final` | not for the `uncertain` form, nor where the final position is not known |
-| `held_run_frozen` | under a hold an abort may still be bound, and a verdict committed that is `node_lost` or `duplicate_copy`, `aborted` after an abort's intent, or has the cause of a hold of the run; never an assignment, nor a holder's own outcome |
+| `held_run_frozen` | under a hold an abort may still be bound, and a verdict committed that is `node_lost` or `duplicate_copy`, has the cause of a hold of the run, or is `aborted` for an epoch that never started (evidence `cancelled`), with an abort's intent that was answered `aborted`; never an assignment, nor a holder's own outcome, `aborted` included |
 
 and these:
 
 | Relation | Holds when |
 |---|---|
 | `queued_abort` | a run that ended while queued has a job that is no longer queued and exactly one command without an assignment, an abort made in the generation the run ended in, with its intent; no other run has such a command. This is the one command, and the one ended run, that refers to no assignment |
-| `outage_cover` | an outage covers only epochs of its installation, and an open one only live epochs |
+| `outage_cover` | an outage, open or ended, covers only live epochs of its installation |
 | `settled_intent` | the intent of a settled epoch has a disposition and that of a live one none; `honoured` goes with `aborted`, and `superseded` names the verdict's outcome |
 | `restricted_run` | a run with an open restriction has no live epoch |
 
