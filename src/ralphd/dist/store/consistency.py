@@ -86,6 +86,7 @@ from typing import Any
 
 from ralphd.dist.protocol import codec
 from ralphd.dist.protocol.causes import HOLD_CAUSES, STOP_CAUSES
+from ralphd.dist.protocol.durable import REAL, Filesystem
 from ralphd.dist.protocol.frames import TUPLE_FIELDS, tuple_form_cause
 from ralphd.dist.store import classify as cls
 from ralphd.dist.store import relations2, schema2
@@ -724,18 +725,19 @@ def inspect(
     *,
     migrations: Sequence[Migration] = MIGRATIONS,
     connect: Callable[..., sqlite3.Connection] = sqlite3.connect,
-    copier: cls.Copier = cls._copy_file,
+    copier: cls.Copier | None = None,
     scratch_dir: str | os.PathLike[str] | None = None,
     then: Callable[[sqlite3.Connection, cls.Classification], cls.Classification] | None = None,
+    fs: Filesystem = REAL,
 ) -> tuple[cls.Classification, list[Finding]]:
     """Classify the catalogue at ``path`` (rows 2-5, 7-9), then check its relations (row 6), on one private copy.
 
     The original, its ``-wal`` and its ``-shm`` are only ever read. Returns the classification (reason
     ``catalogue_inconsistent`` when a relation fails) and every finding. `then` judges further a file
-    that passed both, reading the same copy.
+    that passed both, reading the same copy. ``fs`` is what the originals are looked at and read through.
     """
     try:
-        with cls.private_copy(path, copier=copier, scratch_dir=scratch_dir) as copy:
+        with cls.private_copy(path, copier=copier, scratch_dir=scratch_dir, fs=fs) as copy:
             first = cls.classify_copy(copy, migrations=migrations, connect=connect)
             if not first.ok:
                 return first, []

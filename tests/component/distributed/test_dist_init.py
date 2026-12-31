@@ -44,13 +44,15 @@ class Stepper(CrashFilesystem):
         super().__init__(root)
         self.steps: list[tuple[str, str]] = []
         self.die: tuple[int, bool, Loss | None] | None = None  # which step, before it, with what loss
-        self.broken: int | None = None  # the step that fails
+        self.broken: int | None = None  # the step that fails, and with what
+        self.broken_with = errno.EIO
         self.unsyncable: str | None = None
 
     def begin(self) -> None:
         """A new process over what is there, with no step counted and nothing armed."""
         self.restart()
         self.steps, self.die, self.broken, self.unsyncable = [], None, None, None
+        self.broken_with = errno.EIO
         self.tried.clear()
 
     def _at(self, step: str, path: str, before: bool) -> None:
@@ -62,8 +64,10 @@ class Stepper(CrashFilesystem):
             self.die = None
             self.arm(Point(f"{'before' if before else 'after'} step {count}, {step}"), loss)
             self._passed()
-        if before and (count == self.broken or (step == "fsync_dir" and path == self.unsyncable)):
+        if before and step == "fsync_dir" and path == self.unsyncable:
             raise OSError(errno.EIO, f"no {step}", path)
+        if count == self.broken and before is (step != "close"):  # a close that fails has closed it
+            raise OSError(self.broken_with, f"no {step}", path)
 
 
 def _named(path: str) -> str:
@@ -138,7 +142,7 @@ CATALOGUE_TEMP = "state/.catalogue-init.<id>.tmp"
 STEPS: list[tuple[str, str]] = [
     ("open_read", "marks/mark.json"), ("lstat", "marks/mark.json"),
     ("open_read", "journal/journal.jsonl"), ("lstat", "journal/journal.jsonl"),
-    ("lstat", "state/catalogue.db-wal"),
+    ("lstat", "state/catalogue.db"), ("lstat", "state/catalogue.db"), ("lstat", "state/catalogue.db-wal"),
     ("list_dir", "marks"), *replacing_the_mark(),
     *((step, JOURNAL_TEMP) for step in ("create", "write", "fsync", "close")),
     ("rename_new", "journal/journal.jsonl"), ("fsync_dir", "journal"),

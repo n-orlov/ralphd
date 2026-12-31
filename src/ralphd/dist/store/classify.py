@@ -14,7 +14,8 @@ The reasons, first match wins:
   not be a symlink or a hard-linked file either.
 * ``catalogue_missing``: nothing is at the path.
 * ``catalogue_unreadable``: an I/O error reading the file or its ``-wal`` or from the driver, or a
-  ``-wal`` that is not a regular file.
+  ``-wal`` that is not a regular file. Once a look has found a file, every error of opening, reading or
+  closing it is one, "not found" too: it is no absence.
 * ``catalogue_empty``: zero length, or SQLite without the ``catalogue_meta`` table or its row.
 * ``catalogue_corrupt``: not SQLite, truncated, a ``-wal`` that is not a WAL, a failing
   ``integrity_check`` or invalid metadata.
@@ -30,8 +31,9 @@ A catalogue that passes is a :class:`Classification` with ``reason`` ``None``; t
 from __future__ import annotations
 
 import contextlib
+import errno
+import functools
 import os
-import shutil
 import sqlite3
 import stat
 import struct
@@ -40,6 +42,7 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from ralphd.dist.protocol.durable import REAL, Filesystem, UnreadableRecord, ranges_of
 from ralphd.dist.store.catalogue import MIGRATIONS, Migration, latest_version
 
 MISSING = "catalogue_missing"
@@ -71,6 +74,7 @@ _IO_CODES = frozenset({3, 8, 10, 13, 14, 15, 23})  # PERM, READONLY, IOERR, FULL
 
 Connect = Callable[..., sqlite3.Connection]
 Copier = Callable[[Path, Path], None]
+_CHUNK = 1 << 20
 
 
 @dataclass(frozen=True)
@@ -95,7 +99,7 @@ class _Refused(Exception):
         self.detail = detail
 
 
-def check_path(path: str | os.PathLike[str]) -> Path:
+def check_path(path: str | os.PathLike[str], fs: Filesystem = REAL) -> Path:
     """The catalogue path as given if it is the one allowed form, else ``catalogue_path_unsupported``.
 
     Absolute, final component not a symlink, one hard link, a regular file, equal to its
@@ -113,7 +117,7 @@ def check_path(path: str | os.PathLike[str]) -> Path:
     if os.path.join(os.path.realpath(os.path.dirname(text)), base) != text:
         raise _Refused(PATH_UNSUPPORTED, "the catalogue path is not its own realpath")
     try:
-        info = os.lstat(text)
+        info = fs.lstat(text)
     except FileNotFoundError:
         return Path(text)
     except OSError as exc:
@@ -129,36 +133,41 @@ def check_path(path: str | os.PathLike[str]) -> Path:
     return Path(text)
 
 
-def _copy_file(src: Path, dst: Path) -> None:
+def _copy_file(src: Path, dst: Path, fs: Filesystem = REAL) -> None:
     """Copy by reading ``src``; it is opened for reading only and never written, locked or renamed."""
-    with open(src, "rb") as reader, open(dst, "wb") as writer:
-        shutil.copyfileobj(reader, writer, 1 << 20)
-        writer.flush()
+    with ranges_of(os.fspath(src), fs) as read:
+        if read is None:
+            raise FileNotFoundError(errno.ENOENT, "gone since the look that found it", os.fspath(src))
+        with open(dst, "wb") as writer:
+            while piece := read(writer.tell(), writer.tell() + _CHUNK):
+                writer.write(piece)
 
 
 @contextlib.contextmanager
 def private_copy(
     path: str | os.PathLike[str],
     *,
-    copier: Copier = _copy_file,
+    copier: Copier | None = None,
     scratch_dir: str | os.PathLike[str] | None = None,
+    fs: Filesystem = REAL,
 ) -> Iterator[Path]:
     """Yield the path of a private copy of the catalogue (and its ``-wal``), then remove it.
 
-    The scratch directory is new, owner-only and removed on exit, whatever happens. ``copier`` is the
-    seam a test uses to simulate an I/O error. Raises ``_Refused``-based errors the classifier maps; the
-    public entry point is :func:`classify`.
+    The scratch directory is new, owner-only and removed on exit, whatever happens. The files are looked
+    at and read through ``fs``; ``copier`` is a test's to replace the copying of one. Raises
+    ``_Refused``-based errors the classifier maps; the public entry point is :func:`classify`.
     """
-    source = check_path(path)
+    copier = copier or functools.partial(_copy_file, fs=fs)
+    source = check_path(path, fs)
     wal = Path(f"{source}-wal")
     try:
-        os.lstat(source)
+        fs.lstat(os.fspath(source))
     except FileNotFoundError:
         raise _Refused(MISSING, "no catalogue file") from None
     except OSError as exc:
         raise _Refused(UNREADABLE, f"cannot stat the file: {exc}") from exc
     try:
-        wal_info = os.lstat(wal)
+        wal_info = fs.lstat(os.fspath(wal))
     except FileNotFoundError:
         wal_info = None
     except OSError as exc:
@@ -178,9 +187,7 @@ def private_copy(
             copier(source, copy)
             if wal_info is not None:
                 copier(wal, Path(f"{copy}-wal"))
-        except FileNotFoundError:
-            raise _Refused(MISSING, "the file vanished while it was copied") from None
-        except OSError as exc:
+        except (OSError, UnreadableRecord) as exc:  # "not found" too: the looks found what is copied
             raise _Refused(UNREADABLE, f"cannot read the file or its -wal: {exc}") from exc
         yield copy
 
@@ -285,7 +292,7 @@ def classify(
     *,
     migrations: Sequence[Migration] = MIGRATIONS,
     connect: Connect = sqlite3.connect,
-    copier: Copier = _copy_file,
+    copier: Copier | None = None,
     scratch_dir: str | os.PathLike[str] | None = None,
 ) -> Classification:
     """Classify the catalogue at ``path`` from a private read-only copy; the original is never changed."""

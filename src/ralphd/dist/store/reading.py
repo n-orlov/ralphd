@@ -59,7 +59,7 @@ def _catalogue(
             )
         return first
 
-    verdict = consistency.inspect(path, migrations=migrations, then=then)[0]
+    verdict = consistency.inspect(path, migrations=migrations, then=then, fs=fs)[0]
     wal_alone = False
     reason, detail = verdict.reason, verdict.detail
     if reason == cls.MISSING:
@@ -69,7 +69,10 @@ def _catalogue(
             reason, detail = cls.UNREADABLE, f"cannot stat the -wal: {exc}"
     fits = None
     if reason is None and position is not None and position == len(entries) - 1:
-        fits = _fits(path, entries[-1])
+        try:
+            fits = _fits(path, entries[-1], fs)
+        except (cls._Refused, OSError) as exc:  # the first copy was made, so there is a catalogue
+            reason, detail = cls.UNREADABLE, f"cannot copy it to try the last entry: {exc}"
     return startup.Catalogue(
         reason, detail, verdict.catalogue_id, verdict.schema_version, position, digest,
         wal_alone=wal_alone, initial=initial, fits=fits,
@@ -95,15 +98,16 @@ def _made(catalogue_id: str, digest: str, migrations: Migrations) -> list[str]:
             conn.close()
 
 
-def _fits(path: str, entry: journal_mod.Entry) -> bool:
-    """Row 14: whether `entry` applies to a private copy of the catalogue that then passes its check."""
+def _fits(path: str, entry: journal_mod.Entry, fs: Filesystem) -> bool:
+    """Row 14: whether `entry` applies to a private copy of the catalogue that then passes its check.
+    `cls._Refused` or `OSError` where the copy cannot be made."""
     try:
-        with cls.private_copy(path) as copy:
+        with cls.private_copy(path, fs=fs) as copy:
             conn = store.open_connection(copy)
             try:
                 startup.apply_entry(conn, entry)
                 return not consistency.check_consistency(conn)
             finally:
                 conn.close()
-    except (sqlite3.Error, OSError, store.CatalogueUnsupported):
+    except (sqlite3.Error, store.CatalogueUnsupported):
         return False
