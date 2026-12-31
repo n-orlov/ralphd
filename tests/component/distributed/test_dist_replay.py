@@ -1,0 +1,545 @@
+"""P.2.4's replay check (`testing/distfake/replay.py`) and P.2.1's exceptions.
+
+The check is shown on real stores made by `--init`, over changes committed as P.2.2 orders them (the
+product's writers do not journal yet, so `Journalled` commits them): a story that agrees, then one
+disagreement of each kind. `agreeing_stores`, the fixture that ends every test of this directory, is
+the check that judges them here.
+"""
+
+from __future__ import annotations
+
+import ast
+import re
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from ralphd.testing.distfake import needs
+
+needs.require_websockets()
+
+from ralphd.dist.controller import start as command
+from ralphd.dist.controller.controller import Controller, NodeLink
+from ralphd.dist.controller.ledger import Decision, Ledger, Write
+from ralphd.dist.protocol import codec, counted
+from ralphd.dist.protocol.clock import SystemClock
+from ralphd.dist.store import catalogue as store
+from ralphd.dist.store import initialise, journal, mark, startup
+from ralphd.testing.distfake import manifests, replay
+from tests.component.distributed import stores_agree
+
+pytestmark = pytest.mark.component
+
+REPO = Path(__file__).resolve().parents[3]
+NOW = "2027-01-01T00:00:00Z"
+TUPLE = {"assignment": "a-1", "epoch": 1, "outcome": "failed", "evidence": "child", "final": 1}
+ANSWER = {"answer": "ok", "result": None}
+HASH = "f" * 64
+
+
+class Journalled:
+    """The stores `--init` made below `root`, and changes of them in P.2.2's order."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        for name in ("marks", "journal", "state"):
+            (root / name).mkdir(mode=0o700, exist_ok=True)
+        self.paths = startup.Paths(
+            str(root / "marks" / "mark.json"), str(root / "journal" / "journal.jsonl"),
+            str(root / "state" / "catalogue.db"),
+        )
+        initialise.init(self.paths, migrations=store.JOURNALLED, now=lambda: 7)
+
+    def change(self, counted=(), facts=(), *, excepted=(), live=None) -> None:
+        """Append the entry of these statements and facts and commit them to the catalogue and the
+        mark; `live` are the statements that the catalogue runs in their place."""
+        statements = [journal.Statement(sql, params) for sql, params in counted]
+        statements += [journal.Statement(sql, params, counted=False) for sql, params in excepted]
+        writer = journal.Writer(self.paths.journal, journal.read(self.paths.journal))
+        entry = writer.append(8, statements, facts)
+        writer.close()
+        ran = [(one.sql, one.params) for one in statements] if live is None else live
+        self.run(*ran, (
+            "UPDATE catalogue_meta SET position = ?, digest = ?, generation = generation + 1",
+            (entry.position, entry.digest),
+        ))
+        found = mark.read(self.paths.mark)
+        mark.replace(self.paths.mark, mark.Mark(mark.READY, found.journal, entry.position, entry.digest))
+
+    def run(self, *statements) -> None:
+        """Statements of the catalogue alone: what no entry holds."""
+        conn = sqlite3.connect(self.paths.catalogue, isolation_level=None)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            for sql, params in statements:
+                conn.execute(sql, params)
+            conn.execute("COMMIT")
+        finally:
+            conn.close()
+
+
+def node(name: str = "node-a", key: str = "aa", generation: int = 1):
+    installation = f"inst-{name[-1]}"
+    return [
+        ("INSERT INTO nodes (name, installation, registered_generation) VALUES (?, ?, ?)",
+         (name, installation, generation)),
+        ("INSERT INTO node_keys (key_id, node, public_key, current, created_generation, installation)"
+         " VALUES (?, ?, ?, 1, ?, ?)", (f"k-{name}", name, key, generation, installation)),
+    ], [{"fact": "node", "installation": installation, "name": name, "public_key": key, "state": "registered"}]
+
+
+def submission(number: int = 1):
+    return [
+        ("INSERT INTO jobs (job_id, payload, payload_sha256, node, run_id, submitted_generation)"
+         " VALUES (?, ?, ?, ?, ?, ?)",
+         (f"job-{number}", b"{}", manifests.SHA, "node-a", f"run-{number}", 2)),
+        ("INSERT INTO queue (position, job_id, node) VALUES (?, ?, ?)", (number, f"job-{number}", "node-a")),
+    ]
+
+
+ASSIGNMENT = (
+    "INSERT INTO assignments (assignment_id, run_id, job_id, epoch, node, installation, catalogue_id,"
+    " issue_generation, payload, payload_sha256, delivery) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'sent')"
+)
+
+
+def reservation(catalogue_id: str, number: int = 1):
+    values = (f"a-{number}", f"run-{number}", f"job-{number}", 1, "node-a", "inst-a", catalogue_id, 3, b"{}",
+              manifests.SHA)
+    fact = dict(zip(
+        ("assignment", "run", "job", "epoch", "owner", "installation", "catalogue", "generation", "payload",
+         "payload_sha256"),
+        (*values[:8], "{}", manifests.SHA), strict=True,
+    ))
+    return [
+        ("INSERT INTO runs (run_id, owner_job, node, installation, created_generation) VALUES (?, ?, ?, ?, ?)",
+         (f"run-{number}", f"job-{number}", "node-a", "inst-a", 3)),
+        (ASSIGNMENT, values),
+        ("DELETE FROM queue WHERE job_id = ?", (f"job-{number}",)),
+    ], [{"fact": "reserve", "request": None, "principal": None, **fact}]
+
+
+def audit_row(number: int, outcome: str = "accepted"):
+    return (
+        "INSERT INTO audit_log (number, at, interface, outcome, count) VALUES (?, ?, 'socket', ?, 1)",
+        (number, NOW, outcome),
+    )
+
+
+def binding(rowid: int = 7):
+    return [
+        ("INSERT INTO command_bindings (rowid, command_id, run_id, epoch, assignment_id, kind, arguments,"
+         " bound_generation, principal, principal_name, legacy) VALUES (?, 'c-1', 'run-1', 1, 'a-1', 'note',"
+         " '{}', 4, 'local', 'local', 0)", (rowid,)),
+        ("INSERT INTO request_bindings (rowid, request_id, principal, action, target, digest, state,"
+         " bound_generation) VALUES (?, 'c-1', 'local', 'note', 'run-1', ?, 'pending', 4)", (rowid, HASH)),
+    ]
+
+
+API_TOKEN = (
+    "INSERT INTO api_tokens (token_id, name, role, token_sha256, void, creator, created_at, expires_at,"
+    " created_generation) VALUES (?, ?, 'admin', ?, ?, ?, 1, 2, 5)"
+)
+ENROLMENT = (
+    "INSERT INTO enrolment_tokens (token_id, node, token_sha256, void, state, creator, created_at, expires_at,"
+    " created_generation) VALUES (?, 'node-c', ?, ?, ?, 'local', 1, 2, 5)"
+)
+MARK = "UPDATE catalogue_meta SET first_admin_generation = ? WHERE id = 1"
+HOLD = "INSERT INTO holds (run_id, cause, installation, evidence, generation) VALUES ('run-1', ?, ?, '{}', 6)"
+
+
+def held(cause: str, installation: str | None = "inst-a"):
+    fact = {"fact": "hold", "run": "run-1", "cause": cause, "installation": installation, "evidence": "{}",
+            "epochs": [1]}
+    return [(HOLD, (cause, installation))], [fact]
+
+
+def story(one: Journalled, wrong: dict[str, dict] | None = None) -> str:
+    """One change of each kind that b1's writers make, the last entries of which leave a hold and a lifted
+    one. `wrong` puts other values into the facts of a name."""
+    wrong = wrong or {}
+
+    def change(counted=(), facts=(), **more):
+        one.change(counted, [{**fact, **wrong.get(fact["fact"], {})} for fact in facts], **more)
+
+    catalogue_id = journal.read(one.paths.journal).entries[0].facts[0]["catalogue"]
+    change(*node())
+    change(submission())
+    change(*reservation(catalogue_id))
+    change(
+        [("UPDATE assignments SET delivery = 'accepted' WHERE assignment_id = ?", ("a-1",))],
+        [{"fact": "accept", "assignment": "a-1", "run": "run-1", "epoch": 1}],
+        excepted=[("UPDATE nodes SET contact_at = ? WHERE name = ?", (NOW, "node-a"))],
+    )
+    command_fact = {"fact": "command", "command": "c-1", "run": "run-1", "epoch": 1, "assignment": "a-1",
+                    "kind": "note", "arguments": "{}", "principal": "local"}
+    change([*binding(), audit_row(1)], [command_fact])
+    # uncounted changes: a counted refusal's row, whose number stays a gap, and history
+    one.run(audit_row(2, "refused"), ("INSERT INTO events VALUES ('run-1', 1, 1, '{}')", ()))
+    change(
+        [("UPDATE command_bindings SET answer = ? WHERE command_id = ?",
+          (codec.canonical_dumps(ANSWER).decode(), "c-1")),
+         ("UPDATE request_bindings SET state = 'final' WHERE request_id = ?", ("c-1",)), audit_row(3)],
+        [{"fact": "command_answer", "command": "c-1", "run": "run-1", "epoch": 1, "answer": ANSWER}],
+    )
+    change(
+        [("INSERT INTO verdicts (run_id, epoch, assignment_id, outcome, tuple_json, final_position,"
+          " committed_generation, clock) VALUES ('run-1', 1, 'a-1', 'failed', ?, 1, 6, 9)",
+          (codec.canonical_dumps(TUPLE).decode(),))],
+        [{"fact": "verdict", "run": "run-1", "epoch": 1, "outcome": "failed", "cause": None, "clock": 9,
+          "tuple": TUPLE}],
+        excepted=[("INSERT INTO event_cursors VALUES ('run-1', 1, 1)", ())],
+    )
+    change(*held("history_conflict"))
+    change(*held("unknown_run", None))
+    change(
+        [("DELETE FROM holds WHERE run_id = ? AND cause = ?", ("run-1", "history_conflict"))],
+        [{"fact": "hold_end", "run": "run-1", "cause": "history_conflict", "installation": "inst-a"}],
+    )
+    # tokens: the journal's are void, and what follows from that
+    change(
+        [(API_TOKEN, ("t-1", "first", None, 1, "bootstrap")), (ENROLMENT, ("e-1", None, 1, "closed"))],
+        live=[(API_TOKEN, ("t-1", "first", HASH, 0, "bootstrap")), (MARK, (5,)),
+              (ENROLMENT, ("e-1", HASH, 0, "open"))],
+    )
+    return catalogue_id
+
+
+def test_a_story_of_every_writer_agrees(tmp_path, agreeing_stores):
+    one = Journalled(tmp_path)
+    story(one)
+    assert agreeing_stores.check() == []
+
+
+# --- what the check finds --------------------------------------------------------------------------------
+
+OTHER_JOB = (
+    "INSERT INTO jobs (job_id, payload, payload_sha256, node, run_id, submitted_generation)"
+    " VALUES ('job-9', x'7b7d', ?, NULL, 'run-9', {})"
+)
+
+
+def job(generation: str = "7"):
+    return (OTHER_JOB.format(generation), (manifests.SHA,))
+
+
+def reserved_by_computing(one: Journalled, catalogue_id: str) -> None:
+    one.change(submission(2))
+    writes, facts = reservation(catalogue_id, 2)
+    sql, values = writes[1]
+    computed = "(SELECT COALESCE(MAX(epoch), 0) + 1 FROM assignments WHERE run_id = ?)"
+    sql = sql.replace("(?, ?, ?, ?,", f"(?, ?, ?, {computed},")
+    writes[1] = (sql, (*values[:3], values[1], *values[4:]))
+    one.change(writes, facts)
+
+
+# name -> what is done after the story, and words of the problem that the check must report
+FINDS = {
+    "a-statement-is-missing": (
+        lambda one, _: one.change([job()], live=[job(), ("UPDATE nodes SET revoked_generation = 8", ())]),
+        "nodes ['name'"),
+    "a-row-that-no-entry-has": (lambda one, _: one.run(job()), "jobs ['job_id'"),
+    "an-audit-row-that-no-entry-has": (lambda one, _: one.run(audit_row(9)), "audit_log ["),
+    "an-audit-row-is-lacking": (lambda one, _: one.change([audit_row(9)], live=[]), "audit_log ["),
+    "a-clock-value": (
+        lambda one, _: one.change([job("CAST(strftime('%s', 'now') AS INTEGER)")]), "asks for a clock"),
+    "a-random-value": (lambda one, _: one.change([job("abs(random() % 9) + 1")]), "asks for a clock or a random"),
+    "a-read-of-an-excepted-table": (
+        lambda one, _: one.change([job("(SELECT COALESCE(MAX(seq), 7) FROM events)")]),
+        "reads the excepted ['events.seq']"),
+    "a-read-of-an-excepted-column": (
+        lambda one, _: one.change([job("(SELECT COUNT(contact_at) + 1 FROM nodes)")]),
+        "reads the excepted ['nodes.contact_at']"),
+    "a-queue-position-left-to-sqlite": (
+        lambda one, _: one.change([job(), ("INSERT INTO queue (job_id, node) VALUES ('job-9', NULL)", ())]),
+        "leaves queue.position to SQLite"),
+    "an-epoch-computed-in-the-statement": (reserved_by_computing, "leaves assignments.epoch to SQLite"),
+    "an-audit-number-computed-in-the-statement": (
+        lambda one, _: one.change([(
+            "INSERT INTO audit_log (number, at, interface, outcome, count)"
+            " VALUES ((SELECT COALESCE(MAX(number), 0) + 1 FROM audit_log), ?, 'socket', 'accepted', 1)", (NOW,))]),
+        "leaves audit_log.number to SQLite"),
+    "a-rowid-of-a-request-binding-left-to-sqlite": (
+        lambda one, _: one.change([(
+            "INSERT INTO request_bindings (request_id, principal, action, target, digest, state, bound_generation)"
+            " VALUES ('r-9', 'local', 'note', 'run-1', ?, 'final', 7)", (HASH,))]),
+        "leaves request_bindings.rowid to SQLite"),
+    "another-rowid-of-a-binding": (
+        lambda one, _: one.run(("UPDATE command_bindings SET rowid = 8", ())), "command_bindings ['rowid'"),
+    "a-row-that-means-a-fact-without-one": (
+        lambda one, _: one.change(held("stale_epoch_live")[0]), "of holds has no fact `hold`"),
+    "a-hold-that-its-end-leaves": (
+        lambda one, _: one.change(
+            facts=[{"fact": "hold_end", "run": "run-1", "cause": "unknown_run", "installation": None}]),
+        "its row is still in holds"),
+    "a-fact-with-a-key-that-no-rule-knows": (
+        lambda one, _: one.change(
+            held("stale_epoch_live")[0], [{**held("stale_epoch_live")[1][0], "since": 1}]),
+        "unknown keys ['since']"),
+    "a-fact-that-lacks-a-key": (
+        lambda one, _: one.change(facts=[{"fact": "command_answer", "command": "c-1"}]), "lacks ['answer']"),
+    "a-fact-without-a-rule": (
+        lambda one, _: one.change(facts=[{"fact": "outage", "installation": "inst-a"}]), "no rule for it"),
+    "a-row-of-a-table-without-a-rule": (
+        lambda one, _: one.change([(
+            "INSERT INTO outages (outage_id, installation, started, expiry) VALUES (1, 'inst-a', 1, 2)", ())]),
+        "1 rows of outages"),
+    "an-excepted-write-marked-counted": (
+        lambda one, _: one.change([("UPDATE nodes SET contact_at = ?", (NOW,))]), "writes only what P.2.1 excepts"),
+    "a-counted-write-marked-excepted": (
+        lambda one, _: one.change(excepted=[job()]), "is marked excepted and writes ['jobs']"),
+    "a-credential-in-the-journal": (
+        lambda one, _: one.change([(API_TOKEN, ("t-2", "second", HASH, 0, "local"))]),
+        "the journal holds a credential of api_tokens"),
+    "a-statement-that-cannot-run": (
+        lambda one, _: one.change([("INSERT INTO queue (position, job_id) VALUES (1, 'job-0')", ())], live=[]),
+        "cannot run in the replay"),
+    "a-catalogue-past-the-journal": (
+        lambda one, _: one.run(("UPDATE catalogue_meta SET position = 99", ())), "is at entry 99"),
+    "another-digest": (
+        lambda one, _: one.run(("UPDATE catalogue_meta SET digest = ?", (HASH,))), "another digest"),
+}
+
+
+@pytest.mark.parametrize("case", FINDS)
+def test_the_check_finds(tmp_path, agreeing_stores, case):
+    plant, words = FINDS[case]
+    one = Journalled(tmp_path)
+    plant(one, story(one))
+    agreeing_stores.damaged(one.paths.catalogue)
+    found = agreeing_stores.disagreements(one.paths.catalogue)
+    assert any(words in problem for problem in found), found
+
+
+# for each fact that has a rule: a value that its rows do not have
+DISAGREEING = {
+    "node": {"public_key": "bb"},
+    "reserve": {"owner": "node-b"},
+    "accept": {"epoch": 2},
+    "verdict": {"outcome": "succeeded"},
+    "command": {"kind": "pause"},
+    "command_answer": {"answer": {"answer": "refused", "result": None}},
+    "hold": {"evidence": '{"other": 1}'},
+    "hold_end": {"cause": "unknown_run", "installation": None},
+}
+
+
+def test_every_rule_has_a_disagreeing_fact():
+    assert set(DISAGREEING) == set(replay.SAYS)
+
+
+@pytest.mark.parametrize("name", DISAGREEING)
+def test_the_check_finds_a_fact_that_disagrees_with_its_rows(tmp_path, agreeing_stores, name):
+    one = Journalled(tmp_path)
+    story(one, {name: DISAGREEING[name]})
+    agreeing_stores.damaged(one.paths.catalogue)
+    found = agreeing_stores.disagreements(one.paths.catalogue)
+    assert any(f"fact `{name}`" in problem for problem in found), found
+
+
+def test_a_node_fact_says_the_state_of_its_key(tmp_path, agreeing_stores):
+    one = Journalled(tmp_path)
+    story(one)
+    revoked = {"fact": "node", "installation": "inst-a", "name": "node-a", "public_key": "aa", "state": "revoked"}
+    one.change(
+        [("UPDATE nodes SET revoked_generation = 7", ()), ("UPDATE node_keys SET current = 0", ())], [revoked])
+    assert agreeing_stores.check() == []
+    one.change(facts=[{**revoked, "state": "registered"}])
+    agreeing_stores.damaged(one.paths.catalogue)
+    found = agreeing_stores.disagreements(one.paths.catalogue)
+    assert any("a key that is registered" in problem for problem in found), found
+
+
+def test_a_catalogue_declared_damaged_that_agrees_is_a_failure(tmp_path):
+    one = Journalled(tmp_path)
+    watch = replay.Watch(stores_agree.PRODUCT)
+    watch.roots.append(tmp_path)
+    watch.damaged(one.paths.catalogue)
+    assert any("they agree" in problem for problem in watch.check())
+
+
+# --- the end of an ordinary scenario -----------------------------------------------------------------
+
+def scenario(tmp_path: Path, short: Path) -> Journalled:
+    """The stores of `--init`, a node and a job, and a start of the controller on them by its command."""
+    one = Journalled(tmp_path)
+    config = {
+        "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": one.paths.catalogue,
+        "admin_socket": str(short / "s"), "heartbeat_interval": 5, "heartbeat_deadline": 15,
+        "auth": "none", "node_auth": "none",
+    }
+    path = tmp_path / "controller.json"
+    path.write_bytes(codec.canonical_dumps(config))
+    stores = command.Stores(str(tmp_path / "journal"), str(tmp_path / "marks"))
+    served = []
+
+    async def serve(controller, config, ledger) -> None:
+        served.append(ledger.read(lambda view: view.one("SELECT COUNT(*) FROM queue"))[0])
+
+    one.change(*node())
+    one.change(submission())
+    assert command.main([str(path)], serve=serve, stores=stores, migrations=store.JOURNALLED) == 0
+    assert served == [1]
+    return one
+
+
+def test_the_end_of_an_ordinary_scenario_reports_a_disagreement(
+        agreeing_stores, tmp_path_factory, monkeypatch):
+    """What every test of this directory ends with, run here around a scenario that leaves a journal and
+    rows that disagree and says nothing about it: its end fails."""
+    root = tmp_path_factory.mktemp("ordinary")
+    end = stores_agree.to_the_end(root, monkeypatch)
+    next(end)
+    one = scenario(root, tmp_path_factory.mktemp("s"))
+    one.run(("DELETE FROM queue", ()))
+    with pytest.raises(AssertionError, match=r"queue \['position', 'job_id', 'node'\] differs"):
+        next(end)
+    agreeing_stores.damaged(one.paths.catalogue)  # this test's own end sees it too, and is told
+
+
+# --- a running controller ----------------------------------------------------------------------------
+
+
+def live_catalogue(path: Path, migrations) -> sqlite3.Connection:
+    path.touch()
+    conn = store.create_catalogue(path, manifests.CATALOGUE, migrations)
+    manifests.seed_catalogue(conn)
+    return conn
+
+
+def uncovered(found: list[str]) -> list[str]:
+    return sorted({problem.split()[1] for problem in found})
+
+
+def test_a_live_epoch_without_a_link_is_looked_for_after_each_transition(tmp_path, monkeypatch):
+    monkeypatch.setattr(replay, "LIVE_WITHOUT_LINK_ON", True)
+    watch = stores_agree.watch(monkeypatch)
+    conn = live_catalogue(tmp_path / "c.db", store.JOURNALLED)
+    controller, ledger = Controller(clock=SystemClock()), Ledger(conn)
+    every = [f"run-{n}" for n in range(1, manifests.RUNS + 1)]
+
+    def commit() -> list[str]:
+        watch.found.clear()
+        ledger.transition(lambda view: Decision([Write("UPDATE catalogue_meta SET first_admin_generation = 1")]))
+        return uncovered(watch.found)
+
+    assert commit() == sorted(every)
+    controller.links["node-a"] = NodeLink(1, True)
+    assert commit() == []
+    del controller.links["node-a"]
+
+    def cover(view) -> Decision:
+        return Decision([
+            Write("INSERT INTO outages (outage_id, installation, started, expiry) VALUES (1, 'inst-a', 1, 2)"),
+            *[Write("INSERT INTO outage_epochs VALUES (1, ?, 1, 2)", (run,)) for run in every[1:]],
+        ])
+
+    watch.found.clear()
+    ledger.transition(cover)
+    assert uncovered(watch.found) == every[:1]
+    ledger.transition(lambda view: Decision([Write("UPDATE outages SET ended = 2")]))
+    assert commit() == sorted(every)  # an ended outage is none
+    conn.close()
+
+
+@pytest.mark.parametrize("on", [True, False], ids=["switched-on", "as-it-is"])
+def test_a_live_epoch_without_a_link_is_looked_for_after_the_start(tmp_path, monkeypatch, tmp_path_factory, on):
+    assert replay.LIVE_WITHOUT_LINK_ON is False  # until outages are written
+    monkeypatch.setattr(replay, "LIVE_WITHOUT_LINK_ON", on)
+    watch = stores_agree.watch(monkeypatch)
+    catalogue = tmp_path / "c.db"
+    live_catalogue(catalogue, store.MIGRATIONS).close()
+    config = {
+        "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": str(catalogue),
+        "admin_socket": str(tmp_path_factory.mktemp("s") / "s"), "heartbeat_interval": 5,
+        "heartbeat_deadline": 15, "auth": "none", "node_auth": "none",
+    }
+    (tmp_path / "controller.json").write_bytes(codec.canonical_dumps(config))
+    at_serve = []
+
+    async def serve(controller, config, ledger) -> None:
+        at_serve.extend(watch.found)
+
+    assert command.main([str(tmp_path / "controller.json")], serve=serve) == 0
+    assert uncovered(at_serve) == (sorted(f"run-{n}" for n in range(1, manifests.RUNS + 1)) if on else [])
+
+
+# --- P.2.1 --------------------------------------------------------------------------------------------
+
+_VERB = re.compile(r"\s*(INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER)\b")
+# a1's generation, which the ledger raises in every writing transition and which counts for nothing
+LEDGERS_OWN = "UPDATE catalogue_meta SET generation = ? WHERE id = 1"
+
+
+def strays(sources: dict[str, str], conn: sqlite3.Connection) -> list[str]:
+    """What the transitions of `sources` (name -> source text) may write that is neither counted nor
+    listed by P.2.1: a statement that is not the literal of a `Write`, so that no entry holds it, or one
+    that writes a table which is no table of the catalogue."""
+    listing = "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+    kept = {name for (name,) in conn.execute(listing)} - counted.EXCEPTIONS.tables
+    found = []
+    for name, text in sources.items():
+        tree = ast.parse(text)
+        written = set()
+        for call in ast.walk(tree):
+            if not isinstance(call, ast.Call) or getattr(call.func, "id", None) != "Write":
+                continue
+            sql = call.args[0]
+            if not isinstance(sql, ast.Constant):
+                found.append(f"{name}:{call.lineno}: a Write whose statement cannot be read")
+                continue
+            written.add(id(sql))
+            try:
+                seen = replay.touched(conn, sql.value, (None,) * sql.value.count("?"))
+            except sqlite3.Error as exc:
+                found.append(f"{name}:{call.lineno}: {exc}")
+                continue
+            beyond = [what for what in replay.unlisted(seen) if what.split(".")[0] not in kept]
+            if beyond or not any(action in replay.WRITES for action, _, _ in seen):
+                found.append(f"{name}:{call.lineno}: writes {beyond}, neither counted nor listed")
+        found += [
+            f"{name}:{one.lineno}: a statement outside a Write: {one.value}"
+            for one in ast.walk(tree)
+            if isinstance(one, ast.Constant) and isinstance(one.value, str) and id(one) not in written
+            and _VERB.match(one.value) and " " in one.value.strip() and one.value != LEDGERS_OWN
+        ]
+    return found
+
+
+@pytest.fixture
+def schema3_conn(tmp_path):
+    (tmp_path / "empty.db").touch()
+    conn = store.create_catalogue(tmp_path / "empty.db", manifests.CATALOGUE, store.JOURNALLED, connect=replay.connect)
+    yield conn
+    conn.close()
+
+
+def test_the_exceptions_are_those_of_p_2_1():
+    assert counted.EXCEPTIONS == counted.Exceptions(
+        tables=frozenset(("events event_cursors advertised_seqs node_disconnects connection_attempts").split()),
+        columns={"nodes": frozenset("contact_at manifest_bytes manifest_limit manifest_refused".split())},
+        writer="ralphd.dist.controller.refusals",
+    )
+
+
+def test_no_transition_writes_what_is_neither_counted_nor_listed(schema3_conn):
+    controller = REPO / "src" / "ralphd" / "dist" / "controller"
+    sources = {path.name: path.read_text() for path in sorted(controller.glob("*.py"))}
+    assert strays(sources, schema3_conn) == []
+    # the excepted writer makes no statement of its own: its rows are a refused write's
+    writer = REPO / "src" / Path(*counted.EXCEPTIONS.writer.split("."))
+    text = writer.with_suffix(".py").read_text()
+    assert "Write(" not in text and "audit.refusal_rows(" in text
+
+
+@pytest.mark.parametrize("source, words", [
+    ('Write("INSERT INTO scratch VALUES (1)")', "no such table"),
+    ('Write("CREATE TEMP TABLE scratch (x)")', "neither counted nor listed"),
+    ('Write("SELECT 1")', "neither counted nor listed"),
+    ('Write(f"DELETE FROM {table}")', "cannot be read"),
+    ('view.execute("DELETE FROM queue")', "outside a Write"),
+], ids=["an-unknown-table", "a-table-of-its-own", "no-write", "a-composed-statement", "a-write-beside-the-entry"])
+def test_the_structural_test_sees_a_stray_write(schema3_conn, source, words):
+    found = strays({"planted.py": f"def decide(view):\n    return [{source}]\n"}, schema3_conn)
+    assert any(words in problem for problem in found), found

@@ -724,12 +724,14 @@ def test_the_cases_on_files_hold_every_row_that_refuses():
 
 @pytest.mark.parametrize("what, tail", [
     (what, tail) for what in ON_FILES for tail in TAILS if tail == "as-left" or what not in NO_JOURNAL])
-def test_a_refusal_leaves_the_bytes_of_the_stores_as_found(tmp_path, capsys, what, tail):
+def test_a_refusal_leaves_the_bytes_of_the_stores_as_found(tmp_path, capsys, agreeing_stores, what, tail):
     change, row, reason, of_init = ON_FILES[what]
     controller = OnFiles(tmp_path)
     world = controller.world
     world.init()
     change(world)
+    if what == "catalogue-ahead":
+        agreeing_stores.damaged(world.paths.catalogue)
     if tail == "a-torn-tail":
         append(world, TORN)
         if what == "journal-rolled-back":  # the mark counts that line, so it is no tail: row 5
@@ -910,7 +912,7 @@ LEFT_OVER = "marks/.mark.json.left.tmp"
 
 @pytest.mark.parametrize("temporary", TEMPORARIES)
 @pytest.mark.parametrize("state", TEMPORARY_STATES)
-def test_a_temporary_file_of_the_mark_changes_nothing(tmp_path, capsys, state, temporary):
+def test_a_temporary_file_of_the_mark_changes_nothing(tmp_path, capsys, agreeing_stores, state, temporary):
     made = OnFiles(tmp_path / "made")
     made.world.init()
     left = TEMPORARIES[temporary](Path(made.paths.mark).read_bytes())
@@ -932,6 +934,8 @@ def test_a_temporary_file_of_the_mark_changes_nothing(tmp_path, capsys, state, t
             capsys.readouterr()
             status = controller.run(form)
             said = capsys.readouterr().err.split(": ")[1:2]
+            if form == "recover" and status == 0:  # its token is in no entry: the ledger does not journal yet
+                agreeing_stores.damaged(controller.paths.catalogue)
             seen.append((verdict.row, verdict.action, verdict.reason, status, said, controller.served))
             if with_it:
                 assert (controller.root / LEFT_OVER).read_bytes() == left

@@ -60,6 +60,7 @@ _WITH_EPOCHS = frozenset({"hold"})
 _NULL_EPOCH = frozenset({"command", "command_answer", "abort_intent", "abort_disposition"})
 _EPOCH_OR_NULL = codec.nullable(codec.POS)
 
+
 _ENTRY = {
     "position": codec.POS,
     "previous": codec.nullable(codec.STR),

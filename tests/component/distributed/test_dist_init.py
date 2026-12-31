@@ -390,10 +390,13 @@ BESIDE = [(what, there) for what in NOT_ITS_OWN for there in (True, False) if th
 
 @pytest.mark.parametrize(
     "what, journal_there", BESIDE, ids=[f"{what}-{'beside' if there else 'without'}-the-journal" for what, there in BESIDE])
-def test_a_catalogue_that_is_not_this_initialisations_is_refused_and_untouched(tmp_path, what, journal_there):
+def test_a_catalogue_that_is_not_this_initialisations_is_refused_and_untouched(
+        tmp_path, agreeing_stores, what, journal_there):
     world = World(tmp_path)
     both_named(world)
     NOT_ITS_OWN[what](world.paths.catalogue)
+    if journal_there and what in ("another-digest", "another-position"):
+        agreeing_stores.damaged(world.paths.catalogue)
     if not journal_there:
         os.unlink(world.paths.journal)
     held = world.files()
@@ -443,11 +446,13 @@ EXISTING = {
 
 
 @pytest.mark.parametrize("what", EXISTING)
-def test_over_any_other_existing_store_it_refuses_and_changes_nothing(tmp_path, what):
+def test_over_any_other_existing_store_it_refuses_and_changes_nothing(tmp_path, agreeing_stores, what):
     change, words = EXISTING[what]
     world = World(tmp_path)
     world.init()
     change(world)
+    if what == "stores-in-use":
+        agreeing_stores.damaged(world.paths.catalogue)
     held = world.files()
     with pytest.raises(startup.Refused) as refused:
         world.again()

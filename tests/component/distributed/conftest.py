@@ -20,6 +20,7 @@ from ralphd.dist.protocol import seam
 from ralphd.testing.distfake import arrivals, needs
 from ralphd.testing.distfake.causes import Causes
 from ralphd.testing.distfake.observer import Catalogue, Durable, Observer, counted
+from tests.component.distributed import stores_agree
 
 ALONE = ("apply_hello", "receive_frame")  # of no link, or outside its link's order
 
@@ -154,6 +155,14 @@ class Judging:
         if not seam.disabled_ids():
             self.judged += 1
             self.found += [f"{problem}: {message!r}" for problem in problems]
+
+
+@pytest.fixture(autouse=True)
+def agreeing_stores(request, monkeypatch):
+    """The end of every test: each journal and catalogue it leaves agree (P.2.4, `distfake.replay`). A
+    test of the stores that makes them disagree on purpose says so (`damaged`)."""
+    root = request.getfixturevalue("tmp_path") if "tmp_path" in request.fixturenames else None
+    yield from stores_agree.to_the_end(root, monkeypatch)
 
 
 @pytest.fixture(autouse=True)
