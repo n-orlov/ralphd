@@ -226,15 +226,17 @@ async def test_a_scan_asked_for_during_any_step_of_a_trim_gets_the_next_turn_and
     left = await left_by_each_step(tmp_path / "clean", events)
     assert {len(events), 1} < set(left), left  # the old one, the last one, and one between
     assert left[part::SCAN_PARTS], f"no step of the {len(left)} is left for this part"
-    for step in range(part + 1, len(left) + 1, SCAN_PARTS):
-        during = await scanned_during(tmp_path / str(step), events, step)
-        assert during is not None, f"the trim has no step {step}"
+    # each part goes on to the step that the trim does not have, and asks during its own and at that one
+    for step in passes(100, "a trim that has fewer steps than the scan waits for"):
+        if step < len(left) and step % SCAN_PARTS != part:
+            continue
+        if (during := await scanned_during(tmp_path / str(step), events, step + 1)) is None:
+            break
         at, found, held = during
-        assert at == step  # it waited for the running step and for no other
+        assert at == step + 1  # it waited for the running step and for no other
         assert encoded(found) == held and found == events[-len(found) :], step  # one file, whole
-        assert len(found) == left[step - 1], step  # as that step left it
-    past = len(left) + 1  # and there is no step that no part asks during
-    assert await scanned_during(tmp_path / str(past), events, past) is None
+        assert len(found) == left[step], step  # as that step left it
+    assert step == len(left)  # so no step of this part was left out
 
 
 # ---- a link that is revoked during a trim ----------------------------------------------------------------
