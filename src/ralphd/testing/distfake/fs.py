@@ -43,8 +43,8 @@ class RecordingFilesystem(Filesystem):
         super().unlock(lock)
         self.ops.append(Op("unlock", os.path.dirname(lock.path)))
 
-    def make_dir(self, path: str) -> None:
-        super().make_dir(path)
+    def make_dir(self, path: str, mode: int = 0o777) -> None:
+        super().make_dir(path, mode)
         self.ops.append(Op("make_dir", path))
 
     def create(self, path: str) -> int:

@@ -68,9 +68,10 @@ class Filesystem:
     def unlock(self, lock: RunLock) -> None:
         lock.release()
 
-    def make_dir(self, path: str) -> None:
-        """Make the directory, its parents included; one already there is fine."""
-        os.makedirs(path, exist_ok=True)
+    def make_dir(self, path: str, mode: int = 0o777) -> None:
+        """Make the directory, its parents included; one already there is fine. `mode` is that of the
+        last one, less the umask, which a default ACL of its parent sets aside."""
+        os.makedirs(path, mode, exist_ok=True)
 
     def create(self, path: str) -> int:
         """A new owner-only file at `path`, open for appending; `FileExistsError` otherwise."""

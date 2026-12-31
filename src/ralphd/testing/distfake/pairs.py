@@ -273,7 +273,7 @@ class PairFilesystem(Filesystem):
         mode, inode, size = (stat.S_IFDIR, 0, 0) if file is None else (stat.S_IFREG, file.inode, len(file.data))
         return os.stat_result((mode | 0o600, inode, 0, 1, 0, 0, size, 0, 0, 0))
 
-    def make_dir(self, path: str) -> None:
+    def make_dir(self, path: str, mode: int = 0o777) -> None:
         self._try("make_dir", path)
         if path not in self._files:
             self._at(os.path.dirname(path), directory=True)

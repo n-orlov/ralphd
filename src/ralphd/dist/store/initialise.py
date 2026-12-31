@@ -60,7 +60,7 @@ def make_directories(*directories: str, fs: Filesystem = REAL) -> None:
             level = os.path.dirname(level)
         with private.creating_closed():
             for new in reversed(missing):
-                fs.make_dir(new)
+                fs.make_dir(new, 0o700)
                 fs.fsync_dir(os.path.dirname(new))
         while _may_have_been_made(level, fs):
             parent = os.path.dirname(level)

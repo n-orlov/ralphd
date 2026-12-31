@@ -407,8 +407,9 @@ class _Filesystem(Filesystem):
                 run=body.get("run"),
             )
 
-    def make_dir(self, path: str) -> None:
-        self.inner.make_dir(path)
+    def make_dir(self, path: str, mode: int = 0o777) -> None:
+        self.inner.make_dir(path, mode)
+
 
     def create(self, path: str) -> int:
         self.tap.written += 1

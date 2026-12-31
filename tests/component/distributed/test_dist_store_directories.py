@@ -147,6 +147,25 @@ def test_the_stores_made_in_new_directories_outlive_a_power_loss(tmp_path, open_
     assert len(journal.read(paths.journal).entries) == 1
 
 
+class Inheriting(CrashFilesystem):
+    """Under a parent with a default ACL the umask is set aside: only the mode the call gives closes."""
+
+    def make_dir(self, path: str, mode: int = 0o777) -> None:
+        previous = os.umask(0)
+        try:
+            super().make_dir(path, mode)
+        finally:
+            os.umask(previous)
+
+
+def test_a_directory_is_closed_where_the_umask_is_set_aside(tmp_path):
+    site = Site(tmp_path, journal="new/journal", marks="new/marks")
+
+    initialise.make_directories(site.stores.journal_dir, site.stores.marks_dir, fs=Inheriting(site.disk))
+
+    assert site.modes() == [0o700] * 3
+
+
 # each level of three below `disk` on each side, killed after it is made and before its parent is synced
 INTERRUPTIONS = [
     Point(f"{step}-{name}", step, name, before=step == "fsync_dir")

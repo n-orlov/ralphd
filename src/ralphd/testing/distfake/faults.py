@@ -82,9 +82,10 @@ class FaultingFilesystem(RecordingFilesystem):
         self._try("lstat", path)
         return super().lstat(path)
 
-    def make_dir(self, path: str) -> None:
+    def make_dir(self, path: str, mode: int = 0o777) -> None:
         self._try("make_dir", path)
-        super().make_dir(path)
+        super().make_dir(path, mode)
+
 
     def list_dir(self, directory: str) -> list[str]:
         self._try("list_dir", directory)
