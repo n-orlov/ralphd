@@ -182,24 +182,67 @@ def test_a_position_is_a_positive_integer(value):
     assert reading.torn_tail(1) is (value in (-1, 1.5))
 
 
-@pytest.mark.parametrize("value", [True, "3", 0, -1, 1.5])
-@pytest.mark.parametrize("member", ["epoch", "epochs"])
-def test_an_epoch_is_a_positive_integer(member, value):
+# P.8.8: only the abort of a queued run, and the command that it is, are of no epoch
+WITHOUT_AN_EPOCH = ("command", "command_answer", "abort_intent", "abort_disposition")
+WITH_AN_EPOCH = [name for name in journal.FACTS if name != "init" and name not in WITHOUT_AN_EPOCH]
+
+
+def no_entry(fact: dict) -> None:
+    """No reader takes a second entry with this fact, whole as its line is, and no writer makes one."""
     first, second = entries(2)
-    body = body_of(second)
-    body["facts"] = [{"fact": "hold", member: [1, value] if member == "epochs" else value}]
-    reading = journal.scan(first + sealed(body))
+    refused([first, sealed(body_of(second) | {"facts": [fact]})], 2)
+    with pytest.raises(ValueError):
+        journal.encode(2, journal.scan(first).entries[0].digest, 0, [], [fact])
+
+
+def an_entry(fact: dict) -> None:
+    first = entries(1)[0]
+    _, line = journal.encode(2, journal.scan(first).entries[0].digest, 0, [], [fact])
+    reading = journal.scan(first + line)
+    assert reading.bad is None and reading.entries[1].facts == (fact,)
+
+
+@pytest.mark.parametrize("name", [*WITH_AN_EPOCH, *WITHOUT_AN_EPOCH])
+def test_an_epoch_is_a_positive_integer(name):
+    rest = {"fact": name, "epoch": 1, "epochs": [1, 2]}
+    an_entry(rest)
+    for value in (True, False, "3", 0):
+        no_entry(rest | {"epoch": value})
+        no_entry(rest | {"epochs": [1, value]})
+
+
+@pytest.mark.parametrize("value", [-1, 1.5])
+@pytest.mark.parametrize("fact", [{"fact": "reserve"}, {"fact": "hold"}], ids=["epoch", "epochs"])
+def test_an_epoch_that_is_no_number_of_the_codec_is_no_entry(fact, value):
+    first, second = entries(2)
+    fact = fact | {"epoch": value} if fact["fact"] == "reserve" else fact | {"epochs": [1, value]}
+    reading = journal.scan(first + sealed(body_of(second) | {"facts": [fact]}))
     assert len(reading.entries) == 1 and reading.bad is not None and not reading.bad.newer
     with pytest.raises(ValueError):
-        journal.encode(2, journal.scan(first).entries[0].digest, 0, [], body["facts"])
+        journal.encode(2, journal.scan(first).entries[0].digest, 0, [], [fact])
 
 
-def test_a_fact_of_what_has_no_epoch_says_null_and_a_list_of_epochs_holds_none():
-    previous = journal.scan(entries(1)[0]).entries[0].digest
-    journal.encode(2, previous, 0, [], [{"fact": "abort_intent", "epoch": None}])
+@pytest.mark.parametrize("name", WITH_AN_EPOCH)
+def test_a_null_epoch_is_refused_in_a_fact_of_what_has_one(name):
+    no_entry({"fact": name, "epoch": None, "epochs": [1]})
+
+
+@pytest.mark.parametrize("name", WITHOUT_AN_EPOCH)
+def test_a_null_epoch_says_that_the_run_was_queued(name):
+    an_entry({"fact": name, "epoch": None})
+
+
+@pytest.mark.parametrize("name", ["reserve", "verdict", "orphan"])
+def test_a_reservation_a_verdict_and_an_orphan_name_their_epoch(name):
+    an_entry({"fact": name, "epoch": 1})
+    no_entry({"fact": name})
+
+
+def test_a_hold_lists_its_epochs_and_the_list_holds_no_null():
+    an_entry({"fact": "hold", "epochs": []})  # a hold without an assignment
+    no_entry({"fact": "hold"})
     for epochs in ([None], None, 1):
-        with pytest.raises(ValueError):
-            journal.encode(2, previous, 0, [], [{"fact": "hold", "epochs": epochs}])
+        no_entry({"fact": "hold", "epochs": epochs})
 
 
 @pytest.mark.parametrize(

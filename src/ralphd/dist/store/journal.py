@@ -53,6 +53,13 @@ FACTS: tuple[str, ...] = (
     "orphan_gone",
 )
 
+# P.1.2 and H.4 give these their epoch: without it such a fact is none
+_WITH_EPOCH = frozenset({"reserve", "verdict", "orphan"})
+_WITH_EPOCHS = frozenset({"hold"})
+# the abort of a queued run and its command have no epoch (P.8.8), and say so with null; no other fact may
+_NULL_EPOCH = frozenset({"command", "command_answer", "abort_intent", "abort_disposition"})
+_EPOCH_OR_NULL = codec.nullable(codec.POS)
+
 _ENTRY = {
     "position": codec.POS,
     "previous": codec.nullable(codec.STR),
@@ -297,12 +304,13 @@ def _loaded(value: Any) -> Any:
 def _fact(value: Any) -> Mapping[str, Any]:
     if not isinstance(value, dict) or not isinstance(value.get("fact"), str):
         raise _Refused("a fact is not an object with its name")
-    if value["fact"] not in FACTS:
-        raise _Refused(f"unknown fact {value['fact']!r}", newer=True)
-    if value.get("epoch") is not None:  # null: a fact of what has no epoch
-        codec.POS.check(value["epoch"])
-    if "epochs" in value:
-        for epoch in _list(value["epochs"]):
+    name = value["fact"]
+    if name not in FACTS:
+        raise _Refused(f"unknown fact {name!r}", newer=True)
+    if "epoch" in value or name in _WITH_EPOCH:
+        (_EPOCH_OR_NULL if name in _NULL_EPOCH else codec.POS).check(value.get("epoch"))
+    if "epochs" in value or name in _WITH_EPOCHS:
+        for epoch in _list(value.get("epochs")):
             codec.POS.check(epoch)
     return value
 

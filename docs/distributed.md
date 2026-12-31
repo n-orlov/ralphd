@@ -925,8 +925,11 @@ one entry, which is all or nothing: a canonical JSON object, ended by a newline,
 
 The first entry holds the one fact `init`, with the journal id (`journal`), the catalogue id (`catalogue`)
 and the format version (`version`), and no other entry holds it. A position is a positive integer. So is an
-epoch: a fact names it in its member `epoch` (`null` where what it speaks of has no epoch) or lists several
-in `epochs`. A boolean or a string is neither. A change that no fact describes has statements and no fact.
+epoch: a fact names it in its member `epoch` or lists several in `epochs`. A boolean or a string is neither.
+`reserve`, `verdict` and `orphan` always have `epoch`, and `hold` always has `epochs`, empty where it holds no
+assignment. `null` stands for the epoch only in `command`, `command_answer`, `abort_intent` and
+`abort_disposition`: a run that is aborted while it is queued has none. A change that no fact describes has
+statements and no fact.
 
 ### The facts
 
