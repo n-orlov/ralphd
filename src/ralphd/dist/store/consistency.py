@@ -70,6 +70,26 @@ Relations (:data:`RELATIONS`):
 A catalogue is checked by the schema version it stores: a version 2 file against version 2's tables
 and types, a1's relations and those :mod:`ralphd.dist.store.relations2` adds.
 
+A version 3 file is checked against version 3's tables and types, the same relations and those of
+:mod:`ralphd.dist.store.relations3`. These of the relations above change with it:
+
+``references``
+    an outage's covered epoch and a restriction name an assignment's (run, epoch) too; the command
+    binding without an assignment is ``queued_abort``'s.
+``generations``
+    also the generations at which a run ended while queued and an installation was removed; a run
+    whose hold was resolved may be older than its job.
+``completion_pending_tuple``, ``verdict_tuple``
+    the ``uncertain`` form is valid, with outcome ``failed`` and a final that may be below the committed
+    position; it is the form of a verdict exactly with the cause ``indeterminate``. A verdict may have
+    no tuple, and is then of its assignment's run and epoch.
+``verdict_history_final``
+    not for the ``uncertain`` form, nor for a final position that is not known.
+``pins``, ``registrations``, ``node_keys``
+    a machine is its installation: several may have had one name.
+``held_run_frozen``
+    an abort may be bound under a hold, and a verdict committed by P.10's rules 1 to 4.
+
 ``classify_with_consistency`` runs :func:`classify_copy` and then this check on one private copy, in
 that order, so ``catalogue_inconsistent`` is only ever the answer for a file every earlier row passed.
 """
@@ -89,7 +109,7 @@ from ralphd.dist.protocol.causes import HOLD_CAUSES, STOP_CAUSES
 from ralphd.dist.protocol.durable import REAL, Filesystem
 from ralphd.dist.protocol.frames import TUPLE_FIELDS, tuple_form_cause
 from ralphd.dist.store import classify as cls
-from ralphd.dist.store import relations2, schema2
+from ralphd.dist.store import relations2, relations3, schema2, schema3
 from ralphd.dist.store.catalogue import MIGRATIONS, V1_TABLES, Migration
 
 INCONSISTENT = "catalogue_inconsistent"
@@ -230,6 +250,16 @@ _TYPES_2: Mapping[str, Mapping[str, tuple[type, bool, int]]] = {
     **{table: {**columns, **schema2.ADDED_TYPES.get(table, {})} for table, columns in _TYPES.items()},
     **schema2.TYPES,
 }
+_TYPES_3: Mapping[str, Mapping[str, tuple[type, bool, int]]] = {
+    **{table: {**columns, **schema3.CHANGED_TYPES.get(table, {})} for table, columns in _TYPES_2.items()},
+    **schema3.TYPES,
+}
+# the tables and types that a file of each stored version is checked against
+_SCHEMAS: Mapping[int, tuple[tuple[str, ...], Mapping[str, Mapping[str, tuple[type, bool, int]]]]] = {
+    1: (V1_TABLES, _TYPES),
+    2: ((*V1_TABLES, *schema2.TABLES), _TYPES_2),
+    3: ((*V1_TABLES, *schema2.TABLES, *schema3.TABLES), _TYPES_3),
+}
 
 # the tables whose rows carry a generation (column name), checked against the catalogue's own
 _GENERATIONS: Mapping[str, str] = {
@@ -250,7 +280,7 @@ class _Findings:
         self.dropped = 0
 
     def add(self, relation: str, detail: str) -> None:
-        assert relation in RELATIONS or relation in relations2.RELATIONS, relation
+        assert relation in (*RELATIONS, *relations2.RELATIONS, *relations3.RELATIONS), relation
         if len(self.items) >= MAX_FINDINGS:
             self.dropped += 1
             return
@@ -296,7 +326,7 @@ def _check_types(
 def _ident(table: str, row: Mapping[str, Any]) -> str:
     for key in ("assignment_id", "command_id", "job_id", "run_id", "name", "installation", "id"):
         if key in row:
-            extra = f"/{row['epoch']}" if "epoch" in row else ""
+            extra = f"/{row['epoch']}" if row.get("epoch") is not None else ""
             return f"{table}[{row[key]}{extra}]"
     return table
 
@@ -330,8 +360,10 @@ def _check_tuple(
     tup: Mapping[str, Any],
     assignment: Mapping[str, Any] | None,
     committed: int,
+    uncertain: bool,
     out: _Findings,
 ) -> None:
+    """`uncertain`: the tuple is schema 3's form that does not wait for the history."""
     ident = _ident(table, row)
     if assignment is None:
         out.add(relation, f"{ident} names assignment {row['assignment_id']}, which does not exist")
@@ -341,7 +373,7 @@ def _check_tuple(
     if tup["assignment"] != row["assignment_id"] or tup["epoch"] != row["epoch"] or tup["epoch"] != assignment["epoch"]:
         out.add(relation, f"{ident} tuple names another assignment or epoch")
     cause = tuple_form_cause(tup)
-    if cause is not None:
+    if cause is not None and not (uncertain and tup["outcome"] == "failed"):
         out.add(relation, f"{ident} tuple is not a valid completion tuple ({cause})")
     if row["outcome"] != tup["outcome"]:
         out.add(relation, f"{ident} outcome differs from its tuple's")
@@ -349,7 +381,7 @@ def _check_tuple(
         out.add(relation, f"{ident} evidence differs from its tuple's")
     if row["final_position"] != tup["final"]:
         out.add(relation, f"{ident} final differs from its tuple's")
-    if committed > row["final_position"]:
+    if committed > row["final_position"] and not uncertain:
         out.add(relation, f"{ident} final {row['final_position']} is below the committed position {committed}")
     if tup["evidence"] in ("cancelled", "refused") and (committed or tup["final"]):
         out.add(relation, f"{ident} is a never-started tuple with committed events or a final above 0")
@@ -370,20 +402,18 @@ def check_consistency(conn: sqlite3.Connection) -> list[Finding]:
 
 
 def _stored_version(conn: sqlite3.Connection) -> int:
-    """The version whose tables the file is checked against: 2 when it says so, else 1."""
+    """The version whose tables the file is checked against: 2 or 3 when it says so, else 1."""
     try:
         row = conn.execute("SELECT schema_version FROM catalogue_meta WHERE id = 1").fetchone()
     except sqlite3.OperationalError:  # no such table or column: version 1's check names what is missing
         return 1
-    return 2 if row is not None and row[0] == 2 else 1
+    return row[0] if row is not None and row[0] in (2, 3) else 1
 
 
 def _check(conn: sqlite3.Connection) -> list[Finding]:
     out = _Findings()
     version = _stored_version(conn)
-    tables, types = V1_TABLES, _TYPES
-    if version == 2:
-        tables, types = (*V1_TABLES, *schema2.TABLES), _TYPES_2
+    tables, types = _SCHEMAS[version]
     existing = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     missing = [t for t in tables if t not in existing]
     if missing:
@@ -403,14 +433,20 @@ def _check(conn: sqlite3.Connection) -> list[Finding]:
     cid, top = meta_rows[0]["catalogue_id"], meta_rows[0]["generation"]
 
     _check_references(conn, data, out)
-    generations = {**_GENERATIONS, **schema2.GENERATIONS} if version == 2 else _GENERATIONS
+    generations, marks = _GENERATIONS, {}
+    if version >= 2:
+        generations, marks = {**_GENERATIONS, **schema2.GENERATIONS}, schema2.MARKS
+    if version == 3:
+        generations = {**generations, **relations3.GENERATIONS}
+        marks = {table: (*marks.get(table, ()), *relations3.MARKS.get(table, ())) for table in {*marks, *relations3.MARKS}}
     _check_generations(data, top, out, generations)
-    if version == 2:
-        for table, columns in schema2.MARKS.items():
-            for column in columns:
-                _check_generations(data, top, out, {table: column})
-    nodes = {r["name"]: r for r in data["nodes"]}
-    _check_registrations(data, nodes, out)
+    for table, columns in marks.items():
+        for column in columns:
+            _check_generations(data, top, out, {table: column})
+    # a registration is found by the name that schema 3 lets several installations have over time
+    by = "installation" if version == 3 else "name"
+    nodes = {r[by]: r for r in data["nodes"]}
+    _check_registrations(data, out)
     jobs = {r["job_id"]: r for r in data["jobs"]}
     runs = {r["run_id"]: r for r in data["runs"]}
     by_run: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -418,16 +454,19 @@ def _check(conn: sqlite3.Connection) -> list[Finding]:
     for a in data["assignments"]:
         by_run[a["run_id"]].append(a)
         by_id.setdefault(a["assignment_id"], a)
-    _check_assignments(data, cid, nodes, jobs, runs, by_run, out)
+    _check_assignments(data, cid, nodes, by, jobs, runs, by_run, out)
     counts = _check_events(data, by_run, out)
     _check_epochs(data, by_run, out)
-    _check_completions(data, by_id, counts, out)
-    _check_owners_and_pins(data, nodes, jobs, runs, by_run, out)
+    _check_completions(data, by_id, counts, version, out)
+    _check_owners_and_pins(data, nodes, by, jobs, runs, by_run, out)
     _check_bindings(data, by_id, out)
     _check_causes(data, out)
-    _check_frozen(data, runs, out)
-    if version == 2:
-        for relation, detail in relations2.check(data):
+    _check_frozen(data, runs, relations3.permitted_under_a_hold(data) if version == 3 else None, out)
+    if version >= 2:
+        for relation, detail in relations2.check(data, by_installation=version == 3):
+            out.add(relation, detail)
+    if version == 3:
+        for relation, detail in relations3.check(data):
             out.add(relation, detail)
     return out.items
 
@@ -441,13 +480,16 @@ def _check_references(conn: sqlite3.Connection, data: Mapping[str, list[dict[str
     for table, rowid, parent, _fk in violations:
         out.add("references", f"{table} row {rowid} names a missing {parent}")
     keys = {(a["run_id"], a["epoch"]) for a in data["assignments"]}
-    for table in ("events", "event_cursors", "advertised_seqs"):
+    for table in ("events", "event_cursors", "advertised_seqs", "outage_epochs", "restrictions"):
+        if table not in data:  # schema 3's
+            continue
         for key in sorted({(r["run_id"], r["epoch"]) for r in data[table]} - keys):
             out.add("references", f"{table} for run {key[0]} epoch {key[1]} has no assignment")
     ids = {a["assignment_id"] for a in data["assignments"]}
     for table in ("completion_pending", "verdicts", "command_bindings"):
         for r in data[table]:
-            if r["assignment_id"] not in ids:
+            # schema 3's one binding without an assignment is judged by `queued_abort`
+            if r["assignment_id"] is not None and r["assignment_id"] not in ids:
                 out.add("references", f"{_ident(table, r)} names a missing assignment {r['assignment_id']}")
 
 
@@ -460,7 +502,7 @@ def _check_generations(
                 out.add("generations", f"{_ident(table, r)} {column} {r[column]} is above the catalogue's {top}")
 
 
-def _check_registrations(data: Mapping[str, list[dict[str, Any]]], nodes: Mapping[str, Any], out: _Findings) -> None:
+def _check_registrations(data: Mapping[str, list[dict[str, Any]]], out: _Findings) -> None:
     for installation, n in Counter(r["installation"] for r in data["nodes"]).items():
         if n > 1:
             out.add("registrations", f"installation {installation} is registered under {n} names")
@@ -477,6 +519,7 @@ def _check_assignments(
     data: Mapping[str, list[dict[str, Any]]],
     cid: str,
     nodes: Mapping[str, Any],
+    by: str,
     jobs: Mapping[str, Any],
     runs: Mapping[str, Any],
     by_run: Mapping[str, list[dict[str, Any]]],
@@ -494,10 +537,10 @@ def _check_assignments(
             out.add("catalogue_id", f"{ident} is stamped with catalogue {a['catalogue_id']}")
         if hashlib.sha256(a["payload"]).hexdigest() != a["payload_sha256"]:
             out.add("payload_digests", f"{ident} payload does not match its digest")
-        node = nodes.get(a["node"])
+        node = nodes.get(a["installation" if by == "installation" else "node"])
         if node is None:
             out.add("registrations", f"{ident} is on unregistered node {a['node']}")
-        elif node["installation"] != a["installation"]:
+        elif (node["name"], node["installation"]) != (a["node"], a["installation"]):
             out.add("registrations", f"{ident} installation is not node {a['node']}'s registered one")
         elif node["registered_generation"] > a["issue_generation"]:
             out.add("registrations", f"{ident} was issued before its node was registered")
@@ -507,8 +550,12 @@ def _check_assignments(
         run = runs.get(a["run_id"])
         if run is not None and run["created_generation"] > a["issue_generation"]:
             out.add("generations", f"{ident} was issued before its run was created")
+    # schema 3: an id whose hold was resolved is free, so its run row may be older than the job
+    resolved = {r["run_id"] for r in data.get("hold_resolutions", ())}
     for run in data["runs"]:
         owner = jobs.get(run["owner_job"]) if run["owner_job"] is not None else None
+        if run["run_id"] in resolved:
+            owner = None
         if owner is not None and owner["submitted_generation"] > run["created_generation"]:
             out.add("generations", f"run {run['run_id']} was created before its job {owner['job_id']} was submitted")
     for h in data["holds"]:
@@ -570,6 +617,7 @@ def _check_completions(
     data: Mapping[str, list[dict[str, Any]]],
     by_id: Mapping[str, dict[str, Any]],
     counts: Mapping[tuple[str, int], int],
+    version: int,
     out: _Findings,
 ) -> None:
     pending: dict[str, str] = {}  # each valid pending tuple's canonical text, equal when the tuples are
@@ -579,26 +627,38 @@ def _check_completions(
             pending[row["assignment_id"]] = row["tuple_json"]
             _check_tuple(
                 "completion_pending", "completion_pending_tuple", row, tup,
-                by_id.get(row["assignment_id"]), counts.get((row["run_id"], row["epoch"]), 0), out,
+                by_id.get(row["assignment_id"]), counts.get((row["run_id"], row["epoch"]), 0),
+                version == 3 and tup["evidence"] == schema3.UNCERTAIN, out,
             )
     cursors = {(c["run_id"], c["epoch"]): c["cursor"] for c in data["event_cursors"]}
     for row in data["verdicts"]:
-        tup = _tuple_of("verdicts", row, out)
-        if tup is None:
-            continue
         key = (row["run_id"], row["epoch"])
         count = counts.get(key, 0)
-        _check_tuple("verdicts", "verdict_tuple", row, tup, by_id.get(row["assignment_id"]), count, out)
-        if count != row["final_position"] or cursors.get(key, 0) != row["final_position"]:
+        assignment = by_id.get(row["assignment_id"])
+        uncertain = False
+        if row["tuple_json"] is None:  # schema 3 alone: the types of the others refuse it
+            if assignment is not None and key != (assignment["run_id"], assignment["epoch"]):
+                out.add("verdict_tuple", f"{_ident('verdicts', row)} is not the run and epoch of its assignment")
+        else:
+            tup = _tuple_of("verdicts", row, out)
+            if tup is None:
+                continue
+            uncertain = version == 3 and tup["evidence"] == schema3.UNCERTAIN
+            _check_tuple("verdicts", "verdict_tuple", row, tup, assignment, count, uncertain, out)
+            if version == 3 and uncertain != (row["cause"] == schema3.INDETERMINATE):
+                out.add("verdict_tuple", f"{_ident('verdicts', row)} has cause {row['cause']} and evidence {tup['evidence']}")
+        # the history of the uncertain form is not waited for, and a final position may be unknown
+        if not uncertain and row["final_position"] is not None and (
+            count != row["final_position"] or cursors.get(key, 0) != row["final_position"]
+        ):
             out.add(
                 "verdict_history_final",
                 f"{_ident('verdicts', row)} final {row['final_position']} but {count} committed events"
                 f" and cursor {cursors.get(key, 0)}",
             )
         other = pending.get(row["assignment_id"])
-        if other is not None and other != row["tuple_json"]:
+        if other is not None and row["tuple_json"] is not None and other != row["tuple_json"]:
             out.add("verdict_tuple", f"{_ident('verdicts', row)} tuple differs from the assignment's pending tuple")
-        assignment = by_id.get(row["assignment_id"])
         if assignment is not None and row["committed_generation"] <= assignment["issue_generation"]:
             out.add("verdict_tuple", f"{_ident('verdicts', row)} was committed before its assignment was issued")
 
@@ -606,6 +666,7 @@ def _check_completions(
 def _check_owners_and_pins(
     data: Mapping[str, list[dict[str, Any]]],
     nodes: Mapping[str, Any],
+    by: str,
     jobs: Mapping[str, Any],
     runs: Mapping[str, Any],
     by_run: Mapping[str, list[dict[str, Any]]],
@@ -629,7 +690,7 @@ def _check_owners_and_pins(
         if (run["node"] is None) != (run["installation"] is None):
             out.add("pins", f"run {rid} pins a node without an installation or the reverse")
         elif run["node"] is not None:
-            node = nodes.get(run["node"])
+            node = nodes.get(run["installation" if by == "installation" else "node"])
             if node is None or node["installation"] != run["installation"] or installations.get(run["installation"]) != run["node"]:
                 out.add("pins", f"run {rid} is pinned to a node and installation that are not registered together")
         items = by_run.get(rid, [])
@@ -682,7 +743,13 @@ def _check_causes(data: Mapping[str, list[dict[str, Any]]], out: _Findings) -> N
             out.add("stop_cause", "the stop has no evidence")
 
 
-def _check_frozen(data: Mapping[str, list[dict[str, Any]]], runs: Mapping[str, Any], out: _Findings) -> None:
+def _check_frozen(
+    data: Mapping[str, list[dict[str, Any]]],
+    runs: Mapping[str, Any],
+    permitted: Callable[[str, Mapping[str, Any]], bool] | None,
+    out: _Findings,
+) -> None:
+    """`permitted`: what schema 3 lets be written under a hold; before it, nothing."""
     held: dict[str, dict[str, Any]] = {}
     for h in data["holds"]:
         if h["run_id"] not in held or h["generation"] < held[h["run_id"]]["generation"]:
@@ -691,7 +758,7 @@ def _check_frozen(data: Mapping[str, list[dict[str, Any]]], runs: Mapping[str, A
         column = _GENERATIONS[table]
         for r in data[table]:
             h = held.get(r["run_id"])
-            if h is not None and r[column] >= h["generation"]:
+            if h is not None and r[column] >= h["generation"] and not (permitted and permitted(table, r)):
                 out.add(
                     "held_run_frozen",
                     f"{_ident(table, r)} {column} {r[column]} is at or after run {r['run_id']}'s"

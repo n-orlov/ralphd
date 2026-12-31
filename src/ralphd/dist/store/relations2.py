@@ -52,9 +52,12 @@ Data = Mapping[str, list[dict[str, Any]]]
 Found = Iterator[tuple[str, str]]  # (relation, detail)
 
 
-def check(data: Data) -> Found:
-    """Each violation of a version 2 relation; `data` is every table's rows, their types checked."""
-    yield from _node_keys(data)
+def check(data: Data, *, by_installation: bool = False) -> Found:
+    """Each violation of a version 2 relation; `data` is every table's rows, their types checked.
+
+    `by_installation`: schema 3, where a node and its key are those of an installation, not of a name.
+    """
+    yield from _node_keys(data, by_installation)
     yield from _enrolment_tokens(data)
     yield from _command_requests(data)
     yield from _request_states(data)
@@ -65,15 +68,18 @@ def check(data: Data) -> Found:
     yield from _audit_numbers(data)
 
 
-def _node_keys(data: Data) -> Found:
-    nodes = {r["name"]: r for r in data["nodes"]}
+def _node_keys(data: Data, by_installation: bool) -> Found:
+    of, registered = ("installation", "installation") if by_installation else ("node", "name")
+    nodes = {r[registered]: r for r in data["nodes"]}
     for key in data["node_keys"]:
-        node = nodes.get(key["node"])
+        node = nodes.get(key[of])
         if node is None:
             yield "node_keys", f"key {key['key_id']} belongs to unregistered node {key['node']}"
+        elif node["name"] != key["node"]:
+            yield "node_keys", f"key {key['key_id']} is of node {key['node']}, its installation of {node['name']}"
         elif node["revoked_generation"] is not None and key["current"]:
             yield "node_keys", f"revoked node {key['node']} has current key {key['key_id']}"
-    for name, n in Counter(k["node"] for k in data["node_keys"] if k["current"]).items():
+    for name, n in Counter(k[of] for k in data["node_keys"] if k["current"]).items():
         if n > 1:
             yield "node_keys", f"node {name} has {n} current keys"
 

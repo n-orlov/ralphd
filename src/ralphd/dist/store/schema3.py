@@ -14,6 +14,8 @@ the installation. A name stays where a person or a pin gave it: ``jobs``, ``queu
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 from ralphd.dist.protocol.causes import HOLD_CAUSES
 from ralphd.dist.protocol.codec import canonical_dumps
 from ralphd.dist.protocol.frames import ABORT_KIND
@@ -29,6 +31,9 @@ VERDICT_CAUSES: tuple[str, ...] = (*UNTUPLED_CAUSES, "indeterminate")
 # how a restriction's occurrence was accounted for (P.11.4)
 CLEARED_BY: tuple[str, ...] = ("finished", "inventory", "confirmed")
 DISPOSITIONS: tuple[str, ...] = ("honoured", "superseded")
+# the evidence of the form that does not wait for the history (P.10), and the cause of its verdict
+UNCERTAIN = "uncertain"
+INDETERMINATE = "indeterminate"
 # the one command answer of a run that was aborted while queued (P.8.8)
 ABORTED_ANSWER = canonical_dumps({"answer": "aborted", "result": None}).decode()
 
@@ -292,3 +297,45 @@ STATEMENTS: tuple[str, ...] = (
     ) STRICT""",
     "CREATE UNIQUE INDEX hold_resolutions_key ON hold_resolutions (run_id, cause, IFNULL(installation, ''), evidence)",
 )
+
+# for the consistency check: column -> (python type, nullable, minimum for an integer)
+_S, _I = str, int
+_TEXT, _MAYBE_TEXT = (_S, False, 0), (_S, True, 0)
+_COUNT, _MAYBE_COUNT = (_I, False, 1), (_I, True, 1)  # a generation, an epoch or a journal position
+_TIME, _MAYBE_TIME = (_I, False, 0), (_I, True, 0)
+
+# the columns that migration 3 adds to the tables of schema 2, or gives another form
+CHANGED_TYPES: Mapping[str, Mapping[str, tuple[type, bool, int]]] = {
+    "catalogue_meta": {"position": _MAYBE_COUNT, "digest": _MAYBE_TEXT, "journal_id": _MAYBE_TEXT},
+    "nodes": {"removed_generation": _MAYBE_COUNT},
+    "runs": {"ended": _MAYBE_TEXT, "ended_generation": _MAYBE_COUNT},
+    "command_bindings": {"epoch": _MAYBE_COUNT, "assignment_id": _MAYBE_TEXT},
+    "verdicts": {"tuple_json": _MAYBE_TEXT, "final_position": _MAYBE_TIME, "cause": _MAYBE_TEXT, "clock": _MAYBE_TIME},
+    "api_tokens": {"token_sha256": _MAYBE_TEXT, "void": _TIME},
+    "enrolment_tokens": {"token_sha256": _MAYBE_TEXT, "void": _TIME},
+    "node_keys": {"installation": _TEXT},
+    "node_disconnects": {"installation": _MAYBE_TEXT},
+    "request_bindings": {"installation": _MAYBE_TEXT},
+    "audit_log": {"installation": _MAYBE_TEXT},
+}
+TYPES: Mapping[str, Mapping[str, tuple[type, bool, int]]] = {
+    "outages": {
+        "outage_id": _COUNT, "installation": _TEXT, "started": _TIME, "expiry": _TIME, "ended": _MAYBE_TIME,
+    },
+    "outage_epochs": {"outage_id": _COUNT, "run_id": _TEXT, "epoch": _COUNT, "expiry": _TIME},
+    "intents": {
+        "command_id": _TEXT, "run_id": _TEXT, "assignment_id": _MAYBE_TEXT, "epoch": _MAYBE_COUNT,
+        "disposition": _MAYBE_TEXT, "outcome": _MAYBE_TEXT,
+    },
+    "restrictions": {
+        "run_id": _TEXT, "epoch": _COUNT, "installation": _TEXT, "opened": _COUNT, "seen": _COUNT,
+        "cleared": _MAYBE_COUNT, "cleared_by": _MAYBE_TEXT,
+    },
+    "orphans": {
+        "installation": _TEXT, "assignment_id": _TEXT, "run_id": _TEXT, "epoch": _COUNT, "found": _TIME,
+        "stop_reason": _MAYBE_TEXT, "gone": _MAYBE_COUNT,
+    },
+    "hold_resolutions": {
+        "run_id": _TEXT, "cause": _TEXT, "installation": _MAYBE_TEXT, "evidence": _TEXT, "generation": _COUNT,
+    },
+}

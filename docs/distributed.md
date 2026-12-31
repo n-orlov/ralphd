@@ -905,6 +905,32 @@ against its tables and types, the relations above and these:
 | `principals` | every principal is a known token or a fixed name, and a row for a caller who was not authenticated has none |
 | `audit_numbers` | audit numbers are exactly 1 to n |
 
+A [version 3](#schema-3) catalogue is checked against its tables and types and the relations of both
+tables above, of which these hold in another form, since a machine is its installation there:
+
+| Relation | In a version 3 catalogue |
+|---|---|
+| `references` | a covered epoch of an outage and a restriction name the (run, epoch) of an assignment too |
+| `generations` | also for the generations in which a run ended while queued and an installation was removed, neither earlier than the run or the installation was made; a run whose hold was resolved may be older than its job |
+| `pins`, `registrations`, `node_keys` | the pin, the assignment and the key are those of an installation, registered under the name they give; several installations may have had one name |
+| `bindings` | an abort's intent has its binding's run, assignment and epoch; a command without an assignment is `queued_abort`'s |
+| `completion_pending_tuple`, `verdict_tuple` | the `uncertain` form is valid, with outcome `failed` and a final that may be below the committed position, and a verdict has it exactly with the cause `indeterminate`; a verdict without a tuple is of its assignment's run and epoch and was committed after the assignment was issued |
+| `verdict_history_final` | not for the `uncertain` form, nor where the final position is not known |
+| `held_run_frozen` | under a hold an abort may still be bound, and a verdict committed that is `node_lost` or `duplicate_copy`, `aborted` after an abort's intent, or has the cause of a hold of the run; never an assignment, nor a holder's own outcome |
+
+and these:
+
+| Relation | Holds when |
+|---|---|
+| `queued_abort` | a run that ended while queued has a job that is no longer queued and exactly one command without an assignment, an abort made in the generation the run ended in, with its intent; no other run has such a command. This is the one command, and the one ended run, that refers to no assignment |
+| `outage_cover` | an outage covers only epochs of its installation, and an open one only live epochs |
+| `settled_intent` | the intent of a settled epoch has a disposition and that of a live one none; `honoured` goes with `aborted`, and `superseded` names the verdict's outcome |
+| `restricted_run` | a run with an open restriction has no live epoch |
+
+`outage_cover`, `settled_intent` and `restricted_run` are not checked yet: each is checked from when the
+controller writes what it is about. That a live epoch without a link has an outage is no relation of the
+store: after an ordinary crash a start finds none and opens it.
+
 The stop causes are `gen_ahead`, `unknown_assignment`, `watermark_ahead`, `unknown_binding` and
 `catalogue_mismatch`. The hold causes are `unknown_run`, `conflicting_copy`, `unexplained_lock`,
 `execution_mismatch`, `holder_record_missing`, `history_conflict`, `completion_conflict`,
