@@ -12,6 +12,7 @@ import sqlite3
 import tempfile
 from collections.abc import Sequence
 
+from ralphd.dist.protocol import seam
 from ralphd.dist.protocol.durable import REAL, Filesystem, UnreadableRecord, is_absent
 from ralphd.dist.store import catalogue as store
 from ralphd.dist.store import classify as cls
@@ -29,7 +30,8 @@ def read(paths: startup.Paths, *, init: bool, migrations: Migrations, fs: Filesy
     try:
         found_mark = mark_mod.read(paths.mark, fs)
     except mark_mod.MarkRefused as exc:
-        found_mark = exc
+        # an unreadable mark is never a missing one: a `None` here would say that the look found nothing
+        found_mark = exc if seam.enabled("unreadable_mark_refuses") else None
     try:
         found_journal = journal_mod.read(paths.journal, fs)
     except UnreadableRecord as exc:

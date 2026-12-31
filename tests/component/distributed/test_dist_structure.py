@@ -544,10 +544,15 @@ def package_sources() -> dict[str, str]:
 CALLS: dict[str, str] = {
     # -- the controller: a worker's connection, its hello --
     "controller.start.main": "&serve_forever _start _recover _init controller.config.load_config",
-    "controller.start._start": "check_actions check_worker_listener check_directories journal_lock open_catalogue .serve"
+    "controller.start._start": "check_actions check_worker_listener check_directories journal_lock _judge"
+    " store.startup.start open_catalogue .serve"
     " controller.first_admin.start_step controller.refusals.Refusals.write_counts",
-    "controller.start._recover": "check_directories journal_lock open_for_recovery controller.first_admin.recover",
-    "controller.start._init": "journal_lock",
+    "controller.start._recover": "check_directories journal_lock _judge open_for_recovery"
+    " controller.first_admin.recover",
+    "controller.start._init": "journal_lock _create",
+    "controller.start._create": "_judge init_catalogue",
+    "controller.start._judge": "store.reading.read store.startup.decide store.startup.start !classify_before_write",
+    "store.reading.read": "!unreadable_mark_refuses",
     "controller.start.journal_lock": "!journal_lock",
     "controller.first_admin.start_step": "_commit !no_token_per_restart",
     "controller.first_admin.recover": "_commit",
@@ -1107,7 +1112,7 @@ ENTRIES: dict[str, str] = {
     # the controller process
     "controller.start.main":
         "abort_bars_launch abort_needs_live_link audit_with_write authority_at_commit authorized_is_performed bulk_not_starved control_before_bulk causes_before_apply "
-        "call_limit_covers_heartbeat codec_before_compare command_refused_offline credit_bounds_sender credit_conserved credit_freed_when_consumed credit_reserved_per_call "
+        "call_limit_covers_heartbeat classify_before_write unreadable_mark_refuses codec_before_compare command_refused_offline credit_bounds_sender credit_conserved credit_freed_when_consumed credit_reserved_per_call "
         "dead_key_stays_dead enrol_atomic key_change_closes_tokens key_change_ends_link "
         "command_state_at_send dispose_refused_frames drop_superseded_hello end_link_on_dead_frame "
         "entry_agrees_with_launcher epoch_check every_entry_cause failed_scan_counts_attempt final_not_below_buffered "

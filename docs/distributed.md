@@ -3253,8 +3253,10 @@ The guards of the journal and of the fencing of launches are a third inventory:
 
 | Category of the kill | Guards of the journal and of fencing |
 |---|---|
+| refusal: `catalogue_missing` | [`classify_before_write`] |
 | the drain contract | [`controller_time`] |
 | refusal: `controller_locked` | [`journal_lock`] |
+| refusal: `mark_unreadable` | [`unreadable_mark_refuses`] |
 
 A guard whose kill is none of those has a category named for what breaks:
 

@@ -1,4 +1,9 @@
-"""The start table (P.3) as a pure function, `store/startup.py`, and the actions it has of its own."""
+"""The start table (P.3): the pure function `store/startup.py`, the actions it has of its own, and on real
+files, through the controller's command, what its refusals leave.
+
+On files the catalogue gets its position and digest from the stand-in for migration 3 (`MIGRATIONS` of
+`test_dist_init.py`), and the two directories are given to the command, as no configuration names them yet.
+"""
 
 from __future__ import annotations
 
@@ -6,22 +11,39 @@ import contextlib
 import dataclasses
 import errno
 import hashlib
+import json
 import os
 import re
+import shutil
 import sqlite3
 from pathlib import Path
 
 import pytest
 
+from ralphd.testing.distfake import needs
+
+needs.require_websockets()
+
+from ralphd.dist.controller import start as command
 from ralphd.dist.protocol import codec
-from ralphd.dist.protocol.durable import UnreadableRecord
+from ralphd.dist.protocol.durable import REAL, UnreadableRecord
+from ralphd.dist.store import catalogue as store
 from ralphd.dist.store import classify as cls
-from ralphd.dist.store import journal, mark, startup
+from ralphd.dist.store import initialise, journal, mark, startup
+from ralphd.dist.store import reading as reading_of
 from ralphd.dist.store.journal import Statement
 from ralphd.dist.store.mark import Mark, MarkRefused
 from ralphd.dist.store.startup import Catalogue, Found, Paths
 from ralphd.testing.distfake.faults import FaultingFilesystem
 from ralphd.testing.distfake.fs import PowerLossFilesystem
+from tests.component.distributed.test_dist_init import (
+    MIGRATIONS,
+    ROW,
+    World,
+    committed,
+    one_behind,
+    only_in_the_wal,
+)
 
 JOURNAL = "1" * 32
 CATALOGUE = "0" * 32
@@ -488,3 +510,421 @@ def test_the_page_has_the_table_with_the_reasons_of_the_code():
             by_row.setdefault(row, set()).add(reason)
     assert {number: set(re.findall(r"`([a-z_]+)`", row[3])) for number, row in enumerate(table)} == {
         number: by_row.get(number, set()) for number in range(16)}
+
+
+# --- on real files: the controller's command over the stores -----------------------------------------
+
+FORMS = ("start", "init", "recover")
+
+
+class OnFiles:
+    """A controller's stores on real files, under closed directories, and the three forms of its command."""
+
+    def __init__(self, root: Path) -> None:
+        root.mkdir(exist_ok=True)
+        self.world = World(root)
+        self.root = self.world.root
+        self.paths = self.world.paths
+        (self.root / "admin").mkdir(exist_ok=True)
+        for name in ("marks", "journal", "state", "admin"):
+            (self.root / name).chmod(0o700)
+        self.fs = None  # a test's filesystem for the command
+        self.served = 0
+
+    async def _serve(self, controller, config, ledger) -> None:
+        self.served += 1
+
+    def run(self, form: str) -> int:
+        config = {
+            "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": self.paths.catalogue,
+            "admin_socket": str(self.root / "admin" / "s"), "heartbeat_interval": 5, "heartbeat_deadline": 15,
+            "auth": "none", "node_auth": "none",
+        }
+        path = self.root / "controller.json"
+        path.write_bytes(codec.canonical_dumps(config))
+        argv = {
+            "start": [str(path)],
+            "init": ["--init", str(path)],
+            "recover": ["--new-admin-token", str(path), "--token-file", str(self.root / "token")],
+        }[form]
+        stores = command.Stores(str(self.root / "journal"), str(self.root / "marks"))
+        if self.fs is not None:
+            stores = dataclasses.replace(stores, fs=self.fs)
+        return command.main(argv, serve=self._serve, stores=stores, migrations=MIGRATIONS)
+
+    def refused(self, form: str, capsys) -> tuple[str, str]:
+        """The reason and the words of the refusal of `form`, which must be one."""
+        capsys.readouterr()
+        status = self.run(form)
+        said = capsys.readouterr().err
+        assert status == command.EXIT_REFUSED, (form, status, said)
+        return said.split(": ")[1], said
+
+    def init_refuses(self) -> str:
+        """The reason `--init`'s module function refuses with, which the command does not call yet."""
+        with pytest.raises(startup.Refused) as refused:
+            initialise.init(self.paths, migrations=MIGRATIONS, now=lambda: 7, fs=self.fs or REAL)
+        return refused.value.reason
+
+    def files(self) -> dict[str, bytes]:
+        """Every file but the lock files and the command's configuration."""
+        return {
+            name: data for name, data in self.world.files().items()
+            if not name.endswith(".lock") and name != "controller.json"
+        }
+
+    def decided(self, *, init: bool = False) -> startup.Verdict:
+        return startup.decide(reading_of.read(self.paths, init=init, migrations=MIGRATIONS))
+
+
+def id_of(world: World) -> str:
+    conn = sqlite3.connect(world.paths.catalogue)
+    found, = conn.execute("SELECT catalogue_id FROM catalogue_meta").fetchone()
+    conn.close()
+    return found
+
+
+def catalogue_of_version(world: World, version: int) -> None:
+    """In the catalogue's place, one of the same id at which only `version` migrations ran."""
+    catalogue_id = id_of(world)
+    os.unlink(world.paths.catalogue)
+    Path(world.paths.catalogue).touch()
+    store.create_catalogue(world.paths.catalogue, catalogue_id, MIGRATIONS[:version]).close()
+
+
+def rewrite_mark(world: World, **changes) -> None:
+    mark.replace(world.paths.mark, dataclasses.replace(world.mark(), **changes))
+
+
+def journal_bytes(world: World) -> bytes:
+    return Path(world.paths.journal).read_bytes()
+
+
+def one_more_entry(world: World) -> bytes:
+    """The line of an entry that follows the journal's last good one."""
+    last = journal.read(world.paths.journal).entries[-1]
+    return journal.encode(last.position + 1, last.digest, 99, [], [])[1]
+
+
+def append(world: World, data: bytes) -> None:
+    with open(world.paths.journal, "ab") as handle:
+        handle.write(data)
+
+
+def newer_entry(world: World) -> None:
+    last = journal.read(world.paths.journal).entries[-1]
+    body = {"position": last.position + 1, "previous": last.digest, "format": 2, "clock": 2}
+    body["digest"] = hashlib.sha256(codec.canonical_dumps(body)).hexdigest()
+    append(world, codec.canonical_dumps(body) + b"\n")
+
+
+def two_past(world: World) -> None:
+    """A journal of three entries under a mark that counts them, and the catalogue at the first."""
+    for _ in range(2):
+        append(world, one_more_entry(world))
+    third = journal.read(world.paths.journal).entries[-1]
+    rewrite_mark(world, entries=3, digest=third.digest)
+
+
+def bad_middle(world: World) -> None:
+    one_behind(world)
+    first, second = journal_bytes(world).splitlines(keepends=True)
+    Path(world.paths.journal).write_bytes(first + b"rubbish\n" + second)
+
+
+def cut_to_one(world: World) -> None:
+    one_behind(world)
+    Path(world.paths.journal).write_bytes(journal_bytes(world).splitlines(keepends=True)[0])
+
+
+def a_wal_alone(world: World) -> None:
+    os.unlink(world.paths.mark)
+    os.unlink(world.paths.journal)
+    os.rename(world.paths.catalogue, f"{world.paths.catalogue}-wal")
+
+
+def of_a1(world: World) -> None:
+    catalogue_of_version(world, 1)
+    os.unlink(world.paths.mark)
+    os.unlink(world.paths.journal)
+
+
+def mark_as(world: World, **changes) -> None:
+    """The mark's record with `changes`, whether or not a reader takes it."""
+    record = {**json.loads(Path(world.paths.mark).read_bytes()), **changes}
+    Path(world.paths.mark).write_bytes(codec.canonical_dumps(record))
+
+
+def meta(column: str, value: str):
+    return lambda world: committed(world.paths.catalogue, f"UPDATE catalogue_meta SET {column} = {value}")
+
+
+# name: how it comes about over finished stores, the row, the reason of a start and of the offline tool,
+# and of `--init` (None: `--init` does not refuse it)
+AI, IU = startup.ALREADY_INITIALISED, startup.INIT_UNFINISHED
+ON_FILES = {
+    "mark-unreadable": (lambda w: os.truncate(w.paths.mark, 7), 0, "mark_unreadable", "mark_unreadable"),
+    "mark-newer": (lambda w: mark_as(w, format=2), 0, "mark_newer_schema", "mark_newer_schema"),
+    "init-unfinished": (lambda w: mark_as(
+        w, state=mark.INITIALISING, entries=0, digest=None, catalogue=id_of(w)), 1, IU, None),
+    "init-unfinished-and-changed": (lambda w: [
+        mark_as(w, state=mark.INITIALISING, entries=0, digest=None, catalogue=id_of(w)),
+        committed(w.paths.catalogue, ROW)], 1, IU, IU),
+    "upgrade-of-another-journal": (lambda w: mark_as(
+        w, state=mark.UPGRADING, entries=0, digest=None, journal=OTHER), 2, "upgrade_unfinished",
+        "upgrade_unfinished"),
+    "a-wal-alone": (a_wal_alone, 3, "not_initialised", AI),
+    "a1-catalogue": (of_a1, 3, "mark_missing", AI),
+    "catalogue-alone": (lambda w: [os.unlink(w.paths.mark), os.unlink(w.paths.journal)], 3, "mark_missing", AI),
+    "journal-missing": (lambda w: os.unlink(w.paths.journal), 4, "journal_missing", AI),
+    "journal-newer": (newer_entry, 5, "journal_newer_schema", AI),
+    "journal-bad-middle": (bad_middle, 5, "journal_unreadable", AI),
+    "mark-gone": (lambda w: os.unlink(w.paths.mark), 6, "mark_missing", AI),
+    "mark-of-another-journal": (lambda w: rewrite_mark(w, journal=OTHER), 6, "mark_missing", AI),
+    "journal-rolled-back": (cut_to_one, 7, "journal_rolled_back", AI),
+    "mark-behind": (lambda w: [append(w, one_more_entry(w)) for _ in range(2)], 8, "mark_behind", AI),
+    "catalogue-gone": (lambda w: os.unlink(w.paths.catalogue), 9, "catalogue_missing", AI),
+    "catalogue-empty": (lambda w: os.truncate(w.paths.catalogue, 0), 9, "catalogue_missing", AI),
+    "catalogue-corrupt": (lambda w: Path(w.paths.catalogue).write_bytes(b"rubbish" * 40), 10,
+                          "catalogue_unusable", AI),
+    "catalogue-too-new-in-the-wal": (lambda w: only_in_the_wal(
+        w.paths.catalogue, "UPDATE catalogue_meta SET schema_version = 4"), 10, "catalogue_unusable", AI),
+    "catalogue-foreign": (meta("catalogue_id", f"'{OTHER}'"), 11, "catalogue_foreign", AI),
+    "catalogue-ahead": (meta("position", "9"), 12, "catalogue_ahead", AI),
+    "catalogue-two-behind": (two_past, 13, "catalogue_old", AI),
+    "catalogue-of-b1": (lambda w: catalogue_of_version(w, 2), 13, "catalogue_old", AI),
+    "catalogue-one-behind-that-does-not-fit": (
+        lambda w: [one_behind(w), committed(w.paths.catalogue, ROW)], 14, "catalogue_old", AI),
+}
+NO_JOURNAL = ("a-wal-alone", "a1-catalogue", "catalogue-alone", "journal-missing")
+TAILS = ("as-left", "a-torn-tail", "an-extra-entry")
+AUDIT_ROW = ROW.replace("VALUES (1,", "VALUES (9,")  # an uncounted row, which is in no entry
+
+
+def with_wal_and_shm(world: World) -> None:
+    """Beside the catalogue a `-wal` that it has not taken in and a `-shm`, as a killed writer leaves them;
+    where there is no database to open, a `-shm` of its own."""
+    path = world.paths.catalogue
+    if not Path(path).is_file() or not Path(path).read_bytes().startswith(cls.SQLITE_MAGIC):
+        Path(f"{path}-shm").write_bytes(b"left" * 16)
+        return
+    conn = sqlite3.connect(path, isolation_level=None)
+    conn.execute("PRAGMA wal_autocheckpoint=0")
+    conn.execute(AUDIT_ROW)
+    names = (path, f"{path}-wal", f"{path}-shm")
+    left = {name: Path(name).read_bytes() for name in names}
+    conn.close()
+    for name, data in left.items():
+        Path(name).write_bytes(data)
+
+
+def test_the_cases_on_files_hold_every_row_that_refuses():
+    assert {row for _, row, _, _ in ON_FILES.values()} == set(range(15))
+
+
+@pytest.mark.parametrize("what, tail", [
+    (what, tail) for what in ON_FILES for tail in TAILS if tail == "as-left" or what not in NO_JOURNAL])
+def test_a_refusal_leaves_the_bytes_of_the_stores_as_found(tmp_path, capsys, what, tail):
+    change, row, reason, of_init = ON_FILES[what]
+    controller = OnFiles(tmp_path)
+    world = controller.world
+    world.init()
+    change(world)
+    if tail == "a-torn-tail":
+        append(world, TORN)
+        if what == "journal-rolled-back":  # the mark counts that line, so it is no tail: row 5
+            reason = "journal_unreadable"
+    elif tail == "an-extra-entry":
+        append(world, one_more_entry(world))
+        if what == "init-unfinished":  # a journal of more than `init` is nothing to begin again over
+            of_init = IU
+    with_wal_and_shm(world)
+    held = controller.files()
+    assert any(name.endswith("-shm") for name in held)
+    if tail == "as-left":
+        assert controller.decided().row == row
+
+    for form in FORMS:
+        expected = of_init if form == "init" else reason
+        if expected is None:
+            continue
+        said_reason, said = controller.refused(form, capsys)
+        assert said_reason == expected, (form, said)
+        assert "nothing was changed" in said
+        assert controller.files() == held, form
+    assert controller.served == 0
+
+
+def test_a_newer_schema_that_is_only_in_the_wal_is_seen(tmp_path, capsys):
+    controller = OnFiles(tmp_path)
+    world = controller.world
+    world.init()
+    only_in_the_wal(world.paths.catalogue, "UPDATE catalogue_meta SET schema_version = 4")
+    alone = tmp_path / "main-file-alone.db"
+    shutil.copyfile(world.paths.catalogue, alone)
+    conn = sqlite3.connect(alone)
+    assert conn.execute("SELECT schema_version FROM catalogue_meta").fetchone() == (3,)
+    conn.close()
+    alone.unlink()
+    held = controller.files()
+
+    reason, said = controller.refused("start", capsys)
+
+    assert (reason, "catalogue_too_new" in said) == ("catalogue_unusable", True), said
+    assert controller.files() == held
+
+
+# --- row 0 on real files ------------------------------------------------------------------------------
+
+
+class Broken(FaultingFilesystem):
+    """The operations on one file that `errors` names fail, each with its error, for as long as it does."""
+
+    path = ""
+    errors: dict[str, int] = {}
+
+    def _try(self, step: str, path: str) -> None:
+        super()._try(step, path)
+        if path == self.path and step in self.errors:
+            raise OSError(self.errors[step], f"no {step}", path)
+
+
+# what of the mark fails; "not found" after the file was found, or once it is open, is no absence
+FAILING = {
+    "the-look": {"open_read": errno.ENOENT, "lstat": errno.EIO},
+    "the-opening": {"open_read": errno.EIO},
+    "the-opening-says-not-found": {"open_read": errno.ENOENT},
+    "the-read": {"read_open": errno.EIO},
+    "the-read-says-not-found": {"read_open": errno.ENOENT},
+    "the-close": {"close": errno.EIO},
+    "the-close-says-not-found": {"close": errno.ENOENT},
+}
+
+
+@pytest.mark.parametrize("errors", FAILING.values(), ids=FAILING)
+def test_a_mark_that_cannot_be_read_refuses_every_form_until_the_error_has_gone(tmp_path, capsys, errors):
+    controller = OnFiles(tmp_path)
+    controller.world.init()
+    append(controller.world, TORN)
+    held = controller.files()
+    fs = controller.fs = Broken()
+    fs.path, fs.errors = controller.paths.mark, errors
+
+    for form in FORMS:
+        fs.tried.clear()
+        reason, said = controller.refused(form, capsys)
+        assert reason == "mark_unreadable", (form, said)
+        assert controller.paths.mark in said
+        assert {step for step, path in fs.tried if path == fs.path} >= set(errors), "the fault was not reached"
+        assert controller.files() == held, form
+    assert controller.init_refuses() == "mark_unreadable"
+    assert controller.files() == held
+
+    fs.errors = {}
+    assert controller.run("start") == 0, capsys.readouterr().err
+    assert controller.served == 1
+    # an ordinary start: the torn tail is cut before anything acts, and the mark stays
+    assert journal_bytes(controller.world) == held["journal/journal.jsonl"].removesuffix(TORN)
+    assert controller.files()["marks/mark.json"] == held["marks/mark.json"]
+
+
+def flipped(data: bytes, at: int) -> bytes:
+    return data[:at] + bytes([data[at] ^ 1]) + data[at + 1:]
+
+
+def of_record(data: bytes, **changes) -> bytes:
+    return codec.canonical_dumps({**json.loads(data), **changes})
+
+
+# what the mark's content becomes, and why that refuses
+DAMAGED = {
+    "empty": (lambda data: b"", "mark_unreadable"),
+    "cut": (lambda data: data[: len(data) // 2], "mark_unreadable"),
+    "cut-by-its-last-byte": (lambda data: data.rstrip(b"\n")[:-1], "mark_unreadable"),
+    "a-flipped-brace": (lambda data: flipped(data, 0), "mark_unreadable"),
+    "a-flipped-quote": (lambda data: flipped(data, data.index(b'"')), "mark_unreadable"),
+    "a-flipped-byte-of-a-key": (lambda data: flipped(data, data.index(b"state")), "mark_unreadable"),
+    "an-unknown-state": (lambda data: of_record(data, state="paused"), "mark_unreadable"),
+    "a-newer-format": (lambda data: of_record(data, format=2), "mark_newer_schema"),
+    "a-newer-format-with-more": (lambda data: of_record(data, format=2, more=1), "mark_newer_schema"),
+}
+
+
+@pytest.mark.parametrize("beside", ["finished-stores", "nothing"])
+@pytest.mark.parametrize("what", DAMAGED)
+def test_a_damaged_or_newer_mark_refuses_every_form_and_stays(tmp_path, capsys, what, beside):
+    damage, expected = DAMAGED[what]
+    controller = OnFiles(tmp_path)
+    controller.world.init()
+    path = Path(controller.paths.mark)
+    path.write_bytes(damage(path.read_bytes()))
+    if beside == "nothing":
+        os.unlink(controller.paths.journal)
+        os.unlink(controller.paths.catalogue)
+    held = controller.files()
+
+    for form in FORMS:
+        reason, said = controller.refused(form, capsys)
+        assert reason == expected, (form, said)
+        assert str(path) in said
+        assert controller.files() == held, form
+    assert controller.init_refuses() == expected
+    assert controller.files() == held
+    assert controller.served == 0
+
+
+# the state of the mark and of what is beside it; the reading of each is a refusal or an action of its own
+TEMPORARY_STATES = {
+    "no-mark-and-nothing": lambda w: [os.unlink(p) for p in (w.paths.mark, w.paths.journal, w.paths.catalogue)],
+    "no-mark-beside-stores": lambda w: os.unlink(w.paths.mark),
+    "initialising": lambda w: mark_as(w, state=mark.INITIALISING, entries=0, digest=None, catalogue=id_of(w)),
+    "upgrading-refused": lambda w: mark_as(w, state=mark.UPGRADING, entries=0, digest=None, journal=OTHER),
+    "upgrading-continued": lambda w: [
+        mark_as(w, state=mark.UPGRADING, entries=0, digest=None), catalogue_of_version(w, 2),
+        os.unlink(w.paths.journal)],
+    "ready": lambda w: None,
+}
+TEMPORARIES = {
+    "half-written": lambda data: data[: len(data) // 2],
+    "whole": lambda data: of_record(data, state=mark.READY, entries=7, digest="e" * 64),
+}
+LEFT_OVER = "marks/.mark.json.left.tmp"
+
+
+@pytest.mark.parametrize("temporary", TEMPORARIES)
+@pytest.mark.parametrize("state", TEMPORARY_STATES)
+def test_a_temporary_file_of_the_mark_changes_nothing(tmp_path, capsys, state, temporary):
+    made = OnFiles(tmp_path / "made")
+    made.world.init()
+    left = TEMPORARIES[temporary](Path(made.paths.mark).read_bytes())
+    TEMPORARY_STATES[state](made.world)
+
+    def over(name: str, with_it: bool) -> OnFiles:
+        shutil.copytree(made.root, tmp_path / name)
+        controller = OnFiles(tmp_path / name)
+        if with_it:
+            (controller.root / LEFT_OVER).write_bytes(left)
+        return controller
+
+    outcomes = []
+    for with_it in (False, True):
+        seen = []
+        for form in ("start", "recover"):
+            controller = over(f"{form}-{with_it}", with_it)
+            verdict = controller.decided()
+            capsys.readouterr()
+            status = controller.run(form)
+            said = capsys.readouterr().err.split(": ")[1:2]
+            seen.append((verdict.row, verdict.action, verdict.reason, status, said, controller.served))
+            if with_it:
+                assert (controller.root / LEFT_OVER).read_bytes() == left
+        # `--init` as the module makes it, which the command does not call yet
+        controller = over(f"init-{with_it}", with_it)
+        try:
+            controller.world.init()
+            seen.append("made or kept")
+        except startup.Refused as refused:
+            seen.append(refused.reason)
+        outcomes.append(seen)
+
+    assert outcomes[0] == outcomes[1]

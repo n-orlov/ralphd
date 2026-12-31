@@ -300,6 +300,10 @@ NOMINATED_WAVE: dict[tuple[str, str], str] = {
 
 # the guards of the journal and of fencing, in the same columns
 NOMINATED_FENCING: dict[tuple[str, str], str] = {
+    ("classify_before_write", "a_torn_tail_beside_a_missing_catalogue"):
+        "refusal: a start refused catalogue_missing changed what it found",
+    ("unreadable_mark_refuses", "init_beside_a_damaged_mark"):
+        "refusal: a damaged mark was taken for no mark, not refused mark_unreadable",
     ("controller_time", "a_wall_clock_set_back"):
         "drain: a wall clock set back left a stored expiry undue after its grace had passed",
     ("journal_lock", "a_second_controller_on_the_journal"):

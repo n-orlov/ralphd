@@ -423,10 +423,20 @@ WAVE_GUARDS: dict[str, tuple[Witness, ...]] = {
 }
 
 FENCING_GUARDS: dict[str, tuple[Witness, ...]] = {
+    "classify_before_write": (
+        _row("table", "classify_before_write", "a_torn_tail_beside_a_missing_catalogue", REFUSAL)._replace(
+            codes=("catalogue_missing",)
+        ),
+    ),
     "controller_time": (_row("time", "controller_time", "a_wall_clock_set_back", DRAIN),),
     "journal_lock": (
         _row("closed", "journal_lock", "a_second_controller_on_the_journal", REFUSAL)._replace(
             codes=("controller_locked",)
+        ),
+    ),
+    "unreadable_mark_refuses": (
+        _row("table", "unreadable_mark_refuses", "init_beside_a_damaged_mark", REFUSAL)._replace(
+            codes=("mark_unreadable",)
         ),
     ),
 }

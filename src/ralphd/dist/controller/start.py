@@ -24,7 +24,9 @@ With ``auth: token`` an ordinary start also mints the first admin's token once
 Every form first takes the controller lock, a ``flock`` on ``<catalogue>.lock`` that the process keeps
 for its life. Where it is given the directories of the journal and of the mark (`Stores`), both are held
 to the same rule as the catalogue's, ``--init`` makes a missing one closed, and every form takes a lock
-in the journal's directory before the catalogue's [``journal_lock``].
+in the journal's directory before the catalogue's [``journal_lock``]. Under both locks it then reads the
+mark, the journal and the catalogue and asks the start table (``ralphd.dist.store.startup``) before it
+writes any of them [``classify_before_write``]: what the table refuses, the start refuses with its reason.
 
 ``--init`` then creates the catalogue, and is the only path that ever does. An ordinary start classifies
 a private copy of the catalogue and only then, having passed every row, opens it, runs the migrations,
@@ -81,7 +83,9 @@ from ralphd.dist.protocol.clock import SystemClock
 from ralphd.dist.protocol.durable import REAL, Filesystem
 from ralphd.dist.store import catalogue as store
 from ralphd.dist.store import classify as cls
-from ralphd.dist.store import consistency, initialise, upgrading
+from ralphd.dist.store import consistency, initialise, reading, startup, upgrading
+from ralphd.dist.store import journal as journal_mod
+from ralphd.dist.store import mark as mark_mod
 from ralphd.dist.store.consistency import INCONSISTENT
 
 EXIT_REFUSED = 1
@@ -247,8 +251,9 @@ def open_catalogue(catalogue: str, *, also: upgrading.Also | None = None, **seam
         raise StartRefused(verdict.reason, verdict.detail)
     try:
         conn = store.open_connection(catalogue, connect=seams.get("connect", _connect))
+        given = {"migrations": seams["migrations"]} if "migrations" in seams else {}
         try:
-            store.migrate(conn, check=upgrading.check_migrated)
+            store.migrate(conn, check=upgrading.check_migrated, **given)
         except BaseException:
             conn.close()
             raise
@@ -264,11 +269,13 @@ def open_for_recovery(catalogue: str, token_file: str, **seams: Any) -> sqlite3.
     consistency check, holds this build's schema version, which nothing here changes, and whose token
     file `first_admin.check_new` takes. A refusal leaves every file as it was."""
 
+    latest = store.latest_version(seams.get("migrations", store.MIGRATIONS))
+
     def then(copy: sqlite3.Connection, found: cls.Classification) -> cls.Classification:
-        if found.schema_version != store.latest_version():
+        if found.schema_version != latest:
             return cls.Classification(
                 store.UNSUPPORTED,
-                f"schema version {found.schema_version} is not this build's {store.latest_version()},"
+                f"schema version {found.schema_version} is not this build's {latest},"
                 " and a recovery migrates nothing",
             )
         assert found.catalogue_id is not None
@@ -362,6 +369,26 @@ def recover_backups(controller: Controller, ledger: Ledger) -> None:
     ledger.transition(record)
 
 
+def _judge(
+    catalogue: str, stores: Stores | None, seams: dict[str, Any], *, init: bool
+) -> tuple[startup.Found, startup.Verdict] | None:
+    """Under both locks: what is in the stores and what the start table says of it, all read before
+    anything is written; what it refuses is raised. ``None`` where no `stores` are given."""
+    if stores is None:
+        return None
+    paths = startup.Paths(mark_mod.path_in(stores.marks_dir), journal_mod.path_in(stores.journal_dir), catalogue)
+    found = reading.read(paths, init=init, migrations=seams.get("migrations", store.MIGRATIONS), fs=stores.fs)
+    # a refusal leaves every file as it was found: nothing is written ahead of the verdict
+    if not seam.enabled("classify_before_write") and isinstance(found.mark, mark_mod.Mark):
+        if isinstance(found.journal, journal_mod.Reading) and found.journal.entries:
+            startup.start(found, stores.fs)
+    verdict = startup.decide(found)
+    if verdict.action == startup.REFUSE:
+        assert verdict.reason is not None
+        raise StartRefused(verdict.reason, verdict.detail)
+    return found, verdict
+
+
 def _start(
     catalogue: str, config: dict[str, Any], serve: Serve, seams: dict[str, Any], stores: Stores | None = None
 ) -> None:
@@ -374,6 +401,9 @@ def _start(
         tls.server_context(config, *API_TLS)
     check_directories(config, stores)
     with journal_lock(stores), _lock_to_start(catalogue):
+        judged = _judge(catalogue, stores, seams, init=False)
+        if stores is not None and judged is not None and judged[1].action == startup.START:
+            startup.start(judged[0], stores.fs)  # before anything acts: the tail, the sync, the mark
         tokens_on = config["auth"] == "token"
 
         def first_admin_file(copy: sqlite3.Connection, found: cls.Classification) -> None:
@@ -423,11 +453,12 @@ def _init(catalogue: str, seams: dict[str, Any], stores: Stores | None = None) -
         # the mark's only now: an `--init` beside a running controller makes nothing
         if stores is not None:
             initialise.make_directories(stores.marks_dir, fs=stores.fs)
-        _create(catalogue, seams)
+        _create(catalogue, seams, stores)
 
 
-def _create(catalogue: str, seams: dict[str, Any]) -> None:
+def _create(catalogue: str, seams: dict[str, Any], stores: Stores | None) -> None:
     with _lock_to_write(catalogue):
+        _judge(catalogue, stores, seams, init=True)
         new_id = init_catalogue(catalogue, connect=seams.get("connect", sqlite3.connect))
     print(new_id, flush=True)
 
@@ -437,6 +468,7 @@ def _recover(
 ) -> None:
     check_directories(config, stores)
     with journal_lock(stores), _lock_to_write(catalogue):
+        _judge(catalogue, stores, seams, init=False)
         try:
             conn = open_for_recovery(catalogue, token_file, **seams)
             try:
@@ -465,8 +497,8 @@ def _arguments(argv: list[str]) -> tuple[str, str, str | None] | None:
 def main(
     argv: list[str], *, serve: Serve = serve_forever, stores: Stores | None = None, **seams: Any
 ) -> int:
-    """Run one form of the command; `serve`, `stores` and the classifier's `seams` are a test's to
-    give."""
+    """Run one form of the command; `serve`, `stores` and the classifier's `seams`, its `migrations`
+    among them, are a test's to give."""
     arguments = _arguments(argv)
     if arguments is None:
         print(
