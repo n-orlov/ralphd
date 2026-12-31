@@ -14,11 +14,16 @@ verdict and neither can be produced by accident.
 from __future__ import annotations
 
 import json
-from tests.event_wait import scaled
+from tests.event_wait import scaled, wait_scale
 from tests.flowlib import wait_engine_exit
 
 
 __all__ = ["engine_factory"]
+
+# The window that ends the hung attempt also bounds how long each healthy one takes to its first output.
+# `engine_factory` multiplies it by the agent class's scale. A slow agent under load took more than that
+# product of 1 s to start a healthy planning, which was then an infra fault too, so there it is longer.
+STARTUP_WINDOW_S = 1 if wait_scale() <= 1 else 5
 
 
 def _metas(run_dir):
@@ -41,7 +46,7 @@ def test_fault_class_null_on_clean_and_infra_on_hung_iteration(engine_factory):
             "STUB_TASKS": "1",
             "STUB_INFRA_HANG_SKIP": "1",   # invocation 1 (planning) is healthy
             "STUB_INFRA_HANG_COUNT": "1",  # invocation 2 (1st worker) hangs
-            "RALPHD_INFRA_STARTUP_TIMEOUT": "1",
+            "RALPHD_INFRA_STARTUP_TIMEOUT": str(STARTUP_WINDOW_S),
             "RALPHD_INFRA_RETRY_MAX": "3",
         })
     assert wait_engine_exit(e, timeout=scaled(30)) == 0
