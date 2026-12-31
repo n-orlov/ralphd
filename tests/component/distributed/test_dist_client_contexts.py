@@ -455,10 +455,20 @@ def test_a_ca_file_that_cannot_be_loaded_and_a_controller_that_is_not_there(clie
 # ---- against the controller ---------------------------------------------------------------------------
 
 
+# The command as ``python -m`` runs it, without the wait for its context file to reach the disk. It writes
+# the id it learnt between its two requests on one connection, and the controller closes a connection that
+# is idle for 5 s, which a slow disk can take for one fsync. Nothing here reads what a power loss leaves.
+_UNSYNCED = """
+import os, runpy
+os.fsync = lambda descriptor: None
+runpy.run_module("ralphd.dist.client", run_name="__main__", alter_sys=True)
+"""
+
+
 def asked(client, *argv: str) -> subprocess.CompletedProcess:
     env = {name: value for name, value in os.environ.items() if not name.startswith(("RALPHD_", "XDG_"))}
     return subprocess.run(
-        [sys.executable, "-m", "ralphd.dist.client", *argv], env=env | client.env, capture_output=True,
+        [sys.executable, "-c", _UNSYNCED, *argv], env=env | client.env, capture_output=True,
         text=True, timeout=scaled(30.0), check=False,
     )
 
