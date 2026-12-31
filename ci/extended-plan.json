@@ -98,6 +98,8 @@
  "placement": {
   "tests/e2e/test_cli_dead_container_report_docker.py": "gate",
   "tests/e2e/test_commit_scan_hooks_docker.py": "gate",
+  "tests/e2e/test_docker_proxy_images_docker.py": "gate",
+  "tests/e2e/test_docker_proxy_labels_docker.py": "gate",
   "tests/e2e/test_engine_uid_config_owner_mismatch_docker.py": "gate",
   "tests/e2e/test_engine_uid_docker.py": "gate",
   "tests/e2e/test_run_secrets_key_store_docker.py": "gate",
@@ -153,29 +155,11 @@
      "l2": false,
      "recorded_seconds": 950.0,
      "modules": [
-      "tests/e2e/test_docker_proxy_images_docker.py"
-     ]
-    },
-    {
-     "id": "e2e-ext-04",
-     "class": "docker",
-     "l2": false,
-     "recorded_seconds": 950.0,
-     "modules": [
-      "tests/e2e/test_docker_proxy_labels_docker.py"
-     ]
-    },
-    {
-     "id": "e2e-ext-05",
-     "class": "docker",
-     "l2": false,
-     "recorded_seconds": 950.0,
-     "modules": [
       "tests/e2e/test_two_installations_docker.py"
      ]
     },
     {
-     "id": "e2e-ext-06",
+     "id": "e2e-ext-04",
      "class": "docker",
      "l2": false,
      "recorded_seconds": 900.0,
@@ -186,7 +170,7 @@
      ]
     },
     {
-     "id": "e2e-ext-07",
+     "id": "e2e-ext-05",
      "class": "docker",
      "l2": false,
      "recorded_seconds": 900.0,
@@ -197,7 +181,7 @@
      ]
     },
     {
-     "id": "e2e-ext-08",
+     "id": "e2e-ext-06",
      "class": "docker",
      "l2": false,
      "recorded_seconds": 898.3,
@@ -211,7 +195,7 @@
      ]
     },
     {
-     "id": "e2e-ext-09",
+     "id": "e2e-ext-07",
      "class": "docker",
      "l2": false,
      "recorded_seconds": 898.1,
@@ -222,7 +206,7 @@
      ]
     },
     {
-     "id": "e2e-ext-10",
+     "id": "e2e-ext-08",
      "class": "docker",
      "l2": false,
      "recorded_seconds": 894.2,
@@ -234,7 +218,7 @@
      ]
     },
     {
-     "id": "e2e-ext-11",
+     "id": "e2e-ext-09",
      "class": "docker",
      "l2": false,
      "recorded_seconds": 891.8,
@@ -245,7 +229,7 @@
      ]
     },
     {
-     "id": "e2e-ext-12",
+     "id": "e2e-ext-10",
      "class": "docker",
      "l2": false,
      "recorded_seconds": 889.7,
@@ -255,7 +239,7 @@
      ]
     },
     {
-     "id": "e2e-ext-13",
+     "id": "e2e-ext-11",
      "class": "docker",
      "l2": false,
      "recorded_seconds": 889.1,
@@ -267,7 +251,7 @@
      ]
     },
     {
-     "id": "e2e-ext-14",
+     "id": "e2e-ext-12",
      "class": "docker",
      "l2": false,
      "recorded_seconds": 883.7,
@@ -277,7 +261,7 @@
      ]
     },
     {
-     "id": "e2e-ext-15",
+     "id": "e2e-ext-13",
      "class": "docker",
      "l2": false,
      "recorded_seconds": 881.8,
@@ -293,7 +277,7 @@
      ]
     },
     {
-     "id": "e2e-ext-16",
+     "id": "e2e-ext-14",
      "class": "docker",
      "l2": false,
      "recorded_seconds": 880.1,
@@ -303,7 +287,7 @@
      ]
     },
     {
-     "id": "e2e-ext-17",
+     "id": "e2e-ext-15",
      "class": "docker",
      "l2": false,
      "recorded_seconds": 779.2,
@@ -320,6 +304,26 @@
       "tests/e2e/test_dist_drain_states_31.py",
       "tests/e2e/test_dist_drain_states_33.py",
       "tests/e2e/test_sibling_cleanup_job_safe.py"
+     ]
+    },
+    {
+     "id": "e2e-ext-16",
+     "class": "docker",
+     "l2": false,
+     "placement": "gate",
+     "recorded_seconds": 950.0,
+     "modules": [
+      "tests/e2e/test_docker_proxy_images_docker.py"
+     ]
+    },
+    {
+     "id": "e2e-ext-17",
+     "class": "docker",
+     "l2": false,
+     "placement": "gate",
+     "recorded_seconds": 950.0,
+     "modules": [
+      "tests/e2e/test_docker_proxy_labels_docker.py"
      ]
     },
     {

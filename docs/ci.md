@@ -656,7 +656,9 @@ unless the plan places them otherwise: a shard's `placement` is a worker class, 
 `AGENT_LABEL` otherwise). The plan's top-level `placement` maps a module to its class, a re-cut keeps the map and
 never mixes classes in a shard, and the guard rejects an unknown class, a shard that disagrees with its modules'
 class and a mapped module in no shard. The docker shards whose modules each build the stub overlay on the job
-base are placed on `gate`, where that base is already warm. Prepare prepares the extended label's wheelhouses
+base are placed on `gate`, where that base is already warm. Also placed on `gate` are
+`tests/e2e/test_docker_proxy_images_docker.py` and `tests/e2e/test_docker_proxy_labels_docker.py`; these two
+modules are not run on arm64 for now. Prepare prepares the extended label's wheelhouses
 (and `EXTENDED_ARCHES`) only while a selected shard still asks for `extended`, so the architectures follow from
 the classes in use.
 Concurrent shards on one node are bounded by its executors: with the plan's 3 CPUs and 6 GB per shard, 4
