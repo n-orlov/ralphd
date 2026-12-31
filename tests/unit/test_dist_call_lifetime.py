@@ -6,6 +6,8 @@ call, and each frame the worker's call releases goes to the controller's two way
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from ralphd.testing.distfake import needs
@@ -41,6 +43,9 @@ class Wire:
         self.table = calls.Calls()  # the worker's
         self.served: dict[int, serving.ServedCall] = {}
         self.sent: list[tuple[str, int]] = []  # what the controller handed over: each type and call
+        # whether the worker's end reads and writes its text frames with the protocol's coding, or as
+        # plain JSON
+        self.real_coding = True
 
     @property
     def calls(self) -> calling.LinkCalls:
@@ -53,11 +58,25 @@ class Wire:
     def open(self) -> calling.Call:
         return self.calls.open("logs", {"run": "run-1"})
 
+    def read(self, message: str) -> frames.Frame:
+        """A text frame of the controller, as the worker's end reads it."""
+        if self.real_coding:
+            return frames.decode_frame(message, sender=frames.CONTROLLER)
+        fields = json.loads(message)
+        return frames.Frame(fields["type"], fields)
+
+    def write(self, frame_type: str, **fields) -> str:
+        """A text frame of the worker's end, as it goes to the controller."""
+        fields = {"link": 1, "attempt": 1, **fields}
+        if self.real_coding:
+            return frames.encode_frame(frame_type, **fields).decode()
+        return json.dumps({"type": frame_type, **fields})
+
     def hand(self, call: calling.Call) -> str:
         """The call's next frame goes to the socket and reaches the worker; its type."""
         message = call.hand()
         assert message is not None
-        frame = frames.decode_frame(message, sender=frames.CONTROLLER)
+        frame = self.read(message)
         self.sent.append((frame.type, frame["call"]))
         if frame.type == "open":
             self.served[frame["call"]] = serving.ServedCall(frame["call"])
@@ -85,7 +104,7 @@ class Wire:
         return sent
 
     def text(self, frame_type: str, **fields) -> None:
-        message = frames.encode_frame(frame_type, link=1, attempt=1, **fields).decode()
+        message = self.write(frame_type, **fields)
         assert service.take_text(self.controller, None, "node-a", "inst-a", message)
 
     def started(self, length: int | None) -> calling.Call:
@@ -483,6 +502,8 @@ def test_10_000_short_calls_on_one_link_leave_the_exact_balance() -> None:
     wire = Wire()
     other = other_call(wire)
     for number in range(10_000):
+        # the unit tier's time: the worker's end codes 1 call in 20 for real
+        wire.real_coding = number % 20 == 0
         call = wire.started(4)
         wire.send(call, b"body")
         wire.served[call.id].end()
@@ -490,6 +511,7 @@ def test_10_000_short_calls_on_one_link_leave_the_exact_balance() -> None:
         assert call.take() == b"body" and call.outcome == "end"
         if number % 500 == 0:
             wire.balanced(other)
+    wire.real_coding = True
     wire.balanced(other)
     assert wire.link.calls.issued == 10_001
     assert wire.clock.next_deadline() is None
