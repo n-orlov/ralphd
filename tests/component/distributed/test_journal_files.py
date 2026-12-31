@@ -217,6 +217,74 @@ def test_what_is_no_file_at_the_path_is_unreadable(tmp_path, module, at_the_path
         module.read(path)
 
 
+TAILS = {"none": b"", "a-piece": b'{"clock":', "a-line-of-rubbish": b"\0\0\0\n"}
+
+
+@pytest.mark.parametrize("tail", TAILS.values(), ids=TAILS)
+def test_settling_cuts_the_torn_tail_and_makes_the_journal_durable(tmp_path, journal_path, tail) -> None:
+    held = Path(journal_path).read_bytes()
+    disk = Disk(tmp_path)
+    fd = disk.open_append(journal_path)  # written, and never synced
+    disk.write(fd, tail)
+    disk.close(fd)
+    settled = journal.settle(journal_path, journal.read(journal_path, disk), 1, disk)
+    assert settled.bad is None and len(settled.entries) == 1
+    assert Path(journal_path).read_bytes() == held
+    steps = [step for step, _ in disk.tried]
+    assert steps[steps.index("open_append", steps.index("read_open")) + 1 :] == [
+        *(["truncate"] if tail else []), "fsync", "close", "fsync_dir",
+    ]
+    disk.power_loss()
+    assert Path(journal_path).read_bytes() == held
+    journal.Writer(journal_path, settled).close()
+
+
+def test_settling_makes_an_entry_durable_that_was_never_synced(tmp_path, journal_path) -> None:
+    disk = Disk(tmp_path)
+    writer = journal.Writer(journal_path, journal.read(journal_path, disk), disk)
+    fail(disk, "fsync")
+    with pytest.raises(OSError):
+        writer.append(2, [], reservation())
+    disk.failing = lambda at, path: False
+    journal.settle(journal_path, journal.read(journal_path, disk), 1, disk)
+    disk.power_loss()
+    assert len(journal.read(journal_path).entries) == 2
+
+
+@pytest.mark.parametrize("data, committed", [
+    (b"rubbish\n" + journal.encode(9, "a" * 64, 9, [], [])[1], 1),  # a whole line after the bad one
+    (journal.encode(5, "a" * 64, 5, [], [])[1], 1),  # a whole line that is not the next entry
+    (b'{"clock":', 2),  # the mark counts what is not there
+], ids=["a-whole-line-after", "a-whole-bad-line", "below-the-mark"])
+def test_settling_cuts_nothing_that_is_no_torn_tail(tmp_path, journal_path, data, committed) -> None:
+    with open(journal_path, "ab") as handle:
+        handle.write(data)
+    held = Path(journal_path).read_bytes()
+    disk = Disk(tmp_path)
+    reading = journal.read(journal_path, disk)
+    disk.tried.clear()
+    with pytest.raises(ValueError):
+        journal.settle(journal_path, reading, committed, disk)
+    assert disk.tried == [] and Path(journal_path).read_bytes() == held
+
+
+@pytest.mark.parametrize("step", ["open_append", "truncate", "fsync", "close", "fsync_dir"])
+def test_a_failed_settling_loses_no_entry_and_is_done_again(tmp_path, journal_path, step) -> None:
+    held = Path(journal_path).read_bytes()
+    with open(journal_path, "ab") as handle:
+        handle.write(b'{"clock":')
+    disk = Disk(tmp_path)
+    reading = journal.read(journal_path, disk)
+    fail(disk, step)
+    with pytest.raises(OSError):
+        journal.settle(journal_path, reading, 1, disk)
+    assert Path(journal_path).read_bytes().startswith(held)
+    disk.failing = lambda at, path: False
+    journal.settle(journal_path, journal.read(journal_path, disk), 1, disk)
+    disk.power_loss()
+    assert Path(journal_path).read_bytes() == held
+
+
 # --- the mark ------------------------------------------------------------------------------
 
 

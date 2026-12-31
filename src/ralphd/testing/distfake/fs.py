@@ -15,6 +15,7 @@ from __future__ import annotations
 import fcntl
 import os
 import shutil
+import stat
 from typing import NamedTuple
 
 from ralphd.dist.lock import RunLock, lock_path
@@ -68,6 +69,10 @@ class RecordingFilesystem(Filesystem):
         super().write(fd, data)
         self.ops.append(Op("write", self._open[fd]))
 
+    def truncate(self, fd: int, size: int) -> None:
+        super().truncate(fd, size)
+        self.ops.append(Op("truncate", self._open[fd]))
+
     def fsync(self, fd: int) -> None:
         super().fsync(fd)
         self.ops.append(Op("fsync", self._open[fd]))
@@ -97,13 +102,14 @@ class RecordingFilesystem(Filesystem):
 class _Synced:
     """One file, with its content as last synced."""
 
-    def __init__(self, content: bytes = b"") -> None:
+    def __init__(self, content: bytes = b"", mode: int = 0o600) -> None:
         self.content = content
+        self.mode = mode
 
 
 class PowerLossFilesystem(RecordingFilesystem):
     """What a power loss leaves of the tree under `root`: of a directory the entries it had at its last
-    `fsync_dir`, of a file the content it had at its last `fsync`.
+    `fsync_dir`, of a file the content it had at its last `fsync`. Modes are kept as they were last seen.
 
     What is there when this is made counts as durable, and `root` itself always is. Only what goes
     through this object is synced: a file written past it is lost unless it was there at the start.
@@ -118,6 +124,7 @@ class PowerLossFilesystem(RecordingFilesystem):
         self._files: dict[int, _Synced] = {}  # inode -> the file that has it now
         # directory -> the entries a power loss leaves: a file, or None for a directory
         self._entries: dict[str, dict[str, _Synced | None]] = {}
+        self._modes = {self.root: stat.S_IMODE(os.stat(self.root).st_mode)}  # of each directory
         for directory, _, names in os.walk(self.root):
             for name in names:
                 path = os.path.join(directory, name)
@@ -126,11 +133,16 @@ class PowerLossFilesystem(RecordingFilesystem):
             self._entries[directory] = self._listed(directory)
 
     def _listed(self, directory: str) -> dict[str, _Synced | None]:
+        found: dict[str, _Synced | None] = {}
         with os.scandir(directory) as entries:
-            return {
-                entry.name: None if entry.is_dir() else self._files.setdefault(entry.inode(), _Synced())
-                for entry in entries
-            }
+            for entry in entries:
+                mode = stat.S_IMODE(entry.stat().st_mode)
+                if entry.is_dir():
+                    found[entry.name], self._modes[entry.path] = None, mode
+                else:
+                    found[entry.name] = self._files.setdefault(entry.inode(), _Synced())
+                    found[entry.name].mode = mode
+        return found
 
     def create(self, path: str) -> int:
         fd = super().create(path)
@@ -156,6 +168,7 @@ class PowerLossFilesystem(RecordingFilesystem):
         shutil.rmtree(self.root)
         os.mkdir(self.root)
         self._restore(self.root)
+        os.chmod(self.root, self._modes[self.root])
         self._take_as_durable()
 
     def _restore(self, directory: str) -> None:
@@ -164,9 +177,11 @@ class PowerLossFilesystem(RecordingFilesystem):
             if file is None:
                 os.mkdir(path)
                 self._restore(path)
+                os.chmod(path, self._modes[path])
             else:
                 with open(path, "wb") as handle:
                     handle.write(file.content)
+                os.chmod(path, file.mode)
 
 
 class _SharedLock(RunLock):

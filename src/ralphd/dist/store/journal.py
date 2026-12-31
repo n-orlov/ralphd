@@ -190,6 +190,26 @@ def read(path: str, fs: Filesystem = REAL) -> Reading | None:
     return None if data is None else scan(data)
 
 
+def settle(path: str, reading: Reading, committed: int, fs: Filesystem = REAL) -> Reading:
+    """What P.3 asks of the journal before anything acts on `reading`: cut the torn tail that follows
+    its entries, and make the file and its name durable. Returns the reading of what is then there.
+
+    `ValueError`, before any file is touched, where what follows the entries is no torn tail beside a
+    mark that counts `committed`. An `OSError` leaves the whole of it to do again, from a new reading.
+    """
+    if reading.bad is not None and not reading.torn_tail(committed):
+        raise ValueError(f"no torn tail follows entry {len(reading.entries)}: {reading.bad.why}")
+    fd = fs.open_append(path)
+    try:
+        if reading.bad is not None:
+            fs.truncate(fd, reading.end)
+        fs.fsync(fd)
+    finally:
+        fs.close(fd)
+    fs.fsync_dir(os.path.dirname(path))
+    return Reading(reading.entries, reading.end)
+
+
 class Writer:
     """Appends to the journal at `path`, whose whole content `reading` is: no bad line, nothing to cut.
 

@@ -89,6 +89,10 @@ class Filesystem:
         while view:
             view = view[os.write(fd, view) :]
 
+    def truncate(self, fd: int, size: int) -> None:
+        """Cut the file open as `fd` down to its first `size` bytes."""
+        os.ftruncate(fd, size)
+
     def fsync(self, fd: int) -> None:
         os.fsync(fd)
 

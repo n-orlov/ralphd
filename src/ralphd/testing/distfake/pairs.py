@@ -56,7 +56,7 @@ from ralphd.testing.distfake.faults import STOPPED
 APPENDED = ".jsonl"  # the files that are appended to
 READS = ("read_open", "read_range")
 LOOKS = ("lstat", "list_dir")
-WRITES = ("create", "create_temp", "write", "rename")
+WRITES = ("create", "create_temp", "write", "rename", "truncate")
 CHECKS = (*LOOKS, "open_read", *READS, "close_read", "open_append")
 PREPARES = ("make_dir", "create", "create_temp", "rename")  # these too come before a file is changed
 SYNCS = ("fsync", "close", "fsync_dir")  # what makes a change durable; the same one again is a check
@@ -326,6 +326,11 @@ class PairFilesystem(Filesystem):
             file.data += data[: len(data) // 2]
             raise OSError(exc.errno, exc.strerror, exc.filename) from None
         file.data += data
+
+    def truncate(self, fd: int, size: int) -> None:
+        path, file = self._open[fd]
+        self._try("truncate", path)
+        file.data = file.data[:size]
 
     def fsync(self, fd: int) -> None:
         path, file = self._open[fd]

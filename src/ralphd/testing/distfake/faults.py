@@ -120,6 +120,10 @@ class FaultingFilesystem(RecordingFilesystem):
         self._try("write", self._open[fd])
         super().write(fd, data)
 
+    def truncate(self, fd: int, size: int) -> None:
+        self._try("truncate", self._open[fd])
+        super().truncate(fd, size)
+
     def fsync(self, fd: int) -> None:
         self._try("fsync", self._open[fd])
         super().fsync(fd)
