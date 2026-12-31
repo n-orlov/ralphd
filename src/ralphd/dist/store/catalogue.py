@@ -18,7 +18,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from ralphd.dist.store import schema2
+from ralphd.dist.store import schema2, schema3
 
 UNSUPPORTED = "catalogue_unsupported"
 SYNCHRONOUS_FULL = 2  # what ``PRAGMA synchronous`` reads back for FULL
@@ -76,6 +76,9 @@ class Migration:
 
     version: int
     statements: tuple[str, ...]
+    # it rebuilds tables that others refer to: foreign keys are off while it runs, and every one is
+    # checked before it commits
+    rebuilds: bool = False
 
 
 Connect = Callable[..., sqlite3.Connection]
@@ -292,6 +295,8 @@ _SCHEMA_V1: tuple[str, ...] = (
 )
 
 MIGRATIONS: tuple[Migration, ...] = (Migration(1, _SCHEMA_V1), Migration(2, schema2.STATEMENTS))
+# with schema 3, which holds its position in the journal: reached only by a `migrations` argument
+JOURNALLED: tuple[Migration, ...] = (*MIGRATIONS, Migration(3, schema3.STATEMENTS, rebuilds=True))
 
 
 def _check_numbering(migrations: Sequence[Migration]) -> None:
@@ -386,22 +391,31 @@ def migrate(
     if version > len(migrations):
         raise CatalogueUnsupported(f"schema version {version} is newer than this build's {len(migrations)}")
     for migration in migrations[version:]:
-        conn.execute("BEGIN IMMEDIATE")
+        if migration.rebuilds:
+            conn.execute("PRAGMA foreign_keys=OFF")  # no effect inside a transaction: before it
         try:
-            current = schema_version(conn)
-            if current != migration.version - 1:
-                raise CatalogueUnsupported(f"expected version {migration.version - 1}, found {current}")
-            for statement in migration.statements:
-                conn.execute(statement)
-            conn.execute("UPDATE catalogue_meta SET schema_version = ? WHERE id = 1", (migration.version,))
-            if check is not None and migration is migrations[-1]:
-                check(conn)
-            conn.execute("COMMIT")
-        except (CatalogueUnsupported, CatalogueInconsistent):
-            conn.execute("ROLLBACK")
-            raise
-        except BaseException as exc:
-            if conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                current = schema_version(conn)
+                if current != migration.version - 1:
+                    raise CatalogueUnsupported(f"expected version {migration.version - 1}, found {current}")
+                for statement in migration.statements:
+                    conn.execute(statement)
+                if migration.rebuilds and (broken := conn.execute("PRAGMA foreign_key_check").fetchall()):
+                    tables = sorted({row[0] for row in broken})
+                    raise sqlite3.IntegrityError(f"foreign keys of {tables} do not resolve")
+                conn.execute("UPDATE catalogue_meta SET schema_version = ? WHERE id = 1", (migration.version,))
+                if check is not None and migration is migrations[-1]:
+                    check(conn)
+                conn.execute("COMMIT")
+            except (CatalogueUnsupported, CatalogueInconsistent):
                 conn.execute("ROLLBACK")
-            raise MigrationFailed(migration.version, exc) from exc
+                raise
+            except BaseException as exc:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise MigrationFailed(migration.version, exc) from exc
+        finally:
+            if migration.rebuilds:
+                conn.execute("PRAGMA foreign_keys=ON")
     return schema_version(conn)

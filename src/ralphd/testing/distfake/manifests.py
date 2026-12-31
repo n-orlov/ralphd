@@ -35,7 +35,11 @@ def seed_catalogue(conn: sqlite3.Connection, *, bindings: Sequence[str] = (), de
         )
     for n in range(1, RUNS + 1):
         conn.execute("INSERT INTO jobs VALUES (?, ?, ?, 'node-a', ?, 1)", (f"job-{n}", PAYLOAD, SHA, f"run-{n}"))
-        conn.execute("INSERT INTO runs VALUES (?, ?, 'node-a', 'inst-a', 1)", (f"run-{n}", f"job-{n}"))
+        conn.execute(
+            "INSERT INTO runs (run_id, owner_job, node, installation, created_generation)"
+            " VALUES (?, ?, 'node-a', 'inst-a', 1)",
+            (f"run-{n}", f"job-{n}"),
+        )
         conn.execute(
             "INSERT INTO assignments VALUES (?, ?, ?, 1, 'node-a', 'inst-a', ?, 2, ?, ?, ?)",
             (f"a-{n}", f"run-{n}", f"job-{n}", CATALOGUE, PAYLOAD, SHA, delivery),
@@ -69,7 +73,8 @@ def bound(
             (command, run, epoch, assignment, kind, arguments, generation, answer),
         ),
         (
-            "INSERT INTO request_bindings VALUES (?, 'local', ?, ?, ?, ?, NULL, ?)",
+            "INSERT INTO request_bindings (request_id, principal, action, target, digest, state, outcome,"
+            " bound_generation) VALUES (?, 'local', ?, ?, ?, ?, NULL, ?)",
             (command, kind, run, digest, state, generation),
         ),
         (

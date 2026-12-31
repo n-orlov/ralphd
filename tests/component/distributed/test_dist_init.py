@@ -1,8 +1,8 @@
 """`--init` (A.3), `store/initialise.py`, on real files: the order of its steps, a kill and a power loss
 after each, each step made to fail, and what it refuses.
 
-A retry that is itself interrupted: `test_dist_init_retry.py`. Migration 3 is not written yet: the
-catalogue gets its position and digest from a stand-in of two columns (`MIGRATIONS`).
+A retry that is itself interrupted: `test_dist_init_retry.py`. `--init` takes the migrations of a
+catalogue with a position (`MIGRATIONS`) as an argument: the product's default does not have them yet.
 """
 
 from __future__ import annotations
@@ -26,11 +26,7 @@ from ralphd.dist.store.mark import Mark
 from ralphd.testing.distfake.crashes import LOST, CrashFilesystem, Killed, Loss, Point
 from tests.event_wait import scaled
 
-POSITION = Migration(3, (
-    "ALTER TABLE catalogue_meta ADD COLUMN position INTEGER",
-    "ALTER TABLE catalogue_meta ADD COLUMN digest TEXT",
-))
-MIGRATIONS = (*store.MIGRATIONS[:2], POSITION)
+MIGRATIONS = store.JOURNALLED
 FILES = {"marks": "mark.json", "journal": "journal.jsonl", "state": "catalogue.db"}
 # what a step of `--init` may raise where it fails
 FAILED = (OSError, UnreadableRecord, startup.Refused, sqlite3.Error, store.MigrationFailed, store.CatalogueUnsupported)
@@ -229,7 +225,8 @@ def test_the_next_init_after_a_kill_inside_the_catalogue_ends_as_one_without_it(
 
 def test_a_migration_that_fails_leaves_nothing_under_the_name(tmp_path):
     world = World(tmp_path)
-    broken = (*MIGRATIONS[:2], Migration(3, (*POSITION.statements, "ALTER TABLE nothing ADD COLUMN x")))
+    last = MIGRATIONS[2]
+    broken = (*MIGRATIONS[:2], Migration(3, (*last.statements, "ALTER TABLE nothing ADD COLUMN x"), rebuilds=True))
     with pytest.raises(store.MigrationFailed):
         initialise.init(world.paths, migrations=broken, now=lambda: 7, fs=world.fs)
     assert not Path(world.paths.catalogue).exists()

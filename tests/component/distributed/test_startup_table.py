@@ -1,8 +1,8 @@
 """The start table (P.3): the pure function `store/startup.py`, the actions it has of its own, and on real
 files, through the controller's command, what its refusals leave.
 
-On files the catalogue gets its position and digest from the stand-in for migration 3 (`MIGRATIONS` of
-`test_dist_init.py`), and the two directories are given to the command, as no configuration names them yet.
+On files the catalogue has migration 3 (`MIGRATIONS` of `test_dist_init.py`), which the product's default
+does not have yet, and the two directories are given to the command, as no configuration names them yet.
 """
 
 from __future__ import annotations
@@ -870,6 +870,23 @@ def test_a_damaged_or_newer_mark_refuses_every_form_and_stays(tmp_path, capsys, 
         assert controller.files() == held, form
     assert controller.init_refuses() == expected
     assert controller.files() == held
+    assert controller.served == 0
+
+
+def test_an_upgrade_is_continued_only_over_the_catalogue_that_it_migrated(tmp_path, capsys):
+    controller = OnFiles(tmp_path)
+    controller.world.init()
+    ours = controller.world.mark().journal
+    mark_as(controller.world, state=mark.UPGRADING, entries=0, digest=None)
+    committed(controller.paths.catalogue, f"UPDATE catalogue_meta SET journal_id = '{ours}'")
+    verdict = controller.decided()
+    assert (verdict.row, verdict.action) == (2, startup.CONTINUE_UPGRADE)
+
+    committed(controller.paths.catalogue, f"UPDATE catalogue_meta SET journal_id = '{OTHER}'")
+    held = controller.files()
+    for form in ("start", "recover"):
+        assert controller.refused(form, capsys)[0] == "upgrade_unfinished"
+        assert controller.files() == held, form
     assert controller.served == 0
 
 

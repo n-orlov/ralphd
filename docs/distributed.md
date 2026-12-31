@@ -580,6 +580,43 @@ text. A refused command has them too, whatever it is refused for: of the bytes a
 codec does not take the arguments, and none when it gave no arguments. An id
 or a target over 255 bytes, or shaped like one of our tokens, is held as its SHA-256.
 
+#### Schema 3
+
+Migration 3 makes schema 3. No start and no `--init` runs it yet: the migrations that the controller
+passes to its stores end at 2, and schema 3 is made only where a caller passes its migrations
+(`catalogue.JOURNALLED`).
+
+`catalogue_meta` gains the `position` and `digest` of the last [journal](#the-journal-and-the-mark) entry
+that the catalogue holds, and the `journal_id` that an upgrade records.
+
+A row that means a machine refers to its installation. `nodes` is keyed by it: a name may have had several
+installations over time, at most one of them current, and a removed one has `removed_generation`.
+`assignments`, `node_keys` and `holds` refer to the installation, and `node_disconnects`,
+`request_bindings` and `audit_log` gain it (unknown in the rows of before). A name stays where a person or
+a pin gave it: `jobs`, `queue`, the pin of `runs`, and the name an enrolment token was issued for.
+
+| Table | What schema 3 changes |
+|---|---|
+| `verdicts` | gains `cause` and `clock`. A cause is `node_lost`, `duplicate_copy`, `indeterminate` or a hold cause; only a holder's own outcome (no cause, or `indeterminate`) has a completion tuple, and only a verdict without one may not know its final position |
+| `holds` | keyed by run, cause, installation and evidence, so two machines' reports of one cause both stand |
+| `api_tokens`, `enrolment_tokens` | gain the void form: `void`, without a hash. A void enrolment token is never open |
+| `command_bindings` | without assignment and epoch only for an abort of a queued run, answered `aborted` |
+| `runs` | gains `ended` and `ended_generation`: a run that was aborted while queued, with its job as owner and no node, ends without an epoch |
+
+Its new tables are:
+
+| Table | One row for |
+|---|---|
+| `outages` | an outage of an installation: start, expiry and end; at most one is open |
+| `outage_epochs` | an epoch that an outage covers, with its own expiry |
+| `intents` | a durable abort, and whether the verdict `honoured` or `superseded` it |
+| `restrictions` | a copy of a run and one occurrence of it: the journal positions that opened it, saw it live last and accounted for it, and how |
+| `orphans` | an assignment a machine reports and the controller's journal does not know |
+| `hold_resolutions` | the evidence of a hold that was resolved |
+
+The migration keeps every row's rowid. It rebuilds tables that others refer to, so it runs with foreign
+keys off and commits only when every reference resolves; otherwise the catalogue stays at version 2.
+
 ### Migrations
 
 Migrations are numbered 1 to N and forward only. `--init` creates `catalogue_meta` at version 0 and runs

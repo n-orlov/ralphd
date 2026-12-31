@@ -46,12 +46,15 @@ def _catalogue(
 ) -> startup.Catalogue:
     position: int | None = None
     digest: str | None = None
+    journal_id: str | None = None
     initial = False
 
     def then(conn: sqlite3.Connection, first: cls.Classification) -> cls.Classification:
-        nonlocal position, digest, initial
+        nonlocal position, digest, journal_id, initial
         if "position" in {column[1] for column in conn.execute("PRAGMA table_info(catalogue_meta)")}:
-            position, digest = conn.execute("SELECT position, digest FROM catalogue_meta WHERE id = 1").fetchone()
+            position, digest, journal_id = conn.execute(
+                "SELECT position, digest, journal_id FROM catalogue_meta WHERE id = 1"
+            ).fetchone()
             # of the journal's `init`, where there is one to compare with
             initial = (
                 position == 1
@@ -77,7 +80,7 @@ def _catalogue(
             reason, detail = cls.UNREADABLE, f"cannot copy it to try the last entry: {exc}"
     return startup.Catalogue(
         reason, detail, verdict.catalogue_id, verdict.schema_version, position, digest,
-        wal_alone=wal_alone, initial=initial, fits=fits,
+        journal_id=journal_id, wal_alone=wal_alone, initial=initial, fits=fits,
     )
 
 
