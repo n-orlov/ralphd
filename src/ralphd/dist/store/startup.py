@@ -69,6 +69,8 @@ APPLY_LAST_ENTRY = "apply_last_entry"
 START = "start"
 KEEP = "keep"  # `--init` over finished stores that hold nothing: it answers with their id
 
+UNCHANGED = "; nothing was changed"  # what every refusal ends with
+
 
 @dataclass(frozen=True)
 class Paths:
@@ -131,7 +133,7 @@ def _refuse(row: int, reason: str, text: str, catalogue: Catalogue | None = None
     if catalogue is not None and catalogue.reason is not None:
         underneath = catalogue.reason
         text = f"{text} ({underneath}{f': {catalogue.detail}' if catalogue.detail else ''})"
-    return Verdict(row, REFUSE, reason, f"{text}; nothing was changed", underneath)
+    return Verdict(row, REFUSE, reason, f"{text}{UNCHANGED}", underneath)
 
 
 def _init_of(found: Found) -> dict[str, str]:
@@ -207,7 +209,10 @@ def _row_3(found: Found) -> Verdict | None:
         return None
     catalogue = found.catalogue
     if catalogue.reason == cls.MISSING:
-        return _refuse(3, NOT_INITIALISED, "no mark, no journal and no catalogue: only `--init` makes the stores")
+        text = "no mark, no journal and no catalogue"
+        if catalogue.wal_alone:
+            text += f", but a `-wal` of the catalogue {found.paths.catalogue}"
+        return _refuse(3, NOT_INITIALISED, f"{text}: only `--init` makes the stores, and only where none is")
     if catalogue.reason is None and catalogue.schema_version == B1_SCHEMA:
         return Verdict(3, UPGRADE)
     text = f"no mark at {found.paths.mark} beside the catalogue {found.paths.catalogue}"
@@ -232,7 +237,10 @@ def _row_5(found: Found) -> Verdict | None:
     if reading is None or reading.bad is None or reading.torn_tail(committed):
         return None
     reason = JOURNAL_NEWER if reading.bad.newer else JOURNAL_UNREADABLE
-    return _refuse(5, reason, f"the journal {found.paths.journal} at entry {reading.bad.position}: {reading.bad.why}")
+    text = f"the journal {found.paths.journal} at entry {reading.bad.position}: {reading.bad.why}"
+    if committed:
+        text += f"; the mark counts {committed} entries"
+    return _refuse(5, reason, text)
 
 
 def _row_6(found: Found) -> Verdict | None:
@@ -366,9 +374,16 @@ def _for_init(found: Found, verdict: Verdict) -> Verdict:
         return Verdict(verdict.row, INITIALISE)
     if verdict.action == START and _end(found) == 1:
         return Verdict(verdict.row, KEEP)
-    text = "a store exists, and `--init` makes the stores only where none is"
-    if verdict.reason is not None:
-        text += f" (a start says {verdict.reason})"
+    if verdict.reason is not None:  # with all that the row compared
+        start_says = f"refuses {verdict.reason}: {verdict.detail.removesuffix(UNCHANGED)}"
+    elif verdict.action == UPGRADE:
+        start_says = f"upgrades the catalogue {found.paths.catalogue} of version {catalogue.schema_version}"
+    else:
+        start_says = (
+            f"takes them: the journal {found.paths.journal} holds {_end(found)} entries and the catalogue"
+            f" {found.paths.catalogue} is at position {catalogue.position}"
+        )
+    text = f"a store exists, and `--init` makes the stores only where none is; a start {start_says}"
     return replace(_refuse(verdict.row, ALREADY_INITIALISED, text), underneath=verdict.underneath)
 
 

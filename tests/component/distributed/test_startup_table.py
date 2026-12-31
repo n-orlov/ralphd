@@ -200,6 +200,8 @@ CASES: dict[str, tuple[Found, int, str, str | None]] = {
     "init over a rolled back journal": (
         found(ready(3), reading(1), at(1), init=True), 7, R, "already_initialised"),
     "init over a mark alone": (found(ready(1), None, init=True), 4, R, "already_initialised"),
+    "init over one behind": (
+        found(ready(3), THREE, at(2, fits=True), init=True), 14, R, "already_initialised"),
 }
 
 
@@ -302,12 +304,32 @@ def test_a_refusal_names_the_case_and_says_that_nothing_was_changed(name):
     ("a bad line in the middle", ("at entry 2",)),
     ("a corrupt catalogue alone", ("catalogue_corrupt: integrity_check",)),
     ("a1 refuses: catalogue_too_new", ("catalogue_too_new: why",)),
-    ("init over a rolled back journal", ("journal_rolled_back",)),
+    ("a counted line torn", ("at entry 3", "counts 3 entries")),
+    ("init over a rolled back journal", ("journal_rolled_back", "counts 3 entries", "holds 1")),
+    ("init over stores in use", ("holds 3 entries", "at position 3")),
+    ("init over one behind", ("holds 3 entries", "at position 2")),
+    ("b1, init", ("of version 2", PATHS.catalogue)),
+    ("a -wal alone, init", ("not_initialised", "a `-wal` of the catalogue", PATHS.catalogue)),
 ])
 def test_a_refusal_says_what_it_compared(name, said):
     detail = startup.decide(CASES[name][0]).detail
     for part in said:
         assert part in detail
+
+
+def test_a_refusal_of_init_says_all_that_the_row_compared():
+    """Every state that a start refuses in the rows past the mark's own states, given to `--init`."""
+    rows = set()
+    for name, (case, row, _, reason) in CASES.items():
+        if row < 3 or reason is None or case.init or name == "nothing":
+            continue
+        rows.add(row)
+        asked = startup.decide(dataclasses.replace(case, init=True))
+        compared = startup.decide(case).detail
+        assert (asked.row, asked.reason) == (row, startup.ALREADY_INITIALISED), name
+        assert f"{reason}: {compared}" in asked.detail, name
+        assert asked.detail.count("nothing was changed") == 1, name
+    assert rows == set(range(3, 15))
 
 
 # --- the actions -------------------------------------------------------------------------------------
