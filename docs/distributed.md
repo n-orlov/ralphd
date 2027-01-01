@@ -966,11 +966,42 @@ The stop causes are `gen_ahead`, `unknown_assignment`, `watermark_ahead`, `unkno
 `ralphd.dist.store.backup` takes an online backup: the SQLite backup API in one step (`pages=-1`) on its own
 connection, so the copy is that connection's single read snapshot while the controller keeps writing. The
 connection comes from the factory like every other. The target must be an absolute path that does not exist
-yet, in an existing directory, and must not be the catalogue, its `-wal`, its `-shm` or its lock
-(`<catalogue>.lock`), however it is spelled or linked: anything else is refused `backup_target` before a byte
-is written. The target is created exclusively (mode `0600`), fsynced after the copy and removed again if the
-copy fails. This module is what the admin `backup` verb runs. Restoring a backup is not supported (see the known
-limits).
+yet, in an existing directory, and must not be the catalogue, its `-wal`, its `-shm`, its lock
+(`<catalogue>.lock`), [the journal or the mark](#the-journal-and-the-mark), however it is spelled or linked:
+anything else is refused `backup_target` before a byte is written. The target is created exclusively (mode
+`0600`), fsynced after the copy and removed again if the copy fails. This module is what the admin `backup`
+verb runs.
+
+### Backups, and putting one back
+
+A backup of the controller is a copy of the catalogue and a copy of the journal, and **never of the mark**:
+
+- the catalogue is copied with the `backup` verb;
+- the journal is copied as a file, `journal.jsonl` in `journal_dir`, with any tool and also while the
+  controller runs, since a serving controller only appends to it;
+- the mark, `mark.json` in `marks_dir`, is what tells a start that a journal is older than what the controller
+  committed, so it is no part of a backup and no copy of it is ever put back.
+
+A copy is put back under the file's own name while no controller runs; for a catalogue, the `-wal` and `-shm`
+files of the one it replaces are removed. The next start judges it by [the start table](#the-start-table). A
+refusal changes nothing, so the right file can still be put in its place.
+
+**A copy of the journal** is accepted exactly if it holds everything that the mark counts. A copy that lacks
+an entry that the mark counts is refused `journal_rolled_back`, and one that ends inside such a line, as a copy
+taken during an append can, is refused `journal_unreadable`. What a copy holds past the mark is taken as after a crash: a
+piece of a line is cut, and one whole entry counts. The controller tells nobody of a change before the mark
+counts it, so a revocation that anybody was told of can't be undone by an older journal.
+
+**A catalogue** is judged by the same table. One that is exactly one entry behind is brought up to date with
+that entry, a revocation included, if the entry applies to it. One that is more than one entry behind, or one
+entry behind and lacking history that the entry builds on, is refused `catalogue_old`: this version rebuilds
+no catalogue, so keep such a copy for a later one. One at the journal's position starts, though it may lack
+history that no entry counts (some audit rows, and events before a run's last one): the start does not notice,
+and the machines' next inventories give the events again or raise [the catalogue stop](#the-stop-and-holds).
+
+A journal and a mark that are put back together to an earlier state, as by a snapshot of the whole disk, are
+not noticed at the start: the controller has forgotten what came after, authority it gave out and revocations
+included. Account for the old engines on the machines themselves, and revoke again.
 
 ### Listings
 
@@ -3758,8 +3789,9 @@ A refused `resume` creates nothing.
 
 The limits of the guarantee, one sentence each.
 
-- Catalogue loss, emptying, restore or rollback is refused or stops the controller for good: the package
-  recovers none of them, and restoring a backup is not supported.
+- Catalogue loss, emptying, restore or rollback is refused or stops the controller for good, unless the copy
+  put back [lacks no more than the start makes up](#backups-and-putting-one-back): the package rebuilds no
+  catalogue.
 - The only way on is an offline procedure that retires the whole old installation and never clears a stop
   or a hold: keep the stop's evidence, prove that no engine, pending record or launcher state of the old
   catalogue survives, replace every worker's state directory, run root and marker, start a fresh catalogue
@@ -3777,7 +3809,8 @@ The limits of the guarantee, one sentence each.
   process can read, change or inject into, the proxy asserts no identity, and the controller cannot see a
   forwarder that nobody declared.
 - The audit log only grows: nothing removes or compacts its rows.
-- Restoring a backup is not supported, and one would bring back revoked tokens and keys.
+- No backup that is put back without the mark brings back a revoked token or key, but a journal and a mark
+  put back together to an earlier state are not noticed and forget what came after it, revocations included.
 - The run lock is proven on local filesystems only.
 - The package runs no real engine.
 - An event whose `events` frame would pass the controller's 1 MiB limit cannot be delivered: the controller

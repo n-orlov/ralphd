@@ -356,7 +356,7 @@ class Admin:
                 replay = audit.replay_rows(view, request, at=at, state=found.state)
                 return Decision(replay, [writes.Done(found.outcome, replayed=True)])
             try:  # what the path alone is refused for binds nothing
-                backup.check_path(self.catalogue, path)
+                backup.check_path(self.catalogue, path, kept=self.ledger.store_files())
             except backup.BackupRefused as refused:
                 raise admin.Refused(refused.reason) from None
             return Decision(audit.backup_started(view, request, at=at), [writes.Done()])

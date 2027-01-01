@@ -269,6 +269,10 @@ class Ledger:
         self._failed = False
         conn.set_authorizer(_read_only)
 
+    def store_files(self) -> tuple[str, str]:
+        """The journal's and the mark's paths."""
+        return self._records.journal.path, self._records.mark
+
     def read(self, look: Callable[[View], T]) -> T:
         """`look` at the catalogue with no transition running: it sees no half-written one."""
         with self._locked():

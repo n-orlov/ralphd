@@ -378,7 +378,7 @@ KNOWN_LIMITS: dict[str, tuple[str, ...]] = {
     ),
     "tests not exhaustive": ("tests go further than the model", "not exhaustive"),
     "audit log": ("audit log only grows",),
-    "restored backup": ("Restoring a backup is not supported", "revoked tokens and keys"),
+    "restored backup": ("brings back a revoked token or key", "a journal and a mark put back together"),
     "auth none": ("`auth` `none`", "is `local`, with the role admin", "loopback"),
     "node_auth none": ("`node_auth` `none`", "believes the node name and installation identity", "loopback"),
     "tls proxy": ("TLS proxy", "clear", "asserts no identity", "forwarder that nobody declared"),

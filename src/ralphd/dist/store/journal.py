@@ -236,6 +236,7 @@ class Writer:
             raise ValueError(f"the journal has a bad line: {reading.bad.why}")
         self.position = len(reading.entries)
         self.digest = reading.entries[-1].digest if reading.entries else None
+        self.path = path
         self._fs = fs
         self._failed = False
         self._fd = fs.open_append(path)

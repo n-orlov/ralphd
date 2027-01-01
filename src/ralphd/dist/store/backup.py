@@ -5,10 +5,11 @@ own connection through the factory (WAL and ``synchronous=FULL`` verified, like 
 runs the backup API in a single step (``pages=-1``): the copy is the one read snapshot that connection
 holds, never a mix of two commits. The target must be an absolute path to a file that does not exist
 yet, in an existing directory, and must not be the catalogue, its ``-wal``, its ``-shm`` or its lock
-(``<catalogue>.lock``), whatever spelling or link reaches them: anything else is ``backup_target`` and
-nothing is written. The target is created with ``O_EXCL`` (mode ``0600``) before the copy, so two
-backups racing for one path cannot both win; a copy that fails is removed again, so no half-written
-backup is left under the requested name. Restoring a backup is not supported (docs/distributed.md).
+(``<catalogue>.lock``), nor the journal or the mark, which the caller names (``kept``), whatever spelling
+or link reaches them: anything else is ``backup_target`` and nothing is written. The target is created
+with ``O_EXCL`` (mode ``0600``) before the copy, so two backups racing for one path cannot both win; a copy that fails is removed again, so no half-written
+backup is left under the requested name. What putting a copy back does is the start table's to say
+(docs/distributed.md).
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ from __future__ import annotations
 import contextlib
 import os
 import sqlite3
+from collections.abc import Sequence
 from pathlib import Path
 
 from ralphd.dist.store.catalogue import Connect, open_connection
@@ -56,8 +58,9 @@ def check_target(catalogue: str | Path, target: str | Path) -> str:
     return text
 
 
-def check_path(catalogue: str | Path, target: str | Path) -> str:
-    """`check_target` but for whether a file is there: what the path alone is refused for."""
+def check_path(catalogue: str | Path, target: str | Path, *, kept: Sequence[str] = ()) -> str:
+    """`check_target` but for whether a file is there: what the path alone is refused for. `kept` are
+    the controller's other files, the journal and the mark."""
     text = os.fspath(target)
     if not text or "\x00" in text:
         raise BackupRefused("the target is not a usable path")
@@ -69,10 +72,10 @@ def check_path(catalogue: str | Path, target: str | Path) -> str:
     if not os.path.isdir(parent):
         raise BackupRefused("the target's directory does not exist")
     cat = os.fspath(catalogue)
-    protected = (cat, f"{cat}-wal", f"{cat}-shm", lock_path(cat))
+    protected = (cat, f"{cat}-wal", f"{cat}-shm", lock_path(cat), *kept)
     resolved = _resolved(text)
     if resolved in {_resolved(p) for p in protected}:
-        raise BackupRefused("the target is the catalogue, its -wal, its -shm or its lock")
+        raise BackupRefused("the target is the catalogue, its -wal, its -shm or its lock, the journal or the mark")
     return text
 
 
