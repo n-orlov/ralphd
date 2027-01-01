@@ -695,7 +695,10 @@ CALLS: dict[str, str] = {
     "controller.assignments.dispatch": "_assign hand_out controller.ledger.Ledger.transition",
     "controller.assignments._assign": "!stop_admission !hold_admission !owner_check",
     "controller.ledger.Ledger.transition": "Ledger._locked*2 Ledger._commit*2 !ledger_atomic",
-    "controller.ledger.Ledger._commit": ".decide",
+    "controller.ledger.Ledger._commit": ".decide Ledger._commit Ledger._journal*2 store.startup.set_position"
+    " !tried_before_journal !second_change_fatal",
+    "controller.ledger.Ledger._journal": "Ledger._move_mark*2 !journal_first",
+    "controller.ledger.Ledger._move_mark": "!mark_before_effect",
     "controller.ledger.Ledger.read": "Ledger._locked .look",
     "controller.assignments.resends_for": "_may_resend",
     "controller.assignments._may_resend": "_abort_bars superseded !resend_only_if_assignable",
@@ -1119,6 +1122,7 @@ ENTRIES: dict[str, str] = {
         "first_binding_needs_empty_manifest first_tuple_final frame_agrees_with_launcher header_before_withdrawal "
         "held_evidence_still_judged hold_admission holds_never_lift id_bound_once impostor_refused "
         "journal_lock judged_in_one_step key_current_at_admission ledger_atomic "
+        "journal_first mark_before_effect second_change_fatal tried_before_journal "
         "link_order live_vs_completion_pending live_vs_never_started lock_read_by_holder manifest_digest_check "
         "manifest_self_consistent missing_check_own_only missing_record_after_tuple missing_record_holds "
         "no_token_per_restart node_names_are_bounded nothing_above_final observation_beside_any_record offloopback_needs_node_key "
@@ -1382,7 +1386,7 @@ OUTSIDE_THE_LEDGER = (
 # those, what else could write past a transition, and the only functions that may name each. `.name` is an
 # attribute of whatever holds it
 ALONE: dict[str, str] = {
-    LEDGER_COMMIT: "Ledger.transition",
+    LEDGER_COMMIT: "Ledger.transition Ledger._commit",  # the latter for a second change
     "controller.ledger.Ledger._abandon": "Ledger._commit",
     "controller.ledger._anything": "Ledger._commit Ledger._abandon",
     "controller.ledger.Ledger": "controller.start._start controller.start._recover"
@@ -1404,7 +1408,8 @@ ALONE: dict[str, str] = {
     "controller.start.init_catalogue": "_create",
     "controller.start.open_catalogue": "_start",
     "store.startup.apply_entry": "apply_last_entry store.reading._fits",  # the latter on a private copy
-    "store.startup.set_position": "apply_entry store.initialise._make_catalogue store.reading._made",
+    "store.startup.set_position": "apply_entry store.initialise._make_catalogue store.reading._made"
+    " controller.ledger.Ledger._commit",
     "store.startup.apply_last_entry": "",
 }
 # what runs a statement its own source does not show to be a read: a `Write`'s, a `View`'s (which SQLite
@@ -2044,8 +2049,8 @@ COMMITS = "controller.ledger.Ledger.{} calls controller.ledger.Ledger._commit "
         ),
         pytest.param(
             "controller.ledger",
-            "        decision = decide(View(self._conn))\n",
-            "        decision = decide(View(self._conn))\n        self._commit(decide)\n",
+            "        decision = decide(View(self._conn, self._reading()))\n",
+            "        decision = decide(View(self._conn, self._reading()))\n        self._commit(decide)\n",
             COMMITS.format("transition") + "without the lock",
             id="a_commit_before_the_lock",
         ),

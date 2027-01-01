@@ -1,0 +1,95 @@
+"""The witnesses of the ledger's guards, ``journal_first``, ``mark_before_effect``, ``tried_before_journal``
+and ``second_change_fatal``: a ledger with journal and mark over the stores of `test_crash_points.py`."""
+
+from __future__ import annotations
+
+import tempfile
+from pathlib import Path
+
+import pytest
+
+from ralphd.testing.distfake import needs
+
+needs.require_websockets()
+
+from ralphd.dist.store import catalogue as store
+from ralphd.dist.store import mark, startup
+from ralphd.dist.store import reading as reading_of
+from ralphd.testing.distfake import crashes, nominated
+from ralphd.testing.distfake.crashes import Killed
+from tests.component.distributed.test_crash_points import (
+    Died,
+    Disk,
+    raising,
+    refused_by_the_catalogue,
+    register,
+)
+
+pytestmark = pytest.mark.component
+
+
+@pytest.fixture
+def stores():
+    # gone before the harness judges the stores a test leaves: a disabled guard leaves them disagreeing
+    with tempfile.TemporaryDirectory() as root:
+        disk = Disk(Path(root))
+        yield disk
+        disk.gone()
+
+
+def refusal_of_a_start(disk: Disk) -> str | None:
+    disk.gone()
+    found = reading_of.read(disk.paths, init=False, migrations=store.JOURNALLED)
+    return startup.decide(found).reason
+
+
+@pytest.mark.parametrize("variant", ["a_kill_where_the_mark_is_replaced"])
+def test_guard_journal_first(stores, variant: str) -> None:
+    stores.fs.arm(crashes.MARKED)
+    ledger = stores.ledger()
+
+    with nominated.transition(), pytest.raises((Died, Killed)):
+        stores.send(ledger, register())
+
+    assert refusal_of_a_start(stores) is None, "drain: a kill at the commit point left stores that no start takes"
+
+
+@pytest.mark.parametrize("variant", ["two_changes_and_their_frames"])
+def test_guard_mark_before_effect(stores, variant: str) -> None:
+    ledger = stores.ledger()
+
+    with nominated.transition():
+        stores.send(ledger, register())
+        stores.send(ledger, register("node-b"))
+
+    assert (len(stores.sent), mark.read(stores.paths.mark).entries) == (2, 3), (
+        "drain: frames were sent of changes that the mark does not count"
+    )
+
+
+@pytest.mark.parametrize("variant", ["a_change_the_catalogue_refuses"])
+def test_guard_tried_before_journal(stores, variant: str) -> None:
+    ledger = stores.ledger()
+
+    with nominated.transition(), pytest.raises(Died):
+        stores.send(ledger, refused_by_the_catalogue)
+
+    assert refusal_of_a_start(stores) is None, (
+        "drain: a change that the catalogue refuses reached the journal, and no start takes the stores"
+    )
+
+
+@pytest.mark.parametrize("variant", ["a_second_decision_that_raises"])
+def test_guard_second_change_fatal(stores, variant: str) -> None:
+    ledger = stores.ledger()
+    died = False
+
+    with nominated.transition():
+        try:
+            stores.send(ledger, register(then=raising))
+        except Died:
+            died = True
+        except PermissionError:
+            pass
+
+    assert died, "drain: a second change failed and the controller ran on, the frames of the first never sent"

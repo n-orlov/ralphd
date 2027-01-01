@@ -429,11 +429,15 @@ FENCING_GUARDS: dict[str, tuple[Witness, ...]] = {
         ),
     ),
     "controller_time": (_row("time", "controller_time", "a_wall_clock_set_back", DRAIN),),
+    "journal_first": (_row("ledger", "journal_first", "a_kill_where_the_mark_is_replaced", DRAIN),),
     "journal_lock": (
         _row("closed", "journal_lock", "a_second_controller_on_the_journal", REFUSAL)._replace(
             codes=("controller_locked",)
         ),
     ),
+    "mark_before_effect": (_row("ledger", "mark_before_effect", "two_changes_and_their_frames", DRAIN),),
+    "second_change_fatal": (_row("ledger", "second_change_fatal", "a_second_decision_that_raises", DRAIN),),
+    "tried_before_journal": (_row("ledger", "tried_before_journal", "a_change_the_catalogue_refuses", DRAIN),),
     "unreadable_mark_refuses": (
         _row("table", "unreadable_mark_refuses", "init_beside_a_damaged_mark", REFUSAL)._replace(
             codes=("mark_unreadable",)

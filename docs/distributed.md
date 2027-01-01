@@ -1123,6 +1123,37 @@ what is performed is what was authorized (`authorized_is_performed`).
 The ledger owns the catalogue's one writing connection. Outside a transition's writes SQLite refuses
 every statement on it but a read.
 
+The ledger can be built with the [journal and the mark](#the-journal-and-the-mark), over a catalogue
+of schema 3; the controller does not build it that way yet. Its entries then follow these rules.
+
+A change is counted when it writes anything but what is excepted: the history tables (`events`,
+`event_cursors`, `advertised_seqs`, `node_disconnects`), `connection_attempts`, and the columns
+`contact_at`, `manifest_bytes`, `manifest_limit` and `manifest_refused` of `nodes`. Every counted change
+is one journal entry that holds all its statements, the new generation's among them, each marked as
+counted or excepted, the facts that the transition names, and the clock reading that the transition saw
+([controller time](#controller-time)). A change of excepted things alone makes no entry.
+
+A counted change goes in this order, under the one lock:
+
+1. Decide: read the catalogue and the clock, choose the facts and the statements.
+2. Run the statements in the open catalogue transaction, with every constraint checked, so that a change
+   the catalogue refuses never reaches the journal [`tried_before_journal`].
+3. Append the entry and fsync the journal [`journal_first`].
+4. Replace the mark. This is the commit point [`mark_before_effect`].
+5. Commit the catalogue transaction, which also stores the entry's position and digest.
+6. Only then hand back the effects.
+
+A failure from step 2 on ends the controller, and no append is tried again in the same process. A
+decision that raises in step 1 leaves the journal, the mark and the catalogue as they were. A kill
+between steps leaves what the next start recovers by [the start table](#the-start-table): before the
+whole entry is on the disk the change never happened; from then on it counts, and a catalogue one entry
+behind gets it applied.
+
+With or without a journal, a decision may ask for a second one, which starts once the first is committed
+and reads the catalogue and the clock anew. The effects of both are handed back after the second commit.
+Any failure in the second, a refusal of its own decision included, ends the controller
+[`second_change_fatal`]. A second change asks for no third.
+
 A commit that fails, or a catalogue that cannot be read inside a transition, ends the controller at
 once with exit status 3 and `controller: commit_failed: <detail>` on standard error. Whether the commit
 reached the disk is then unknown, so nothing it would have caused is sent; the next start reads what is
@@ -3319,6 +3350,7 @@ The guards of the journal and of the fencing of launches are a third inventory:
 | refusal: `catalogue_missing` | [`classify_before_write`] |
 | the drain contract | [`controller_time`] |
 | refusal: `controller_locked` | [`journal_lock`] |
+| the drain contract | [`journal_first`], [`mark_before_effect`], [`second_change_fatal`], [`tried_before_journal`] |
 | refusal: `mark_unreadable` | [`unreadable_mark_refuses`] |
 
 A guard whose kill is none of those has a category named for what breaks:

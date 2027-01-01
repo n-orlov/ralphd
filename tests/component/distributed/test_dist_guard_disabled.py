@@ -308,6 +308,14 @@ NOMINATED_FENCING: dict[tuple[str, str], str] = {
         "drain: a wall clock set back left a stored expiry undue after its grace had passed",
     ("journal_lock", "a_second_controller_on_the_journal"):
         "refusal: a second controller on the journal was not refused controller_locked",
+    ("journal_first", "a_kill_where_the_mark_is_replaced"):
+        "drain: a kill at the commit point left stores that no start takes",
+    ("mark_before_effect", "two_changes_and_their_frames"):
+        "drain: frames were sent of changes that the mark does not count",
+    ("tried_before_journal", "a_change_the_catalogue_refuses"):
+        "drain: a change that the catalogue refuses reached the journal, and no start takes the stores",
+    ("second_change_fatal", "a_second_decision_that_raises"):
+        "drain: a second change failed and the controller ran on, the frames of the first never sent",
 }
 
 
