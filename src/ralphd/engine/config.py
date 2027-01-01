@@ -523,7 +523,7 @@ class HatBundle:
 class JobConfig:
     run_id: str = "unnamed-run"
     iterations: int = 25
-    max_approaches: int = 3
+    max_approaches: int = 1
     vigilant: bool = False
     on_complete: str = "exit"  # idle | exit (idle is an explicit debugging opt-in)
     on_complete_cmd: str | None = None  # shell hook run once at terminal state

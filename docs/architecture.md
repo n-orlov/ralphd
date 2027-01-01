@@ -176,7 +176,6 @@ Generated from `src/ralphd/engine/transitions.py` by `scripts/render_transition_
 | `worker` | worker | both | `worker` | `no_verdict_yet` |
 | `worker` | worker | both | `review` | `verdict_ready` |
 | `worker` | worker | both | `review` | `blocked_with_failures` |
-| `worker` | worker | both | `replan` | `stagnation_exhausted` |
 | `worker` | worker | both | `paused` | `phase_gate_operator_input_needed` |
 | `worker` | worker | both | `review` | `doomed_plan_unverifiable` |
 | `worker` | worker | both | `review` | `petition_held_no_task_bound` |
@@ -188,7 +187,6 @@ Generated from `src/ralphd/engine/transitions.py` by `scripts/render_transition_
 | `worker` | worker | vigilant only | `verify` | `completed_task_pending_verification` |
 | `verify` | verify | vigilant only | `worker` | `verify_failed_retry_same_task` |
 | `verify` | verify | vigilant only | `worker` | `verify_passed_next_task` |
-| `verify` | verify | engine only (spend cap) | `replan` | `stagnation_exhausted` |
 | `review` | review | both | `worker` | `steering_pending_at_verified` |
 | `review` | review | both | `worker` | `review_cure_pending_at_verified` |
 | `review` | review | both | `worker` | `form_reverify_pending_at_verified` |
@@ -212,12 +210,10 @@ Generated from `src/ralphd/engine/transitions.py` by `scripts/render_transition_
 | `reflect` | reflect | both | `failed` | `reflect_done_outcome_failed` |
 | `reflect` | reflect | both | `aborted` | `reflect_done_outcome_aborted` |
 | `steer` | steer | both | `worker` | `steer_settled` |
-| `steer` | steer | engine only (spend cap) | `replan` | `stagnation_exhausted` |
 | `plan_review` | plan_review | peer plan review only | `worker` | `plan_review_approved` |
 | `plan_review` | plan_review | peer plan review only | `planning` | `plan_review_objected_revision_available` |
 | `plan_review` | plan_review | peer plan review only | `worker` | `plan_review_revision_bound_reached` |
 | `plan_review` | plan_review | peer plan review only | `worker` | `plan_review_revision_refused_work_recorded` |
-| `plan_review` | plan_review | engine only (spend cap) | `replan` | `stagnation_exhausted` |
 | `verdict_gate` | verdict_gate | peer verdict gate only | `finishing` | `verdict_gate_approved` |
 | `verdict_gate` | verdict_gate | peer verdict gate only | `cure` | `verdict_gate_rejected_curable_pass_available` |
 | `verdict_gate` | verdict_gate | peer verdict gate only | `paused` | `verdict_gate_operator_input_needed` |
@@ -248,7 +244,6 @@ Generated from `src/ralphd/engine/transitions.py` by `scripts/render_transition_
 
 Guards whose declared condition is wider than their name (`transitions.GUARD_CONDITION_NOTES`, rendered here so the table states it instead of a reader inferring it):
 
-- `stagnation_exhausted` — a per-approach spend cap spent on an approach that is not the last, from any hat-bearing step, through `ENGINE_EDGES` where the step declares no edge of its own (v0.39 requirement B.2): the approach is archived and the run replans on approach + 1 over the same workspace tree. Three iterations without progress take no edge: the run parks (v0.46).
 - `unschedulable_task_graph` — a `dependsOn` cycle or an edge to an id that is not in the plan (v0.36 requirement F.2): the first one on an approach replans the SAME approach, uncharged, with the offending edges named in the planning prompt; a second one parks the run, and the edge is taken again when the supervisor answers that park (v0.46).
 
 <!-- END GENERATED TRANSITION TABLE -->
@@ -294,7 +289,6 @@ stateDiagram-v2
     worker --> worker : no_verdict_yet
     worker --> review : verdict_ready
     worker --> review : blocked_with_failures
-    worker --> replan : stagnation_exhausted
     worker --> paused : phase_gate_operator_input_needed
     worker --> review : doomed_plan_unverifiable
     worker --> review : petition_held_no_task_bound
@@ -531,9 +525,10 @@ re-enters the step with a fresh count, and gives such a child one more budget;
 `--replan` takes `worker --> replan : dead_end_answered_next_approach`. A plan finished
 but for unsettled petitions never parks on it: its first no-progress pass routes to
 final review for a ruling on the same approach (v0.42 B.1).
-`worker --> replan : stagnation_exhausted` is the replan after a spent per-approach
-spend cap. Because a guard name is an identifier and not a specification, its condition
-is declared as data (`transitions.GUARD_CONDITION_NOTES`) and rendered into the generated
+Three iterations without progress take no edge to `replan`: the run parks. A spent
+per-approach spend cap takes none either: the run holds `exhausted`. Because a guard
+name is an identifier and not a specification, a condition wider than its name is
+declared as data (`transitions.GUARD_CONDITION_NOTES`) and rendered into the generated
 step-state table block above, under "Guards whose declared condition is wider
 than their name". `paused --> worker : paused_resumed_stagnation` stays only so a 0.35 run
 directory parked on it still resumes.

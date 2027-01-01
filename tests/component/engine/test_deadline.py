@@ -1193,9 +1193,8 @@ def test_step_replans_own_check_exhausts_max_approaches_to_exhausted(tmp_path):
     `replan` from an edge that checked the SAME live field at an earlier
     moment (`_step_review`'s/`_step_verdict_gate`'s own approach-left
     edges both check `approach < self.cfg.max_approaches` before ever
-    transitioning to `replan`; the worker stagnation guard's uncured
-    `stagnation_exhausted` edge transitions to `replan` with no approach
-    check of its own at all, relying on `_step_replan` to be the one that
+    transitioning to `replan`; an answered dead end moves to `replan` with no
+    approach check of its own, relying on `_step_replan` to be the one that
     actually decides) -- a live `PATCH /config/budget` lowering
     `maxApproaches` between that earlier decision and this dispatch is
     exactly why two separate reads of one live field exist.

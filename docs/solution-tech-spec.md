@@ -949,8 +949,8 @@ Both kinds draw on one approach-scoped budget of accepted new tasks,
 `worker_split_budget_per_approach` (default 3). New worker-origin tasks never
 count as progress. A superseded parent and the replacement dependency structure
 preserve the unfinished obligation. If a split child of a superseded parent
-exhausts its own budget, the engine archives the approach and replans (or holds
-`exhausted` with no approach left) instead of splitting again.
+exhausts its own budget, the run parks on a dead end instead of splitting
+again.
 
 **Criteria integrity.** Success criteria have persisted fingerprints, and the
 verbatim text is kept as `criteriaOfRecord`. Any later rewrite is flagged, even
@@ -1796,21 +1796,17 @@ overall before per-approach, then hat before provider before `total`; a hat move
 another provider in `job.yaml` counts its next iteration under the new one and its
 earlier spend stays with the old. A spent overall provider cap holds the run
 `exhausted` with `spend:<provider>`, and a per-approach one on the last approach with
-`spend:<provider>:approach`; a per-approach one on any other approach replans, with the
-next approach's provider counter at zero. A spent overall cap, or a per-approach cap on the
-last approach, holds the run `exhausted` with `exhaustedBudget` `spend:<hat>`,
-`spend:<provider>`, `spend:total`, `spend:<hat>:approach` or
-`spend:<provider>:approach`; a per-approach cap on any other approach
-archives the approach and replans, from whichever step was about to dispatch
-(`steer`, the peer plan review and `verify` take an engine-only
-`stagnation_exhausted` edge, `transitions.ENGINE_EDGES`, that no hat or router is
-offered). The post-terminal `reflect` iteration is held to the same rules even
+`spend:<provider>:approach`. Every spent cap holds the run `exhausted` with
+`exhaustedBudget` `spend:<hat>`, `spend:<provider>`, `spend:total`,
+`spend:<hat>:approach` or `spend:<provider>:approach`, from whichever step was about
+to dispatch, a per-approach cap with approaches left included: nothing is archived,
+and once `budget` lifts the cap a `resume` goes on in the same approach. The
+post-terminal `reflect` iteration is held to the same rules even
 though the job has already settled its outcome: a refused reflection (no
 `FAILED.md`, `reflect_skipped`), and one that a live interrupt or an overshoot
-leaves with a spent cap on `reflect` or `total`, apply them at the boundary after
-it, in place of the settled outcome -- `exhausted` with the spend reason, or the
-approach archived and the job loop re-entered at `replan` (the new approach is
-reflected on within its own counters). An operator abort keeps its veto. The interrupt covers an iteration already
+leaves with a spent cap on `reflect` or `total`, apply it at the boundary after
+it: the run holds `exhausted` with the spend reason, in place of the settled
+outcome. An operator abort keeps its veto. The interrupt covers an iteration already
 running: the runner (`pi`, `claude-code`, `codex`) holds a live iteration on a
 capped hat to its caps after each assistant message, and the first message whose
 running cost, added to a capped key's own prior spend (the hat's counter, the

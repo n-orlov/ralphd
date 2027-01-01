@@ -395,20 +395,19 @@ def test_after_an_interrupt_an_overall_cap_ends_the_run_exhausted_at_the_boundar
     assert rows.index(interrupted) < rows.index(refused)
 
 
-def test_after_an_interrupt_a_per_approach_cap_replans_on_a_non_last_approach(tmp_path):
+def test_after_an_interrupt_a_per_approach_cap_holds_on_a_non_last_approach(tmp_path):
     sup, final, status, rows = _drive(
         tmp_path, spend_caps=_caps(per_approach={"worker": 1.0}), max_approaches=2)
-    (interrupted, *_) = [e for e in rows if e["type"] == "spend.interrupted"]
+    (interrupted,) = [e for e in rows if e["type"] == "spend.interrupted"]
     assert interrupted["level"] == "per_approach"
     assert interrupted["spend"] == pytest.approx(1.2)
-    first = next(e for e in rows if e["type"] == "spend.exhausted")
-    assert first["level"] == "per_approach" and first["action"] == "replan"
-    # approach 2 starts its counters at zero, so its worker is interrupted
-    # again; on the last approach the run ends `exhausted`
+    (refused,) = [e for e in rows if e["type"] == "spend.exhausted"]
+    assert refused["level"] == "per_approach" and refused["action"] == "exhausted"
     assert final == "exhausted", status
     assert status["exhaustedBudget"] == "spend:worker:approach"
-    assert sup.runner.calls["worker"] == 2
-    assert status["spend"]["overall"]["worker"] == pytest.approx(2.4)
+    assert sup.runner.calls["worker"] == 1
+    assert status["spend"]["overall"]["worker"] == pytest.approx(1.2)
+    assert not any((sup.run.root / "approaches").glob("*"))
 
 
 def test_a_cost_only_worker_interrupt_is_charged_and_never_retried_as_an_outage(

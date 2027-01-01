@@ -876,7 +876,7 @@ def test_the_worker_to_paused_stagnation_edge_is_retired_in_both_variants():
     for vigilant in (True, False):
         by_guard = {e.guard: e.target for e in
                    transitions.successors("worker", vigilant)}
-        assert by_guard["stagnation_exhausted"] == "replan"
+        assert "stagnation_exhausted" not in by_guard
         assert "stagnation_last_approach" not in by_guard
         # The only `worker -> paused` edge left is the phase gate's own
         # operator park (v0.37 D.3); no stagnation guard leads to `paused`.
@@ -895,14 +895,15 @@ def test_the_paused_to_worker_resume_edge_is_declared_in_both_variants():
         assert by_guard["paused_resumed"] == "review"
 
 
-def test_the_generated_mermaid_carries_the_replan_edge_not_the_retired_pause():
+def test_the_generated_mermaid_carries_no_stagnation_edge():
     import sys
     scripts_dir = str(Path(__file__).resolve().parents[3] / "scripts")
     if scripts_dir not in sys.path:
         sys.path.insert(0, scripts_dir)
     import render_transition_diagram as rtd
     rendered = rtd.render()
-    assert "worker --> replan : stagnation_exhausted" in rendered
+    assert "stagnation_exhausted" not in rendered
+    assert "worker --> replan : unschedulable_task_graph" in rendered
     assert "worker --> paused : stagnation_last_approach" not in rendered
     assert "paused --> worker : paused_resumed_stagnation" in rendered
 

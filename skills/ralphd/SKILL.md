@@ -47,8 +47,9 @@ ralphctl ui --port 8420 --bind 127.0.0.1   # web hub over every run
 Read these together, not one at a time:
 
 1. **`state` + `phase` + `approach n/m`.** `phase: review` after `COMPLETE`
-   means the review hat is checking the work; a rejection replans as
-   `approach 2/m` with the old attempt archived under `approaches/01`. **A
+   means the review hat is checking the work; a rejection gets cure tasks or
+   parks the run. `approach 2/m`, with the old attempt archived under
+   `approaches/01`, appears only after an `answer --replan`. **A
    rejection is the harness working**, not a failure — read
    `review-findings.md` in the run dir before reporting alarm.
 2. **`iteration elapsed` against the iteration cap.** `iteration_timeout_s` is

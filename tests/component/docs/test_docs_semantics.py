@@ -2408,9 +2408,8 @@ def test_no_progress_routing_docs_name_the_park_and_the_leftover_petition_review
     cli = _doc("docs/cli.md")
     assert "The no-progress guard never stops a run for an operator" not in cli
     assert "The no-progress guard parks the run on a [`dead_end` question]" in cli
-    note = transitions.guard_condition_note("stagnation_exhausted")
-    assert "Three iterations without progress take no edge: the run parks" in note
-    assert " ".join(note.split()) in _doc("docs/architecture.md")
+    assert ("Three iterations without progress take no edge to `replan`: the run parks."
+            in " ".join(_doc("docs/architecture.md").split()))
 
 
 # The operator skill's section on how a session operates runs (PRD v0.45 G.4).

@@ -4,7 +4,7 @@ Task 007 (requirement D, #99): a plan whose entire actionable remainder is
 doomed (`state.task_blocked_by`'s doomed set covers every task
 `task_is_actionable()` still calls workable) raises a named fault --
 `LoopSupervisor._doomed_plan_fault` -- rather than starving through three
-silent no-progress worker iterations into a `stagnation_exhausted` verdict.
+silent no-progress worker iterations into a `stagnation` park.
 The chosen consequence is `transitions.TABLE["worker"]`'s
 `doomed_plan_unverifiable` edge to `review`: this reuses the #33
 `blocked_with_failures` mechanism (a reviewer's verdict on work-with-a-hole,
@@ -179,17 +179,15 @@ _REVIEW_REASK_WINDOW: contextvars.ContextVar = contextvars.ContextVar(
 
 class _SpendCapSpent(BaseException):
     """v0.39 (#321): raised by `LoopSupervisor.run_iteration` BEFORE it
-    dispatches a hat whose own cap (or `total`'s) is spent. `action` is
-    `exhausted` (the run holds, reason `spend:...`) or `replan` (a per-approach
-    cap on a non-last approach). A `BaseException`, like a cancellation: the
+    dispatches a hat whose own cap (or `total`'s) is spent; the run holds
+    `exhausted`, reason `spend:...`. A `BaseException`, like a cancellation: the
     step handlers' `except Exception` blocks must not read a refused dispatch
     as a faulted iteration; `_run_job_core` is the one place that catches it.
     Nothing is written for the refused iteration -- no number, no meta."""
 
-    def __init__(self, cap, action: str, phase: str):
+    def __init__(self, cap, phase: str):
         super().__init__(f"spend cap spent: {cap.reason}")
         self.cap = cap
-        self.action = action
         self.phase = phase
 
 
@@ -5978,10 +5976,6 @@ class LoopSupervisor:
                     f"{approach} was the last one; continuing at the replan "
                     f"on approach {approach + 1}"))
             return approach, False, "replan"
-        if self._replan_guard == "stagnation_exhausted":
-            # this process re-enters the job: a spend cap spent in reflection
-            # archived the approach (`_apply_reflect_spend`)
-            return approach, False, "replan"
         if self._opening_park_released_by_reopen is not None:
             self.run.emit(
                 "log",
@@ -6184,48 +6178,42 @@ class LoopSupervisor:
         if status.get("state") == "finishing":
             state = self._promote_recorded_finishing_state(status)
         else:
-            while True:
-                # E.2: a poll is the loop's own, not any call's; none
-                # outlives the job -- whichever way the core ends.
-                try:
-                    state = await self._run_job_core()
-                except Exception as core_error:
-                    late = await self._abandon_condition_polls()
-                    if late is not None:
-                        # H.3: a protected-record write fault already queued
-                        # outranks an ordinary error unwinding the core (the
-                        # same precedence `_raise_poll_failure` applies to
-                        # poll failures): the run ends `record_write`, and
-                        # the ordinary error is logged, never converted.
-                        log.warning(
-                            "job core ended with %s: %s; a queued record "
-                            "write fault takes precedence",
-                            type(core_error).__name__, core_error)
-                        raise late from core_error
-                    raise
-                except BaseException:
-                    # A fault (or a cancel) already unwinding stays the
-                    # ending; the polls are still abandoned.
-                    await self._abandon_condition_polls()
-                    raise
+            # E.2: a poll is the loop's own, not any call's; none
+            # outlives the job -- whichever way the core ends.
+            try:
+                state = await self._run_job_core()
+            except Exception as core_error:
                 late = await self._abandon_condition_polls()
                 if late is not None:
-                    # H.3: a poll's record write that could not land is the
-                    # run's `record_write` fault, however late it surfaced.
-                    raise late
-                if not (self.cfg.reflect and state != EXHAUSTED_STATE):
-                    break
+                    # H.3: a protected-record write fault already queued
+                    # outranks an ordinary error unwinding the core (the
+                    # same precedence `_raise_poll_failure` applies to
+                    # poll failures): the run ends `record_write`, and
+                    # the ordinary error is logged, never converted.
+                    log.warning(
+                        "job core ended with %s: %s; a queued record "
+                        "write fault takes precedence",
+                        type(core_error).__name__, core_error)
+                    raise late from core_error
+                raise
+            except BaseException:
+                # A fault (or a cancel) already unwinding stays the
+                # ending; the polls are still abandoned.
+                await self._abandon_condition_polls()
+                raise
+            late = await self._abandon_condition_polls()
+            if late is not None:
+                # H.3: a poll's record write that could not land is the
+                # run's `record_write` fault, however late it surfaced.
+                raise late
+            if self.cfg.reflect and state != EXHAUSTED_STATE:
                 spent = await self._run_reflection()
-                if spent is None:
-                    break
-                # v0.39 (#321, B.2/C.2): the reflection hit a spent cap (it
-                # was refused, or it crossed one while it ran). The same
-                # rules as every other capped hat decide the run's ending
-                # instead of the outcome the job had settled.
-                settled = self._apply_reflect_spend(spent)
-                if settled is not None:
-                    state = settled
-                    break
+                if spent is not None:
+                    # v0.39 (#321): the reflection hit a spent cap (it was
+                    # refused, or it crossed one while it ran). The run holds
+                    # as for every other capped hat, in place of the outcome
+                    # the job had settled.
+                    state = self._apply_reflect_spend(spent)
             self._promote_finishing_state()
         return state
 
@@ -6803,33 +6791,21 @@ class LoopSupervisor:
                 spent = refused
         return spent
 
-    def _apply_reflect_spend(self, spent: "_SpendCapSpent") -> str | None:
+    def _apply_reflect_spend(self, spent: "_SpendCapSpent") -> str:
         """v0.39 (#321, B.2): the outcome a spent cap gives the run once the
-        reflection has been refused or interrupted. The rules are the ones
-        every capped hat gets: an overall cap, or a per-approach cap on the
-        last approach, holds the run `exhausted` with the spend reason
-        (`spend:<hat>`, `spend:<hat>:approach`) in place of the outcome the
-        job had settled; a per-approach cap on any other approach archives
-        it and replans. Returns the run's final state, or None when the run
-        replans (`run_job` re-enters the job loop). An operator abort keeps
-        its veto, as it does everywhere else: the abort stays the ending."""
+        reflection has been refused or interrupted: the run holds `exhausted`
+        with the spend reason (`spend:<hat>`, `spend:<hat>:approach`) in place
+        of the outcome the job had settled, as for every other capped hat. An
+        operator abort keeps its veto, as it does everywhere else: the abort
+        stays the ending."""
         if self._abort_reason:
             return self._settled_state_kept()
-        if spent.action == "exhausted":
-            self._pending_terminal = None
-            self._spend_exhausted = spent.cap
-            self.run.update_status(endedAt=REMOVE_STATUS_KEY,
-                                   pendingTerminalState=None)
-            return self._finish_exhausted(
-                spent.cap.reason, reason=self._spend_exhausted_note(spent.cap))
-        # Replan: the settled outcome is withdrawn, the approach archived and
-        # the job loop re-entered at `replan` through `stagnation_exhausted`.
         self._pending_terminal = None
-        self._archive_approach(self._spend_approach())
-        self._reset_tail_flags()
-        self._replan_guard = "stagnation_exhausted"
-        self.run.update_status(pendingTerminalState=None)
-        return None
+        self._spend_exhausted = spent.cap
+        self.run.update_status(endedAt=REMOVE_STATUS_KEY,
+                               pendingTerminalState=None)
+        return self._finish_exhausted(
+            spent.cap.reason, reason=self._spend_exhausted_note(spent.cap))
 
     def _settled_state_kept(self) -> str:
         state_, _verdict, _fields = self._pending_terminal or ("aborted", None, {})
@@ -6839,18 +6815,6 @@ class LoopSupervisor:
     def _spend_exhausted_note(cap) -> str:
         return (f"{cap.level.replace('_', '-')} cap on {cap.hat}: "
                 f"${cap.spend:.2f} spent of ${cap.cap:.2f}")
-
-    def _reset_tail_flags(self) -> None:
-        """Forget how the job loop ended, before it is re-entered (a spent
-        reflection cap replanned the run)."""
-        self._failed_ending = None
-        self._terminal_reason_note = None
-        self._deadline_beat_verdict_extra = {}
-        self._review_provisional_rejected_extra = {}
-        self._review_deadline_unreviewed = False
-        self._budget_exhausted_tail = False
-        self._spend_exhausted_tail = False
-        self._approaches_exhausted_tail = False
 
     def _record_reflect_engine_cutoff(self, result: IterationResult) -> None:
         """Task 006 (PRD requirement C.1/C.2, #211): names, on `events.
@@ -7724,8 +7688,7 @@ class LoopSupervisor:
                     # v0.39 (#321): a hat was about to be dispatched past a
                     # spent cap (`run_iteration` refused it before anything
                     # was written for the iteration). The outcome is the
-                    # run's tail or the `stagnation_exhausted` edge, and the
-                    # executor moves the FSM like for any other outcome.
+                    # run's tail.
                     outcome = self._on_spend_cap_spent(spent)
                 if step == "planning":
                     skip_planning = False
@@ -7806,9 +7769,8 @@ class LoopSupervisor:
         of the model ref about to be dispatched: `model` for a side call, else
         the ref `_dispatch_bundle` resolves for `phase` at `tier` (the tier
         leaf of a tiered hat). A spent cap refuses the dispatch with
-        `_SpendCapSpent` and emits `spend.exhausted`. An overall cap, or a
-        per-approach cap on the last approach, ends the run; a per-approach
-        cap on any other approach archives it and replans. A run with no caps
+        `_SpendCapSpent` and emits `spend.exhausted`; the run then holds
+        `exhausted`, per-approach and overall caps alike. A run with no caps
         returns at once and writes nothing."""
         if not self.cfg.spend_caps:
             return
@@ -7823,19 +7785,8 @@ class LoopSupervisor:
             provider=provider)
         if spent is None:
             return
-        last = approach >= self.cfg.max_approaches
-        if spent.level == "overall" or last:
-            action = "exhausted"
-        else:
-            # B.2: a per-approach cap on an approach that is not the last
-            # archives it and replans, from whichever step was about to
-            # dispatch. Every hat-bearing step has a `replan` edge -- its own,
-            # or the engine-only one in `transitions.ENGINE_EDGES` -- so the
-            # executor accepts the move; there is no step from which the run
-            # holds `exhausted` instead.
-            action = "replan"
-        self._emit_spend_exhausted(spent, action, phase=phase)
-        raise _SpendCapSpent(spent, action, phase)
+        self._emit_spend_exhausted(spent, phase=phase)
+        raise _SpendCapSpent(spent, phase)
 
     def _spend_watch_for(self, phase: str, model: str | None = None):
         """The `SpendWatch` for an iteration of `phase`'s hat running `model`:
@@ -7928,9 +7879,11 @@ class LoopSupervisor:
                 state.spend_hat(phase), provider):
             self._spend_warn(cap, approach)
 
-    def _emit_spend_exhausted(self, spent, action: str, *, phase: str) -> None:
+    def _emit_spend_exhausted(self, spent, *, phase: str) -> None:
+        # `action` is kept for the readers of the event; logs of 0.45 also
+        # carry `replan` there.
         self.run.emit("spend.exhausted", hat=spent.hat, level=spent.level,
-                      cap=spent.cap, spend=spent.spend, action=action,
+                      cap=spent.cap, spend=spent.spend, action="exhausted",
                       refusedHat=state.spend_hat(phase),
                       source=spent.source,
                       **spend_caps_mod.event_kind(spent.hat))
@@ -7938,22 +7891,17 @@ class LoopSupervisor:
         self._notify_spend(
             f"spend cap spent: {self._spend_cap_label(spent.hat)} has spent "
             f"${spent.spend:.2f} of its ${spent.cap:.2f} {scope} cap "
-            f"({action})")
-        log.info("spend cap spent: %s %s $%.2f of $%.2f -> %s",
-                 spent.level, spent.hat, spent.spend, spent.cap, action)
+            "(exhausted)")
+        log.info("spend cap spent: %s %s $%.2f of $%.2f -> exhausted",
+                 spent.level, spent.hat, spent.spend, spent.cap)
 
     def _on_spend_cap_spent(self, spent: _SpendCapSpent) -> tuple:
         """The step outcome after `run_iteration` refused a dispatch: the
-        `("tail",)` exit (the run holds `exhausted`, read back by
-        `_finish_tail_unverified`) or -- the approach archived -- the
-        `stagnation_exhausted` edge into `replan`, the path a stalled
-        approach takes."""
-        if spent.action == "exhausted":
-            self._spend_exhausted = spent.cap
-            self._spend_exhausted_tail = True
-            return ("tail",)
-        self._archive_approach(self._spend_approach())
-        return ("advance", "replan", "stagnation_exhausted")
+        `("tail",)` exit, and the run holds `exhausted`, read back by
+        `_finish_tail_unverified`."""
+        self._spend_exhausted = spent.cap
+        self._spend_exhausted_tail = True
+        return ("tail",)
 
     async def _run_step(self, step: str, skip_planning: bool) -> tuple:
         """One step of `_run_job_core`'s dispatch loop: the handler the FSM
@@ -8038,7 +7986,8 @@ class LoopSupervisor:
         us there so `_step_replan` (called next) can tell a zero-
         deliverable planning death (`empty_plan`) from a real, charged
         rejection (`rejected_approach_left`, `verdict_gate_rejected_
-        approach_left`, `stagnation_exhausted`) without re-deriving it.
+        approach_left`, `paused_answered_next_approach`) without re-deriving
+        it.
         """
         result = self._executor.advance(state, target, guard)
         if target == "replan":
@@ -23021,7 +22970,7 @@ class LoopSupervisor:
         "validation-failed")`, nothing more) -- so a doomed task still reads
         as actionable to `_unresolved_failures()` (guard 9) below, and the
         run starves through three no-progress iterations into
-        `stagnation_exhausted` (guard 10) with the cause misattributed as a
+        the `stagnation` park (guard 10) with the cause misattributed as a
         stuck approach rather than an unreachable plan. `None` whenever at
         least one actionable task is NOT doomed -- a doomed SUBSET with real
         work left is unaffected by this method: the existing per-task

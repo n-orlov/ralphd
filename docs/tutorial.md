@@ -136,7 +136,7 @@ result (run ID, container ID, API URL, token presence).
 Other useful flags at start time: `--vigilant` (verify each task
 individually before it's considered done), `--reflect` (run one extra
 self-reflection pass after the job finishes), `--iterations <n>` (budget,
-default 25), `--max-approaches <n>` (review-loop retry budget, default 3).
+default 25), `--max-approaches <n>` (approach limit, default 1).
 See [cli.md](cli.md#ralphctl-start) for the full list.
 
 ## 6. Watch it work

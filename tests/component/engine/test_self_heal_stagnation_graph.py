@@ -160,8 +160,7 @@ def test_the_stagnation_pause_edges_are_gone_from_the_transition_table():
     for vigilant in (True, False):
         by_guard = {e.guard: e.target for e in
                     transitions.successors("worker", vigilant)}
-        assert by_guard["stagnation_exhausted"] == "replan"
-        for retired in ("stagnation_last_approach",
+        for retired in ("stagnation_exhausted", "stagnation_last_approach",
                         "unschedulable_dependency_cycle",
                         "unresolvable_dependency_edge"):
             assert retired not in by_guard

@@ -596,26 +596,23 @@ def test_task_status_renders_track_the_declaration_not_a_constant():
     assert mutated_diagram != baseline_diagram
 
 
-def test_the_stagnation_and_graph_fault_guard_conditions_are_declared_and_rendered():
-    """A spent per-approach spend cap replans (`stagnation_exhausted`, the
-    edge a stalled approach took before v0.46) and a graph fault replans the
-    same approach (`unschedulable_task_graph`). Both guard names under-state
-    their condition, so it is declared as data (`GUARD_CONDITION_NOTES`) and
-    rendered into the generated block; the retired `worker -> paused`
-    stagnation/graph edges are gone from the table."""
-    stag = transitions.guard_condition_note("stagnation_exhausted")
-    assert stag and "a per-approach spend cap spent" in stag
-    assert "the run parks" in stag
+def test_the_graph_fault_guard_condition_is_declared_and_rendered():
+    """A graph fault replans the same approach (`unschedulable_task_graph`).
+    The guard's name under-states its condition, so it is declared as data
+    (`GUARD_CONDITION_NOTES`) and rendered into the generated block; the
+    retired stagnation and graph edges are gone from the table (a stalled
+    approach and a spent per-approach cap take no edge to `replan`)."""
     graph = transitions.guard_condition_note("unschedulable_task_graph")
     assert graph and "a second one parks the run" in graph
     block = _embedded_block_table_docs()
-    assert "| `worker` | worker | both | `replan` | `stagnation_exhausted` |" in block
+    assert "stagnation_exhausted" not in block
     assert "| `worker` | worker | both | `replan` | `unschedulable_task_graph` |" in block
     assert "| `worker` | worker | both | `finishing` | `unschedulable_task_graph` |" not in block
     assert "| `replan` | — | both | `planning` | `graph_fault_excluded_from_charge` |" in block
     assert "Guards whose declared condition is wider than their name" in block
-    assert stag in block and graph in block
-    for retired in ("stagnation_last_approach", "unschedulable_dependency_cycle",
+    assert graph in block
+    for retired in ("stagnation_exhausted", "stagnation_last_approach",
+                    "unschedulable_dependency_cycle",
                     "unresolvable_dependency_edge"):
         assert ("worker", retired) not in [
             (src, t.guard) for src, ts in transitions.TABLE.items()

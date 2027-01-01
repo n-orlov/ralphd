@@ -95,7 +95,6 @@ def test_a_paid_infra_failure_that_spends_the_cap_is_not_retried(tmp_path):
 
     assert sup.runner.calls["worker"] == 1, "the retry was dispatched past the cap"
     assert waits == [], "no backoff is sat out for a retry the cap refuses"
-    assert raised.value.action == "exhausted"
     (event,) = _events(sup, "spend.exhausted")
     assert (event["hat"], event["level"], event["cap"], event["action"]) == (
         "worker", "overall", 1.0, "exhausted")
@@ -144,8 +143,8 @@ def test_a_run_without_caps_retries_exactly_as_before(tmp_path):
 
 
 # -- a paid failure that spends a cap AND reaches an infra terminal exit ----------
-# The cap decides the outcome (B.2: `exhausted` with its spend reason, or the
-# approach archived and replanned), never an infra abort, and nothing is
+# The cap decides the outcome (B.2: `exhausted` with its spend reason), never
+# an infra abort, and nothing is
 # dispatched after it -- whichever infra stop (the retry limit, the outage
 # budget) the same attempt also reached.
 
@@ -179,24 +178,20 @@ def test_a_paid_failure_on_the_infra_retry_limit_and_an_overall_cap_ends_exhaust
                                           "total": pytest.approx(0.75)}
 
 
-def test_a_paid_failure_on_the_infra_retry_limit_and_a_per_approach_cap_replans(
+def test_a_paid_failure_on_the_infra_retry_limit_and_a_per_approach_cap_ends_exhausted(
         tmp_path):
-    seen: dict = {}
-
-    def second_plan(sup, prompt=""):
-        seen["approach"] = sup.run.read_status()["approach"]
-        return _plan(0.0)(sup, prompt)
-
     sup, final, status = _run_job(
-        tmp_path, {"planning": [_paid_planning_failure(0.75), second_plan],
+        tmp_path, {"planning": [_paid_planning_failure(0.75), _plan(0.0)],
                    "worker": [_work_forever(0.0)]},
         spend_caps=_caps(per_approach={"planning": 0.5}), infra_retry_max=1,
         max_approaches=2)
-    assert seen.get("approach") == 2, status
-    assert (Path(sup.run.root) / "approaches" / "01").is_dir()
-    first = _events(sup, "spend.exhausted")[0]
+    assert final == "exhausted", status
+    assert status["exhaustedBudget"] == "spend:planning:approach"
+    assert sup.runner.calls == {"planning": 1}
+    assert not any((Path(sup.run.root) / "approaches").glob("*"))
+    (first,) = _events(sup, "spend.exhausted")
     assert (first["hat"], first["level"], first["action"]) == (
-        "planning", "per_approach", "replan")
+        "planning", "per_approach", "exhausted")
     assert first["spend"] == pytest.approx(0.75)
     assert status["spend"]["byApproach"]["1"]["planning"] == pytest.approx(0.75)
     assert not any("infra fault" in (e.get("message") or "")
@@ -229,7 +224,6 @@ def test_a_paid_instant_failure_handed_to_the_phase_retry_spends_no_further_disp
     sup, waits = _harness(tmp_path, steps, spend_caps=_caps(overall={"worker": 0.5}))
     with pytest.raises(_SpendCapSpent) as raised:
         _run(sup, sup.run_iteration("worker"))
-    assert raised.value.action == "exhausted"
     assert sup.runner.calls["worker"] == 1 and waits == []
     assert _spend(sup)["overall"]["worker"] == pytest.approx(0.8)
 
@@ -277,7 +271,6 @@ def test_the_third_message_of_a_router_call_crossing_the_total_cap_interrupts_it
     used = sup.iterations_used
     with pytest.raises(_SpendCapSpent) as raised:
         _run(sup, sup._ask_router("pick an edge"))
-    assert raised.value.action == "exhausted"
     (interrupted,) = _events(sup, "spend.interrupted")
     assert (interrupted["hat"], interrupted["level"], interrupted["iterationHat"]) == (
         "total", "overall", "router")
@@ -321,4 +314,3 @@ def test_router_spend_is_counted_even_with_no_cap_on_it_and_a_call_under_caps_an
     assert text.endswith(COMPLETE) and usage
     assert _spend(sup)["overall"]["router"] == pytest.approx(0.8)
     assert _events(sup, "spend.interrupted") == []
-

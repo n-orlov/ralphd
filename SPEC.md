@@ -1894,7 +1894,7 @@ attempt's `prompt.md`, transcript and partial `meta.json` into
 the record of the iteration that died — the one an operator most wants to read.
 
 An *approach* is one full attempt at the PRD: plan, work, review. Approaches
-run sequentially from 1 to `max_approaches` (`--max-approaches`, default `3`)
+run sequentially from 1 to `max_approaches` (`--max-approaches`, default `1`)
 and **share one iteration budget** — approaches bound how many times the job
 may start over, not how much work it may do.
 
@@ -2503,7 +2503,7 @@ the run goes on by itself, or ends with a named cause, as the rows below say.
 |---|---|---|
 | **No progress**: three consecutive worker iterations make no progress, on any approach, whether or not the approach gained commits (`approachProgressed` on the `log` event records it) | The run parks: the no-progress dead end (§4.6), whose question names the open tasks. A bare `ralphctl answer` goes on in the same approach with a fresh count; `--replan` archives it and plans the next one | `awaiting_input`; nothing is archived |
 | **No progress on a plan finished but for unsettled petitions** (v0.42 B.1): nothing is outstanding except `petitioned` tasks review has not ruled on (`_leftover_petitions`) | No park, no archive and no replan: the first no-progress pass routes to final review for a ruling (the `log` warning says "routing to review for a ruling rather than stagnating"), on the same approach; review cannot say VERIFIED without a disposition of every outstanding petition | `review` on the same approach |
-| **A spend cap is spent** (§4.5): a hat is about to be dispatched whose own cap, its model's provider's cap or `total`'s has been reached | The hat is not dispatched. An overall cap, or a per-approach cap on the last approach, holds the run; a per-approach cap on any other approach archives it and replans on approach + 1 | `exhausted` with `exhaustedBudget: spend:<hat>`, `spend:<provider>`, `spend:total`, `spend:<hat>:approach` or `spend:<provider>:approach`, `verdict: null`; or the next approach's `planning` |
+| **A spend cap is spent** (§4.5): a hat is about to be dispatched whose own cap, its model's provider's cap or `total`'s has been reached | The hat is not dispatched and the run holds, for an overall cap and a per-approach one alike, with approaches left or not. Nothing is archived; `budget` then `resume` goes on in the same approach | `exhausted` with `exhaustedBudget: spend:<hat>`, `spend:<provider>`, `spend:total`, `spend:<hat>:approach` or `spend:<provider>:approach`, `verdict: null` |
 | **Exhausted forced split child**: a `superseded` parent's own split child spends its `progressBudget` | The doomed second split is not dispatched; the same park, whose question names the child. A bare `ralphctl answer` gives it one more budget of the same size | `awaiting_input`; nothing is archived |
 | **Dependency cycle** among actionable tasks, or an actionable task's `dependsOn` naming an id that is not in the plan (first graph fault on this approach) | An uncharged replan of the SAME approach, the way `empty_plan` is: `worker -> replan` on `unschedulable_task_graph`, `replan -> planning` on `graph_fault_excluded_from_charge`; the planning prompt names the offending edges and the tasks blocked behind them. `graphFaultApproaches` on status.json records the approach and a `graph_fault` event is emitted | `planning` on the same approach number, `health: degraded` |
 | **Second graph fault on the same approach** | The run parks: the `no_selectable` dead end (§4.6), whose question names the faulty edges. A bare `ralphctl answer` replans the same approach once more, without bumping its number | `awaiting_input`, `deadEndKind: no_selectable`, `health: degraded` |
@@ -3076,7 +3076,7 @@ could dodge every automated check by moving the bar after failing it.
 | limit | field / constant | default | meaning |
 |---|---|---|---|
 | iteration budget | `iterations` | `25` | charged iterations the job may spend, across all approaches |
-| approaches | `max_approaches` | `3` | how many times the job may start over |
+| approaches | `max_approaches` | `1` | how many approaches the job has before an answer must grant one; none is archived unasked |
 | wall-clock deadline | `job_timeout_s` | `8h` | total run time available to the agent |
 | per-iteration timeout | `iteration_timeout_s` | `45m` | one agent subprocess's ceiling |
 | startup (no-traffic) window | `infra_startup_timeout_s` | `150s` | how long an iteration may run with zero observed LLM traffic |
@@ -3249,8 +3249,7 @@ neither backed off for nor dispatched; that check comes ahead of every infra
 stop the same attempt may also reach -- the explicit retry limit, the outage
 budget, the broken-environment carve-out -- and ahead of handing a paid
 instant failure back to the phase's own retry, so a cap that attempt spent
-ends the run `exhausted` with its spend reason, or archives the approach and
-replans, never as an infra abort), and the uncounted side channels, the
+ends the run `exhausted` with its spend reason, never as an infra abort), and the uncounted side channels, the
 router's call and the contract re-ask (`_run_side_call`). A side call is held
 to the cap of the hat it belongs to (`router`, or the hat whose payload is
 being repaired) and of `total`, runs under the same live cap watch, and its
@@ -3265,8 +3264,7 @@ outcome below. What follows depends on the cap:
 | **overall**, on a hat | the run holds `exhausted` exactly as the iteration budget holds it (`_finish_exhausted`) | `spend:<hat>` |
 | **overall**, on a provider (v0.40, #325) | the same | `spend:<provider>` (`spend:aigw-openai`) |
 | **overall**, on `total` | the same | `spend:total` |
-| **per approach**, not the last approach | the approach is archived (`approaches/NN/`) and the run replans as approach + 1 through the `stagnation_exhausted` edge into `replan` (`replan -> planning` follows), from whichever step was about to dispatch: `planning`, `worker`, `review` and the peer verdict gate declare that edge themselves, and `steer`, the peer plan review and `verify` carry it as an engine-only edge (`transitions.ENGINE_EDGES`, never offered to a hat or the router). The next approach's per-approach counters start at zero while the overall counters carry on | none, the run goes on |
-| **per approach**, last approach (`approach == max_approaches`) | the run holds `exhausted` | `spend:<hat>:approach` (`spend:total:approach` for `total`, and `spend:<provider>:approach` for a provider) |
+| **per approach**, on any approach, the last one or not | the run holds `exhausted`; nothing is archived, and once a top-up lifts the cap a `resume` goes on in the same approach | `spend:<hat>:approach` (`spend:total:approach` for `total`, and `spend:<provider>:approach` for a provider) |
 
 **The provider check (v0.40, #325).** A provider cap (`spend_caps` key a provider
 name, §6.2) is checked at the same boundary as the hat caps, against the provider
@@ -3284,10 +3282,8 @@ a dispatch, the cap reported is chosen in a fixed order: overall before per-appr
 then, within a level, the hat's own cap, then the provider's, then `total`'s. A provider cap
 acts exactly as a hat cap does: an overall one holds the run `exhausted` with
 `spend:<provider>`, no hat on that provider is dispatched after it while a hat on
-another provider keeps running until then, and a per-approach one archives a non-last
-approach and replans (the next approach's provider counter starting at zero while the
-overall one carries on), or holds the run `exhausted` with `spend:<provider>:approach`
-on the last approach. The `spend.exhausted` event's `hat` field names the provider.
+another provider keeps running until then, and a per-approach one holds the run
+`exhausted` with `spend:<provider>:approach`. The `spend.exhausted` event's `hat` field names the provider.
 
 The hold's `reason` opens `exhausted: spend:<hat>` (`spend:<provider>` for a provider
 cap) and names the level, the hat or provider, the spend and the cap; `ralphctl status`
@@ -3301,8 +3297,8 @@ a top-up lifts every cap above its spend, a plain `resume` is accepted and the
 capped hat is dispatched again (§10.4). Every refused dispatch emits one `spend.exhausted` event (§5.4)
 carrying the capped `hat` (a hat name, a provider name or `total`; `kind: provider`
 for a provider cap), the `level` (`overall` or
-`per_approach`), the `cap`, the `spend` and the `action`: `replan` for the
-per-approach case on a non-last approach, `exhausted` for the other three.
+`per_approach`), the `cap`, the `spend` and the `action`, which is `exhausted`
+(an event log of an engine before 0.46 also holds `replan`).
 Before a cap is spent it warns: the first time a cap's spend reaches 80 % of it
 (checked after every counted iteration, and on every folded message of a live
 iteration on a capped hat) the engine emits `spend.warning` (§5.4) with the
@@ -3330,12 +3326,10 @@ same way with `attempted: true` (the interrupted attempt is the engine's own
 kill, not a reflection failure, so no `FAILED.md` and no contract re-ask), and a
 reflection attempt that failed on its own before a spent cap refused its retry
 or re-ask keeps its ordinary failure record (`ok: false`, `FAILED.md`). In every
-case the cap's action then replaces the settled outcome -- the run
-holds `exhausted` with `spend:<hat>`, `spend:<provider>`, `spend:total`, `spend:<hat>:approach` or `spend:<provider>:approach` (an
-overall cap, or a per-approach cap on the last approach), or archives the
-approach and replans (a per-approach cap on any other approach, after which the
-job loop runs again and the new approach is reflected on within its own
-counters). A refused reflection is never read as a success that merely skipped
+case the cap's hold then replaces the settled outcome -- the run
+holds `exhausted` with `spend:<hat>`, `spend:<provider>`, `spend:total`,
+`spend:<hat>:approach` or `spend:<provider>:approach`, and nothing is archived.
+A refused reflection is never read as a success that merely skipped
 its post-mortem. An operator abort keeps its veto over a spent reflect cap.
 
 Spend against caps is shown on four surfaces, all shaped by one function
@@ -3417,11 +3411,10 @@ iteration streamed and keeps its workspace edits like any other, and rule B.2 fo
 that provider (`spend:<provider>`, `spend:<provider>:approach`) then applies at
 the next boundary. Rule B.2 applies unchanged at the next
 boundary: the iteration's cost is counted, the dispatch check finds the cap
-spent, and the run ends `exhausted` (an overall cap, or a per-approach cap on the
-last approach) or archives the approach and replans (a per-approach cap on any
-other approach). For the post-terminal `reflect` iteration the boundary is the
+spent, and the run holds `exhausted`, for an overall cap and a per-approach one
+alike. For the post-terminal `reflect` iteration the boundary is the
 one right after it (no dispatch follows): an interrupted reflection, or one that
-overshot a cap on `reflect` or `total`, applies those rules in place of the
+overshot a cap on `reflect` or `total`, applies that rule in place of the
 outcome the job had settled, never promoting that outcome (`succeeded`,
 `failed`) as if nothing had happened; the same holds when a spent cap refuses
 one of the reflection's own internal retries or contract re-asks. An interrupted
@@ -5655,11 +5648,9 @@ workspace commit, or a `superseded` task left behind -- the stagnation `log` eve
 records which as `approachProgressed`). So does a SECOND budget exhaustion: a
 `superseded` parent's own split child that spends its own `progressBudget` too is
 neither dispatched nor split further. The worker step waits the park out itself, so
-`docs/architecture.md`'s generated transition table has no edge for it;
-`stagnation_exhausted` names only the replan after a spent per-approach spend cap
-(§4.5), which its declared condition says (`transitions.GUARD_CONDITION_NOTES`,
-rendered into the generated step-state table block under "Guards whose
-declared condition is wider than their name"). The graph-fault edges
+`docs/architecture.md`'s generated transition table has no edge for it, and a
+spent per-approach spend cap takes none either (§4.5: the run holds). The
+graph-fault edges
 (`unschedulable_task_graph`, `graph_fault_excluded_from_charge`) are declared
 and rendered the same way.
 
@@ -5830,7 +5821,7 @@ The three `phase_gate.*` events (PRD v0.37 requirement F.1, #313) each carry `pl
 | `spend.warning` | `hat`, `level`, `approach`, `cap`, `spend`, `threshold`, `source`, `kind` (provider caps only: `provider`) | v0.39 (#321): a cap's spend first reached 80 % of it (`threshold` is `0.8`), once per overall cap and once per approach for a per-approach cap (§4.5). `hat` is the capped key (a hat, a provider or `total`), `level` is `overall` or `per_approach`, `approach` the approach it was reached in. The engine POSTs the same fact to the configured notifier (a `notification.sent`/`notification.failed` event follows). Emitted only on a run with `spend_caps` |
 | `budget.warning` | `budget`, and `used`, `limit` (`iterations`) or `deadlineAt`, `remainingS` (`deadline`) | written at an iteration boundary, before the next iteration is counted and before its `iteration.start`. `iterations`: `used`, the iterations counted against the budget (every refund subtracted), is at least 80 % of `limit`. `deadline`: the seconds left to the current deadline (`deadlineAt`, extensions included; `remainingS`, never below 0) are at most 20 % of the time from this launch's start to that deadline. Once per crossing: status.json `budgetWarned` names the budgets warned about, a budget that is no longer near at a later boundary leaves it and can warn again. Needs no notifier and changes no decision |
 | `plan_review.rejected` | `approach`, `revisionsUsed`, `settled` | the peer plan reviewer objected, or named no usable verdict, and the engine acted on it. `settled: false`: the planner gets another revision, and `revisionsUsed` counts that one. `settled: true`: the plan goes ahead regardless (the revision bound is reached, or the revision is refused over recorded work), and `revisionsUsed` is the number already used. An approval, and the re-ask of an interrupted reviewer, write none |
-| `spend.exhausted` | `hat`, `level`, `cap`, `spend`, `action`, `refusedHat`, `source`, `kind` (provider caps only: `provider`) | v0.39 (#321): a hat was about to be dispatched past a spent spend cap and was not. `hat` is the capped key (a hat, a provider or `total`), `level` is `overall` or `per_approach`, `action` is `replan` (a per-approach cap on a non-last approach, from any step), or `exhausted`, whichever hat was refused, the post-terminal `reflect` included (§4.5). Emitted only on a run with `spend_caps`; the engine also POSTs it to the configured notifier |
+| `spend.exhausted` | `hat`, `level`, `cap`, `spend`, `action`, `refusedHat`, `source`, `kind` (provider caps only: `provider`) | v0.39 (#321): a hat was about to be dispatched past a spent spend cap and was not. `hat` is the capped key (a hat, a provider or `total`), `level` is `overall` or `per_approach`, `action` is `exhausted` (a log of an engine before 0.46 also says `replan`), whichever hat was refused, the post-terminal `reflect` included (§4.5). Emitted only on a run with `spend_caps`; the engine also POSTs it to the configured notifier |
 | `spend.unpriced` | `hat`, `model`, `rate`, `counted`, `number`, `kind`, `provider` (the last two when the model's provider carries a cap: `kind: provider`) | v0.39 (#321): an iteration on a capped hat (v0.40: or on a capped provider, whose overall and per-approach counters take `counted`) came back unpriced and was counted at the highest rate the pricing chain knows for the model's family (`rate`, USD per million tokens per counter), `counted` dollars (§4.5) |
 | `spend.interrupted` | `hat`, `level`, `cap`, `spend`, `overshoot`, `source`, `iterationHat`, `kind` (provider caps only: `provider`) | v0.39 (#321): a live iteration's running cost plus the capped key's own prior spend (the hat's counter for a hat cap, the provider's counter for a provider cap, the run total for `total`) reached a spend cap and the runner ended the iteration through the `iteration_timeout_s` kill path (§4.5). `hat` is the capped key (a hat, a provider or `total`), `level` is `overall` or `per_approach`, `spend` is the figure at the crossing, `overshoot` is `spend - cap`, `iterationHat` the hat that was running. Emitted only on a run with `spend_caps`; the next dispatch check then applies B.2 |
 | `budget_changed` | `field`, `previous`, `iterations`\|`maxApproaches`\|`iterationTimeoutS`\|`jobDeadlineEpochS`\|`curePassCeiling`\|`rateLimitMaxWaitS`\|`spendCaps`, `delta`, `iterationsUsed` (`iterations` field only), `source`, `principal`? (§9.1) | a live-engine budget knob was changed in flight via `PATCH /config/budget` -- task 003/#94 (a) widens `field` past `iterations` alone, task 010 (v0.27 requirement C.3) adds `curePassCeiling`, `rateLimitMaxWaitS` is the rate-limit wait ceiling (§8.4), and `spendCaps` (v0.39, #321; carries `previous` and `spendCaps`, the caps before and after, and no `delta`) is a `budget --spend`/`--spend-approach` change |
@@ -6215,7 +6206,7 @@ Every field:
 |---|---|---|---|
 | `run_id` | string | `unnamed-run` | run identity; echoed in status, events and the `on_complete_cmd` env |
 | `iterations` | int | `25` | total iteration budget shared by all phases; infra-fault retries are refunded and cost none of it |
-| `max_approaches` | int | `3` | how many times review may reject an approach and have the loop start a new one |
+| `max_approaches` | int | `1` | how many approaches the job has; a new one starts only by `answer --replan` or a replan it records, which grants one when none is left |
 | `vigilant` | bool | `false` | verify each `completed` task against its `successCriteria` before the job may reach a verdict |
 | `on_complete` | `exit` \| `idle` | `exit` | what the engine does at a terminal state; `idle` keeps the API up for debugging and is an explicit opt-in |
 | `on_complete_cmd` | string \| null | `null` | shell hook run once, in-container, after the terminal state, with `RALPHD_RUN_ID`/`RALPHD_STATE`/`RALPHD_VERDICT` set; a nonzero exit is logged as an `error` event and changes neither the verdict nor the engine's exit code |
@@ -8619,7 +8610,7 @@ returns immediately.
 | `--workspace DIR[:NAME]` | none (internal workspace) | host dir mounted at `/workspace`; repeatable, and every one needs `:NAME` once there is more than one |
 | `--run-id ID` | derived | explicit run id; refuses an id that already exists |
 | `--iterations N` | `25` | iteration budget |
-| `--max-approaches N` | `3` | distinct approaches before the job gives up |
+| `--max-approaches N` | `1` | distinct approaches before `answer --replan` has to grant one |
 | `--vigilant` | off | stricter review posture |
 | `--peer-plan-review` | off | opt-in peer plan-review gate (PRD requirement K, #101): a peer model approves or objects to the plan before work starts; `JobConfig.peer_plan_review`, unset stays out of `job.yaml` entirely so the engine's own default applies |
 | `--peer-verdict-gate` | off | opt-in, genuinely blind peer verdict gate (PRD requirement L, #101): a second peer model re-verifies completed work before terminal success; `JobConfig.peer_verdict_gate`, same unset-stays-out-of-`job.yaml` shape as `--peer-plan-review` above |
@@ -10801,7 +10792,7 @@ reflect iteration wrote no artifacts/reflection/report.md`. The missing promise
 line is the one thing that is *not* a failure: the report on disk is the
 deliverable, not the sentinel.
 
-A failed reflection never changes `state`, `verdict` or `reason`; the job is over. The one thing that does is a spent spend cap (§4.5): reflection is a capped hat like the others, so a refused or interrupted reflection under `spend_caps` holds the run `exhausted` or replans it, instead of promoting the settled outcome. A refused or interrupted reflection is recorded `ok: null` with no `FAILED.md` (§8.4); only an attempt that failed on its own is `ok: false`.
+A failed reflection never changes `state`, `verdict` or `reason`; the job is over. The one thing that does is a spent spend cap (§4.5): reflection is a capped hat like the others, so a refused or interrupted reflection under `spend_caps` holds the run `exhausted`, instead of promoting the settled outcome. A refused or interrupted reflection is recorded `ok: null` with no `FAILED.md` (§8.4); only an attempt that failed on its own is `ok: false`.
 That is exactly why it needs its own surface, and it has one: `ralphctl status`
 prints a wrapped `reflection: failed (<error>)` line — and nothing at all for a
 successful or absent reflection — and the hub's run-detail card renders the same

@@ -243,18 +243,19 @@ def test_after_a_provider_interrupt_the_claim_is_discarded_the_edit_survives_and
     assert status["spend"]["providers"]["overall"][_AIGW] == pytest.approx(1.2)
 
 
-def test_after_a_provider_interrupt_a_per_approach_cap_replans_and_keeps_the_edit(
+def test_after_a_provider_interrupt_a_per_approach_cap_holds_and_keeps_the_edit(
         tmp_path):
     sup, final, status, rows = _drive(
         tmp_path, spend_caps=_caps(per_approach={_AIGW: 1.0}), max_approaches=2)
     interrupted = [e for e in rows if e["type"] == "spend.interrupted"]
     assert interrupted and interrupted[0]["hat"] == _AIGW
     assert interrupted[0]["level"] == "per_approach"
-    first = next(e for e in rows if e["type"] == "spend.exhausted")
-    assert (first["hat"], first["level"], first["action"]) == (
-        _AIGW, "per_approach", "replan")
+    (refused,) = [e for e in rows if e["type"] == "spend.exhausted"]
+    assert (refused["hat"], refused["level"], refused["action"]) == (
+        _AIGW, "per_approach", "exhausted")
     assert final == "exhausted", status
     assert status["exhaustedBudget"] == f"spend:{_AIGW}:approach"
+    assert not any((sup.run.root / "approaches").glob("*"))
     assert (Path(sup.workspace) / "worker-file.txt").exists()
 
 

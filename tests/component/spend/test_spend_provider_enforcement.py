@@ -54,7 +54,7 @@ def _caps(**levels) -> dict:
 
 _supervisor = scripted_supervisor(
     run_id="spend-prov-enforce", iterations=60, vigilant=False,
-    on_complete="exit", infra_outage_budget_s=1000.0,
+    on_complete="exit", infra_outage_budget_s=1000.0, max_approaches=3,
     # v0.41 C: `pause` keeps the 0.40 stagnation handling these pins describe,
     # with no resolver step to script (covering node for `resolve`:
     # tests/component/engine/test_dead_end_triggers.py)
@@ -155,32 +155,19 @@ def test_a_hat_on_another_provider_keeps_running_until_the_overall_provider_cap_
 
 # -- (2) a per-approach provider cap replans, or ends the run on the last ------
 
-def test_a_spent_per_approach_provider_cap_archives_the_approach_and_replans_with_a_fresh_provider_counter(
+def test_a_spent_per_approach_provider_cap_with_approaches_left_holds_the_run(
         tmp_path):
-    seen: dict = {}
-
-    def second_plan(sup, prompt=""):
-        seen["spend"] = json.loads(json.dumps(sup.run.read_spend()))
-        seen["approach"] = sup.run.read_status()["approach"]
-        return _plan(0.0)(sup, prompt)
-
     sup, final, status = _run(
-        tmp_path, {"planning": [_plan(0.0), second_plan],
-                   "worker": [_work(0.6)]},
+        tmp_path, {"planning": [_plan(0.0)], "worker": [_work(0.6)]},
         spend_caps=_caps(per_approach={_AIGW: 1.0}), max_approaches=2)
-    assert seen["approach"] == 2
-    assert seen["spend"]["providers"]["overall"][_AIGW] == 1.2
-    assert seen["spend"]["providers"]["byApproach"].get("2", {}) == {}
-    assert (Path(sup.run.root) / "approaches" / "01").is_dir()
+    assert final == "exhausted", status
+    assert status["exhaustedBudget"] == f"spend:{_AIGW}:approach"
+    assert not any((Path(sup.run.root) / "approaches").glob("*"))
     assert [(e["hat"], e["level"], e["action"])
             for e in _events(sup, "spend.exhausted")] == [
-        (_AIGW, "per_approach", "replan"), (_AIGW, "per_approach", "exhausted")]
-    assert final == "exhausted"
-    assert status["exhaustedBudget"] == f"spend:{_AIGW}:approach"
-    # approach 2 ran two worker iterations of its own before it was refused
-    assert sup.runner.calls == {"planning": 2, "worker": 4}
-    assert status["spend"]["providers"]["overall"][_AIGW] == 2.4
-    assert status["spend"]["providers"]["byApproach"]["2"][_AIGW] == 1.2
+        (_AIGW, "per_approach", "exhausted")]
+    assert sup.runner.calls == {"planning": 1, "worker": 2}
+    assert status["spend"]["providers"]["byApproach"]["1"][_AIGW] == 1.2
 
 
 def test_a_spent_per_approach_provider_cap_on_the_last_approach_ends_the_run_exhausted(

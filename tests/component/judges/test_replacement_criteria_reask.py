@@ -904,7 +904,7 @@ NOT_AN_ANSWER = {
     "failed-call": _failed_call(),
     "raised": RuntimeError("the runner broke"),
     "cap-refused": _SpendCapSpent(
-        type("Cap", (), {"reason": "spend:review"})(), "exhausted", "review"),
+        type("Cap", (), {"reason": "spend:review"})(), "review"),
     "prose": "I would rather keep it.",
     "not-an-object": "[1, 2]",
     "another-task": _answer(

@@ -50,7 +50,7 @@ def _caps(**levels) -> dict:
 
 _supervisor = scripted_supervisor(
     run_id="spend-enforce", iterations=60, vigilant=False, on_complete="exit",
-    infra_outage_budget_s=1000.0,
+    infra_outage_budget_s=1000.0, max_approaches=3,
     # v0.41 C: `pause` keeps the 0.40 stagnation handling these pins describe,
     # with no resolver step to script (covering node for `resolve`:
     # tests/component/engine/test_dead_end_triggers.py)
@@ -123,36 +123,22 @@ def test_an_overall_cap_is_not_a_per_approach_replan_even_on_a_non_last_approach
     assert not (Path(sup.run.root) / "approaches" / "01").exists()
 
 
-# -- per-approach caps replan, or end the run on the last approach -------------
+# -- per-approach caps hold the run too, with approaches left or not ------------
 
-def test_a_spent_per_approach_cap_archives_the_approach_and_replans_with_fresh_counters(
+def test_a_spent_per_approach_cap_with_approaches_left_holds_the_run_and_archives_nothing(
         tmp_path):
-    seen: dict = {}
-
-    def second_plan(sup, prompt=""):
-        # the planning dispatch of approach 2: its counters start at zero
-        # while the overall ones carry on
-        seen["spend"] = json.loads(json.dumps(sup.run.read_spend()))
-        seen["approach"] = sup.run.read_status()["approach"]
-        return _plan(0.0)(sup, prompt)
-
     sup, final, status = _run(
-        tmp_path, {"planning": [_plan(0.0), second_plan],
-                   "worker": [_work(0.6)]},
+        tmp_path, {"planning": [_plan(0.0)], "worker": [_work(0.6)]},
         spend_caps=_caps(per_approach={"worker": 1.0}), max_approaches=2)
 
-    assert seen["approach"] == 2
-    assert seen["spend"]["overall"]["worker"] == 1.2
-    assert seen["spend"]["byApproach"].get("2", {}) == {}
-    assert (Path(sup.run.root) / "approaches" / "01").is_dir()
-    events = _events(sup, "spend.exhausted")
+    assert final == "exhausted", status
+    assert status["exhaustedBudget"] == "spend:worker:approach"
+    assert status["approach"] == 1
+    assert not any((Path(sup.run.root) / "approaches").glob("*"))
     assert [(e["hat"], e["level"], e["cap"], e["spend"], e["action"])
-            for e in events] == [("worker", "per_approach", 1.0, 1.2, "replan"),
-                                 ("worker", "per_approach", 1.0, 1.2, "exhausted")]
-    # approach 2 ran two worker iterations of its own, then it was the last
-    assert sup.runner.calls == {"planning": 2, "worker": 4}
-    assert status["spend"]["overall"]["worker"] == 2.4
-    assert status["spend"]["byApproach"]["2"]["worker"] == 1.2
+            for e in _events(sup, "spend.exhausted")] == [
+        ("worker", "per_approach", 1.0, 1.2, "exhausted")]
+    assert sup.runner.calls == {"planning": 1, "worker": 2}
 
 
 def test_a_spent_per_approach_cap_on_the_last_approach_ends_the_run_exhausted(
@@ -249,55 +235,7 @@ def test_a_run_with_no_caps_writes_no_spend_events(tmp_path):
         assert _events(sup, kind) == []
 
 
-def test_a_per_approach_cap_on_a_non_last_approach_replans_from_every_hat_bearing_step(
-        tmp_path):
-    """B.2: "per-approach cap spent, not the last approach: the approach is
-    archived and the run replans" -- from whichever step was about to
-    dispatch. No step exempts a hat: every hat-bearing step state, in every
-    variant it exists in, has a legal edge into `replan` (its own, or the
-    engine-only one), and the refusal names `replan` whatever the step."""
-    import pytest
-
-    from ralphd.engine import transitions
-    from ralphd.engine.loop import _SpendCapSpent
-
-    variants = [{"vigilant": v, "peer_plan_review": p, "peer_verdict_gate": g}
-                for v in (False, True) for p in (False, True)
-                for g in (False, True)]
-    for state in transitions.STEP_STATES:
-        if transitions.STATE_HAT.get(state) in (None, "reflect"):
-            continue
-        reachable = [v for v in variants
-                     if transitions.successors(state, **v)]
-        assert reachable, state
-        for v in reachable:
-            assert transitions.is_legal(state, "replan", **v), (state, v)
-            assert transitions.TransitionExecutor(**v).advance(
-                state, "replan", "stagnation_exhausted") == "replan"
-    # the engine-only edge is never offered to a hat or the router
-    assert [e.target for e in transitions.successors("steer", False)] == ["worker"]
-
-    sup = _supervisor(tmp_path / "run", {},
-                      spend_caps=_caps(per_approach={"plan_review": 1.0}),
-                      max_approaches=3)
-    sup.run.update_status(approach=1)
-    sup.run.record_spend(1, "plan_review", {"costUSD": 1.5})
-    with pytest.raises(_SpendCapSpent) as raised:
-        sup._enforce_spend_caps("plan_review")
-    assert raised.value.action == "replan"
-    # reflect is a dispatch like any other (cure-01-03): its refusal names
-    # the same outcome rules, never a special "skipped" action. The end-to-end
-    # lifecycle is tests/test_spend_reflection.py.
-    sup.cfg.spend_caps = _caps(per_approach={"total": 1.0})
-    with pytest.raises(_SpendCapSpent) as raised:
-        sup._enforce_spend_caps("reflect")
-    assert raised.value.action == "replan"
-    assert [(e["action"], e["refusedHat"])
-            for e in _events(sup, "spend.exhausted")] == [
-        ("replan", "plan_review"), ("replan", "reflect")]
-
-
-# -- B.2 from the steps with no replan edge of their own (cure-01-01) ----------
+# -- B.2 from the side steps and contract re-asks (cure-01-01) -----------------
 
 def _malformed(cost: float):
     """A hat reply that is not its contract's JSON, at `cost`."""
@@ -313,36 +251,36 @@ def _plan_noting(seen: list, cost: float = 0.0, steer: str | None = None):
     return step
 
 
-def _assert_replanned_on_spend(sup, seen, status, *, hat, level, refused, spend):
-    assert list(dict.fromkeys(seen))[:2] == [1, 2], (seen, status)
-    assert (Path(sup.run.root) / "approaches" / "01").is_dir()
-    first = _events(sup, "spend.exhausted")[0]
+def _assert_held_on_spend(sup, seen, status, *, hat, refused, spend):
+    assert set(seen) == {1}, (seen, status)          # never planned again
+    assert status["state"] == "exhausted"
+    assert status["exhaustedBudget"] == f"spend:{hat}:approach"
+    assert not any((Path(sup.run.root) / "approaches").glob("*"))
+    [first] = _events(sup, "spend.exhausted")
     assert (first["hat"], first["level"], first["action"],
-            first["refusedHat"]) == (hat, level, "replan", refused)
+            first["refusedHat"]) == (hat, "per_approach", "exhausted", refused)
     assert abs(first["spend"] - spend) < 1e-9
     assert abs(status["spend"]["byApproach"]["1"][hat] - spend) < 1e-9
 
 
-def test_a_steer_re_ask_refused_by_its_per_approach_cap_replans_on_a_non_last_approach(
+def test_a_steer_re_ask_refused_by_its_per_approach_cap_holds_on_a_non_last_approach(
         tmp_path):
     """The finding's own probe: steering queued after planning, a malformed
     steer settlement costing $0.70 against a $0.50 per-approach steer cap,
-    two approaches. The contract re-ask is refused, approach 1 is archived
-    and the run replans -- never `exhausted` on approach 1."""
+    two approaches. The contract re-ask is refused and the run holds."""
     seen: list = []
     sup, final, status = _run(
         tmp_path, {"planning": [_plan_noting(seen, steer="reshape it")] * 3,
                    "steer": [_malformed(0.7)] * 3, "worker": [_work(0.0)]},
         spend_caps=_caps(per_approach={"steer": 0.5}), max_approaches=2)
-    _assert_replanned_on_spend(sup, seen, status, hat="steer",
-                               level="per_approach", refused="steer", spend=0.7)
-    assert status.get("exhaustedBudget") != "spend:steer:approach"
+    _assert_held_on_spend(sup, seen, status, hat="steer", refused="steer",
+                          spend=0.7)
     # the refused re-ask never reached a runner: one steer dispatch in all
     assert sup.runner.calls["steer"] == 1
     assert abs(status["spend"]["overall"]["steer"] - 0.7) < 1e-9
 
 
-def test_a_steer_first_dispatch_refused_by_a_spent_total_per_approach_cap_replans(
+def test_a_steer_first_dispatch_refused_by_a_spent_total_per_approach_cap_holds(
         tmp_path):
     """Not in the finding: the steer hat's FIRST dispatch is the refused one
     (a worker iteration that queued steering spent the per-approach `total`),
@@ -359,16 +297,15 @@ def test_a_steer_first_dispatch_refused_by_a_spent_total_per_approach_cap_replan
                    "worker": [worker_queues_steering] + [_work(0.0)] * 5,
                    "steer": [_malformed(0.0)] * 3},
         spend_caps=_caps(per_approach={"total": 1.0}), max_approaches=2)
-    _assert_replanned_on_spend(sup, seen, status, hat="total",
-                               level="per_approach", refused="steer", spend=1.2)
-    assert sup.runner.calls.get("steer", 0) <= 1   # never on approach 1
+    _assert_held_on_spend(sup, seen, status, hat="total", refused="steer",
+                          spend=1.2)
+    assert sup.runner.calls.get("steer", 0) == 0
 
 
-def test_a_peer_plan_review_refused_by_its_per_approach_cap_replans(tmp_path):
+def test_a_peer_plan_review_refused_by_its_per_approach_cap_holds(tmp_path):
     """Not in the finding: the peer plan review objects at $0.70 against its
     $0.50 per-approach cap; the revised plan's review is refused at the
-    `plan_review` step, approach 1 is archived and approach 2 plans afresh.
-    On approach 2 (the last) the same refusal ends the run exhausted."""
+    `plan_review` step and the run holds."""
     seen: list = []
     objects = lambda sup, prompt="": _usage_result(json.dumps(
         {"verdict": "objected", "reason": "task 001 is too vague"}), 0.7)
@@ -377,19 +314,15 @@ def test_a_peer_plan_review_refused_by_its_per_approach_cap_replans(tmp_path):
                    "plan_review": [objects] * 5, "worker": [_work(0.0)]},
         spend_caps=_caps(per_approach={"plan_review": 0.5}), max_approaches=2,
         peer_plan_review=True)
-    _assert_replanned_on_spend(sup, seen, status, hat="plan_review",
-                               level="per_approach", refused="plan_review",
-                               spend=0.7)
     assert final == "exhausted"
-    assert status["exhaustedBudget"] == "spend:plan_review:approach"
-    assert [e["action"] for e in _events(sup, "spend.exhausted")] == [
-        "replan", "exhausted"]
-    assert sup.runner.calls["plan_review"] == 2      # one per approach
+    _assert_held_on_spend(sup, seen, status, hat="plan_review",
+                          refused="plan_review", spend=0.7)
+    assert sup.runner.calls["plan_review"] == 1
 
 
-def test_a_vigilant_verify_re_ask_refused_by_its_per_approach_cap_replans(tmp_path):
+def test_a_vigilant_verify_re_ask_refused_by_its_per_approach_cap_holds(tmp_path):
     """Not in the finding: the vigilant verifier's malformed reply spends its
-    per-approach cap; the re-ask is refused and the approach replans."""
+    per-approach cap; the re-ask is refused and the run holds."""
     seen: list = []
     complete = lambda sup, prompt="": _usage_result(json.dumps(
         {"verdict": "complete", "task_id": "001"}), 0.0)
@@ -398,6 +331,5 @@ def test_a_vigilant_verify_re_ask_refused_by_its_per_approach_cap_replans(tmp_pa
                    "worker": [complete] * 4, "verify": [_malformed(0.7)] * 4},
         spend_caps=_caps(per_approach={"verify": 0.5}), max_approaches=2,
         vigilant=True)
-    _assert_replanned_on_spend(sup, seen, status, hat="verify",
-                               level="per_approach", refused="verify", spend=0.7)
-    assert status["exhaustedBudget"] == "spend:verify:approach"
+    _assert_held_on_spend(sup, seen, status, hat="verify", refused="verify",
+                          spend=0.7)

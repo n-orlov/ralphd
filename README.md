@@ -63,7 +63,7 @@ outputs. The CLI is documented to be driven by a human **or** by another AI agen
   as derived.
 - **Verified, not just "done".** The worker claiming `COMPLETE` only triggers an
   independent review pass; the job succeeds only when the reviewer emits `VERIFIED`.
-  Failed reviews start a new approach with the findings folded into a composite PRD.
+  A rejection gets cure tasks; a new approach starts only when you answer `--replan`.
 
 ## Quickstart
 
@@ -99,13 +99,14 @@ full walkthrough and [docs/cli.md](docs/cli.md) is the flag reference.
 ## Run lifecycle
 
 ```
-approach 1..max_approaches (shared iteration budget)
+approach 1..max_approaches (default 1; shared iteration budget)
   PLANNING  1 iteration   read the PRD, propose the plan (the engine writes tasks.json) + notes.md
   WORKER    n iterations  one task at a time (vigilant mode adds a verify pass per task)
   REVIEW    1 iteration   re-check every PRD requirement independently
      verified  -> job succeeds
-     rejected  -> findings fold into a composite PRD, next approach
-budget or approaches exhausted -> job fails (state preserved)
+     rejected  -> cure tasks, or a park for your answer
+                  (--replan: findings fold into a composite PRD, next approach)
+budget or a spend cap spent -> the run holds `exhausted` (state preserved)
 ```
 
 Run states are `starting`, `running`, `paused`, `awaiting_input`, `finishing` and
@@ -119,7 +120,7 @@ does not name it stays parked). Optional gates:
 `--peer-plan-review`, `--peer-verdict-gate`, `--mid-plan-review` (a phased plan has none: its phase
 reviews cover it), `--pre-review-gate CMD` (the project's own strict gate runs after a cure pass,
 before the confirmation review), `--confirm-last-cure-pass` (ask the operator before the last cure
-round), and `--reflect` for a post-mortem iteration. By default a rejection that would archive the approach parks the run
+round), and `--reflect` for a post-mortem iteration. A rejection that no cure round can clear parks the run
 in `awaiting_input` for an operator answer (`ralphctl answer`; a bare `unpause` is refused
 there, and a `ralphctl rule` is recorded for the judges but releases nothing). See
 [docs/architecture.md](docs/architecture.md) for the full state model.

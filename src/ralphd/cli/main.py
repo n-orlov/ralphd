@@ -2688,7 +2688,7 @@ def image_staleness(ref: str | None, *, source_hash: str | None,
 # options defaults to None/empty when omitted -- see the `start` subparser)
 # always win over the template.
 _TEMPLATE_SCALAR_FIELDS = {
-    "iterations": 25, "max_approaches": 3, "vigilant": False,
+    "iterations": 25, "max_approaches": 1, "vigilant": False,
     "reflect": False, "on_complete": "exit", "on_complete_cmd": None, "timeout": 480,
     "iteration_timeout": 45, "llm": "host",
     # Task 014 (PRD requirement A.1, #224): ON by default, unlike every
@@ -12633,7 +12633,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "exactly as before)")
     s.add_argument("--run-id")
     s.add_argument("--iterations", type=int, default=None)
-    s.add_argument("--max-approaches", type=int, default=None)
+    s.add_argument("--max-approaches", type=int, default=None,
+                   help="how many approaches the job has before `answer "
+                        "--replan` has to grant one (default: 1)")
     s.add_argument("--vigilant", action="store_true", default=None)
     s.add_argument("--reflect", action="store_true", default=None,
                    help="run one extra 'reflect' iteration after the job "

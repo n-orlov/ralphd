@@ -344,7 +344,7 @@ ralphctl start --prd <file|-> [options]
 | `--workspace <dir>[:name]` | none | bind-mount an existing checkout at `/workspace` (a bare `<dir>` with no `:name`); without any `--workspace` the agent clones PRD-listed repos into the run dir. Repeatable for multi-repo jobs (PRD req 27): every entry beyond the first must carry a `:name`, mounted at `/workspace/<name>` instead (e.g. `--workspace ~/src/api:api --workspace ~/src/web:web`); prompts list every mounted workspace name/path so the agent doesn't have to guess |
 | `--run-id <id>` | generated | explicit run ID |
 | `--iterations <n>` | 25 | shared iteration budget |
-| `--max-approaches <n>` | 3 | review-loop approach limit |
+| `--max-approaches <n>` | 1 | approach limit; no approach is archived unasked, and `answer --replan` grants one when none is left |
 | `--vigilant` | off | per-task verification |
 | `--reflect` | off | run one extra `reflect` iteration after the job reaches a terminal state, writing a report + suggested prompt/skill diff to `artifacts/reflection/` (never touches the workspace or run state). That one attempt gets its own timeout floor (`REFLECT_TAIL_TIMEOUT_S`, 600s, still capped by `--iteration-timeout`) instead of the plain 60s floor every other phase gets once `--timeout` has already elapsed -- requirement C (#72): reflect is the run's own post-mortem and a deadline that has already ended the job must not starve the one attempt left to write it down. See [SPEC.md](../SPEC.md) §4.5 |
 | `--peer-plan-review` | off | opt-in peer plan-review gate (task 018, PRD requirement K, #101): a peer model approves or objects to the plan before `worker` starts, bounded by `peer_plan_review_max_revisions` revision round trips. Written to the run's `job.yaml` as `peer_plan_review` and visible in `GET /config` (`flags.peerPlanReview`); no `resume` equivalent -- like `--vigilant`/`--reflect`, it is a `start`-time choice only, replayed unchanged by `job.yaml` on every later `resume` |
@@ -4774,16 +4774,16 @@ was last written before its latest iteration's record (the record lands before t
 counter update) shows that document's counters, and the later iteration's cost is not in them.
 
 Before every dispatch the engine holds the hat about to run to its own caps and
-`total`'s, at both levels. A spent cap refuses the dispatch: an overall cap, or a
-per-approach cap on the last approach, holds the run `exhausted` with the reason
-`spend:<hat>` (`spend:<provider>`, `spend:total`, `spend:<hat>:approach` or
-`spend:<provider>:approach`), and a per-approach cap
-on any other approach archives that approach and replans, whichever hat was
-about to run (a `steer` pass and the peer plan review included). "Every dispatch"
+`total`'s, at both levels. A spent cap refuses the dispatch and holds the run
+`exhausted` with the reason `spend:<hat>` (`spend:<provider>`, `spend:total`,
+`spend:<hat>:approach` or `spend:<provider>:approach`), whichever hat was about
+to run (a `steer` pass and the peer plan review included). That holds for a
+per-approach cap with approaches left too: nothing is archived, and `budget`
+followed by `resume` goes on in the same approach. "Every dispatch"
 includes each internal retry of an iteration (infra fault, rate-limit wait,
 provider refusal) and the router and contract re-ask calls. A paid attempt that
 fails is checked again at once, ahead of any infra retry limit or outage budget
-the same attempt reached, so a cap it spent ends or replans the run under its
+the same attempt reached, so a cap it spent holds the run under its
 spend reason, not as an infra fault. A live iteration on a
 capped hat is also held to its caps while it runs: once its running cost plus a
 capped key's own prior spend (the hat's, the provider's or the run total's)

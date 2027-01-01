@@ -180,7 +180,7 @@ def test_a_spend_cap_refusal_from_the_brief_call_propagates(tmp_path):
     def refuse(phase, *a, **kw):
         if phase == "brief":
             raise _SpendCapSpent(SimpleNamespace(reason="spend:brief"),
-                                 "exhausted", phase)
+                                 phase)
 
     sup._enforce_spend_caps = refuse
     with pytest.raises(_SpendCapSpent):

@@ -500,7 +500,6 @@ def test_an_exhausted_ladder_with_budget_and_approach_remaining_never_aborts(
     # -- the state machine advanced along a DECLARED edge -----------------
     assert outcome == ("advance", "replan", "stagnation_exhausted")
     assert transitions.is_legal("worker", "replan", vigilant=False)
-    assert "stagnation_exhausted" in transitions.guard_names("worker", vigilant=False)
 
     # approach and iteration budget both remain wide open -- this is not
     # an ending, contract violation or not.

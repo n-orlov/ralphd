@@ -5,10 +5,9 @@ The run is driven end to end (`LoopSupervisor.run_job`) with fake hats whose
 iterations return injected costs, so no test spends a real dollar or waits out
 a clock. Each run reaches a settled outcome (`succeeded`), and then the
 reflection is refused before it dispatches, interrupted while it runs, or
-refused on an internal retry or a contract re-ask. The cap's outcome rules --
-`exhausted` with the spend reason for an overall cap or the last approach,
-archive-and-replan for a per-approach cap on any other approach -- decide the
-run instead of the outcome the job had settled.
+refused on an internal retry or a contract re-ask. The run then holds
+`exhausted` with the spend reason, for a per-approach cap with approaches left
+too, instead of the outcome the job had settled; nothing is archived.
 """
 
 from __future__ import annotations
@@ -152,30 +151,16 @@ def test_a_spent_cap_refuses_the_reflection_and_holds_the_run_exhausted(tmp_path
             assert len(_events(sup, "reflect_skipped")) == 1
 
 
-def test_a_spent_per_approach_cap_on_a_non_last_approach_archives_and_replans_instead_of_reflecting(
+def test_a_spent_per_approach_cap_on_a_non_last_approach_holds_instead_of_reflecting(
         tmp_path):
     sup, final, status = _run(
         tmp_path, {"review": [_verified(1.2)], "reflect": [_reflected()]},
         spend_caps=_caps(per_approach={"total": 1.0}), max_approaches=2)
-    root = Path(sup.run.root)
-    [event] = _events(sup, "spend.exhausted")
-    assert (event["hat"], event["level"], event["action"],
-            event["refusedHat"]) == ("total", "per_approach", "replan",
-                                     "reflect")
-    assert (root / "approaches" / "01").is_dir()       # archived
-    assert sup.runner.calls["planning"] == 2           # replanned
-    # approach 2 started from zero per-approach counters; overall carried on
-    spend = status["spend"]
-    assert spend["byApproach"]["1"]["total"] == 1.2
-    assert spend["byApproach"]["2"].get("total", 0.0) == 0.0
-    assert spend["overall"]["total"] == 1.2
-    # the new approach finished and was reflected on within its own counters
-    assert (final, status["state"], status["approach"]) == ("succeeded",
-                                                           "succeeded", 2)
-    assert sup.runner.calls["reflect"] == 1
-    assert status["reflect"]["ok"] is True
-    assert status.get("pendingTerminalState") is None
-    assert len(status["previousEndings"]) == 1         # the withdrawn outcome
+    event = _held_exhausted(sup, final, status, "spend:total:approach")
+    assert (event["hat"], event["level"]) == ("total", "per_approach")
+    assert "reflect" not in sup.runner.calls
+    assert not any((Path(sup.run.root) / "approaches").glob("*"))
+    assert (status["approach"], sup.runner.calls["planning"]) == (1, 1)
 
 
 # -- live interruption: the interrupt applies the rules at the boundary -----------
@@ -218,75 +203,29 @@ def test_a_reflection_interrupted_by_a_spent_cap_holds_the_run_exhausted(tmp_pat
             _interrupted_record(sup, status, budget)
 
 
-def test_a_reflection_interrupted_by_its_per_approach_cap_on_a_non_last_approach_replans(
+def test_a_reflection_interrupted_by_its_per_approach_cap_on_a_non_last_approach_holds(
         tmp_path):
-    def reflect(sup, prompt=""):
-        if sup._approach == 1:
-            return _spend_interrupted(1.2)(sup, prompt)
-        return _reflected()(sup, prompt)
-
     sup, final, status = _run(
-        tmp_path, {"reflect": [reflect]},
+        tmp_path, {"reflect": [_spend_interrupted(1.2)]},
         spend_caps=_caps(per_approach={"reflect": 1.0}), max_approaches=2)
-    [event] = _events(sup, "spend.exhausted")
-    assert (event["hat"], event["level"], event["action"]) == (
-        "reflect", "per_approach", "replan")
-    assert (Path(sup.run.root) / "approaches" / "01").is_dir()
-    assert sup.runner.calls["planning"] == 2
-    assert sup.runner.calls["reflect"] == 2
-    assert (final, status["state"]) == ("succeeded", "succeeded")
-    assert status["spend"]["byApproach"]["2"].get("reflect", 0.0) == 0.0
+    event = _held_exhausted(sup, final, status, "spend:reflect:approach")
+    assert (event["hat"], event["level"]) == ("reflect", "per_approach")
+    assert not any((Path(sup.run.root) / "approaches").glob("*"))
+    assert (sup.runner.calls["planning"], sup.runner.calls["reflect"]) == (1, 1)
+    _interrupted_record(sup, status, "spend:reflect:approach")
 
 
-def test_an_interrupted_reflection_replans_then_an_interrupted_reflection_exhausts_on_total(
+def test_a_reflection_interrupted_by_a_per_approach_total_cap_on_a_non_last_approach_holds(
         tmp_path):
-    # approach 1's reflection crosses its per-approach cap (replan); approach
-    # 2's crosses the overall total cap (exhausted): two interrupts, one run
-    calls = []
-
-    def reflect(sup, prompt=""):
-        calls.append(sup._approach)
-        return _result("", 1.2 if sup._approach == 1 else 0.9,
-                       timed_out=True, spend_interrupted=True)
-
-    sup, final, status = _run(
-        tmp_path, {"reflect": [reflect]},
-        spend_caps=_caps(overall={"total": 2.0},
-                         per_approach={"reflect": 1.0}), max_approaches=3)
-    assert calls == [1, 2]
-    assert final == "exhausted" and status["exhaustedBudget"] == "spend:total"
-    actions = [(e["hat"], e["level"], e["action"])
-               for e in _events(sup, "spend.exhausted")]
-    assert actions == [("reflect", "per_approach", "replan"),
-                       ("total", "overall", "exhausted")]
-    assert status["spend"]["overall"]["total"] == 2.1
-    record = status["reflect"]
-    assert (record["ok"], record["attempted"], record["error"]) == (
-        None, True, None)
-    assert "the spend:total spend cap" in record["skipped"]
-    assert not (sup.run.artifacts_dir / "reflection" / "FAILED.md").exists()
-    assert len(_events(sup, "reflect_skipped")) == 2
-
-
-def test_a_reflection_interrupted_by_a_per_approach_total_cap_on_a_non_last_approach_replans(
-        tmp_path):
-    def reflect(sup, prompt=""):
-        if sup._approach == 1:
-            return _spend_interrupted(0.5)(sup, prompt)
-        return _reflected()(sup, prompt)
-
     # the review spent 0.6 of the 1.0 total; the reflection's 0.5 crosses it
     sup, final, status = _run(
-        tmp_path, {"review": [_verified(0.6)], "reflect": [reflect]},
+        tmp_path, {"review": [_verified(0.6)],
+                   "reflect": [_spend_interrupted(0.5)]},
         spend_caps=_caps(per_approach={"total": 1.0}), max_approaches=2)
-    [event] = _events(sup, "spend.exhausted")
-    assert (event["hat"], event["level"], event["action"],
-            event["refusedHat"]) == ("total", "per_approach", "replan",
-                                     "reflect")
-    assert (Path(sup.run.root) / "approaches" / "01").is_dir()
-    assert (final, status["approach"]) == ("succeeded", 2)
-    assert status["reflect"]["ok"] is True       # approach 2's reflection
-    assert not (sup.run.artifacts_dir / "reflection" / "FAILED.md").exists()
+    event = _held_exhausted(sup, final, status, "spend:total:approach")
+    assert (event["hat"], event["level"]) == ("total", "per_approach")
+    assert not any((Path(sup.run.root) / "approaches").glob("*"))
+    _interrupted_record(sup, status, "spend:total:approach")
 
 
 def test_an_interrupt_the_boundary_does_not_confirm_keeps_the_settled_outcome(
@@ -407,40 +346,6 @@ def _no_infra_handling(sup):
     assert cut and all(m["faultClass"] != "infra" for m in cut), cut
 
 
-def test_a_cost_only_interrupted_reflection_replans_then_exhausts_on_total(
-        tmp_path):
-    # the verifier's probe: approach 1 crosses its per-approach reflect cap
-    # (replan), approach 2 crosses the overall $2.00 total (exhausted)
-    calls = []
-
-    def reflect(sup, prompt=""):
-        calls.append(sup._approach)
-        return _cost_only_interrupted(1.0 if sup._approach == 1 else 1.0)(
-            sup, prompt)
-
-    sup, final, status = _run(
-        tmp_path, {"reflect": [reflect]},
-        spend_caps=_caps(overall={"total": 2.0},
-                         per_approach={"reflect": 1.0}), max_approaches=3)
-    assert calls == [1, 2]
-    assert final == "exhausted" and status["exhaustedBudget"] == "spend:total"
-    actions = [(e["hat"], e["level"], e["action"])
-               for e in _events(sup, "spend.exhausted")]
-    assert actions == [("reflect", "per_approach", "replan"),
-                       ("total", "overall", "exhausted")]
-    _interrupted_record_last(sup, status, "spend:total")
-    assert len(_events(sup, "reflect_skipped")) == 2
-    _no_infra_handling(sup)
-
-
-def _interrupted_record_last(sup, status, reason):
-    record = status["reflect"]
-    assert (record["ok"], record["attempted"], record["error"]) == (
-        None, True, None), record
-    assert f"the {reason} spend cap" in record["skipped"]
-    assert not (sup.run.artifacts_dir / "reflection" / "FAILED.md").exists()
-
-
 def test_a_cost_only_interrupted_reflection_holds_exhausted_on_its_overall_cap(
         tmp_path):
     sup, final, status = _run(
@@ -466,22 +371,15 @@ def test_a_cost_only_interrupted_reflection_on_the_last_approach_holds_exhausted
     _no_infra_handling(sup)
 
 
-def test_a_cost_only_interrupted_reflection_on_a_non_last_approach_replans(
+def test_a_cost_only_interrupted_reflection_on_a_non_last_approach_holds_exhausted(
         tmp_path):
-    def reflect(sup, prompt=""):
-        if sup._approach == 1:
-            return _cost_only_interrupted(1.2)(sup, prompt)
-        return _reflected()(sup, prompt)
-
     sup, final, status = _run(
-        tmp_path, {"reflect": [reflect]},
+        tmp_path, {"reflect": [_cost_only_interrupted(1.2)]},
         spend_caps=_caps(per_approach={"reflect": 1.0}), max_approaches=2)
-    [event] = _events(sup, "spend.exhausted")
-    assert (event["action"], event["refusedHat"]) == ("replan", "reflect")
-    assert sup.runner.calls["reflect"] == 2          # one per approach
-    assert (final, status["approach"]) == ("succeeded", 2)
-    [skipped] = _events(sup, "reflect_skipped")      # approach 1's cut
-    assert skipped["attempted"] is True
+    _held_exhausted(sup, final, status, "spend:reflect:approach")
+    assert sup.runner.calls["reflect"] == 1
+    assert not any((Path(sup.run.root) / "approaches").glob("*"))
+    _interrupted_record(sup, status, "spend:reflect:approach")
     _no_infra_handling(sup)
 
 

@@ -30,7 +30,8 @@ def _release(sup, judge: str, guard: str) -> dict:
 
 def install_at_stalls(sup) -> None:
     """Only for a stalled approach: a module whose worker never finishes, and
-    whose subject is something else, ends its worker step this way."""
+    whose subject is something else, ends its worker step this way. The guard
+    in the outcome is this stand-in's own label, not an edge of the table."""
     step_worker, park = sup._step_worker, sup._park_for_dead_end
     stalled: list[bool] = []
 

@@ -201,9 +201,6 @@ TABLE: dict[str, tuple[Transition, ...]] = {
         # ledger guard 9: nothing actionable left and something `failed`
         # routes to review for a verdict instead of stagnating.
         T("review", "blocked_with_failures"),
-        # v0.39: a per-approach spend cap spent before the last approach
-        # archives it and replans (`LoopSupervisor._on_spend_cap_spent`).
-        T("replan", "stagnation_exhausted"),
         # PRD v0.37 D.3: a phase's gate (the phase review or its peer verdict
         # gate, run from the worker's own pass) parks the run in
         # `awaiting_input` on a rejection that is incurable, escalated by the
@@ -837,26 +834,6 @@ PEER_VERDICT_GATE_DELTA: dict[str, tuple[Transition, ...]] = {
 }
 
 
-# v0.39 (#321, requirement B.2): edges the ENGINE takes on its own, never
-# offered to a hat or to the router. A per-approach spend cap spent on an
-# approach that is not the last archives the approach and replans "through
-# the same path `stagnation_exhausted` takes" -- from whichever step was
-# about to dispatch past the cap. `worker`, `planning`, `review`,
-# `verdict_gate` and `paused` already declare that edge; the hat-bearing
-# step states that do not (`steer`, `plan_review` under the peer plan
-# review, `verify` under vigilant) get it here. Kept OUT of `successors()` on purpose: the generic
-# hat step resolves a one-edge state without the router, and the router's
-# candidate set is `successors()` -- adding a `replan` there would let a
-# hat or the router pick an approach boundary nobody asked for. Only
-# `is_legal` (the executor's check) and the rendered table read this.
-# (`reflect` runs after the outcome is decided: a spent cap skips it.)
-ENGINE_EDGES: dict[str, tuple[Transition, ...]] = {
-    "steer": (T("replan", "stagnation_exhausted"),),
-    "plan_review": (T("replan", "stagnation_exhausted"),),
-    "verify": (T("replan", "stagnation_exhausted"),),
-}
-
-
 def table_for(vigilant: bool, peer_plan_review: bool = False,
               peer_verdict_gate: bool = False) -> dict[str, tuple[Transition, ...]]:
     """Compose `TABLE` with `VIGILANT_DELTA` (vigilant) or leave `verify`
@@ -894,13 +871,9 @@ def successors(state: str, vigilant: bool, peer_plan_review: bool = False,
 
 def is_legal(state: str, target: str, vigilant: bool, peer_plan_review: bool = False,
              peer_verdict_gate: bool = False) -> bool:
-    """True iff `target` is a legal successor of `state` in this variant:
-    an edge `successors()` declares, or one of the engine's own
-    `ENGINE_EDGES` (v0.39 B.2) for a state that exists in this variant."""
-    edges = successors(state, vigilant, peer_plan_review, peer_verdict_gate)
-    if edges:   # a state this variant can actually occupy
-        edges = edges + ENGINE_EDGES.get(state, ())
-    return any(edge.target == target for edge in edges)
+    """True iff `target` is a legal successor of `state` in this variant."""
+    return any(edge.target == target for edge in successors(
+        state, vigilant, peer_plan_review, peer_verdict_gate))
 
 
 def guard_names(state: str, vigilant: bool, peer_plan_review: bool = False,
@@ -1044,9 +1017,7 @@ def fallback_guard(state: str) -> str | None:
 # on (v0.20 requirement B.3, #156, task 019)
 # ---------------------------------------------------------------------------
 # A guard name is an identifier, not a specification, and some of them
-# fire on something else than the name says (`stagnation_exhausted` fires on
-# a spent spend cap only, since v0.46), or on a shape worth stating
-# (`unschedulable_task_graph`). The
+# fire on a shape worth stating (`unschedulable_task_graph`). The
 # condition is declared HERE, as data, and rendered into the generated
 # table block by `scripts/render_transition_table.py` -- the same discipline
 # the table itself follows: one source, no hand-kept copy in the docs.
@@ -1055,13 +1026,6 @@ def fallback_guard(state: str) -> str | None:
 # a guard whose name already says what it fires on needs no entry, and the
 # renderer emits nothing for it.
 GUARD_CONDITION_NOTES: dict[str, str] = {
-    "stagnation_exhausted": (
-        "a per-approach spend cap spent on an approach that is not the last, "
-        "from any hat-bearing step, through `ENGINE_EDGES` where the step "
-        "declares no edge of its own (v0.39 requirement B.2): the approach is "
-        "archived and the run replans on approach + 1 over the same workspace "
-        "tree. Three iterations without progress take no edge: the run parks "
-        "(v0.46)."),
     "unschedulable_task_graph": (
         "a `dependsOn` cycle or an edge to an id that is not in the plan "
         "(v0.36 requirement F.2): the first one on an approach replans the "
