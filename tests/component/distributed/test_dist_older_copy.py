@@ -211,7 +211,7 @@ def backing_up(root: str, name: str, ending: str) -> None:
                     await asked
                 if ending == OLDER:
                     die_here()
-                await asyncio.sleep(wait_bound())  # the armed kill ends this process
+                await wait_for_event_async(lambda: None, what="the armed kill, which ends this process")
             finally:
                 release.set()  # a history that fails is then said at once
 
