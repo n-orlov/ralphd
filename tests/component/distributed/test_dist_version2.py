@@ -92,9 +92,9 @@ def test_the_migrated_result_is_checked_before_the_ledger_exists(short, monkeypa
         order.append(conn.execute("SELECT schema_version FROM catalogue_meta").fetchone()[0])
         return check(conn)
 
-    def made(conn):
+    def made(conn, **given):
         order.append("ledger")
-        return ledger(conn)
+        return ledger(conn, **given)
 
     async def serve(controller, config, ledger) -> None:
         order.append("serve")
