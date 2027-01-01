@@ -102,7 +102,7 @@ def test_a_catalogue_that_cannot_be_copied_is_unreadable(tmp_path, agreeing_stor
 
 # a second failure: each step of the retry that comes after the reading
 LEFT = {**UNFINISHED, "both-stores-named": NAMED["both-stores-named"]}
-SLICES = 8  # the points of one of them are dealt into this many items
+SLICES = 16  # the points of one of them are dealt into this many items
 # those of this module; the others are in `test_dist_init_retry_faults.py`
 HERE = ("a-mark-alone", "the-journals-temporary-file")
 
