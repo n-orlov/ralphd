@@ -113,6 +113,7 @@ from ..engine.state import (
     TERMINATION_CLASS_SELF,
     names_another_run,
     EXHAUSTED_STATE,
+    AWAITING_INPUT_STATE,
     PAUSED_STATE,
     LEGACY_TIMED_OUT_STATE,
     amendment_entries,
@@ -6617,6 +6618,24 @@ def _format_operator_wait_lines(record) -> list[str]:
     return lines
 
 
+def _format_question_lines(status: dict) -> list[str]:
+    """What a parked run asks, and the commands that answer it, as the engine
+    wrote them on `inputQuestion`; none for a question without `commands`."""
+    question = status.get("inputQuestion")
+    if (status.get("state") != AWAITING_INPUT_STATE
+            or not isinstance(question, dict)
+            or not isinstance(question.get("commands"), list)):
+        return []
+    kind = question.get("deadEndKind")
+    lines = [f"question:  {question.get('kind')}"
+             f"{f' ({kind})' if kind else ''}: {question.get('saw')}"]
+    for entry in question["commands"]:
+        if isinstance(entry, dict):
+            lines += [f"  answer:  {entry.get('command')}",
+                      f"           {entry.get('effect')}"]
+    return lines
+
+
 def cmd_status(args):
     _say_prefix_problem(args.run_id)
     live = True
@@ -7092,6 +7111,7 @@ def cmd_status(args):
             container_gone is None or container_gone["liveness"]
             not in (CONTAINER_ABSENT, CONTAINER_EXITED)):
         lines.extend(_format_operator_wait_lines(status.get("operatorNeeded")))
+    lines.extend(_format_question_lines(status))
     lines.append(f"tasks:     {_summarize_tasks(status.get('tasks') or {})}")
     # Task 014 (#156, requirement A.4): the per-task progress budget task
     # 013 persists on status.json -- named here so a corroborated
@@ -12848,10 +12868,11 @@ def build_parser() -> argparse.ArgumentParser:
                         "~/.ralphd/config.yaml, else 60")
     s.add_argument("--dead-end", dest="dead_end", default=None,
                    metavar="resolve|pause",
-                   help="what the run does at a dead end (v0.41 A): "
+                   help="what the run does at a dead end (v0.41 A) other "
+                        "than an unreachable plan, which always parks: "
                         "`resolve` (default) hands it to the resolver, "
-                        "`pause` parks `unreachable` and "
-                        "`validation_exhausted` in awaiting_input for you. "
+                        "`pause` parks `validation_exhausted` in "
+                        "awaiting_input for you. "
                         "Written to job.yaml as `dead_end` with its "
                         "source; `resume --dead-end` changes it")
     s.add_argument("--infra-outage-budget", type=int, default=None, metavar="SECONDS",

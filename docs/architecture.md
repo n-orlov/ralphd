@@ -256,8 +256,8 @@ Guards whose declared condition is wider than their name (`transitions.GUARD_CON
 
 The `worker -> review` edge `doomed_plan_unverifiable` is declared in the table
 and never taken since v0.41: a plan whose actionable remainder is blocked behind
-a `failed` or `skipped` task is an `unreachable` dead end, handled by the
-dead-end routing (resolver, or a park under `dead_end: pause`) and never sent to
+a `failed` or `skipped` task is an `unreachable` dead end, which parks the run
+(the dead-end routing) and is never sent to
 whole-result review. The other `worker -> review` edges (`verdict_ready`,
 `blocked_with_failures`, `petition_held_no_task_bound`,
 `unsatisfiable_and_nothing_left`) are the reviewable plans, and the loop takes

@@ -51,9 +51,8 @@ def _ok(payload: dict) -> IterationResult:
 
 
 def _escalate(sup, prompt=""):
-    """v0.41 B: under `resolve` the resolver sees an unreachable plan first;
-    this one escalates, so the plan parks as it did before the resolver ran
-    (`test_resolver_actions.py` covers the escalation itself)."""
+    """An unreachable plan parks without asking the resolver; the nodes below
+    count its dispatches, and one would escalate."""
     return _ok({"escalate": {"question": "cannot be replanned"}})
 
 
@@ -438,7 +437,7 @@ def test_a_reviewable_shape_with_a_blocked_task_beside_it_is_never_reviewed(
     assert snapshot.get("pauseReason") != "verified_unchanged"
     assert snapshot["deadEnd"]["kind"] == "unreachable"
     assert chain_ids <= set(snapshot["deadEnd"]["tasks"]), snapshot["deadEnd"]
-    assert runner.calls.get("resolver", 0) == (1 if setting == "resolve" else 0)
+    assert runner.calls.get("resolver", 0) == 0
     assert sup._cure_passes_for_approach(1) == 0
     if seed is _judged_petition_hold:
         # the judged-hold route itself: no no-task worker iteration spent
@@ -507,7 +506,7 @@ def _status_of(sup, tid):
                 if t["id"] == tid)
 
 
-def _assert_unreachable_not_judged(sup, runner, snapshot, setting,
+def _assert_unreachable_not_judged(sup, runner, snapshot,
                                    blocked, judge="review"):
     assert runner.calls.get(judge, 0) == 0, f"the {judge} hat was dispatched"
     assert snapshot["state"] == "awaiting_input"
@@ -520,8 +519,7 @@ def _assert_unreachable_not_judged(sup, runner, snapshot, setting,
     assert blocked <= (set(events[0]["blockedTaskIds"])
                        | set(events[0]["deadTaskIds"]))
     assert events[0]["blockedTaskIds"], "a blocked task is named"
-    assert runner.calls.get("resolver", 0) == (1 if setting == "resolve"
-                                               else 0)
+    assert runner.calls.get("resolver", 0) == 0
     assert sup._cure_passes_for_approach(1) == 0
 
 
@@ -557,7 +555,7 @@ def test_a_ruling_made_while_parked_verified_unchanged_dooms_the_plan_and_the_an
         _drive_from(sup, "paused")
 
     assert _status_of(sup, "101") == "skipped"
-    _assert_unreachable_not_judged(sup, runner, snapshot, setting,
+    _assert_unreachable_not_judged(sup, runner, snapshot,
                                    {"101", "102", "103"})
 
 
@@ -602,7 +600,7 @@ def test_a_ruling_applied_at_the_top_of_review_that_dooms_the_plan_is_never_revi
         _bounded(sup._step_review())
 
     assert _status_of(sup, tid) == status
-    _assert_unreachable_not_judged(sup, runner, snapshot, setting, blocked)
+    _assert_unreachable_not_judged(sup, runner, snapshot, blocked)
 
 
 @pytest.mark.parametrize("setting", ["resolve", "pause"])
@@ -624,7 +622,7 @@ def test_a_doomed_plan_on_a_judged_key_is_a_dead_end_not_a_verified_unchanged_pa
     with pytest.raises(_Held):
         _bounded(sup._step_review())
 
-    _assert_unreachable_not_judged(sup, runner, snapshot, setting,
+    _assert_unreachable_not_judged(sup, runner, snapshot,
                                    {"101", "102"})
 
 
@@ -645,7 +643,7 @@ def test_the_final_peer_gate_never_judges_a_plan_that_became_unreachable_while_i
     with pytest.raises(_Held):
         _bounded(sup._step_verdict_gate())
 
-    _assert_unreachable_not_judged(sup, runner, snapshot, setting,
+    _assert_unreachable_not_judged(sup, runner, snapshot,
                                    {"101", "102"}, judge="verdict_gate")
 
 

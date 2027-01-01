@@ -59,7 +59,7 @@ def _task(tid: str, status: str = "pending", **over) -> dict:
 
 def _plan() -> list[dict]:
     """A dead task (001) and the sweep (002) that waits on it."""
-    return [_task("001", "failed", failureKind="validation_exhausted",
+    return [_task("001", "failed", failureKind="validation-exhausted",
                   validationAttempts=3),
             _task("002", "pending", title="sweep", dependsOn=["001"])]
 
@@ -619,7 +619,7 @@ def test_an_escalation_parks_in_awaiting_input_with_the_question(tmp_path):
     question = snapshot["inputQuestion"]
     assert question["kind"] == "dead_end"
     assert question["text"].startswith(QUESTION)
-    assert question["deadEndKind"] == "unreachable"
+    assert question["deadEndKind"] == "validation_exhausted"
     assert snapshot["deadEnd"]["state"] == "escalated"
     [esc] = _events(sup, resolver_mod.ESCALATED_EVENT)
     assert esc["reason"] == "resolver" and esc["question"] == QUESTION

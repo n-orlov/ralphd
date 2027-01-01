@@ -1,6 +1,6 @@
 """v0.41 A.1 / A.2 / A.4: the four dead-end kinds are detected by the engine at
-their own loop points; an unreachable plan is never reviewed; `dead_end: pause`
-parks `unreachable` and `validation_exhausted`.
+their own loop points; an unreachable plan is never reviewed and parks under
+either setting; `dead_end: pause` also parks `validation_exhausted`.
 
 Every node drives the real `_step_worker` with fake hats (a per-phase script) and
 a recording stand-in for the park's wait; none sleeps. The resolver is a later
@@ -147,7 +147,7 @@ def _unreachable_plan() -> list[dict]:
 
 def test_unreachable_is_detected_with_its_tasks_and_status(tmp_path):
     sup = _supervisor(tmp_path, _unreachable_plan())
-    attach_runner(sup, ScriptedRunner({"worker": [_no_task_worker]}))
+    runner = attach_runner(sup, ScriptedRunner({"worker": [_no_task_worker]}))
     resolving = _resolver_spy(sup)
     snapshot = _park_recorder(sup)
 
@@ -158,9 +158,7 @@ def test_unreachable_is_detected_with_its_tasks_and_status(tmp_path):
     assert ev["kind"] == "unreachable"
     assert ev["taskIds"] == ["001", "002"]
     assert ev["approach"] == 1
-    assert resolving == [{"kind": "unreachable", "tasks": ["001", "002"],
-                          "approach": 1, "state": "resolving",
-                          "phasesSeen": []}]
+    assert resolving == [] and runner.phases_seen == []
     assert snapshot["deadEnd"] == {"kind": "unreachable",
                                    "tasks": ["001", "002"], "approach": 1,
                                    "state": "escalated"}
@@ -170,8 +168,8 @@ def test_unreachable_is_detected_with_its_tasks_and_status(tmp_path):
 def test_an_unreachable_plan_is_never_reviewed_and_spends_no_cure_pass(
         tmp_path, setting):
     """A sweep that depends on a task that fails its third validation: the
-    next phase is dead-end handling (`resolving` under `resolve`, a park under
-    `pause`) and no review hat is ever dispatched."""
+    next step is dead-end handling (the exhausted task first, then the plan it
+    makes unreachable) and no review hat is ever dispatched."""
     plan = [
         _task("001", "validation-failed", validationAttempts=2),
         _task("002", "pending", title="sweep", dependsOn=["001"]),
@@ -194,10 +192,8 @@ def test_an_unreachable_plan_is_never_reviewed_and_spends_no_cure_pass(
     assert snapshot["state"] == "awaiting_input"
     assert snapshot["deadEnd"]["state"] == "escalated"
     if setting == "resolve":
-        # the exhausted task, then the plan it makes unreachable
         assert [(r["kind"], r["state"]) for r in resolving] == [
-            ("validation_exhausted", "resolving"),
-            ("unreachable", "resolving")]
+            ("validation_exhausted", "resolving")]
         assert snapshot["deadEnd"]["kind"] == "unreachable"
         assert snapshot["deadEnd"]["tasks"] == ["001", "002"]
     else:
@@ -440,12 +436,16 @@ def test_validation_exhausted_on_the_last_iteration_is_detected_at_once(
         "verify": [_rejecting_verify],
         "worker": [_completing_worker_vigilant]}))
     resolving = _resolver_spy(sup)
+    snapshot = _park_recorder(sup)
 
-    outcome = asyncio.run(sup._step_worker())
+    with pytest.raises(_Parked):
+        asyncio.run(sup._step_worker())
 
-    assert outcome == ("tail",)
     assert runner.phases_seen == ["worker", "verify"], runner.phases_seen
-    [ev] = _detected(sup)
+    # and the sweep behind it parks before the run holds `exhausted`
+    assert snapshot["inputQuestion"]["deadEndKind"] == "unreachable"
+    [ev, behind] = _detected(sup)
+    assert behind["kind"] == "unreachable"
     assert ev["kind"] == "validation_exhausted"
     assert ev["taskIds"] == ["001"]
     assert ev["approach"] == 1
@@ -507,7 +507,7 @@ def test_a_blocked_task_waiting_on_its_verifier_is_unreachable_not_reviewed(
         assert snapshot["inputQuestion"]["deadEndKind"] == "unreachable"
         assert snapshot["deadEnd"]["kind"] == "unreachable"
         assert snapshot["deadEnd"]["tasks"] == ["001", "002"]
-        assert len(resolving) == (1 if setting == "resolve" else 0)
+        assert resolving == []
 
 
 def test_a_cycle_beside_a_blocked_task_is_unreachable_not_no_selectable(

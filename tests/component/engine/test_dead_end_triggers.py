@@ -233,27 +233,6 @@ def test_an_exhausting_rejection_ends_the_verify_batch_for_the_resolver(
     assert by_id["002"]["dependsOn"] == ["004"]
 
 
-# -- unreachable ---------------------------------------------------------------
-
-def test_under_resolve_an_unreachable_plan_dispatches_the_resolver_not_review(
-        tmp_path):
-    plan = [_task("001", "failed", failureKind="requirement-unmet"),
-            _task("002", "pending", title="sweep", dependsOn=["001"])]
-    sup = _supervisor(tmp_path, plan, dead_end="resolve")
-    runner = attach_runner(sup, ScriptedRunner({
-        "resolver": [_escalate], "worker": [_no_verdict],
-        "review": [_reply({"verdict": "verified"})]}))
-    snapshot = _park_recorder(sup)
-
-    with pytest.raises(_Parked):
-        asyncio.run(sup._step_worker())
-
-    assert runner.phases_seen == ["resolver"], runner.phases_seen
-    assert snapshot["state"] == "awaiting_input"
-    assert snapshot["inputQuestion"]["deadEndKind"] == "unreachable"
-    assert not _events(sup, "operator_escalation")
-
-
 # -- C.2: no_selectable --------------------------------------------------------
 
 def _cycle_plan() -> list[dict]:

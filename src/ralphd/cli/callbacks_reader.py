@@ -63,8 +63,6 @@ _DEAD_END_PARKS = {"unreachable": "unreachable_tasks",
                    "validation_exhausted": "validation_exhausted"}
 _OTHER_PARKS = {kind: kind for kind in ("secret", "petition_hold",
                                         "verified_unchanged")}
-_DEAD_ENDS = {"stagnation": "stagnation",
-              "no_selectable": "no_selectable_tasks"}
 _VERDICT_CHANNELS = {"review": "final_review", "verdictGate": "peer_gate"}
 _PHASE_JUDGES = {"review": "phase_review", "verdict_gate": "phase_peer_gate"}
 _BUDGETS = {"iterations": "iterations", "deadline": "deadline"}
@@ -92,10 +90,6 @@ def _wakeup_of(event: dict) -> tuple[str, str | None, str | None] | None:
     match event["type"]:
         case "input.parked" if event.get("timeoutAtPark") is not True:
             return "input_needed", _park_reason(event), None
-        case "dead_end.detected":
-            kind = event.get("kind")
-            if isinstance(kind, str) and kind in _DEAD_ENDS:
-                return "input_needed", _DEAD_ENDS[kind], None
         case "deferred_wait.operator_needed":
             return ("input_needed",
                     _listed(_OPERATOR_WAITS, event.get("reason")), None)

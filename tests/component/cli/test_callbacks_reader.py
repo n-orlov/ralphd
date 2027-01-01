@@ -581,7 +581,7 @@ def test_no_text_of_a_source_event_is_handed_out(record):
     )
     reading = record.read()
     handed = [event_object(record.run, event) for event in reading.events]
-    assert len(handed) == 12
+    assert len(handed) == 11
     assert PLANTED not in json.dumps(handed)
     assert {event["time"] for event in handed} == {SEEN}
     assert [event.get("reason") for event in handed].count("other") == 6

@@ -69,10 +69,6 @@ ROWS = {
                             ("new_kind", "other")]},
     "park of an unlisted kind": (park("new_kind", trigger="incurable"), needs("other")),
     "park without a timeout": (park("secret", timeoutAtPark=False), needs("secret")),
-    "stagnation detected": (("dead_end.detected", {"kind": "stagnation"}),
-                            needs("stagnation")),
-    "no selectable task detected": (("dead_end.detected", {"kind": "no_selectable"}),
-                                    needs("no_selectable_tasks")),
     "task failed": (("task", {"taskId": "020", "newStatus": "failed"}),
                     ("task_failed", None, "020")),
     "plan rejected": (("plan_review.rejected",
@@ -146,8 +142,9 @@ SILENT = {
     "an operator's pause": ("run.paused", {"reason": "operator"}),
     "an answer": ("input.answered", {"kind": "findings"}),
     "an input timeout": ("input.timed_out", {"outcome": "cure_now"}),
-    "an unreachable dead end": ("dead_end.detected", {"kind": "unreachable"}),
-    "an exhausted validation": ("dead_end.detected", {"kind": "validation_exhausted"}),
+    # the park that follows a dead end wakes, never its detection
+    **{f"a detected dead end {kind}": ("dead_end.detected", {"kind": kind})
+       for kind in dead_end.DEAD_END_KINDS},
     "an unlisted dead end": ("dead_end.detected", {"kind": "new_kind"}),
     "a dead end of no text": ("dead_end.detected", {"kind": ["stagnation"]}),
     **{f"state {value}": ("state", {"state": value})

@@ -301,7 +301,7 @@ non-terminal states, each with one owner:
 | `state` | Entered by | Left by |
 |---|---|---|
 | `paused` | the operator only (`ralphctl pause`, the hub, `POST /pause`); `status.json` records `pausedBy: "operator"` and the optional `pauseNote` | `ralphctl unpause`; `ralphctl abort` (`POST /abort`) ends the run `aborted` and dispatches nothing more (v0.42 B.4) |
-| `awaiting_input` | the engine, only to ask the operator about findings (`inputQuestion`), about a secret found in a commit, or about a held petitioned task the prompt adjudication did not settle (`kind: petition_hold`, below), or because the final review would judge a state a deferred VERIFIED already judged, or the final peer verdict gate a state its own earlier verdict judged (`kind: verified_unchanged`, below), or at a dead end parked under `dead_end: pause` or escalated by the resolver (`kind: dead_end`, below) | an answer (`ralphctl answer`, `POST /answer`, the hub panel) or the input timeout; `ralphctl amend <run> <task> --reopen --file <ruling>` (`POST /reopen`) releases a `dead_end` or `petition_hold` park that names the reopened `failed` or `petitioned` task (v0.42 B.3); `ralphctl abort` (`POST /abort`) ends the run `aborted` and dispatches nothing more (v0.42 B.4) |
+| `awaiting_input` | the engine, only to ask the operator about findings (`inputQuestion`), about a secret found in a commit, or about a held petitioned task the prompt adjudication did not settle (`kind: petition_hold`, below), or because the final review would judge a state a deferred VERIFIED already judged, or the final peer verdict gate a state its own earlier verdict judged (`kind: verified_unchanged`, below), or at a dead end: an unreachable plan, one parked under `dead_end: pause` or one escalated by the resolver (`kind: dead_end`, below) | an answer (`ralphctl answer`, `POST /answer`, the hub panel) or the input timeout; `ralphctl amend <run> <task> --reopen --file <ruling>` (`POST /reopen`) releases a `dead_end` or `petition_hold` park that names the reopened `failed` or `petitioned` task (v0.42 B.3); `ralphctl abort` (`POST /abort`) ends the run `aborted` and dispatches nothing more (v0.42 B.4) |
 | `exhausted` | the engine, when the iteration, time or approach budget is spent, or a spend cap is spent (`exhaustedBudget`, `spend:<hat>`, `spend:<provider>`, `spend:total`, `spend:<hat>:approach` or `spend:<provider>:approach`) | `ralphctl resume` with a top-up of that budget; a spend hold is refused naming each spent cap until `budget --spend`/`--spend-approach` lifts it |
 | `running` with `health: degraded` | the engine, during an infrastructure outage | recovery, or `failed` once the outage budget is spent |
 
@@ -453,10 +453,10 @@ flowchart TD
     Work -->|completion claim in vigilant mode| Verify["Task verification"]
     Verify --> Work
     Work -->|"plan complete, failed tasks with nothing actionable left, or petition-held, and no task waiting behind a failed or skipped one; the no-progress guard on a plan finished but for unsettled petitions routes here on its first pass (v0.42 B.1)"| Review["Whole-result review"]
-    Work -->|"unreachable: a task blocked behind a dead one, or a graph fault beside it (never reviewed, no cure pass); under resolve also the no-progress guard firing, a graph fault with nothing blocked, or a validation-exhausted task"| DeadEnd["Dead-end handling: resolver, or park under pause"]
+    Work -->|"unreachable: a task blocked behind a dead one, or a graph fault beside it (never reviewed, no cure pass); under resolve also the no-progress guard firing, a graph fault with nothing blocked, or a validation-exhausted task"| DeadEnd["Dead-end handling: park an unreachable plan; else resolver, or park under pause"]
     Review -->|"entered with a task blocked behind a dead one, e.g. after a status ruling applied while parked (never reviewed)"| DeadEnd
     DeadEnd -->|"productive plan edit, or an answered park"| Work
-    DeadEnd -->|"the resolver escalates (any kind), nothing resolves an unreachable plan, or pause is set (unreachable, validation_exhausted)"| DeadPark["awaiting_input: dead-end question"]
+    DeadEnd -->|"an unreachable plan, or the resolver escalates (any other kind), or pause is set (validation_exhausted)"| DeadPark["awaiting_input: dead-end question"]
     DeadEnd -->|"no progress and the resolver neither edited nor escalated: archive, approach + 1; none left: exhausted"| Replan
     DeadPark -->|"answer: the worker loop re-reads the plan"| Work
     DeadPark -->|"amend --reopen of a failed or petitioned task it names (v0.42 B.3)"| Work
@@ -653,8 +653,8 @@ replan of the same approach, whose planning prompt names the offending edges
 once the graph is repaired. Neither parks the run.
 
 **Dead ends (v0.41 A).** The engine detects exactly four kinds, each at its own
-loop point (`engine/dead_end.py` holds the vocabulary, `LoopSupervisor._handle_dead_end`
-the effects): `unreachable` (the worker loop is about to leave for review while a task
+loop point (`engine/dead_end.py` holds the vocabulary, `LoopSupervisor._park_unreachable` and
+`_handle_dead_end` the effects): `unreachable` (the worker loop is about to leave for review while a task
 is blocked, a task being blocked when it is non-terminal, a task waiting on its
 verifier included, with a `failed` or `skipped` task in its transitive `dependsOn`;
 a graph fault beside a blocked task is `unreachable` too, and every exit towards
@@ -667,18 +667,21 @@ was parked can leave a blocked task behind: the judge is not dispatched, no
 blocked), `stagnation` (the no-progress guard fired) and `validation_exhausted` (a task's validation attempts ran out and
 it became `failed`, detected right after the verify that used up the last attempt,
 before the scheduler picks the next task, once per task and approach); `stagnation` and
-`validation_exhausted` are detected before the worker loop's budget check, so the budget's
-last iteration still records them. Each emits
+`validation_exhausted`, and a plan whose every open task is blocked, are detected before
+the worker loop's budget check, so the budget's last iteration still records them, and a
+park taken there comes before the `exhausted` hold. Each emits
 `dead_end.detected` (`kind`, `taskIds`, `approach`) and sets `status.json` `deadEnd`
 (`kind`, `tasks`, `approach`, `state`: `resolving` | `escalated`); the key is absent when
-there is no dead end. An unreachable plan never enters review, whatever the setting, and
-spends no cure pass. `job.yaml` `dead_end` is `resolve` (default) or `pause` (`ralphctl
+there is no dead end. An unreachable plan never enters review, asks no hat and
+spends no cure pass: it parks. For the other three, `job.yaml` `dead_end` is `resolve` (default) or `pause` (`ralphctl
 start --dead-end`, `resume --dead-end`, recorded with `dead_end_source`). With `pause`,
-`unreachable` and `validation_exhausted` park in `awaiting_input` (`pauseReason` is the findings park's key,
-`inputQuestion.kind: dead_end`, a question naming the kind and
-the tasks, never expiring); `ralphctl answer <run>` releases it and the worker loop
+`validation_exhausted` parks. Every dead end parks through one function
+(`_park_for_dead_end`) in `awaiting_input` (`pauseReason` is the findings park's key,
+`inputQuestion.kind: dead_end`, a question naming the kind, the waiting and the dead
+tasks, what the engine saw and the commands that answer it, which `ralphctl status`
+prints; it never expires); `ralphctl answer <run>` releases it and the worker loop
 re-reads the plan, parking again if it is still stuck. Under `pause`, `no_selectable` and
-`stagnation` keep their 0.40 behaviour. With `resolve`, every dead end goes to the
+`stagnation` keep their 0.40 behaviour. With `resolve`, each of the three goes to the
 resolver first, at the point it is detected (v0.41 C): `validation_exhausted` right after
 the verify that exhausted the task (ending that verify batch), before the scheduler picks
 another; `no_selectable` before the graph-fault replan; the no-progress guard once per
@@ -687,7 +690,7 @@ same approach (after the guard, in a new episode; at `no_selectable` only when t
 scheduler then has a task to select); an `escalate` reply parks the run on the dead-end
 park whatever the kind (`inputQuestion.deadEndKind` names it, `stagnation` and
 `no_selectable` included); whatever else comes back, a spent budget included, follows the
-kind's 0.40 fallback, and an `unreachable` plan parks.
+kind's 0.40 fallback.
 
 The resolver (v0.41 B) is the `resolver` hat (`engine/resolver.py`,
 `prompts/resolver.md`), a `MODEL_HATS` entry that runs where `review` runs unless

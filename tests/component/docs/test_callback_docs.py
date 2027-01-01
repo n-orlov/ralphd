@@ -317,7 +317,6 @@ def test_a_renamed_form_in_the_document_is_found(old, new):
     # a source event renamed
     ('event["type"] == "state"', 'event["type"] == "state.renamed"'),
     ('"input.parked"', '"input.waiting"'),
-    ('"dead_end.detected"', '"dead_end.found"'),
     ('case "task" ', 'case "task.status" '),
     ('"plan_review.rejected"', '"plan_review.refused"'),
     ('"approach.verdict_recorded"', '"approach.verdict"'),

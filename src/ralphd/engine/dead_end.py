@@ -1,4 +1,4 @@
-"""v0.41 A: dead ends -- the four places a run cannot move on its own.
+"""Dead ends (v0.41 A): the four places a run cannot move on its own.
 
 A *dead task* is `failed` or `skipped`; it never satisfies a `dependsOn`
 edge. A *blocked task* is a non-terminal task with a dead task anywhere in
@@ -17,10 +17,12 @@ Detection emits `dead_end.detected` (`kind`, `taskIds`, `approach`) and sets
 `deadEnd` on status.json (`kind`, `tasks`, `approach`, `state`:
 `resolving` | `escalated`). `deadEnd` is absent when there is none. This
 module holds the pure parts (vocabulary, the setting's validation, the
-payloads, the park question text); `LoopSupervisor` owns the effects.
+payloads, the park's question); `LoopSupervisor` owns the effects.
 """
 
 from __future__ import annotations
+
+import shlex
 
 KIND_UNREACHABLE = "unreachable"
 KIND_NO_SELECTABLE = "no_selectable"
@@ -36,10 +38,11 @@ DEFAULT_DEAD_END = SETTING_RESOLVE
 # Where the recorded value came from (`job.yaml`'s `dead_end_source`).
 DEAD_END_SOURCES = ("default", "template", "flag", "resume")
 
-# Under `pause` these two kinds park in `awaiting_input` for the operator;
-# the other two keep their 0.40 behaviour (the uncharged graph-fault replan,
-# the archive-and-replan of a stalled approach).
-PAUSE_PARKED_KINDS = (KIND_UNREACHABLE, KIND_VALIDATION_EXHAUSTED)
+# `unreachable` parks in `awaiting_input` under either setting (v0.46). The
+# setting decides about the other three: under `pause` these park too, and the
+# rest keep their 0.40 behaviour (the uncharged graph-fault replan, the
+# archive-and-replan of a stalled approach).
+PAUSE_PARKED_KINDS = (KIND_VALIDATION_EXHAUSTED,)
 
 STATE_RESOLVING = "resolving"
 STATE_ESCALATED = "escalated"
@@ -66,21 +69,94 @@ def record(kind: str, task_ids, approach, state: str) -> dict:
             "approach": approach, "state": state}
 
 
-def question_text(kind: str, task_ids, run_id: str) -> str:
-    """The park question of a dead end: names the kind and the tasks."""
-    ids = ", ".join(sorted(str(t) for t in task_ids)) or "(none named)"
-    what = {
-        KIND_UNREACHABLE: (
-            "the plan can no longer reach its end: a task failed or was "
-            "skipped, and the tasks that depend on it can never run"),
-        KIND_VALIDATION_EXHAUSTED: (
-            "a task used up its validation attempts and is now failed"),
-        KIND_NO_SELECTABLE: "no task can be selected",
-        KIND_STAGNATION: "the approach made no progress",
-    }.get(kind, "the run cannot move")
-    return (
-        f"run {run_id} reached a dead end ({kind}): {what}. "
-        f"Tasks involved: {ids}. Repair the plan (`ralphctl steer {run_id} "
-        f"...` or an edit of those tasks), then run `ralphctl answer "
-        f"{run_id}` so the run re-reads the plan; a plan that is still "
-        "stuck parks again.")
+_WHAT = {
+    KIND_UNREACHABLE: (
+        "the plan can no longer reach its end: a task failed or was "
+        "skipped, and the tasks that depend on it can never run"),
+    KIND_VALIDATION_EXHAUSTED: (
+        "a task used up its validation attempts and is now failed"),
+    KIND_NO_SELECTABLE: "no task can be selected",
+    KIND_STAGNATION: "the approach made no progress",
+}
+
+
+def _ids(ids) -> str:
+    return ", ".join(ids)
+
+
+def _steer_message(task_ids: list[str], waiting: dict[str, list[str]],
+                   dead_ids, depends_on: dict[str, list[str]]) -> str:
+    """The plan edit a supervisor asks for: one clause for each waiting task
+    with a dead task in its own `dependsOn` (the tasks further down the chain
+    are freed with it)."""
+    edits = []
+    for tid in waiting:
+        direct = [d for d in depends_on.get(tid, []) if d in dead_ids]
+        if direct:
+            edits.append(f"in dependsOn of task {tid} replace {_ids(direct)} "
+                         "with <task id>, or drop it")
+    if edits:
+        return "Change the plan: " + "; ".join(edits)
+    return (f"Change the plan: <what to change about task "
+            f"{_ids(task_ids) or 'id'}>")
+
+
+def question(kind: str, task_ids, run_id: str, tasks: list,
+             waiting: dict[str, list[str]], note: str | None = None) -> dict:
+    """What `inputQuestion` says about a dead end, beside the fields every
+    park has: the kind, the tasks (`waitingTasks`: what waits, and behind
+    which dead tasks; `deadTasks`: with their status), what the engine saw
+    (`saw`), the commands that answer it with the run's and the tasks' ids
+    (`commands`: `command` and `effect`), and all of it as `text`.
+
+    `waiting` maps each blocked task to the dead tasks it waits behind; those
+    behind none of `task_ids` are left out. `note` is appended to `saw`."""
+    ids = sorted(str(t) for t in task_ids)
+    by_id = {str(t["id"]): t for t in tasks
+             if isinstance(t, dict) and t.get("id") not in (None, "")}
+    dead = [{"taskId": tid, "status": by_id[tid]["status"],
+             **({"failureKind": by_id[tid]["failureKind"]}
+                if by_id[tid].get("failureKind") else {})}
+            for tid in ids
+            if by_id.get(tid, {}).get("status") in ("failed", "skipped")]
+    dead_ids = {d["taskId"] for d in dead}
+    behind = {tid: kept for tid, roots in sorted(waiting.items())
+              if (kept := [r for r in roots if r in dead_ids])}
+
+    saw = [_WHAT.get(kind, "the run cannot move")]
+    saw += [f"task {d['taskId']} is {d['status']}"
+            + (f" ({d['failureKind']})" if d.get("failureKind") else "")
+            for d in dead]
+    saw += [f"task {tid} waits behind {_ids(roots)}"
+            for tid, roots in behind.items()]
+    if not dead and not behind:
+        saw.append(f"tasks involved: {_ids(ids) or '(none named)'}")
+    if note:
+        saw.append(note)
+
+    run = shlex.quote(run_id)
+    commands = [
+        {"command": f"ralphctl amend {run} {shlex.quote(d['taskId'])} "
+                    "--reopen --file <file>",
+         "effect": f"do task {d['taskId']} again with the criteria in <file>; "
+                   "this releases the park, no `answer` is needed"}
+        for d in dead if d["status"] == "failed"]
+    message = _steer_message(ids, behind, dead_ids, {
+        tid: [str(d) for d in by_id.get(tid, {}).get("dependsOn") or []]
+        for tid in behind})
+    commands += [
+        {"command": f"ralphctl steer {run} {shlex.quote(message)}",
+         "effect": "ask for a plan edit; it is made once the park is "
+                   "answered, so send the next command too"},
+        {"command": f"ralphctl answer {run}",
+         "effect": "the run re-reads the plan and goes on; a plan that is "
+                   "still stuck parks again"}]
+    text = "\n".join(
+        [f"run {run_id} reached a dead end ({kind}): {'; '.join(saw)}.",
+         "Answer with:",
+         *(f"  {c['command']}\n      {c['effect']}" for c in commands)])
+    return {"deadEndKind": kind, "tasks": ids,
+            "waitingTasks": [{"taskId": tid, "behind": roots}
+                             for tid, roots in behind.items()],
+            "deadTasks": dead, "saw": "; ".join(saw), "commands": commands,
+            "text": text}
