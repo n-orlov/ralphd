@@ -1,8 +1,11 @@
 """A second kill, and a power loss, everywhere in the rest of an upgrade of b1's catalogue (B.5) that a kill
 left with its journal named and its position not stored: the next start ends in the same stores as an upgrade
-that nothing ended. `b1_stores` has the installation and the process that is killed."""
+that nothing ended. `b1_stores` has the installation and the process that is killed. The steps are dealt to
+this module, `test_dist_upgrade_b1_rekills_1.py` and `test_dist_upgrade_b1_rekills_2.py`."""
 
 from __future__ import annotations
+
+import sys
 
 import pytest
 
@@ -33,12 +36,38 @@ def test_the_steps_of_the_rest_of_an_upgrade_are_those_that_are_killed(tmp_path,
     one.stores()
 
 
-@pytest.mark.parametrize("loss", ["killed", "power-lost"])
-@pytest.mark.parametrize("k", range(1, len(REST) + 1), ids=[f"{k}-{s[0]}" for k, s in enumerate(REST, 1)])
-def test_a_second_kill_in_the_rest_of_the_upgrade_changes_nothing(
-    tmp_path, capsys, without_a_kill, k, loss  # noqa: F811
-):
+SLICES = 3  # the steps are dealt into this many modules
+
+
+def of_slice(part: int) -> pytest.MarkDecorator:
+    """The steps of the rest that the `part`-th module kills at."""
+    ks = range(1, len(REST) + 1)[part::SLICES]
+    return pytest.mark.parametrize("k", ks, ids=[f"{k}-{REST[k - 1][0]}" for k in ks])
+
+
+def a_second_kill(tmp_path, capsys, without_a_kill, k, loss) -> None:  # noqa: F811
     one = Installation(tmp_path / "one")
     killed(one, "ahead-of-the-position")
     killed(one, f"after-{k}", loss)
     ends_as_without(one, capsys, without_a_kill)
+
+
+@pytest.mark.parametrize("loss", ["killed", "power-lost"])
+@of_slice(0)
+def test_a_second_kill_in_the_rest_of_the_upgrade_changes_nothing(
+    tmp_path, capsys, without_a_kill, k, loss  # noqa: F811
+):
+    a_second_kill(tmp_path, capsys, without_a_kill, k, loss)
+
+
+def test_every_step_of_the_rest_is_killed_at_in_one_module():
+    from tests.component.distributed import test_dist_upgrade_b1_rekills_1 as second
+    from tests.component.distributed import test_dist_upgrade_b1_rekills_2 as third
+
+    found = []
+    for module in (sys.modules[__name__], second, third):
+        [mark] = [
+            one for one in module.test_a_second_kill_in_the_rest_of_the_upgrade_changes_nothing.pytestmark
+            if one.args[0] == "k"]
+        found += mark.args[1]
+    assert sorted(found) == list(range(1, len(REST) + 1))

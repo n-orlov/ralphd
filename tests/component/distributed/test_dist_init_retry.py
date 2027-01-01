@@ -1,6 +1,7 @@
 """A retry of `--init` (A.3) over an unfinished store, interrupted a second time at each of its steps: the
-`--init` after it ends as one without a kill, with the same two ids. Over stores that have their names:
-`test_dist_init_retry_named.py`.
+`--init` after it ends as one without a kill, with the same two ids. Here over a mark alone; over
+an unfinished journal or catalogue: `test_dist_init_retry_journal.py` and `test_dist_init_retry_catalogue.py`;
+over stores that have their names: `test_dist_init_retry_named.py`.
 """
 
 from __future__ import annotations
@@ -39,7 +40,7 @@ LEFT = {
 }
 # the second interruption: a kill, or a power loss
 LOSSES = {"killed": None, "power-lost": LOST}
-SLICES = 3  # the points of a retry are dealt into this many items
+SLICES = 8  # the points of a retry are dealt into this many items
 
 
 def left_by_the_first(root: Path, left: tuple) -> World:
@@ -73,6 +74,13 @@ def interrupted_at_each_step(root: Path, left: tuple, loss, part: int) -> None:
 
 @pytest.mark.parametrize("part", range(SLICES))
 @pytest.mark.parametrize("loss", LOSSES.values(), ids=LOSSES)
-@pytest.mark.parametrize("which", LEFT)
+@pytest.mark.parametrize("which", ["a-mark-alone"])
 def test_a_retry_that_is_interrupted_at_each_step_is_finished_by_the_next(tmp_path, which, loss, part):
     interrupted_at_each_step(tmp_path, LEFT[which], loss, part)
+
+
+def test_every_unfinished_store_has_its_module():
+    from tests.component.distributed import test_dist_init_retry_catalogue as catalogue
+    from tests.component.distributed import test_dist_init_retry_journal as journal
+
+    assert ["a-mark-alone", journal.WHICH, catalogue.WHICH] == list(LEFT)

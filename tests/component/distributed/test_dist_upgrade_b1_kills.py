@@ -1,5 +1,7 @@
 """A kill and a power loss everywhere in the upgrade of b1's catalogue (B.5): the next start ends in the same
-stores as an upgrade that nothing ended. A second kill in the rest of it is in `test_dist_upgrade_b1_rekills.py`.
+stores as an upgrade that nothing ended. Here the process alone is killed; with the power lost:
+`test_dist_upgrade_b1_kills_power_lost.py` and `test_dist_upgrade_b1_kills_names_kept.py`. A second kill in the
+rest of it is in `test_dist_upgrade_b1_rekills.py`.
 `b1_stores` has the installation and the process that is killed."""
 
 from __future__ import annotations
@@ -54,9 +56,23 @@ def test_the_steps_of_an_upgrade_are_those_that_are_killed(tmp_path, capsys):
     one.stores()
 
 
-@pytest.mark.parametrize("loss", LOSSES)
-@pytest.mark.parametrize("where", [*KILLS, *STATEMENTS], ids=_ids)
-def test_the_next_start_after_a_kill_ends_as_an_upgrade_without_it(tmp_path, capsys, without_a_kill, where, loss):  # noqa: F811
+def the_next_start_after_a_kill(tmp_path, capsys, without_a_kill, where, loss) -> None:  # noqa: F811
     one = Installation(tmp_path / "one")
     killed(one, where, loss)
     ends_as_without(one, capsys, without_a_kill)
+
+
+WHERE = [*KILLS, *STATEMENTS]
+
+
+@pytest.mark.parametrize("loss", ["killed"])
+@pytest.mark.parametrize("where", WHERE, ids=_ids)
+def test_the_next_start_after_a_kill_ends_as_an_upgrade_without_it(tmp_path, capsys, without_a_kill, where, loss):  # noqa: F811
+    the_next_start_after_a_kill(tmp_path, capsys, without_a_kill, where, loss)
+
+
+def test_every_loss_has_its_module():
+    from tests.component.distributed import test_dist_upgrade_b1_kills_names_kept as names_kept
+    from tests.component.distributed import test_dist_upgrade_b1_kills_power_lost as power_lost
+
+    assert ["killed", power_lost.LOSS, names_kept.LOSS] == list(LOSSES)

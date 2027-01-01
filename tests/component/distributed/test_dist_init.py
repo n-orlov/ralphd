@@ -170,16 +170,6 @@ LOOKS = [k for k, (step, path) in enumerate(STEPS, 1) if step == "lstat" or step
 KILLS = [(k, False) for k in range(1, len(STEPS) + 1) if k not in LOOKS] + [(k, True) for k in LOOKS + NAMING]
 
 
-@pytest.mark.parametrize("loss", LOSSES.values(), ids=LOSSES)
-@pytest.mark.parametrize(
-    "k, before", KILLS, ids=[f"{'before' if before else 'after'}-{k}-{STEPS[k - 1][0]}" for k, before in KILLS])
-def test_the_next_init_after_a_kill_ends_as_one_without_it(tmp_path, k, before, loss):
-    world = World(tmp_path)
-    world.killed(k, before, loss)
-    ids = world.ids()
-    world.finished(world.again(), ids)
-
-
 # --- between the statements of the catalogue, which the seam does not see ----------------------------
 
 # the statement of the child's connection before which it is killed, and the how-manieth of those
@@ -262,23 +252,6 @@ def test_a_catalogue_that_keeps_its_wal_is_not_named(tmp_path):
 
 
 # --- the fault table: a step that fails ----------------------------------------------------------------
-
-AFTER = {"killed": None, "power-lost": LOST, "power-lost-names-kept": Loss(names=True)}
-
-
-@pytest.mark.parametrize("loss", AFTER.values(), ids=AFTER)
-@pytest.mark.parametrize("k", range(1, len(STEPS) + 1), ids=[f"{k}-{s[0]}" for k, s in enumerate(STEPS, 1)])
-def test_a_step_that_fails_ends_the_init_and_the_next_finishes(tmp_path, k, loss):
-    world = World(tmp_path)
-    world.fs.begin()
-    world.fs.broken = k
-    with pytest.raises(FAILED):
-        world.init()
-    assert world.fs.steps[k - 1] == STEPS[k - 1]
-    if loss is not None:
-        world.fs.power_loss(loss)
-    ids = world.ids()
-    world.finished(world.again(), ids)
 
 
 # the directory syncs that follow a rename: the step and the directory

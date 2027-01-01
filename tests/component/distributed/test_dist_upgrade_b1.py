@@ -38,7 +38,7 @@ from tests.component.distributed.b1_stores import (
 )
 from tests.component.distributed.test_dist_init import MIGRATIONS, committed
 from tests.component.distributed.test_dist_loopback import NODE, RUN, loopback
-from tests.event_wait import wait_for_event_async
+from tests.event_wait import wait_bound, wait_for_event_async
 
 pytestmark = pytest.mark.component
 
@@ -189,10 +189,18 @@ def test_the_upgrade_takes_the_catalogue_that_b1s_own_processes_write(tmp_path, 
             await one.join()
             await one.linked()
             fails = {"events": 2, "hold_at": 1, "hold_timeout": 600, "outcome": "failed"}
-            await one.ask("submit", id="s-1", run=RUN, payload=fails, node=NODE)
+            # on the socket from this process: a client's process for each request is most of the test's time
+            async def ask(verb: str, **arguments):
+                return await asyncio.to_thread(one.look, verb, **arguments)  # the relay goes on meanwhile
+
+            await ask("submit", id="s-1", run=RUN, payload=fails, node=NODE)
             await one.committed(1)
             for name, kind in (("note-1", "note"), ("release-1", "release")):
-                await one.command(name, kind)
+                async def answered(name=name, kind=kind) -> None:
+                    while (await ask("command", id=name, run=RUN, kind=kind, arguments={}))["state"] == "pending":
+                        pass
+
+                await asyncio.wait_for(answered(), wait_bound())
 
             def settled() -> bool | None:
                 return bool(one.look("catalogue")["completion_pending"]) or None
