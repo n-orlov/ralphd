@@ -350,11 +350,11 @@ ralphctl start --prd <file|-> [options]
 | `--peer-plan-review` | off | opt-in peer plan-review gate (task 018, PRD requirement K, #101): a peer model approves or objects to the plan before `worker` starts, bounded by `peer_plan_review_max_revisions` revision round trips. Written to the run's `job.yaml` as `peer_plan_review` and visible in `GET /config` (`flags.peerPlanReview`); no `resume` equivalent -- like `--vigilant`/`--reflect`, it is a `start`-time choice only, replayed unchanged by `job.yaml` on every later `resume` |
 | `--peer-verdict-gate` | off | opt-in, genuinely blind peer verdict gate (task 020, PRD requirement L, #101): a second, independent peer model re-verifies completed work before terminal success. Written to the run's `job.yaml` as `peer_verdict_gate` and visible in `GET /config` (`flags.peerVerdictGate`); no `resume` equivalent, for the same reason `--peer-plan-review` has none |
 | `--mid-plan-review` | off | opt-in mid-plan review episode (task 022, PRD requirement K.2, #169): once per approach, once a declared fraction (`loop.MID_PLAN_REVIEW_FRACTION`) of the plan has already reached terminal-success, run one review iteration scoped to those requirements, opening a cure task per blocking finding through the existing cure machinery (`state.insert_cure_tasks`, the same path an ordinary review's own cure pass takes). Written to the run's `job.yaml` as `mid_plan_review` and visible in `GET /config` (`flags.midPlanReview`); no `resume` equivalent, for the same reason the two peer gates above have none. On a phased plan (one that declares `phases`) it has no effect: the phase review judges the same work, so the episode never runs and the engine emits `mid_plan_review.suppressed_phased` once per phased approach (with the flag on or off), once across a restart |
-| `--confirm-last-cure-pass` | off | ask the operator before the last cure round (v0.43 requirement A.8; job.yaml `confirm_last_cure_pass`, visible in `GET /config` as `flags.confirmLastCurePass`; no `resume` equivalent). With it on, a rejection from review or the peer verdict gate, at phase or final scope, that the rejection ladder would cure parks the run in `awaiting_input` instead when exactly one round is left of the approach's cure allowance (review's and the gate's passes share it): `inputQuestion.trigger` is `last_cure_pass`, and the question names the blocking findings and says this is the last round. The ladder's other steps keep their priority (a waiver, a reviewer escalation, an incurable finding, a spent allowance and a spent budget never reach it), and a mid-plan review and a run started with `--no-operator-input-needed-pause` are never intercepted. Answers: `ralphctl answer <run>` with no `--cure-rounds` (and no `--approaches`), like the input timeout, starts that last round from the existing allowance and grants none; `--cure-rounds K` keeps its ordinary meaning (add K rounds, cure); `--cure-rounds 0` and `--approaches +N` replan as at any park; waiving every finding is a pass; the hub's cure action sends no number of rounds on this trigger. The allowance is checked again at the answer and at the timeout: a budget change while parked that left no round replaces the question with the ordinary spent-rounds park (a fresh timer, whose expiry then takes the next-approach or exhaustion outcome) |
+| `--confirm-last-cure-pass` | off | ask the operator before the last cure round (v0.43 requirement A.8; job.yaml `confirm_last_cure_pass`, visible in `GET /config` as `flags.confirmLastCurePass`; no `resume` equivalent). With it on, a rejection from review or the peer verdict gate, at phase or final scope, that the rejection ladder would cure parks the run in `awaiting_input` instead when exactly one round is left of the approach's cure allowance (review's and the gate's passes share it): `inputQuestion.trigger` is `last_cure_pass`, and the question names the blocking findings and says this is the last round. The ladder's other steps keep their priority (a waiver, a reviewer escalation, an incurable finding, a spent allowance and a spent budget never reach it), and a mid-plan review is never intercepted. Answers: `ralphctl answer <run>` with no `--cure-rounds` (and no `--approaches`) starts that last round from the existing allowance and grants none; `--cure-rounds K` keeps its ordinary meaning (add K rounds, cure); `--cure-rounds 0` and `--approaches +N` replan as at any park; waiving every finding is a pass; the hub's cure action sends no number of rounds on this trigger. The allowance is checked again at the answer: a budget change while parked that left no round replaces the question with the ordinary spent-rounds park |
 | `--pre-review-gate CMD` | unset | run the project's own strict gate (lint, complexity, coverage) before the confirmation review (v0.43 requirement A.3; job.yaml `pre_review_gate_cmd`, visible in `GET /config` as `flags.preReviewGateCmd`; no `resume` equivalent). The engine runs `CMD` with `/bin/sh -c` in the workspace, as the agent user with the agent's scrubbed environment, once a granted cure pass of the final review, a phase review or the peer verdict gate has settled: its cure tasks and their replacements are `validated` (vigilant) or `completed` (otherwise); a reopened sweep and a retake are not waited for, and a mid-plan review or a petition remedy never runs it. It runs at the top of the worker pass. Until it ends, what the pass reopened (a sweep, a retake), every sweep task, a phase review that would be dispatched first and the confirmation review wait for it. A cure that a replacement supersedes, or one that was skipped, is no longer waited for; through a chain of replacements only the newest link is waited for, and a split cure's children are waited for in its place. A cure left `failed` with nothing to replace it never settles: no gate is run past it and neither the confirmation review, a phase review nor the held work is dispatched; the pass parks like an unreachable plan, naming the cure, until the plan is repaired (an accepted replacement validated in vigilant mode, completed otherwise); held work blocked behind the failed cure keeps it parked, and an answer that leaves the plan as it was parks it again rather than replanning. The same holds for a replacement that still reads `pending` but depends, directly or through other tasks, on a different cure left `failed` (or `skipped`) with nothing to replace it: it cannot move, so the park names that cure, and once a repair makes it reachable the gate runs once, after every surviving cure and replacement has settled and before the reopened sweep and the confirmation. A task deferred behind other tasks (`untilTasks`) that also carries a time bound or an `until` command is not blocked by a dead task it waits behind: the pass waits for that release instead of parking, and the gate runs once the released task settles; a deferral that waits on the dead task alone parks the pass naming it. Its timeout is the iteration cap or the job's remaining time, whichever is less; its output is scrubbed by the engine's secret redaction. The run emits `pre_review_gate.passed` or `pre_review_gate.failed` (exit status, `timedOut`, and on a failure the last 4,000 characters of output); the first failure of a pass inserts ONE repair task (not a review cure: no cure pass is charged and the pass's lineage and counters stand) whose description carries the exit status and the last 4,000 characters of output and asks the worker to make the gate pass. Once the worker completes it the engine reruns the gate instead of verify, in either mode: exit 0 validates the task, anything else completes it with the failure in its notes and no validation retry. A failed rerun inserts and parks nothing and releases the hold; the confirmation review's prompt then carries the exit status and the last 4,000 characters of output under `## Pre-review gate failed`. An abort ends the gate like an iteration, and a resume that finds it still running (or inside the rerun) runs it again; a rerun that had already ended has its recorded result applied instead, and a repair task recorded but not yet inserted is inserted, so a stopped engine never runs a third gate or releases the hold ahead of the repair. It is no iteration, and the gate and its repair add no cure-pass charge: the granted pass counts as its cure round as before. Unset, nothing changes |
-| `--input-timeout MINUTES` | template `input_timeout`, else the registry's `input_timeout_min`, else `60` | the input timeout: how long a run parked in `awaiting_input` waits for `ralphctl answer` before the engine takes the park's timeout outcome (see `ralphctl answer` below). `0` = never; a negative value exits `2`. Written to the run's `job.yaml` as `input_timeout_min` (always explicit); `ralphctl budget <run> --input-timeout N|+N` changes it live |
+| `--input-timeout MINUTES` | template `input_timeout`, else the registry's `input_timeout_min`, else `60` | the delay of a parked run's first reminder in minutes (see `ralphctl answer` below); nothing else happens when it passes. `0` = one reminder every 24 hours; a negative value exits `2`. Written to the run's `job.yaml` as `input_timeout_min` (always explicit); `ralphctl budget <run> --input-timeout N|+N` changes it live |
 | `--dead-end resolve\|pause` | template `dead_end`, else `resolve` | v0.41 A: what the run does at a no-progress dead end; the other kinds park in `awaiting_input` under either value. `resolve` (default) hands it to the resolver; `pause` does not (both behave as on 0.40; under `resolve` the resolver sees it first, its `escalate` reply parks the run on a `dead_end` question, and, when it has nothing to offer or its budget is spent, it follows the 0.40 replan). Written to job.yaml as `dead_end` with `dead_end_source` (`default`, `template`, `flag`, `resume`); an unknown value exits 2 naming the choices. `ralphctl resume <run> --dead-end resolve\|pause` changes it, and `ralphctl status` shows it (`dead end:  pause (source flag)`) once something set it (a run on the default prints no such line and has no `deadEndSetting` key under `--json`), with the dead end in progress, if any. `ralphctl status --json` carries how many times the resolver was dispatched as `deadEndResolutions` (`{run, tasks}`, v0.41 B.6; the budgets are `dead_end_resolutions`, default 6, and `dead_end_resolutions_per_task`, default 2, and a spent one escalates the next dead end to you without dispatching the resolver) |
-| `--no-operator-input-needed-pause` | on (this is the disable flag) | the rejection ladder's park (v0.36 requirement B; PRD A.1, #224): ON by default, unlike the two peer gates above -- a rejection with an incurable blocking finding, a reviewer escalation or spent cure rounds holds in `awaiting_input` with review's park key on `pauseReason` (SPEC.md §5.2's identifier table spells it), so an operator can answer it (`ralphctl answer <run-id>`; a ruling recorded with `ralphctl rule` does not answer it and a bare `ralphctl unpause` is refused) before that spend happens. This flag resolves the park at once with the outcome an unanswered park takes (archive and replan while an approach is left, else the `exhausted` (`approaches`) hold). The SAME flag also gates the peer verdict gate's own mirror (v0.27 requirement C.1, task 008; widened by cure task 002, this wave, to every blocking-set shape): a `verdict_gate` rejection parks with the gate's park key on `pauseReason` when a blocking finding is incurable or the current approach's cure rounds (`cure_pass_ceiling` plus any `budget --cure-passes` top-up, shared with review) are already spent -- whether the rejection's blocking findings are all curable, mixed, or all non-curable -- disabled by this same flag. Written to the run's `job.yaml` as `operator_input_needed_pause` (always an explicit `true`/`false`, unlike the two peer gates) and visible in `GET /config` (`flags.operatorInputNeededPause`); a `--template`'s own `operator_input_needed_pause:` key (SPEC.md §6.7) supplies the default when the flag is absent; no `resume` equivalent, for the same reason `--peer-plan-review`/`--peer-verdict-gate` have none |
+| `--no-operator-input-needed-pause` | none | accepted and without effect since v0.46: every run parks and waits for its answer. Still written to the run's `job.yaml` as `operator_input_needed_pause: false` |
 | `--model <id>` | profile default | model used by any hat with no per-hat override; falls back to the `--template`'s value, then the registry's `model` (`ralphctl config`), then the `--llm` profile's own `model:`. `router` (task 018, requirement E; rung order corrected task 003, #278 B.6) resolves `router_model` first, then the dedicated per-hat table entry (`model_overrides["router"]`/`models.router`), then the worker hat's own `trivial` tier (`model_tiers["worker"]["trivial"]`) when configured, then `model`; see `routerModel`/`routerTimeoutS` under `GET /config` (`docs/api.md`). `--fast-model` and `--model-strategy` (and `ralphctl config set model_strategy`/`fast_model`) are retired (task 006): the parser still recognises the flag names (hidden from `--help`) only so `start` can refuse them with exit `2` naming this `models:`/`model_overrides:` replacement, never a silent no-op; a job.yaml still carrying either legacy key from before task 006 is translated into an equivalent per-hat table at engine load time, never ignored |
 | `--no-route-tasks` | on (this is the disable flag) | task 003's router-assisted task-selection opt-out (#278 B.5): by default, once `engine.scheduler.pending_candidates` finds 2+ runnable tasks, the router picks which one to work next (`LoopSupervisor._route_task_selection`); this flag (or a `job.yaml` `route_task_selection: false` key) restores the fully deterministic pick, `engine.scheduler.select_next_task`'s own order, unconditionally. Written to the run's `job.yaml` as `route_task_selection` (always an explicit `true`/`false`) and visible in `GET /config`; no `resume` equivalent -- `resume` never rewrites this key, so the value a run started with is replayed unchanged on every later resume |
 | `--no-prd-brief` | on (this is the disable flag) | v0.40.2 (SPEC §4.8): by default the `brief` hat summarises the run's PRD once per PRD content (the composite PRD after a replan gets a fresh one) into `<run>/prd-brief.md`, and worker, task-verify and steer prompts carry it under `## The big picture: PRD brief` with an invitation to read the full PRD; this flag (or a `job.yaml` `prd_brief: false` key) turns that off. The brief hat's model is `models: {brief: ...}` / `brief_model`, else the router's; its harness falls back to the router's (the side call passes no thinking setting). Written to the run's `job.yaml` as `prd_brief` (always an explicit `true`/`false`) and visible in `GET /config` as `flags.prdBrief`; no `resume` equivalent, and resuming a run started before v0.40.2 (no key) turns the brief on |
@@ -2444,7 +2444,7 @@ finished.
 
 A ruling is recorded at any time and reaches both judges and planning, but it
 **never releases a park** (v0.36 requirement D.1): a run `awaiting_input` stays
-there until `ralphctl answer` (or the input timeout) leaves it, `ralphctl amend
+there until `ralphctl answer` leaves it, `ralphctl amend
 <run> <task> --reopen --file <ruling>` reopens a `failed` or `petitioned` task
 that a `dead_end` or `petition_hold` park names (v0.42 B.3; a reopen of a task the park
 does not name leaves it parked), or `ralphctl abort`
@@ -2489,8 +2489,7 @@ finding unwaived.
 
 A **`secret` question** (`inputQuestion.kind: secret`, `trigger: commit_secret`)
 is what a secret found in a commit parks the run on -- one of four non-findings parks
-(the petition hold, the dead end and the unchanged-review park below are the other three; all four take `--note-file`). It never expires (`expiresAt` is `null` whatever `input_timeout_min` is)
-and has one answer:
+(the petition hold, the dead end and the unchanged-review park below are the other three; all four take `--note-file`). It has one answer:
 
 | Option | Meaning |
 |--------|---------|
@@ -2587,35 +2586,21 @@ writer `LoopSupervisor.answer`, which emits `input.answered`. Exit `0` accepted
 unreachable · `5` refused (`409`: the run is not `awaiting_input`, or one of the
 two refusals above).
 
-**The input timeout (v0.36 requirement E).** A run nobody answers does not wait
-for ever. `input_timeout_min` (default `60`, in minutes; `0` = never) is set in
-`~/.ralphd/config.yaml` (`ralphctl config set input_timeout_min N`), per run by
-`ralphctl start --input-timeout N`, and live by `ralphctl budget <run>
---input-timeout N|+N`. The clock starts when the run enters `awaiting_input`;
-`inputQuestion.expiresAt` is an absolute time (`null` when the timeout is `0`).
-After a container restart the run stays `awaiting_input` and that time no longer
-applies: a park the engine finds at start waits for its answer, because only its
-own protected record of an accepted answer releases it.
-The run deadline is frozen for the whole park. On expiry the engine acts as if
-the operator had answered -- every finding accepted, none waived -- and emits
-`input.timed_out` naming the outcome; `inputQuestion.onTimeout` says which one
-the park will take:
-
-| Park | Outcome (`input.timed_out` `outcome`) |
-|------|---------|
-| `reviewer_escalation` or `last_cure_pass`, cure rounds left on this approach, every blocking finding curable | `cure_now`: no round is added, the run cures now from the remaining allowance on the same approach (no jump to a new approach) |
-| `cure_rounds_spent` or `incurable`, an approach left (a reviewer escalation over a `curable: false` finding also takes this row, since cure rounds cannot fix it) | `next_approach`: archive and replan the next approach over the same tree, as `ralphctl answer <run> --cure-rounds 0` does |
-| `cure_rounds_spent` or `incurable`, no approach left | `exhausted_approaches`: the run holds `exhausted` with `exhaustedBudget: approaches`; `ralphctl resume <run> --approaches +1` continues it |
-| `secret` | never expires: `expiresAt` is `null` whatever the setting |
+**A park waits.** Nothing is done to a parked run because time passed (v0.46):
+no park has a default action, `inputQuestion.expiresAt` is `null`, and the run
+is not cured, replanned or archived until somebody answers. A restart keeps the
+question, and the time spent parked does not count against the run deadline.
+`input_timeout_min` (default `60`, in minutes), set in `~/.ralphd/config.yaml`
+(`ralphctl config set input_timeout_min N`), per run by `ralphctl start
+--input-timeout N` and live by `ralphctl budget <run> --input-timeout N|+N`, is
+the delay of the first reminder below. A park an older engine wrote may carry an
+expiry; it does nothing.
 
 **Notifications of a parked run (v0.36 requirement E.4).** With a `notifier_url`
 configured, a park sends one message (run id, judge, trigger, each finding's
-clause with a one-line summary, `expiresAt`, the timeout outcome and the exact
-`ralphctl answer` command lines), the [reminders](#reminders-of-a-parked-run),
-and one message when the timeout fires naming the outcome taken (SPEC.md §12; a
-run with `operator_input_needed_pause: false` never parks and sends none). A
-notifier that errors, or none at all, never holds the run: the park still parks
-and the timeout still fires.
+clause with a one-line summary and the exact `ralphctl answer` command lines),
+then the [reminders](#reminders-of-a-parked-run) (SPEC.md §12). A notifier that
+errors, or none at all, never holds or fails the run.
 
 <a id="reminders-of-a-parked-run"></a>**Reminders.** A parked run reminds for as
 long as it is parked. The first reminder comes `input_timeout_min` after the
@@ -2627,9 +2612,7 @@ name the parked question by its id, one
 `reminder`, and one message to `notifier_url`. A restarted engine goes on with
 the series: whatever fell due while it was down is one reminder, and the gap runs
 from then. An answer ends the series and a later park starts a new one. A changed
-input timeout moves the first reminder while none has been sent. A park that
-still has a timeout gets the reminder that falls due with it just before the
-timeout's outcome is taken.
+input timeout moves the first reminder while none has been sent.
 
 A park a plan phase's gate raised (the phase review or its peer gate, SPEC.md
 §4.2) carries `inputQuestion.planPhase` and is answered the same way, inside
@@ -2640,8 +2623,7 @@ phase, waiving every blocking finding sets its gate `passed`, and
 A `last_cure_pass` park (`--confirm-last-cure-pass`, table above) is answered the same way, with one difference: `ralphctl answer <run>` with no `--cure-rounds` starts the one round that is left and grants none, because the question asked for exactly that.
 
 `--no-operator-input-needed-pause` (job.yaml `operator_input_needed_pause:
-false`) means the timeout fires at the moment of the park: the run never waits
-on findings, but still emits `input.parked` and `input.timed_out`.
+false`) is still accepted and has no effect: every run parks and waits.
 
 ### `ralphctl amend <run-id> <task-id> [text]`
 
@@ -2999,9 +2981,7 @@ refused (exit `5`) naming the command that does apply, before any HTTP call (an
 exhausted run's engine has exited, so the CLI reads `status.json`):
 
 - an `awaiting_input` run is **not unpaused**: it names `ralphctl answer
-  <run-id>`, because "carry on with what the engine would do" is the input
-  timeout's outcome, or `ralphctl answer <run-id> --cure-rounds 0` for an
-  operator who wants it at once. The escalation text and notification digest of
+  <run-id>`, because a park is left by an answer. The escalation text and notification digest of
   the two findings parks name `ralphctl answer`, never `unpause`.
 - an `exhausted` run is **not unpaused** either: it names `ralphctl resume
   <run-id> --iterations|--timeout|--approaches +N` for the budget that ran out.
@@ -3059,8 +3039,7 @@ full coverage.
 
 There is no one-shot "proceed" for a bare unpause any more (v0.36 requirement
 D.2): `status.json` no longer carries one, and the hub has no "resume without
-a ruling" button. Its meaning -- carry on with what the engine would do -- is
-the input timeout's outcome, or `ralphctl answer <run-id> --cure-rounds 0`.
+a ruling" button: a park is answered with `ralphctl answer <run-id>`.
 
 ### `ralphctl retry <run-id>`
 
@@ -3182,15 +3161,14 @@ resume like `--cure-passes`. A run that already ended on the ceiling is not
 live, so `budget` cannot reach it: use `ralphctl resume <run-id>
 --rate-limit-wait +N`.
 
-`--input-timeout` maps to `inputTimeoutMin`, the input timeout in minutes (`0`
-= never; same `+N|N` grammar, and a bare `0` is accepted). A run already
-`awaiting_input` has its `expiresAt` moved to the park time plus the new
-timeout. The CLI also writes the new value to the run's `job.yaml`
+`--input-timeout` maps to `inputTimeoutMin`, the delay of a park's first
+reminder in minutes (`0` = one every 24 hours; same `+N|N` grammar, and a bare
+`0` is accepted). A first reminder that has not been sent moves with it. The CLI also writes the new value to the run's `job.yaml`
 (`input_timeout_min`), so a resume keeps it:
 
 ```console
-$ ralphctl budget my-run --input-timeout +30    # half an hour longer to answer
-$ ralphctl budget my-run --input-timeout 0      # never auto-proceed
+$ ralphctl budget my-run --input-timeout +30    # first reminder half an hour later
+$ ralphctl budget my-run --input-timeout 0      # one reminder every 24 hours
 ```
 
 `--spend HAT=…` and `--spend-approach HAT=…` change a spend cap (v0.39, #321;
@@ -4573,7 +4551,7 @@ Registry-wide defaults (PRD req 25), persisted at `<registry>/config.yaml`
 (`true`/`false` — validated on `set` and stored as a real boolean; the
 registry-wide default for `start --auto-resume`), `price_strategy`
 (`none`/`aws` — validated on `set`; the registry-wide default for
-`start --price-strategy`), `input_timeout_min` (minutes, `0` = never; validated
+`start --price-strategy`), `input_timeout_min` (minutes before a park's first reminder, `0` = one every 24 hours; validated
 on `set` as a non-negative number; the registry-wide default for
 `start --input-timeout`), and the two keys that decide which models a job
 runs (#52): `model` (any pi `provider/model-id` string, used by any hat with
@@ -5560,16 +5538,11 @@ linked iteration directory, answers as an absent one does.
   `{id, severity, clause, evidence, cured_when, invalidates}` with the whole
   evidence — and
   `consequence` — `taskIdsValidatedToPending`, `insertCount`,
-  `costSpentThisApproach`, `tokensSpentThisApproach`, and
-  `nextStepIfUnanswered` (`"cure_pass"` \| `"archive_and_replan"` \|
-  `"finishing"`, docs/api.md §`operator_escalation`) naming which of the
-  three the pause is about to take if it is never answered — `"finishing"`
-  (cure task cure-01-05, PRD v0.27 requirement C.4, DoD 3) only when this
-  approach is also the run's last (`replanAvailable: false`): the pause
-  archives this approach either way, but ends the run instead of
-  replanning a fresh one. Task 011 (v0.27 requirement C.4, #275), extended
+  `costSpentThisApproach`, `tokensSpentThisApproach` (and, on a run of an
+  older engine, `nextStepIfUnanswered`). Task 011 (v0.27 requirement C.4,
+  #275), extended
   by cure task cure-01-05 and widened once more by task 003 (this wave):
-  the preview itself always names that SAME edge, `insertCount: 0`/
+  the preview itself says what the engine will do, `insertCount: 0`/
   `taskIdsValidatedToPending: []` whenever a cure pass would otherwise
   show but no cure pass will actually run — the current approach's cure
   rounds (`cure_pass_ceiling` plus its `--cure-passes` top-ups, shared by

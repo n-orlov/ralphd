@@ -151,7 +151,7 @@ def _park_cases(judge):
 def _parks(tmp_path, judge):
     for index, (case, extra, trigger) in enumerate(_park_cases(judge)):
         sup = _sup(tmp_path / f"case{index}", judge,
-                   operator_input_needed_pause=True, **extra)
+                   replan_at_parks=False, **extra)
         outcome = asyncio.run(sup._run_phase_review("one"))
         assert outcome == ("advance", "paused", PARK_REASON), case
         status = sup.run.read_status()
@@ -511,7 +511,7 @@ def test_a_review_with_no_verdict_keeps_the_earlier_rounds_records(tmp_path):
 
 def _parked_sup(tmp_path, **cfg):
     """Phase one parked on spent cure rounds over the two curable findings."""
-    sup = _sup(tmp_path, "review", operator_input_needed_pause=True,
+    sup = _sup(tmp_path, "review", replan_at_parks=False,
                cure_pass_ceiling=0, **cfg)
     assert asyncio.run(sup._run_phase_review("one")) == (
         "advance", "paused", PARK_REASON)
@@ -591,7 +591,7 @@ def test_a_parked_phase_is_answered_through_the_dispatch_loop(tmp_path):
     sup = _supervisor(
         tmp_path, {"planning": [_plan], "worker": [_worker],
                    "review": [judges.review]},
-        operator_input_needed_pause=True, cure_pass_ceiling=0)
+        replan_at_parks=False, cure_pass_ceiling=0)
 
     async def drive():
         watch = StatusWatch(sup.run)

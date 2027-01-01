@@ -668,7 +668,7 @@ def test_an_early_verified_checkpoint_asks_the_form_reverification_question(
     debt). Without the waiver the record is still eligible and success is
     deferred to the worker, exactly as on the ordinary VERIFIED edge."""
     sup = _supervisor(tmp_path, _plan(pending=False)[:1],
-                      operator_input_needed_pause=True)
+                      replan_at_parks=False)
     _no_park(sup)
     runner = attach_runner(sup, ScriptedRunner({
         "review": [_reject_elsewhere_and_refute, _checkpoint_then_timeout]}))

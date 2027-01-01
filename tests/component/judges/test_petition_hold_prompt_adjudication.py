@@ -178,7 +178,7 @@ def test_a_fruitless_episode_parks_awaiting_input_without_routing_to_review(tmp_
     assert snapshot["state"] == "awaiting_input"
     question = snapshot["inputQuestion"]
     assert question["kind"] == "petition_hold"
-    assert question["expiresAt"] is None and question["onTimeout"] == "never"
+    assert question["expiresAt"] is None and "onTimeout" not in question
     # not a review hand-off: the worker never advanced to `review`.
     assert snapshot.get("pauseReason") == "petition_hold"
     assert "worker" not in runner.phases_seen

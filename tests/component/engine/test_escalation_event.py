@@ -52,11 +52,8 @@ def _events(sup, type_: str | None = None) -> list[dict]:
             if type_ is None or e["type"] == type_]
 
 
-def _question(sup, kind: str, trigger: str, *, expires: bool) -> dict:
-    minutes = state.DEFAULT_INPUT_TIMEOUT_MIN
-    return {"kind": kind, "trigger": trigger,
-            "expiresAt": (state.utc_from_epoch(NOW + minutes * 60)
-                          if expires else None)}
+def _question(sup, kind: str, trigger: str) -> dict:
+    return {"kind": kind, "trigger": trigger, "expiresAt": None}
 
 
 class _AtThePark(Exception):
@@ -75,7 +72,7 @@ def _commit_secret(tmp_path, **cfg):
 
     return sup, drive, dict(
         reason="commit_secret",
-        question=_question(sup, "secret", "commit_secret", expires=False))
+        question=_question(sup, "secret", "commit_secret"))
 
 
 def _operator_input_needed(tmp_path, **cfg):
@@ -87,8 +84,7 @@ def _operator_input_needed(tmp_path, **cfg):
 
     return sup, drive, dict(
         reason="operator_input_needed",
-        question=_question(sup, "findings", "cure_rounds_spent",
-                           expires=True))
+        question=_question(sup, "findings", "cure_rounds_spent"))
 
 
 def _gate_operator_input_needed(tmp_path, **cfg):
@@ -100,12 +96,11 @@ def _gate_operator_input_needed(tmp_path, **cfg):
 
     return sup, drive, dict(
         reason="verdict_gate_operator_input_needed",
-        question=_question(sup, "findings", "cure_rounds_spent",
-                           expires=True))
+        question=_question(sup, "findings", "cure_rounds_spent"))
 
 
 def _phase_gate(tmp_path, **cfg):
-    sup = _supervisor(tmp_path, operator_input_needed_pause=True, **cfg)
+    sup = _supervisor(tmp_path, replan_at_parks=False, **cfg)
 
     def drive():
         asyncio.run(sup._park_phase_gate(
@@ -114,8 +109,7 @@ def _phase_gate(tmp_path, **cfg):
 
     return sup, drive, dict(
         reason="phase_gate_operator_input_needed", planPhase="build",
-        question=_question(sup, "findings", "cure_rounds_spent",
-                           expires=True))
+        question=_question(sup, "findings", "cure_rounds_spent"))
 
 
 def _last_cure_pass(tmp_path, **cfg):
@@ -126,8 +120,7 @@ def _last_cure_pass(tmp_path, **cfg):
 
     return sup, drive, dict(
         reason="operator_input_needed",
-        question=_question(sup, "findings", ladder.TRIGGER_LAST_CURE_PASS,
-                           expires=True))
+        question=_question(sup, "findings", ladder.TRIGGER_LAST_CURE_PASS))
 
 
 def _replaced_last_cure_pass(tmp_path, **cfg):
@@ -144,8 +137,7 @@ def _replaced_last_cure_pass(tmp_path, **cfg):
 
     return sup, drive, dict(
         reason="operator_input_needed",
-        question=_question(sup, "findings", "cure_rounds_spent",
-                           expires=True))
+        question=_question(sup, "findings", "cure_rounds_spent"))
 
 
 def _verified_unchanged(tmp_path, **cfg):
@@ -159,8 +151,7 @@ def _verified_unchanged(tmp_path, **cfg):
 
     return sup, drive, dict(
         reason="verified_unchanged",
-        question=_question(sup, "verified_unchanged", "verified_unchanged",
-                           expires=False))
+        question=_question(sup, "verified_unchanged", "verified_unchanged"))
 
 
 def _petition_held(tmp_path, **cfg):
@@ -193,8 +184,7 @@ def _petition_hold(tmp_path, **cfg):
 
     return sup, drive, dict(
         reason="petition_hold", taskIds=["001"],
-        question=_question(sup, "petition_hold", "petition_hold",
-                           expires=False))
+        question=_question(sup, "petition_hold", "petition_hold"))
 
 
 def _dead_end_park(tmp_path, **cfg):
@@ -205,7 +195,7 @@ def _dead_end_park(tmp_path, **cfg):
 
     return sup, drive, dict(
         reason="dead_end", taskIds=["001", "002"],
-        question=_question(sup, "dead_end", "dead_end", expires=False))
+        question=_question(sup, "dead_end", "dead_end"))
 
 
 def _dead_end_escalation(reason: str):
@@ -242,34 +232,7 @@ def _reminder(tmp_path, **cfg):
 
     return sup, drive, dict(
         stage="reminder", reason="cure_rounds_spent",
-        question=_question(sup, "findings", "cure_rounds_spent",
-                           expires=True))
-
-
-def _input_timeout(tmp_path, **cfg):
-    sup = _supervisor(tmp_path, **cfg)
-    _park_on_findings(sup)
-
-    def drive():
-        sup._carry_out_input_timeout()
-
-    return sup, drive, dict(
-        stage="timed_out", reason="cure_rounds_spent",
-        question=_question(sup, "findings", "cure_rounds_spent",
-                           expires=True))
-
-
-def _phase_input_timeout(tmp_path, **cfg):
-    sup = _supervisor(tmp_path, **cfg)
-    _park_on_findings(sup, plan_phase="build")
-
-    def drive():
-        asyncio.run(sup._carry_out_phase_input_timeout())
-
-    return sup, drive, dict(
-        stage="timed_out", reason="cure_rounds_spent", planPhase="build",
-        question=_question(sup, "findings", "cure_rounds_spent",
-                           expires=True))
+        question=_question(sup, "findings", "cure_rounds_spent"))
 
 
 DEFERRED_PLAN = [{"id": "001", "title": "waits", "status": "pending",
@@ -302,8 +265,6 @@ ROWS = {
     "_escalate_dead_end-budget": _dead_end_escalation("budget"),
     "_escalate_dead_end-contract": _dead_end_escalation("contract"),
     "_send_input_reminder": _reminder,
-    "_take_input_timeout_outcome": _input_timeout,
-    "_carry_out_phase_input_timeout": _phase_input_timeout,
 }
 
 
@@ -312,14 +273,12 @@ REPORTS = {
     "_say_operator_needed": ("deferred_wait.operator_needed",),
     "_escalate_dead_end-budget": ("dead_end.escalated",),
     "_escalate_dead_end-contract": ("dead_end.escalated",),
-    "_take_input_timeout_outcome": ("input.timed_out",),
-    "_carry_out_phase_input_timeout": ("input.timed_out",),
 }
 
 
 def _assert_follows_what_it_reports(sup, row) -> None:
     """The event comes after the park or `operator_escalation` it reports, or
-    after the escalated dead end or the timeout."""
+    after the escalated dead end."""
     types = [e["type"] for e in _events(sup)]
     at = types.index(ESCALATION)
     wanted = REPORTS.get(row, ("input.parked", "operator_escalation"))
@@ -356,50 +315,6 @@ def test_a_resolver_escalation_gives_only_the_parks_event(tmp_path):
     assert (event["reason"], event["stage"]) == ("dead_end", "raised")
     assert "which way?" in event["text"]
     _assert_follows_what_it_reports(sup, "_park_for_dead_end")
-
-
-@pytest.mark.parametrize("row", ["_take_input_timeout_outcome",
-                                 "_carry_out_phase_input_timeout"])
-def test_a_timeouts_event_holds_the_question_the_engine_has_cleared(
-        tmp_path, row):
-    sup, drive, _ = ROWS[row](tmp_path)
-    parked = sup.run.read_status()["inputQuestion"]
-
-    drive()
-
-    assert not sup.run.read_status().get("inputQuestion")
-    [event] = _events(sup, ESCALATION)
-    assert event["question"] == {
-        key: parked[key] for key in ("kind", "trigger", "expiresAt")}
-
-
-def _timeout_at_park(sup):
-    sup._input_timeout_at_park(
-        "review", 1, "cure_rounds_spent", blocking=[dict(FINDING)],
-        signature=None)
-
-
-def _phase_timeout_at_park(sup):
-    asyncio.run(sup._park_phase_gate(
-        "build", "review", 1, ladder.Decision("park", "cure_rounds_spent"),
-        [dict(FINDING)]))
-
-
-@pytest.mark.parametrize("drive", [_timeout_at_park, _phase_timeout_at_park])
-def test_without_the_operator_pause_a_timeout_writes_no_event(
-        tmp_path, monkeypatch, drive):
-    posted: list[str] = []
-    monkeypatch.setattr(hat_tools, "_http_post_text",
-                        lambda url, text, timeout_s: (
-                            posted.append(text) or (200, None)))
-    sup = _supervisor(tmp_path, operator_input_needed_pause=False,
-                      notifier_url=NOTIFIER_URL)
-
-    drive(sup)
-
-    assert len(_events(sup, "input.timed_out")) == 1
-    assert _events(sup, ESCALATION) == []
-    assert posted == []
 
 
 def test_a_version_drift_message_writes_no_event(tmp_path, monkeypatch):
@@ -501,8 +416,7 @@ def test_a_working_notifier_is_sent_todays_reminder(tmp_path, monkeypatch):
 
     [event] = _events(sup, ESCALATION)
     question = event["question"]
-    outcome = sup._timeout_outcome_sentence(
-        sup.run.read_status()["inputQuestion"])
+    assert question["expiresAt"] is None
     parked = sup.run.read_status()["inputQuestion"]
     assert posted == ["\n".join([
         f"run {RUN_ID} is still parked in awaiting_input since "
@@ -510,8 +424,6 @@ def test_a_working_notifier_is_sent_todays_reminder(tmp_path, monkeypatch):
         f"waiting: {parked['questionId']}",
         "judge: review",
         "trigger: cure_rounds_spent",
-        f"expiresAt: {question['expiresAt']}",
-        f"if unanswered: {outcome}",
         f"answer: ralphctl answer {RUN_ID}",
     ])]
     assert event["text"] == posted[0]

@@ -27,7 +27,8 @@ import pytest
 from tests.conftest import RALPHD_ENGINE, wait_hold_entered
 from tests.docker_default import stub_client_calls, stub_client_env
 from tests.event_wait import scaled
-from tests.flowlib import answer_dead_end_parks, wait_engine_exit
+from tests.flowlib import (answer_dead_end_parks, replan_at_findings_parks,
+                           wait_engine_exit)
 
 
 # --------------------------------------------------------------------------
@@ -50,8 +51,9 @@ def test_happy_path_exit_mode(engine_factory):
 
 
 def test_review_rejection_starts_new_approach(engine_factory):
-    e = engine_factory(job={"on_complete": "exit"},
-                       stub_env={"STUB_REVIEW_FAILS": "1"})
+    e = engine_factory(job={"on_complete": "exit", "cure_pass_ceiling": 0},
+                       stub_env={"STUB_REVIEW_CURABLE_REJECT_COUNT": "1"})
+    replan_at_findings_parks(e)
     assert wait_engine_exit(e, timeout=60) == 0
     status = json.loads((e.run_dir / "status.json").read_text())
     assert status["state"] == "succeeded"

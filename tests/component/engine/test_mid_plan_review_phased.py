@@ -31,7 +31,7 @@ _supervisor = scripted_supervisor(
     run_id="mid-plan-review-phased", run_root="run", workspace="workspace",
     iterations=40, max_approaches=1, vigilant=True, on_complete="exit",
     infra_outage_budget_s=1000.0, mid_plan_review=True,
-    operator_input_needed_pause=False)
+    replan_at_parks=True)
 
 _CREDENTIAL_MARKERS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL")
 

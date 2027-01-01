@@ -132,7 +132,7 @@ _supervisor = lambda root, run_id, **cfg: make_supervisor(
              # its own `rejected_approach_left` outcome; task 014's own
              # edge has its own module
              # (`tests/test_operator_input_needed_pause.py`).
-             "operator_input_needed_pause": False, **cfg})
+             "replan_at_parks": True, **cfg})
 
 
 # ---------------------------------------------------------------------------

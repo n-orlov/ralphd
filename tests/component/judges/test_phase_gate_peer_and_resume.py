@@ -24,7 +24,7 @@ from tests.event_wait import scaled
 _supervisor = scripted_supervisor(
     run_id="phase-gate-peer", run_root="run", workspace="workspace",
     iterations=40, max_approaches=1, vigilant=False, on_complete="exit",
-    infra_outage_budget_s=1000.0, operator_input_needed_pause=False)
+    infra_outage_budget_s=1000.0, replan_at_parks=True)
 
 
 class _Judges:
@@ -247,7 +247,7 @@ def test_a_residual_only_rejection_is_still_held_by_the_ordinary_pass_preconditi
 def test_a_missing_or_invalid_findings_channel_is_never_a_pass(
         tmp_path, judge, sidecar):
     sup, _ = _phase_review_with(
-        tmp_path, judge, sidecar, operator_input_needed_pause=False,
+        tmp_path, judge, sidecar, replan_at_parks=True,
         infra_outage_budget_s=0.0, contract_retry_max=0)
     assert sup.run.read_tasks()["phases"][0]["gate"] != "passed"
     assert _events(sup, "phase_gate.passed") == []

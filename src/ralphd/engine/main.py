@@ -321,9 +321,7 @@ async def _amain(started: list) -> int:
     # `timed_out`, or `paused` on a reason v0.36 retired, is loaded as the
     # `exhausted` / `awaiting_input` state it now is. Runs before the startup
     # status write below so that write finds, and keeps, the migrated state.
-    run.migrate_legacy_stop_state(
-        timeout_min=cfg.input_timeout_min,
-        cure_pass_ceiling=cfg.cure_pass_ceiling)
+    run.migrate_legacy_stop_state(cure_pass_ceiling=cfg.cure_pass_ceiling)
 
     workspace = Path(os.environ.get("RALPHD_WORKSPACE_DIR", str(WORKSPACE_DIR)))
     workspace.mkdir(parents=True, exist_ok=True)

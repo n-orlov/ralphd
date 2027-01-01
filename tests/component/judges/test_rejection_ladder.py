@@ -48,7 +48,7 @@ _supervisor = supervisor_factory(
     run_id="rejection-ladder", cfg_defaults=False,
     status={"state": "running"},
     prd="# rejection ladder fixture PRD\n\nDo the thing.\n", max_approaches=3,
-    operator_input_needed_pause=True)
+    replan_at_parks=False)
 
 
 def _finding(curable: bool, clause: str, text: str = "still broken") -> dict:

@@ -538,24 +538,17 @@ class JobConfig:
     # pause seam, checked after every other rejection edge (incurable,
     # cure-pass-available, last-approach-curable, repeated-signature) keeps
     # its own precedence exactly as before, but strictly BEFORE `_archive_
-    # approach`/`_write_composite_prd` ever run. `ralphctl start
-    # --no-operator-input-needed-pause` sets this False and writes
-    # `operator_input_needed_pause: false` to the run's `job.yaml` --
-    # required, not optional (a job.yaml-only key would force the `start`
-    # -> `docker stop` -> edit -> `resume` dance this wave removes), so an
-    # unattended run that wants the pre-014 behaviour back can still ask
-    # for it at launch. This changes behaviour for every EXISTING job.yaml
-    # on upgrade and every unattended run that never sets the flag -- the
-    # operator's explicit ruling, and requirement A.7's notifier retry plus
-    # listing marker (a later task) are what make that safe.
+    # approach`/`_write_composite_prd` ever run. Since v0.46 every run parks
+    # (R5.5): `operator_input_needed_pause: false` and its start flag are
+    # still accepted and have no effect (R10.2).
     operator_input_needed_pause: bool = True
-    # v0.36 E.1: the input timeout, in minutes. How long a run parked in
-    # `awaiting_input` waits for `ralphctl answer` before the engine takes
-    # the park's timeout outcome (PRD E.3). `input_timeout_min` in
+    # v0.36 E.1: the input timeout, in minutes: the delay of a park's first
+    # reminder (R4.4). Nothing else happens when it passes (R5.4).
+    # `input_timeout_min` in
     # `~/.ralphd/config.yaml` supplies the fleet default; `ralphctl start
     # --input-timeout N` writes the run's own value to job.yaml and `ralphctl
     # budget <run> --input-timeout N|+N` changes it live (and in job.yaml).
-    # `0` = never. The default lives in `state.DEFAULT_INPUT_TIMEOUT_MIN`
+    # `0` = one reminder every 24 hours. The default lives in `state.DEFAULT_INPUT_TIMEOUT_MIN`
     # alone; `60` here only mirrors it for a dataclass default.
     input_timeout_min: float = 60
     # PRD v0.43 A.8: ask the operator before the last cure round. OFF by
@@ -564,8 +557,7 @@ class JobConfig:
     # left of the approach's shared allowance, parks `awaiting_input` with the
     # trigger `last_cure_pass` instead of starting the round on its own.
     # `ralphctl start --confirm-last-cure-pass` writes it to job.yaml. A
-    # mid-plan review and a run with `operator_input_needed_pause: false` are
-    # never intercepted.
+    # mid-plan review is never intercepted.
     confirm_last_cure_pass: bool = False
     # PRD v0.43 A.3: the project's own strict gate (lint, complexity,
     # coverage), a shell command run in the workspace as the agent user once

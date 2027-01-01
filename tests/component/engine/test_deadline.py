@@ -1458,7 +1458,7 @@ def test_a_rejecting_verdict_after_the_deadline_holds_the_run(tmp_path):
     sup = make_supervisor(
         tmp_path, run_id="task014-rejecting-verdict-past-deadline",
         max_approaches=2, approach=1, iterations_used=1, prd=True,
-        operator_input_needed_pause=False,
+        replan_at_parks=True,
         tasks=[{"id": "T1", "title": "do the thing", "successCriteria": "done",
                "status": "pending"}])
     attach_runner(sup, ScriptedRunner({
@@ -1735,7 +1735,7 @@ def test_operator_input_gate_rejection_after_the_deadline_holds_never_parks(tmp_
     sup = make_supervisor(
         tmp_path, run_id="cure0104-operator-gate-rejecting-past-deadline",
         max_approaches=2, approach=1, iterations_used=1, prd=True,
-        operator_input_needed_pause=True,
+        replan_at_parks=False,
         tasks=[{"id": "T1", "title": "do the thing", "successCriteria": "done",
                "status": "pending"}])
     sup.run.update_status(curePasses={"1": sup.cfg.cure_pass_ceiling})
@@ -1779,7 +1779,7 @@ def test_operator_input_gate_pause_still_parks_normally_in_budget(tmp_path):
     sup = make_supervisor(
         tmp_path, run_id="cure0104-operator-gate-in-budget-pause",
         max_approaches=2, approach=1, iterations_used=1, prd=True,
-        operator_input_needed_pause=True,
+        replan_at_parks=False,
         tasks=[{"id": "T1", "title": "do the thing", "successCriteria": "done",
                "status": "pending"}])
     sup.run.update_status(curePasses={"1": sup.cfg.cure_pass_ceiling})

@@ -534,7 +534,7 @@ TABLE: dict[str, tuple[Transition, ...]] = {
         # repair the absent-id edge, so this resumes straight back into
         # `worker` too.
         T("worker", "paused_resumed_unresolvable_edge"),
-        # PRD v0.37 D.3: the answer (or the lapsed timeout) of a park a
+        # PRD v0.37 D.3: the answer to a park a
         # phase's gate raised leaves `paused` for `worker` when it cures in
         # that phase or opens the gate (K = 0 goes to `replan` below).
         T("worker", "paused_resumed_phase_gate"),
@@ -821,8 +821,7 @@ PEER_VERDICT_GATE_DELTA: dict[str, tuple[Transition, ...]] = {
         # Declared BEFORE the ordinary replan/no-approach-left edges below
         # for the identical reason the cure-pass edge is declared before
         # them: `LoopSupervisor._step_verdict_gate` checks this condition
-        # ahead of both. ON by default, gated by the SAME `JobConfig.
-        # operator_input_needed_pause` flag review's own edge reads.
+        # ahead of both.
         T("paused", "verdict_gate_operator_input_needed"),
         # v0.38 B.3: the final peer gate shares the review state key -- it is
         # not dispatched twice on one unchanged key after its own earlier

@@ -257,7 +257,7 @@ def test_a_reviewer_escalation_over_a_reopening_cure_carries_the_six_a7_items(
         tmp_path):
     root = tmp_path / "run"
     sup = _supervisor(
-        root, max_approaches=2, operator_input_needed_pause=True,
+        root, max_approaches=2, replan_at_parks=False,
         tasks=_lane_fixture_tasks(),
         status={"state": "running", "phase": "review", "approach": 1,
                 "usage": {"byApproach": {"1": {"costUSD": 0.42,
@@ -332,7 +332,7 @@ def test_a_reviewer_escalation_over_a_reopening_cure_carries_the_six_a7_items(
     try:
         hub_port = server.server_address[1]
         sup2 = _supervisor(
-            tmp_path / "run2", max_approaches=2, operator_input_needed_pause=True,
+            tmp_path / "run2", max_approaches=2, replan_at_parks=False,
             tasks=_lane_fixture_tasks(),
             hub_base_url=f"http://127.0.0.1:{hub_port}")
         sup2._approach = 1
@@ -362,7 +362,7 @@ def test_a_cure_that_would_reopen_validated_tasks_cures_without_parking(
     ordinary curable rejection now: with rounds left it cures."""
     root = tmp_path / "run"
     sup = _supervisor(
-        root, max_approaches=2, operator_input_needed_pause=True,
+        root, max_approaches=2, replan_at_parks=False,
         tasks=_lane_fixture_tasks())
     sup._approach = 1
     findings.write_findings_json(sup.run.findings_json_file, _CURE_REOPEN_FINDING)
@@ -382,7 +382,7 @@ def test_a_cure_that_would_reopen_validated_tasks_cures_without_parking(
 def test_a_cure_pass_that_only_inserts_tasks_cures_and_a_reviewer_gate_still_parks(
         tmp_path):
     root = tmp_path / "run"
-    sup = _supervisor(root, max_approaches=2, operator_input_needed_pause=True)
+    sup = _supervisor(root, max_approaches=2, replan_at_parks=False)
     sup._approach = 1
     findings.write_findings_json(sup.run.findings_json_file,
                                  _CURE_INSERT_ONLY_FINDING)
@@ -400,7 +400,7 @@ def test_a_cure_pass_that_only_inserts_tasks_cures_and_a_reviewer_gate_still_par
     # The reviewer's own `raise_operator_gate: true` parks this same
     # rejection (the ladder's step 4b) before any cure is inserted.
     root2 = tmp_path / "run2"
-    sup2 = _supervisor(root2, max_approaches=2, operator_input_needed_pause=True)
+    sup2 = _supervisor(root2, max_approaches=2, replan_at_parks=False)
     sup2._approach = 1
     findings.write_findings_json(sup2.run.findings_json_file,
                                  _CURE_INSERT_ONLY_FINDING)
@@ -437,7 +437,7 @@ def test_a_rejection_repeating_the_preceding_signature_is_just_a_rejection(
                 for f in _MIXED_FINDINGS]
 
     roomy = _supervisor(
-        tmp_path / "roomy", max_approaches=2, operator_input_needed_pause=True,
+        tmp_path / "roomy", max_approaches=2, replan_at_parks=False,
         status={"state": "running", "phase": "review", "approach": 1,
                 "rejectionSignatures": {"0": signature}})
     roomy._approach = 1
@@ -448,7 +448,7 @@ def test_a_rejection_repeating_the_preceding_signature_is_just_a_rejection(
     assert "discretionaryGateSpent" not in roomy.run.read_status()
 
     spent = _supervisor(
-        tmp_path / "spent", max_approaches=2, operator_input_needed_pause=True,
+        tmp_path / "spent", max_approaches=2, replan_at_parks=False,
         cure_pass_ceiling=1,
         status={"state": "running", "phase": "review", "approach": 1,
                 "rejectionSignatures": {"0": signature},

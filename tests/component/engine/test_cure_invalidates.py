@@ -693,7 +693,7 @@ def test_the_emitted_event_lists_every_id_the_pass_inserted_or_reopened(tmp_path
     # keeps driving the REAL cure pass it is testing, the same isolation
     # `tests/test_repeated_rejection_signature.py` already applies for
     # condition 3's own mechanism.
-    sup = _supervisor(root, operator_input_needed_pause=False)
+    sup = _supervisor(root, replan_at_parks=True)
     sup._approach = 1
     atomic_write_json(sup.run.tasks_file,
                       {"version": 1, "tasks": _lane_fixture_tasks()})
@@ -1080,7 +1080,7 @@ def _cure_pass_over_a_real_workspace(root: Path, workspace: Path,
     # same isolation `tests/test_repeated_rejection_signature.py`
     # already applies for condition 3's own mechanism.
     sup = _supervisor(root, workspace=workspace,
-                      operator_input_needed_pause=False)
+                      replan_at_parks=True)
     sup._approach = 1
     tasks = _lane_fixture_tasks(record_status=record_status)
     tasks[1]["successCriteria"] = (
@@ -1334,7 +1334,7 @@ def _sweep_cure_pass_over_a_real_workspace(root: Path, workspace: Path, *,
     """
     seed_sha = _init_git_workspace(workspace)
     sup = _supervisor(root, workspace=workspace,
-                      operator_input_needed_pause=False)
+                      replan_at_parks=True)
     sup._approach = 1
     if invalidates_own_path:
         tasks = [
@@ -1524,7 +1524,7 @@ def _two_cure_pass_over_a_real_workspace(root: Path, workspace: Path):
     # same isolation `tests/test_repeated_rejection_signature.py`
     # already applies for condition 3's own mechanism.
     sup = _supervisor(root, workspace=workspace,
-                      operator_input_needed_pause=False)
+                      replan_at_parks=True)
     sup._approach = 1
     atomic_write_json(sup.run.tasks_file,
                       {"version": 1, "tasks": _lane_fixture_tasks()})
@@ -1677,7 +1677,7 @@ def test_under_the_vigilant_variant_the_record_is_restored_to_its_actual_status(
         # same isolation `tests/test_repeated_rejection_signature.py`
         # already applies for condition 3's own mechanism.
         sup = _supervisor(root, workspace=workspace, vigilant=True,
-                          operator_input_needed_pause=False)
+                          replan_at_parks=True)
         sup._approach = 1
         atomic_write_json(
             sup.run.tasks_file,

@@ -175,17 +175,14 @@ def test_an_ordinary_rejection_with_a_replan_available_pauses_instead(
     assert escalations[0]["replanAvailable"] is True
     clauses = {f["clause"] for f in escalations[0]["findings"]}
     assert clauses == {"requirement B (#111)", "requirement A.1 (#224)"}
-    # Task 001 (PRD requirement A, #269): the full escalation body -- the
-    # sentence naming the archive/replan outcome this pause held off --
-    # still lives on the event's own `escalation` field, unedited.
-    assert "replan a fresh approach" in escalations[0]["escalation"]
+    # the full escalation body lives on the event's own `escalation` field
+    assert "ralphctl answer" in escalations[0]["escalation"]
 
     assert len(notifier.messages) == 1
     text = notifier.messages[0]
     # Task 001 (PRD requirement A, #269): the POSTED notification is now
     # the bounded digest, not the full text above -- it names the pause
-    # reason and the exact answering commands, never the archive/replan
-    # prose (that stays event-side only).
+    # reason and the exact answering commands.
     assert "operator_input_needed" in text
     assert "ralphctl answer task014-operator-input-needed" in text
     assert "ralphctl unpause task014-operator-input-needed" not in text
@@ -213,9 +210,6 @@ def test_an_ordinary_rejection_on_the_last_approach_pauses_instead_of_ending(
 
     escalations = _events(root, "operator_escalation")
     assert escalations[0]["replanAvailable"] is False
-    # Task 001 (PRD requirement A, #269): the archive/replan sentence is
-    # event-side only now; the notification is the bounded digest.
-    assert "end the run with no approach left" in escalations[0]["escalation"]
     assert "operator_input_needed" in notifier.messages[0]
 
 
@@ -235,46 +229,26 @@ def test_the_escalation_is_emitted_to_events_jsonl_with_no_notifier(tmp_path):
 
 
 # ===========================================================================
-# 3. Disabling the gate (`operator_input_needed_pause=False`, the
-#    `--no-operator-input-needed-pause` start flag's job.yaml shape)
-#    restores the pre-014 archive/replan behaviour exactly.
+# 3. The setting that used to disable the gate (`operator_input_needed_pause:
+#    false`, `--no-operator-input-needed-pause`) has no effect (v0.46 R5.5).
 # ===========================================================================
 
 
-def test_disabling_the_flag_falls_through_to_the_ordinary_archive_and_replan(
-        tmp_path):
+@pytest.mark.parametrize("max_approaches", [1, 2])
+def test_the_disabled_flag_parks_like_any_other_run(tmp_path, max_approaches):
     root = tmp_path / "run"
-    sup = _supervisor(root, max_approaches=2, operator_input_needed_pause=False)
-    sup._approach = 1
-    notifier = _StubNotifier()
-    sup.notifier = notifier
-    findings.write_findings_json(sup.run.findings_json_file, _MIXED_FINDINGS)
-    _reject(sup)
-
-    outcome = _bounded(sup._step_review())
-
-    assert outcome == ("advance", "replan", "rejected_approach_left")
-    status = sup.run.read_status()
-    assert status["state"] != "paused"
-    assert status.get("pauseReason") is None
-    # the pre-014 behaviour: the approach IS archived and a composite PRD
-    # IS written.
-    assert (root / "approaches" / "01").exists()
-    assert sup.run.composite_prd_file.exists()
-    assert notifier.messages == []
-    assert _events(root, "operator_escalation") == []
-
-
-def test_disabling_the_flag_on_the_last_approach_ends_the_run(tmp_path):
-    root = tmp_path / "run"
-    sup = _supervisor(root, max_approaches=1, operator_input_needed_pause=False)
+    sup = _supervisor(root, max_approaches=max_approaches,
+                      operator_input_needed_pause=False)
     sup._approach = 1
     findings.write_findings_json(sup.run.findings_json_file, _MIXED_FINDINGS)
     _reject(sup)
 
     outcome = _bounded(sup._step_review())
-    assert outcome == ("tail",)
-    assert (root / "approaches" / "01").exists()
+
+    assert outcome == ("advance", "paused", "operator_input_needed")
+    assert sup.run.read_status()["state"] == "awaiting_input"
+    assert not (root / "approaches" / "01").exists()
+    assert len(_events(root, "operator_escalation")) == 1
 
 
 # ===========================================================================

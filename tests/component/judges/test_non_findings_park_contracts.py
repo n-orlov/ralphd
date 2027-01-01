@@ -35,7 +35,7 @@ KINDS = ("petition_hold", "verified_unchanged", "verified_unchanged_gate")
 PARKED_COMMON = {
     "questionId", "kind", "trigger", "judge", "findings", "cureRoundsUsed",
     "cureRoundsAllowed", "approach", "maxApproaches", "expiresAt",
-    "onTimeout", "heldTasks", "text"}
+    "heldTasks", "text"}
 FINDINGS_ONLY_EVENTS = {"operator_escalation",
                         "notification.escalation_undelivered"}
 
@@ -281,7 +281,7 @@ def test_input_parked_payload_and_order(tmp_path, which):
         expected_keys.add("reviewStateKey")
     assert set(question) - {"parkedAt"} == expected_keys
     assert parked["findings"] == [] and parked["expiresAt"] is None
-    assert parked["onTimeout"] == "never"
+    assert "onTimeout" not in parked
     assert "planPhase" not in parked and "timeoutAtPark" not in parked
     assert parked["judge"] == {"petition_hold": None,
                                "verified_unchanged": "review",

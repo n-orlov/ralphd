@@ -31,7 +31,7 @@ from tests.event_wait import wait_for_event_async, scaled
 _supervisor = supervisor_factory(
     run_id="review-probes", cfg_defaults=False, status={"state": "running"},
     prd="# fixture PRD\n\nDo the thing.\n", max_approaches=3,
-    operator_input_needed_pause=False)
+    replan_at_parks=True)
 
 HEADING = "### Reviewer probes"
 
@@ -491,7 +491,7 @@ def test_a_parked_phase_review_keeps_its_probe_association_across_a_restart(
     (tmp_path / "run").mkdir(parents=True, exist_ok=True)
     (tmp_path / "run" / "prd.md").write_text("# PRD\n")
     sup = _seeded_sup(tmp_path, {"review": [review]},
-                      operator_input_needed_pause=True, cure_pass_ceiling=0)
+                      replan_at_parks=False, cure_pass_ceiling=0)
     assert asyncio.run(sup._run_phase_review("one")) == (
         "advance", "paused", "phase_gate_operator_input_needed")
     # the phase record carries the attempt that produced its verdict
@@ -506,7 +506,7 @@ def test_a_parked_phase_review_keeps_its_probe_association_across_a_restart(
 
     # restart: a fresh supervisor over the same run directory
     from tests.component.judges.test_phase_gate_cure import _supervisor as mk
-    fresh = mk(tmp_path, {}, operator_input_needed_pause=True,
+    fresh = mk(tmp_path, {}, replan_at_parks=False,
                cure_pass_ceiling=0)
     fresh._approach = 1
     fresh.answer(cure_rounds=1)
@@ -1250,7 +1250,7 @@ def test_a_probe_an_accepted_repair_moves_stays_with_its_finding_through_a_park_
     (tmp_path / "run").mkdir(parents=True, exist_ok=True)
     (tmp_path / "run" / "prd.md").write_text("# PRD\n")
     sup = _seeded_sup(tmp_path, {"review": [review]},
-                      operator_input_needed_pause=True, cure_pass_ceiling=0)
+                      replan_at_parks=False, cure_pass_ceiling=0)
     assert asyncio.run(sup._run_phase_review("one")) == (
         "advance", "paused", "phase_gate_operator_input_needed")
     (original,) = first
@@ -1262,7 +1262,7 @@ def test_a_probe_an_accepted_repair_moves_stays_with_its_finding_through_a_park_
     assert record["probeAttempt"] == accepted.name
 
     from tests.component.judges.test_phase_gate_cure import _supervisor as mk
-    fresh = mk(tmp_path, {}, operator_input_needed_pause=True,
+    fresh = mk(tmp_path, {}, replan_at_parks=False,
                cure_pass_ceiling=0)
     fresh._approach = 1
     fresh.answer(cure_rounds=1)

@@ -87,7 +87,7 @@ def _pause_via_incurable_rejection(root: Path) -> LoopSupervisor:
     `tests/test_rejected_incurable_edge.py` already pins in isolation."""
     root.mkdir(parents=True, exist_ok=True)
     (root / "prd.md").write_text("# test PRD\n\nDo the thing.\n")
-    sup1 = _supervisor(root, "task007-resume", operator_input_needed_pause=True)
+    sup1 = _supervisor(root, "task007-resume", replan_at_parks=False)
     sup1.run.update_status(state="running")
     _write_tasks(sup1.run)
     sup1._approach = 1

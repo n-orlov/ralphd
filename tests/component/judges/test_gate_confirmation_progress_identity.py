@@ -41,7 +41,7 @@ _supervisor = supervisor_factory(
     run_id="cure01-04-gate-confirmation-identity", cfg_defaults=False,
     status={"state": "running"},
     prd="# cure-01-04 fixture PRD\n\nDo the thing.\n", max_approaches=3,
-    operator_input_needed_pause=False)
+    replan_at_parks=True)
 
 
 def _finding(clause: str, evidence: str, **links) -> dict:

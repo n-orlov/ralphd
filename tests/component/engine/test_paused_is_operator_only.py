@@ -132,7 +132,7 @@ def _rejected_last_approach(tmp_path):
     sup = ladder._make(tmp_path, "review", cure_pass_ceiling=0, max_approaches=1)
     ladder._drive(sup, "review", [ladder._finding(True, "requirement D.1")])
     question = sup.run.read_status()["inputQuestion"]
-    assert question["onTimeout"] == state.INPUT_ON_TIMEOUT_EXHAUSTED
+    assert question["expiresAt"] is None
     return sup.run.read_status()["state"]
 
 

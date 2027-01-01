@@ -381,31 +381,44 @@ def engine_exit_timeout_diagnostic(run, timeout: float, *, tail: int = 20) -> st
 DEAD_END_QUESTION_KIND = "dead_end"
 
 
-def answer_dead_end_parks(run, interval: float = 0.05) -> threading.Thread:
+def _answer_parks(run, kind: str, body: dict,
+                  interval: float) -> threading.Thread:
     """A fake operator for an engine subprocess: a daemon thread that, until
-    the engine exits, answers every `dead_end` park it reads on
-    `status.json` (`state: awaiting_input`, `inputQuestion.kind: dead_end`)
-    with `POST /answer` and no options -- what `ralphctl answer <run>` sends.
-    Any other park is left alone."""
+    the engine exits, answers every park of `kind` it reads on `status.json`
+    (`state: awaiting_input`) with `POST /answer` and `body`. Any other park
+    is left alone."""
     def operate() -> None:
         while run.proc.poll() is None:
             current = status(run)
             question = current.get("inputQuestion")
             if (current.get("state") == "awaiting_input"
                     and isinstance(question, dict)
-                    and question.get("kind") == DEAD_END_QUESTION_KIND):
+                    and question.get("kind") == kind):
                 # A 200 releases the park before it returns; a refusal (the
-                # park already left) is read again on the next pass.
+                # park already left, or the API is not up yet) is read again
+                # on the next pass.
                 try:
-                    run.api("POST", "/answer", {}, expect_error=True)
+                    run.api("POST", "/answer", body, expect_error=True)
                 except OSError:
                     pass
             time.sleep(interval)
 
-    thread = threading.Thread(target=operate, name="dead-end-operator",
+    thread = threading.Thread(target=operate, name=f"{kind}-operator",
                               daemon=True)
     thread.start()
     return thread
+
+
+def answer_dead_end_parks(run, interval: float = 0.05) -> threading.Thread:
+    """Answers every `dead_end` park with no options -- what `ralphctl answer
+    <run>` sends."""
+    return _answer_parks(run, DEAD_END_QUESTION_KIND, {}, interval)
+
+
+def replan_at_findings_parks(run, interval: float = 0.05) -> threading.Thread:
+    """Answers every findings park with `--cure-rounds 0`: archive the
+    approach and replan."""
+    return _answer_parks(run, "findings", {"cureRounds": 0}, interval)
 
 
 def status(run) -> dict:

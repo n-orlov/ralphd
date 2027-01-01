@@ -10,10 +10,9 @@ point of the module:
   * **an approach is left** -> the approach is ARCHIVED under `approaches/`,
     a composite PRD is written, the loop replans and the next approach's own
     review verifies (`test_a_rejection_with_an_approach_left_replans...`);
-  * **no approach is left, and the rejection is not curable (park disabled)**
-    -> the unanswered park holds the run `exhausted` (`exhaustedBudget:
-    approaches`), never `failed`
-    (`test_a_rejection_on_the_last_approach_with_nothing_curable_holds_exhausted`);
+  * **no approach is left, and the rejection is not curable**
+    -> the park waits for its answer, with nothing archived
+    (`test_a_rejection_on_the_last_approach_with_nothing_curable_parks`);
   * **no approach is left, the rejection IS curable, and this approach's one
     cure pass is already spent** -> the run does NOT fail: it pauses for the
     operator (`pauseReason: "operator_input_needed"`, an
@@ -41,7 +40,8 @@ import json
 
 from tests.event_wait import scaled
 from tests.flowlib import (assert_step_sequence, events, events_of,
-                                 flow_steps, status, tasks, wait_engine_exit)
+                                 flow_steps, replan_at_findings_parks, status,
+                                 tasks, wait_engine_exit)
 
 # Task cure-01-01 (requirement I): the deadline this module gives a real
 # engine subprocess to reach its own terminal state and exit. The nodes below
@@ -74,12 +74,13 @@ def _approach_steps(approach: int) -> list[str]:
     return [s.format(a=approach) for s in _PLAN_AND_WORK]
 
 
-def test_a_rejection_with_an_approach_left_replans_and_the_next_approach_verifies(
+def test_a_rejection_answered_with_a_replan_verifies_on_the_next_approach(
         engine_factory):
     run = engine_factory(
         job={"run_id": "flow-replan", "on_complete": "exit",
-             "max_approaches": 2, "iterations": 30},
-        stub_env={"STUB_REVIEW_FAILS": "1"})
+             "max_approaches": 2, "iterations": 30, "cure_pass_ceiling": 0},
+        stub_env={"STUB_REVIEW_CURABLE_REJECT_COUNT": "1"})
+    replan_at_findings_parks(run)
     assert wait_engine_exit(run, timeout=scaled(ENGINE_EXIT_WAIT_S)) == 0, (
         "flow replan: the engine did not exit 0 after the second approach verified")
 
@@ -89,6 +90,7 @@ def test_a_rejection_with_an_approach_left_replans_and_the_next_approach_verifie
         "phase:review@1",
         "iteration:review",
         "verdict:review:rejected@1",
+        "escalation:operator_input_needed@1",
         *_approach_steps(2),
         "phase:review@2",
         "iteration:review",
@@ -108,18 +110,16 @@ def test_a_rejection_with_an_approach_left_replans_and_the_next_approach_verifie
     assert "tasks.json" in archived and "01" in archived, (
         f"flow replan: approach 1 must be archived under approaches/01/, found "
         f"{archived}")
-    assert not events_of(run, "operator_escalation"), (
-        "flow replan: a rejection with an approach left must never escalate to "
-        "the operator")
+    assert len(events_of(run, "operator_escalation")) == 1, (
+        "flow replan: a rejection asks the operator once before any replan")
 
 
-def test_a_rejection_on_the_last_approach_with_nothing_curable_holds_exhausted(engine_factory):
+def test_a_rejection_on_the_last_approach_with_nothing_curable_parks(engine_factory):
     run = engine_factory(
-        job={"run_id": "flow-exhausted", "on_complete": "exit",
+        job={"run_id": "flow-last-approach-incurable", "on_complete": "exit",
              "max_approaches": 1, "iterations": 30},
         stub_env={"STUB_REVIEW_FAILS": "1"})
-    assert wait_engine_exit(run, timeout=scaled(ENGINE_EXIT_WAIT_S)) == 1, (
-        "flow exhaustion: an unverified run must exit nonzero")
+    parked = run.wait_state(("awaiting_input",), timeout=ENGINE_EXIT_WAIT_S)
 
     assert_step_sequence(flow_steps(run), [
         "state:running",
@@ -127,18 +127,12 @@ def test_a_rejection_on_the_last_approach_with_nothing_curable_holds_exhausted(e
         "phase:review@1",
         "iteration:review",
         "verdict:review:rejected@1",
-        "state:exhausted",
-    ], flow="flow exhaustion")
+        "escalation:operator_input_needed@1",
+    ], flow="flow last approach, incurable")
 
-    st = status(run)
-    assert (st.get("state"), st.get("verdict")) == ("exhausted", None), (
-        f"flow exhaustion: with the park disabled and no approach left the "
-        f"rejection holds the run exhausted (approaches), got state="
-        f"{st.get('state')!r} verdict={st.get('verdict')!r}")
-    assert st.get("exhaustedBudget") == "approaches"
-    assert st.get("pauseReason") is None, (
-        f"flow exhaustion: an incurable last-approach rejection must never "
-        f"pause, but pauseReason is {st.get('pauseReason')!r}")
+    assert parked.get("verdict") is None
+    assert parked["inputQuestion"]["expiresAt"] is None
+    assert not any((run.run_dir / "approaches").rglob("*"))
 
 
 def test_the_last_approach_pauses_for_the_operator_and_an_answer_verifies(
@@ -242,9 +236,8 @@ def test_the_last_approach_pauses_for_the_operator_and_an_answer_verifies(
 # the deleted module's own `_status`/`_events` copies).
 #
 # The three sites: `verify` retries the SAME task in another worker
-# iteration; `review`/`verdict_gate` archive approach 1 (today's
-# `rejected_approach_left` safe default) and approach 2's own invocation of
-# the same site answers normally. The fourth node is task 032's
+# iteration; `review` is asked again over the same approach; `verdict_gate`'s
+# safe default parks the run. The fourth node is task 032's
 # fenced-payload rescue at the `verify` site -- rescued on the FIRST attempt
 # with ZERO extra stub invocations, the direct contrast to exhaustion.
 # ---------------------------------------------------------------------------
@@ -373,34 +366,21 @@ def test_verdict_gate_ladder_exhaustion_with_budget_remaining_does_not_end_the_r
                job={"peer_verdict_gate": True, "on_complete": "exit",
                     "max_approaches": 2},
                stub_env={"STUB_VERDICT_GATE_MALFORMED_COUNT": "1"})
-    assert wait_engine_exit(run, timeout=scaled(ENGINE_EXIT_WAIT_S)) == 0
-    st = status(run)
-    assert st.get("state") == "succeeded", st
-    assert st.get("verdict") == "verified", st
-    assert st.get("approach") == 2, st
+    st = run.wait_state(("awaiting_input",), timeout=ENGINE_EXIT_WAIT_S)
+    assert st.get("verdict") is None, st
+    assert st.get("approach") == 1, st
 
     metas = _iteration_metas(run)
     phase_approach = [(m["phase"], m["approach"]) for m in metas]
     assert phase_approach == [
         ("planning", 1), ("worker", 1), ("worker", 1), ("review", 1),
         ("verdict_gate", 1),
-        ("planning", 2), ("worker", 2), ("worker", 2), ("review", 2),
-        ("verdict_gate", 2),
     ], phase_approach
 
-    # the marker counts EVERY `Role: Peer verdict gate` invocation seen
-    # (its own `_vg_mseen` counter keeps advancing once armed): 2 total --
-    # the exhausted approach-1 call plus approach 2's own, later, normal
-    # invocation (which falls through once `_vg_mseen >= wanted`).
-    assert _marker(run, "verdict-gate-malformed-count") == "2"
+    assert _marker(run, "verdict-gate-malformed-count") == "1"
 
-    # the exhausted gate invocation still reaches today's ordinary
-    # archive-with-safe-default path: approach 1 is archived, approach 2
-    # -- the run's real terminal success -- never is.
-    approaches_dir = run.run_dir / "approaches"
-    assert (approaches_dir / "01").is_dir(), sorted(
-        p.name for p in approaches_dir.iterdir())
-    assert not (approaches_dir / "02").exists()
+    # the exhausted gate invocation's safe default parks: nothing is archived
+    assert not any((run.run_dir / "approaches").rglob("*"))
 
     all_tasks = tasks(run)
     assert all_tasks and all(t["status"] == "completed" for t in all_tasks)

@@ -91,7 +91,7 @@ def _recorder(sup):
         snapshot.update(sup.run.read_status())
         raise _Parked()
 
-    sup._wait_for_answer_or_expiry = parked
+    sup._wait_for_answer = parked
     return snapshot
 
 
@@ -191,7 +191,7 @@ def test_an_unpause_with_no_change_parks_again_without_a_review_dispatch(
     assert calls["review"] == 1
 
     # the operator answers with nothing changed: the park is released ...
-    del sup._wait_for_answer_or_expiry
+    del sup._wait_for_answer
     record = sup.answer()
     assert record["kind"] == "verified_unchanged"
     # ... and the run re-parks instead of judging the same state again

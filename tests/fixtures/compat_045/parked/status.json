@@ -1,0 +1,57 @@
+{
+  "approach": 2,
+  "approachStartHeads": {
+    "1": null,
+    "2": null
+  },
+  "createdAt": "2026-12-01T06:00:00Z",
+  "curePasses": {
+    "1": 2,
+    "2": 2
+  },
+  "engineVersion": "0.45.0",
+  "firstStartedAt": "2026-12-01T06:00:05Z",
+  "health": "ok",
+  "infraWait": null,
+  "infraWaitTotalS": 0.0,
+  "inputQuestion": {
+    "approach": 2,
+    "cureRoundsAllowed": 2,
+    "cureRoundsUsed": 2,
+    "expiresAt": "2026-12-01T10:05:00Z",
+    "findings": [
+      {
+        "clause": "requirement A",
+        "curable": true,
+        "id": "F1",
+        "severity": "blocking",
+        "text": "still broken"
+      }
+    ],
+    "judge": "review",
+    "kind": "findings",
+    "maxApproaches": 3,
+    "onTimeout": "next_approach",
+    "parkedAt": "2026-12-01T09:05:00Z",
+    "trigger": "cure_rounds_spent"
+  },
+  "iteration": 2,
+  "iterationsBudget": 30,
+  "iterationsUsed": 2,
+  "maxApproaches": 3,
+  "onComplete": "exit",
+  "pauseDetail": null,
+  "pauseReason": "operator_input_needed",
+  "pausedTotalS": 0.0,
+  "phase": "paused",
+  "planPhase": null,
+  "rateLimitWait": null,
+  "reviewStateKeys": {},
+  "runId": "legacy-045",
+  "schemaVersion": 3,
+  "startedAt": "2026-12-01T06:00:05Z",
+  "state": "awaiting_input",
+  "unconsumedSteering": [],
+  "updatedAt": "2026-12-01T09:05:00Z",
+  "verdict": null
+}

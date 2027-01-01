@@ -115,7 +115,7 @@ _supervisor = supervisor_factory(
 def _pause_on_operator_input_needed(root: Path):
     """Episode 1: a real `_step_review()` call that reaches
     `operator_input_needed` on the mixed-curability findings above."""
-    sup = _supervisor(root, max_approaches=2, operator_input_needed_pause=True)
+    sup = _supervisor(root, max_approaches=2, replan_at_parks=False)
     sup._approach = 1
     findings.write_findings_json(sup.run.findings_json_file, _MIXED_FINDINGS)
 
@@ -208,7 +208,7 @@ def test_resuming_with_a_ruling_reasks_review_exactly_once_authoritatively_and_r
     assert ruling_entries(root)[-1]["signature"] == signature
 
     # Episode 2: a brand-new process over the same on-disk run dir.
-    sup2 = _supervisor(root, max_approaches=2, operator_input_needed_pause=True)
+    sup2 = _supervisor(root, max_approaches=2, replan_at_parks=False)
     sup2._approach = 1
 
     calls = []
@@ -250,7 +250,7 @@ def test_a_ruling_filed_ahead_of_time_with_no_signature_is_never_reported_honour
     write_ruling(root, "Filed ahead of time, unscoped.")  # signature=None
     sup1.resume()
 
-    sup2 = _supervisor(root, max_approaches=2, operator_input_needed_pause=True)
+    sup2 = _supervisor(root, max_approaches=2, replan_at_parks=False)
     sup2._approach = 1
 
     async def _review_verifies(prompt, transcript, **kw):
@@ -271,7 +271,7 @@ def test_a_ruling_filed_against_a_different_signature_is_not_honoured(tmp_path):
                 signature="totally-different-wall")
     sup1.resume()
 
-    sup2 = _supervisor(root, max_approaches=2, operator_input_needed_pause=True)
+    sup2 = _supervisor(root, max_approaches=2, replan_at_parks=False)
     sup2._approach = 1
 
     async def _review_verifies(prompt, transcript, **kw):
@@ -297,7 +297,7 @@ def test_resuming_without_any_ruling_at_all_emits_no_honoured_event(tmp_path):
     sup1 = _pause_on_operator_input_needed(root)
     sup1.resume()
 
-    sup2 = _supervisor(root, max_approaches=2, operator_input_needed_pause=True)
+    sup2 = _supervisor(root, max_approaches=2, replan_at_parks=False)
     sup2._approach = 1
     findings.write_findings_json(sup2.run.findings_json_file, _MIXED_FINDINGS)
 
@@ -331,7 +331,7 @@ def test_an_unrepaired_contract_on_the_reask_emits_no_honoured_event(tmp_path):
     sup1.run.add_ruling("Ship it; these are residuals now.")
     sup1.resume()
 
-    sup2 = _supervisor(root, max_approaches=2, operator_input_needed_pause=True)
+    sup2 = _supervisor(root, max_approaches=2, replan_at_parks=False)
     sup2._approach = 1
 
     async def _review_says_nothing_parseable(prompt, transcript, **kw):

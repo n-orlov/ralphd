@@ -23,7 +23,7 @@ from tests.event_wait import scaled
 _supervisor = scripted_supervisor(
     run_id="plan-phase-status-publish", run_root="run", workspace="workspace",
     iterations=40, max_approaches=1, vigilant=False, on_complete="exit",
-    infra_outage_budget_s=1000.0, operator_input_needed_pause=False)
+    infra_outage_budget_s=1000.0, replan_at_parks=True)
 
 _PHASES = [
     {"id": "one", "title": "Phase one", "reviewFocus": "f1",

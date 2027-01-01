@@ -2696,8 +2696,8 @@ _TEMPLATE_SCALAR_FIELDS = {
     # flag and an unset template key both resolve to the same `True` the
     # engine would apply anyway.
     "operator_input_needed_pause": True,
-    # v0.36 E.1: the input timeout in minutes (`--input-timeout`); `0` =
-    # never. Explicit flag > template > `<registry>/config.yaml`'s
+    # v0.36 E.1: the minutes before a park's first reminder
+    # (`--input-timeout`); `0` = one every 24 hours. Explicit flag > template > `<registry>/config.yaml`'s
     # `input_timeout_min` > the engine default. Written to job.yaml as
     # `input_timeout_min`, so it is always explicit there.
     "input_timeout": DEFAULT_INPUT_TIMEOUT_MIN,
@@ -3017,14 +3017,14 @@ def _load_template_and_registry(template: str | None) -> tuple[Path | None, dict
 
 
 def _input_timeout_value(value, label: str) -> int | float:
-    """A non-negative number of minutes (`0` = never) from a flag, template
-    or registry value; exits 2 on anything else."""
+    """A non-negative number of minutes from a flag, template or registry
+    value; exits 2 on anything else."""
     try:
         number = float(value)
     except (TypeError, ValueError):
         die(2, f"{label}: {value!r} is not a number of minutes")
     if number < 0 or number != number:
-        die(2, f"{label}: must be 0 (never) or a positive number of minutes")
+        die(2, f"{label}: must be 0 or a positive number of minutes")
     return int(number) if number == int(number) else number
 
 
@@ -8979,7 +8979,7 @@ def _ruling_note(message: str, res: dict) -> str:
 
 def cmd_answer(args):
     """v0.36 C.2: answer the findings question an `awaiting_input` run is
-    parked on -- the only way to leave that state besides the input timeout.
+    parked on -- the way to leave that state.
 
     Goes through the live engine's `POST /answer` (the one writer the hub
     panel uses too): `--waive <fid>...` writes each named finding to the
@@ -9844,7 +9844,8 @@ def cmd_budget(args):
     if "inputTimeoutMin" in res:
         lines.append(f"input timeout: {res.get('previousInputTimeoutMin')} min "
                      f"-> {res.get('inputTimeoutMin')} min"
-                     + (" (never)" if res.get("inputTimeoutMin") == 0 else ""))
+                     + (" (a reminder every 24 h)"
+                        if res.get("inputTimeoutMin") == 0 else ""))
     if "spendCaps" in res:
         lines += _spend_cap_lines(res.get("previousSpendCaps") or {},
                                   res["spendCaps"] or {})
@@ -12650,7 +12651,7 @@ def build_parser() -> argparse.ArgumentParser:
                         "round of the approach's shared cure allowance parks "
                         "in awaiting_input (trigger last_cure_pass) instead; "
                         "an answer with no cure-round count starts that "
-                        "round and grants none, as does the input timeout")
+                        "round and grants none")
     # PRD v0.43 A.3: the project's strict gate before the confirmation
     # review; unset stays out of job.yaml, `resume` has no equivalent.
     s.add_argument("--pre-review-gate", default=None, metavar="CMD",
@@ -12673,12 +12674,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--no-operator-input-needed-pause",
                    dest="operator_input_needed_pause",
                    action="store_false", default=None,
-                   help="disable the operator_input_needed pause (PRD "
-                        "requirement A.1, #224): by default a rejection "
-                        "that would archive the approach instead pauses "
-                        "the run for an operator ruling; this flag restores "
-                        "the pre-A.1 behaviour of archiving and replanning "
-                        "(or ending the run) immediately")
+                   help="accepted and without effect since 0.46: every run "
+                        "parks and waits for its answer")
     # Task 003 (#278 B.5): ON by default, same disable-flag shape as
     # `--no-operator-input-needed-pause` just above. Left unpassed,
     # `args.route_task_selection` stays `None` and the
@@ -12865,9 +12862,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--timeout", type=int, default=None, metavar="MINUTES")
     s.add_argument("--iteration-timeout", type=int, default=None, metavar="MINUTES")
     s.add_argument("--input-timeout", type=int, default=None, metavar="MINUTES",
-                   help="how long a run parked in `awaiting_input` waits for "
-                        "`ralphctl answer` before the engine takes the "
-                        "park's timeout outcome (v0.36 E); 0 = never. "
+                   help="minutes before a run parked in `awaiting_input` "
+                        "sends its first reminder (0 = one every 24 hours); "
+                        "no park has a default action. "
                         "Written to job.yaml as `input_timeout_min`; default "
                         "is the template's, else `input_timeout_min` in "
                         "~/.ralphd/config.yaml, else 60")
@@ -13342,10 +13339,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "instead. PERSISTS across a plain resume, like "
                         "--cure-passes")
     s.add_argument("--input-timeout", metavar="+N|N", default=None,
-                   help="the input timeout, in minutes, top-up/absolute "
-                        "(v0.36 E.1; 0 = never). Moves the expiry of a run "
-                        "already awaiting input, and is written to the run's "
-                        "job.yaml so a resume keeps it")
+                   help="minutes before a park's first reminder, "
+                        "top-up/absolute (0 = one every 24 hours). Applies "
+                        "live, and is written to the run's job.yaml so a "
+                        "resume keeps it")
     s.add_argument("--spend", action="append", metavar="HAT=+USD|USD|none",
                    default=None,
                    help="the overall spend cap of a hat, `total` or a "

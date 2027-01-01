@@ -9,8 +9,8 @@ reading:
 1. `timed_out` reads as `exhausted`, `exhaustedBudget` `iterations` or `time`
    taken from the recorded reason;
 2. a `paused` run on a reason PRD A.1 retired reads as `awaiting_input` with
-   `inputQuestion.trigger == "cure_rounds_spent"` and `expiresAt` = load time
-   plus the input timeout (never when the timeout is 0);
+   `inputQuestion.trigger == "cure_rounds_spent"`, parked at load time with
+   no expiry (v0.46 R5.4);
 3. run-wide `curePasses` / `gateCurePasses` totals are kept for display and
    the current approach's count comes from its own entry.
 
@@ -31,7 +31,6 @@ from tests.conftest import make_supervisor
 
 FIXTURES = Path(__file__).parent.parent.parent / "fixtures" / "compat_035"
 NOW = 1_790_000_000.0
-TIMEOUT_MIN = 45
 
 # The retired reasons 0.35 persisted as `paused` (the PRD A.1 reasons that
 # were `pauseDetail` shapes under `operator_input_needed` have their own fixture).
@@ -48,14 +47,13 @@ PERSISTED_REASONS = [
 ]
 
 
-def _load(case: str, tmp_path: Path, *, timeout_min=TIMEOUT_MIN) -> RunDir:
+def _load(case: str, tmp_path: Path) -> RunDir:
     """Copy the fixture run dir out of the tree and load it the way the
     engine does at startup."""
     root = tmp_path / case
     shutil.copytree(FIXTURES / case, root)
     run = RunDir(root)
-    run.migrate_legacy_stop_state(now_epoch=NOW, timeout_min=timeout_min,
-                                  cure_pass_ceiling=3)
+    run.migrate_legacy_stop_state(now_epoch=NOW, cure_pass_ceiling=3)
     return run
 
 
@@ -96,7 +94,7 @@ def test_a_retired_reason_paused_run_reads_as_awaiting_input(reason, tmp_path):
         "verdict_gate" if reason == "verdict_gate_operator_input_needed"
         else "review")
     assert question["parkedAt"] == utc_from_epoch(NOW)
-    assert question["expiresAt"] == utc_from_epoch(NOW + TIMEOUT_MIN * 60)
+    assert question["expiresAt"] is None and "onTimeout" not in question
     # the resume routing still reads the reason the 0.35 engine recorded
     assert status["pauseReason"] == reason
 
@@ -109,22 +107,10 @@ def test_a_pause_detail_shape_under_operator_input_needed_reads_the_same(
     assert status["pauseDetail"]["reason"] == "rate_limit_ceiling"
 
 
-def test_expires_at_is_load_time_plus_the_timeout_and_never_for_zero(tmp_path):
-    soon = _load("paused_stagnation", tmp_path / "a", timeout_min=5)
-    assert soon.read_status()["inputQuestion"]["expiresAt"] == \
-        utc_from_epoch(NOW + 5 * 60)
-    never = _load("paused_stagnation", tmp_path / "b", timeout_min=0)
-    assert never.read_status()["inputQuestion"]["expiresAt"] is None
-    default = _load("paused_stagnation", tmp_path / "c", timeout_min=None)
-    assert default.read_status()["inputQuestion"]["expiresAt"] == utc_from_epoch(
-        NOW + state.DEFAULT_INPUT_TIMEOUT_MIN * 60)
-
-
-def test_a_second_load_keeps_the_first_loads_expiry(tmp_path):
+def test_a_second_load_keeps_the_first_loads_question(tmp_path):
     run = _load("paused_rejected_last_approach", tmp_path)
     first = run.read_status()["inputQuestion"]
-    assert run.migrate_legacy_stop_state(now_epoch=NOW + 9999,
-                                         timeout_min=TIMEOUT_MIN) is None
+    assert run.migrate_legacy_stop_state(now_epoch=NOW + 9999) is None
     assert run.read_status()["inputQuestion"] == first
     exhausted = _load("timed_out_time", tmp_path)
     assert exhausted.migrate_legacy_stop_state(now_epoch=NOW) is None

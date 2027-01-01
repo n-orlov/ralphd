@@ -46,7 +46,7 @@ KEY = pre_review_gate.STATUS_KEY
 _supervisor = scripted_supervisor(
     run_id="pre-review-gate", run_root="run", workspace="workspace",
     iterations=60, max_approaches=1, vigilant=False, on_complete="exit",
-    infra_outage_budget_s=1000.0, operator_input_needed_pause=False)
+    infra_outage_budget_s=1000.0, replan_at_parks=True)
 
 
 def _ok(payload) -> IterationResult:

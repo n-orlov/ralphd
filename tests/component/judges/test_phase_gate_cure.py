@@ -23,7 +23,7 @@ from tests.event_wait import scaled
 _supervisor = scripted_supervisor(
     run_id="phase-gate-cure", run_root="run", workspace="workspace",
     iterations=60, max_approaches=1, vigilant=False, on_complete="exit",
-    infra_outage_budget_s=1000.0, operator_input_needed_pause=False)
+    infra_outage_budget_s=1000.0, replan_at_parks=True)
 
 
 def _finding(clause: str, **extra) -> dict:
@@ -306,7 +306,7 @@ def test_a_phase_gate_cure_round_reduces_the_cure_rounds_left_to_the_final_revie
             _finding("requirement B", reopens=prior[1])])
 
     sup = _seeded_sup(tmp_path, {"review": [reject]},
-                      cure_pass_ceiling=2, operator_input_needed_pause=True)
+                      cure_pass_ceiling=2, replan_at_parks=False)
     assert sup._cure_rounds_allowed(1) - sup._cure_rounds_used(1) == 2
     asyncio.run(sup._run_phase_review("one"))
     assert sup._cure_rounds_allowed(1) - sup._cure_rounds_used(1) == 1

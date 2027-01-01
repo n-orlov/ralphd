@@ -86,9 +86,6 @@ def test_gate_notifier_does_not_offer_an_unavailable_cure(
         tmp_path, monkeypatch, shape):
     sup, escalation, digest = _park_gate(tmp_path, monkeypatch, shape)
     assert escalation["insertCount"] == 0
-    # an unanswered park of an uncurable gate rejection moves to the next
-    # approach (v0.36 requirement B), never a cure it cannot take.
-    assert escalation["nextStepIfUnanswered"] == "archive_and_replan"
     assert "--cure-passes" not in escalation["escalation"]
     assert "--cure-passes" not in digest
 
@@ -117,9 +114,11 @@ def test_gate_event_text_and_digest_agree_on_the_budget_lever(
 def test_gate_all_curable_notification_offers_the_cure_it_can_take(
         tmp_path, monkeypatch):
     sup, escalation, digest = _park_gate(tmp_path, monkeypatch, "curable")
-    assert escalation["nextStepIfUnanswered"] == "archive_and_replan"
-    assert "instead of archive-and-replan" in digest
-    assert "instead of archive-and-replan" in escalation["escalation"]
+    for surface in (escalation["escalation"], digest):
+        assert "--cure-passes" in surface
+        assert "to take the cure edge" in surface
+        assert "instead of finishing" not in surface
+        assert "instead of archive" not in surface
 
     answered = _grant_one_cure_pass_and_answer(sup)
     assert answered.status_code == 200, answered.text
@@ -127,15 +126,15 @@ def test_gate_all_curable_notification_offers_the_cure_it_can_take(
         "advance", "cure", "verdict_gate_rejected_curable_pass_available")
 
 
-def test_gate_last_approach_budget_advice_contrasts_with_finishing(
+def test_gate_last_approach_budget_advice_names_the_cure_edge(
         tmp_path, monkeypatch):
     _, escalation, digest = _park_gate(
         tmp_path, monkeypatch, "curable", max_approaches=1)
-    assert escalation["nextStepIfUnanswered"] == "finishing"
     for surface in (escalation["escalation"], digest):
         assert "--cure-passes" in surface
-        assert "instead of finishing the run" in surface
-        assert "archive-and-replan" not in surface
+        assert "to take the cure edge" in surface
+        assert "instead of finishing" not in surface
+        assert "instead of archive" not in surface
 
 
 _REVIEW_MIXED = [
@@ -156,7 +155,7 @@ _REVIEW_CURABLE = [
 def _park_review(tmp_path, items, *, max_approaches: int,
                  reason: str = "operator_input_needed"):
     sup = _supervisor(tmp_path / "run", max_approaches=max_approaches,
-                      operator_input_needed_pause=True, cure_pass_ceiling=0)
+                      replan_at_parks=False, cure_pass_ceiling=0)
     sup._approach = 1
     findings.write_findings_json(sup.run.findings_json_file, items)
     notifier = _StubNotifier()
@@ -175,7 +174,6 @@ def _park_review(tmp_path, items, *, max_approaches: int,
 def test_review_mixed_ceiling_spent_surfaces_offer_no_ceiling_grant(tmp_path):
     sup, escalation, digest = _park_review(
         tmp_path, _REVIEW_MIXED, max_approaches=2)
-    assert escalation["nextStepIfUnanswered"] == "archive_and_replan"
     assert "--cure-passes" not in escalation["escalation"]
     assert "--cure-passes" not in digest
 
@@ -188,14 +186,14 @@ def test_review_last_approach_ceiling_spent_names_the_grant_that_cures(
         tmp_path):
     # All-curable on the last approach with the run-wide ceiling spent:
     # the last-approach park's own text and digest name the
-    # ceiling grant, contrasted with finishing the run, and following it
-    # takes the cure edge.
+    # ceiling grant, and following it takes the cure edge.
     sup, escalation, digest = _park_review(
         tmp_path, _REVIEW_CURABLE, max_approaches=1)
     for surface in (escalation["escalation"], digest):
         assert "--cure-passes" in surface
-        assert "instead of finishing the run" in surface
-        assert "archive-and-replan" not in surface
+        assert "to take the cure edge" in surface
+        assert "instead of finishing" not in surface
+        assert "instead of archive" not in surface
 
     answered = _grant_one_cure_pass_and_answer(sup)
     assert answered.status_code == 200, answered.text

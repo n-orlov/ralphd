@@ -85,7 +85,7 @@ def _first_pause_no_ruling_yet(root: Path):
     pre-existing, unbounded `operator_input_needed` pause (task 014) that
     exists purely to produce a recorded rejection signature an operator can
     then rule against."""
-    sup = _supervisor(root, max_approaches=2, operator_input_needed_pause=True)
+    sup = _supervisor(root, max_approaches=2, replan_at_parks=False)
     sup._approach = 1
     findings.write_findings_json(sup.run.findings_json_file, _MIXED_FINDINGS)
     sup.runner.run = _rejecting_runner("mixed curability")  # type: ignore[method-assign]
@@ -111,7 +111,7 @@ def test_a_ruled_signature_is_an_ordinary_rejection_for_the_ladder(tmp_path):
     # An incurable re-rejection on the ruled signature parks again -- every
     # time. There is no "one re-park per ruling" and no proceed it buys.
     for attempt in range(2):
-        sup = _supervisor(root, max_approaches=2, operator_input_needed_pause=True)
+        sup = _supervisor(root, max_approaches=2, replan_at_parks=False)
         sup._approach = 1
         findings.write_findings_json(sup.run.findings_json_file, _MIXED_FINDINGS)
         sup.runner.run = _rejecting_runner(f"still mixed {attempt}")  # type: ignore[method-assign]
@@ -131,7 +131,7 @@ def test_a_ruled_signature_is_an_ordinary_rejection_for_the_ladder(tmp_path):
     root_cure = tmp_path / "run-cure"
     tasks = _lane_fixture_tasks()
     sup_cure = _supervisor(root_cure, max_approaches=2,
-                           operator_input_needed_pause=True, tasks=tasks)
+                           replan_at_parks=False, tasks=tasks)
     sup_cure._approach = 1
     cure_signature = sup_cure._review_rejection_signature(_CURE_REOPEN_FINDING, None)
     sup_cure.run.update_status(rejectionSignatures={"1": cure_signature})
@@ -163,7 +163,7 @@ def test_a_ruled_rejection_in_a_fresh_approach_cures_like_any_other(tmp_path):
 
     curable_wall = [dict(f, curable=True, cured_when="Fix " + f["clause"])
                     for f in _MIXED_FINDINGS]
-    sup1 = _supervisor(root, max_approaches=3, operator_input_needed_pause=True,
+    sup1 = _supervisor(root, max_approaches=3, replan_at_parks=False,
                        cure_pass_ceiling=1)
     sup1.run.update_status(curePasses={"1": 1})
     sup1._approach = 2
@@ -183,48 +183,10 @@ def test_a_ruled_rejection_in_a_fresh_approach_cures_like_any_other(tmp_path):
 # ===========================================================================
 
 
-def test_a_reviewer_raised_gate_with_the_park_disabled_resolves_at_once(
-        tmp_path):
-    """`operator_input_needed_pause: false` means the input timeout fires at
-    the moment of the park (v0.36 requirement D.3): the run never waits on
-    findings, but the park's outcome is still taken -- a reviewer escalation
-    over curable findings with rounds left cures now, and an incurable
-    rejection archives and replans while an approach is left."""
-    async def _review_raises_the_gate(prompt, transcript, **kw):
-        return _result(json.dumps({
-            "verdict": "rejected", "reason": "a case the predicate misses",
-            "raise_operator_gate": True,
-        }))
-
-    root = tmp_path / "run"
-    (root).mkdir(parents=True, exist_ok=True)
-    (root / "prd.md").write_text("# test PRD\n\nDo the thing.\n")
-    sup = _supervisor(root, max_approaches=2, operator_input_needed_pause=False)
-    sup._approach = 1
-    findings.write_findings_json(sup.run.findings_json_file, _MIXED_FINDINGS)
-    sup.runner.run = _review_raises_the_gate  # type: ignore[method-assign]
-    assert _bounded(sup._step_review()) == (
-        "advance", "replan", "rejected_approach_left")
-    assert sup.run.read_status().get("state") != "awaiting_input"
-    assert (root / "approaches" / "01").exists()
-
-    root2 = tmp_path / "run2"
-    sup2 = _supervisor(root2, max_approaches=2, operator_input_needed_pause=False)
-    sup2._approach = 1
-    findings.write_findings_json(
-        sup2.run.findings_json_file,
-        [_finding("blocking", True, "requirement A.1 (#224)", "curable one")])
-    sup2.runner.run = _review_raises_the_gate  # type: ignore[method-assign]
-    assert _bounded(sup2._step_review()) == (
-        "advance", "cure", "rejected_curable_pass_available")
-    assert sup2.run.read_status().get("state") != "awaiting_input"
-    assert not (root2 / "approaches" / "01").exists()
-
-
 def test_a_reply_omitting_the_field_is_accepted_with_no_contract_error_or_warning(
         tmp_path):
     root = tmp_path / "run"
-    sup = _supervisor(root, max_approaches=2, operator_input_needed_pause=False)
+    sup = _supervisor(root, max_approaches=2, replan_at_parks=True)
     sup._approach = 1
     findings.write_findings_json(sup.run.findings_json_file, _MIXED_FINDINGS)
     sup.runner.run = _rejecting_runner("no field at all")  # type: ignore[method-assign]
@@ -267,7 +229,7 @@ def test_the_reader_names_absence_as_the_backward_compatible_default_in_its_own_
     assert "backward-compatible default" in doc
 
     root = tmp_path / "run"
-    sup = _supervisor(root, max_approaches=2, operator_input_needed_pause=False)
+    sup = _supervisor(root, max_approaches=2, replan_at_parks=True)
     assert sup._review_reviewer_requested_operator_gate(None) is False
     assert sup._review_reviewer_requested_operator_gate({}) is False
     assert sup._review_reviewer_requested_operator_gate(

@@ -55,7 +55,7 @@ RUN_ID = "cure-01-01-9-pause-ruling-sequence"
 _supervisor = supervisor_factory(
     run_id=RUN_ID, cfg_defaults=False,
     prd="# cure-01-01-9 fixture PRD\n\nDo the thing.\n",
-    status={"state": "running"}, operator_input_needed_pause=False)
+    status={"state": "running"}, replan_at_parks=True)
 
 
 class _StubNotifier:

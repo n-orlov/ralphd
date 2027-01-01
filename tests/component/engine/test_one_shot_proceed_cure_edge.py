@@ -74,7 +74,7 @@ def _step_paused(sup) -> tuple:
 def test_review_answer_takes_cure_even_with_operator_request(
         tmp_path, trigger):
     sup = _supervisor(tmp_path / "run", max_approaches=2,
-                      operator_input_needed_pause=True, cure_pass_ceiling=0)
+                      replan_at_parks=False, cure_pass_ceiling=0)
     sup._approach = 1
     items = _CURABLE
     if trigger == "reopen-validated":
@@ -131,7 +131,7 @@ def test_review_answer_spent_on_cure_does_not_authorise_a_later_archive(
     same rejection with the approach's rounds spent again parks, it never
     archives on the operator's earlier answer."""
     sup = _supervisor(tmp_path / "run", max_approaches=2,
-                      operator_input_needed_pause=True, cure_pass_ceiling=0)
+                      replan_at_parks=False, cure_pass_ceiling=0)
     sup._approach = 1
     findings.write_findings_json(sup.run.findings_json_file, _CURABLE)
     _review_rejects(sup, raise_gate=False)
@@ -167,7 +167,7 @@ def test_review_bare_resume_grants_nothing_even_when_curability_flips(
     `rejected_incurable` edge), and so does the next one."""
     root = tmp_path / "run"
     sup = _supervisor(root, max_approaches=2,
-                      operator_input_needed_pause=True)
+                      replan_at_parks=False)
     sup._approach = 1
     (root / "prd.md").write_text("# test PRD\n\nDo the thing.\n")
     findings.write_findings_json(sup.run.findings_json_file, _MIXED_FINDINGS)

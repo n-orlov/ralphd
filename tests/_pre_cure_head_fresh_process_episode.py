@@ -62,8 +62,7 @@ def _make_supervisor(root: Path, workspace: Path) -> LoopSupervisor:
                              vigilant=False, on_complete="exit",
                              iterations=20, infra_retry_backoff_s=[0.0],
                              infra_retry_backoff_max_s=0.0,
-                             infra_outage_budget_s=1000.0, max_approaches=3,
-                             operator_input_needed_pause=False)
+                             infra_outage_budget_s=1000.0, max_approaches=3)
     sup = LoopSupervisor(cfg, run, workspace)
     sup._approach = 1
     return sup

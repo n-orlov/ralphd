@@ -141,21 +141,21 @@ _supervisor = supervisor_factory(run_id="task009-cure-pass", cfg_defaults=False,
                                  status={"state": "running"},
                                  prd="# task 009 fixture PRD\n\nDo the thing.\n",
                                  max_approaches=3,
-                                 operator_input_needed_pause=False)
+                                 replan_at_parks=True)
 
 # task 010's shape: the same, under its own run id.
 _supervisor_bounded = supervisor_factory(
     run_id="task010-bounded-cure-pass", cfg_defaults=False,
     status={"state": "running"},
     prd="# task 010 fixture PRD\n\nDo the thing.\n", max_approaches=3,
-    operator_input_needed_pause=False)
+    replan_at_parks=True)
 
 # task 039's shape: the same, under its own run id.
 _supervisor_tamper = supervisor_factory(
     run_id="task039-tamper-not-curable", cfg_defaults=False,
     status={"state": "running"},
     prd="# task 039 fixture PRD\n\nDo the thing.\n", max_approaches=3,
-    operator_input_needed_pause=False)
+    replan_at_parks=True)
 
 
 # ---------------------------------------------------------------------------
@@ -187,7 +187,7 @@ def test_rejected_incurable_keeps_precedence_over_the_cure_pass(tmp_path):
     parks on the one ladder (`operator_input_needed`, trigger `incurable`),
     never the cure pass -- the ladder's park step precedes its cure step."""
     root = tmp_path / "run"
-    sup = _supervisor(root, operator_input_needed_pause=True)
+    sup = _supervisor(root, replan_at_parks=False)
     sup._approach = 1
     atomic_write_json(sup.run.tasks_file, {"version": 1, "tasks": []})
 
@@ -454,7 +454,7 @@ def test_second_rejection_with_no_approach_left_takes_task011s_pause_edge(
     pass, never the ordinary mid-run replan edge either)."""
     root = tmp_path / "run"
     sup = _cure_once(root, approach=1, max_approaches=1,
-                    cure_pass_ceiling=1, operator_input_needed_pause=True)
+                    cure_pass_ceiling=1, replan_at_parks=False)
 
     still_curable = [_finding("blocking", True, "requirement C.1 (#141)",
                               "still not fixed",
@@ -487,7 +487,7 @@ def test_second_rejection_with_no_approach_left_takes_task011s_pause_edge(
 def test_incurable_precedence_wins_on_the_second_rejection_too(tmp_path):
     root = tmp_path / "run"
     sup = _cure_once(root, approach=1, max_approaches=3,
-                     operator_input_needed_pause=True)
+                     replan_at_parks=False)
 
     all_incurable = [_finding("blocking", False, "requirement B (#111)",
                               "an environment fact a fresh approach and a "
@@ -578,7 +578,7 @@ def test_resume_mid_cure_also_keeps_the_incurable_precedence(tmp_path):
     sup1.run.write_tasks(tasks_doc)
 
     sup2 = _supervisor_bounded(root, max_approaches=3, cure_pass_ceiling=1,
-                               operator_input_needed_pause=True)
+                               replan_at_parks=False)
     sup2._approach = 1
     assert sup2._cure_passes_for_approach(1) == 1
 

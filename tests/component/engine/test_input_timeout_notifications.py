@@ -1,15 +1,14 @@
-"""v0.36 requirement E.4: the three notifications of an `awaiting_input` park.
+"""The message of an `awaiting_input` park.
 
 A fake notifier at `notifier_url` (the engine's `notifier` seam, as the
 escalation tests drive it) and a fake clock (`_now_epoch` and the
-`_wait_pause_event` seam move together), so no test sleeps out a timeout:
+`_wait_pause_event` seam move together), so no test sleeps:
 
 1. the park sends exactly one message: run id, judge, trigger, each finding's
-   clause with a one-line summary, `expiresAt`, the timeout outcome and the
-   exact `ralphctl answer` command lines;
-2. the reminder that falls due with the expiry (the series is held in
-   `test_reminder_series.py`), and one message when the timeout fires that
-   names the outcome taken;
+   clause with a one-line summary and the exact `ralphctl answer` command
+   lines;
+2. a reminder says what waits and how to answer it, and names no expiry (the
+   series is held in `test_reminder_series.py`);
 3. a notifier that errors, or none at all, never holds or fails the run.
 """
 
@@ -17,7 +16,6 @@ from __future__ import annotations
 
 import pytest
 
-from ralphd.engine import state
 from tests.component.engine.test_input_timeout import (
     MIN, T0, FakeClock, _events, _run_paused)
 from tests.component.judges.test_rejection_ladder import (
@@ -91,15 +89,13 @@ def test_the_park_sends_exactly_one_message_with_everything_to_act_on(
     assert run_id in text
     assert f"judge: {judge}" in text
     assert f"trigger: {question['trigger']}" in text
-    assert f"expiresAt: {question['expiresAt']}" in text
-    assert question["expiresAt"] == state.utc_from_epoch(T0 + 60 * MIN)
+    assert question["expiresAt"] is None
+    assert "expiresAt" not in text and "unanswered" not in text
     # each finding: its clause and a one-line summary on the same line
     line_a = next(ln for ln in text.splitlines() if "requirement A (#1)" in ln)
     line_b = next(ln for ln in text.splitlines() if "requirement B (#2)" in ln)
     assert line_a.startswith("F1:") and "curable" in line_a
     assert line_b.startswith("F2:") and "not curable" in line_b
-    # the timeout outcome
-    assert f"if unanswered: {question['onTimeout']}" in text
     # the exact `ralphctl answer` command lines
     lines = text.splitlines()
     assert f"answer: ralphctl answer {run_id}" in lines
@@ -113,51 +109,40 @@ def test_the_park_is_announced_once_and_recorded_once(tmp_path):
     assert len(_events(sup, "input.parked")) == 1
 
 
-# -- 2. the reminder and the timeout message -------------------------------------
+# -- 2. the reminder --------------------------------------------------------------
 
-def _wait_out(sup, clock) -> tuple:
-    return _run_paused(sup)
+def _wait_out_a_reminder(sup, clock, notifier) -> None:
+    """Wait until the park message has a second one, then answer."""
+    async def wait(timeout_s: float) -> bool:
+        clock.t += timeout_s
+        if len(notifier.sent if hasattr(notifier, "sent") else ()) > 1 or (
+                clock.t >= T0 + 90 * MIN):
+            sup.answer(cure_rounds=1)
+        return sup._pause.is_set()
+    sup._wait_pause_event = wait   # type: ignore[method-assign]
+    assert _run_paused(sup)[:2] == ("advance", "cure")
 
 
 @pytest.mark.parametrize("judge", JUDGE_NAMES)
-def test_the_reminder_due_at_the_expiry_then_one_timeout_message(
-        tmp_path, judge):
+def test_the_reminder_names_the_answer_and_no_expiry(tmp_path, judge):
     sup, clock, notifier = _park(tmp_path, judge)
     assert len(notifier.sent) == 1                       # the park message
 
-    outcome = _wait_out(sup, clock)
+    _wait_out_a_reminder(sup, clock, notifier)
 
-    assert outcome[:2] == ("advance", "replan")
-    assert len(notifier.sent) == 3, notifier.texts
-    (_, reminder), (fired_at, fired) = notifier.sent[1], notifier.sent[2]
-    remind_at = notifier.sent[1][0]
-    assert remind_at == T0 + 60 * MIN, "one input timeout after the park"
+    (_, reminder) = notifier.sent[1]
+    assert notifier.sent[1][0] == T0 + 60 * MIN, "one input timeout after"
     run_id = sup.cfg.run_id
-    assert run_id in reminder and "reminder" not in fired
-    assert state.utc_from_epoch(T0 + 60 * MIN) in reminder
+    assert run_id in reminder and f"judge: {judge}" in reminder
     assert f"answer: ralphctl answer {run_id}" in reminder
-    # the timeout message names the outcome taken
-    assert fired_at == T0 + 60 * MIN
-    (event,) = _events(sup, "input.timed_out")
-    assert event["outcome"] == "next_approach"
-    assert f"outcome taken: {event['outcome']}" in fired
-    assert run_id in fired and f"judge: {judge}" in fired
-
-
-def test_a_reviewer_escalation_timeout_message_names_cure_now(tmp_path):
-    sup, clock, notifier = _park(tmp_path, escalate=True)
-
-    outcome = _wait_out(sup, clock)
-
-    assert outcome[:2] == ("advance", "cure")
-    assert "outcome taken: cure_now" in notifier.texts[-1]
+    assert "expiresAt" not in reminder and "unanswered" not in reminder
 
 
 # -- 3. a notifier that fails, or none, never holds the run ------------------------
 
 @pytest.mark.parametrize("kind", ["raising", "failing", "none"])
 @pytest.mark.parametrize("judge", JUDGE_NAMES)
-def test_a_broken_or_missing_notifier_still_parks_and_still_times_out(
+def test_a_broken_or_missing_notifier_still_parks_and_still_reminds(
         tmp_path, judge, kind):
     notifier = {"raising": RaisingNotifier(), "failing": FailingNotifier(),
                 "none": None}[kind]
@@ -165,11 +150,9 @@ def test_a_broken_or_missing_notifier_still_parks_and_still_times_out(
     assert _status(sup)["state"] == "awaiting_input"
     assert _events(sup, "input.parked")
 
-    outcome = _wait_out(sup, clock)
+    _wait_out_a_reminder(sup, clock, notifier)
 
-    assert outcome[:2] == ("advance", "replan")
-    (event,) = _events(sup, "input.timed_out")
-    assert event["outcome"] == "next_approach"
+    assert len(_events(sup, "input.reminder")) == 1
     assert _status(sup)["state"] == "running"
     if notifier is not None:
-        assert notifier.calls >= 2, "it was tried for the park and the timeout"
+        assert notifier.calls >= 2, "it was tried for the park and the reminder"

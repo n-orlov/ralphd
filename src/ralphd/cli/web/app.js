@@ -2823,7 +2823,7 @@ function parkedReasonText(reason) {
 }
 
 // Task 008 (v0.26, #269): the plain-language reading of task 007's
-// `consequence` object -- what happens if this park is left unanswered.
+// `consequence` object -- what a cure of this park's findings would do.
 // Task 009 (v0.26, #269): the plain-language reading of a single
 // `nextStepIfUnanswered` value, factored out of `parkedConsequenceLines` so
 // no second, independently-worded copy of the same fact can drift.
@@ -2847,7 +2847,8 @@ function parkedConsequenceLines(c) {
   const cost = c.costSpentThisApproach;
   const tokens = c.tokensSpentThisApproach;
   return [
-    "if left unanswered: " + nextText,
+    // only an older engine's escalation names a next step
+    ...(c.nextStepIfUnanswered ? ["if left unanswered: " + nextText] : []),
     "tasks reopened to pending: " + (reopened.length ? reopened.join(", ") : "none"),
     "tasks inserted: " + String(c.insertCount ?? 0),
     "spent this approach: " + (cost != null ? String(cost) : "unknown") +
@@ -3046,8 +3047,7 @@ function renderParkedPanel(box, runId, pq) {
   ];
   // v0.36: the panel reads the run's persisted `inputQuestion` (status.json,
   // present for every `awaiting_input` run): what triggered the park, which
-  // judge asked, the cure rounds used and allowed on this approach, when it
-  // expires and what the engine does then.
+  // judge asked and the cure rounds used and allowed on this approach.
   const iq = pq.inputQuestion;
   if (iq) {
     const onTimeoutText = {
@@ -3060,9 +3060,12 @@ function renderParkedPanel(box, runId, pq) {
       ["trigger", String(iq.trigger || "unknown")],
       ["judge", String(iq.judge || "unknown")],
       ["cure rounds", String(iq.cureRoundsUsed ?? 0) + " of " + String(iq.cureRoundsAllowed ?? 0) + " used"],
-      ["expires", iq.expiresAt || "never"],
-      ["on timeout", onTimeoutText[iq.onTimeout] || String(iq.onTimeout || "unknown")],
     );
+    // only a question an older engine wrote with an expiry says these
+    if (iq.expiresAt) rows.push(["expires", iq.expiresAt]);
+    if (iq.onTimeout) {
+      rows.push(["on timeout", onTimeoutText[iq.onTimeout] || String(iq.onTimeout)]);
+    }
   }
   // cure-01-05 (adopted #270 D.14): the waive checkbox composes into the
   // PANEL'S OWN `#parked-rule-text` -- never `#rule-text`, the SEPARATE

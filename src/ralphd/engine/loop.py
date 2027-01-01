@@ -901,7 +901,6 @@ class LoopSupervisor:
         # The entry of an accepted answer that a prior process did not carry
         # out (`_answer_to_carry_out`), and whether this episode found a park.
         self._opening_answer: dict | None = None
-        self._restored_park = False
         # The seal of the findings answer that is being carried out, and
         # whether a prior process had started on it (`_spend_answer`).
         self._carrying_out: str | None = None
@@ -2076,7 +2075,6 @@ class LoopSupervisor:
             cure_rounds_allowed=self._cure_rounds_allowed(approach),
             approach=approach, max_approaches=self.cfg.max_approaches,
             parked_at_epoch=self._now_epoch(),
-            timeout_min=getattr(self.cfg, "input_timeout_min", None),
             plan_phase=plan_phase)
         if unruled_petitions:
             # PRD v0.42 B.1 (additive key): the petitions the parked final
@@ -2109,7 +2107,6 @@ class LoopSupervisor:
         """Release the loop (`POST /resume`), and clear an engine-recorded
         pause if there is one (task 036, requirement D.1/D.2, #142)."""
         self._pause.set()
-        self._restored_park = False     # the next park is this process's own
         self._reset_rate_limit_count_on_ceiling_unpause()
         self._clear_persisted_pause()
         self._emit_run_unpaused()
@@ -7638,7 +7635,6 @@ class LoopSupervisor:
         self._finish_recorded_cure()
         self._opening_answer = self._answer_to_carry_out(
             parked, opening_status)
-        self._restored_park = bool(parked)
         if parked and not self._told_of_park(
                 parked, (self._opening_answer or {}).get("answer")):
             # the engine died between the park's status and its event, the one
@@ -11793,7 +11789,6 @@ class LoopSupervisor:
             cure_rounds_allowed=self._cure_rounds_allowed(approach),
             approach=approach, max_approaches=self.cfg.max_approaches,
             parked_at_epoch=self._now_epoch(),
-            timeout_min=getattr(self.cfg, "input_timeout_min", None),
             kind=state.PETITION_HOLD_KIND)
         text = self._petition_hold_question_text(entries)
         question.update({"heldTasks": entries, "text": text})
@@ -11826,9 +11821,6 @@ class LoopSupervisor:
         (the other is the v0.38 `petition_hold` park). The
         question names the hit's sha, part and variable (never the value) and
         the offending commit range (`baseSha..headSha`) the answer re-scans.
-        It never expires: `expiresAt` is `null` whatever `input_timeout_min`
-        says, and `onTimeout` is `never`.
-
         The only answer is `ralphctl answer <run> --secret-handled`
         (`POST /answer {"secretHandled": true}`), refused while the commit
         scan of that range still hits (`answer`); once clean the worker
@@ -11858,7 +11850,6 @@ class LoopSupervisor:
             cure_rounds_allowed=self._cure_rounds_allowed(approach),
             approach=approach, max_approaches=self.cfg.max_approaches,
             parked_at_epoch=self._now_epoch(),
-            timeout_min=getattr(self.cfg, "input_timeout_min", None),
             kind="secret")
         question.update({
             "sha": hit.get("sha"), "part": hit.get("part"),
@@ -13696,8 +13687,8 @@ class LoopSupervisor:
         covered: every blocking finding IS curable, but the RUN-WIDE
         `cure_pass_ceiling` (shared with review's own cure channel,
         `LoopSupervisor._cure_passes_for_run`) is already spent, so there
-        is no cure pass left to grant -- only the ordinary archive/replan-
-        or-finish edges below, which this pause holds instead of taking.
+        is no cure pass left to grant, and the run parks instead of taking an
+        archive edge.
 
         Task 002 (this wave) widens this pause to a mixed or all-
         incurable blocking set too, as long as the ceiling is spent
@@ -13705,8 +13696,7 @@ class LoopSupervisor:
         fresh approach" (`replan_available` is forced `False` by the
         caller for this case: A.1/A.2's own removal-specific rule already
         ends a non-curable rejection right here whether or not an
-        approach is left, so an unanswered resume of THIS pause takes
-        that SAME immediate ending, never a fresh replan), each finding's
+        approach is left), each finding's
         own header names its ACTUAL `curable` field instead of assuming
         `True`, and `_cure_pass_ceiling_grant_note`'s line is never
         appended -- raising the ceiling cannot make a non-curable finding
@@ -13721,18 +13711,12 @@ class LoopSupervisor:
         """
         finding_desc = ("findings that are all curable" if all_curable
                         else "findings that are not all curable")
-        if replan_available:
-            outcome = "replan a fresh approach"
-        else:
-            outcome = ("end the run with no approach left (held as "
-                       "exhausted: approaches)")
         lines = [
             f"Run {self.cfg.run_id} approach {approach}: the peer verdict "
             f"gate rejected this approach on {finding_desc}, and the run is "
             "parked in awaiting_input instead of archiving it (a blocking "
             "finding is incurable, or this approach's cure rounds are "
-            f"spent). An unanswered park would {outcome}; "
-            + self._answer_escalation_sentences(),
+            "spent). To go on, " + self._answer_escalation_sentences(),
             "",
         ]
         for index, finding in enumerate(blocking, start=1):
@@ -13746,7 +13730,7 @@ class LoopSupervisor:
             lines.append(f"  resolve with: {self._amend_invocation_for_finding(finding, index)}")
             lines.append("")
         fields = self._escalation_preview_fields(approach, {})
-        grant_note = (self._cure_pass_ceiling_grant_note(replan_available)
+        grant_note = (self._cure_pass_ceiling_grant_note()
                       if all_curable else None)
         lines.extend(self._escalation_preview_text_lines(
             fields, grant_note))
@@ -13787,27 +13771,15 @@ class LoopSupervisor:
         ceiling were not spent), so `insertCount: 0`/`taskIdsValidatedTo
         Pending: []` is the truthful preview (a cure pass is never taken
         by this edge, ceiling or curability, either way).
-
-        Cure task cure-01-05 (PRD v0.27 requirement C.4, DoD 3):
-        `nextStepIfUnanswered` no longer names `NEXT_STEP_ARCHIVE_AND_
-        REPLAN` unconditionally -- on this approach's last try
-        (`not replan_available`), the actual edge an unanswered pause
-        takes is `_step_verdict_gate`'s own `verdict_gate_rejected_no_
-        approach_left` tail (`("tail",)`, ending the run), never a fresh
-        replan: `_step_verdict_gate` archives this approach either way,
-        but only starts a NEW one when `approach < cfg.max_approaches`.
         """
         blocking = [f for f in findings_list if f.get("severity") == "blocking"]
         text = self._gate_operator_input_needed_escalation_text(
             approach, blocking, replan_available, all_curable=all_curable)
         extra_fields = self._escalation_preview_fields(approach, {})
-        next_step = (state.NEXT_STEP_ARCHIVE_AND_REPLAN if replan_available
-                    else state.NEXT_STEP_FINISH)
         self.run.emit(
             "operator_escalation", approach=approach,
             reason="verdict_gate_operator_input_needed", findings=blocking,
             replanAvailable=replan_available, escalation=text,
-            nextStepIfUnanswered=next_step,
             **extra_fields)
         self._park_for_input(
             reason="verdict_gate_operator_input_needed", judge="verdict_gate",
@@ -19374,7 +19346,7 @@ class LoopSupervisor:
         `("done", "succeeded")`, reached only once
         `_terminal_success_blockers()` is empty); `rejected_approach_left`
         (-> replan); `rejected_no_approach_left` (-> finishing, i.e.
-        `("tail",)`, the ladder's unanswered outcome); `review_contract_unrepaired` (GH #209 defect 2: ->
+        `("tail",)`); `review_contract_unrepaired` (GH #209 defect 2: ->
         paused, checked BEFORE every rejection edge above because there is
         no rejection to classify -- review's own contract ladder exhausted
         with the hat's own verdict claim still unreadable, so the approach
@@ -20245,8 +20217,7 @@ class LoopSupervisor:
     PHASE_GATE_PARK_REASON = "phase_gate_operator_input_needed"
 
     def _phase_question(self, pid: str, judge: str, decision: ladder.Decision,
-                        blocking: list[dict], *, parked_at: float,
-                        timeout_min: float | None) -> dict:
+                        blocking: list[dict], *, parked_at: float) -> dict:
         approach = self._approach
         used = (self._cure_passes_for_approach(approach)
                 + self._gate_cure_passes_for_approach(approach))
@@ -20255,8 +20226,7 @@ class LoopSupervisor:
             blocking=blocking, cure_rounds_used=used,
             cure_rounds_allowed=self._cure_rounds_allowed(approach),
             approach=approach, max_approaches=self.cfg.max_approaches,
-            parked_at_epoch=parked_at, timeout_min=timeout_min,
-            plan_phase=pid)
+            parked_at_epoch=parked_at, plan_phase=pid)
 
     async def _park_phase_gate(self, pid: str, judge: str, round_: int,
                          decision: ladder.Decision, blocking: list[dict], *,
@@ -20267,31 +20237,11 @@ class LoopSupervisor:
         `inputQuestion` carries `planPhase`; the answers are the v0.36 ones
         (`answer()`): K >= 1 cures in that phase, every blocking finding
         waived opens the gate, K = 0 archives the approach and replans. The
-        gate stays `closed`. With `operator_input_needed_pause: false` the
-        park resolves at once with the outcome an unanswered park takes.
+        gate stays `closed`.
 
-        Returns the step outcome: the advance to `paused` for a real park
-        (`_step_paused` carries the answer out), or the outcome the
-        immediate resolution took."""
+        Returns the advance to `paused` (`_step_paused` carries the answer
+        out)."""
         approach = self._approach
-        if not self.cfg.operator_input_needed_pause:
-            question = self._phase_question(
-                pid, judge, decision, blocking, parked_at=self._now_epoch(),
-                timeout_min=0)
-            question["expiresAt"] = question["parkedAt"]
-            self.run.emit("input.parked", timeoutAtPark=True,
-                          **{k: v for k, v in question.items()
-                             if k != "parkedAt"})
-            outcome = self._input_timeout_outcome(question)
-            self.run.emit("input.timed_out", outcome=outcome, judge=judge,
-                          trigger=question.get("trigger"), approach=approach,
-                          maxApproaches=int(self.cfg.max_approaches),
-                          expiresAt=question.get("expiresAt"),
-                          timeoutMin=self.cfg.input_timeout_min,
-                          planPhase=pid)
-            taken = await self._take_phase_input_outcome(pid, judge, outcome)
-            # a cure goes on as the worker pass that is already running
-            return None if taken[:2] == ("advance", "worker") else taken
         replan_available = approach < self.cfg.max_approaches
         last_round = decision.trigger == ladder.TRIGGER_LAST_CURE_PASS
         if last_round:
@@ -20304,19 +20254,12 @@ class LoopSupervisor:
                 f"{round_}) rejected the phase, and the run is parked in "
                 "awaiting_input instead of curing it (a blocking finding is "
                 "incurable, the reviewer raised the operator gate, or this "
-                "approach's cure rounds are spent). An unanswered park would "
-                + ("replan a fresh approach" if replan_available else
-                   "end the run with no approach left (held as exhausted: "
-                   "approaches)")
-                + "; " + self._answer_escalation_sentences())
+                "approach's cure rounds are spent). To go on, "
+                + self._answer_escalation_sentences())
         self.run.emit(
             "operator_escalation", approach=approach,
             reason=self.PHASE_GATE_PARK_REASON, planPhase=pid, findings=blocking,
             replanAvailable=replan_available, escalation=text,
-            nextStepIfUnanswered=(state.NEXT_STEP_CURE_PASS if last_round
-                                  else state.NEXT_STEP_ARCHIVE_AND_REPLAN
-                                  if replan_available
-                                  else state.NEXT_STEP_FINISH),
             **self._escalation_preview_fields(approach, {}))
         self._park_for_input(
             reason=self.PHASE_GATE_PARK_REASON, judge=judge,
@@ -20388,8 +20331,7 @@ class LoopSupervisor:
     async def _take_phase_input_outcome(self, pid: str, judge: str,
                                         outcome: str) -> tuple:
         """Carry out the outcome a phase park resolved to, from the worker's
-        position: the answer's (`verified`, `cure`, `next_approach`) or the
-        timeout's (`cure_now`, `next_approach`, `exhausted_approaches`).
+        position: the answer's (`verified`, `cure`, `next_approach`).
         A cure inserts the accepted blocking findings in the phase
         (`_take_phase_cure_pass`) and goes on to the worker; a verdict taken
         as `verified` opens the gate through the same pass the review takes
@@ -20397,8 +20339,7 @@ class LoopSupervisor:
         review's waiver);
         archive-and-replan is the v0.36 tail."""
         approach = self._approach
-        if outcome in (answering.OUTCOME_CURE,
-                       state.INPUT_ON_TIMEOUT_CURE_NOW):
+        if outcome == answering.OUTCOME_CURE:
             self._clear_review_channel_files()
             blocking = self._phase_record_findings(pid, judge)
             self._take_phase_cure_pass(
@@ -20629,7 +20570,6 @@ class LoopSupervisor:
             cure_rounds_allowed=self._cure_rounds_allowed(approach),
             approach=approach, max_approaches=self.cfg.max_approaches,
             parked_at_epoch=self._now_epoch(),
-            timeout_min=getattr(self.cfg, "input_timeout_min", None),
             kind=state.VERIFIED_UNCHANGED_KIND)
         text = self._verified_unchanged_question_text(entries, judge)
         question.update({"heldTasks": entries, "reviewStateKey": key,
@@ -20761,12 +20701,8 @@ class LoopSupervisor:
         or this approach's cure rounds spent -> park in `awaiting_input`;
         otherwise cure and count one round against the approach. Nothing
         else archives an approach: a park leaves the approach unarchived and
-        a gate rejection never ends the run `failed` on the spot.
-
-        With `operator_input_needed_pause: false` the park resolves at once
-        with the outcome an unanswered park takes (the input timeout firing
-        at the moment of the park): a reviewer escalation with rounds left cures
-        now; every other park archives and replans while an approach is left.
+        a gate rejection never ends the run `failed` on the spot. A park
+        waits for its answer however long that takes.
         """
         review = judge == "review"
         park_reason = ("operator_input_needed" if review
@@ -20829,10 +20765,6 @@ class LoopSupervisor:
                 None if last_round else self._gate_rejection_ending(
                     approach, decision.step == ladder.STEP_CURE)))
         if decision.step == ladder.STEP_PARK:
-            if not self.cfg.operator_input_needed_pause:
-                return self._input_timeout_at_park(
-                    judge, approach, decision.trigger, blocking=blocking,
-                    signature=signature)
             replan_available = approach < self.cfg.max_approaches
             if last_round:
                 self._pause_and_escalate_last_cure_pass(
@@ -20855,8 +20787,8 @@ class LoopSupervisor:
                                 last_round: bool = False) -> tuple:
         """Ladder step 5: insert the cure tasks, count one round, go to the
         worker over the SAME, unarchived approach. `last_round`: the round
-        starts from a `last_cure_pass` park (A.8), by an answer or the
-        timeout, so a peer-gate rejection's `gateRejectionEnding` -- cleared
+        starts from a `last_cure_pass` park (A.8), by an answer, so a
+        peer-gate rejection's `gateRejectionEnding` -- cleared
         at that park -- now records the cure edge it took."""
         if judge == "review":
             self._take_cure_pass(approach)
@@ -20870,100 +20802,13 @@ class LoopSupervisor:
         self._advance(judge, "cure", edge)
         return ("advance", "cure", edge)
 
-    def _input_timeout_at_park(
-        self, judge: str, approach: int, trigger: str | None, *,
-        blocking: list[dict], signature: str | None,
-    ) -> tuple:
-        """`operator_input_needed_pause: false` (D.3): the input timeout
-        fires at the moment of the park. The run never waits and never leaves
-        `running`, but it still records the park (`input.parked`, with
-        `expiresAt` equal to the park time) and the outcome
-        (`input.timed_out`), then takes the same outcome a lapsed timeout
-        takes (`_take_input_timeout_outcome`)."""
-        now = self._now_epoch()
-        used = (self._cure_passes_for_approach(approach)
-                + self._gate_cure_passes_for_approach(approach))
-        question = state.build_input_question(
-            judge=judge, trigger=trigger or "cure_rounds_spent",
-            blocking=blocking, cure_rounds_used=used,
-            cure_rounds_allowed=self._cure_rounds_allowed(approach),
-            approach=approach, max_approaches=self.cfg.max_approaches,
-            parked_at_epoch=now, timeout_min=0)
-        question["expiresAt"] = question["parkedAt"]
-        self.run.emit("input.parked", timeoutAtPark=True,
-                      **{k: v for k, v in question.items()
-                         if k != "parkedAt"})
-        return self._take_input_timeout_outcome(
-            question, signature=signature)
-
-    def _input_timeout_outcome(self, question: dict) -> str:
-        """What the input timeout does on `question` (PRD E.3), recomputed
-        from the live budgets rather than read back from the `onTimeout` the
-        park recorded: an operator top-up between the park and the expiry
-        changes the answer."""
-        approach = int(question.get("approach") or self._current_approach())
-        left = (self._cure_rounds_allowed(approach)
-                - self._cure_passes_for_approach(approach)
-                - self._gate_cure_passes_for_approach(approach))
-        return state.input_on_timeout(
-            str(question.get("trigger") or "cure_rounds_spent"), left,
-            approach, int(self.cfg.max_approaches),
-            all(f.get("curable") is True
-                for f in question.get("findings") or []))
-
-    def _take_input_timeout_outcome(
-        self, question: dict, *, signature: str | None = None,
-        notify: bool = False,
-    ) -> tuple:
-        """Act as if the operator answered, with the outcome the park's
-        trigger names (E.3), and record `input.timed_out` naming it: a
-        reviewer escalation with cure rounds left cures now from the
-        remaining allowance; every other findings park archives and replans
-        on the next approach, or -- with none left -- holds `exhausted`
-        (approaches)."""
-        judge = str(question.get("judge") or "review")
-        approach = int(question.get("approach") or self._current_approach())
-        outcome = self._input_timeout_outcome(question)
-        self.run.emit("input.timed_out", outcome=outcome, judge=judge,
-                      trigger=question.get("trigger"), approach=approach,
-                      maxApproaches=int(self.cfg.max_approaches),
-                      expiresAt=question.get("expiresAt"),
-                      timeoutMin=self.cfg.input_timeout_min)
-        if notify:
-            # Only a run that really parked (and so announced the park)
-            # announces the timeout: `operator_input_needed_pause: false`
-            # never leaves `running` and sends nothing.
-            self._escalation_message(
-                "\n".join([
-                    f"run {self.cfg.run_id}: the input timeout fired on an "
-                    "unanswered park",
-                    f"judge: {judge}",
-                    f"trigger: {question.get('trigger')}",
-                    f"expiresAt: {question.get('expiresAt')}",
-                    "outcome taken: "
-                    f"{self._timeout_outcome_sentence(question)}",
-                ]),
-                stage="timed_out", reason=question.get("trigger"),
-                question=question, plan_phase=question.get("planPhase"),
-                send=self._notify_input_event)
-        if outcome == state.INPUT_ON_TIMEOUT_CURE_NOW:
-            return self._rejection_cure_outcome(
-                judge, approach, last_round=(
-                    question.get("trigger") == ladder.TRIGGER_LAST_CURE_PASS))
-        return self._archive_and_replan_outcome(
-            judge, approach, signature,
-            note=(f"every approach is spent ({approach}/"
-                  f"{self.cfg.max_approaches}) and the input timeout fired "
-                  "with the park unanswered"))
-
     def _archive_and_replan_outcome(
         self, judge: str, approach: int, signature: str | None,
         *, note: str | None = None,
     ) -> tuple:
         """Archive the approach and replan the next on top of the current
         tree (the workspace is never reset), or -- with no approach left --
-        hold `exhausted` (approaches). The one tail an unanswered park and
-        an answer with `--cure-rounds 0` share."""
+        hold `exhausted` (approaches): an answer with `--cure-rounds 0`."""
         if judge == "review":
             self._record_rejection_signature(approach, signature)
         self._archive_approach(approach)
@@ -21114,26 +20959,15 @@ class LoopSupervisor:
                      or self._is_dead_end_park(opening))):
             self._budget_exhausted_tail = True
             return ("tail",)
-        phase_park = (isinstance(opening.get("inputQuestion"), dict)
-                      and bool(opening["inputQuestion"].get("planPhase")))
         if (opening.get("state") == AWAITING_INPUT_STATE
                 and isinstance(opening.get("inputQuestion"), dict)):
-            if await self._wait_for_answer_or_expiry():
-                if self._replace_cut_last_cure_pass_question(
-                        self.run.read_status().get("inputQuestion")):
-                    # A.8 item 4: no round is left any more, so the expiry of
-                    # the last-round question is not a cure: the spent-rounds
-                    # park that replaced it runs its own timer.
-                    return await self._step_paused()
-                if phase_park:
-                    return await self._carry_out_phase_input_timeout()
-                return self._carry_out_input_timeout()
+            await self._wait_for_answer()
         else:
             await self._gate()
         if self._abort_reason is not None:
             # v0.42 B.4: `POST /abort` woke this park (or pause): the run
             # ends `aborted`. Nothing the park was waiting on is carried out
-            # -- no answer, no timeout outcome, no dispatch.
+            # -- no answer, no dispatch.
             return ("tail",)
         answered = self._take_input_answer()
         if answered is not None:
@@ -21211,8 +21045,8 @@ class LoopSupervisor:
         self._advance("paused", step, guard)
         return ("advance", step, guard)
 
-    # Longest single wait on the park's release before the expiry is read
-    # again: bounds how late a live `--input-timeout` change is noticed.
+    # Longest single wait on the park's release before the reminder series is
+    # read again: bounds how late a live `--input-timeout` change is noticed.
     _INPUT_WAIT_SLICE_S = 30.0
 
     async def _wait_pause_event(self, timeout_s: float) -> bool:
@@ -21225,52 +21059,19 @@ class LoopSupervisor:
             return False
         return True
 
-    async def _wait_for_answer_or_expiry(self) -> bool:
-        """The `awaiting_input` park (PRD E.2): wait until an answer
-        releases it (returns False) or the question's absolute `expiresAt`
-        passes (returns True). `expiresAt` is read from status.json on every
-        turn, so it is the persisted instant a restarted engine keeps, and a
-        live `--input-timeout` change moves it. A question with no expiry
-        (timeout 0, a `secret` park) waits for an answer for ever. The wait
-        reminds (R4.4); a reminder due at the expiry goes first. The time
-        spent parked is credited back onto the run deadline, exactly as an
-        operator pause is, measured on the same clock `expiresAt` is.
-
-        A park that a restart found (`_restored_park`) never lapses: its
-        `expiresAt` comes from `status.json`, which the job can write."""
-        restored, self._restored_park = self._restored_park, False
+    async def _wait_for_answer(self) -> None:
+        """The `awaiting_input` park (PRD E.2): wait until an answer or an
+        abort releases it, however long that takes (R5.4), and remind
+        meanwhile (R4.4). The time spent parked is credited back onto the run
+        deadline, exactly as an operator pause is."""
         started = self._now_epoch()
-        expired = False
         while not self._pause.is_set() and self._abort_reason is None:
-            # both read before the reminder is looked at, so that an expiry
-            # seen here has had the reminder due with it
             now = self._now_epoch()
-            expiry = None if restored else state.input_expiry_epoch(
-                self.run.read_status().get("inputQuestion"))
             remind_at = self._remind_if_due()
-            if expiry is not None and now >= expiry:
-                expired = True
-                break
             await self._wait_pause_event(min(
                 [self._INPUT_WAIT_SLICE_S]
-                + [at - now for at in (expiry, remind_at) if at is not None]))
+                + [at - now for at in (remind_at,) if at is not None]))
         self._account_paused_wait(self._now_epoch() - started)
-        return expired
-
-    def _carry_out_input_timeout(self) -> tuple:
-        """The park lapsed with no answer: release it and take the timeout
-        outcome from the judge's own position (`paused -> review|
-        verdict_gate`), as `_carry_out_input_answer` does for an answer."""
-        question = dict(self.run.read_status().get("inputQuestion") or {})
-        judge = ("verdict_gate" if question.get("judge") == "verdict_gate"
-                 else "review")
-        approach = int(question.get("approach") or self._current_approach())
-        self.resume()
-        self._advance("paused", judge, "paused_resumed_verdict_gate"
-                      if judge == "verdict_gate" else "paused_resumed")
-        signatures = self.run.read_status().get("rejectionSignatures") or {}
-        return self._take_input_timeout_outcome(
-            question, signature=signatures.get(str(approach)), notify=True)
 
     async def _carry_out_phase_input_answer(self, record: dict) -> tuple:
         """The answer to a park a phase's gate raised (PRD v0.37 D.3): the
@@ -21285,40 +21086,6 @@ class LoopSupervisor:
             return await self._step_paused()
         return outcome
 
-    async def _carry_out_phase_input_timeout(self) -> tuple:
-        """The park a phase's gate raised lapsed with no answer: release it
-        and take the timeout outcome, as `_take_input_timeout_outcome` does
-        for the final review (`input.timed_out` carries `planPhase`)."""
-        question = dict(self.run.read_status().get("inputQuestion") or {})
-        judge = ("verdict_gate" if question.get("judge") == "verdict_gate"
-                 else "review")
-        approach = int(question.get("approach") or self._current_approach())
-        self.resume()
-        outcome = self._input_timeout_outcome(question)
-        self.run.emit("input.timed_out", outcome=outcome, judge=judge,
-                      trigger=question.get("trigger"), approach=approach,
-                      maxApproaches=int(self.cfg.max_approaches),
-                      expiresAt=question.get("expiresAt"),
-                      timeoutMin=self.cfg.input_timeout_min,
-                      planPhase=question.get("planPhase"))
-        self._escalation_message(
-            "\n".join([
-                f"run {self.cfg.run_id}: the input timeout fired on an "
-                "unanswered park",
-                f"plan phase: {question.get('planPhase')}",
-                f"judge: {judge}",
-                f"trigger: {question.get('trigger')}",
-                f"outcome taken: {outcome}",
-            ]),
-            stage="timed_out", reason=question.get("trigger"),
-            question=question, plan_phase=question.get("planPhase"),
-            send=self._notify_input_event)
-        taken = await self._take_phase_input_outcome(
-            str(question.get("planPhase")), judge, outcome)
-        if taken[:2] == ("advance", "paused"):
-            return await self._step_paused()
-        return taken
-
     def set_spend_caps(self, caps: dict) -> None:
         """v0.39 (#321): replace the spend caps of a LIVE run
         (`ralphctl budget <run> --spend ...`). `_enforce_spend_caps` and
@@ -21330,22 +21097,13 @@ class LoopSupervisor:
 
     def set_input_timeout_min(self, value: float) -> None:
         """v0.36 E.1: change the input timeout of a LIVE run
-        (`ralphctl budget <run> --input-timeout N|+N`). A run already parked
-        gets its `expiresAt` moved to `parkedAt` plus the new timeout (`null`
-        for 0); the waiting loop reads it again within one wait slice. It is
-        also the first reminder's delay, so a series that has sent none starts
-        over. The caller (api.py) owns validation and the audit event."""
+        (`ralphctl budget <run> --input-timeout N|+N`). It is the first
+        reminder's delay, so a series that has sent none starts over. The
+        caller (api.py) owns validation and the audit event."""
         self.cfg.input_timeout_min = value
-        status = self.run.read_status()
-        series = status.get("reminderSeries")
+        series = self.run.read_status().get("reminderSeries")
         if isinstance(series, dict) and not series.get("sent"):
             self.run.update_status(reminderSeries=REMOVE_STATUS_KEY)
-        question = status.get("inputQuestion")
-        if (status.get("state") == AWAITING_INPUT_STATE
-                and isinstance(question, dict)):
-            question = dict(question)
-            question["expiresAt"] = state.input_expires_at(question, value)
-            self.run.update_status(inputQuestion=question)
 
     def _cure_passes_for_approach(self, approach: int) -> int:
         """Task 009 (requirement C.1, #141): `curePasses[approach]` as
@@ -21509,13 +21267,11 @@ class LoopSupervisor:
     # -- PRD v0.43 A.8: ask the operator before the last cure round -----------
 
     def _last_cure_pass_due(self, approach: int) -> bool:
-        """True when `confirm_last_cure_pass` is on, the run can park for the
-        operator (`operator_input_needed_pause`), and exactly ONE round is
+        """True when `confirm_last_cure_pass` is on and exactly ONE round is
         left of `approach`'s live allowance after the shared usage (review's
         `curePasses` plus the peer gate's `gateCurePasses`). A mid-plan review
         never asks: it does not climb the ladder."""
         return (bool(getattr(self.cfg, "confirm_last_cure_pass", False))
-                and bool(self.cfg.operator_input_needed_pause)
                 and self._cure_rounds_allowed(approach)
                 - self._cure_rounds_used(approach) == 1)
 
@@ -21554,7 +21310,7 @@ class LoopSupervisor:
         run_id = self.cfg.run_id
         lines.append(
             f"Answer `ralphctl answer {run_id}` to start this last round "
-            "(it grants no further round; the input timeout does the same), "
+            "(it grants no further round), "
             f"`ralphctl answer {run_id} --cure-rounds K` to add K rounds and "
             f"cure, `ralphctl answer {run_id} --waive <fid>` to waive a "
             f"finding, or `ralphctl answer {run_id} --cure-rounds 0` to "
@@ -21585,7 +21341,7 @@ class LoopSupervisor:
             "operator_escalation", approach=approach, reason=reason,
             findings=blocking,
             replanAvailable=approach < self.cfg.max_approaches,
-            escalation=text, nextStepIfUnanswered=state.NEXT_STEP_CURE_PASS,
+            escalation=text,
             **self._escalation_preview_fields(approach, {}))
         self._park_for_input(
             reason=reason, judge=judge, trigger=ladder.TRIGGER_LAST_CURE_PASS,
@@ -21599,11 +21355,10 @@ class LoopSupervisor:
 
     def _replace_cut_last_cure_pass_question(
             self, question: object) -> dict | None:
-        """A.8 item 4: the allowance is checked again at an answer and at the
-        timeout. When a budget change while parked left no round, the
-        `last_cure_pass` question is replaced by the ordinary spent-rounds
-        park (trigger `cure_rounds_spent`, a fresh `parkedAt` and expiry, so
-        its own expiry takes the next-approach or exhaustion rule). Returns
+        """A.8 item 4: the allowance is checked again at an answer. When a
+        budget change while parked left no round, the `last_cure_pass`
+        question is replaced by the ordinary spent-rounds park (trigger
+        `cure_rounds_spent`, a fresh `questionId` and `parkedAt`). Returns
         the replacement, or `None` when the question is not a
         `last_cure_pass` one or a round is still left."""
         if (not isinstance(question, dict)
@@ -21619,34 +21374,29 @@ class LoopSupervisor:
             questionId=secrets.token_hex(6),
             trigger="cure_rounds_spent", cureRoundsUsed=used,
             cureRoundsAllowed=allowed,
-            parkedAt=state.utc_from_epoch(self._now_epoch()))
-        replacement["expiresAt"] = state.input_expires_at(
-            replacement, getattr(self.cfg, "input_timeout_min", None))
+            parkedAt=state.utc_from_epoch(self._now_epoch()),
+            expiresAt=None)
+        # a question an older engine wrote named an outcome
+        replacement.pop("onTimeout", None)
         findings_in = [f for f in question.get("findings") or []
                        if isinstance(f, dict)]
-        replacement["onTimeout"] = state.input_on_timeout(
-            "cure_rounds_spent", allowed - used, approach,
-            int(self.cfg.max_approaches),
-            all(f.get("curable") is True for f in findings_in))
         # a new question, so a new series of reminders (R4.4)
-        self.run.update_status(inputQuestion=replacement,
-                               reminderSeries=REMOVE_STATUS_KEY)
+        patch = {"inputQuestion": replacement,
+                 "reminderSeries": REMOVE_STATUS_KEY}
         if (question.get("judge") == "verdict_gate"
                 and not question.get("planPhase")):
             # the final peer-gate rejection is now the curable, rounds-spent
             # case its ordinary park records
-            self.run.update_status(
-                gateRejectionEnding=state.GATE_REJECTION_ENDING_CURE_UNAVAILABLE)
+            patch["gateRejectionEnding"] = (
+                state.GATE_REJECTION_ENDING_CURE_UNAVAILABLE)
+        self.run.update_status(**patch)
         replan_available = approach < self.cfg.max_approaches
         text = (
             f"Run {self.cfg.run_id} approach {approach}: the cure allowance "
             "changed while the last-round question was parked and no cure "
             f"round is left ({used} of {allowed} used), so the question is "
-            "now the ordinary spent-rounds park. An unanswered park would "
-            + ("replan a fresh approach" if replan_available else
-               "end the run with no approach left (held as exhausted: "
-               "approaches)")
-            + "; " + self._answer_escalation_sentences())
+            "now the ordinary spent-rounds park. To go on, "
+            + self._answer_escalation_sentences())
         self.run.emit(
             "operator_escalation", approach=approach,
             reason=self.run.read_status().get("pauseReason"),
@@ -21654,9 +21404,6 @@ class LoopSupervisor:
                        "clause": f.get("clause"), "evidence": f.get("text"),
                        "curable": f.get("curable")} for f in findings_in],
             replanAvailable=replan_available, escalation=text,
-            nextStepIfUnanswered=(state.NEXT_STEP_ARCHIVE_AND_REPLAN
-                                  if replan_available
-                                  else state.NEXT_STEP_FINISH),
             **({"planPhase": question["planPhase"]}
                if question.get("planPhase") else {}),
             **self._escalation_preview_fields(approach, {}))
@@ -22065,31 +21812,21 @@ class LoopSupervisor:
         return state.cure_pass_preview(
             self.run.read_tasks().get("tasks") or [], blocking)
 
-    def _cure_pass_ceiling_grant_note(self, replan_available: bool = True) -> str:
+    def _cure_pass_ceiling_grant_note(self) -> str:
         """Task 011 (v0.27 requirement C.4, #275): the exact live lever
-        (C.3's `ralphctl budget <run> --cure-passes +N|N`) an escalation
-        whose own archive-and-replan (or finishing) edge is forced ONLY
-        because the run-wide cure-pass ceiling is spent -- never one whose
-        findings were simply not curable at all -- names, so an operator
-        reading either the full escalation text or the delivered digest
-        knows how to make a cure pass available before answering instead of
-        letting the archive/replan (or finish) happen unanswered.
-
-        `replan_available` names the edge the unanswered pause actually
-        takes -- archive-and-replan while an approach is left, finishing
-        the run on the last one -- so the note never contrasts the cure
-        edge with a replan that will not happen.
+        (C.3's `ralphctl budget <run> --cure-passes +N|N`) that an escalation
+        raised ONLY because the run-wide cure-pass ceiling is spent names --
+        never one whose findings were simply not curable at all -- so an
+        operator reading either the full escalation text or the delivered
+        digest knows how to make a cure pass available before answering.
         """
-        unanswered_edge = ("archive-and-replan" if replan_available
-                           else "finishing the run")
         return (
             "the run's cure-pass ceiling is already spent, which is the "
             "ONLY reason a cure pass is not being taken here -- grant one "
             f"more live with `ralphctl budget {self.cfg.run_id} "
             "--cure-passes +N` (or set the ceiling outright with `--cure-"
             "passes N`) and answer the park (`ralphctl answer "
-            f"{self.cfg.run_id}`) to take the cure edge instead of "
-            f"{unanswered_edge}.")
+            f"{self.cfg.run_id}`) to take the cure edge.")
 
     @staticmethod
     def _escalation_preview_text_lines(
@@ -22138,21 +21875,9 @@ class LoopSupervisor:
             return question
         return None
 
-    def _timeout_outcome_sentence(self, question: dict) -> str:
-        """The park's timeout outcome in words (E.3), recomputed live."""
-        outcome = self._input_timeout_outcome(question)
-        if outcome == state.INPUT_ON_TIMEOUT_CURE_NOW:
-            return (f"{outcome}: accept every finding and cure now from the "
-                    "remaining cure-round allowance")
-        if outcome == state.INPUT_ON_TIMEOUT_NEXT_APPROACH:
-            return (f"{outcome}: accept every finding, archive this approach "
-                    "and replan the next")
-        return (f"{outcome}: accept every finding; no approach is left, so "
-                "the run is held exhausted (approaches)")
-
     def _park_message_lines(self, question: dict) -> list[str]:
-        """The park notification's own lines: judge, trigger, `expiresAt`, the
-        timeout outcome and the exact `ralphctl answer` command lines."""
+        """The park notification's own lines: judge, trigger and the exact
+        `ralphctl answer` command lines."""
         run_id = self.cfg.run_id
         findings = [f for f in question.get("findings") or []
                     if isinstance(f, dict)]
@@ -22160,19 +21885,17 @@ class LoopSupervisor:
         return [
             f"judge: {question.get('judge')}",
             f"trigger: {question.get('trigger')}",
-            f"expiresAt: {question.get('expiresAt') or 'never'}",
-            f"if unanswered: {self._timeout_outcome_sentence(question)}",
             f"answer: ralphctl answer {run_id}",
             f"answer: ralphctl answer {run_id} --waive {first}",
             f"answer: ralphctl answer {run_id} --cure-rounds 0",
         ]
 
     def _notify_input_event(self, text: str) -> None:
-        """Send a park reminder or timeout message. Never raises and never
+        """Send a park's message or its reminder. Never raises and never
         holds the run: no notifier configured is a no-op, a notifier that
-        errors or answers a failure leaves the park and the timeout exactly
-        as they were (the failure is recorded as `notification.failed` by the
-        configured notifier)."""
+        errors or answers a failure leaves the park exactly as it was (the
+        failure is recorded as `notification.failed` by the configured
+        notifier)."""
         if self.notifier is None:
             return
         try:
@@ -22223,7 +21946,7 @@ class LoopSupervisor:
                 or not isinstance(question, dict)):
             return None
         now = self._now_epoch()
-        # whole seconds, as `expiresAt` is, so that each gap is exactly double
+        # whole seconds, as the stamps are, so that each gap is exactly double
         first = (max(1, int(self.cfg.input_timeout_min * 60))
                  if self.cfg.input_timeout_min > 0 else 0)
         series = status.get("reminderSeries")
@@ -22236,11 +21959,7 @@ class LoopSupervisor:
                 since = state.parse_utc(str(question.get("parkedAt")))
             except ValueError:
                 since = now
-            # never after the park's own expiry
-            expiry = state.input_expiry_epoch(question)
-            due = self._save_reminder_series(
-                since + gap if expiry is None else min(since + gap, expiry),
-                gap, sent)
+            due = self._save_reminder_series(since + gap, gap, sent)
         if now < due:
             return due
         gap = (min(2 * gap, self._REMINDER_MAX_GAP_S) if first
@@ -22272,10 +21991,6 @@ class LoopSupervisor:
             f"judge: {question.get('judge')}",
             f"trigger: {question.get('trigger')}",
         ]
-        if question.get("expiresAt"):
-            lines += [
-                f"expiresAt: {question['expiresAt']}",
-                f"if unanswered: {self._timeout_outcome_sentence(question)}"]
         commands = [c["command"] for c in question.get("commands") or []]
         if not commands:
             secret = (" --secret-handled" if question.get("kind") == "secret"
@@ -22377,7 +22092,7 @@ class LoopSupervisor:
         ]
         if cure_pass_ceiling_spent:
             header_lines.append(
-                self._cure_pass_ceiling_grant_note(replan_available))
+                self._cure_pass_ceiling_grant_note())
         if self.cfg.hub_base_url:
             header_lines.append(f"hub: {fields['hubLink']}")
         if question is not None:
@@ -22526,16 +22241,12 @@ class LoopSupervisor:
         from production code any more; it stays optional only for a
         caller (a test) that wants the payload omitted.
         """
-        outcome = ("replan a fresh approach" if replan_available else
-                  "end the run with no approach left (held as exhausted: "
-                  "approaches)")
         lines = [
             f"Run {self.cfg.run_id} approach {approach}: review rejected "
             f"this approach and the run is parked in awaiting_input "
             f"instead of archiving it: a blocking finding is incurable, the "
             f"reviewer asked for an operator, or this approach's cure rounds "
-            f"are spent. An unanswered park would archive approach "
-            f"{approach} and {outcome}. Answer it: "
+            f"are spent. To go on, "
             + self._answer_escalation_sentences() + " The approach "
             "was NOT archived, no composite PRD was written, and the "
             "approach counter did not move.",
@@ -22561,14 +22272,14 @@ class LoopSupervisor:
         if cure_preview is not None:
             lines.append(
                 "PRD requirement A.7 (#224, cure task cure-01-04, F04): "
-                "the predicted task-reopen and approach spend if this "
-                "pause is not answered (empty/zero when this pause was "
-                "not itself a cure-reopen trigger):")
+                "the predicted task-reopen and approach spend of a cure "
+                "of these findings (empty/zero when this pause was not "
+                "itself a cure-reopen trigger):")
             fields = self._escalation_preview_fields(
                 approach, cure_preview)
             lines.extend(self._escalation_preview_text_lines(
                 fields,
-                self._cure_pass_ceiling_grant_note(replan_available)
+                self._cure_pass_ceiling_grant_note()
                 if cure_pass_ceiling_spent else None))
         return "\n".join(lines).rstrip() + "\n"
 
@@ -22676,29 +22387,10 @@ class LoopSupervisor:
             cure_pass_ceiling_spent=cure_pass_ceiling_spent)
         extra_fields = self._escalation_preview_fields(
             approach, effective_preview)
-        # Task 007 (v0.26, #269): same `nextStepIfUnanswered` derivation as
-        # `_pause_and_escalate_repeated_rejection_signature`'s own -- see
-        # that method's comment for why this is recomputed fresh off
-        # `_review_cure_pass_available(approach)` rather than read off
-        # `cure_preview`'s reopen/insert counts (a reviewer-requested gate
-        # or a ruled re-park over an otherwise-curable rejection that would
-        # reopen/insert nothing still resumes straight into `_take_cure_
-        # pass`, never the archive/replan tail).
-        # Cure task cure-01-05 (PRD v0.27 requirement C.4, DoD 3): a cure
-        # pass unavailable no longer collapses to `ARCHIVE_AND_REPLAN`
-        # unconditionally -- `replan_available` (the caller's own
-        # `approach < cfg.max_approaches`) tells apart the archive edge
-        # that actually replans from the one that ends the run on this
-        # approach's last try (`_step_review`'s own `rejected_approach_
-        # left`/`rejected_no_approach_left` tail).
-        next_step = (state.NEXT_STEP_CURE_PASS
-                    if self._review_cure_pass_available(approach)
-                    else (state.NEXT_STEP_ARCHIVE_AND_REPLAN
-                          if replan_available else state.NEXT_STEP_FINISH))
         self.run.emit("operator_escalation", approach=approach,
                       reason="operator_input_needed", findings=blocking,
                       replanAvailable=replan_available, escalation=text,
-                      nextStepIfUnanswered=next_step, **extra_fields)
+                      **extra_fields)
         self._park_for_input(
             reason="operator_input_needed", judge="review",
             trigger=trigger or self._input_trigger(
@@ -22731,8 +22423,7 @@ class LoopSupervisor:
         one ruling against the same signature, and the latest is the one
         this fresh review pass was actually re-asked with -- or `None` when
         either no rejection signature was ever recorded for `approach` (the
-        gate never fired, or fired with `operator_input_needed_pause`
-        disabled) or no ruling has been filed against it yet -- the common
+        gate never fired) or no ruling has been filed against it yet -- the common
         "resumed with no ruling at all" case, still handled unaffected by
         `_step_review`'s ordinary archive/replan tail.
         """
@@ -24389,7 +24080,6 @@ class LoopSupervisor:
             cure_rounds_allowed=self._cure_rounds_allowed(approach),
             approach=approach, max_approaches=self.cfg.max_approaches,
             parked_at_epoch=self._now_epoch(),
-            timeout_min=getattr(self.cfg, "input_timeout_min", None),
             kind=state.DEAD_END_KIND)
         tasks_doc = self.run.read_tasks()
         question.update(dead_end_mod.question(

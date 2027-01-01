@@ -947,7 +947,7 @@ def test_a_mix_of_curable_and_incurable_gate_findings_parks_the_run(
          "verdict_gate": [_verdict_gate_rejects(
              "one blocking finding is curable, the other is not")]},
         peer_verdict_gate=True, max_approaches=max_approaches,
-        operator_input_needed_pause=True)
+        replan_at_parks=False)
     _bounded(_drive_until_parked(sup))
 
     agent = sup.runner

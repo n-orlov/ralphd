@@ -636,9 +636,9 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
           read before the next rate-limit wait starts. It persists across a
           resume like `curePassCeiling` (`main._seed_rate_limit_max_wait`).
         * `{"inputTimeoutMin": "+30"}` / `{"inputTimeoutMin": 0}` -- v0.36
-          E.1: the input timeout, in minutes (`0` = never); applied via
-          `loop.set_input_timeout_min`, which also moves the `expiresAt` of a
-          run already `awaiting_input`. `ralphctl budget --input-timeout`
+          E.1: the input timeout, in minutes, the delay of a park's first
+          reminder (`0` = one every 24 hours); applied via
+          `loop.set_input_timeout_min`. `ralphctl budget --input-timeout`
           writes the same value to the run's job.yaml, which is what a resume
           reads back.
 
@@ -1038,7 +1038,7 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
                                principal=request.state.principal)
         # v0.36 D.1: a ruling is recorded at any time and reaches both judges
         # and planning, but it never releases an `awaiting_input` park: only
-        # `POST /answer` (or the input timeout) leaves it.
+        # `POST /answer` leaves it.
         return {"file": fname}
 
     @app.get("/steering")
@@ -1148,8 +1148,7 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
     @app.post("/resume")
     async def resume():
         # v0.36 D.2: an `awaiting_input` run is left by an answer, never by a
-        # bare unpause -- "carry on with what the engine would do" is the
-        # input timeout's outcome, or `ralphctl answer <run> --cure-rounds 0`.
+        # bare unpause.
         status_now = run.read_status()
         refusal = unpause_refusal(loop.cfg.run_id, status_now)
         if refusal:

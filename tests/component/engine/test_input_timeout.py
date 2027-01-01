@@ -1,25 +1,16 @@
-"""v0.36 requirement E: the input timeout.
+"""The `input_timeout_min` setting, and the park's clock.
 
-A run parked in `awaiting_input` waits for `ralphctl answer`; if nobody
-answers within the input timeout the engine acts as if the operator had
-answered and records `input.timed_out` naming the outcome. Everything here is
-driven with a fake clock (`_now_epoch` and the `_wait_pause_event` seam move
-together) and fake judges, so no test sleeps out a real timeout.
+A run parked in `awaiting_input` waits for `ralphctl answer` however long that
+takes (PRD v0.46 R5.4): the timeout is the delay of the first reminder
+(`test_reminder_series.py`) and nothing else. Everything here is driven with a
+fake clock (`_now_epoch` and the `_wait_pause_event` seam move together) and
+fake judges, so no test sleeps.
 
 1. the setting: `input_timeout_min` defaults to 60, `ralphctl start
    --input-timeout`, the registry key and a template layer onto it, and
-   `ralphctl budget --input-timeout N|+N` changes it live and in job.yaml; `0`
-   means never (`expiresAt: null`);
-2. the clock: the run deadline is frozen for the whole park, `expiresAt` is
-   absolute, and a fresh engine process over a parked run keeps the same
-   `expiresAt` and stays `awaiting_input`;
-3. the outcomes (E.3), one test per park row, for both judges where both can
-   park there: reviewer escalation with rounds left -> cure now from the
-   remaining allowance; cure rounds spent or incurable with an approach left
-   -> the next approach; none left -> `exhausted` (approaches); a `secret`
-   park never expires;
-4. `operator_input_needed_pause: false` (D.3): the timeout fires at the moment
-   of the park, with the park and the outcome still recorded.
+   `ralphctl budget --input-timeout N|+N` changes it live and in job.yaml;
+2. the clock: no park has an expiry, the run deadline is frozen for the whole
+   park, and a fresh engine process over a parked run keeps the same question.
 """
 
 from __future__ import annotations
@@ -39,8 +30,7 @@ from ralphd.engine.api import create_app
 from ralphd.engine.config import JobConfig
 from ralphd.engine.state import atomic_write_json, read_events
 from tests.component.judges.test_rejection_ladder import (
-    APPROACH_LEFT_EDGE, CURE_EDGE, JUDGES, PARK_EDGE, _drive, _finding, _make,
-    _status, _supervisor)
+    PARK_EDGE, _drive, _finding, _make, _status, _supervisor)
 from tests.event_wait import scaled
 
 __all__ = ["ctl", "unix_sock"]
@@ -88,10 +78,6 @@ def _parked(tmp_path, judge="review", *, rounds_spent=None, incurable=False,
     return sup, clock
 
 
-def _expires(sup) -> str | None:
-    return _status(sup)["inputQuestion"]["expiresAt"]
-
-
 def _events(sup, kind: str) -> list[dict]:
     return [e for e in read_events(sup.run.root) if e.get("type") == kind]
 
@@ -109,21 +95,20 @@ def _run_paused(sup) -> tuple:
 
 def test_the_default_input_timeout_is_sixty_minutes(tmp_path):
     assert JobConfig().input_timeout_min == 60
-    sup, _clock = _parked(tmp_path)
-    question = _status(sup)["inputQuestion"]
-    assert question["expiresAt"] == state.utc_from_epoch(T0 + 60 * MIN)
 
 
-def test_a_job_yaml_value_sets_the_timeout_and_zero_means_never(tmp_path):
+def test_a_job_yaml_value_sets_the_timeout(tmp_path):
     job = tmp_path / "job.yaml"
     job.write_text("input_timeout_min: 15\n")
     assert JobConfig.load(job).input_timeout_min == 15
-    sup, _clock = _parked(tmp_path / "a", input_timeout_min=15)
-    assert _expires(sup) == state.utc_from_epoch(T0 + 15 * MIN)
 
-    never, _clock = _parked(tmp_path / "b", input_timeout_min=0)
-    assert _expires(never) is None
-    assert _status(never)["inputQuestion"]["onTimeout"] == "next_approach"
+
+@pytest.mark.parametrize("minutes", [0, 15, 60])
+def test_no_park_has_an_expiry_or_names_an_outcome(tmp_path, minutes):
+    sup, _clock = _parked(tmp_path, input_timeout_min=minutes)
+    question = _status(sup)["inputQuestion"]
+    assert question["expiresAt"] is None
+    assert "onTimeout" not in question
 
 
 def _job_yaml(ctl: Ctl, run_id: str) -> dict:
@@ -174,10 +159,10 @@ def _client(sup):
 
 
 @pytest.mark.parametrize("spec,minutes", [("+30", 90), ("20", 20), ("0", 0)])
-def test_budget_changes_the_timeout_live_and_moves_a_parked_expiry(
+def test_budget_changes_the_timeout_live_and_leaves_the_question_alone(
         tmp_path, spec, minutes):
     sup, _clock = _parked(tmp_path)
-    parked_at = state.parse_utc(_status(sup)["inputQuestion"]["parkedAt"])
+    question = _status(sup)["inputQuestion"]
     with _client(sup) as client:
         resp = client.patch("/config/budget", json={"inputTimeoutMin": spec})
 
@@ -185,8 +170,7 @@ def test_budget_changes_the_timeout_live_and_moves_a_parked_expiry(
     assert resp.json()["inputTimeoutMin"] == minutes
     assert resp.json()["previousInputTimeoutMin"] == 60
     assert sup.cfg.input_timeout_min == minutes
-    assert _expires(sup) == (
-        state.utc_from_epoch(parked_at + minutes * MIN) if minutes else None)
+    assert _status(sup)["inputQuestion"] == question
     assert [e["field"] for e in _events(sup, "budget_changed")] == [
         "inputTimeoutMin"]
 
@@ -244,9 +228,8 @@ def test_the_run_deadline_is_frozen_for_the_whole_park(tmp_path):
     assert _status(sup)["pausedTotalS"] == pytest.approx(parked_s)
 
 
-def test_expiry_is_absolute_so_a_fresh_engine_process_keeps_it(tmp_path):
+def test_a_fresh_engine_process_keeps_the_question_and_goes_on_waiting(tmp_path):
     first, clock = _parked(tmp_path)
-    expires = _expires(first)
     saved_question = dict(_status(first)["inputQuestion"])
     # the first process dies; its run dir is all a fresh process has
     atomic_write_json(first.run.root / "iterations" / "0001" / "meta.json",
@@ -257,7 +240,7 @@ def test_expiry_is_absolute_so_a_fresh_engine_process_keeps_it(tmp_path):
 
     second = _supervisor(tmp_path / "run", status=None, peer_verdict_gate=False,
                          cure_pass_ceiling=2)
-    clock.t = T0 + 20 * MIN            # the restart happens 20 minutes in
+    clock.t = T0 + 7 * 24 * 60 * MIN   # the container was down for a week
     clock.install(second)
     seen: dict = {}
 
@@ -266,8 +249,7 @@ def test_expiry_is_absolute_so_a_fresh_engine_process_keeps_it(tmp_path):
             status = second.run.read_status()
             seen.update(state=status["state"],
                         question=dict(status["inputQuestion"]),
-                        reason=status["pauseReason"],
-                        slice_s=timeout_s)
+                        reason=status["pauseReason"])
             second.answer(waive=["F1"])          # the operator answers
         return second._pause.is_set()
     second._wait_pause_event = wait   # type: ignore[method-assign]
@@ -276,180 +258,15 @@ def test_expiry_is_absolute_so_a_fresh_engine_process_keeps_it(tmp_path):
 
     assert seen["state"] == "awaiting_input"
     assert seen["question"] == saved_question
-    assert seen["question"]["expiresAt"] == expires
     assert seen["reason"] == PARK_EDGE["review"]
-    # 40 of the ORIGINAL 60 minutes are left, not a fresh 60
-    assert state.input_expiry_epoch(seen["question"]) - (T0 + 20 * MIN) == 40 * MIN
-    assert seen["slice_s"] <= 40 * MIN
     assert final == "succeeded"
-    assert not _events(second, "input.timed_out")
 
 
-def test_a_fresh_process_over_an_expired_park_takes_the_timeout_outcome(
-        tmp_path):
-    first, clock = _parked(tmp_path)
-    atomic_write_json(first.run.root / "iterations" / "0001" / "meta.json",
-                      {"phase": "worker", "endedAt": "2026-01-01T00:00:00Z"})
-    atomic_write_json(first.run.tasks_file, {"version": 1, "tasks": [
-        {"id": "001", "title": "t", "status": "validated",
-         "successCriteria": ["c"]}]})
-    second = _supervisor(tmp_path / "run", status=None, peer_verdict_gate=False,
-                         cure_pass_ceiling=2)
-    clock.t = T0 + 61 * MIN            # the container was down past expiry
-    clock.install(second)
-
-    async def go():
-        # open the episode exactly as `_run_job_core` does, then stop at the
-        # first thing it would run after the timeout fired
-        second._approach = 1
-        second._opening_parked_question = dict(
-            second.run.read_status()["inputQuestion"])
-        second._pause.clear()
-        return await second._step_paused()
-    outcome = asyncio.run(asyncio.wait_for(go(), scaled(30)))
-
-    assert outcome[:2] == ("advance", "replan")
-    (event,) = _events(second, "input.timed_out")
-    assert event["outcome"] == "next_approach"
-
-
-# -- 3. the outcomes (E.3) --------------------------------------------------------
-
-def _expire(sup, clock) -> tuple:
-    clock.t = T0 + 60 * MIN
-    return _run_paused(sup)
-
-
-def test_nothing_happens_before_the_expiry(tmp_path):
-    sup, clock = _parked(tmp_path)
-    released = []
-
-    async def wait(timeout_s: float) -> bool:
-        clock.t += timeout_s
-        if clock.t >= T0 + 59 * MIN:       # one minute short of the expiry
-            released.append(clock.t)
-            sup.answer(cure_rounds=1)
-        return sup._pause.is_set()
-    sup._wait_pause_event = wait   # type: ignore[method-assign]
-
-    outcome = _run_paused(sup)
-
-    assert released and released[0] < T0 + 60 * MIN
-    assert outcome[:2] == ("advance", "cure")
-    assert not _events(sup, "input.timed_out")
-    assert _events(sup, "input.answered")
-
-
-def test_reviewer_escalation_with_rounds_left_cures_now_from_the_allowance(
-        tmp_path):
-    sup, clock = _parked(tmp_path, "review", escalate=True,
-                         cure_pass_ceiling=3)
-    question = _status(sup)["inputQuestion"]
-    assert question["trigger"] == "reviewer_escalation"
-    assert question["onTimeout"] == "cure_now"
-    allowed = sup._cure_rounds_allowed(1)
-
-    outcome = _expire(sup, clock)
-
-    assert outcome == ("advance", "cure", CURE_EDGE["review"])
-    assert sup._cure_rounds_used(1) == 1
-    assert sup._cure_rounds_allowed(1) == allowed, "no rounds were added"
-    assert not sup.run.composite_prd_file.exists(), "no jump to a new approach"
-    assert _status(sup)["state"] == "running"
-    (event,) = _events(sup, "input.timed_out")
-    assert event["outcome"] == "cure_now"
-    assert event["trigger"] == "reviewer_escalation"
-    assert event["approach"] == 1
-    assert not sup.run.waiver_entries(), "accept all: nothing is waived"
-
-
-def test_an_escalation_over_an_incurable_finding_cannot_cure_so_it_moves_on(
-        tmp_path):
-    """The timeout acts as an answer that accepts every finding, and cure
-    rounds cannot fix a `curable: false` one -- the same refusal a manual
-    `--cure-rounds 1` gets -- so the next-approach row applies."""
-    sup, clock = _parked(tmp_path, "review", escalate=True, incurable=True,
-                         cure_pass_ceiling=3)
-    question = _status(sup)["inputQuestion"]
-    assert question["trigger"] == "reviewer_escalation"
-    assert question["onTimeout"] == "next_approach"
-
-    outcome = _expire(sup, clock)
-
-    assert outcome == ("advance", "replan", APPROACH_LEFT_EDGE["review"])
-    (event,) = _events(sup, "input.timed_out")
-    assert event["outcome"] == "next_approach"
-
-
-@pytest.mark.parametrize("judge", JUDGES)
-def test_cure_rounds_spent_with_an_approach_left_goes_to_the_next_approach(
-        tmp_path, judge):
-    sup, clock = _parked(tmp_path, judge, rounds_spent=True)
-    question = _status(sup)["inputQuestion"]
-    assert question["trigger"] == "cure_rounds_spent"
-    assert question["onTimeout"] == "next_approach"
-
-    outcome = _expire(sup, clock)
-
-    assert outcome == ("advance", "replan", APPROACH_LEFT_EDGE[judge])
-    assert sup.run.composite_prd_file.exists(), "the approach was archived"
-    assert (sup.run.root / "approaches" / "01").is_dir()
-    assert _status(sup)["state"] == "running"
-    (event,) = _events(sup, "input.timed_out")
-    assert event["outcome"] == "next_approach"
-    assert event["judge"] == judge
-    assert not sup.run.waiver_entries()
-
-
-@pytest.mark.parametrize("judge", JUDGES)
-def test_an_incurable_park_with_an_approach_left_goes_to_the_next_approach(
-        tmp_path, judge):
-    sup, clock = _parked(tmp_path, judge, incurable=True)
-    assert _status(sup)["inputQuestion"]["trigger"] == "incurable"
-
-    outcome = _expire(sup, clock)
-
-    assert outcome == ("advance", "replan", APPROACH_LEFT_EDGE[judge])
-    (event,) = _events(sup, "input.timed_out")
-    assert (event["outcome"], event["trigger"]) == (
-        "next_approach", "incurable")
-
-
-@pytest.mark.parametrize("judge", JUDGES)
-@pytest.mark.parametrize("how", ["rounds_spent", "incurable"])
-def test_a_park_with_no_approach_left_holds_exhausted_on_approaches(
-        tmp_path, judge, how):
-    sup, clock = _parked(tmp_path, judge, max_approaches=1,
-                         rounds_spent=how == "rounds_spent",
-                         incurable=how == "incurable")
-    assert _status(sup)["inputQuestion"]["onTimeout"] == "exhausted_approaches"
-
-    outcome = _expire(sup, clock)
-
-    assert outcome == ("tail",)
-    assert sup._finish_tail_unverified() == "exhausted"
-    status = _status(sup)
-    assert status["state"] == "exhausted"
-    assert status["exhaustedBudget"] == "approaches"
-    assert status.get("verdict") is None
-    (event,) = _events(sup, "input.timed_out")
-    assert event["outcome"] == "exhausted_approaches"
-
-
-def test_a_secret_park_never_expires_whatever_the_setting():
-    for minutes in (None, 60, 1, 0):
-        question = state.build_input_question(
-            judge="review", trigger="cure_rounds_spent", blocking=[],
-            cure_rounds_used=0, cure_rounds_allowed=3, approach=1,
-            max_approaches=3, parked_at_epoch=T0, timeout_min=minutes,
-            kind="secret")
-        assert question["expiresAt"] is None
-        assert state.input_expiry_epoch(question) is None
-
+# -- no expiry: a secret park waits like any other -------------------------------
 
 def test_the_wait_on_a_secret_park_ends_only_with_an_answer(tmp_path):
     sup, clock = _parked(tmp_path)
-    question = dict(_status(sup)["inputQuestion"], kind="secret", expiresAt=None)
+    question = dict(_status(sup)["inputQuestion"], kind="secret")
     sup.run.update_status(inputQuestion=question)
     turns = []
 
@@ -461,85 +278,12 @@ def test_the_wait_on_a_secret_park_ends_only_with_an_answer(tmp_path):
         return sup._pause.is_set()
     sup._wait_pause_event = wait   # type: ignore[method-assign]
 
-    expired = asyncio.run(sup._wait_for_answer_or_expiry())
+    asyncio.run(asyncio.wait_for(sup._wait_for_answer(), scaled(30)))
 
-    assert expired is False and len(turns) == 3
-    assert not _events(sup, "input.timed_out")
-
-
-def test_a_live_timeout_extension_defers_the_outcome(tmp_path):
-    sup, clock = _parked(tmp_path)
-    sup.set_input_timeout_min(120)
-    clock.t = T0 + 60 * MIN
-    fired = []
-
-    async def wait(timeout_s: float) -> bool:
-        clock.t += timeout_s
-        if not fired:
-            fired.append(clock.t)
-            sup.answer(cure_rounds=1)
-        return sup._pause.is_set()
-    sup._wait_pause_event = wait   # type: ignore[method-assign]
-
-    outcome = _run_paused(sup)
-
-    assert outcome[:2] == ("advance", "cure")
-    assert not _events(sup, "input.timed_out"), "the old expiry no longer applies"
+    assert len(turns) == 3
 
 
-# -- 4. operator_input_needed_pause: false (D.3) ----------------------------------
-
-def test_the_pause_flag_is_a_job_yaml_key(tmp_path):
+def test_the_pause_flag_is_still_a_job_yaml_key(tmp_path):
     job = tmp_path / "job.yaml"
     job.write_text("operator_input_needed_pause: false\n")
     assert JobConfig.load(job).operator_input_needed_pause is False
-
-
-@pytest.mark.parametrize("judge", JUDGES)
-def test_without_the_pause_a_spent_park_fires_at_once_on_the_next_approach(
-        tmp_path, judge):
-    sup = _make(tmp_path, judge, operator_input_needed_pause=False,
-                cure_pass_ceiling=1)
-    sup.run.update_status(curePasses={"1": 1})
-
-    outcome = _drive(sup, judge, [_finding(True, "requirement A (#1)")])
-
-    assert outcome == ("advance", "replan", APPROACH_LEFT_EDGE[judge])
-    assert _status(sup)["state"] != "awaiting_input"
-    parked = _events(sup, "input.parked")
-    fired = _events(sup, "input.timed_out")
-    assert len(parked) == 1 and len(fired) == 1
-    assert parked[0]["trigger"] == "cure_rounds_spent"
-    assert parked[0]["judge"] == judge
-    assert parked[0]["timeoutAtPark"] is True
-    assert parked[0]["expiresAt"] is not None
-    assert fired[0]["outcome"] == "next_approach"
-    assert parked[0]["id"] < fired[0]["id"]
-
-
-def test_without_the_pause_a_reviewer_escalation_cures_now(tmp_path):
-    sup = _make(tmp_path, "review", operator_input_needed_pause=False,
-                cure_pass_ceiling=3)
-
-    outcome = _drive(sup, "review", [_finding(True, "requirement A (#1)")],
-                     escalate=True)
-
-    assert outcome == ("advance", "cure", CURE_EDGE["review"])
-    (event,) = _events(sup, "input.timed_out")
-    assert (event["outcome"], event["trigger"]) == (
-        "cure_now", "reviewer_escalation")
-    assert len(_events(sup, "input.parked")) == 1
-
-
-@pytest.mark.parametrize("judge", JUDGES)
-def test_without_the_pause_no_approach_left_holds_exhausted(tmp_path, judge):
-    sup = _make(tmp_path, judge, operator_input_needed_pause=False,
-                max_approaches=1)
-
-    outcome = _drive(sup, judge, [_finding(False, "requirement A (#1)")])
-
-    assert outcome == ("tail",)
-    assert sup._finish_tail_unverified() == "exhausted"
-    assert _status(sup)["exhaustedBudget"] == "approaches"
-    (event,) = _events(sup, "input.timed_out")
-    assert event["outcome"] == "exhausted_approaches"

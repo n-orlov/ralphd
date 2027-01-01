@@ -147,7 +147,7 @@ def test_an_abort_by_api_while_paused_exits_1(engine_factory, tmp_path):
 def test_an_abort_by_api_while_awaiting_input_exits_1(engine_factory, tmp_path):
     run = _engine(engine_factory, tmp_path,
                   {"review": [{"claim": "rejected"}]},
-                  operator_input_needed_pause=True)
+                  replan_at_parks=False)
     _wait_status(run, "the run awaiting input",
                  lambda s: s.get("state") == "awaiting_input")
     assert run.proc.poll() is None

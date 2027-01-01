@@ -103,7 +103,7 @@ def _reject(sup, reason: str):
 def test_review_park_bare_resume_grants_no_proceed_and_the_same_rejection_parks_again(
         tmp_path):
     root = tmp_path / "run"
-    sup1 = _supervisor(root, max_approaches=2, operator_input_needed_pause=True)
+    sup1 = _supervisor(root, max_approaches=2, replan_at_parks=False)
     sup1._approach = 1
     findings.write_findings_json(sup1.run.findings_json_file, _MIXED_FINDINGS)
     _reject(sup1, "mixed curability")
@@ -118,7 +118,7 @@ def test_review_park_bare_resume_grants_no_proceed_and_the_same_rejection_parks_
     assert "noRulingProceed" not in status
 
     # a brand-new process reading the SAME on-disk run.
-    sup2 = _supervisor(root, max_approaches=2, operator_input_needed_pause=True)
+    sup2 = _supervisor(root, max_approaches=2, replan_at_parks=False)
     sup2._approach = 1
     findings.write_findings_json(sup2.run.findings_json_file, _MIXED_FINDINGS)
     _reject(sup2, "the same wall, unmoved")
@@ -136,7 +136,7 @@ def test_review_park_bare_resume_grants_no_proceed_and_the_same_rejection_parks_
 
 def test_review_park_unpause_different_rejection_still_parks(tmp_path):
     root = tmp_path / "run"
-    sup1 = _supervisor(root, max_approaches=2, operator_input_needed_pause=True)
+    sup1 = _supervisor(root, max_approaches=2, replan_at_parks=False)
     sup1._approach = 1
     findings.write_findings_json(sup1.run.findings_json_file, _MIXED_FINDINGS)
     _reject(sup1, "mixed curability")
@@ -146,7 +146,7 @@ def test_review_park_unpause_different_rejection_still_parks(tmp_path):
 
     sup1.resume()
 
-    sup2 = _supervisor(root, max_approaches=2, operator_input_needed_pause=True)
+    sup2 = _supervisor(root, max_approaches=2, replan_at_parks=False)
     sup2._approach = 1
     # a genuinely different rejection -- must not consume the proceed
     # granted for the earlier signature.

@@ -11,9 +11,7 @@ top-level `parkedQuestion` field. Both are exercised here, plus the ETag
 that has to move when a fresh escalation lands.
 
 At 9b72b700 there is no `state.parked_question`, `state.PARKED_QUESTION_
-REASONS`, `state.NEXT_STEP_CURE_PASS`/`NEXT_STEP_ARCHIVE_AND_REPLAN`, no
-`nextStepIfUnanswered` on the `operator_escalation` event, and `ui_server.
-run_detail`'s payload carries no `parkedQuestion` key at all -- every node
+REASONS`, and `ui_server.run_detail`'s payload carries no `parkedQuestion` key at all -- every node
 below fails against that checkout.
 """
 
@@ -23,8 +21,6 @@ from pathlib import Path
 
 from ralphd.engine import findings
 from ralphd.engine.state import (
-    NEXT_STEP_ARCHIVE_AND_REPLAN,
-    NEXT_STEP_CURE_PASS,
     cure_pass_preview,
     parked_question,
     read_events,
@@ -89,7 +85,7 @@ _RESIDUAL = {
 _supervisor = supervisor_factory(
     run_id="task007-hub-parked-payload", cfg_defaults=False,
     prd="# task 007 fixture PRD\n\nDo the thing.\n",
-    status={"state": "running"}, operator_input_needed_pause=False)
+    status={"state": "running"}, replan_at_parks=True)
 
 
 def _reg_for(root: Path, run_id: str) -> Path:
@@ -112,7 +108,7 @@ def _reg_for(root: Path, run_id: str) -> Path:
 
 def test_operator_input_needed_cure_pass_next_step(tmp_path):
     root = tmp_path / "run"
-    sup = _supervisor(root, max_approaches=2, operator_input_needed_pause=True,
+    sup = _supervisor(root, max_approaches=2, replan_at_parks=False,
                       tasks=_LANE_TASKS,
                       status={"state": "running", "phase": "review",
                               "approach": 1, "maxApproaches": 2,
@@ -157,12 +153,11 @@ def test_operator_input_needed_cure_pass_next_step(tmp_path):
     assert pq["consequence"]["insertCount"] == 1
     assert pq["consequence"]["costSpentThisApproach"] == "$0.42"
     assert pq["consequence"]["tokensSpentThisApproach"] == 321
-    assert pq["consequence"]["nextStepIfUnanswered"] == NEXT_STEP_CURE_PASS
 
 
 def test_operator_input_needed_archive_and_replan_next_step(tmp_path):
     root = tmp_path / "run"
-    sup = _supervisor(root, max_approaches=2, operator_input_needed_pause=True,
+    sup = _supervisor(root, max_approaches=2, replan_at_parks=False,
                       status={"state": "running", "phase": "review",
                               "approach": 1, "maxApproaches": 2,
                               "usage": {"byApproach": {"1": {
@@ -199,7 +194,6 @@ def test_operator_input_needed_archive_and_replan_next_step(tmp_path):
     assert pq["consequence"]["insertCount"] == 0
     assert pq["consequence"]["costSpentThisApproach"] == "$0.42"
     assert pq["consequence"]["tokensSpentThisApproach"] == 321
-    assert pq["consequence"]["nextStepIfUnanswered"] == NEXT_STEP_ARCHIVE_AND_REPLAN
     # The event itself carries the A.7 fields -- the hub reads them off it.
     ev = read_events(root, types=("operator_escalation",))[-1]
     assert ev["approachOfMax"] == "approach 1 of 2"
@@ -223,7 +217,7 @@ def test_every_residual_finding_is_itemised_after_the_blocking_ones(tmp_path):
         _finding("residual", False, "residual clause two", "second residual"),
     ]
     blocking = [_finding("blocking", False, "requirement B (#111)", "incurable")]
-    sup = _supervisor(root, max_approaches=2, operator_input_needed_pause=True,
+    sup = _supervisor(root, max_approaches=2, replan_at_parks=False,
                       status={"state": "running", "phase": "review",
                               "approach": 1, "maxApproaches": 2})
     sup._approach = 1
@@ -260,7 +254,7 @@ def test_full_evidence_is_never_truncated(tmp_path):
     root = tmp_path / "run"
     long_evidence = "x" * 20000 + " end-of-evidence"
     finding = [_finding("blocking", False, "requirement L", long_evidence)]
-    sup = _supervisor(root, max_approaches=2, operator_input_needed_pause=True,
+    sup = _supervisor(root, max_approaches=2, replan_at_parks=False,
                       status={"state": "running", "phase": "review",
                               "approach": 1, "maxApproaches": 2})
     sup._approach = 1
@@ -285,7 +279,7 @@ def test_an_event_without_a7_fields_still_reports_approach_and_spend(tmp_path):
     sup.run.emit("operator_escalation", approach=1,
                  reason="operator_input_needed", findings=_MIXED_FINDINGS,
                  replanAvailable=True, escalation="text",
-                 nextStepIfUnanswered=NEXT_STEP_ARCHIVE_AND_REPLAN)
+                 nextStepIfUnanswered="archive_and_replan")
     sup._park_for_input(reason="operator_input_needed", judge="review",
                         trigger="incurable", blocking=_MIXED_FINDINGS,
                         approach=1)
@@ -324,7 +318,6 @@ def test_ladder_park_payload_carries_approach_spend_and_consequence(tmp_path):
     assert pq["blockingCount"] == 2
     assert pq["consequence"]["costSpentThisApproach"] == "$0.10"
     assert pq["consequence"]["tokensSpentThisApproach"] == 77
-    assert pq["consequence"]["nextStepIfUnanswered"] == NEXT_STEP_ARCHIVE_AND_REPLAN
 
 
 def test_a_reviewer_escalation_park_can_predict_a_cure_pass(tmp_path):
@@ -341,7 +334,6 @@ def test_a_reviewer_escalation_park_can_predict_a_cure_pass(tmp_path):
 
     status = sup.run.read_status()
     pq = parked_question(root, status)
-    assert pq["consequence"]["nextStepIfUnanswered"] == NEXT_STEP_CURE_PASS
 
 
 # ===========================================================================
@@ -409,7 +401,7 @@ def test_a_plain_operator_pause_has_no_parked_question(tmp_path):
 
 def test_commit_scan_hold_after_answered_review_gate_has_no_stale_parked_question(tmp_path):
     root = tmp_path / "run"
-    sup = _supervisor(root, max_approaches=2, operator_input_needed_pause=True,
+    sup = _supervisor(root, max_approaches=2, replan_at_parks=False,
                       tasks=_LANE_TASKS,
                       status={"state": "running", "phase": "review",
                               "approach": 1, "maxApproaches": 2})
@@ -465,7 +457,7 @@ def test_run_detail_has_no_stale_parked_question_after_a_commit_scan_hold(tmp_pa
     """Same scenario end to end through `ui_server.run_detail`, the exact
     surface the hub panel reads."""
     root = tmp_path / "run"
-    sup = _supervisor(root, max_approaches=2, operator_input_needed_pause=True,
+    sup = _supervisor(root, max_approaches=2, replan_at_parks=False,
                       status={"state": "running", "phase": "review",
                               "approach": 1, "maxApproaches": 2})
     sup._approach = 1
@@ -493,7 +485,7 @@ def test_run_detail_has_no_stale_parked_question_after_a_commit_scan_hold(tmp_pa
 
 def test_run_detail_carries_the_parked_question(tmp_path):
     root = tmp_path / "run"
-    sup = _supervisor(root, max_approaches=2, operator_input_needed_pause=True,
+    sup = _supervisor(root, max_approaches=2, replan_at_parks=False,
                       status={"state": "running", "phase": "review",
                               "approach": 1, "maxApproaches": 2})
     sup._approach = 1
@@ -514,7 +506,7 @@ def test_run_detail_shows_the_input_question_for_awaiting_input_and_no_other_sta
     `inputQuestion`; the payload carries it for every `awaiting_input` run and
     is `null` for every other state."""
     root = tmp_path / "run"
-    sup = _supervisor(root, max_approaches=2, operator_input_needed_pause=True,
+    sup = _supervisor(root, max_approaches=2, replan_at_parks=False,
                       status={"state": "running", "phase": "review",
                               "approach": 1, "maxApproaches": 2})
     sup._approach = 1
@@ -541,7 +533,7 @@ def test_run_detail_itemises_the_residual_finding_too(tmp_path):
     evidence."""
     root = tmp_path / "run"
     blocking = [_finding("blocking", False, "requirement B (#111)", "incurable")]
-    sup = _supervisor(root, max_approaches=2, operator_input_needed_pause=True,
+    sup = _supervisor(root, max_approaches=2, replan_at_parks=False,
                       status={"state": "running", "phase": "review",
                               "approach": 1, "maxApproaches": 2})
     sup._approach = 1
@@ -575,7 +567,7 @@ def test_run_detail_parked_question_is_null_while_running(tmp_path):
 
 def test_etag_changes_when_a_new_escalation_lands(tmp_path):
     root = tmp_path / "run"
-    sup = _supervisor(root, max_approaches=2, operator_input_needed_pause=True,
+    sup = _supervisor(root, max_approaches=2, replan_at_parks=False,
                       status={"state": "running", "phase": "review",
                               "approach": 1, "maxApproaches": 2})
     sup._approach = 1

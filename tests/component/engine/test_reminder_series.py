@@ -12,11 +12,12 @@ import pytest
 
 from ralphd.cli import callbacks_reader
 from ralphd.cli.callbacks_store import Run
+from ralphd.engine import answer as answering
 from ralphd.engine import state
 from tests.component.engine.test_confirm_last_cure_pass import (
     _parked as _last_round_park)
 from tests.component.engine.test_input_timeout import (
-    MIN, T0, FakeClock, _events, _parked, _run_paused)
+    MIN, T0, FakeClock, _events, _run_paused)
 from tests.component.judges.test_rejection_ladder import _make, _status
 from tests.event_wait import scaled
 from tests.parklib import ParkedRun, task
@@ -98,55 +99,27 @@ def test_a_fractional_timeout_still_doubles_each_gap(tmp_path):
     assert times == [T0 + 601, T0 + 3 * 601, T0 + 7 * 601]
 
 
-@pytest.mark.parametrize("timeout_min", [10, 10.025, 10.99, 0.5, 0.001])
-def test_a_park_with_an_expiry_is_reminded_before_it_lapses(
-        tmp_path, timeout_min):
-    sup, clock = _parked(tmp_path, input_timeout_min=timeout_min)
-    expiry = state.input_expiry_epoch(_status(sup)["inputQuestion"])
+def test_a_question_that_replaces_the_parked_one_starts_a_new_series(tmp_path):
+    sup = _last_round_park(tmp_path, "review")
+    clock = sup._test_clock
     times = _record(sup, clock)
-
-    _run_paused(sup)
-
-    assert times == [expiry]
-    assert [e["type"] for e in state.read_events(sup.run.root)
-            if e["type"] in ("input.reminder", "input.timed_out")] == [
-                "input.reminder", "input.timed_out"]
-
-
-def test_time_passing_while_the_engine_looks_skips_no_reminder(tmp_path):
-    """The clock crosses the expiry between two readings of one turn."""
-    sup, clock = _parked(tmp_path, input_timeout_min=10)
-    step = 0.25
-    crossed = []
-
-    def reading() -> float:
-        clock.t += step
-        return clock.t
-    sup._now_epoch = reading
+    sup.set_cure_pass_ceiling(1)
+    refused = []
 
     async def wait(timeout_s: float) -> bool:
-        # back one step short of the expiry: the next reading but one is at it
-        end = min(clock.t + timeout_s, T0 + 600 - 2 * step)
-        crossed.append(end)
-        clock.t = max(clock.t, end)
+        clock.t += timeout_s
+        if times and not refused:   # no round is left: replaced by a second park
+            with pytest.raises(answering.AnswerRefused):
+                sup.answer()
+            refused.append(clock.t)
+        elif len(times) == 2:
+            sup.answer(cure_rounds=1)
         return sup._pause.is_set()
     sup._wait_pause_event = wait
 
     _run_paused(sup)
 
-    assert crossed[-1] == T0 + 600 - 2 * step
-    assert len(_events(sup, "input.timed_out")) == 1
-    assert len(_events(sup, "input.reminder")) == 1
-
-
-def test_a_question_that_replaces_the_parked_one_starts_a_new_series(tmp_path):
-    sup = _last_round_park(tmp_path, "review")
-    times = _record(sup, sup._test_clock)
-    sup.set_cure_pass_ceiling(1)      # replaced at its expiry by a second park
-
-    _run_paused(sup)
-
-    assert times == [T0 + 60 * MIN, T0 + 120 * MIN]
+    assert times == [T0 + 60 * MIN, refused[0] + 60 * MIN]
     assert [e["items"] for e in _events(sup, "input.reminder")] == [
         [e["questionId"]] for e in _events(sup, "input.parked")]
 

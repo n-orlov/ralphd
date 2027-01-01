@@ -48,10 +48,21 @@ import subprocess
 
 from tests.flowlib import (assert_step_sequence, engine_exit_timeout_diagnostic,
                                  events_of, flow_steps, status, tasks,
-                                 wait_engine_exit)
+                                 replan_at_findings_parks, wait_engine_exit)
 
 
 pytestmark = pytest.mark.usefixtures("require_stub_pi")
+
+
+@pytest.fixture
+def engine_factory(engine_factory):
+    """Each engine here has an operator that answers a findings park with a
+    replan."""
+    def make(**kwargs):
+        run = engine_factory(**kwargs)
+        replan_at_findings_parks(run)
+        return run
+    return make
 
 
 def _cure_tasks(run) -> list[dict]:
@@ -192,7 +203,8 @@ def test_the_second_curable_rejection_finds_the_cure_pass_spent_and_replans(
         "phase:review@1",
         "iteration:review",
         "verdict:review:rejected@1",
-        # spent -- the ordinary rejected-with-an-approach-left edge
+        # spent -- the park, answered with a replan
+        "escalation:operator_input_needed@1",
         "phase:planning@2",
         "iteration:planning",
         "iteration:worker",

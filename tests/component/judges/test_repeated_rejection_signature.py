@@ -86,7 +86,7 @@ def _sig(sup, *clauses: str) -> str:
 _supervisor = supervisor_factory(
     run_id="task016-repeated-rejection-signature", cfg_defaults=False,
     prd="# task 016 fixture PRD\n\nDo the thing.\n",
-    status={"state": "running"}, operator_input_needed_pause=False)
+    status={"state": "running"}, replan_at_parks=True)
 
 
 # ===========================================================================
@@ -121,7 +121,7 @@ def test_the_retired_edge_is_also_absent_under_the_peer_verdict_gate_delta():
 def test_a_second_identical_rejection_signature_parks_on_the_ladder_instead_of_replanning(
         tmp_path):
     root = tmp_path / "run"
-    sup = _supervisor(root, max_approaches=3, operator_input_needed_pause=True)
+    sup = _supervisor(root, max_approaches=3, replan_at_parks=False)
     sup._approach = 2
     notifier = _StubNotifier()
     sup.notifier = notifier
@@ -234,7 +234,7 @@ def test_a_second_identical_rejection_signature_parks_on_the_ladder_instead_of_r
 
 def test_the_escalation_is_emitted_to_events_jsonl_with_no_notifier(tmp_path):
     root = tmp_path / "run"
-    sup = _supervisor(root, max_approaches=3, operator_input_needed_pause=True)
+    sup = _supervisor(root, max_approaches=3, replan_at_parks=False)
     sup._approach = 2
     assert sup.notifier is None
 
@@ -298,15 +298,13 @@ def test_a_different_rejection_signature_replans_normally_and_records_its_own(
     outcome = _step_review_spent(sup)
 
     assert outcome == ("advance", "replan", "rejected_approach_left")
-    assert sup._pause.is_set() is True  # never paused
+    assert sup._pause.is_set() is True  # released again
 
     status = sup.run.read_status()
     signatures = status.get("rejectionSignatures") or {}
     assert signatures.get("2") == _sig(sup, new_clause, other_clause)
     # approach 1's own recorded signature is untouched.
     assert signatures.get("1") == _sig(sup, old_clause, old_other)
-
-    assert not _events(root, "operator_escalation")
 
 
 # ===========================================================================
@@ -331,7 +329,6 @@ def test_no_findings_channel_never_trips_the_repeat_guard(tmp_path):
     outcome = _step_review_spent(sup)
 
     assert outcome == ("advance", "replan", "rejected_approach_left")
-    assert not _events(root, "operator_escalation")
 
 
 # ===========================================================================

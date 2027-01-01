@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import pytest
+from tests.flowlib import replan_at_findings_parks
 
 # the gate runs these nodes, as it ran them below e2e
 pytestmark = pytest.mark.gate
@@ -57,9 +58,11 @@ def test_status_usage_by_approach_breaks_down_across_a_rejected_approach(engine_
     1's iterations must stay attributed to byApproach["1"] and NOT bleed into
     approach 2's bucket, while the top-level total keeps accumulating both."""
     e = engine_factory(
-        job={"on_complete": "exit", "max_approaches": 2, "iterations": 20},
-        stub_env={"STUB_REVIEW_FAILS": "1"},
+        job={"on_complete": "exit", "max_approaches": 2, "iterations": 20,
+             "cure_pass_ceiling": 0},
+        stub_env={"STUB_REVIEW_CURABLE_REJECT_COUNT": "1"},
     )
+    replan_at_findings_parks(e)
     e.wait_api()
     e.wait_state(("succeeded", "failed"), timeout=90)
 

@@ -6,7 +6,7 @@ would have earned the cure-pass edge (`verdict_gate_rejected_curable_pass_
 available`) if the run-wide `cure_pass_ceiling` were not already spent
 (`LoopSupervisor._gate_rejection_ending` reporting `state.GATE_REJECTION_
 ENDING_CURE_UNAVAILABLE`), ON by default through the SAME `JobConfig.
-operator_input_needed_pause` flag review's own edge reads.
+`operator_input_needed_pause` setting has no effect (v0.46).
 
 Before this task `_step_verdict_gate` had no such edge: a rejection whose
 findings were all curable but whose ceiling was spent fell straight
@@ -111,8 +111,7 @@ def _gate_rejects(reason: str):
 
 def _fixture(tmp_path: Path, *, cure_pass_ceiling: int,
             max_approaches: int = 2,
-            gate_findings: list[dict] | None = None,
-            operator_input_needed_pause: bool = True) -> LoopSupervisor:
+            gate_findings: list[dict] | None = None) -> LoopSupervisor:
     root = tmp_path / "run"
     root.mkdir(parents=True, exist_ok=True)
     run = RunDir(root=root)
@@ -121,7 +120,6 @@ def _fixture(tmp_path: Path, *, cure_pass_ceiling: int,
     cfg = JobConfig(run_id="task008-gate-pause", iterations=5,
                     max_approaches=max_approaches, vigilant=False,
                     peer_verdict_gate=True, cure_pass_ceiling=cure_pass_ceiling,
-                    operator_input_needed_pause=operator_input_needed_pause,
                     infra_retry_backoff_s=[0.0], infra_retry_backoff_max_s=0.0)
     sup = LoopSupervisor(cfg, run, root)
     sup._approach = 1
@@ -287,38 +285,6 @@ def test_gate_rejection_mixed_with_ceiling_spent_on_last_approach_parks(
     assert not sup.run.composite_prd_file.exists()
     escalations = _escalations(root)
     assert len(escalations) == 1
-
-
-def test_gate_rejection_mixed_with_ceiling_spent_disabled_pause_takes_the_unanswered_outcome(
-        tmp_path):
-    """With `operator_input_needed_pause` disabled
-    (`--no-operator-input-needed-pause`) the park resolves at once with the
-    outcome an unanswered park takes (v0.36 requirement D.3): the mixed
-    fixture with the ceiling spent archives the approach and replans while an
-    approach is left -- no park, no escalation. (It used to end the run on
-    the merits tail, `verdict_gate_rejected_on_merits`, which is gone.)
-    """
-    sup = _fixture(tmp_path, cure_pass_ceiling=0, max_approaches=2,
-                   gate_findings=_mixed_1c_1i_gate_findings(),
-                   operator_input_needed_pause=False)
-    root = sup.run.root
-    (root / "prd.md").write_text("# test PRD\n\nDo the thing.\n")
-
-    orig = LoopSupervisor.run_iteration
-    LoopSupervisor.run_iteration = _gate_rejects(
-        "one blocking finding is curable, the other is not")
-    try:
-        outcome = _bounded(sup._step_verdict_gate())
-    finally:
-        LoopSupervisor.run_iteration = orig
-
-    assert outcome == ("advance", "replan", "verdict_gate_rejected_approach_left")
-    status = sup.run.read_status()
-    assert status.get("state") not in ("paused", "awaiting_input")
-    assert status.get("gateRejectionEnding") == "rejected_on_the_merits"
-    assert (root / "approaches" / "01").exists()
-    assert sup.run.composite_prd_file.exists()
-    assert _escalations(root) == []
 
 
 _REPO = Path(__file__).resolve().parents[3]

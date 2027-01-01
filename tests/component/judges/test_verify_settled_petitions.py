@@ -51,7 +51,7 @@ def _sup(tmp_path: Path, config: Path) -> LoopSupervisor:
         iterations=10, max_approaches=3, vigilant=True, on_complete="exit",
         infra_retry_backoff_s=[0.0], infra_retry_backoff_max_s=0.0,
         infra_outage_budget_s=1000.0, dead_end_resolutions=0,
-        operator_input_needed_pause=False, prd_brief=False)
+        replan_at_parks=True, prd_brief=False)
     sup._approach = 1
     return sup
 

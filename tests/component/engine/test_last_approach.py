@@ -115,7 +115,7 @@ _supervisor_review = supervisor_factory(
     run_id="task011-last-approach-pause", cfg_defaults=False,
     prd="# task 011 fixture PRD\n\nDo the thing.\n",
     status={"state": "running"}, max_approaches=1,
-    operator_input_needed_pause=True)
+    replan_at_parks=False)
 
 # task 036's shape: `seed_status=False` is the crashed-episode form -- a
 # second supervisor over the SAME run dir must read whatever the previous
@@ -370,7 +370,7 @@ def test_last_approach_with_an_incurable_finding_parks_instead_of_failing(tmp_pa
     status = sup.run.read_status()
     assert status["state"] == "awaiting_input"
     assert status["inputQuestion"]["trigger"] == "incurable"
-    assert status["inputQuestion"]["onTimeout"] == state_mod.INPUT_ON_TIMEOUT_EXHAUSTED
+    assert status["inputQuestion"]["expiresAt"] is None
     assert not (root / "approaches" / "01").exists()
 
 

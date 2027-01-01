@@ -545,7 +545,7 @@ def test_a_restarted_engine_over_a_dead_end_park_resumes_at_the_worker(tmp_path)
     async def released():
         return False                      # the park never expires
 
-    restarted._wait_for_answer_or_expiry = released
+    restarted._wait_for_answer = released
     restarted._pause.set()                # the answer released the gate
     outcome = asyncio.run(restarted._step_paused())
 

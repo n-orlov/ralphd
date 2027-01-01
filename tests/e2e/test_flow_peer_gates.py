@@ -327,16 +327,13 @@ def test_both_peer_gates_compose_in_one_run(engine_factory):
     assert ts and all(t["status"] == "completed" for t in ts), ts
 
 
-def test_a_malformed_verdict_gate_reply_defaults_to_rejected_and_fails_open(
+def test_a_malformed_verdict_gate_reply_defaults_to_rejected_and_parks(
         engine_factory):
     run = engine_factory(
         job={"run_id": "flow-verdict-gate-malformed", "on_complete": "exit",
              "peer_verdict_gate": True, "max_approaches": 1},
         stub_env={"STUB_TASKS": "1", "STUB_VERDICT_GATE_MALFORMED_COUNT": "1"})
-    code = wait_engine_exit(run, timeout=scaled(60))
-    assert code != 0, (
-        "flow peer gates (verdict gate malformed): a run that never got a "
-        "verified verdict_gate must not exit 0")
+    parked = run.wait_state(("awaiting_input",), timeout=60)
 
     assert_step_sequence(flow_steps(run), [
         "state:running",
@@ -351,20 +348,13 @@ def test_a_malformed_verdict_gate_reply_defaults_to_rejected_and_fails_open(
         "iteration:verdict_gate",          # unparseable -- ladder exhausts,
                                            # defaults to the safe rejected choice
         "verdict:verdictGate:rejected@1",
-        "state:exhausted",
+        "escalation:verdict_gate_operator_input_needed@1",
     ], flow="flow peer gates (verdict gate malformed)")
 
-    st = status(run)
-    assert (st.get("state"), st.get("verdict")) == ("exhausted", None), (
-        f"flow peer gates (verdict gate malformed): a peer rejection is "
-        f"never a terminal success, budget or not; with the park disabled "
-        f"and no approach left it holds exhausted (approaches), got state="
-        f"{st.get('state')!r} verdict={st.get('verdict')!r}")
-    assert st.get("exhaustedBudget") == "approaches"
-    assert st.get("pauseReason") is None, (
-        f"flow peer gates (verdict gate malformed): the unanswered park "
-        f"resolves at once and never pauses, got "
-        f"{st.get('pauseReason')!r}")
+    assert parked.get("verdict") is None, (
+        "flow peer gates (verdict gate malformed): a peer rejection is never "
+        "a terminal success")
+    assert not any((run.run_dir / "approaches").rglob("*"))
 
 
 def test_an_oversized_unstaged_task_is_refused_at_ingestion_then_a_staged_resubmission_reaches_plan_review_and_the_run_succeeds(

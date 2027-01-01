@@ -53,7 +53,7 @@ def _result(text: str) -> IterationResult:
 
 _supervisor = supervisor_factory(run_id="task013-confirmed-then-incurable",
                                  cfg_defaults=False, status={"state": "running"},
-                                 operator_input_needed_pause=True)
+                                 replan_at_parks=False)
 
 
 class _StubNotifier:

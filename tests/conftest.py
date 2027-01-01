@@ -1509,23 +1509,6 @@ class LiveRun:
 DEFAULT_SUPERVISOR_CFG = {
     "infra_retry_backoff_s": [0.0],
     "infra_retry_backoff_max_s": 0.0,
-    # Task 014 (PRD requirement A.1, #224): `JobConfig.operator_input_
-    # needed_pause` now defaults `True` in production, but the entire
-    # pre-existing fast suite was written against the OLD behaviour --
-    # every ordinary rejection this new edge intercepts used to fall
-    # straight through to `_archive_approach`/replan-or-terminate, and
-    # hundreds of nodes drive a full `_run_job_core()` through exactly
-    # that path with no operator ever wired in to answer a pause (the
-    # same generalisation the stagnation pause's own `_drive_until_paused`
-    # helper exists for -- see `tests/test_transitions.py`). Off here
-    # keeps every node that gets its config through this default dict
-    # (`cfg_defaults=True`, the vast majority) running exactly as before;
-    # a module whose SUBJECT is this new gate passes `cfg_defaults=False`
-    # instead (`tests/test_operator_input_needed_pause.py`, same shape
-    # `tests/test_last_approach.py`'s own modules already use to measure
-    # `JobConfig`'s own default un-obscured), or sets
-    # `operator_input_needed_pause=True` explicitly.
-    "operator_input_needed_pause": False,
     # Task 003 (#278 B.5): `JobConfig.route_task_selection` now defaults
     # `True` in production, but the entire pre-existing fast suite was
     # written against the OLD (task 002) default -- a plan with 2+ runnable
@@ -1534,7 +1517,7 @@ DEFAULT_SUPERVISOR_CFG = {
     # with no router answer ever scripted into their fake agent. Off here
     # keeps every node that gets its config through this default dict
     # (`cfg_defaults=True`, the vast majority) running exactly as before --
-    # the same `operator_input_needed_pause` precedent just above; a module
+    # a module
     # whose SUBJECT is this flag passes `cfg_defaults=False`
     # (`tests/test_router_task_selection.py`) or sets
     # `route_task_selection=True` explicitly.
@@ -1727,6 +1710,7 @@ def make_supervisor(root: Path, runner=None, *, run_id: str = "unit",
                     iterations_used: int | None = None,
                     runner_factory=None, no_backoff: bool = True,
                     cfg_defaults: bool = True,
+                    replan_at_parks: bool | None = None,
                     real_sleep: bool = False, **cfg):
     """A `LoopSupervisor` on a real `RunDir` under `root`, wired for an
     in-process test: no real backoff, no real sleeping, and a scripted
@@ -1738,6 +1722,9 @@ def make_supervisor(root: Path, runner=None, *, run_id: str = "unit",
     `tasks.json` directly (the shape a real plan-proposal contract can never
     produce, because it carries each task's own `status`). Everything else in
     `**cfg` goes to `JobConfig` over `DEFAULT_SUPERVISOR_CFG`.
+
+    `replan_at_parks` (default: as `cfg_defaults`) puts `tests/replan_at_parks.py`
+    in the place of a supervisor, so that a rejection goes on unattended.
 
     The four remaining knobs are the module-local pre/post steps that were
     the only reason a module could not use this harness as-is:
@@ -1760,6 +1747,8 @@ def make_supervisor(root: Path, runner=None, *, run_id: str = "unit",
     # Imported here, not at module import: this conftest is loaded for every
     # session (including the black-box CLI modules that only shell out), and
     # `ralphd.engine.loop` pulls in the whole engine.
+    from tests import replan_at_parks as parks
+
     from ralphd.engine.config import JobConfig
     from ralphd.engine.loop import LoopSupervisor
     from ralphd.engine.state import RunDir, atomic_write_json
@@ -1777,6 +1766,8 @@ def make_supervisor(root: Path, runner=None, *, run_id: str = "unit",
                                    **({**DEFAULT_SUPERVISOR_CFG, **cfg} if cfg_defaults
                                       else cfg)),
                          run, ws)
+    if cfg_defaults if replan_at_parks is None else replan_at_parks:
+        parks.install(sup)
     if runner is not None:
         attach_runner(sup, runner)
     if runner_factory is not None:
@@ -1973,14 +1964,7 @@ def live(tmp_path):
 
     def make(run_id="logtest", job=None, stub_env=None, port=0):
         defaults = {"run_id": run_id, "iterations": 12, "max_approaches": 3,
-                    "on_complete": "idle",
-                    # Task 014 (#224): see `DEFAULT_SUPERVISOR_CFG` above for
-                    # why the fast suite's own fixtures pin this off by
-                    # default -- this module's entire pre-existing flow
-                    # catalogue was written against ordinary rejections
-                    # replanning/archiving/terminating with no operator ever
-                    # wired in to answer a pause.
-                    "operator_input_needed_pause": False}
+                    "on_complete": "idle"}
         r = LiveRun(tmp_path, {**defaults, **(job or {})}, stub_env,
                     run_id=run_id, registry=True, port=port)
         runs.append(r)
@@ -2001,9 +1985,7 @@ def engine_factory(tmp_path):
 
     def make(job: dict | None = None, stub_env: dict | None = None) -> LiveRun:
         defaults = {"run_id": "e2e", "iterations": 12,
-                    "max_approaches": 3, "on_complete": "idle",
-                    # Task 014 (#224): see `live`'s own fixture above.
-                    "operator_input_needed_pause": False}
+                    "max_approaches": 3, "on_complete": "idle"}
         e = LiveRun(tmp_path, {**defaults, **(job or {})}, stub_env)
         procs.append(e)
         return e

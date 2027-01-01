@@ -1,7 +1,6 @@
 """Task 011 (v0.27 requirement C.4, #275): an A.7 `operator_escalation`
-preview (`insertCount`, `taskIdsValidatedToPending`, `nextStepIfUnanswered`)
-names the edge the engine will ACTUALLY take if the pause is not answered
--- a cure pass only when one is genuinely available -- never a stale,
+preview (`insertCount`, `taskIdsValidatedToPending`) names what the engine
+will ACTUALLY do -- a cure pass only when one is genuinely available -- never a stale,
 real-looking reopen/insert prediction left over from a rejection that
 WOULD have earned a cure pass had the run-wide `cure_pass_ceiling`
 (`JobConfig.cure_pass_ceiling`, default 3) not already been spent.
@@ -11,10 +10,9 @@ escalate_repeated_rejection_signature` fed the caller's own real, non-zero
 `cure_preview` (or `_effective_cure_preview`'s fresh walk over the SAME
 findings) straight through even when `_review_cure_pass_available`
 already said no cure pass would run -- an operator reading `insertCount:
-1`/`taskIdsValidatedToPending: ["057"]` on a `nextStepIfUnanswered:
-"archive_and_replan"` escalation was told two contradictory things: the
-edge that will run (archive-and-replan) and a reopen/insert count that
-edge will never produce. And the peer verdict gate's own C.1 mirror,
+1`/`taskIdsValidatedToPending: ["057"]` on an escalation whose findings no
+cure pass would take was told of a reopen/insert count that nothing will
+ever produce. And the peer verdict gate's own C.1 mirror,
 `_pause_and_escalate_gate_operator_input_needed` (which fires ONLY when
 ceiling-spent is the blocker, `GATE_REJECTION_ENDING_CURE_UNAVAILABLE`),
 carried no A.7 fields on its `operator_escalation` event at all.
@@ -49,9 +47,6 @@ from ralphd.engine.config import JobConfig
 from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import (
-    NEXT_STEP_ARCHIVE_AND_REPLAN,
-    NEXT_STEP_CURE_PASS,
-    NEXT_STEP_FINISH,
     RunDir,
     atomic_write_json,
 )
@@ -157,7 +152,7 @@ def test_review_escalation_with_ceiling_spent_names_archive_and_replan(
         tmp_path):
     root = tmp_path / "run"
     sup = _supervisor(
-        root, max_approaches=2, operator_input_needed_pause=True,
+        root, max_approaches=2, replan_at_parks=False,
         cure_pass_ceiling=0, tasks=_lane_tasks(),
         status={"state": "running", "phase": "review", "approach": 1})
     sup._approach = 1
@@ -184,7 +179,6 @@ def test_review_escalation_with_ceiling_spent_names_archive_and_replan(
     # genuinely available cure pass over this SAME finding would predict.
     assert ev["taskIdsValidatedToPending"] == []
     assert ev["insertCount"] == 0
-    assert ev["nextStepIfUnanswered"] == NEXT_STEP_ARCHIVE_AND_REPLAN
 
     text = ev["escalation"]
     assert "ralphctl budget" in text
@@ -203,7 +197,7 @@ def test_review_escalation_with_a_pass_left_keeps_the_real_preview(
         tmp_path):
     root = tmp_path / "run"
     sup = _supervisor(
-        root, max_approaches=2, operator_input_needed_pause=True,
+        root, max_approaches=2, replan_at_parks=False,
         tasks=_lane_tasks(),
         status={"state": "running", "phase": "review", "approach": 1})
     sup._approach = 1
@@ -223,7 +217,6 @@ def test_review_escalation_with_a_pass_left_keeps_the_real_preview(
     # it did before this task.
     assert set(ev["taskIdsValidatedToPending"]) == {"057", "058"}
     assert ev["insertCount"] == 1
-    assert ev["nextStepIfUnanswered"] == NEXT_STEP_CURE_PASS
 
     text = ev["escalation"]
     assert "057" in text and "058" in text
@@ -295,7 +288,6 @@ def test_gate_escalation_with_ceiling_spent_names_archive_and_replan(
     # this pause fires at all -- a cure pass is never taken by this edge.
     assert ev["taskIdsValidatedToPending"] == []
     assert ev["insertCount"] == 0
-    assert ev["nextStepIfUnanswered"] == NEXT_STEP_ARCHIVE_AND_REPLAN
 
     text = ev["escalation"]
     assert "ralphctl budget" in text
@@ -354,7 +346,7 @@ def _no_progress_confirmation_rejection(tmp_path, *, cure_pass_ceiling: int,
     """
     root = tmp_path / "run"
     sup = _supervisor(
-        root, max_approaches=3, operator_input_needed_pause=True,
+        root, max_approaches=3, replan_at_parks=False,
         cure_pass_ceiling=cure_pass_ceiling, tasks=[],
         status={"state": "running", "phase": "review", "approach": 1})
     sup._approach = 1
@@ -408,7 +400,6 @@ def test_c4_no_progress_rejection_does_not_preview_a_cure_ceiling_spent(
     ev = escalations[0]
     assert ev["taskIdsValidatedToPending"] == []
     assert ev["insertCount"] == 0
-    assert ev["nextStepIfUnanswered"] == NEXT_STEP_ARCHIVE_AND_REPLAN
     assert "--cure-passes" in ev["escalation"]
 
 
@@ -417,12 +408,11 @@ def test_c4_no_progress_rejection_does_not_preview_a_cure_ceiling_spent(
 #    mirror, parked on a spent ceiling with NO approach left at all
 #    (`max_approaches=1`) -- the actual edge an unanswered resume takes is
 #    `_step_verdict_gate`'s own `verdict_gate_rejected_no_approach_left`
-#    tail (ending the run), never a fresh replan, so `nextStepIfUnanswered`
-#    must name `NEXT_STEP_FINISH`, never `NEXT_STEP_ARCHIVE_AND_REPLAN`.
+#    tail (ending the run), never a fresh replan.
 # ===========================================================================
 
 
-def test_c4_last_approach_gate_preview_names_finishing(tmp_path):
+def test_c4_last_approach_gate_preview_is_zero(tmp_path):
     sup = _gate_fixture(tmp_path, cure_pass_ceiling=0, max_approaches=1)
     root = sup.run.root
 
@@ -441,13 +431,8 @@ def test_c4_last_approach_gate_preview_names_finishing(tmp_path):
     assert ev["replanAvailable"] is False
     assert ev["taskIdsValidatedToPending"] == []
     assert ev["insertCount"] == 0
-    # the run's last approach: an unanswered resume archives and ENDS the
-    # run (`_step_verdict_gate`'s own no-approach-left tail), never a
-    # fresh replan.
-    assert ev["nextStepIfUnanswered"] == NEXT_STEP_FINISH
 
     text = ev["escalation"]
-    assert "end the run with no approach left" in text
     assert "ralphctl budget" in text
     assert "--cure-passes" in text
 
@@ -523,7 +508,7 @@ def test_review_rejection_preview_matches_cure_availability(
         _REJECTION_PREVIEW_FIXTURES[fixture_name])
     root = tmp_path / "run"
     sup = _supervisor(
-        root, max_approaches=2, operator_input_needed_pause=True,
+        root, max_approaches=2, replan_at_parks=False,
         cure_pass_ceiling=ceiling, tasks=[],
         status={"state": "running", "phase": "review", "approach": 1})
     sup._approach = 1
@@ -553,7 +538,6 @@ def test_review_rejection_preview_matches_cure_availability(
         assert ev["reason"] == expected_outcome[2]
         assert ev["taskIdsValidatedToPending"] == []
         assert ev["insertCount"] == 0
-        assert ev["nextStepIfUnanswered"] == NEXT_STEP_ARCHIVE_AND_REPLAN
     else:
         # the one shape that DOES earn a cure pass: the real, nonzero
         # preview drives the cure edge itself, never a pause.
@@ -619,4 +603,3 @@ def test_gate_escalation_mixed_with_ceiling_spent_previews_zero(tmp_path):
     assert ev["insertCount"] == 0
     # v0.36 requirement B: an unanswered park of a mixed/all-incurable gate
     # rejection moves to the next approach while one is left (here 1 of 2).
-    assert ev["nextStepIfUnanswered"] == NEXT_STEP_ARCHIVE_AND_REPLAN

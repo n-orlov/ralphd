@@ -250,7 +250,7 @@ def test_review_verified_with_residuals_then_gate_rejects_yields_two_distinguish
          "verdict_gate": [_verdict_gate_rejects_with_a_blocking_finding(
              "the peer independently found requirement Q unmet")]},
         peer_verdict_gate=True, max_approaches=1,
-        operator_input_needed_pause=True)
+        replan_at_parks=False)
     _bounded(_drive_until_parked(sup))
 
     # v0.36 requirement B: a peer rejection carrying a non-curable finding

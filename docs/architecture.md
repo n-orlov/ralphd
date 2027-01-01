@@ -3355,10 +3355,10 @@ logic itself lives entirely engine-side and needs no CLI/API cooperation.
   the routing of a run recorded `running` over that escalation. A run recorded
   `awaiting_input` (every v0.36 park) is not re-judged by a fresh process
   (v0.36 requirement E.2): `test_a_restart_over_the_park_stays_parked_and_a_ruling_does_not_release_it`
-  pins that it keeps its question and `expiresAt` and waits for an answer, and
+  pins that it keeps its question and waits for an answer, and
   `test_a_restart_over_an_expired_park_keeps_waiting_and_rejudges_nothing`
-  that a park whose `expiresAt` passed while the container was down goes on
-  waiting (v0.46: a restarted engine releases a park only by its own record of
+  that a park goes on waiting however long the container was down (v0.46: no
+  park expires, and a restarted engine releases one only by its own record of
   an accepted answer). All of them reach the paused state through an
   already-paused fixture and never await an unscheduled operator.
 - **The cure pass: one chance to fix curable findings before spending a
@@ -3861,7 +3861,7 @@ read back off its own `commit_secret_scan` event, never the matched value, and
 it deliberately emits no `operator_escalation` event, so a crashed episode's
 resume routing never mistakes it for a parked review rejection and it
 continues at `worker`. It is `awaiting_input` with `pauseReason:
-commit_secret` and a `secret` `inputQuestion` that never expires. Its own
+commit_secret` and a `secret` `inputQuestion`. Its own
 answer line names only `ralphctl answer <run> --secret-handled` (`POST
 /answer {"secretHandled": true}`), which `LoopSupervisor.answer` refuses while
 `_commit_range_scan_hit` still finds a hit in the question's `baseSha..HEAD`

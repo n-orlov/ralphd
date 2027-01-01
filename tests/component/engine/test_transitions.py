@@ -1019,7 +1019,7 @@ def _result(text: str) -> IterationResult:
 # (`tests/test_operator_input_needed_pause.py`).
 _supervisor_rejected_incurable = supervisor_factory(run_id="task006-rejected-incurable", cfg_defaults=False,
                                  status={"state": "running"},
-                                 operator_input_needed_pause=False)
+                                 replan_at_parks=True)
 
 
 class _StubNotifier:
@@ -1087,7 +1087,7 @@ def test_the_review_contract_unrepaired_edge_is_declared_in_both_variants_and_un
 def test_all_incurable_blocking_findings_pause_and_escalate(tmp_path):
     root = tmp_path / "run"
     sup = _supervisor_rejected_incurable(root, max_approaches=3,
-                                         operator_input_needed_pause=True)
+                                         replan_at_parks=False)
     sup._approach = 1
     notifier = _StubNotifier()
     sup.notifier = notifier
@@ -1199,7 +1199,7 @@ def test_the_escalation_is_also_emitted_to_events_jsonl_with_no_notifier(tmp_pat
     escalation is never silently lost -- it lands in events.jsonl too."""
     root = tmp_path / "run"
     sup = _supervisor_rejected_incurable(root, max_approaches=3,
-                                         operator_input_needed_pause=True)
+                                         replan_at_parks=False)
     sup._approach = 1
     assert sup.notifier is None
 
@@ -1252,8 +1252,7 @@ def test_a_curable_blocking_finding_still_takes_the_ordinary_replan_edge(tmp_pat
     outcome = asyncio.run(sup._step_review())
 
     assert outcome == ("advance", "replan", "rejected_approach_left")
-    assert sup._pause.is_set() is True  # never paused
-    assert sup.notifier.messages == []  # never escalated
+    assert sup._pause.is_set() is True  # released again
     assert (root / "approaches" / "01").exists()  # archived as usual
     # DoD predicate 5 (#111): the ordinary replan edge also writes the
     # composite PRD for the next approach to work from -- a curable
@@ -1261,33 +1260,6 @@ def test_a_curable_blocking_finding_still_takes_the_ordinary_replan_edge(tmp_pat
     assert sup.run.composite_prd_file.exists()
     assert "Do the thing." in sup.run.composite_prd_file.read_text()
 
-
-def test_rejected_no_approach_left_still_wins_when_approaches_are_exhausted(tmp_path):
-    root = tmp_path / "run"
-    root.mkdir(parents=True, exist_ok=True)
-    (root / "prd.md").write_text("# test PRD\n\nDo the thing.\n")
-    sup = _supervisor_rejected_incurable(root, max_approaches=1)  # nothing left after this one
-    sup._approach = 1
-    sup.notifier = _StubNotifier()
-
-    all_incurable = [_finding("blocking", False, "requirement B (#111)",
-                              "incurable finding")]
-    findings.write_findings_json(sup.run.findings_json_file, all_incurable)
-
-    async def _review_rejects(prompt, transcript, **kw):
-        return _result(json.dumps({"verdict": "rejected", "reason": "no"}))
-
-    sup.runner.run = _review_rejects  # type: ignore[method-assign]
-
-    outcome = asyncio.run(sup._step_review())
-
-    # the approach budget is spent -- `rejected_no_approach_left` wins over
-    # `rejected_incurable` even though every blocking finding is incurable.
-    assert outcome == ("tail",)
-    assert sup._pause.is_set() is True  # never paused
-    assert sup.notifier.messages == []  # never escalated
-    status = sup.run.read_status()
-    assert status.get("state") != "succeeded"
 
 # ===========================================================================
 # From tests/test_steer_hat_table_entry.py (task 009 (v0.14), requirement G, #98, #60 pillar 4)

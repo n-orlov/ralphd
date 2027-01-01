@@ -27,9 +27,6 @@ from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import (
     AWAITING_INPUT_STATE,
-    INPUT_ON_TIMEOUT_CURE_NOW,
-    INPUT_ON_TIMEOUT_EXHAUSTED,
-    INPUT_ON_TIMEOUT_NEXT_APPROACH,
     RunDir,
     atomic_write_json,
     build_input_question,
@@ -42,12 +39,11 @@ from tests.event_wait import scaled
 # 2026-01-01T00:00:00Z: the fake park time.
 PARK_EPOCH = 1767225600.0
 EXPECTED_PARKED_AT = utc_from_epoch(PARK_EPOCH)
-EXPECTED_EXPIRES_AT = utc_from_epoch(PARK_EPOCH + 60 * 60)
 
 _QUESTION_KEYS = {
     "questionId", "kind", "trigger", "judge", "findings", "cureRoundsUsed",
     "cureRoundsAllowed", "approach", "maxApproaches", "parkedAt",
-    "expiresAt", "onTimeout",
+    "expiresAt",
 }
 
 
@@ -116,7 +112,7 @@ def _gate_supervisor(tmp_path: Path, gate_findings: list[dict]
 
 def _assert_question(sup: LoopSupervisor, *, judge: str, trigger: str,
                      approach: int, max_approaches: int, used: int,
-                     allowed: int, on_timeout: str, blocking: list[dict]
+                     allowed: int, blocking: list[dict]
                      ) -> dict:
     status = sup.run.read_status()
     assert status["state"] == AWAITING_INPUT_STATE == "awaiting_input"
@@ -131,8 +127,7 @@ def _assert_question(sup: LoopSupervisor, *, judge: str, trigger: str,
     assert question["approach"] == approach
     assert question["maxApproaches"] == max_approaches
     assert question["parkedAt"] == EXPECTED_PARKED_AT
-    assert question["expiresAt"] == EXPECTED_EXPIRES_AT  # park + 60 min
-    assert question["onTimeout"] == on_timeout
+    assert question["expiresAt"] is None
     # every finding: stable id, clause, severity, curable, text.
     assert [f["id"] for f in question["findings"]] == [
         f"F{i}" for i in range(1, len(blocking) + 1)]
@@ -160,7 +155,7 @@ def test_reviewer_escalation_parks_in_awaiting_input(tmp_path):
     blocking = [_finding(True, "requirement A.1 (#224)", "one fixable gap")]
     sup = _review_supervisor(
         tmp_path / "run", max_approaches=3, cure_pass_ceiling=3,
-        operator_input_needed_pause=True)
+        replan_at_parks=False)
     sup._approach = 1
     _fix_clock(sup)
     findings.write_findings_json(sup.run.findings_json_file, blocking)
@@ -172,8 +167,7 @@ def test_reviewer_escalation_parks_in_awaiting_input(tmp_path):
     assert outcome == ("advance", "paused", "operator_input_needed")
     _assert_question(
         sup, judge="review", trigger="reviewer_escalation", approach=1,
-        max_approaches=3, used=0, allowed=3,
-        on_timeout=INPUT_ON_TIMEOUT_CURE_NOW, blocking=blocking)
+        max_approaches=3, used=0, allowed=3, blocking=blocking)
 
 
 # ---------------------------------------------------------------------------
@@ -187,7 +181,7 @@ def test_incurable_review_rejection_parks_in_awaiting_input(tmp_path):
     ]
     sup = _review_supervisor(
         tmp_path / "run", max_approaches=3, cure_pass_ceiling=3,
-        operator_input_needed_pause=True)
+        replan_at_parks=False)
     sup._approach = 1
     _fix_clock(sup)
     findings.write_findings_json(sup.run.findings_json_file, blocking)
@@ -199,18 +193,17 @@ def test_incurable_review_rejection_parks_in_awaiting_input(tmp_path):
     assert outcome == ("advance", "paused", "operator_input_needed")
     _assert_question(
         sup, judge="review", trigger="incurable", approach=1,
-        max_approaches=3, used=0, allowed=3,
-        on_timeout=INPUT_ON_TIMEOUT_NEXT_APPROACH, blocking=blocking)
+        max_approaches=3, used=0, allowed=3, blocking=blocking)
 
 
-def test_incurable_review_rejection_on_the_last_approach_reads_exhausted(
+def test_curable_rejection_on_the_last_approach_parks_too(
         tmp_path):
-    """Curable findings on the last approach with the cure rounds spent also park in `awaiting_input`; with no approach left the
-    timeout outcome is the `approaches` hold."""
+    """Curable findings on the last approach with the cure rounds spent also
+    park in `awaiting_input`."""
     blocking = [_finding(True, "requirement D.1 (#142)", "a curable gap")]
     sup = _review_supervisor(
         tmp_path / "run", max_approaches=1, cure_pass_ceiling=0,
-        operator_input_needed_pause=True)
+        replan_at_parks=False)
     sup._approach = 1
     _fix_clock(sup)
     findings.write_findings_json(sup.run.findings_json_file, blocking)
@@ -221,8 +214,7 @@ def test_incurable_review_rejection_on_the_last_approach_reads_exhausted(
     assert outcome[0] == "advance" and outcome[1] == "paused"
     _assert_question(
         sup, judge="review", trigger="cure_rounds_spent", approach=1,
-        max_approaches=1, used=0, allowed=0,
-        on_timeout=INPUT_ON_TIMEOUT_EXHAUSTED, blocking=blocking)
+        max_approaches=1, used=0, allowed=0, blocking=blocking)
 
 
 # ---------------------------------------------------------------------------
@@ -250,25 +242,22 @@ def test_incurable_verdict_gate_rejection_parks_in_awaiting_input(tmp_path):
                        "verdict_gate_operator_input_needed")
     _assert_question(
         sup, judge="verdict_gate", trigger="incurable", approach=1,
-        max_approaches=3, used=0, allowed=0,
-        on_timeout=INPUT_ON_TIMEOUT_NEXT_APPROACH, blocking=blocking)
+        max_approaches=3, used=0, allowed=0, blocking=blocking)
 
 
 # ---------------------------------------------------------------------------
 # the question builder, and what leaves the state
 # ---------------------------------------------------------------------------
 
-def test_the_timeout_setting_zero_means_no_expiry_and_a_secret_never_expires():
+@pytest.mark.parametrize("kind", ["findings", "secret"])
+def test_a_built_question_has_no_expiry_and_names_no_outcome(kind):
     blocking = [_finding(False, "clause", "evidence")]
-    common = dict(judge="review", trigger="incurable", blocking=blocking,
-                  cure_rounds_used=0, cure_rounds_allowed=3, approach=1,
-                  max_approaches=2, parked_at_epoch=PARK_EPOCH)
-    assert build_input_question(timeout_min=0, **common)["expiresAt"] is None
-    assert build_input_question(
-        timeout_min=30, **common)["expiresAt"] == utc_from_epoch(
-            PARK_EPOCH + 30 * 60)
-    secret = build_input_question(timeout_min=60, kind="secret", **common)
-    assert secret["expiresAt"] is None
+    question = build_input_question(
+        judge="review", trigger="incurable", blocking=blocking,
+        cure_rounds_used=0, cure_rounds_allowed=3, approach=1,
+        max_approaches=2, parked_at_epoch=PARK_EPOCH, kind=kind)
+    assert set(question) == _QUESTION_KEYS
+    assert question["expiresAt"] is None
 
 
 def test_an_answer_leaves_awaiting_input_and_clears_the_question(tmp_path):

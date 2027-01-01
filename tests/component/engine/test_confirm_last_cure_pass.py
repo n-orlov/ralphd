@@ -85,7 +85,6 @@ def test_the_final_scope_parks_before_the_last_round_and_says_so(tmp_path, judge
     assert status["state"] == "awaiting_input"
     assert question["kind"] == "findings" and question["judge"] == judge
     assert (question["cureRoundsUsed"], question["cureRoundsAllowed"]) == (1, 2)
-    assert question["onTimeout"] == "cure_now"
     assert [f["clause"] for f in question["findings"]] == [
         "requirement A (#1)", "requirement B (#2)"]
     (escalation,) = _events(sup, "operator_escalation")
@@ -93,7 +92,6 @@ def test_the_final_scope_parks_before_the_last_round_and_says_so(tmp_path, judge
     assert "last cure round" in text
     assert "requirement A (#1)" in text and "the A output is missing" in text
     assert "requirement B (#2)" in text and "B still fails its probe" in text
-    assert escalation["nextStepIfUnanswered"] == state.NEXT_STEP_CURE_PASS
     (parked,) = _events(sup, "input.parked")
     assert parked["trigger"] == TRIGGER
     # nothing was cured and nothing archived: the round has not started
@@ -122,13 +120,10 @@ def test_no_park_with_the_key_off(tmp_path, judge):
 
 
 @pytest.mark.parametrize("judge", JUDGES)
-def test_no_park_with_the_pauses_disabled(tmp_path, judge):
-    sup, outcome = _final(tmp_path, judge, operator_input_needed_pause=False)
+def test_the_disabled_pause_setting_asks_all_the_same(tmp_path, judge):
+    sup = _parked(tmp_path, judge, operator_input_needed_pause=False)
 
-    assert outcome == ("advance", "cure", CURE_EDGE[judge])
-    assert _events(sup, "input.parked") == []
-    assert _status(sup)["state"] != "awaiting_input"
-    assert _used(sup) == 2
+    assert _used(sup) == 1 and _cure_ids(sup) == []
 
 
 @pytest.mark.parametrize("judge", JUDGES)
@@ -232,42 +227,6 @@ def test_an_answer_with_a_number_keeps_todays_meaning(tmp_path, judge):
 
 
 @pytest.mark.parametrize("judge", JUDGES)
-def test_the_timeout_starts_the_round_and_grants_none(tmp_path, judge):
-    sup = _parked(tmp_path, judge)
-    clock = sup._test_clock
-
-    assert _run_paused(sup) == ("advance", "cure", CURE_EDGE[judge])
-
-    (timed_out,) = _events(sup, "input.timed_out")
-    assert timed_out["outcome"] == "cure_now"
-    assert timed_out["trigger"] == TRIGGER and timed_out["judge"] == judge
-    assert clock.t >= 1_800_000_000.0 + 60 * 60
-    assert _used(sup) == 2 and sup._cure_rounds_allowed(1) == 2
-
-
-@pytest.mark.parametrize("judge", JUDGES)
-def test_an_allowance_cut_to_zero_while_parked_is_replaced_by_the_spent_park(
-        tmp_path, judge):
-    sup = _parked(tmp_path, judge)
-    sup.set_cure_pass_ceiling(1)          # the one round that was left is gone
-
-    outcome = _run_paused(sup)
-
-    # the first expiry did not cure: the spent-rounds park replaced the
-    # question and ran its own timer, whose expiry replans (an approach is left)
-    assert outcome == ("advance", "replan", APPROACH_LEFT_EDGE[judge])
-    parked = _events(sup, "input.parked")
-    assert [p["trigger"] for p in parked] == [TRIGGER, "cure_rounds_spent"]
-    assert parked[1]["expiresAt"] > parked[0]["expiresAt"]
-    assert parked[1]["cureRoundsUsed"] == 1 and parked[1]["cureRoundsAllowed"] == 1
-    (timed_out,) = _events(sup, "input.timed_out")
-    assert timed_out["trigger"] == "cure_rounds_spent"
-    assert timed_out["outcome"] == "next_approach"
-    assert _used(sup) == 1, "no round was started"
-    assert _cure_ids(sup) == []
-
-
-@pytest.mark.parametrize("judge", JUDGES)
 def test_a_no_number_answer_after_the_cut_is_replaced_and_an_explicit_grant_cures(
         tmp_path, judge):
     sup = _parked(tmp_path, judge)
@@ -280,8 +239,13 @@ def test_a_no_number_answer_after_the_cut_is_replaced_and_an_explicit_grant_cure
     status = _status(sup)
     assert status["state"] == "awaiting_input"
     assert status["inputQuestion"]["trigger"] == "cure_rounds_spent"
-    assert status["inputQuestion"]["onTimeout"] == "next_approach"
     assert _events(sup, "input.answered") == []
+    parked = _events(sup, "input.parked")
+    assert [p["trigger"] for p in parked] == [TRIGGER, "cure_rounds_spent"]
+    assert parked[0]["questionId"] != parked[1]["questionId"]
+    assert parked[1]["cureRoundsUsed"] == 1 and parked[1]["cureRoundsAllowed"] == 1
+    assert _used(sup) == 1, "no round was started"
+    assert _cure_ids(sup) == []
     # the operator's explicit grant after the cut keeps today's meaning
     record = sup.answer(cure_rounds=1)
     assert record["outcome"] == "cure" and record["cureRounds"] == 1
@@ -337,9 +301,17 @@ def test_a_restarted_engine_over_the_park_keeps_the_question(tmp_path, judge):
     sup = _parked(tmp_path, judge)
     before = _status(sup)["inputQuestion"]
 
+    seen = []
+
+    async def wait(timeout_s: float) -> bool:
+        seen.append(_status(sup)["inputQuestion"])
+        sup.answer()
+        return sup._pause.is_set()
+    sup._wait_pause_event = wait     # type: ignore[method-assign]
+
     outcome = _run_paused(sup)       # a fresh step over the persisted park
 
-    assert before["trigger"] == TRIGGER
+    assert before["trigger"] == TRIGGER and seen == [before]
     assert outcome == ("advance", "cure", CURE_EDGE[judge])
 
 
@@ -377,25 +349,12 @@ def test_an_answer_that_starts_the_last_round_records_the_cure_taken(tmp_path, a
     assert _gate_line(sup) == "gate:      rejected, cure path taken"
 
 
-def test_the_timeout_that_starts_the_last_round_records_the_cure_taken(tmp_path):
-    sup = _parked(tmp_path, "verdict_gate")
-
-    assert _run_paused(sup) == ("advance", "cure", CURE_EDGE["verdict_gate"])
-
-    assert len(_events(sup, "approach.gate_cure_pass")) == 1
-    assert _status(sup)["gateRejectionEnding"] == state.GATE_REJECTION_ENDING_CURE_TAKEN
-
-
-@pytest.mark.parametrize("via", ["answer", "timeout"])
-def test_a_cut_allowance_records_the_spent_budget_at_the_replacement(tmp_path, via):
+def test_a_cut_allowance_records_the_spent_budget_at_the_replacement(tmp_path):
     sup = _parked(tmp_path, "verdict_gate")
     sup.set_cure_pass_ceiling(1)
 
-    if via == "answer":
-        with pytest.raises(answering.AnswerRefused):
-            sup.answer()
-    else:
-        _run_paused(sup)
+    with pytest.raises(answering.AnswerRefused):
+        sup.answer()
 
     assert _status(sup)["gateRejectionEnding"] == (
         state.GATE_REJECTION_ENDING_CURE_UNAVAILABLE)
@@ -438,7 +397,7 @@ def test_the_review_park_records_the_rejection_signature_the_spent_park_does(
 def _phase_parked(tmp_path, judge, **cfg):
     cfg.setdefault("confirm_last_cure_pass", True)
     cfg.setdefault("cure_pass_ceiling", 2)
-    cfg.setdefault("operator_input_needed_pause", True)
+    cfg.setdefault("replan_at_parks", False)
     sup = _phase_sup(tmp_path, judge, **cfg)
     FakeClock().install(sup)
     sup.run.update_status(curePasses={"1": 1})
@@ -479,13 +438,9 @@ def test_a_phase_rejection_on_an_earlier_pass_cures_without_asking(tmp_path, jud
 
 
 @pytest.mark.parametrize("judge", PHASE_JUDGES)
-@pytest.mark.parametrize("cfg", [
-    pytest.param({"confirm_last_cure_pass": False}, id="key-off"),
-    pytest.param({"operator_input_needed_pause": False}, id="pauses-disabled"),
-])
-def test_a_phase_rejection_cures_without_asking_when_the_key_or_pauses_are_off(
-        tmp_path, judge, cfg):
-    sup = _phase_parked(tmp_path, judge, **cfg)
+def test_a_phase_rejection_cures_without_asking_when_the_key_is_off(
+        tmp_path, judge):
+    sup = _phase_parked(tmp_path, judge, confirm_last_cure_pass=False)
 
     outcome = asyncio.run(sup._run_phase_review("one"))
 
@@ -524,30 +479,16 @@ def test_a_phase_answer_with_no_number_cures_in_the_phase_and_grants_none(
 
 
 @pytest.mark.parametrize("judge", PHASE_JUDGES)
-def test_a_phase_timeout_starts_the_round_and_grants_none(tmp_path, judge):
-    sup = _phase_parked(tmp_path, judge)
-    assert asyncio.run(sup._run_phase_review("one")) == (
-        "advance", "paused", PARK_REASON)
-
-    outcome = asyncio.run(sup._step_paused())
-
-    assert outcome == ("advance", "worker", "paused_resumed_phase_gate")
-    (timed_out,) = _events(sup, "input.timed_out")
-    assert timed_out["outcome"] == "cure_now" and timed_out["planPhase"] == "one"
-    assert len(_cure_ids(sup, "one")) == 2
-    assert sup._cure_rounds_used(1) == 2 and sup._cure_rounds_allowed(1) == 2
-
-
-@pytest.mark.parametrize("judge", PHASE_JUDGES)
-def test_a_phase_allowance_cut_while_parked_is_replaced_at_the_timeout(tmp_path, judge):
+def test_a_phase_allowance_cut_while_parked_is_replaced_at_the_answer(
+        tmp_path, judge):
     sup = _phase_parked(tmp_path, judge, max_approaches=2)
     assert asyncio.run(sup._run_phase_review("one")) == (
         "advance", "paused", PARK_REASON)
     sup.set_cure_pass_ceiling(1)
 
-    outcome = asyncio.run(sup._step_paused())
+    with pytest.raises(answering.AnswerRefused):
+        sup.answer()
 
-    assert outcome == ("advance", "replan", "rejected_approach_left")
     parked = _events(sup, "input.parked")
     assert [p["trigger"] for p in parked] == [TRIGGER, "cure_rounds_spent"]
     assert all(p["planPhase"] == "one" for p in parked)

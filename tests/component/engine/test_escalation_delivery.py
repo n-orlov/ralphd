@@ -46,7 +46,7 @@ _supervisor = supervisor_factory(
     run_id="task004-escalation-delivery", cfg_defaults=False,
     prd="# task 004 fixture PRD\n\nDo the thing.\n",
     status={"state": "running"}, max_approaches=1,
-    operator_input_needed_pause=False)
+    replan_at_parks=True)
 
 
 def _events(root: Path, type_: str) -> list[dict]:

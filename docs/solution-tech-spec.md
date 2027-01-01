@@ -301,7 +301,7 @@ non-terminal states, each with one owner:
 | `state` | Entered by | Left by |
 |---|---|---|
 | `paused` | the operator only (`ralphctl pause`, the hub, `POST /pause`); `status.json` records `pausedBy: "operator"` and the optional `pauseNote` | `ralphctl unpause`; `ralphctl abort` (`POST /abort`) ends the run `aborted` and dispatches nothing more (v0.42 B.4) |
-| `awaiting_input` | the engine, only to ask the operator about findings (`inputQuestion`), about a secret found in a commit, or about a held petitioned task the prompt adjudication did not settle (`kind: petition_hold`, below), or because the final review would judge a state a deferred VERIFIED already judged, or the final peer verdict gate a state its own earlier verdict judged (`kind: verified_unchanged`, below), or at a dead end: an unreachable plan, a task that used up its validation attempts or one escalated by the resolver (`kind: dead_end`, below) | an answer (`ralphctl answer`, `POST /answer`, the hub panel) or the input timeout; `ralphctl amend <run> <task> --reopen --file <ruling>` (`POST /reopen`) releases a `dead_end` or `petition_hold` park that names the reopened `failed` or `petitioned` task (v0.42 B.3); `ralphctl abort` (`POST /abort`) ends the run `aborted` and dispatches nothing more (v0.42 B.4) |
+| `awaiting_input` | the engine, only to ask the operator about findings (`inputQuestion`), about a secret found in a commit, or about a held petitioned task the prompt adjudication did not settle (`kind: petition_hold`, below), or because the final review would judge a state a deferred VERIFIED already judged, or the final peer verdict gate a state its own earlier verdict judged (`kind: verified_unchanged`, below), or at a dead end: an unreachable plan, a task that used up its validation attempts or one escalated by the resolver (`kind: dead_end`, below) | an answer (`ralphctl answer`, `POST /answer`, the hub panel); `ralphctl amend <run> <task> --reopen --file <ruling>` (`POST /reopen`) releases a `dead_end` or `petition_hold` park that names the reopened `failed` or `petitioned` task (v0.42 B.3); `ralphctl abort` (`POST /abort`) ends the run `aborted` and dispatches nothing more (v0.42 B.4) |
 | `exhausted` | the engine, when the iteration, time or approach budget is spent, or a spend cap is spent (`exhaustedBudget`, `spend:<hat>`, `spend:<provider>`, `spend:total`, `spend:<hat>:approach` or `spend:<provider>:approach`) | `ralphctl resume` with a top-up of that budget; a spend hold is refused naming each spent cap until `budget --spend`/`--spend-approach` lifts it |
 | `running` with `health: degraded` | the engine, during an infrastructure outage | recovery, or `failed` once the outage budget is spent |
 
@@ -311,9 +311,9 @@ before the engine waits on it. `awaiting_input` carries `inputQuestion`: its
 (`incurable`, `reviewer_escalation`, `cure_rounds_spent`, `last_cure_pass`, `commit_secret`,
 `petition_hold`, `verified_unchanged`, `dead_end`), the
 blocking findings, this approach's cure rounds used and
-allowed, `expiresAt` and `onTimeout`. The commit-secret park (`kind: secret`) has
+allowed and `expiresAt`, which is `null`: no park expires. The commit-secret park (`kind: secret`) has
 one answer, `ralphctl answer <run> --secret-handled`, once the commit scan of the
-offending range is clean, and never expires. A provider refusal ends the run
+offending range is clean. A provider refusal ends the run
 `failed` with the refusal `ending`, and a rate-limit wait that would exceed
 `rate_limit_max_wait_s` ends it `failed` with the rate-limit-ceiling `ending`; both
 resume through `ralphctl resume`. `ralphctl unpause` on a run that is not
@@ -469,7 +469,7 @@ flowchart TD
     Review -->|"rejected and the park resolved to next approach, approach left"| Replan
     Replan -->|approach and budget left| Plan
     Replan -->|"repeated blocker or exhausted"| Finish
-        Awaiting -->|"answer or input timeout (review first checks for a blocked task)"| Review
+        Awaiting -->|"answer (review first checks for a blocked task)"| Review
     Awaiting -->|"secret handled"| Work
 
     Review -->|"verified but steering or cure task outstanding"| Work
@@ -505,8 +505,7 @@ park chooses its resume target. Sections 7, 9, and 12 describe them.
 A park happens before an approach is archived, and only for findings:
 
 - **Rejection.** A rejection that would archive the approach parks the run in
-  `awaiting_input` first (on by default; `--no-operator-input-needed-pause`
-  resolves the park at once with the outcome an unanswered park takes). The
+  `awaiting_input` first. The park waits for its answer. The
   operator answers with `ralphctl answer`. A `ralphctl rule` ruling is recorded
   but never answers a park, and a bare `ralphctl unpause` is refused.
 - **Contract failures.** An unreadable verdict and an unusable findings channel
@@ -1061,7 +1060,7 @@ flowchart TD
     Park -->|no| Cure["Cure state: insert cure and retake tasks, count one round"]
     Cure --> Work
     Work --> Result
-    Pause -->|"answer, or the input timeout acting as one"| Result
+    Pause -->|"answer"| Result
 ```
 
 ### Success blockers
@@ -1104,17 +1103,13 @@ The first matching rule wins.
    a phase or final review, or a peer-gate rejection, that this step would cure
    parks in `awaiting_input` (`trigger: last_cure_pass`) instead when exactly one
    round is left of the approach's shared allowance. It runs after steps 1-4, so
-   no earlier priority moves; a mid-plan review and a run with
-   `operator_input_needed_pause: false` are never intercepted. An otherwise-curing
-   answer that gives no number of rounds, or the input timeout, starts that last
+   no earlier priority moves; a mid-plan review is never intercepted. An
+   otherwise-curing answer that gives no number of rounds starts that last
    round and grants none; a waiver or replan answer (`--cure-rounds 0`,
    `--approaches +N` with no rounds) keeps its usual outcome and spends no round.
 
 Nothing else archives an approach, and a gate rejection never ends the run
-`failed` on the spot. With `operator_input_needed_pause: false` a park resolves at once with
-the outcome an unanswered park takes: a reviewer escalation with rounds left cures
-now, every other park records the signature, archives the approach and replans
-while one remains, and holds the run `exhausted` (`approaches`) when none does.
+`failed` on the spot.
 
 Operators answer a parked run with `ralphctl answer <run>`, `POST /answer` or the
 hub panel -- one writer, `LoopSupervisor.answer`. Each finding is waived (stored
@@ -1137,22 +1132,17 @@ up to three times with 60/120 s backoff and is recorded as undelivered after the
 last failure. If the deadline has already passed when a park would begin, the run
 enters the resumable `exhausted` hold instead of parking in-process.
 
-**The input timeout.** A findings park waits `input_timeout_min` minutes (60 by
-default, set in `~/.ralphd/config.yaml`, per run by `ralphctl start
---input-timeout N` and live by `ralphctl budget <run> --input-timeout N|+N`;
-`0` means never). The clock starts when the run enters `awaiting_input`, and
-A restarted engine keeps the question and waits for its answer: a park it finds
-never lapses, because `expiresAt` comes from `status.json`, which the job can
-write. It releases a park only by its own protected record of an accepted answer
-(`answers.json` beside the authoritative `tasks.json`). The run deadline is
-frozen for the whole park. On expiry the engine
-acts as if the operator answered, accepting every finding, and emits
-`input.timed_out` naming the outcome: a reviewer escalation with cure rounds left
-cures now (`cure_now`); spent cure rounds or an incurable finding archive the
-approach and replan the next one (`next_approach`), or hold the run `exhausted`
-(`approaches`) when no approach is left (`exhausted_approaches`). The `secret`
-park never expires. The notifier gets one message at the park, one reminder
-before `expiresAt` and one when the timeout fires.
+**A park waits.** No park has a default action: `inputQuestion.expiresAt` is
+`null`, and nothing is cured, replanned or archived because time passed.
+`input_timeout_min` (60 by default, set in `~/.ralphd/config.yaml`, per run by
+`ralphctl start --input-timeout N` and live by `ralphctl budget <run>
+--input-timeout N|+N`) is the delay of a park's first reminder (`0` = one every
+24 hours); each further gap doubles, up to 24 hours. A restarted engine keeps
+the question and releases a park only by its own protected record of an accepted
+answer (`answers.json` beside the authoritative `tasks.json`). The run deadline
+is frozen for the whole park. The notifier gets one message at the park and one
+per reminder. `operator_input_needed_pause: false` is accepted and has no
+effect.
 
 A rejected plan phase climbs the same rejection ladder with the phase as its
 scope: budget spent holds `exhausted`, every blocking finding waived opens the
@@ -1507,7 +1497,7 @@ job configuration, or supported runtime overrides. Source:
 |---|---|---|
 | Iteration budget | 25 | Charged work allowance; raw iteration numbering is retained for history. Exhaustion holds the run in the resumable `exhausted` state rather than ending it. |
 | Approaches | 3 | Maximum plan/review approaches. A planning attempt that yields no usable plan retries on the same approach number; two consecutive attempts failing the same ingestion lint end the run. |
-| Input timeout | 60 minutes | How long a findings park in `awaiting_input` waits for an answer before the engine takes the park's timeout outcome. `0` means never; the `secret` and `petition_hold` parks never expire. |
+| Input timeout | 60 minutes | The delay of a parked run's first reminder. No park expires; `0` means one reminder every 24 hours. |
 | Job timeout | 8 hours | Useful-work deadline; accounted infra, rate-limit and pause waits extend it. Reaching it holds the run in `exhausted`. |
 | Iteration timeout | 45 minutes | Individual invocation cap, read once per dispatch. The deadline is a boundary checked before dispatch, not a clamp on a started iteration. Reflection runs under `min(iteration timeout, 600 s)`. |
 | Startup traffic window | 150 seconds | Watchdog input, with CPU-progress discrimination. |
@@ -1526,7 +1516,7 @@ job configuration, or supported runtime overrides. Source:
 | Task-selection routing | On | The router is asked when two or more tasks are runnable; `--no-route-tasks` or `route_task_selection: false` restores the deterministic pick. |
 | Reflection | Off | When enabled, nominal 600-second tail window and at most 300 seconds of infra backoff allowance. |
 | Vigilant / peer plan / peer verdict / mid-plan review | Off | Enable explicitly in job configuration (the two peer gates are also `start` flags). |
-| Pause before archive | On | `operator_input_needed_pause`: a rejection that would archive the approach pauses for an operator answer first; `--no-operator-input-needed-pause` disables it. |
+| Pause before archive | Always | A rejection that would archive the approach parks for an operator answer first; `operator_input_needed_pause: false` is accepted and has no effect. |
 | Auto-resume eligibility | On | Requires a host invocation of the sweep; this is not a background service. |
 | Completion behavior | Exit | `idle` retains the API until shutdown. |
 | Price strategy | `none` | Missing price remains unknown unless an operator `pricing:` map or a supported derivation strategy covers it. |
@@ -1926,7 +1916,7 @@ current-pass cure through `supersedes`) (`_terminal_success_blockers`). The run 
 | Mechanism | Authority and behavior |
 |---|---|
 | Steering | Requests work or plan/context changes. Applied steering informs review, but does not itself waive an obligation. |
-| Operator ruling | `ralphctl rule <run> --file <f>`, `POST /rule` or the hub's parked-question textarea writes `rulings/NNN-<name>.md` under the run root. A ruling is keyed to the current rejection signature, not to a task id, so it survives a replan. It reaches both review and per-task verify. It never releases an `awaiting_input` park (an answer, the input timeout, an `amend --reopen` of a task the park names or an `abort` does); it buys no re-park and bounds nothing on the rejection ladder. |
+| Operator ruling | `ralphctl rule <run> --file <f>`, `POST /rule` or the hub's parked-question textarea writes `rulings/NNN-<name>.md` under the run root. A ruling is keyed to the current rejection signature, not to a task id, so it survives a replan. It reaches both review and per-task verify. It never releases an `awaiting_input` park (an answer, an `amend --reopen` of a task the park names or an `abort` does); it buys no re-park and bounds nothing on the rejection ladder. |
 | Operator amendment | A host-side `ralphctl amend` record under read-only `/config/amendments`. Four kinds: `replace` and `waive` change the effective criterion presented to review and the peer verdict gate, but not to per-task verify; `--status` is applied by the engine to `tasks.json` at load and at every worker and review step boundary; `--reopen --file` (v0.42 B.3) returns a `failed` or `petitioned` task to `pending` with the ruling as its replacement criteria, its attempts and fingerprint reset, refuses any other status by name, and is applied at once through `POST /reopen`, which releases the `dead_end` or `petition_hold` park the task caused. Rulings are task-scoped (stamped with an approach) or wave-scoped (`--wave`). A task-scoped ruling whose target a replan removed is reported `ORPHANED`, emits `amendment_target_not_in_plan`, and can be moved with `--repoint`. |
 | Impossibility petition | Worker declares an obligation impossible with a type and evidence. The engine files it in the run-scope `petitions.md`, never in the workspace (pre-committed workspace `artifacts/reports/*-petitions.md` files are still read), and refuses a duplicate or an out-of-vocabulary type. Independent adjudication must decide it. The types are `environmental`, `temporal`, `contradictory-clauses`, `external`, and `self-referential`. Validation attempts that run out file none. |
 | Confirmed petition | Removes the adjudicated obligation from the blocking set and settles the matching `petitioned` task in place: the task keeps the status `petitioned` and its dependents keep their edge to it. A confirmed petition is one of the three sources that settle a `petitioned` task for its dependents and for plan completion (see the task graph section). It is persisted across approaches and episodes with MAC-backed integrity records. |

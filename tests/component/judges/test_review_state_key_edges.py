@@ -227,7 +227,7 @@ def _gate_supervisor(tmp_path):
         tmp_path, [_task("001", "completed")],
         {"verdict_gate": [_reply(verdict="rejected",
                                  reason="one finding is incurable")]},
-        peer_verdict_gate=True, operator_input_needed_pause=True)
+        peer_verdict_gate=True, replan_at_parks=False)
     findings.write_findings_json(sup.run.verdict_gate_findings_json_file,
                                  _mixed_gate_findings())
     return sup, runner
@@ -238,7 +238,7 @@ async def _release_with_nothing_changed(sup):
     way an unpause does: nothing changed."""
     async def released(*a, **k):
         return False
-    sup._wait_for_answer_or_expiry = released
+    sup._wait_for_answer = released
     return await sup._step_paused()
 
 
@@ -279,13 +279,13 @@ def test_an_answer_with_nothing_changed_re_parks_the_final_peer_gate(tmp_path):
     async def answer_the_park():
         # the answer is given once the park is waiting for it, never before
         waiting = asyncio.Event()
-        wait_for_answer = sup._wait_for_answer_or_expiry
+        wait_for_answer = sup._wait_for_answer
 
         async def entered_park():
             waiting.set()
             return await wait_for_answer()
 
-        sup._wait_for_answer_or_expiry = entered_park
+        sup._wait_for_answer = entered_park
         parked = asyncio.ensure_future(sup._step_paused())
         await asyncio.wait({parked, asyncio.ensure_future(waiting.wait())},
                            return_when=asyncio.FIRST_COMPLETED)
@@ -467,7 +467,7 @@ def _hold_every_park(sup) -> dict:
         snapshot.update(sup.run.read_status())
         raise _Held()
 
-    sup._wait_for_answer_or_expiry = held
+    sup._wait_for_answer = held
     sup._park_until_resumed = held
     return snapshot
 

@@ -61,7 +61,7 @@ def _events(root: Path, type_: str) -> list[dict]:
 _supervisor = supervisor_factory(
     run_id="task001-escalation-digest", cfg_defaults=False,
     prd="# task 001 fixture PRD\n\nDo the thing.\n",
-    status={"state": "running"}, operator_input_needed_pause=False)
+    status={"state": "running"}, replan_at_parks=True)
 
 
 def _many_findings(n: int, evidence_len: int = 5000) -> list[dict]:

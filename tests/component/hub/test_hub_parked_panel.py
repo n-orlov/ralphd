@@ -228,7 +228,8 @@ def test_panel_shows_reason_approach_time_parked_replan_and_counts():
 
 def test_panel_reads_the_input_question():
     """v0.36: the panel renders the run's persisted `inputQuestion` -- trigger,
-    judge, cure rounds used of allowed, `expiresAt` and what the timeout does."""
+    judge, cure rounds used of allowed, and for an older run's question its
+    `expiresAt` and what the timeout did."""
     pq = {**_PQ, "inputQuestion": {
         "kind": "findings", "trigger": "reviewer_escalation",
         "judge": "verdict_gate", "findings": [], "cureRoundsUsed": 1,
@@ -241,11 +242,12 @@ def test_panel_reads_the_input_question():
     assert "cure rounds: 1 of 3 used" in text
     assert "expires: 2020-01-01T01:00:00Z" in text
     assert "on timeout: cure now from the remaining cure rounds" in text
-    never = _render_panel({**pq, "inputQuestion": {
-        **pq["inputQuestion"], "expiresAt": None,
-        "onTimeout": "exhausted_approaches"}})["text"]
-    assert "expires: never" in never
-    assert "on timeout: hold the run exhausted (approaches)" in never
+    # a question as this engine writes it has no expiry to show
+    question = {k: v for k, v in pq["inputQuestion"].items() if k != "onTimeout"}
+    current = _render_panel({**pq, "inputQuestion": {
+        **question, "expiresAt": None}})["text"]
+    assert "cure rounds: 1 of 3 used" in current
+    assert "expires:" not in current and "on timeout" not in current
 
 
 def test_panel_shows_the_consequence_of_not_answering():
@@ -442,7 +444,7 @@ def test_the_real_server_shaped_row_gets_the_same_link(tmp_path):
 
 def test_a_real_parked_question_from_the_engine_renders_cleanly(tmp_path):
     root = tmp_path / "run"
-    sup = _supervisor(root, max_approaches=2, operator_input_needed_pause=True,
+    sup = _supervisor(root, max_approaches=2, replan_at_parks=False,
                       status={"state": "running", "phase": "review",
                               "approach": 1, "maxApproaches": 2,
                               "usage": {"byApproach": {"1": {

@@ -1226,7 +1226,7 @@ LEGACY_TIMED_OUT_STATE = "timed_out"
 # Entered when a judge's (review's or the peer verdict gate's) blocking
 # findings park the run; `status.json`'s `inputQuestion` carries the question
 # and `state` is this value from the moment the engine decides to wait until
-# an answer (or the input timeout) leaves it. The engine never writes
+# an answer leaves it. The engine never writes
 # `paused` for a park; `paused` is the operator's alone. Non-terminal for the
 # same liveness reason `paused` is: a live engine owns the position.
 AWAITING_INPUT_STATE = "awaiting_input"
@@ -1237,33 +1237,26 @@ INPUT_TRIGGERS = ("incurable", "reviewer_escalation", "cure_rounds_spent",
                   "dead_end", "last_cure_pass")
 LAST_CURE_PASS_TRIGGER = "last_cure_pass"
 INPUT_JUDGES = ("review", "verdict_gate")
-# What the engine does when `expiresAt` passes with no answer (PRD E.3).
-INPUT_ON_TIMEOUT_CURE_NOW = "cure_now"
-INPUT_ON_TIMEOUT_NEXT_APPROACH = "next_approach"
-INPUT_ON_TIMEOUT_EXHAUSTED = "exhausted_approaches"
-# A `secret` question never expires (E.3): nothing happens on its own.
-INPUT_ON_TIMEOUT_NEVER = "never"
 SECRET_INPUT_TRIGGER = "commit_secret"
 # v0.38 A.5: the park a held petitioned task lands in when the one prompt
-# adjudication could not settle it. Like a `secret` question it never expires:
-# only the operator's `amend` rulings (then `ralphctl answer`) leave it.
+# adjudication could not settle it; the operator's `amend` rulings (then
+# `ralphctl answer`) leave it.
 PETITION_HOLD_KIND = "petition_hold"
 PETITION_HOLD_INPUT_TRIGGER = "petition_hold"
 # v0.38 B.2: the park a final-review dispatch lands in when the review state
 # key (workspace HEAD plus the sorted `(task id, status, settled)` triples) is
-# the one a deferred VERIFIED already judged. It never expires either: only a
+# the one a deferred VERIFIED already judged. Only a
 # change of state (an operator ruling, a commit, a task status) leaves it, and
 # `ralphctl answer` with no change re-parks.
 VERIFIED_UNCHANGED_KIND = "verified_unchanged"
 VERIFIED_UNCHANGED_INPUT_TRIGGER = "verified_unchanged"
 # v0.41 A: the park a dead end lands in when the operator, not the resolver,
-# decides (`dead_end: pause`, or a resolver that escalates). It never expires:
+# decides (`dead_end: pause`, or a resolver that escalates):
 # only the operator's plan edit and `ralphctl answer` leave it.
 DEAD_END_KIND = "dead_end"
 DEAD_END_INPUT_TRIGGER = "dead_end"
-NEVER_EXPIRING_INPUT_KINDS = ("secret", PETITION_HOLD_KIND,
-                              VERIFIED_UNCHANGED_KIND, DEAD_END_KIND)
-# The default input timeout in minutes (`input_timeout_min`, E.1); `0` = never.
+# The default `input_timeout_min` in minutes (E.1): the delay of a park's first
+# reminder; `0` = one every 24 hours.
 DEFAULT_INPUT_TIMEOUT_MIN = 60
 NONTERMINAL_STATES = ("starting", "running", PAUSED_STATE,
                       AWAITING_INPUT_STATE, "finishing", EXHAUSTED_STATE)
@@ -1313,8 +1306,7 @@ def _per_approach_count(status: dict, key: str, approach: int) -> int:
 
 
 def legacy_stop_patch(
-    status: dict, *, now_epoch: float, timeout_min: float | None = None,
-    cure_pass_ceiling: int = 3,
+    status: dict, *, now_epoch: float, cure_pass_ceiling: int = 3,
 ) -> dict | None:
     """Compatibility only (PRD H.1): the `status.json` patch that reads a
     run directory 0.35 wrote as its v0.36 equivalent, `None` when `status`
@@ -1326,8 +1318,7 @@ def legacy_stop_patch(
     * `state: "paused"` recorded with a `pauseReason` (0.35 stamped one on
       every stop the engine took itself, and on no operator pause; v0.36
       stamps `pausedBy` instead) -> `awaiting_input` with an `inputQuestion` whose `trigger` is
-      `cure_rounds_spent` and whose `expiresAt` is `now_epoch` plus
-      `timeout_min` (`DEFAULT_INPUT_TIMEOUT_MIN` when `None`, never when `0`).
+      `cure_rounds_spent`, parked at `now_epoch`.
       The cure rounds shown are the CURRENT approach's own `curePasses` +
       `gateCurePasses` entries; the run-wide totals stay on status.json
       untouched. `pauseReason` is kept: the resume routing reads it.
@@ -1364,7 +1355,7 @@ def legacy_stop_patch(
         judge=judge, trigger="cure_rounds_spent", blocking=[],
         cure_rounds_used=used, cure_rounds_allowed=allowed,
         approach=approach, max_approaches=max_approaches,
-        parked_at_epoch=now_epoch, timeout_min=timeout_min)
+        parked_at_epoch=now_epoch)
     return {"state": AWAITING_INPUT_STATE, "inputQuestion": question}
 
 
@@ -1542,35 +1533,6 @@ def format_escalation_undelivered_marker(run_root: Path, status: dict) -> str:
 # for every OTHER pause reason, this pair being the only two it shapes.
 PARKED_QUESTION_REASONS = ("operator_input_needed",)
 
-# The three answers `parked_question`'s own `consequence.
-# nextStepIfUnanswered` can report -- "if this pause is resumed with no
-# ruling at all, does the run take a cure pass over the SAME approach's
-# blocking findings, archive this approach and replan a fresh one, or
-# archive this approach and END THE RUN because no approach budget is
-# left?" Derived, per pause, from `LoopSupervisor._review_cure_pass_
-# available(approach)` (cure pass vs. the other two) and `replan_
-# available`/`approach < cfg.max_approaches` (replan vs. finish) at the
-# moment the pause is raised (never guessed here from the findings list
-# alone, since curability, the run's own cure-pass ceiling, this
-# approach's already-taken passes and the approach budget all feed that
-# decision) -- see `_pause_and_escalate_operator_input_needed`/
-# `_pause_and_escalate_repeated_rejection_signature`/`_pause_and_escalate_
-# gate_operator_input_needed` in `engine/loop.py`, the only three writers
-# of `nextStepIfUnanswered` on the `operator_escalation` event.
-#
-# Cure task cure-01-05 (PRD v0.27 requirement C.4, DoD 3): before this
-# task every pause that could not take a cure pass named `"archive_and_
-# replan"` unconditionally, even on a run's LAST approach, where the
-# actual edge an unanswered pause takes is `_step_review`/`_step_verdict_
-# gate`'s own `rejected_no_approach_left`/`verdict_gate_rejected_no_
-# approach_left` tail (`("tail",)`, ending the run) -- archiving the
-# approach without ever replanning a fresh one. `NEXT_STEP_FINISH` is
-# that third, distinct outcome.
-NEXT_STEP_CURE_PASS = "cure_pass"
-NEXT_STEP_ARCHIVE_AND_REPLAN = "archive_and_replan"
-NEXT_STEP_FINISH = "finishing"
-
-
 
 def input_question_findings(blocking: list[dict]) -> list[dict]:
     """The findings of an `inputQuestion`: each blocking finding with a stable
@@ -1591,54 +1553,6 @@ def input_question_findings(blocking: list[dict]) -> list[dict]:
     return out
 
 
-def input_on_timeout(trigger: str, cure_rounds_left: int, approach: int,
-                     max_approaches: int, all_curable: bool = True) -> str:
-    """What the engine does when the input timeout fires on a park (PRD E.3):
-    a reviewer escalation, or the `last_cure_pass` confirmation (v0.43 A.8),
-    with cure rounds left on this approach cures now from the remaining
-    allowance and grants none; every other findings park moves to the next
-    approach, or -- with none left -- holds `exhausted` (`approaches`). The
-    timeout acts as an answer that accepts every finding, and an answer that
-    cures is refused for a finding that is `curable: false` (cure rounds
-    cannot fix it), so an escalation over such a finding takes the
-    next-approach row instead."""
-    if (trigger in ("reviewer_escalation", LAST_CURE_PASS_TRIGGER)
-            and cure_rounds_left > 0 and all_curable):
-        return INPUT_ON_TIMEOUT_CURE_NOW
-    if approach < max_approaches:
-        return INPUT_ON_TIMEOUT_NEXT_APPROACH
-    return INPUT_ON_TIMEOUT_EXHAUSTED
-
-
-def input_expires_at(question: dict, timeout_min: float | None) -> str | None:
-    """`question`'s `expiresAt` for an input timeout of `timeout_min`
-    minutes: `parkedAt` plus the timeout, absolute; `None` for `0`/negative
-    and always for a `secret` question, which never expires (PRD E.3)."""
-    if question.get("kind") in NEVER_EXPIRING_INPUT_KINDS:
-        return None
-    minutes = DEFAULT_INPUT_TIMEOUT_MIN if timeout_min is None else timeout_min
-    parked = question.get("parkedAt")
-    if not minutes or minutes <= 0 or not parked:
-        return None
-    return utc_from_epoch(parse_utc(parked) + minutes * 60)
-
-
-def input_expiry_epoch(question: dict | None) -> float | None:
-    """The absolute UTC epoch a parked `inputQuestion` expires at, read from
-    its persisted `expiresAt`; `None` when it never expires (or the value is
-    unreadable, which must never be mistaken for "already expired")."""
-    if not isinstance(question, dict) or (
-            question.get("kind") in NEVER_EXPIRING_INPUT_KINDS):
-        return None
-    raw = question.get("expiresAt")
-    if not raw:
-        return None
-    try:
-        return parse_utc(str(raw))
-    except ValueError:
-        return None
-
-
 def waiting_item_id(question: dict) -> str:
     """The id a parked `inputQuestion` is named by in a reminder: its
     `questionId`, and for a park an older engine wrote without one, an id of
@@ -1652,22 +1566,16 @@ def build_input_question(
     *, judge: str, trigger: str, blocking: list[dict],
     cure_rounds_used: int, cure_rounds_allowed: int,
     approach: int, max_approaches: int, parked_at_epoch: float,
-    timeout_min: float | None = None, kind: str = "findings",
+    kind: str = "findings",
     plan_phase: str | None = None,
 ) -> dict:
     """The `inputQuestion` object `status.json` carries while the run is
-    `awaiting_input` (PRD C.1). `expiresAt` is the park time plus the input
-    timeout (default `DEFAULT_INPUT_TIMEOUT_MIN`), absolute so a restart keeps
-    the same expiry; `null` when the timeout is 0 and always for a `secret`
-    question, which never expires. A park raised by a phase's gate (PRD v0.37
-    D.3) carries `planPhase`, the phase id; every other question has no such
+    `awaiting_input` (PRD C.1). `expiresAt` is `null`: a park waits for its
+    answer however long that takes (R5.4). A park raised by a phase's gate
+    (PRD v0.37 D.3) carries `planPhase`, the phase id; every other question has no such
     key. `questionId` names this one park: the `input.parked` event and the
     record of the answer carry it, so a restarted engine can tell whether the
     question was told and whether it was answered."""
-    minutes = DEFAULT_INPUT_TIMEOUT_MIN if timeout_min is None else timeout_min
-    expires_at = None
-    if kind not in NEVER_EXPIRING_INPUT_KINDS and minutes and minutes > 0:
-        expires_at = utc_from_epoch(parked_at_epoch + minutes * 60)
     question = {
         "questionId": secrets.token_hex(6),
         "kind": kind,
@@ -1679,14 +1587,7 @@ def build_input_question(
         "approach": approach,
         "maxApproaches": max_approaches,
         "parkedAt": utc_from_epoch(parked_at_epoch),
-        "expiresAt": expires_at,
-        "onTimeout": (INPUT_ON_TIMEOUT_NEVER
-                      if kind in NEVER_EXPIRING_INPUT_KINDS
-                      else input_on_timeout(
-                          trigger, cure_rounds_allowed - cure_rounds_used,
-                          approach, max_approaches,
-                          all(f["curable"]
-                              for f in input_question_findings(blocking)))),
+        "expiresAt": None,
     }
     if plan_phase is not None:
         question["planPhase"] = plan_phase
@@ -1715,7 +1616,7 @@ def parked_question(run_root: Path, status: dict) -> dict | None:
     for every `awaiting_input` run and for no other state (a running run, an
     operator `paused` run, an `exhausted` hold) -- and otherwise the run's
     persisted `inputQuestion` (`kind`, `trigger`, `judge`, findings, cure
-    rounds, approach, `expiresAt`, `onTimeout`) under the `inputQuestion`
+    rounds, approach, `expiresAt`) under the `inputQuestion`
     key, beside the legacy shaping built from the latest matching
     `operator_escalation` event (task 007, v0.26, #269): `reason`, `approach`,
     `maxApproaches`, `approachOfMax`, `parkedAt`, `replanAvailable`,
@@ -14142,19 +14043,18 @@ class RunDir:
         return bool(completed_tasks) and (used_fallback or matched_completed == 0)
 
     def migrate_legacy_stop_state(
-        self, *, now_epoch: float | None = None,
-        timeout_min: float | None = None, cure_pass_ceiling: int = 3,
+        self, *, now_epoch: float | None = None, cure_pass_ceiling: int = 3,
     ) -> str | None:
         """Compatibility only (PRD H.1): rewrite a run directory 0.35 left at
         `timed_out`, or `paused` on a retired reason, as the v0.36 state
         `legacy_stop_patch` names, once, at load. Returns the state written,
         `None` when there was nothing to migrate. Idempotent: the rewritten
         state is not itself migratable, so a second load keeps the first
-        load's `expiresAt`."""
+        load's question."""
         status = self.read_status()
         patch = legacy_stop_patch(
             status, now_epoch=time.time() if now_epoch is None else now_epoch,
-            timeout_min=timeout_min, cure_pass_ceiling=cure_pass_ceiling)
+            cure_pass_ceiling=cure_pass_ceiling)
         if patch is None:
             return None
         self.update_status(**patch)

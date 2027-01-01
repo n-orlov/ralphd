@@ -58,7 +58,7 @@ _supervisor = supervisor_factory(
     run_id="task004-cure-lineage", cfg_defaults=False,
     status={"state": "running"},
     prd="# task 004 fixture PRD\n\nDo the thing.\n", max_approaches=3,
-    operator_input_needed_pause=False)
+    replan_at_parks=True)
 
 
 def _finding(clause: str, evidence: str, cured_when: str, **overrides) -> dict:
