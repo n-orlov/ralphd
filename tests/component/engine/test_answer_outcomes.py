@@ -8,8 +8,8 @@ C.3 works for both judges (review and the peer verdict gate):
    accepted findings are cured now, without re-parking on the same findings;
 3. K = 0 with an approach left -> archive and replan on approach + 1, over the
    current workspace tree (no reset);
-4. K = 0 with none left -> refused, naming `--cure-rounds K>=1` and
-   `--approaches +N` (which grants N approaches, then replans);
+4. K = 0 with none left -> one approach is granted (`--approaches +N` grants
+   N), then as 3;
 5. K >= 1 with an accepted `curable: false` finding -> refused.
 
 Also pinned: an unnamed finding is accepted, K defaults to 1, a waiver goes to
@@ -662,21 +662,19 @@ def test_a_recorded_petition_of_an_earlier_approach_holds_nothing(tmp_path):
     assert outcome == ("done", "succeeded")
 
 
-# -- C.3 outcome 4: K = 0, none left ------------------------------------------
+# -- K = 0, none left: one approach is granted (v0.46 R5.1) -------------------
 
 @pytest.mark.parametrize("judge", JUDGES)
-def test_k_zero_with_no_approach_left_is_refused_naming_both_options(
-        tmp_path, judge):
+def test_k_zero_with_no_approach_left_grants_one_and_replans(tmp_path, judge):
     sup = _park_incurable(tmp_path, judge, max_approaches=1)
 
-    with pytest.raises(answering.AnswerRefused) as refused:
-        sup.answer(cure_rounds=0, waive=["F1"], note="would be recorded")
+    record = sup.answer(cure_rounds=0, waive=["F1"], note="is recorded")
 
-    assert "--cure-rounds K" in refused.value.message
-    assert "--approaches +N" in refused.value.message
-    assert _status(sup)["state"] == "awaiting_input", "a refusal changes nothing"
-    assert not sup.run.waiver_entries() and not sup.run.ruling_entries()
-    assert not _answered(sup)
+    assert record["outcome"] == "next_approach"
+    assert record["approachesGranted"] == 1 and sup.cfg.max_approaches == 2
+    assert len(sup.run.waiver_entries()) == len(sup.run.ruling_entries()) == 1
+    assert _step_paused(sup) == (
+        "advance", "replan", APPROACH_LEFT_EDGE[judge])
 
 
 @pytest.mark.parametrize("judge", JUDGES)
@@ -706,7 +704,7 @@ def test_cure_rounds_are_refused_for_an_accepted_incurable_finding(
 
     assert "F2" in refused.value.message
     assert "--waive" in refused.value.message
-    assert "--cure-rounds 0" in refused.value.message
+    assert "--replan" in refused.value.message
     assert _status(sup)["state"] == "awaiting_input"
     assert not sup.run.waiver_entries()
 
@@ -771,11 +769,11 @@ def test_post_answer_reaches_the_one_writer(tmp_path):
 def test_post_answer_refusals_carry_the_engines_message(tmp_path):
     sup = _park_incurable(tmp_path, "review", max_approaches=1)
     with _client(sup) as client:
-        refused = client.post("/answer", json={"cureRounds": 0})
+        refused = client.post("/answer", json={"cureRounds": 1})
         unknown = client.post("/answer", json={"waive": ["F7"]})
 
     assert refused.status_code == 409
-    assert "--approaches +N" in refused.text
+    assert "not curable" in refused.text and "--replan" in refused.text
     assert unknown.status_code == 422
 
 
@@ -855,18 +853,18 @@ def test_the_cli_api_and_spec_describe_the_answer_path():
 
     answer_cli = _section(cli, "### `ralphctl answer ", "### `ralphctl amend")
     for needle in ("--waive", "--accept", "--cure-rounds", "--approaches +N",
-                   "--note-file", "POST /answer", "input.answered",
+                   "`--replan`", "--note-file", "POST /answer", "input.answered",
                    "`curable: false`"):
         assert needle in answer_cli, needle
 
     answer_api = _section(api, "### `POST /answer`", "### `POST /tasks/")
     for needle in ("cureRounds", "waive", "\"verified\"", "\"cure\"",
-                   "\"next_approach\"", "`--cure-rounds K>=1`",
-                   "`--approaches +N`", "`409`", "`422`"):
+                   "\"next_approach\"", "`replan: true`",
+                   "`closedFindings`", "`409`", "`422`"):
         assert needle in answer_api, needle
 
     ten_four = _section(spec, "### 10.4 Steering and control", "### 10.5 ")
-    for needle in ("| `answer <id>", "`POST /answer`", "`--cure-rounds K>=1`",
+    for needle in ("| `answer <id>", "`POST /answer`", "`--replan`",
                    "`--approaches +N`", "write_ruling",
                    "releases nothing"):
         assert needle in ten_four, needle

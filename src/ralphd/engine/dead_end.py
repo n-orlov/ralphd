@@ -27,6 +27,8 @@ from __future__ import annotations
 
 import shlex
 
+from . import answer as answering
+
 KIND_UNREACHABLE = "unreachable"
 KIND_NO_SELECTABLE = "no_selectable"
 KIND_STAGNATION = "stagnation"
@@ -123,7 +125,8 @@ def _steer_message(task_ids: list[str], waiting: dict[str, list[str]],
 def question(kind: str, task_ids, run_id: str, tasks: list,
              waiting: dict[str, list[str]],
              gate_tasks: list[str] | None = None,
-             edges: list[dict] | None = None) -> dict:
+             edges: list[dict] | None = None, *, approach: int = 1,
+             open_findings: list[dict] | None = None) -> dict:
     """What `inputQuestion` says about a dead end, beside the fields every
     park has: the kind, the tasks (`waitingTasks`: what waits, and behind
     which dead tasks; `deadTasks`: with their status), what the engine saw
@@ -133,7 +136,8 @@ def question(kind: str, task_ids, run_id: str, tasks: list,
     `waiting` maps each blocked task to the dead tasks it waits behind; those
     behind none of `task_ids` are left out. `gate_tasks` are the tasks a
     closed pre-review gate waits for, which no answer opens. `edges` are
-    the faulty `dependsOn` edges of a graph fault (`from`, `to`)."""
+    the faulty `dependsOn` edges of a graph fault (`from`, `to`).
+    `open_findings` are the findings a replan would close."""
     ids = sorted(str(t) for t in task_ids)
     by_id = {str(t["id"]): t for t in tasks
              if isinstance(t, dict) and t.get("id") not in (None, "")}
@@ -191,6 +195,8 @@ def question(kind: str, task_ids, run_id: str, tasks: list,
     if gate_tasks:
         on += "; this does not open the pre-review gate"
     commands.append({"command": f"ralphctl answer {run}", "effect": on})
+    commands.append(
+        answering.replan_command(run_id, approach, open_findings or []))
     text = "\n".join(
         [f"run {run_id} reached a dead end ({kind}): {'; '.join(saw)}.",
          "Answer with:",

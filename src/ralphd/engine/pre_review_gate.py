@@ -197,6 +197,20 @@ def settled(tasks: list, entry: dict, *, vigilant: bool) -> bool:
     return all(t.get("status") in done for t in surviving_tasks(tasks, entry))
 
 
+def open_findings(tasks: list, lineage_passes, *, approach: int,
+                  vigilant: bool) -> list[dict]:
+    """The findings of `approach` that have a cure which is not done yet, as
+    `{"id": <cure task id>, "clause"}`. A finding whose cure was waived or
+    skipped is not open."""
+    cures = {str(cid): finding.get("clause")
+             for entry in lineage_passes
+             if isinstance(entry, dict) and entry.get("approach") == approach
+             for cid, finding in (entry.get("findings") or {}).items()
+             if isinstance(finding, dict)}
+    return [{"id": cid, "clause": clause} for cid, clause in cures.items()
+            if not settled(tasks, {"cureTaskIds": [cid]}, vigilant=vigilant)]
+
+
 def open_records(gates, *, approach: int) -> list[str]:
     """The pass ids of `approach`'s records that have not ended, in order."""
     if not isinstance(gates, dict):

@@ -1115,7 +1115,8 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
         # park; `ralphctl answer` and the hub panel both post here, and all
         # three reach `LoopSupervisor.answer`. Body (all optional):
         # `{"waive": ["F1"], "accept": ["F2"], "cureRounds": 1,
-        #   "approaches": 1, "note": "...", "name": "slug"}`; a `secret`
+        #   "approaches": 1, "note": "...", "name": "slug"}`; `{"replan":
+        # true}` archives the approach and plans the next (v0.46); a `secret`
         # question takes `{"secretHandled": true}` (C.5), optionally with
         # `note`/`name`, recorded as a ruling (v0.42 B.5).
         if finished():
@@ -1125,7 +1126,8 @@ def create_app(cfg: JobConfig, run: RunDir, loop: LoopSupervisor) -> FastAPI:
             return loop.answer(
                 waive=body.get("waive"), accept=body.get("accept"),
                 cure_rounds=body.get("cureRounds"),
-                approaches=body.get("approaches"), note=body.get("note"),
+                approaches=body.get("approaches"),
+                replan=body.get("replan"), note=body.get("note"),
                 note_name=body.get("name"),
                 secret_handled=bool(body.get("secretHandled")),
                 principal=request.state.principal)

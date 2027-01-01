@@ -96,11 +96,11 @@ def test_the_park_sends_exactly_one_message_with_everything_to_act_on(
     line_b = next(ln for ln in text.splitlines() if "requirement B (#2)" in ln)
     assert line_a.startswith("F1:") and "curable" in line_a
     assert line_b.startswith("F2:") and "not curable" in line_b
-    # the exact `ralphctl answer` command lines
-    lines = text.splitlines()
-    assert f"answer: ralphctl answer {run_id}" in lines
-    assert f"answer: ralphctl answer {run_id} --waive F1" in lines
-    assert f"answer: ralphctl answer {run_id} --cure-rounds 0" in lines
+    # the exact `ralphctl answer` command lines; a cure is not among them,
+    # for one finding is not curable
+    assert [ln for ln in text.splitlines() if ln.startswith("answer: ")] == [
+        f"answer: ralphctl answer {run_id} --waive F1 F2",
+        f"answer: ralphctl answer {run_id} --replan"]
 
 
 def test_the_park_is_announced_once_and_recorded_once(tmp_path):

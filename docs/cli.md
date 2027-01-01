@@ -2450,13 +2450,14 @@ that a `dead_end` or `petition_hold` park names (v0.42 B.3; a reopen of a task t
 does not name leaves it parked), or `ralphctl abort`
 ends the run `aborted` (v0.42 B.4).
 
-### `ralphctl answer <run-id> [--waive <fid>...] [--accept <fid>...] [--cure-rounds K] [--approaches +N] [--note-file <path>] [--name <slug>] | --secret-handled`
+### `ralphctl answer <run-id> [--waive <fid>...] [--accept <fid>...] [--cure-rounds K] [--replan] [--approaches +N] [--note-file <path>] [--name <slug>] | --secret-handled`
 
 v0.36 requirement C.2 (#304): answer the findings question an `awaiting_input`
 run is parked on -- the way to leave that state and carry on, besides the input
 timeout (`ralphctl abort` also leaves it, ending the run `aborted` with no answer
 and no timeout, v0.42 B.4). The question is `status.json`'s `inputQuestion` (also shown by the
-hub's parked panel and `ralphctl status`): each blocking finding has a stable id
+hub's parked panel; `ralphctl status` prints what it is about and the commands
+that answer it): each blocking finding has a stable id
 (`F1`, `F2`, ...), its `clause`, `severity`, `curable` flag and text, plus the
 cure rounds used and allowed on this approach and the approach number and
 maximum.
@@ -2465,8 +2466,9 @@ maximum.
 |--------|---------|
 | `--waive <fid>...` | waive these findings: each is written to the waiver store (`<run-root>/waivers/NNN.json`) bound to its PRD clause, so the review, verdict-gate and planning prompts all list it as an authoritative "Operator waivers" section for the rest of the run, across every replan |
 | `--accept <fid>...` | accept these findings (this is also the default for a finding named nowhere) |
-| `--cure-rounds K` | cure rounds to add to the current approach's allowance and cure with now; default `1` (`0` when only `--approaches` is given); `0` archives this approach and replans the next one |
-| `--approaches +N` | with `--cure-rounds 0` when no approach is left: grant N approaches, then replan |
+| `--cure-rounds K` | cure rounds to add to the current approach's allowance and cure with now; default `1` (`0` when only `--approaches` is given); `0` means the same as `--replan` |
+| `--replan` | archive this approach, close its open findings and plan the next one on the same workspace tree; also at a [dead end](#a-dead-end-question). With no approach left it grants one and says so. Refused beside `--waive`, `--accept` or `--cure-rounds K>=1`, with nothing written |
+| `--approaches +N` | with `--replan` (or `--cure-rounds 0`): grant N approaches, then replan |
 | `--note-file <path>` | record this file as a ruling (`write_ruling`); it reaches both judges and planning |
 | `--name <slug>` | ruling file slug for `--note-file` |
 
@@ -2474,14 +2476,16 @@ Outcomes, in order: every blocking finding waived -> the judge's verdict stands
 as `verified` and the run goes on to the peer gate or finishes; `K >= 1` -> K
 rounds are added to the current approach and the accepted findings are cured at
 once -- the answer is that round's authorisation, so the run does not park again
-on the same findings; `K = 0` with an approach left -> the approach is archived
+on the same findings; `--replan` or `K = 0` -> the approach is archived
 and the next is planned on approach + 1 over the current workspace tree (nothing
 is reset), aimed at the accepted findings, with every waiver, ruling, amendment
-and steer still in force. Refused, with nothing written: `K = 0` with no
-approach left (the message names `--cure-rounds K>=1` and `--approaches +N`) and
-`K >= 1` while an accepted finding is `curable: false`, since cure rounds cannot
-fix it -- waive that finding, or take `K = 0` (or `--approaches +N` when none is
-left). Also refused, with the park left held: waiving every blocking finding of the
+and steer still in force. The question and the reply name the open findings that a
+replan closes: those of the question, less the waived ones, and those of the
+approach whose cure is not done. Nothing but this answer archives the
+approach of a parked run: the engine records it first, finishes it after a crash,
+and archives nothing at a restart without that record. Refused, with nothing
+written: `K >= 1` while an accepted finding is `curable: false`, since cure rounds
+cannot fix it -- waive that finding, or replan. Also refused, with the park left held: waiving every blocking finding of the
 final review while a petitioned task has no ruling, because a waiver of a
 finding is not a disposition of a petition -- settle that task first
 (`amend --waive`, `--status validated|skipped` or `--reopen`) or leave a
@@ -2515,7 +2519,7 @@ unreadable, below), so record it first and then run `ralphctl answer <run>` with
 no options: the park is released and the worker re-reads the plan (a hold the
 ruling did not move parks again). On `answer`, `--waive`, `--accept`, `--cure-rounds` (`0` included), `--approaches` and `--secret-handled` are refused (exit `5`, nothing written); `--note-file` (with `--name`) is recorded as a ruling under `rulings/` once the answer is accepted, and the output names it (`rulingFile`; the same key in `--json`); a note that cannot be recorded is refused with the park still held, never dropped. A bare `ralphctl unpause` is refused.
 
-A **`dead_end` question** (`inputQuestion.kind: dead_end`, with the same
+<a id="a-dead-end-question"></a>A **`dead_end` question** (`inputQuestion.kind: dead_end`, with the same
 `pauseReason` key the findings park uses; v0.41 A) is what a dead end parks the run on: always for an
 `unreachable` plan (tasks wait behind a `failed` or `skipped` one and nothing else can
 run), and for a task that used up its validation attempts (`validation_exhausted`), for a task graph that faults a second time in one approach (`no_selectable`), and for `stagnation` when the resolver's `escalate` reply asks
@@ -2536,9 +2540,11 @@ about that task again by itself, and the answer does not open a pre-review gate 
 A `no_selectable` question (a `dependsOn` cycle or an edge to a task that is not in the plan, for
 the second time in one approach; the first only replans it) names the faulty edges. To it a bare
 `ralphctl answer <run>` means: replan the same approach once more. Nothing has to be repaired first.
-On `answer`, `--waive`,
-`--accept`, `--cure-rounds` (`0` included), `--approaches` and `--secret-handled` are
-refused (exit `5`, nothing written); `--note-file` (with `--name`) is recorded as a ruling
+To each of them `ralphctl answer <run> --replan` (or `--cure-rounds 0`) means: archive this
+approach and plan the next one on the same workspace tree, as at a findings park; it takes
+`--approaches +N`. On `answer`, `--waive`,
+`--accept`, `--cure-rounds K>=1`, `--approaches` without a replan and `--secret-handled` are
+refused (exit `5`, or `1` beside `--replan`; nothing written); `--note-file` (with `--name`) is recorded as a ruling
 under `rulings/` once the answer is accepted, and the output names it (`rulingFile`; the
 same key in `--json`); a note that cannot be recorded is refused with the park still held,
 never dropped. `ralphctl status`
@@ -2581,10 +2587,9 @@ dead-end park), and neither the review nor the peer verdict gate is dispatched. 
 Posts through the run's live API (`POST /answer`, docs/api.md), the same route
 the hub panel's `POST /api/runs/<id>/answer` proxies to; all three reach the one
 writer `LoopSupervisor.answer`, which emits `input.answered`. Exit `0` accepted
-· `1` an unknown finding id or other malformed answer (`422`) · `2` usage error
+· `1` an unknown finding id, `--replan` beside another choice or other malformed answer (`422`) · `2` usage error
 (an empty `--note-file`, a bad `--approaches`) · `3` unknown run · `4` API
-unreachable · `5` refused (`409`: the run is not `awaiting_input`, or one of the
-two refusals above).
+unreachable · `5` refused (`409`: the run is not `awaiting_input`, or a refusal above).
 
 **A park waits.** Nothing is done to a parked run because time passed (v0.46):
 no park has a default action, `inputQuestion.expiresAt` is `null`, and the run
@@ -2618,7 +2623,7 @@ A park a plan phase's gate raised (the phase review or its peer gate, SPEC.md
 §4.2) carries `inputQuestion.planPhase` and is answered the same way, inside
 that phase: `--cure-rounds K` (K >= 1) cures the accepted findings in that
 phase, waiving every blocking finding sets its gate `passed`, and
-`--cure-rounds 0` archives the approach and replans.
+`--replan` archives the approach and plans the next.
 
 A `last_cure_pass` park (`--confirm-last-cure-pass`, table above) is answered the same way, with one difference: `ralphctl answer <run>` with no `--cure-rounds` starts the one round that is left and grants none, because the question asked for exactly that.
 

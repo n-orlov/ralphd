@@ -184,6 +184,7 @@ Generated from `src/ralphd/engine/transitions.py` by `scripts/render_transition_
 | `worker` | worker | both | `review` | `unsatisfiable_and_nothing_left` |
 | `worker` | worker | both | `worker` | `worker_deferred_reordered` |
 | `worker` | worker | both | `replan` | `unschedulable_task_graph` |
+| `worker` | worker | both | `replan` | `dead_end_answered_next_approach` |
 | `worker` | worker | vigilant only | `verify` | `completed_task_pending_verification` |
 | `verify` | verify | vigilant only | `worker` | `verify_failed_retry_same_task` |
 | `verify` | verify | vigilant only | `worker` | `verify_passed_next_task` |
@@ -302,6 +303,7 @@ stateDiagram-v2
     worker --> review : unsatisfiable_and_nothing_left
     worker --> worker : worker_deferred_reordered
     worker --> replan : unschedulable_task_graph
+    worker --> replan : dead_end_answered_next_approach
     review --> worker : steering_pending_at_verified
     review --> worker : review_cure_pending_at_verified
     review --> worker : form_reverify_pending_at_verified

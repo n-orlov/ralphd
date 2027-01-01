@@ -423,7 +423,8 @@ def test_incurable_notification_is_an_evidence_free_digest(tmp_path):
     assert "requirement B (#111)" in text
     assert "blocking: 1" in text and "residual: 0" in text
     assert f"ralphctl answer {sup.cfg.run_id}" in text
-    assert "--cure-rounds" in text
+    # no cure is offered, for none can fix it
+    assert "--replan" in text and "--waive F1" in text
     assert f"ralphctl unpause {sup.cfg.run_id}" not in text
 
 

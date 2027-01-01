@@ -66,6 +66,7 @@ from ..engine.config import (
     endpoint_basis,
     forced_basis,
 )
+from ..engine import answer as answering
 from ..engine import findings
 from ..engine import petitions
 from ..engine import dead_end as dead_end_mod
@@ -8977,6 +8978,19 @@ def _ruling_note(message: str, res: dict) -> str:
     return message
 
 
+def _replan_reply(res: dict) -> str:
+    """What an accepted replan does, as `ralphctl answer` says it."""
+    approach, granted = res.get("approach"), res.get("approachesGranted")
+    reply = (f"answered: replan (approach {approach} is archived and approach "
+             f"{approach + 1} is planned on the same workspace tree; this "
+             f"{answering.closes(res.get('closedFindings') or [])}")
+    if granted:
+        reply += f"; it grants {granted} more approach{'es' * (granted > 1)}"
+    if res.get("waived"):
+        reply += f"; waived {', '.join(res['waived'])}"
+    return reply + ")"
+
+
 def cmd_answer(args):
     """v0.36 C.2: answer the findings question an `awaiting_input` run is
     parked on -- the way to leave that state.
@@ -8985,8 +8999,9 @@ def cmd_answer(args):
     panel uses too): `--waive <fid>...` writes each named finding to the
     clause-bound waiver store, a finding not named is accepted,
     `--cure-rounds K` (default 1) adds K cure rounds to the current approach
-    and cures now, `--cure-rounds 0` archives the approach and replans the
-    next (`--approaches +N` grants N approaches when none is left), and
+    and cures now, `--replan` archives the approach and plans the next one
+    (`--cure-rounds 0` means the same), granting an approach when none is left
+    (`--approaches +N` grants N), and
     `--note-file` is recorded as a ruling that reaches both judges and
     planning. Every blocking finding waived is a verdict `verified`. On a
     `last_cure_pass` question (`start --confirm-last-cure-pass`) an answer
@@ -9000,11 +9015,15 @@ def cmd_answer(args):
         body["accept"] = [fid for group in args.accept for fid in group]
     if args.cure_rounds is not None:
         body["cureRounds"] = args.cure_rounds
+    if args.replan:
+        body["replan"] = True
+        # what an engine before 0.46, which ignores `replan`, understands
+        body.setdefault("cureRounds", 0)
     if args.approaches is not None:
         spec = str(args.approaches).strip().lstrip("+")
         if not spec.isdigit() or int(spec) < 1:
             die(2, "--approaches takes +N (N>=1): the number of approaches "
-                   "an answer with --cure-rounds 0 grants")
+                   "an answer with --replan grants")
         body["approaches"] = int(spec)
     if args.note_file:
         text = Path(args.note_file).read_text()
@@ -9016,6 +9035,9 @@ def cmd_answer(args):
     if getattr(args, "secret_handled", False):
         body["secretHandled"] = True
     res = api(args.run_id, "POST", "/answer", body)
+    if res.get("outcome") == "next_approach" and "closedFindings" in res:
+        out(args, res, _ruling_note(_replan_reply(res), res))
+        return
     if res.get("kind") == "secret":
         out(args, res, _ruling_note("answered: secret handled (the commit scan of the "
             "offending range is clean; the worker carries on)", res))
@@ -13197,8 +13219,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("answer", help="answer the findings question an "
                        "awaiting_input run is parked on: waive or accept each "
-                       "finding, then choose more cure rounds or the next "
-                       "approach (v0.36, #304)")
+                       "finding, then choose more cure rounds or a "
+                       "replan (v0.36, #304)")
     s.add_argument("run_id")
     s.add_argument("--waive", metavar="FID", nargs="+", action="append",
                    help="waive these findings (stored against the PRD clause)")
@@ -13207,10 +13229,13 @@ def build_parser() -> argparse.ArgumentParser:
                         "not named)")
     s.add_argument("--cure-rounds", metavar="K", type=int, default=None,
                    help="cure rounds to add to this approach and cure now "
-                        "(default 1); 0 archives it and replans the next "
-                        "approach")
+                        "(default 1); 0 means the same as --replan")
+    s.add_argument("--replan", action="store_true",
+                   help="archive this approach, close its open findings and "
+                        "plan the next approach on the same workspace tree; "
+                        "grants an approach when none is left")
     s.add_argument("--approaches", metavar="+N", default=None,
-                   help="with --cure-rounds 0 and no approach left: grant N "
+                   help="with --replan (or --cure-rounds 0): grant N "
                         "approaches, then replan")
     s.add_argument("--note-file", metavar="PATH",
                    help="record this file as a ruling (reaches both judges "

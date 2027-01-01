@@ -285,6 +285,9 @@ TABLE: dict[str, tuple[Transition, ...]] = {
         # (loop.py) takes this edge. A SECOND graph fault on the same
         # approach parks the run (v0.46); its answer takes the edge again.
         T("replan", "unschedulable_task_graph"),
+        # v0.46 R5.1: `ralphctl answer --replan` at a dead end the worker
+        # parked on: the approach is archived and the next one planned.
+        T("replan", "dead_end_answered_next_approach"),
     ),
     "review": (
         # ledger guard 12: a VERIFIED verdict is discarded while operator

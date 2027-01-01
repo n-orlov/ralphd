@@ -22,6 +22,7 @@ from tests.parklib import (LeftParked, ParkedRun, commands_of,
 pytestmark = covers("SPEC §4.6", reference=True)
 
 ANSWER = "ralphctl answer parked-run"
+REPLAN = f"{ANSWER} --replan"
 
 
 @pytest.fixture
@@ -75,12 +76,12 @@ def test_tasks_behind_a_dead_one_park_the_run_with_its_answers(parked_run):
         assert fact in question["text"]
         assert fact in printed[0]
     # only a failed task can be reopened; the steer names each edge to a dead one
-    reopen, steer, answer = commands_of(question)
+    reopen, steer, answer, replan = commands_of(question)
     assert reopen == "ralphctl amend parked-run 001 --reopen --file <file>"
     assert steer.startswith("ralphctl steer parked-run ")
     assert "task 003 replace 001" in steer and "task 004 replace 002" in steer
-    assert answer == ANSWER
-    for command in (reopen, steer, answer):
+    assert (answer, replan) == (ANSWER, REPLAN)
+    for command in (reopen, steer, answer, replan):
         assert command in question["text"]
         assert f"answer:  {command}\n" in printed[0]
 
@@ -119,7 +120,7 @@ def test_an_answer_after_a_steered_plan_edit_lets_the_waiting_task_run(parked_ru
          task("003", "completed")], {"steer": [steer_hat]})
 
     def supervisor(status):
-        steer, answer = commands_of(status["inputQuestion"])
+        steer, answer, _replan = commands_of(status["inputQuestion"])
         run.run_printed(steer, task_id="003")
         assert run.sup.run.read_status()["state"] == "awaiting_input"
         assert "dead-end park is released" in run.run_printed(answer)
@@ -282,7 +283,8 @@ def test_a_task_that_used_up_its_attempts_parks_the_run_once(parked_run):
         assert fact in question["text"]
         assert fact in printed[0]
     assert commands_of(question) == [
-        "ralphctl amend parked-run 001 --reopen --file <file>", ANSWER]
+        "ralphctl amend parked-run 001 --reopen --file <file>", ANSWER,
+        REPLAN]
     for command in commands_of(question):
         assert command in question["text"]
         assert f"answer:  {command}\n" in printed[0]
@@ -297,7 +299,7 @@ def test_an_answer_goes_on_without_the_task_up_to_what_waits_behind_it(parked_ru
         task("004", "pending", "003")])
 
     assert run.drive(lambda status: run.run_printed(
-        commands_of(status["inputQuestion"])[-1])) is None
+        commands_of(status["inputQuestion"])[-2])) is None
 
     assert kinds(run) == ["validation_exhausted", "unreachable"]
     assert run.statuses() == {"001": "failed", "002": "pending",
@@ -465,7 +467,7 @@ def test_an_exhausted_cure_parks_and_no_answer_opens_the_pre_review_gate(
         assert question["tasks"] == ["001"]
         assert ("the pre-review gate stays closed until 001 is settled or "
                 "replaced") in question["saw"]
-        *_, last = question["commands"]
+        *_, last, _replan = question["commands"]
         assert last["command"] == ANSWER
         assert "does not open the pre-review gate" in last["effect"]
         assert last["effect"] in question["text"]
@@ -487,7 +489,7 @@ def test_a_question_quotes_ids_that_the_shell_would_read():
         "unreachable", ["a b", "002"], "run-1",
         [task("a b", "failed"), task("002", "pending", "a b")],
         {"002": ["a b"]})
-    reopen, steer, _answer = commands_of(asked)
+    reopen, steer, _answer, _replan = commands_of(asked)
     assert reopen == "ralphctl amend run-1 'a b' --reopen --file <file>"
     assert steer == ("ralphctl steer run-1 'Change the plan: in dependsOn of "
                      "task 002 replace a b with <task id>, or drop it'")
@@ -587,8 +589,8 @@ def test_a_second_graph_fault_parks_and_an_answer_replans_once_more(
 
     def supervisor(status):
         woke.append(run.wakes())
-        [answer] = commands_of(status["inputQuestion"])
-        assert answer == ANSWER
+        answer, replan = commands_of(status["inputQuestion"])
+        assert (answer, replan) == (ANSWER, REPLAN)
         assert f"answer:  {ANSWER}\n" in run.cli("status", run.id)
         assert "replans this approach once more" in run.run_printed(answer)
 

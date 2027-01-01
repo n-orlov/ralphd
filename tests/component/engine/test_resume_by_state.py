@@ -25,17 +25,10 @@ and are not duplicated here. This module covers the remaining states:
   reconstructs the crashed-mid-review position from disk instead and
   resumes straight into `review` (see `_crashed_mid_review` in
   `engine/loop.py`, ledger guard 23's fourth case).
-* `replan` (the approach boundary) -- killed in the window between review's
-  rejection (`_archive_approach`, already on disk) and the bump/finish that
-  must follow it (no sleep hook exists there; the crash is reproduced by
-  fabricating the exact on-disk snapshot that window leaves, then resuming
-  it with the real binary -- the same technique
-  `tests/test_engine_finishing_state.py`'s crashed-`finishing`-window tests
-  use, one level up: fabricate the state a crash leaves, not the crash
-  itself). A second real, previously-undiscovered defect was found and
-  fixed while writing this test -- see
-  `LoopSupervisor._archived_approach_awaiting_replan` and `_resume_point` in
-  `engine/loop.py` (ledger guard 25).
+* `replan` (the approach boundary) -- an `approaches/<NN>/` directory for the
+  approach that is still current, without a recorded decision, moves nothing
+  (v0.46 R5.1). The death of the engine in a replan that an answer chose is in
+  `test_answer_replan.py` and `test_answers_survive_a_death.py`.
 * `finishing`/`reflect` -- killed mid-reflect-invocation, after `_finish()`
   already wrote `state: finishing` to disk. Found and fixed a third real
   defect here too: `engine/main.py`'s startup status write unconditionally
@@ -286,14 +279,9 @@ def test_killed_mid_review_before_any_verdict_then_resume_reviews_for_real(
 # ---------------------------------------------------------------------------
 
 def _fabricate_rejected_approach_crash(run_dir: Path, *, rejected_approach: int):
-    """The exact on-disk shape a crash leaves in the window between
-    `_step_review`'s rejection branch archiving `approaches/<NN>/` and the
-    bump to the next approach (or the run's terminal write) that must
-    follow it -- see the module docstring. There is no sleep hook inside
-    that window (it is synchronous, no I/O in between) so it cannot be hit
-    with a live SIGKILL; this fabricates the snapshot instead, the same
-    technique `tests/test_engine_finishing_state.py` uses for the
-    `finishing` window one level up."""
+    """A run directory with `approaches/<NN>/` for the approach that is still
+    current, and no record of an answer that chose a replan. The window is
+    synchronous, so no live SIGKILL hits it: the snapshot is fabricated."""
     run_dir.mkdir(parents=True, exist_ok=True)
     tasks_doc = {"version": 1, "tasks": [
         {"id": "001", "title": "rejected approach's task", "status": "completed",
@@ -313,15 +301,12 @@ def _fabricate_rejected_approach_crash(run_dir: Path, *, rejected_approach: int)
         "schemaVersion": 1}))
 
 
-def test_killed_between_review_rejection_and_the_approach_bump_then_resume_replans(
+def test_an_archive_without_a_recorded_decision_moves_no_approach(
         engine_factory, tmp_path, ctl):
-    """The approach boundary crash: `approaches/01/` is already archived
-    (review genuinely rejected approach 1) but status.json's `approach`
-    field is still `1` because the bump only happens at the top of the
-    NEXT episode's planning step. Before the fix this task made (see the
-    module docstring), resuming here silently re-entered `worker` over the
-    stale, already-rejected tasks.json instead of replanning -- the
-    approach boundary itself was the gate that got skipped."""
+    """v0.46 R5.1: after a restart only the engine's record of an accepted
+    `answer --replan` finishes an archive. The directory alone, which the job
+    can make, says nothing: the run goes on in the approach it is in, with an
+    approach left, and its plan is judged."""
     run_dir = tmp_path / "run"
     _fabricate_rejected_approach_crash(run_dir, rejected_approach=1)
 
@@ -335,48 +320,11 @@ def test_killed_between_review_rejection_and_the_approach_bump_then_resume_repla
     assert wait_engine_exit(e, timeout=60) == 0
 
     status = json.loads((e.run_dir / "status.json").read_text())
-    assert status["state"] == "succeeded"
-    assert status["verdict"] == "verified"
-    assert status["approach"] == 2, "the boundary was actually crossed, not stuck at 1"
-
-    tasks = json.loads((e.run_dir / "tasks.json").read_text())["tasks"]
-    assert len(tasks) == 2, "approach 2's OWN fresh plan, not the rejected approach's 1 task"
-    assert all(t["title"] != "rejected approach's task" for t in tasks), \
-        "the rejected approach's stale tasks were not reused as live work"
-
-    events = _events(e.run_dir)
-    replan_logs = [ev for ev in events if ev.get("type") == "log"
-                   and "already reviewed and rejected" in ev.get("message", "")]
-    assert replan_logs, "expected a log event naming the crashed-approach-boundary resume"
-
-
-def test_last_approach_rejected_and_crashed_before_finishing_holds_exhausted_approaches(
-        engine_factory, tmp_path):
-    """The other half of the same defect: the rejected approach was the
-    LAST one available. Resuming must not grant an extra approach beyond
-    `max_approaches` by silently re-planning it -- it goes straight to where
-    the crashed episode was always going to settle: the approach budget is
-    spent, so the run holds `exhausted` with `exhaustedBudget: approaches`
-    (v0.36 requirement G; it ended `failed` on 0.35). Covering node for the
-    hold itself: tests/test_exhausted_hold.py::
-    test_a_replan_with_no_approach_left_holds_exhausted_approaches."""
-    run_dir = tmp_path / "run"
-    _fabricate_rejected_approach_crash(run_dir, rejected_approach=1)
-
-    e = engine_factory(job={"on_complete": "exit", "max_approaches": 1,
-                            "iterations": 20},
-                       stub_env={"STUB_TASKS": "2"})
-    assert e.run_dir == run_dir
-    assert wait_engine_exit(e, timeout=60) == 1
-
-    status = json.loads((e.run_dir / "status.json").read_text())
-    assert status["state"] == "exhausted"
-    assert status["exhaustedBudget"] == "approaches"
-    assert status["verdict"] is None
-    assert status["approach"] == 1, "no approach was ever granted beyond the budget"
-    tasks = json.loads((e.run_dir / "tasks.json").read_text())["tasks"]
-    assert len(tasks) == 1 and tasks[0]["title"] == "rejected approach's task", \
-        "no re-planning happened at all -- the rejected approach's plan is untouched"
+    assert (status["state"], status["verdict"]) == ("succeeded", "verified")
+    assert status["approach"] == 1
+    [task] = json.loads((e.run_dir / "tasks.json").read_text())["tasks"]
+    assert task["title"] == "rejected approach's task"
+    assert [p.name for p in (e.run_dir / "approaches").iterdir()] == ["01"]
 
 
 # ---------------------------------------------------------------------------

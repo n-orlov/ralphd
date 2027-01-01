@@ -268,7 +268,7 @@ def test_an_answer_with_any_option_is_refused_and_leaves_the_park(tmp_path):
     with pytest.raises(_Parked):
         asyncio.run(sup._step_worker())
 
-    for options in ({"waive": ["F1"]}, {"cure_rounds": 0},
+    for options in ({"waive": ["F1"]}, {"cure_rounds": 1},
                     {"secret_handled": True}):
         with pytest.raises(answering.AnswerRefused):
             sup.answer(**options)

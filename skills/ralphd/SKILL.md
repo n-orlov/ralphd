@@ -289,6 +289,11 @@ A task graph that faults a second time in one approach parks the run
 (`deadEndKind: no_selectable`, the question names the faulty edges); a bare
 `ralphctl answer <run>` replans that approach once more.
 
+`ralphctl answer <run> --replan` at a dead end or a findings park archives the
+approach, closes the open findings that the question names and plans the next
+approach on the same workspace tree. With no approach left it grants one.
+`--cure-rounds 0` means the same.
+
 A `failed` or `petitioned` task, or a run parked on one (a `dead_end` or
 `petition_hold` park), is reopened with
 `ralphctl amend <run> <task> --reopen --file <ruling>`: the file is the task's

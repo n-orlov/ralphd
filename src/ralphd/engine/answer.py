@@ -1,4 +1,5 @@
-"""Answering an `awaiting_input` findings park (v0.36 requirement C).
+"""Answering an `awaiting_input` park: findings (v0.36 requirement C) and the
+replan (`--replan`) that a findings or a dead-end park takes (v0.46).
 
 `ralphctl answer`, `POST /answer` and the hub panel are one path with one
 writer: `LoopSupervisor.answer`. This module is its pure half -- it takes the
@@ -12,12 +13,14 @@ The outcomes, in order (C.3):
 2. `K >= 1` cure rounds                    -> `cure`: K rounds are added to
    the current approach's allowance and the run cures the accepted findings
    now (the answer is the round's authorisation, so it does not re-park);
-3. `K = 0`, an approach left (or granted)  -> `next_approach`: archive and
-   replan on approach + 1, keeping the workspace tree;
-4. `K = 0`, none left, none granted        -> refused, naming
-   `--cure-rounds K>=1` and `--approaches +N`;
-5. `K >= 1` with an accepted finding that is `curable: false` -> refused:
-   cure rounds cannot fix it. Waive it, or take `K = 0`.
+3. `--replan`, or its other spelling `K = 0`  -> `next_approach`: archive and
+   replan on approach + 1, keeping the workspace tree. With no approach left
+   it grants one; `--approaches +N` grants N;
+4. `K >= 1` with an accepted finding that is `curable: false` -> refused:
+   cure rounds cannot fix it. Waive it, or replan.
+
+`--replan` says what happens to every finding, so it is refused beside
+`--waive`, `--accept` or `K >= 1`.
 
 On a `last_cure_pass` question (v0.43 A.8) an answer that gives no number of
 rounds and no `--approaches` is a `cure` of the one round the allowance has
@@ -29,6 +32,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shlex
 from dataclasses import dataclass, field
 
 from . import ladder
@@ -65,6 +69,13 @@ def whole(entry: object) -> bool:
         "kind" in answer or answer.get("outcome") in OUTCOMES)
 
 
+def finished_later(answer: dict) -> bool:
+    """Whether what `answer` chose is still to be done once the park is
+    released. Any other answer to a park of a special kind decides everything
+    as it is accepted."""
+    return answer.get("outcome") in OUTCOMES
+
+
 class AnswerRefused(Exception):
     """The answer cannot be applied; `status` is the HTTP status the API
     answers with (409: wrong state or an option that cannot apply; 422: a
@@ -83,6 +94,7 @@ class AnswerPlan:
     accepted: list[dict] = field(default_factory=list)
     cure_rounds: int = 0
     approaches_granted: int = 0
+    max_approaches: int | None = None
 
 
 def _id_list(value: object, what: str) -> list[str]:
@@ -114,15 +126,107 @@ def _count(value: object, what: str, default: int | None) -> int | None:
     return number
 
 
+def asks_replan(replan: object, *, waive: object = None,
+                accept: object = None, cure_rounds: object = None) -> bool:
+    """Whether the answer is a replan: `--replan`, or `--cure-rounds 0` with
+    no finding waived. `--replan` beside an option that says otherwise is
+    refused."""
+    if replan is not None and not isinstance(replan, bool):
+        raise AnswerRefused("`replan` must be true or false", 422)
+    waived = _id_list(waive, "waive")
+    rounds = _count(cure_rounds, "cure rounds", None)
+    if replan and (waived or _id_list(accept, "accept") or rounds):
+        raise AnswerRefused(
+            "--replan archives this approach and closes every open finding, "
+            "so it takes no --waive, no --accept and no --cure-rounds K>=1", 422)
+    return bool(replan) or (rounds == 0 and not waived)
+
+
+def replan_plan(approaches: object, *, approach: int, max_approaches: int,
+                waived: list[dict] | None = None,
+                accepted: list[dict] | None = None) -> AnswerPlan:
+    """The plan of a replan. `--approaches +N` grants N approaches; without it
+    one is granted when none is left."""
+    granted = _count(approaches, "approaches", 0) or int(
+        approach >= max_approaches)
+    return AnswerPlan(OUTCOME_NEXT_APPROACH, waived=waived or [],
+                      accepted=accepted or [], approaches_granted=granted,
+                      max_approaches=max(max_approaches, approach) + granted
+                      if granted else None)
+
+
+# how much of a clause a command's effect or a reply quotes
+_CLAUSE_CHARS = 120
+
+
+def named_findings(findings: list[dict]) -> str:
+    """`F1 (its clause), cure-01-02 (its clause)`."""
+    def clause(finding: dict) -> str:
+        text = " ".join(str(finding.get("clause") or "").split())
+        if len(text) > _CLAUSE_CHARS:
+            text = text[:_CLAUSE_CHARS] + "..."
+        return f" ({text})" if text else ""
+
+    return ", ".join(f"{f.get('id')}{clause(f)}" for f in findings)
+
+
+def closes(findings: list[dict]) -> str:
+    """What a replan closes, as the question and the reply say it."""
+    return ("closes the open findings " + named_findings(findings)
+            if findings else "closes no finding, for none is open")
+
+
+def replan_command(run_id: str, approach: int, findings: list[dict]) -> dict:
+    """The command of a question that replans, and what it does."""
+    return {
+        "command": f"ralphctl answer {shlex.quote(run_id)} --replan",
+        "effect": (f"archive approach {approach} and plan approach "
+                   f"{approach + 1} on the same workspace tree (one more is "
+                   f"granted when none is left); this {closes(findings)}")}
+
+
+def findings_question(question: dict, run_id: str,
+                      open_findings: list[dict]) -> dict:
+    """What a findings question says beside its findings: what the engine saw
+    (`saw`) and the commands that answer it (`commands`)."""
+    approach = question["approach"]
+    asked = question.get("findings") or []
+    answer = f"ralphctl answer {shlex.quote(run_id)}"
+    commands = []
+    if question.get("trigger") == ladder.TRIGGER_LAST_CURE_PASS:
+        commands.append({
+            "command": answer,
+            "effect": "cure these findings with the last cure round of this "
+                      "approach"})
+    elif asked and all(f.get("curable") is True for f in asked):
+        commands.append({
+            "command": f"{answer} --cure-rounds 1",
+            "effect": "add one cure round to this approach and cure these "
+                      "findings now"})
+    if asked and not question.get("unruledPetitions"):
+        commands.append({
+            "command": f"{answer} --waive " + " ".join(
+                str(f.get("id")) for f in asked),
+            "effect": "waive these findings; the verdict then stands as "
+                      "verified"})
+    commands.append(replan_command(run_id, approach, open_findings))
+    judge = str(question.get("judge") or "review").replace("_", " ")
+    return {"saw": f"the {judge} rejected approach {approach} "
+                   f"({question.get('trigger')}): "
+                   + (named_findings(asked) or "it named no finding"),
+            "commands": commands}
+
+
 def plan_answer(
     question: dict | None, *, waive: object = None, accept: object = None,
     cure_rounds: object = None, approaches: object = None,
+    replan: object = None,
     stored_waivers: list[dict] | None = None, approach: int,
     max_approaches: int,
 ) -> AnswerPlan:
     """Validate one answer against the parked `question` and name its
     outcome. A finding not named is accepted. `approaches` is the number of
-    approaches an answer with `cure_rounds = 0` grants when none is left."""
+    approaches a replan grants."""
     if not isinstance(question, dict) or question.get("kind") != "findings":
         raise AnswerRefused(
             "this run has no findings question to answer (it is not "
@@ -143,12 +247,15 @@ def plan_answer(
             f"finding {', '.join(both)} is named in both --waive and "
             "--accept", 422)
     granted = _count(approaches, "approaches", 0) or 0
+    # `--approaches +N` alone means "no more cure rounds, grant N approaches
+    # and replan"; K defaults to 1 only when nothing grants an approach.
+    replanned = asks_replan(
+        replan, waive=waive_ids, accept=accept_ids, cure_rounds=cure_rounds
+    ) or bool(granted and cure_rounds is None and not waive_ids)
     # v0.43 A.8: on the last-round confirmation an answer with no number of
     # rounds starts that one round and grants none.
     no_number = (cure_rounds is None and not granted
                  and question.get("trigger") == ladder.TRIGGER_LAST_CURE_PASS)
-    # `--approaches +N` alone means "no more cure rounds, grant N approaches
-    # and replan"; K defaults to 1 only when nothing grants an approach.
     rounds = _count(cure_rounds, "cure rounds",
                     0 if granted or no_number else DEFAULT_CURE_ROUNDS)
 
@@ -160,6 +267,10 @@ def plan_answer(
     accepted = [f for f in findings if str(f.get("id")) not in waived_ids]
     explicit_waived = [by_id[fid] for fid in waive_ids]
 
+    if replanned:
+        return replan_plan(
+            approaches, approach=approach, max_approaches=max_approaches,
+            accepted=accepted)
     if not accepted:
         return AnswerPlan(OUTCOME_VERIFIED, waived=explicit_waived)
 
@@ -175,15 +286,9 @@ def plan_answer(
             raise AnswerRefused(
                 f"finding {', '.join(stuck)} is accepted but not curable "
                 "(`curable: false`), so cure rounds cannot fix it: waive it "
-                "(--waive), or answer --cure-rounds 0 for the next approach "
-                "(or --approaches +N when none is left)")
+                "(--waive), or answer --replan for the next approach")
         return AnswerPlan(OUTCOME_CURE, waived=explicit_waived,
                           accepted=accepted, cure_rounds=rounds)
-    if approach >= max_approaches and not granted:
-        raise AnswerRefused(
-            f"no approach is left ({approach} of {max_approaches}): answer "
-            "with `--cure-rounds K` (K>=1) to cure this approach, or "
-            "`--approaches +N` to grant N more approaches and replan")
-    return AnswerPlan(OUTCOME_NEXT_APPROACH, waived=explicit_waived,
-                      accepted=accepted, cure_rounds=0,
-                      approaches_granted=granted)
+    return replan_plan(
+        approaches, approach=approach, max_approaches=max_approaches,
+        waived=explicit_waived, accepted=accepted)

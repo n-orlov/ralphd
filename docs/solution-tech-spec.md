@@ -683,7 +683,8 @@ prints; it never expires); `ralphctl answer <run>` releases it and the worker lo
 re-reads the plan, parking again if it is still stuck (to a `no_selectable` question the answer
 means: replan the approach once more; `graphReplan` in the engine's record of decisions keeps that
 replan owed across a
-restart, until `tasks.json` holds a plan that names its `id`). Under `pause`, the no-progress dead end keeps its 0.40 behaviour. With `resolve`, it goes to the
+restart, until `tasks.json` holds a plan that names its `id`). `ralphctl answer <run> --replan`
+archives the approach at any of them and plans the next one. Under `pause`, the no-progress dead end keeps its 0.40 behaviour. With `resolve`, it goes to the
 resolver first, at the point it is detected (v0.41 C): the no-progress guard once per
 episode of it, before the archive and replan. A `plan_edit` resumes the worker loop on the
 same approach, in a new episode; an `escalate` reply parks the run on the dead-end
@@ -1105,7 +1106,7 @@ The first matching rule wins.
    round is left of the approach's shared allowance. It runs after steps 1-4, so
    no earlier priority moves; a mid-plan review is never intercepted. An
    otherwise-curing answer that gives no number of rounds starts that last
-   round and grants none; a waiver or replan answer (`--cure-rounds 0`,
+   round and grants none; a waiver or replan answer (`--replan`, `--cure-rounds 0`,
    `--approaches +N` with no rounds) keeps its usual outcome and spends no round.
 
 Nothing else archives an approach, and a gate rejection never ends the run
@@ -1116,8 +1117,9 @@ hub panel -- one writer, `LoopSupervisor.answer`. Each finding is waived (stored
 against its PRD clause in `<run-root>/waivers/`, listed as an authoritative
 "Operator waivers" section in the review, verdict-gate and planning prompts) or
 accepted, and the operator chooses K cure rounds (default 1, added to the current
-approach, curing now) or `--cure-rounds 0` (archive and replan the next approach
-over the current tree; `--approaches +N` grants approaches when none is left).
+approach, curing now) or `--replan` (archive this approach, close its open findings and
+plan the next one over the current tree; it grants an approach when none is left, or N with
+`--approaches +N`; `--cure-rounds 0` means the same).
 Every blocking finding waived passes the verdict, except that a final review's
 answer waiving every finding is refused, with the park left held, while a
 petition the review was put has no ruling (`inputQuestion.unruledPetitions`;
@@ -2041,7 +2043,7 @@ flowchart TD
     Lock --> Finishing{"Recorded finishing state?"}
     Finishing -->|yes| Promote["Promote saved outcome without repeating work"]
     Finishing -->|no| Seed["Restore budgets, refunds, firstStartedAt and approach context; clear an operator pause"]
-    Seed --> Archived{"Rejected approach already archived?"}
+    Seed --> Archived{"Recorded --replan not carried out?"}
     Archived -->|yes| Replan["Resume at replan"]
     Archived -->|no| Judge{"Crashed mid-review, deadline-unreviewed, or held in awaiting_input?"}
     Judge -->|yes| Review["Resume same approach at review"]
@@ -2062,8 +2064,8 @@ from `status.json` and `events.jsonl` rather than restored from memory. Only the
 cases in the diagram have a dedicated entry; everything else takes the default
 existing-plan entry. A 0.35 run directory is migrated once at load: its deadline hold becomes `exhausted` and an engine pause becomes `awaiting_input`
 (SPEC.md section 5.2). An interrupted review is retried as
-review rather than interpreted as a rejection. An approach already archived as
-rejected proceeds to replan. A recorded finalization outcome can be promoted
+review rather than interpreted as a rejection. An answer on record that
+chose a replan is finished; an archive directory without one decides nothing. A recorded finalization outcome can be promoted
 without rerunning implementation or duplicating reflection work. `firstStartedAt`
 keeps the run's earliest recorded start across episodes, while `startedAt` and
 `previousEndings` describe each episode.

@@ -424,7 +424,9 @@ def test_a_working_notifier_is_sent_todays_reminder(tmp_path, monkeypatch):
         f"waiting: {parked['questionId']}",
         "judge: review",
         "trigger: cure_rounds_spent",
-        f"answer: ralphctl answer {RUN_ID}",
+        f"answer: ralphctl answer {RUN_ID} --cure-rounds 1",
+        f"answer: ralphctl answer {RUN_ID} --waive F1",
+        f"answer: ralphctl answer {RUN_ID} --replan",
     ])]
     assert event["text"] == posted[0]
     assert len(_events(sup, "notification.sent")) == 1

@@ -26,7 +26,7 @@ pytestmark = covers("SPEC §4.2", reference=True)
 
 WAIVE = ("--waive", "F1")
 CURE = ("--cure-rounds", "1")
-NEXT = ("--cure-rounds", "0", "--approaches", "+1")
+NEXT = ("--replan",)
 ANSWERS = {"waive": WAIVE, "cure": CURE, "next": NEXT}
 
 # scope of the rejection, the judge that parks the run, peer gate on
@@ -187,7 +187,8 @@ def parked(tmp_path, monkeypatch, capsys):
 
 class DeadEnd(Job):
     """A run parked on its second graph fault, and the restarted engine over
-    it: a bare answer replans the approach once more."""
+    it: a bare answer replans the approach once more, and `--replan` plans the
+    next."""
 
     def __init__(self, tmp_path, monkeypatch, capsys):
         self.calls = {"planning": 0}
@@ -208,13 +209,18 @@ class DeadEnd(Job):
     def result(self) -> dict:
         run = self.run
         return {"approach": run.sup.run.read_status()["approach"],
-                "plans": self.calls["planning"], "tasks": run.statuses(),
+                "archived": (run.root / "approaches" / "01").exists(),
+                "tasks": run.statuses(),
                 "questions": len(run.events("input.parked")),
                 "answers": len(run.events("input.answered"))}
 
 
-REPLANNED = {"approach": 1, "plans": 2, "questions": 1, "answers": 1,
-             "tasks": {"001": "completed", "002": "completed"}}
+def replanned(answer: str) -> dict:
+    """What one undisturbed answer to the dead end leads to."""
+    return {"approach": 2 if answer == "next" else 1,
+            "archived": answer == "next",
+            "questions": 1, "answers": 1,
+            "tasks": {"001": "completed", "002": "completed"}}
 
 
 def dies_after(sup, count: int) -> list[str]:
@@ -273,7 +279,7 @@ def stands(job, parked: dict) -> None:
 @pytest.mark.parametrize("question", ["gone", "put back"])
 @pytest.mark.parametrize("judge,answer", [
     ("review", "waive"), ("review", "cure"), ("review", "next"),
-    ("dead-end", "bare")])
+    ("dead-end", "bare"), ("dead-end", "next")])
 def test_an_answer_takes_effect_once_wherever_the_engine_dies(
         tmp_path, monkeypatch, capsys, judge, answer, question):
     """The engine dies after each write in turn, from the acceptance of the
@@ -286,7 +292,7 @@ def test_an_answer_takes_effect_once_wherever_the_engine_dies(
     dead_end = judge == "dead-end"
     job = (DeadEnd(tmp_path, monkeypatch, capsys) if dead_end
            else Parked(tmp_path, monkeypatch, capsys, judge))
-    once = REPLANNED if dead_end else expected(judge, answer)
+    once = replanned(answer) if dead_end else expected(judge, answer)
     calls = {"planning": 2} if dead_end else hats_called(answer)
     argv = ANSWERS.get(answer, ())
     run, parked = job.run, job.run.sup.run.read_status()
@@ -321,7 +327,8 @@ def test_an_answer_takes_effect_once_wherever_the_engine_dies(
             due = dict(calls)
             if answer == "next" and not effective:
                 # a planner that had run by then left no plan in the record
-                due["planning"] += at_death["planning"]
+                due["planning"] += (at_death["planning"]
+                                    - job.before[0]["planning"])
             if ended:       # a run started again after its end is reviewed
                 due["review"] += 1
             assert job.calls == due, (count, made)

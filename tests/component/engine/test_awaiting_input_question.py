@@ -43,7 +43,7 @@ EXPECTED_PARKED_AT = utc_from_epoch(PARK_EPOCH)
 _QUESTION_KEYS = {
     "questionId", "kind", "trigger", "judge", "findings", "cureRoundsUsed",
     "cureRoundsAllowed", "approach", "maxApproaches", "parkedAt",
-    "expiresAt",
+    "expiresAt", "saw", "commands",
 }
 
 
@@ -256,7 +256,8 @@ def test_a_built_question_has_no_expiry_and_names_no_outcome(kind):
         judge="review", trigger="incurable", blocking=blocking,
         cure_rounds_used=0, cure_rounds_allowed=3, approach=1,
         max_approaches=2, parked_at_epoch=PARK_EPOCH, kind=kind)
-    assert set(question) == _QUESTION_KEYS
+    # what the park itself adds says how to answer it
+    assert set(question) == _QUESTION_KEYS - {"saw", "commands"}
     assert question["expiresAt"] is None
 
 

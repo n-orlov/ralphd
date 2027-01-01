@@ -1171,18 +1171,19 @@ def unpause_refusal(run_id: str, status: dict) -> str | None:
             return (
                 "this run is awaiting input on a task graph that cannot be "
                 f"scheduled: run `ralphctl answer {run_id}` to replan the "
-                "approach once more")
+                "approach once more, or with `--replan` to plan the next one")
         if question.get("kind") == DEAD_END_KIND:
             return (
                 "this run is awaiting input on a dead end "
                 f"({question.get('deadEndKind') or 'unknown kind'}): repair "
                 f"the plan first (`ralphctl steer {run_id} ...`, or edit the "
                 f"tasks it names), then run `ralphctl answer {run_id}` so "
-                "the run re-reads the plan")
+                "the run re-reads the plan, or answer with `--replan` to plan "
+                "the next approach")
         return (
             "an `awaiting_input` run is answered, not unpaused: run "
-            f"`ralphctl answer {run_id}` (add `--cure-rounds 0` to carry on "
-            "with what the engine would do)")
+            f"`ralphctl answer {run_id}` (`ralphctl status {run_id}` prints "
+            "the question and the commands that answer it)")
     budget = exhausted_budget_of(status)
     if state_value == EXHAUSTED_STATE or budget is not None:
         flag = {"iterations": "--iterations +N", "time": "--timeout +3600",
