@@ -304,6 +304,12 @@ NOMINATED_FENCING: dict[tuple[str, str], str] = {
         "refusal: a start refused catalogue_missing changed what it found",
     ("unreadable_mark_refuses", "init_beside_a_damaged_mark"):
         "refusal: a damaged mark was taken for no mark, not refused mark_unreadable",
+    ("crash_never_refuses", "a_kill_ahead_of_the_mark"):
+        "refusal: a start refused mark_behind after what a kill leaves",
+    ("predecessor_fits", "a_catalogue_the_last_entry_does_not_fit"):
+        "refusal: a catalogue that the last entry does not fit was not refused catalogue_old",
+    ("offline_same_table", "a_rolled_back_journal"):
+        "refusal: the offline tool did not refuse journal_rolled_back",
     ("format_value_read", "b1s_mark_beside_an_unfinished_record"):
         "refusal: b1's undrained state directory was not refused upgrade_needs_drain",
     ("controller_time", "a_wall_clock_set_back"):

@@ -93,8 +93,20 @@ def init(
     `startup.Refused` changes nothing. An `OSError`, or a failure of SQLite or of a migration, leaves
     what the next `--init` finishes.
     """
-    making = _Making(migrations, now, fs, connect)
     found = reading.read(paths, init=True, migrations=migrations, fs=fs)
+    return perform(found, migrations=migrations, now=now, fs=fs, connect=connect)
+
+
+def perform(
+    found: startup.Found,
+    *,
+    migrations: reading.Migrations,
+    now: Callable[[], int],
+    fs: Filesystem = REAL,
+    connect: store.Connect = sqlite3.connect,
+) -> str:
+    """`init` over what a reading for `--init` found, which the caller read under its locks."""
+    making = _Making(migrations, now, fs, connect)
     actions = startup.Actions(
         initialise=functools.partial(_initialise, making=making),
         begin_again=functools.partial(_begin_again, making=making),

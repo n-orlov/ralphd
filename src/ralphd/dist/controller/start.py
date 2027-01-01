@@ -82,11 +82,11 @@ from ralphd.dist.controller.config import (
     load_config,
 )
 from ralphd.dist.controller.controller import Controller
-from ralphd.dist.controller.ledger import Decision, Ledger, View
+from ralphd.dist.controller.ledger import Decision, Ledger, Records, View
 from ralphd.dist.lock import RunLock, try_lock_directory, try_lock_file
 from ralphd.dist.protocol import private, seam, transport
 from ralphd.dist.protocol.clock import ControllerTime, SystemClock
-from ralphd.dist.protocol.durable import REAL, Filesystem, is_absent
+from ralphd.dist.protocol.durable import REAL, Filesystem, UnreadableRecord, is_absent
 from ralphd.dist.store import catalogue as store
 from ralphd.dist.store import classify as cls
 from ralphd.dist.store import consistency, from_b1, initialise, reading, startup, upgrading
@@ -396,11 +396,57 @@ def _judge(
     return found, verdict
 
 
+def _journalled(seams: dict[str, Any]) -> bool:
+    """Whether this build keeps the journal: its migrations give a catalogue its position. Only a test's do
+    until the journal is in use."""
+    return store.latest_version(seams.get("migrations", store.MIGRATIONS)) >= startup.SCHEMA
+
+
 def _upgrades(verdict: startup.Verdict, seams: dict[str, Any]) -> bool:
-    """Whether the start upgrades b1's catalogue: only a build whose migrations give a catalogue its
-    position does, which is a test's to give until the journal is in use."""
-    latest = store.latest_version(seams.get("migrations", store.MIGRATIONS))
-    return verdict.action in _UPGRADES and latest >= startup.SCHEMA
+    """Whether the start upgrades b1's catalogue."""
+    return verdict.action in _UPGRADES and _journalled(seams)
+
+
+def _settle(judged: Judged, stores: Stores, seams: dict[str, Any]) -> None:
+    """Before anything acts (P.3): the journal's torn tail is cut, it is synced again and the mark is moved,
+    and where the catalogue is one entry behind (row 14) that entry is applied. An upgrade settles its own."""
+    found, verdict = judged
+    if verdict.action == startup.START:
+        startup.start(found, stores.fs)
+    elif verdict.action == startup.APPLY_LAST_ENTRY and _journalled(seams):
+        try:
+            conn = store.open_connection(found.paths.catalogue, connect=seams.get("connect", _connect))
+            try:
+                startup.apply_last_entry(found, conn, stores.fs)
+            finally:
+                conn.close()
+        except (sqlite3.Error, store.CatalogueUnsupported) as exc:
+            raise StartRefused(
+                startup.CATALOGUE_UNUSABLE, f"the journal's last entry could not be applied: {exc}"
+            ) from None
+
+
+@contextlib.contextmanager
+def _records(judged: Judged | None, stores: Stores | None, seams: dict[str, Any]) -> Iterator[Records | None]:
+    """The journal and the mark as the start left them, for the ledger that keeps them; ``None`` for a
+    build that keeps none. Controller time starts here, from the journal's last reading (P.1.6)."""
+    if judged is None or stores is None or not _journalled(seams):
+        yield None
+        return
+    paths = judged[0].paths
+    try:
+        found = journal_mod.read(paths.journal, stores.fs)
+    except UnreadableRecord as exc:
+        raise StartRefused(startup.JOURNAL_UNREADABLE, f"the journal can't be read: {exc}") from None
+    assert found is not None and found.entries
+    writer = journal_mod.Writer(paths.journal, found, stores.fs)
+    try:
+        yield Records(
+            writer, found.entries[0].facts[0]["journal"], paths.mark,
+            ControllerTime(SystemClock(), found.entries[-1].clock), stores.fs,
+        )
+    finally:
+        writer.close()
 
 
 def _makes_no_directory(judged: Judged) -> bool:
@@ -451,13 +497,16 @@ def _judges_first(catalogue: str, stores: Stores, seams: dict[str, Any], *, init
 
 def _will_upgrade(catalogue: str, config: dict[str, Any], seams: dict[str, Any], judged: Judged) -> bool:
     """Whether the start upgrades b1's catalogue. What b1 refuses of the first admin's file is refused here,
-    before anything is made or written."""
+    before anything is made or written: before an upgrade, and before the start that a journalled store
+    settles."""
     found, verdict = judged
-    if not _upgrades(verdict, seams):
-        return False
-    if config["auth"] == "token" and found.catalogue.schema_version == startup.B1_SCHEMA:
+    upgrades = _upgrades(verdict, seams)
+    settles = _journalled(seams) and verdict.action in (startup.START, startup.APPLY_LAST_ENTRY)
+    if config["auth"] == "token" and (
+        settles or (upgrades and found.catalogue.schema_version == startup.B1_SCHEMA)
+    ):
         _open_checks(catalogue, _first_admin_file(config), seams)
-    return True
+    return upgrades
 
 
 def _upgrade(judged: Judged, stores: Stores, seams: dict[str, Any]) -> None:
@@ -508,59 +557,86 @@ def _start(
     makes = functools.partial(_will_upgrade, catalogue, config, seams)
     with _judged(catalogue, stores, seams, lock=_lock_to_start, makes=makes) as judged:
         if stores is not None and judged is not None:
-            if judged[1].action == startup.START:
-                startup.start(judged[0], stores.fs)  # before anything acts: the tail, the sync, the mark
-            elif _upgrades(judged[1], seams):
+            if _upgrades(judged[1], seams):
                 _upgrade(judged, stores, seams)
+            else:
+                _settle(judged, stores, seams)
         tokens_on = config["auth"] == "token"
         try:
             conn = open_catalogue(catalogue, also=_first_admin_file(config) if tokens_on else None, **seams)
         except first_admin.FileUnsafe as exc:
             raise StartRefused(first_admin.UNSAFE, str(exc)) from None
         try:
-            controller = Controller(
-                clock=SystemClock(),
-                retransmit_interval=config["heartbeat_interval"],
-                request_timeout=config["request_timeout"],
-                token_default_days=config["token_default_days"],
-                token_max_days=config["token_max_days"],
-                node_auth=config["node_auth"],
-                auth=config["auth"],
-                max_unwelcomed=config["max_unwelcomed_connections"],
-                link_max_calls=config["link_max_calls"],
-                link_credit_frames=config["link_credit_frames"],
-                max_clients=config["max_clients"],
-                download_stall=config["download_stall_timeout"],
-                viewer_stall=config["viewer_stall_timeout"],
-                call_limit=config["call_limit"],
-            )
-            ledger = Ledger(conn)
-            recover_backups(controller, ledger)
-            if tokens_on:
-                try:
-                    first_admin.start_step(controller, ledger, config[first_admin.KEY])
-                except first_admin.FileUnsafe as exc:
-                    raise StartRefused(first_admin.UNSAFE, str(exc)) from None
-            try:
-                asyncio.run(serve(controller, config, ledger))
-            finally:
-                controller.refusals.write_counts(ledger)  # a stop loses no count, only a crash
+            with _records(judged, stores, seams) as records:
+                _serve(conn, config, serve, records, tokens_on)
         finally:
             conn.close()
 
 
+def _serve(
+    conn: sqlite3.Connection, config: dict[str, Any], serve: Serve, records: Records | None, tokens_on: bool
+) -> None:
+    """The controller over the open catalogue, until `serve` returns."""
+    controller = Controller(
+        clock=SystemClock(),
+        retransmit_interval=config["heartbeat_interval"],
+        request_timeout=config["request_timeout"],
+        token_default_days=config["token_default_days"],
+        token_max_days=config["token_max_days"],
+        node_auth=config["node_auth"],
+        auth=config["auth"],
+        max_unwelcomed=config["max_unwelcomed_connections"],
+        link_max_calls=config["link_max_calls"],
+        link_credit_frames=config["link_credit_frames"],
+        max_clients=config["max_clients"],
+        download_stall=config["download_stall_timeout"],
+        viewer_stall=config["viewer_stall_timeout"],
+        call_limit=config["call_limit"],
+    )
+    ledger = Ledger(conn, records=records)
+    recover_backups(controller, ledger)
+    if tokens_on:
+        try:
+            first_admin.start_step(controller, ledger, config[first_admin.KEY])
+        except first_admin.FileUnsafe as exc:
+            raise StartRefused(first_admin.UNSAFE, str(exc)) from None
+    try:
+        asyncio.run(serve(controller, config, ledger))
+    finally:
+        controller.refusals.write_counts(ledger)  # a stop loses no count, only a crash
+
+
 def _init(catalogue: str, seams: dict[str, Any], stores: Stores | None = None) -> None:
-    with _judged(catalogue, stores, seams, init=True, makes=lambda judged: True):
+    with _judged(catalogue, stores, seams, init=True, makes=lambda judged: True) as judged:
         if stores is not None:  # also durable, where an earlier try made them
             initialise.make_directories(stores.journal_dir, stores.marks_dir, fs=stores.fs)
-        new_id = init_catalogue(catalogue, connect=seams.get("connect", sqlite3.connect))
+        if judged is not None and stores is not None and _journalled(seams):
+            new_id = _make_stores(judged, stores, seams)
+        else:
+            new_id = init_catalogue(catalogue, connect=seams.get("connect", sqlite3.connect))
     print(new_id, flush=True)
+
+
+def _make_stores(judged: Judged, stores: Stores, seams: dict[str, Any]) -> str:
+    """The journal, the catalogue and the mark, or the rest of them (A.3)."""
+    try:
+        return initialise.perform(
+            judged[0], migrations=seams["migrations"], now=ControllerTime(SystemClock()).now, fs=stores.fs,
+            connect=seams.get("connect", sqlite3.connect),
+        )
+    except (sqlite3.Error, store.CatalogueUnsupported, store.MigrationFailed) as exc:
+        raise StartRefused(
+            startup.INIT_UNFINISHED, f"`--init` failed, and the next `--init` finishes it: {exc}"
+        ) from None
 
 
 def _recover(
     catalogue: str, config: dict[str, Any], token_file: str, seams: dict[str, Any], stores: Stores | None = None
 ) -> None:
     check_directories(config, stores)
+    # disabled, the offline tool writes without reading the journal and the mark (P.3)
+    if not seam.enabled("offline_same_table"):
+        stores = None
     with _judged(catalogue, stores, seams) as judged:
         if judged is not None and judged[1].action == startup.CONTINUE_UPGRADE:
             raise StartRefused(
@@ -570,8 +646,11 @@ def _recover(
         try:
             conn = open_for_recovery(catalogue, token_file, **seams)
             try:
-                controller = Controller(clock=SystemClock())
-                token_id = first_admin.recover(controller, Ledger(conn), token_file)
+                if judged is not None and stores is not None:  # every refusal is behind
+                    _settle(judged, stores, seams)
+                with _records(judged, stores, seams) as records:
+                    controller = Controller(clock=SystemClock())
+                    token_id = first_admin.recover(controller, Ledger(conn, records=records), token_file)
             finally:
                 conn.close()
         except first_admin.FileUnsafe as exc:

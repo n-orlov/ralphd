@@ -428,6 +428,9 @@ FENCING_GUARDS: dict[str, tuple[Witness, ...]] = {
             codes=("catalogue_missing",)
         ),
     ),
+    "crash_never_refuses": (
+        _row("table", "crash_never_refuses", "a_kill_ahead_of_the_mark", REFUSAL)._replace(codes=("mark_behind",)),
+    ),
     "controller_time": (_row("time", "controller_time", "a_wall_clock_set_back", DRAIN),),
     "format_value_read": (
         _row("refusals", "format_value_read", "b1s_mark_beside_an_unfinished_record", REFUSAL)._replace(
@@ -444,6 +447,16 @@ FENCING_GUARDS: dict[str, tuple[Witness, ...]] = {
         ),
     ),
     "mark_before_effect": (_row("ledger", "mark_before_effect", "two_changes_and_their_frames", DRAIN),),
+    "offline_same_table": (
+        _row("table", "offline_same_table", "a_rolled_back_journal", REFUSAL)._replace(
+            codes=("journal_rolled_back",)
+        ),
+    ),
+    "predecessor_fits": (
+        _row("table", "predecessor_fits", "a_catalogue_the_last_entry_does_not_fit", REFUSAL)._replace(
+            codes=("catalogue_old",)
+        ),
+    ),
     "second_change_fatal": (_row("ledger", "second_change_fatal", "a_second_decision_that_raises", DRAIN),),
     "tried_before_journal": (_row("ledger", "tried_before_journal", "a_change_the_catalogue_refuses", DRAIN),),
     "unreadable_mark_refuses": (

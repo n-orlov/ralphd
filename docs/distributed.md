@@ -3482,6 +3482,9 @@ The guards of the journal and of the fencing of launches are a third inventory:
 | refusal: `upgrade_needs_drain` | [`format_value_read`] |
 | the drain contract | [`journal_first`], [`journal_repeats_catalogue`], [`mark_before_effect`], [`second_change_fatal`], [`tried_before_journal`] |
 | refusal: `mark_unreadable` | [`unreadable_mark_refuses`] |
+| refusal: `mark_behind` | [`crash_never_refuses`] |
+| refusal: `catalogue_old` | [`predecessor_fits`] |
+| refusal: `journal_rolled_back` | [`offline_same_table`] |
 
 A guard whose kill is none of those has a category named for what breaks:
 

@@ -958,8 +958,6 @@ def test_a_temporary_file_of_the_mark_changes_nothing(tmp_path, capsys, agreeing
             capsys.readouterr()
             status = controller.run(form)
             said = capsys.readouterr().err.split(": ")[1:2]
-            if form == "recover" and status == 0:  # its token is in no entry: the ledger does not journal yet
-                agreeing_stores.damaged(controller.paths.catalogue)
             seen.append((verdict.row, verdict.action, verdict.reason, status, said, controller.served))
             if with_it:
                 # a start that writes a mark removes what cut replacements of one left, as `--init` does

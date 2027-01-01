@@ -545,15 +545,18 @@ CALLS: dict[str, str] = {
     # -- the controller: a worker's connection, its hello --
     "controller.start.main": "&serve_forever _start _recover _init controller.config.load_config",
     "controller.start._start": "check_actions check_worker_listener check_directories _judged"
-    " store.startup.start open_catalogue .serve"
-    " controller.first_admin.start_step controller.refusals.Refusals.write_counts",
-    "controller.start._recover": "check_directories _judged open_for_recovery"
-    " controller.first_admin.recover",
-    "controller.start._init": "_judged init_catalogue",
+    " _settle open_catalogue _records _serve",
+    "controller.start._serve": ".serve controller.first_admin.start_step controller.refusals.Refusals.write_counts",
+    "controller.start._settle": "store.startup.start store.startup.apply_last_entry",
+    "controller.start._recover": "check_directories _judged open_for_recovery _settle _records"
+    " controller.first_admin.recover !offline_same_table",
+    "controller.start._make_stores": "store.initialise.perform",
+    "store.reading._catalogue": "_fits !predecessor_fits",
+    "controller.start._init": "_judged init_catalogue _make_stores",
     "controller.start._judged": "journal_lock &journal_lock _judge*2 store.initialise.made_locked",
     "store.initialise.made_locked": ".lock protocol.private.problem",
     "controller.start._judge": "store.reading.read store.startup.decide store.startup.start !classify_before_write",
-    "store.reading.read": "!unreadable_mark_refuses",
+    "store.reading.read": "_catalogue !unreadable_mark_refuses !crash_never_refuses",
     "controller.start.journal_lock": "!journal_lock",
     "controller.first_admin.start_step": "_commit !no_token_per_restart",
     "controller.first_admin.recover": "_commit",
@@ -1134,6 +1137,7 @@ ENTRIES: dict[str, str] = {
         "held_evidence_still_judged hold_admission holds_never_lift id_bound_once impostor_refused "
         "journal_lock judged_in_one_step key_current_at_admission ledger_atomic "
         "journal_first mark_before_effect second_change_fatal tried_before_journal "
+        "crash_never_refuses offline_same_table predecessor_fits "
         "link_order live_vs_completion_pending live_vs_never_started lock_read_by_holder manifest_digest_check "
         "manifest_self_consistent missing_check_own_only missing_record_after_tuple missing_record_holds "
         "no_token_per_restart node_names_are_bounded nothing_above_final observation_beside_any_record offloopback_needs_node_key "
@@ -1402,7 +1406,7 @@ ALONE: dict[str, str] = {
     LEDGER_COMMIT: "Ledger.transition Ledger._commit",  # the latter for a second change
     "controller.ledger.Ledger._abandon": "Ledger._commit",
     "controller.ledger._anything": "Ledger._commit Ledger._abandon",
-    "controller.ledger.Ledger": "controller.start._start controller.start._recover"
+    "controller.ledger.Ledger": "controller.start._serve controller.start._recover"
     " controller.start.<body>",  # the last in a type
     ".set_authorizer": "controller.ledger.Ledger.__init__ controller.ledger.Ledger._commit"
     " controller.ledger.Ledger._abandon",
@@ -1418,13 +1422,13 @@ ALONE: dict[str, str] = {
     "store.catalogue.migrate": "create_catalogue controller.start.open_catalogue store.from_b1._migrate",
     "store.catalogue.open_connection": "create_catalogue controller.start.open_catalogue"
     " controller.start.open_for_recovery store.backup.backup store.reading._fits"
-    " store.from_b1._finish store.from_b1._check_repeats",  # the latter on a private copy
+    " controller.start._settle store.from_b1._finish store.from_b1._check_repeats",  # the latter on a private copy
     "controller.start.init_catalogue": "_init",
     "controller.start.open_catalogue": "_start",
     "store.startup.apply_entry": "apply_last_entry store.reading._fits",  # the latter on a private copy
     "store.startup.set_position": "apply_entry store.initialise._make_catalogue store.reading._made"
     " controller.ledger.Ledger._commit store.from_b1._finish",
-    "store.startup.apply_last_entry": "",
+    "store.startup.apply_last_entry": "controller.start._settle",
 }
 # what runs a statement its own source does not show to be a read: a `Write`'s, a `View`'s (which SQLite
 # holds to reads), the schema's, and a read put together or handed in

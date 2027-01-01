@@ -38,7 +38,9 @@ def read(paths: startup.Paths, *, init: bool, migrations: Migrations, fs: Filesy
         found_journal = exc
     entries = found_journal.entries if isinstance(found_journal, journal_mod.Reading) else ()
     found = _catalogue(paths.catalogue, entries, migrations, fs)
-    return startup.Found(paths, found_mark, found_journal, found, init)
+    return startup.Found(
+        paths, found_mark, found_journal, found, init, one_past_counts=seam.enabled("crash_never_refuses")
+    )
 
 
 def _catalogue(
@@ -78,7 +80,8 @@ def _catalogue(
     fits = None
     if reason is None and position is not None and position == len(entries) - 1:
         try:
-            fits = _fits(path, entries[-1], fs)
+            # disabled, an older copy is taken for the entry's predecessor untried
+            fits = _fits(path, entries[-1], fs) if seam.enabled("predecessor_fits") else True
         except (cls._Refused, OSError) as exc:  # the first copy was made, so there is a catalogue
             reason, detail = cls.UNREADABLE, f"cannot copy it to try the last entry: {exc}"
     return startup.Catalogue(

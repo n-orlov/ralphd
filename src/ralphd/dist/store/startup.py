@@ -109,6 +109,8 @@ class Found:
     journal: journal_mod.Reading | UnreadableRecord | None
     catalogue: Catalogue
     init: bool = False  # the command is `--init`
+    # whether the one entry that a kill leaves ahead of the mark counts as if the mark were on it
+    one_past_counts: bool = True
 
 
 @dataclass(frozen=True)
@@ -285,7 +287,8 @@ def _row_7(found: Found) -> Verdict | None:
 
 def _row_8(found: Found) -> Verdict | None:
     entries, counted = found.journal.entries, found.mark.entries  # type: ignore[union-attr]
-    if len(entries) - counted <= 1:
+    # the one entry that a kill leaves ahead of the mark is an ordinary crash's, and counts
+    if len(entries) - counted <= int(found.one_past_counts):
         return None
     return _refuse(
         8, MARK_BEHIND, f"the journal {found.paths.journal} holds {len(entries)} entries and the mark counts {counted}"
