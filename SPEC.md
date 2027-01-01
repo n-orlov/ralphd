@@ -1603,8 +1603,14 @@ ended, its cure tasks or the next approach's plan are in `tasks.json`, the phase
 gate's verdict is, or a new question stands. An engine that dies before that
 carries the answer out again from its start and doubles nothing: the write that
 puts the outcome in `tasks.json` names the answer there (`carriedOutAnswer`,
-§5.3), and an outcome found there is finished, never repeated. A final peer gate
-whose verdict was lost that way judges again. After a restart the
+§5.3). A final verdict an answer chose is named there before it is acted on, for
+the end of the run is only in `status.json`. An answer named there releases no
+park again, whatever question `status.json` shows after a restart: that question
+stands, and only a fresh answer goes on. Apart from that, a restart finishes a
+cure found there at once, park or no park: its round, lineage entry, event and
+pre-review gate are made up for, each once, and its tasks are never inserted
+again. Without a park a final verdict named there still ends the run. A final
+peer gate whose verdict was lost with the engine judges again. After a restart the
 engine releases a park, or carries out its answer, only by this entry:
 `status.json` and the event log, which the job can write, release nothing. An
 engine resumed over a park of any kind emits an `input.parked` or an
@@ -5212,7 +5218,7 @@ the moment there is no uid boundary to raise into (`privsep.separated()` is
 | `repositories` | array | repositories the plan works in |
 | `discovered` | object | facts the planner learned about the workspace |
 | `graphReplan` | string \| absent | written by the engine: the `id` of the graph fault this plan was made for (`graphReplan` in the record of decisions, §4.2, which is `{id, approach, note, owed}` until a plan answers it). Absent on any other plan |
-| `carriedOutAnswer` | object \| absent | written by the engine in the write that puts the outcome of an accepted findings answer into this file: `answer`, the `seal` of its entry in the record of decisions (§4.2); for a cure pass also `count` (the pass's number), `rounds` (the phase's), `taskIds` and `findings` (its lineage entry). It keeps a restarted engine from carrying the same answer out twice |
+| `carriedOutAnswer` | object \| absent | written by the engine in the write that puts the outcome of an accepted findings answer into this file, or, for a final verdict, before the run acts on it: `answer`, the `seal` of its entry in the record of decisions (§4.2); for a cure pass also `count` (the pass's number), `rounds` (the phase's), `taskIds` and `findings` (its lineage entry). It keeps a restarted engine from carrying the same answer out twice and from releasing a park by it |
 | `phases[]` | array \| absent | PRD v0.37 requirement A (#313): optional, planner-declared, in order -- the plan's **plan phases**. Absent on a plan with no phases, and a plan without it writes no `phases` key at all and behaves exactly as before the field existed. Each entry is `{id, title, reviewFocus, gate, rounds, startHead, records}`: `id` (`[a-z0-9-]+`), `title` and `reviewFocus` come from the proposal; the gate fields are the engine's own. Every phase except the last ends in a phase gate (a review scoped to that phase, which must pass before any task of a later phase is scheduled); the last phase has no gate -- the final review and the peer verdict gate still judge the whole PRD. A phased plan lists at least two phases: one phase is the no-phase plan, so such a proposal omits `phases` |
 | `phases[].gate` | string | engine-owned gate state, `"closed"` at ingestion (`"reviewing"` and `"passed"` are the engine's later moves). Ingestion gives every phase `gate: "closed"`, `rounds: 0`, `startHead: null` and `records: []` and ignores any gate, rounds, head or records a proposal carries. Only the engine writes these fields, and it rebuilds them from the record on resume: a worker's raw write of `phases[].gate` lands only in the agent-readable view copy and is discarded exactly as its write of a task's `status` is, because the engine reads only the protected copy |
 | `phases[].rounds` / `phases[].startHead` / `phases[].records` | int / string \| null / array | engine-owned gate bookkeeping: review rounds spent on the phase, the workspace HEAD recorded when the phase became the open phase (`null` until then), and the phase-review and peer verdict records. A phase may also carry an optional, additive `startRepoHeads` (`{"<checkout path relative to the workspace>": <sha or null>}`, written beside `startHead` under the same write-once rule, only on a workspace whose root is not itself a checkout); a plan 0.41 wrote has none and renders unchanged |

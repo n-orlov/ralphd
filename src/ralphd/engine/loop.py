@@ -906,6 +906,8 @@ class LoopSupervisor:
         # whether a prior process had started on it (`_spend_answer`).
         self._carrying_out: str | None = None
         self._carried_out_again = False
+        # Whether this episode's opening made up for a recorded cure.
+        self._finished_recorded_cure = False
         # v0.42 B.3: the kind of the opening park an `amend --reopen` ruling
         # released before `_resume_point` ran (`_release_park_for_reopened`).
         self._opening_park_released_by_reopen: str | None = None
@@ -2523,23 +2525,25 @@ class LoopSupervisor:
         """The accepted answer a starting episode has to carry out: the one
         to the question it finds parked, or a findings answer whose park was
         already released when the engine died and whose outcome is not on
-        disk yet. Any other entry is spent."""
+        disk yet. An answer that the task record names releases no park,
+        whatever question stands. Any other entry is spent."""
         entry = self._accepted_answer()
         if entry is None:
             return None
         approach = opening.get("approach") or 1
         outcome = entry["answer"].get("outcome")
         mark = self._answer_mark(entry["seal"])
-        if mark is not None and not (
-                outcome == answering.OUTCOME_CURE and "taskIds" in mark):
-            due = False
-        elif parked is not None:
-            due = bool(entry.get("questionId")
+        if parked is not None:
+            due = bool(mark is None and entry.get("questionId")
                        and entry.get("questionId") == parked.get("questionId")
                        and entry.get("approach") == parked.get("approach"))
         else:
-            # only a findings answer (no `kind`) has work after the release
+            # only a findings answer (no `kind`) has work after the release;
+            # a marked one only to end the run (`_mark_verified_answer`)
             due = ("kind" not in entry["answer"]
+                   and (mark is None or (
+                       outcome == answering.OUTCOME_VERIFIED
+                       and not entry["answer"].get("planPhase")))
                    and (outcome, opening.get("state")) != (
                        answering.OUTCOME_VERIFIED, "succeeded")
                    and (entry.get("approach") == approach
@@ -2547,8 +2551,38 @@ class LoopSupervisor:
         if due:
             self._write_answer(entry, again=True)
             return entry
-        self._answer_carried_out()
+        self.run.forget_answer(entry["seal"])
         return None
+
+    def _finish_recorded_cure(self) -> None:
+        """An engine died with the cure an accepted answer led to in the task
+        record: put the rest of that pass on disk (its round, lineage entry,
+        event and gate), each part once, and drop the answer. Decides nothing
+        and releases no park."""
+        entry = self._accepted_answer()
+        mark = self._answer_mark(entry["seal"]) if entry else None
+        if mark is None or "taskIds" not in mark:
+            return
+        answer = entry["answer"]
+        self._approach = approach = int(entry["approach"])
+        self._carrying_out, self._carried_out_again = entry["seal"], True
+        self._write_answer(entry, again=True)
+        # an answer that waived the review's findings sent the run on to the
+        # peer gate: the cure is that gate's
+        judge = (str(answer.get("judge"))
+                 if answer.get("outcome") == answering.OUTCOME_CURE
+                 else "verdict_gate")
+        if answer.get("planPhase"):
+            pid = str(answer["planPhase"])
+            self._take_phase_cure_pass(
+                pid, judge, self._phase_parked_round(pid),
+                self._phase_record_findings(pid, judge))
+        elif judge == "verdict_gate":
+            self._take_gate_cure_pass(approach)
+        else:
+            self._take_cure_pass(approach)
+        self._spend_answer()
+        self._finished_recorded_cure = True
 
     def _replan_answered(self, entry: dict, approach) -> bool:
         """Whether the replan this answer chose had reached planning on the
@@ -2575,6 +2609,17 @@ class LoopSupervisor:
         out led to it."""
         if self._carrying_out is not None:
             data[self.CARRIED_OUT_KEY] = {"answer": self._carrying_out}
+
+    def _mark_verified_answer(self) -> None:
+        """The same for an answer that chose the final verdict, before that is
+        acted on: the end of the run is only in `status.json`, which the job
+        can write, so nothing else would keep the answer from releasing a
+        question put back there."""
+        if (self._carrying_out is not None
+                and self._answer_mark(self._carrying_out) is None):
+            data = self.run.read_tasks()
+            self._mark_answer(data)
+            self.run.write_tasks(data)
 
     def _take_input_answer(self) -> dict | None:
         """The accepted findings answer to carry out now (None when the park
@@ -5881,6 +5926,8 @@ class LoopSupervisor:
                 answered, self._opening_answer = self._opening_answer, None
                 self._carrying_out = answered["seal"]
                 approach = answered["approach"]
+                if self._opening_parked_question is not None:
+                    self.resume()
                 self.run.emit(
                     "log",
                     message=(
@@ -5903,6 +5950,14 @@ class LoopSupervisor:
                     "is parked in awaiting_input; keeping the question and "
                     "waiting for an answer"))
             return approach, False, "paused"
+        if self._finished_recorded_cure:
+            self.run.emit(
+                "log",
+                message=(
+                    f"resuming existing run-dir state: approach {approach} "
+                    "has the cure tasks of an accepted answer; re-entering "
+                    "the worker"))
+            return approach, True, "worker"
         if self._archived_approach_awaiting_replan(approach):
             self.run.emit(
                 "log",
@@ -7575,6 +7630,7 @@ class LoopSupervisor:
         self.run.emit("state",
                       state=AWAITING_INPUT_STATE if parked else "running",
                       resumed=self._resuming_existing_run_dir())
+        self._finish_recorded_cure()
         self._opening_answer = self._answer_to_carry_out(
             parked, opening_status)
         self._restored_park = bool(parked)
@@ -13234,6 +13290,7 @@ class LoopSupervisor:
         # have landed while the gate ran: cancel such stale records before
         # success, so none is left persisted behind it.
         self._form_reverify_outstanding()
+        self._mark_verified_answer()
         self._advance("verdict_gate", "finishing", "verdict_gate_approved")
         self.run.emit("signal", signal="VERIFIED")
         self._finish("succeeded", self._review_success_verdict_label(),
@@ -20635,6 +20692,7 @@ class LoopSupervisor:
         # the worker's own scheduler must pick it up like any other
         # pending task. Review is asked again the ordinary way, once
         # the worker signals COMPLETE again.
+        self._mark_verified_answer()
         blockers = self._terminal_success_blockers()
         if blockers:
             # Task 019 (requirement D.2, #220): WHICH of the two

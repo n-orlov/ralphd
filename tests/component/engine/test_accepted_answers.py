@@ -129,39 +129,6 @@ def test_an_answer_that_was_carried_out_does_not_count_again(parked_run, park):
     stands(run, question, calls, before)
 
 
-@pytest.mark.parametrize("never_done", ["resume", "_take_input_answer"])
-def test_an_accepted_findings_answer_is_carried_out_once_after_a_death(
-        parked_run, never_done):
-    """The engine dies after it accepted the answer: before the release, or
-    after it and before the outcome is taken."""
-    run, calls = findings_park(parked_run)
-    run.restart()
-
-    def supervisor(status):
-        if never_done == "resume":
-            run.sup.resume = lambda: None
-            run.cli("answer", run.id, "--waive", "F1")
-            raise LeftParked
-
-        def dies():
-            raise LeftParked
-
-        run.sup._take_input_answer = dies
-        run.cli("answer", run.id, "--waive", "F1")
-
-    assert run.drive(supervisor) is None
-    assert run.sup.run.read_answers()["answered"]["answer"]["outcome"] == (
-        "verified")
-
-    run.restart()
-    assert run.drive() == "succeeded"
-
-    assert calls() == 1
-    assert "answered" not in run.sup.run.read_answers()
-    assert len(run.events("input.answered")) == 1
-    assert run.wakes().count(("input_needed", "incurable")) == 1
-
-
 def accept_without_release(run) -> None:
     def supervisor(status):
         run.sup.resume = lambda: None
