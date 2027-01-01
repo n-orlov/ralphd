@@ -161,7 +161,9 @@ class PowerLossFilesystem(RecordingFilesystem):
 
     def fsync_dir(self, directory: str) -> None:
         super().fsync_dir(directory)
-        self._entries[os.path.abspath(directory)] = self._listed(directory)
+        path = os.path.abspath(directory)
+        if os.path.commonpath([path, self.root]) == self.root:  # not one above it, where others work too
+            self._entries[path] = self._listed(directory)
 
     def rename_new(self, source: str, target: str) -> None:
         super().rename_new(source, target)
