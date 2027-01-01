@@ -12,6 +12,8 @@ from __future__ import annotations
 import contextlib
 import copy
 import os
+import resource
+import time
 from typing import Any
 
 import pytest
@@ -157,6 +159,22 @@ class Judging:
         if not seam.disabled_ids():
             self.judged += 1
             self.found += [f"{problem}: {message!r}" for problem in problems]
+
+
+def _cpu_seconds() -> float:
+    """The CPU time of this process and of the children it has waited for."""
+    children = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return time.process_time() + children.ru_utime + children.ru_stime
+
+
+@pytest.fixture(autouse=True)
+def cpu_time(request):
+    """Each item's CPU time, in the junit report beside its wall time. An item that records its own keeps
+    that one."""
+    started = _cpu_seconds()
+    yield
+    if all(name != "cpu_seconds" for name, _ in request.node.user_properties):
+        request.node.user_properties.append(("cpu_seconds", f"{_cpu_seconds() - started:.2f}"))
 
 
 @pytest.fixture(scope="package", autouse=True)
