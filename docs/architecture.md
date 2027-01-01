@@ -3355,9 +3355,10 @@ logic itself lives entirely engine-side and needs no CLI/API cooperation.
   `awaiting_input` (every v0.36 park) is not re-judged by a fresh process
   (v0.36 requirement E.2): `test_a_restart_over_the_park_stays_parked_and_a_ruling_does_not_release_it`
   pins that it keeps its question and `expiresAt` and waits for an answer, and
-  `test_a_restart_over_an_expired_park_takes_the_timeout_outcome_not_a_rejudge`
-  that a park which expired while the container was down takes the timeout
-  outcome at once. All of them reach the paused state through an
+  `test_a_restart_over_an_expired_park_keeps_waiting_and_rejudges_nothing`
+  that a park whose `expiresAt` passed while the container was down goes on
+  waiting (v0.46: a restarted engine releases a park only by its own record of
+  an accepted answer). All of them reach the paused state through an
   already-paused fixture and never await an unscheduled operator.
 - **The cure pass: one chance to fix curable findings before spending a
   fresh approach (v0.18 requirement C.1/C.2, #141, tasks 009/010).** A

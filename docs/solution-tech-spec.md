@@ -218,7 +218,7 @@ The default registry is `~/.ralphd`, overridable with `RALPHD_REGISTRY`.
 |---|---|
 | `runs/<run-id>/` | Read/write `/run/ralphd`: durable run records and artifacts. |
 | `configs/<run-id>/` | Read-only `/config`: job configuration, original PRD and injected configuration. |
-| `configs/<run-id>/record/` | `/var/lib/ralphd/record`: the authoritative `tasks.json`. The engine makes it root-owned 0700 inside a root-owned parent while it runs and hands it back at shutdown. |
+| `configs/<run-id>/record/` | `/var/lib/ralphd/record`: the authoritative `tasks.json` and the record of accepted answers, `answers.json`. The engine makes it root-owned 0700 inside a root-owned parent while it runs and hands it back at shutdown. |
 | `configs/<run-id>/run-secrets/` | `/var/lib/ralphd/run-secrets`: persistent petition MAC keys, protected the same way. |
 | `control/<run-id>/` | Never mounted: the host copy of `.control-token` and `.api-token`, read by every later `ralphctl` command and the hub. The tokens reach the engine as environment variables; it keeps a root-owned copy at `/var/lib/ralphd/control`. |
 | `llm-profiles/<name>.yaml` | Never mounted: named LLM profiles, resolved on the host at `start`. |
@@ -682,7 +682,8 @@ start --dead-end`, `resume --dead-end`, recorded with `dead_end_source`). Every 
 tasks, what the engine saw and the commands that answer it, which `ralphctl status`
 prints; it never expires); `ralphctl answer <run>` releases it and the worker loop
 re-reads the plan, parking again if it is still stuck (to a `no_selectable` question the answer
-means: replan the approach once more; `graphReplan` on status.json keeps that replan owed across a
+means: replan the approach once more; `graphReplan` in the engine's record of decisions keeps that
+replan owed across a
 restart, until `tasks.json` holds a plan that names its `id`). Under `pause`, the no-progress dead end keeps its 0.40 behaviour. With `resolve`, it goes to the
 resolver first, at the point it is detected (v0.41 C): the no-progress guard once per
 episode of it, before the archive and replan. A `plan_edit` resumes the worker loop on the
@@ -1140,8 +1141,11 @@ enters the resumable `exhausted` hold instead of parking in-process.
 default, set in `~/.ralphd/config.yaml`, per run by `ralphctl start
 --input-timeout N` and live by `ralphctl budget <run> --input-timeout N|+N`;
 `0` means never). The clock starts when the run enters `awaiting_input`, and
-`inputQuestion.expiresAt` is an absolute time, so a restarted engine keeps the
-same expiry. The run deadline is frozen for the whole park. On expiry the engine
+A restarted engine keeps the question and waits for its answer: a park it finds
+never lapses, because `expiresAt` comes from `status.json`, which the job can
+write. It releases a park only by its own protected record of an accepted answer
+(`answers.json` beside the authoritative `tasks.json`). The run deadline is
+frozen for the whole park. On expiry the engine
 acts as if the operator answered, accepting every finding, and emits
 `input.timed_out` naming the outcome: a reviewer escalation with cure rounds left
 cures now (`cure_now`); spent cure rounds or an incurable finding archive the

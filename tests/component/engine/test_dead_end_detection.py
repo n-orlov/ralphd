@@ -290,7 +290,7 @@ def test_no_selectable_is_detected_at_a_second_graph_fault_only(tmp_path):
     assert _detected(sup) == [] and "deadEnd" not in _status(sup)
 
     snapshot = _park_recorder(sup)
-    sup.run.update_status(graphReplan=None)    # the new plan faults again
+    sup.run.update_answers(graphReplan=None)   # the new plan faults again
     with pytest.raises(_Parked):
         asyncio.run(sup._step_worker())
 

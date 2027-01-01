@@ -98,3 +98,34 @@ def test_a_clean_write_never_repairs(tmp_path, boundary, monkeypatch):
     assert len(attempts) == 1
     # one chown from the ordinary per-write assertion, none from a repair
     assert boundary.count((str(protected.parent), 0, 0)) == 1
+
+
+# -- the record of accepted answers, beside the task record ----------------
+
+def test_the_answers_record_is_written_where_only_root_reads_and_writes(
+        tmp_path, boundary):
+    record = tmp_path / "record" / "answers.json"
+
+    privsep.write_protected_json(record, {"exhausted": []})
+
+    assert json.loads(record.read_text()) == {"exhausted": []}
+    assert (str(record.parent), 0, 0) in boundary
+    assert stat.S_IMODE(record.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(record.stat().st_mode) == 0o600
+    assert list(record.parent.iterdir()) == [record]      # no view copy
+
+
+@pytest.mark.parametrize("times", [1, 2])
+def test_a_refused_answers_write_is_repaired_once_then_faults(
+        tmp_path, boundary, monkeypatch, times):
+    record = tmp_path / "record" / "answers.json"
+    attempts = _fail_replace(monkeypatch, record, times=times)
+
+    if times == 1:
+        privsep.write_protected_json(record, {})
+        assert record.exists()
+    else:
+        with pytest.raises(privsep.RecordWriteFault):
+            privsep.write_protected_json(record, {})
+        assert not record.exists()
+    assert len(attempts) == 2

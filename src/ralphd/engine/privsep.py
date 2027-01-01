@@ -1026,6 +1026,30 @@ def _write_protected_tasks_json(protected_path: Path, view_path: Path,
         raise RecordWriteFault(protected_path, second) from cause
 
 
+def write_protected_json(path: Path, obj: Any) -> None:
+    """Replace `path`, a second record in the task record's directory,
+    protected as the task record is: root-owned 0600 in that root-owned 0700
+    directory under the uid boundary. It has no view copy. A write that stays
+    refused after one repair is a `RecordWriteFault`, as for the task record."""
+    def write() -> None:
+        with root_for_write() as elevated:
+            _ensure_protected_tasks_dir(path.parent, elevated=elevated)
+            tmp = path.with_suffix(path.suffix + ".tmp")
+            _reject_planted_entry(tmp)
+            tmp.write_text(json.dumps(obj, indent=2) + "\n")
+            os.chmod(tmp, 0o600 if elevated else 0o644)
+            os.replace(tmp, path)
+
+    try:
+        write()
+    except PermissionError:
+        try:
+            _repair_protected_tasks_dir(path.parent)
+            write()
+        except OSError as second:
+            raise RecordWriteFault(path, second) from second
+
+
 def _repair_protected_tasks_dir(path: Path) -> None:
     """Re-assert the record directory's owner and mode (root, 0700 under the
     uid boundary) -- the repair the one retry of a failed record write runs.

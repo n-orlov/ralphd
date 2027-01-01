@@ -452,7 +452,7 @@ def test_the_failed_graph_fault_run_resumes_at_the_worker_after_a_repair(tmp_pat
     _run_to_the_park(sup)
     sup.run.update_status(state="failed", ending="unschedulable_task_graph",
                           verdict=None, inputQuestion=None, pauseReason=None,
-                          deadEnd=None, graphReplan=None)
+                          deadEnd=None)
 
     # the operator repairs the graph, then resumes with a fresh process
     doc = sup.run.read_tasks()

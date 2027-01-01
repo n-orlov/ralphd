@@ -2592,8 +2592,10 @@ for ever. `input_timeout_min` (default `60`, in minutes; `0` = never) is set in
 `~/.ralphd/config.yaml` (`ralphctl config set input_timeout_min N`), per run by
 `ralphctl start --input-timeout N`, and live by `ralphctl budget <run>
 --input-timeout N|+N`. The clock starts when the run enters `awaiting_input`;
-`inputQuestion.expiresAt` is an absolute time (`null` when the timeout is `0`),
-so a container restart keeps the same expiry and the run stays `awaiting_input`.
+`inputQuestion.expiresAt` is an absolute time (`null` when the timeout is `0`).
+After a container restart the run stays `awaiting_input` and that time no longer
+applies: a park the engine finds at start waits for its answer, because only its
+own protected record of an accepted answer releases it.
 The run deadline is frozen for the whole park. On expiry the engine acts as if
 the operator had answered -- every finding accepted, none waived -- and emits
 `input.timed_out` naming the outcome; `inputQuestion.onTimeout` says which one

@@ -895,12 +895,13 @@ class LoopSupervisor:
         # the status.json this episode opened on), or None.
         self._opening_exhausted_budget: str | None = None
         # v0.36 E.2/H: the `inputQuestion` a prior engine process left the
-        # run parked on (`awaiting_input`), kept by this episode with the
-        # SAME absolute `expiresAt` -- None when the run was not parked.
+        # run parked on (`awaiting_input`), kept by this episode -- None
+        # when the run was not parked.
         self._opening_parked_question: dict | None = None
-        # True when the engine died after it accepted the answer to that
-        # question and before it released the park.
-        self._opening_park_answered = False
+        # The entry of an accepted answer that a prior process did not carry
+        # out (`_answer_to_carry_out`), and whether this episode found a park.
+        self._opening_answer: dict | None = None
+        self._restored_park = False
         # v0.42 B.3: the kind of the opening park an `amend --reopen` ruling
         # released before `_resume_point` ran (`_release_park_for_reopened`).
         self._opening_park_released_by_reopen: str | None = None
@@ -2104,10 +2105,16 @@ class LoopSupervisor:
         """Release the loop (`POST /resume`), and clear an engine-recorded
         pause if there is one (task 036, requirement D.1/D.2, #142)."""
         self._pause.set()
+        self._restored_park = False     # the next park is this process's own
         self._reset_rate_limit_count_on_ceiling_unpause()
         self._clear_persisted_pause()
         self._emit_run_unpaused()
         self.run.emit("log", message=state.RESUMED_LOG_MESSAGE)
+        entry = self._accepted_answer()
+        if entry is not None and "kind" in entry["answer"]:
+            # a park of a special kind decides everything as its answer is
+            # accepted: the release carries it out
+            self._answer_carried_out()
 
     def answer(
         self, *, waive: object = None, accept: object = None,
@@ -2249,6 +2256,7 @@ class LoopSupervisor:
         if principal is not None:
             record["principal"] = principal
         record.update(self._question_ref(question))
+        self._accept_answer(question, record)
         self.run.update_status(inputAnswer=record)
         self.run.emit("input.answered", **record)
         self.resume()
@@ -2319,6 +2327,7 @@ class LoopSupervisor:
                                   question.get("heldTasks") or []],
                   **self._question_ref(question)}
         self._record_park_answer(record, note_text, note_name, principal)
+        self._accept_answer(question, record)
         self.run.emit("input.answered", **record)
         self.resume()
         return record
@@ -2344,11 +2353,6 @@ class LoopSupervisor:
             raise answering.AnswerRefused(
                 f"{first}`ralphctl answer {self.cfg.run_id}` with no options")
         note_text = self._park_answer_note(note)
-        # A bare answer to a second graph fault replans the approach once
-        # more; a release by `amend --reopen` re-reads the plan instead.
-        if (question.get("deadEndKind") == dead_end_mod.KIND_NO_SELECTABLE
-                and not by_reopen):
-            self._owe_graph_replan(question.get("approach"))
         record = {"outcome": "dead_end_released",
                   "kind": state.DEAD_END_KIND,
                   "deadEndKind": question.get("deadEndKind"),
@@ -2356,6 +2360,10 @@ class LoopSupervisor:
                   "tasks": list(question.get("tasks") or []),
                   **self._question_ref(question)}
         self._record_park_answer(record, note_text, note_name, principal)
+        # a release by `amend --reopen` is a ruling, not an answer: it decides
+        # nothing further, and the worker re-reads the plan
+        self._accept_answer(question, record, **(
+            {} if by_reopen else self._dead_end_decision(question)))
         self.run.emit("input.answered", **record)
         self._clear_dead_end()
         self.resume()
@@ -2387,6 +2395,7 @@ class LoopSupervisor:
                   "approach": question.get("approach"),
                   **self._question_ref(question)}
         self._record_park_answer(record, note_text, note_name, principal)
+        self._accept_answer(question, record)
         self.run.emit("input.answered", **record)
         self.resume()
         return record
@@ -2423,19 +2432,84 @@ class LoopSupervisor:
                   "baseSha": question.get("baseSha"),
                   **self._question_ref(question)}
         self._record_park_answer(record, note_text, note_name, principal)
+        self._accept_answer(question, record)
         self.run.update_status(**{self.COMMIT_SECRET_SCAN_STATUS_KEY: None})
         self.run.emit("input.answered", **record)
         self.resume()
         return record
 
+    def _accept_answer(self, question: dict, record: dict,
+                       **decided) -> None:
+        """The ONE write that accepts an answer: `record`, bound to this run,
+        its approach and the question, together with what it decides, in the
+        engine's protected record. `status.json` and the event log only report
+        it: after a restart nothing else releases the park."""
+        self.run.update_answers(answered={
+            "runId": self.cfg.run_id,
+            "approach": record.get("approach"),
+            "questionId": question.get("questionId"),
+            "judge": question.get("judge"),
+            "answer": record}, **decided)
+
+    def _dead_end_decision(self, question: dict) -> dict:
+        """What a bare answer to a `dead_end` park decides beyond the release:
+        a second graph fault is replanned once more, and a task with spent
+        validation attempts is not parked on again."""
+        answers = self.run.read_answers()
+        kind = question.get("deadEndKind")
+        approach = question.get("approach")
+        if kind == dead_end_mod.KIND_NO_SELECTABLE:
+            replan = answers.get(self.GRAPH_REPLAN_KEY)
+            # a 0.45 park has no record: its plan is re-read, and a fault
+            # found there is handled as this engine handles any
+            if isinstance(replan, dict) and replan.get("approach") == approach:
+                return {self.GRAPH_REPLAN_KEY: {**replan, "owed": True}}
+        if kind == dead_end_mod.KIND_VALIDATION_EXHAUSTED:
+            return {"exhausted": list(answers.get("exhausted") or []) + [
+                [approach, str(tid)] for tid in question.get("tasks") or []]}
+        return {}
+
+    def _answer_carried_out(self) -> None:
+        """The accepted answer is spent: it never releases a park again."""
+        self.run.update_answers(answered=None)
+
+    def _accepted_answer(self) -> dict | None:
+        """The entry of the accepted answer that is not carried out yet."""
+        entry = self.run.read_answers().get("answered")
+        if (isinstance(entry, dict) and entry.get("runId") == self.cfg.run_id
+                and isinstance(entry.get("answer"), dict)):
+            return entry
+        return None
+
+    def _answer_to_carry_out(self, parked: dict | None,
+                             approach) -> dict | None:
+        """The accepted answer a starting episode has to carry out: the one
+        to the question it finds parked, or a findings answer whose park was
+        already released when the engine died. Any other entry is spent."""
+        entry = self._accepted_answer()
+        if entry is not None:
+            if parked is None:
+                # only a findings answer (no `kind`) has work after release
+                if ("kind" not in entry["answer"]
+                        and entry.get("approach") == approach):
+                    return entry
+            elif (entry.get("questionId")
+                    and entry.get("questionId") == parked.get("questionId")
+                    and entry.get("approach") == parked.get("approach")):
+                return entry
+            self._answer_carried_out()
+        return None
+
     def _take_input_answer(self) -> dict | None:
-        """The answer `answer()` persisted, read and cleared (None when the
-        park was released some other way, e.g. an abort)."""
-        record = self.run.read_status().get("inputAnswer")
-        if not isinstance(record, dict):
+        """The accepted findings answer, now spent (None when the park was
+        released some other way, e.g. an abort; a park of a special kind
+        decides everything as it is accepted)."""
+        entry = self._accepted_answer()
+        if entry is None or "kind" in entry["answer"]:
             return None
         self.run.update_status(inputAnswer=None)
-        return record
+        self._answer_carried_out()
+        return entry["answer"]
 
     def _carry_out_input_answer(self, record: dict) -> tuple:
         """Take the outcome an answer chose, from the judge's own state: the
@@ -5715,12 +5789,12 @@ class LoopSupervisor:
                     " question that `amend --reopen` released at startup; "
                     "re-reading the plan at the worker"))
             return approach, True, "worker"
-        if self._opening_park_answered:
+        if self._opening_answer is not None:
             self.run.emit(
                 "log",
                 message=(
                     f"resuming existing run-dir state: approach {approach} "
-                    "is parked in awaiting_input and its answer is on record; "
+                    "has an accepted answer on record that is not carried out; "
                     "releasing the park and carrying the answer out"))
             return approach, False, "paused"
         if self._opening_parked_question is not None:
@@ -5729,9 +5803,7 @@ class LoopSupervisor:
                 message=(
                     f"resuming existing run-dir state: approach {approach} "
                     "is parked in awaiting_input; keeping the question and "
-                    "its expiresAt "
-                    f"({self._opening_parked_question.get('expiresAt')}) and "
-                    "waiting for an answer or the input timeout"))
+                    "waiting for an answer"))
             return approach, False, "paused"
         if self._archived_approach_awaiting_replan(approach):
             self.run.emit(
@@ -7246,13 +7318,12 @@ class LoopSupervisor:
             endings.append(entry)
         return endings[-PREVIOUS_ENDINGS_MAX:]
 
-    def _told_and_answered(self, question: dict,
-                           answer: object) -> tuple[bool, bool]:
-        """Whether the supervisor was told of the persisted `question` and
-        whether its answer was accepted. The log says so by the question's id;
-        `answer` is `inputAnswer`, which is written before the event."""
+    def _told_of_park(self, question: dict, answer: dict | None) -> bool:
+        """Whether the supervisor was told of the persisted `question`: the
+        log says so by the question's id. An accepted `answer` that the log
+        does not show yet is reported now (the engine died in between)."""
         qid = question.get("questionId")
-        told = answered = False
+        told = reported = False
         for ev in state.read_events(
                 self.run.root, types=("input.parked", "input.answered")):
             if ev.get("questionId") != qid:
@@ -7260,14 +7331,12 @@ class LoopSupervisor:
             if ev["type"] == "input.parked":
                 told = True
             elif qid:
-                answered = True
+                reported = True
             else:       # an older engine's log: the answer to an earlier park
                 told = False
-        if (qid and not answered and isinstance(answer, dict)
-                and answer.get("questionId") == qid):
+        if answer is not None and not reported:
             self.run.emit("input.answered", **answer)
-            answered = True
-        return told, answered
+        return told or answer is not None
 
     async def _run_job_core(self) -> str:
         """Returns the settled final state: succeeded | failed | aborted.
@@ -7408,10 +7477,11 @@ class LoopSupervisor:
         self.run.emit("state",
                       state=AWAITING_INPUT_STATE if parked else "running",
                       resumed=self._resuming_existing_run_dir())
-        told, self._opening_park_answered = (
-            self._told_and_answered(parked, opening_status.get("inputAnswer"))
-            if parked else (True, False))
-        if not told:
+        self._opening_answer = self._answer_to_carry_out(
+            parked, opening_status.get("approach") or 1)
+        self._restored_park = bool(parked)
+        if parked and not self._told_of_park(
+                parked, (self._opening_answer or {}).get("answer")):
             # the engine died between the park's status and its event, the one
             # thing that wakes the supervisor
             self.run.emit("input.parked", **{k: v for k, v in parked.items()
@@ -12629,7 +12699,7 @@ class LoopSupervisor:
             # The plan names the graph fault it answers, so this one write
             # also settles the replan: an engine that dies before the record
             # is removed does not make it again.
-            replan = self.run.read_status().get(self.GRAPH_REPLAN_KEY)
+            replan = self.run.read_answers().get(self.GRAPH_REPLAN_KEY)
             if isinstance(replan, dict):
                 ingestion.tasks_doc[self.GRAPH_REPLAN_KEY] = replan.get("id")
             self.run.write_tasks(ingestion.tasks_doc)
@@ -20835,13 +20905,19 @@ class LoopSupervisor:
         """
         opening = self.run.read_status()
         reason = opening.get("pauseReason")
-        if self._opening_park_answered:
+        entry, self._opening_answer = self._opening_answer, None
+        if entry is not None:
             # The engine died after it accepted this answer: release the park
-            # as `answer()` does, and carry the answer out below.
-            self._opening_park_answered = False
-            if self._is_dead_end_park(opening):
+            # as `answer()` does, and carry the answer out.
+            kind = entry["answer"].get("kind")
+            if kind == state.DEAD_END_KIND:
                 self._clear_dead_end()
             self.resume()
+            if kind is not None:
+                if kind == "secret":
+                    self.run.update_status(
+                        **{self.COMMIT_SECRET_SCAN_STATUS_KEY: None})
+                return self._leave_released_park(kind, entry.get("judge"))
         elif not self.budget_left() and not (
                 self._abort_reason is None
                 and (self._is_verdict_gate_unchanged_park(opening)
@@ -20877,26 +20953,15 @@ class LoopSupervisor:
         opening_question = opening.get("inputQuestion")
         if (isinstance(opening_question, dict)
                 and opening_question.get("kind") == state.DEAD_END_KIND):
-            # v0.41 A: a restarted engine over a dead-end park (released by
-            # `answer`) re-reads the plan at the worker, which parks again if
-            # it is still stuck. Never review: nothing was rejected.
-            self._advance("paused", "worker", "paused_resumed_dead_end")
-            return ("advance", "worker", "paused_resumed_dead_end")
+            return self._leave_released_park(state.DEAD_END_KIND, None)
         if reason == self.PHASE_GATE_PARK_REASON:
             # released with no answer: the phase is due again.
             self._advance("paused", "worker", "paused_resumed_phase_gate")
             return ("advance", "worker", "paused_resumed_phase_gate")
         if reason == state.PETITION_HOLD_INPUT_TRIGGER:
-            # v0.38 A.5: a restarted engine over a petition-hold park carries
-            # on at the worker, which re-reads the plan and either selects a
-            # newly unblocked task or parks again.
-            self._advance("paused", "worker", "paused_resumed_petition_hold")
-            return ("advance", "worker", "paused_resumed_petition_hold")
+            return self._leave_released_park(state.PETITION_HOLD_KIND, None)
         if reason == state.SECRET_INPUT_TRIGGER:
-            # v0.36 C.5: a `secret` park (a restarted engine over one) is
-            # answered by `--secret-handled` and continues at the worker.
-            self._advance("paused", "worker", "paused_resumed_secret_handled")
-            return ("advance", "worker", "paused_resumed_secret_handled")
+            return self._leave_released_park("secret", None)
         if reason == "stagnation":
             self._advance("paused", "worker", "paused_resumed_stagnation")
             return ("advance", "worker", "paused_resumed_stagnation")
@@ -20937,6 +21002,25 @@ class LoopSupervisor:
         self._advance("paused", "review", "paused_resumed")
         return ("advance", "review", "paused_resumed")
 
+    def _leave_released_park(self, kind: str, judge) -> tuple:
+        """Where a released park of a special kind carries on."""
+        if kind == state.DEAD_END_KIND:
+            # v0.41 A: re-read the plan at the worker, which parks again if it
+            # is still stuck. Never review: nothing was rejected.
+            step, guard = "worker", "paused_resumed_dead_end"
+        elif kind == state.PETITION_HOLD_KIND:
+            # v0.38 A.5: the worker selects a newly unblocked task or parks.
+            step, guard = "worker", "paused_resumed_petition_hold"
+        elif kind == "secret":
+            # v0.36 C.5: answered by `--secret-handled`.
+            step, guard = "worker", "paused_resumed_secret_handled"
+        elif judge == "verdict_gate":
+            step, guard = "verdict_gate", "paused_resumed_verdict_gate"
+        else:
+            step, guard = "review", "paused_resumed"
+        self._advance("paused", step, guard)
+        return ("advance", step, guard)
+
     # Longest single wait on the park's release before the expiry is read
     # again: bounds how late a live `--input-timeout` change is noticed.
     _INPUT_WAIT_SLICE_S = 30.0
@@ -20960,14 +21044,18 @@ class LoopSupervisor:
         (timeout 0, a `secret` park) waits for an answer for ever. The wait
         reminds (R4.4); a reminder due at the expiry goes first. The time
         spent parked is credited back onto the run deadline, exactly as an
-        operator pause is, measured on the same clock `expiresAt` is."""
+        operator pause is, measured on the same clock `expiresAt` is.
+
+        A park that a restart found (`_restored_park`) never lapses: its
+        `expiresAt` comes from `status.json`, which the job can write."""
+        restored, self._restored_park = self._restored_park, False
         started = self._now_epoch()
         expired = False
         while not self._pause.is_set() and self._abort_reason is None:
             # both read before the reminder is looked at, so that an expiry
             # seen here has had the reminder due with it
             now = self._now_epoch()
-            expiry = state.input_expiry_epoch(
+            expiry = None if restored else state.input_expiry_epoch(
                 self.run.read_status().get("inputQuestion"))
             remind_at = self._remind_if_due()
             if expiry is not None and now >= expiry:
@@ -23372,11 +23460,11 @@ class LoopSupervisor:
         return dependents
 
     GRAPH_FAULT_STATUS_KEY = "graphFaultApproaches"
-    # On status.json `{"id", "approach", "note", "owed"}`: the last graph
-    # fault, its planning note, and whether a replan of that approach is still
-    # to be made. Persisted, so a restarted engine makes it. The plan that
-    # planning delivers for it carries the `id` under the same key in
-    # tasks.json: that settles the replan, and the record goes.
+    # In the protected record (`answers.json`) `{"id", "approach", "note",
+    # "owed"}`: the last graph fault, its planning note, and whether a replan
+    # of that approach is still to be made. Persisted, so a restarted engine
+    # makes it. The plan that planning delivers for it carries the `id` under
+    # the same key in tasks.json: that settles the replan, and the entry goes.
     GRAPH_REPLAN_KEY = "graphReplan"
 
     @staticmethod
@@ -23444,31 +23532,12 @@ class LoopSupervisor:
     def _answered_exhausted(self) -> set:
         """`(approach, task id)` pairs whose `validation_exhausted` park the
         supervisor answered: the run goes on without these tasks and parks on
-        none of them again by itself. Read from the event log, so a restarted
-        engine knows it too. A park that nobody answered (the run was aborted
-        in it) is not in the set and is raised again. A task that leaves
-        `failed` (a reopen, a cure pass, a new plan that uses its id) starts
-        over and is forgotten. A park that a reopen released was ruled on, not
-        answered: what else it named parks again."""
-        answered: set[tuple] = set()
-        reopened: set[str] = set()
-        for ev in state.read_events(
-                self.run.root, types=("task", "input.parked", "input.answered",
-                                      state.TASK_REOPENED_EVENT)):
-            kind = ev.get("type")
-            if kind == "task":
-                if ev.get("newStatus") != "failed":
-                    answered -= {p for p in answered
-                                 if p[1] == str(ev.get("taskId"))}
-            elif kind == state.TASK_REOPENED_EVENT:
-                reopened.add(str(ev.get("taskId")))
-            elif kind == "input.parked":
-                reopened = set()
-            elif ev.get("deadEndKind") == dead_end_mod.KIND_VALIDATION_EXHAUSTED:
-                ids = {str(tid) for tid in ev.get("tasks") or []}
-                if not ids & reopened:
-                    answered |= {(ev.get("approach"), tid) for tid in ids}
-        return answered
+        none of them again by itself. Read from the engine's protected record,
+        from which `write_tasks` drops a task that leaves `failed`. A park
+        that nobody answered (the run was aborted in it), or that a reopen
+        released, adds nothing and is raised again."""
+        return {tuple(pair) for pair in
+                self.run.read_answers().get("exhausted") or []}
 
     def _unanswered_exhausted_ids(self, tasks: list) -> set[str]:
         """Tasks that are `failed` with `failureKind: validation-exhausted`
@@ -24166,16 +24235,19 @@ class LoopSupervisor:
         (v0.46), and returns None once the park is answered; the worker
         loop then takes the owed replan. No resolver is asked."""
         approach = self._approach
-        seen = [int(a) for a in
-                (self.run.read_status().get(self.GRAPH_FAULT_STATUS_KEY)
-                 or [])]
+        seen = [int(a) for a in [
+            *(self.run.read_status().get(self.GRAPH_FAULT_STATUS_KEY) or []),
+            *(self.run.read_answers().get(self.GRAPH_FAULT_STATUS_KEY) or [])]]
         repeated = approach in seen
         note = self._graph_fault_planning_note(kind, fault)
-        self.run.update_status(health="degraded", **{
-            self.GRAPH_FAULT_STATUS_KEY: sorted(set(seen + [approach])),
+        faulted = sorted(set(seen + [approach]))
+        self.run.update_answers(**{
+            self.GRAPH_FAULT_STATUS_KEY: faulted,
             self.GRAPH_REPLAN_KEY: {"id": secrets.token_hex(6),
                                     "approach": approach, "note": note,
                                     "owed": not repeated}})
+        self.run.update_status(health="degraded", **{
+            self.GRAPH_FAULT_STATUS_KEY: faulted})
         self.run.emit("graph_fault", approach=approach, kind=kind,
                       repeated=repeated, **fault)
         if repeated:
@@ -24197,19 +24269,10 @@ class LoopSupervisor:
         self._advance("worker", "replan", "unschedulable_task_graph")
         return ("advance", "replan", "unschedulable_task_graph")
 
-    def _owe_graph_replan(self, approach) -> None:
-        """A replan of `approach` is to be made (the supervisor's answer)."""
-        record = self.run.read_status().get(self.GRAPH_REPLAN_KEY)
-        # a 0.45 park has no record: its plan is re-read, and a fault found
-        # there is handled as this engine handles any
-        if isinstance(record, dict) and record.get("approach") == approach:
-            self.run.update_status(
-                **{self.GRAPH_REPLAN_KEY: {**record, "owed": True}})
-
     def _take_owed_graph_replan(self) -> tuple | None:
         """The replan still owed to this approach, if any: after an answer,
         or after a restart that cut planning off."""
-        record = self.run.read_status().get(self.GRAPH_REPLAN_KEY)
+        record = self.run.read_answers().get(self.GRAPH_REPLAN_KEY)
         if (not isinstance(record, dict) or not record.get("owed")
                 or record.get("approach") != self._approach):
             return None
@@ -24221,9 +24284,8 @@ class LoopSupervisor:
         return self._replan_graph_fault(str(record.get("note") or ""))
 
     def _forget_graph_replan(self) -> None:
-        if self.GRAPH_REPLAN_KEY in self.run.read_status():
-            self.run.update_status(
-                **{self.GRAPH_REPLAN_KEY: state.REMOVE_STATUS_KEY})
+        if self.GRAPH_REPLAN_KEY in self.run.read_answers():
+            self.run.update_answers(**{self.GRAPH_REPLAN_KEY: None})
 
     def _unresolved_failures(self, tasks_doc: dict) -> list[dict]:
         """The `failed` tasks of a plan that has nothing actionable left in it.
@@ -26059,7 +26121,7 @@ class LoopSupervisor:
             # now see no question and take the default `review` edge.
             # `_resume_point` starts it at the worker instead.
             self._opening_parked_question = None
-            self._opening_park_answered = False
+            self._opening_answer = None
             self._opening_park_released_by_reopen = str(question.get("kind"))
         self.run.emit("log", message=(
             f"park released by `amend --reopen` of task(s) "

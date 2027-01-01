@@ -1223,9 +1223,9 @@ def _stuck_world(tmp_path, scope, failure, **cfg):
 
 def _answered(w, *cures):
     """What a bare answer to the park on exhausted `cures` leaves behind."""
-    w.sup.run.emit("input.answered", outcome="dead_end_released",
-                   kind="dead_end", deadEndKind="validation_exhausted",
-                   approach=1, tasks=list(cures))
+    w.sup.run.update_answers(**w.sup._dead_end_decision(
+        {"deadEndKind": "validation_exhausted", "approach": 1,
+         "tasks": list(cures)}))
 
 
 @pytest.mark.parametrize("scope", ["final", "peer", "phase"])

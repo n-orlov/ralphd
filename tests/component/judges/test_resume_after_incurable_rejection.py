@@ -4,8 +4,7 @@ park, `operator_input_needed`) and requirement E.2 (a park survives a
 restart): the resume-point routing of a pre-0.36 run recorded as `running`
 over an incurable escalation still lands BACK at `review` -- never at a fresh
 approach (`replan`) and never at a throwaway `worker` iteration first -- while
-a run recorded `awaiting_input` stays parked, with its `expiresAt`, for a fresh
-engine process.
+a run recorded `awaiting_input` stays parked for a fresh engine process.
 
 Two supervisors drive the same on-disk run dir, standing in for two engine
 episodes over one `ralphctl resume` the way `tests/test_resume.py` uses two
@@ -22,9 +21,9 @@ restarted container leaves behind, since `self._pause` is an in-memory
    skip-planning default that would land at `worker`.
 2. Driving episode 2 through the real dispatch loop (`_run_job_core()`):
    v0.36 requirement E.2 keeps a run parked in `awaiting_input` parked across
-   a restart, with the same `expiresAt`, so episode 2 waits for an answer (or
-   takes the timeout outcome when the expiry already passed) instead of
-   re-judging. The routing in 1. is what a pre-0.36 `running` status with the
+   a restart, so episode 2 waits for an answer instead of re-judging, also
+   when the persisted `expiresAt` has passed (v0.46: a restart releases a park
+   only from the engine's record of an accepted answer). The routing in 1. is what a pre-0.36 `running` status with the
    escalation on record still gets.
 """
 
@@ -34,6 +33,7 @@ import asyncio
 import json
 from pathlib import Path
 
+import pytest
 from ralphd.engine import findings, loop as loop_mod
 from ralphd.engine.config import JobConfig
 from ralphd.engine.loop import LoopSupervisor
@@ -167,7 +167,7 @@ def test_a_restart_over_the_park_stays_parked_and_a_ruling_does_not_release_it(
         tmp_path, monkeypatch):
     """v0.36 E.2/H: a fresh engine process over a run parked in
     `awaiting_input` no longer lands back on `review` (the 0.35 shape this
-    node used to pin): it keeps the question and its `expiresAt` and waits for
+    node used to pin): it keeps the question and waits for
     `ralphctl answer`. A ruling recorded while parked reaches the judges (the
     review-prompt half is pinned by tests/test_operator_ruling_review_verdict.py)
     but never releases the park (D.1); the answer then carries the run on."""
@@ -208,15 +208,15 @@ def test_a_restart_over_the_park_stays_parked_and_a_ruling_does_not_release_it(
     assert sup2.iterations_used == iterations_before
 
 
-def test_a_restart_over_an_expired_park_takes_the_timeout_outcome_not_a_rejudge(
+def test_a_restart_over_an_expired_park_keeps_waiting_and_rejudges_nothing(
         tmp_path, monkeypatch):
-    """The sibling of the node above with nobody answering: the park expired
-    while the container was down, so the fresh process takes the timeout
-    outcome at once -- here no approach is left, so the run holds `exhausted`
-    (approaches) on the SAME approach, without re-asking the judge (the 0.35
-    shape of this node let an unanswered rejection re-run `review`)."""
+    """The sibling of the node above with nobody answering: the `expiresAt` on
+    `status.json` has passed, but the job can write that file, so a fresh
+    process releases nothing by it. The park stands, the judge is not asked
+    again and no approach is spent."""
     root = tmp_path / "run"
-    _pause_via_incurable_rejection(root)
+    sup1 = _pause_via_incurable_rejection(root)
+    parked_question = dict(sup1.run.read_status()["inputQuestion"])
 
     cdir = tmp_path / "config"
     cdir.mkdir(parents=True)
@@ -224,19 +224,28 @@ def test_a_restart_over_an_expired_park_takes_the_timeout_outcome_not_a_rejudge(
 
     sup2 = _supervisor(root, "task007-resume", status=None, max_approaches=1)
     sup2._now_epoch = lambda: NOW + 2 * 3600   # past the 60 min expiry
-    calls = []
+
+    class StillWaiting(BaseException):
+        pass
+
+    slices = []
+
+    async def _wait(timeout_s: float) -> bool:
+        slices.append(timeout_s)
+        if len(slices) == 3:
+            raise StillWaiting
+        return False
 
     async def _no_judge_runs(prompt, transcript, **kw):
-        calls.append(prompt)
-        raise AssertionError("an expired park is not judged again")
+        raise AssertionError("an unanswered park is not judged again")
+    sup2._wait_pause_event = _wait  # type: ignore[method-assign]
     sup2.runner.run = _no_judge_runs  # type: ignore[method-assign]
 
-    state = asyncio.run(asyncio.wait_for(sup2._run_job_core(), scaled(60)))
+    with pytest.raises(StillWaiting):
+        asyncio.run(asyncio.wait_for(sup2._run_job_core(), scaled(60)))
 
-    assert state == "exhausted" and not calls
     status = sup2.run.read_status()
-    assert status["exhaustedBudget"] == "approaches"
-    # never bumped to a fresh approach.
-    assert (status.get("approach") or 1) == 1
-    fired = [e for e in read_events(root) if e.get("type") == "input.timed_out"]
-    assert [e["outcome"] for e in fired] == ["exhausted_approaches"]
+    assert status["state"] == "awaiting_input"
+    assert status["inputQuestion"] == parked_question
+    assert not [e for e in read_events(root)
+                if e.get("type") in ("input.timed_out", "input.answered")]

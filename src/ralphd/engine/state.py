@@ -13409,6 +13409,9 @@ class RunDir:
     # its notifier (`set_external_edit_hook`).
     _external_edit_hook: object | None = field(default=None, repr=False,
                                                compare=False)
+    # Serialises `update_answers` between the API's thread and the loop's.
+    _answers_lock: object = field(default_factory=threading.RLock, repr=False,
+                                  compare=False)
 
     def __post_init__(self) -> None:
         for sub in ("steering", "iterations", "approaches", "artifacts"):
@@ -13811,6 +13814,7 @@ class RunDir:
         `read_tasks`/`read_tasks_result` below read only the protected copy.
         """
         self._report_external_edit()
+        self._forget_answered_tasks(data)
         at_commit = (self._tasks_write_hook(data)
                      if self._tasks_write_hook is not None else None)
         clock = getattr(at_commit, "now", None)
@@ -13903,6 +13907,46 @@ class RunDir:
         """Register the best-effort operator notification `write_tasks` calls
         when it reports an external `tasks.json` edit."""
         self._external_edit_hook = hook
+
+    # -- the engine's record of the supervisor's decisions -----------------
+    @property
+    def answers_file(self) -> Path:
+        """`answers.json`, beside the authoritative task record and protected
+        as it is. The engine releases a park or carries an answer out from
+        this record only, never from `status.json` or the event log."""
+        return self.protected_tasks_dir / "answers.json"
+
+    def read_answers(self) -> dict:
+        """The record of decisions; `{}` when it is missing or damaged, so
+        that a park then stands and is answered again."""
+        try:
+            with (privsep.root_for_write() if privsep.separated()
+                  else contextlib.nullcontext()):
+                doc = read_json(self.answers_file)
+        except (OSError, ValueError, RecursionError):
+            return {}
+        return doc if isinstance(doc, dict) else {}
+
+    def update_answers(self, **patch) -> None:
+        """Change the record in ONE write (a `None` value drops its key), so
+        that a decision and what it decides cannot be half on disk."""
+        with self._answers_lock:
+            record = {**self.read_answers(), **patch}
+            privsep.write_protected_json(self.answers_file, {
+                k: v for k, v in record.items() if v is not None})
+
+    def _forget_answered_tasks(self, data: dict) -> None:
+        """A task that leaves `failed` starts over: an answer to its park for
+        spent validation attempts no longer covers it. Done before the task
+        write, so that a death in between asks again."""
+        answered = self.read_answers().get("exhausted")
+        if not answered:
+            return
+        failed = {str(t.get("id")) for t in data.get("tasks") or []
+                  if isinstance(t, dict) and t.get("status") == "failed"}
+        kept = [pair for pair in answered if pair[1] in failed]
+        if kept != answered:
+            self.update_answers(exhausted=kept)
 
     def read_tasks(self) -> dict:
         """The tasks.json payload, via the hardened read path (task 002/#15):

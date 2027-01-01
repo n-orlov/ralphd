@@ -884,7 +884,8 @@ callbacks keep their own per-user directory outside it (below).
     ├── run-secrets/ (0700)      # bind-mounted RW at /var/lib/ralphd/run-secrets: the
     │                            #   per-run petition MAC key store (§5.1.1's sibling)
     ├── record/ (0700)           # bind-mounted RW at /var/lib/ralphd/record: the
-    │                            #   AUTHORITATIVE tasks.json, root-owned 0600 inside a
+    │                            #   AUTHORITATIVE tasks.json and the record of
+    │                            #   decisions answers.json (§4.2), root-owned 0600 inside a
     │                            #   root-owned 0700 directory with only root-owned
     │                            #   ancestors above it in the container (task 004,
     │                            #   requirement B, #202) -- §5.1.1
@@ -1581,14 +1582,30 @@ K>=1` and `--approaches +N` (which grants N approaches, then replans), and `K >=
 with an accepted `curable: false` finding is refused, because cure rounds cannot
 fix it. A ruling (`ralphctl rule`) is recorded but never releases the park, and a
 bare `unpause` of an `awaiting_input` run is refused naming `ralphctl answer`.
-`answer()` persists the outcome as `inputAnswer` and emits `input.answered`; the
-parked step (`_step_paused`) carries it out from the judge's own position over
-the same unarchived approach. Every question has a `questionId`, which its
-`input.parked` and the record of its answer repeat. An engine resumed over a park
-of any kind reads by that id whether the question was told and whether it was
-answered: it emits an `input.parked` that is missing, and when the answer is on
-record it releases the park and carries the answer out, without asking or waking
-anyone again. Four `awaiting_input` parks carry no findings and
+`answer()` accepts an answer in one write to the record of decisions (below),
+then shows it as `inputAnswer` and emits `input.answered`; the parked step
+(`_step_paused`) carries it out from the judge's own position over the same
+unarchived approach. Every question has a `questionId`, which its `input.parked`
+and the record of its answer repeat.
+
+**The record of decisions (v0.46).** `answers.json` lies beside the
+authoritative task record and is protected as that record is (§5.1.1): root-owned
+under the uid boundary, and without one, no better protected than the task
+record. Its `answered` entry is the accepted answer that is not carried out yet,
+bound to the run (`runId`), the approach and the `questionId`. The same write
+records what the answer decides (`exhausted`, `graphReplan`, §4.6). An entry is
+dropped as it is carried out, so it never counts twice. After a restart the
+engine releases a park, or carries out its answer, only by this entry:
+`status.json` and the event log, which the job can write, release nothing. An
+engine resumed over a park of any kind emits an `input.parked` or an
+`input.answered` that the log is missing, and when the entry matches the question
+it releases the park and carries the answer out, without asking or waking anyone
+again. A findings answer whose park was already released is carried out too. A
+missing or damaged record, or an entry bound to anything else, means that the
+park stands and is answered again, as is a question an engine before 0.46 asked
+(it has no id). A park that a restart finds never lapses: its `expiresAt` comes
+from `status.json`, so only an answer (or an applied `amend --reopen`, or
+`abort`) ends it. Four `awaiting_input` parks carry no findings and
 never expire: the commit-secret park (`kind: secret`, §4.6), the petition hold
 (`kind: petition_hold`, §4.6), which `worker` raises when a held petitioned task
 the prompt adjudication did not settle is all that remains actionable, and the
@@ -2011,7 +2028,7 @@ the verdict's own facts and `ladder.decide` names the rung:
    outcome `inputQuestion.onTimeout` names (`input.timed_out` carries
    `planPhase`), and with `operator_input_needed_pause: false` it resolves at
    once the same way. A restarted engine over a phase park resumes at `paused`
-   with the question and its `expiresAt` kept.
+   with the question kept, and waits for its answer.
 4. **Cure** -> the rung above (`phase_gate.rejected`).
 5. **A judge with no verdict** after the existing retries (a crash, a timeout,
    a truncated or unparseable reply) is an infra fault under the outage budget,
@@ -3062,10 +3079,9 @@ N`), per run by `ralphctl start --input-timeout N`, and live by `ralphctl budget
 keeps it (a live change moves the `expiresAt` of a run already parked to its
 `parkedAt` plus the new timeout). `0` means never: `expiresAt` is `null` and
 the run waits for an answer for ever. The clock starts when the run enters
-`awaiting_input`. `inputQuestion.expiresAt` is an absolute time on status.json,
-so a fresh engine process over a parked run keeps the same `expiresAt`, stays
-`awaiting_input`, and waits only for what is left of it (or takes the outcome at
-once when it already passed). The run deadline is frozen for the whole park: the
+`awaiting_input`. A fresh engine process over a parked run keeps the question,
+stays `awaiting_input` and waits for an answer: a park it finds never lapses,
+whatever `expiresAt` says (v0.46, §4.2). The run deadline is frozen for the whole park: the
 time spent parked is credited back onto `deadlineAt` and published as
 `pausedTotalS`, as an operator pause is. On expiry the engine acts as if the
 operator had answered, accepting every finding and waiving none, and emits
@@ -3941,8 +3957,8 @@ says and with no hat asked: the question quotes the verifier's last rejection
 (`saw`) and names what waits behind the task. A bare `ralphctl answer` goes on
 without the task: what does not depend on it runs, and once nothing else is left
 the run parks as `unreachable` on what waits behind it, or is reviewed. The answer
-is remembered for the task and the approach (`_answered_exhausted`, read from the
-`input.answered` events, so a restarted engine knows it): the task does not park
+is remembered for the task and the approach (`exhausted` in the record of
+decisions, §4.2, so a restarted engine knows it): the task does not park
 the run again by itself. A park that an abort ended without an answer, or a dead
 end that 0.45 had handed to its resolver, is raised again on resume. A task that
 leaves `failed` (a reopen, a cure pass, a new plan that uses its id) starts over, so
@@ -3974,9 +3990,9 @@ one event that wakes a callback (reason `unreachable_tasks` for `unreachable`,
 `no_selectable`);
 `dead_end.detected` wakes nobody. A `no_selectable` question names the faulty
 edges (`edges`: `{from, to}` each) and one command, `ralphctl answer <run>`,
-which replans the same approach once more: `graphReplan` on status.json holds
-the replan as owed until planning delivers a plan, so a restarted engine still
-makes it. The delivered plan names the record's `id` in `tasks.json`, in the one
+which replans the same approach once more: `graphReplan` in the record of
+decisions (§4.2) holds the replan as owed until planning delivers a plan, so a
+restarted engine still makes it. The delivered plan names the record's `id` in `tasks.json`, in the one
 write that puts it on disk, so no restart makes a settled replan again. For the
 other kinds, `ralphctl answer <run>` with no option
 releases the park (`input.answered`, `outcome: "dead_end_released"`) after the
@@ -4897,7 +4913,6 @@ The single answer to "what is this run doing". One document, patched field by fi
 | `exhaustedBudget` | string | present only while `state` is `exhausted`: `iterations`, `time` or `approaches`, the budget that ran out, for which `ralphctl resume` needs a top-up of exactly that budget; or (v0.39, #321) `spend:<hat>`, `spend:<provider>`, `spend:total`, `spend:<hat>:approach` or `spend:<provider>:approach`, the spend cap that was spent (an overall cap on a hat, the overall `total` cap, a per-approach cap on the last approach), for which `ralphctl resume` is refused, naming each cap still spent with its spend, until `ralphctl budget <run> --spend` or `--spend-approach` lifts it (§4.5, §10.4); no `--iterations`/`--timeout`/`--approaches` top-up lifts it; removed when the run resumes |
 | `ending` | string | present only on a run that ended `failed` for a named structural cause rather than a verdict (v0.36 requirement F). `"unschedulable_task_graph"` is no longer written (v0.46: a second graph fault parks); a run record of an older engine that carries it still reads, and `ralphctl resume` continues it. The rate-limit-ceiling ending: the rate-limit waiting ceiling was reached (§4.2, §8.4); `ralphctl resume --rate-limit-wait +N` resumes it. The refusal ending: the provider refused an iteration (§4.2, §8.2); fix the LLM profile or credentials (`PUT /config/llm`), then `ralphctl resume`. The identifier table in the compatibility text below spells both values. Cleared when a new episode starts (`ralphctl resume`). Absent otherwise |
 | `graphFaultApproaches` | array | `[<approach>, ...]` -- the approaches that already took the uncharged graph-fault replan (v0.36 requirement F.2, §4.2), written by `_self_heal_graph_fault` so a fresh process sees it: a second graph fault on an approach listed here parks the run (`deadEndKind: no_selectable`, §4.6). Absent for a run that never had a graph fault |
-| `graphReplan` | object | `{id, approach, note, owed}` -- the last graph fault: its own id, the text planning is told, and whether a replan of that approach is still to be made (`owed`: after the first fault, and after the answer to the park of a later one). Removed once planning delivers a plan, which carries the `id` as its own `graphReplan` (§5.3); a record whose `id` the plan on disk carries is settled. Absent otherwise |
 | `termination` | object \| null | present only for the CURRENT episode, and only once it was told to stop: `{class, action, at, signal, reason, evidence}`, where `class` is `operator` (someone asked through `POST /abort`) or `self-inflicted` (a signal reached the engine and nobody claimed it — §4.6). `evidence` is the last tool call before the signal (`{iteration, tool, args, transcript}`) or `null`. Task 005 (#173): a resume that opens a fresh episode folds the SUPERSEDED episode's `termination` into the matching `previousEndings` entry (below) and **removes the top-level key outright** (not `null`: a presence test is how consumers ask "was this run told to stop?"), so a run stopped by an operator and then resumed into a clean ending carries no `termination` key at all, and a `--json` consumer/the hub/any future classifier reading a terminal run's `termination` is reading the CURRENT episode's own record, never a stale one two episodes old |
 | `reflect` | object | `{ok, error, endedAt}` — the post-terminal reflect phase's own verdict; `error` is `null` when it produced a report, and a failure also leaves `artifacts/reflection/FAILED.md`. `ok: null` with `{attempted, skipped}` instead means the engine itself withheld or cut the attempt -- a signal was already taking the engine down, a spent cap on `reflect`/`total` refused the dispatch (`attempted: false`), or a live spend interrupt stopped it (`attempted: true`, §4.5) -- so the phase produced no verdict and no tombstone was written (§8.4) |
 | `unconsumedSteering` | array | steering files still pending at the terminal write |
@@ -4933,7 +4948,7 @@ The single answer to "what is this run doing". One document, patched field by fi
 | `inputQuestion` | object \| null | present while `state` is `awaiting_input` (v0.36 requirement C.1), `null` otherwise; written in the same status write as `state`, before the engine waits, and cleared by `resume()`. `questionId` names this one park (§4.1; absent on a question an engine before 0.46 asked). `kind` (`"findings"` \| `"secret"` \| `"petition_hold"` \| `"verified_unchanged"` \| `"dead_end"`; the four non-findings kinds have `trigger` equal to `"commit_secret"`, `"petition_hold"`, `"verified_unchanged"` and `"dead_end"`, an empty `findings`, `expiresAt` `null` and `onTimeout` `"never"`; the secret park carries `judge: null` and the hit's `sha`, `part`, `variable`, `baseSha` and `headSha`; the petition hold carries `judge: null`, `heldTasks` -- each held task with its petition and dependents -- and the question `text`; the unchanged-review park carries `judge` `"review"` or `"verdict_gate"` (the judge that would have been dispatched), `heldTasks` -- each non-terminal task with what blocks it --, `reviewStateKey` (the unchanged key, the `reviewStateKeys` shape) and `text`; the dead-end park carries `judge: null`, `deadEndKind`, `tasks`, `waitingTasks`, `deadTasks`, `saw`, `commands` and `text`, §4.6), `trigger` (on a findings park `"incurable"` \| `"reviewer_escalation"` \| `"cure_rounds_spent"` \| `"last_cure_pass"`, the last one only with `confirm_last_cure_pass`, v0.43 A.8), `judge` (`"review"` \| `"verdict_gate"` \| `null`), `findings` (one `{id, clause, severity, curable, text}` per blocking finding, `id` = `F<n>` in the judge's finding order, `text` = the finding's evidence), `cureRoundsUsed` / `cureRoundsAllowed` (this approach's cure passes taken -- review's plus the gate's -- and `cure_pass_ceiling`), `approach` / `maxApproaches`, `parkedAt`, `expiresAt` (park time plus the input timeout, 60 minutes by default; `null` when the timeout is `0` and on every non-findings kind), `onTimeout` (`"cure_now"` \| `"next_approach"` \| `"exhausted_approaches"`, what the engine does when `expiresAt` passes unanswered, or `"never"` on a non-findings kind) and, only on a park a plan phase's gate raised (PRD v0.37 requirement D.3, §4.2), `planPhase` (the phase's id; `judge` then names the phase review or the phase peer gate, and the answer is carried out inside that phase). A park from the final review or the final peer gate has no `planPhase` key |
 | `deadEnd` | object | v0.41 A -- present only while a detected dead end is being handled or is parked: `{kind, tasks, approach, state}` with `kind` one of `unreachable`, `no_selectable`, `stagnation`, `validation_exhausted` and `state` `resolving` \| `escalated`; absent when there is none (§4.6) |
 | `planPhase` | object \| null | PRD v0.37 requirement F.2/F.3 (#313): the active plan phase, `{id, title, index, count, gate}` -- `id`/`title` of the earliest `phases[]` entry whose gate is not `passed` (the last phase once every earlier gate has passed), `index` its 1-based position of `count` phases, `gate` its gate state (`closed`, `reviewing` or `passed`, §4.2) -- and `null` while the plan has no `phases`. Every `status.json` the engine publishes carries the key: `RunDir.update_status`, the one writer of the file, derives it from the persisted plan on each write, so it is present as an explicit `null` from the first write of initial planning (no `tasks.json` yet) and on a resumed run dir with no phases, never merely missing, and `RunDir.write_tasks` republishes it on every plan write (the new plan, every gate move), so it never disagrees with `tasks.json`; `GET /status` and `ralphctl status --json` carry the same object, and `ralphctl status` prints it as `plan:      phase <index>/<count> <title> · gate <state>` on a phased plan only. The `phase_gate.due`, `phase_gate.passed` and `phase_gate.rejected` events (§5.4) each carry `planPhase`, `approach` and `round`, and `phase_gate.rejected` also the blocking-finding count |
-| `inputAnswer` | object \| null | the answer `LoopSupervisor.answer` accepted (v0.36 requirement C.3) -- `outcome`, `judge`, `approach`, `waived`, `accepted`, `cureRounds`, `approachesGranted`, `questionId` -- written before the park is released and cleared by `_step_paused` as it carries the outcome out; `null` otherwise |
+| `inputAnswer` | object \| null | the answer `LoopSupervisor.answer` accepted (v0.36 requirement C.3) -- `outcome`, `judge`, `approach`, `waived`, `accepted`, `cureRounds`, `approachesGranted`, `questionId` -- written before the park is released and cleared by `_step_paused` as it carries the outcome out; `null` otherwise. A report only: the engine acts on the record of decisions (§4.2) |
 | `reviewStateKeys` | object | v0.38 B.1 -- `{"<approach>": {"dispatched": key, "verifiedDeferred": {"key": key, "verdict": "VERIFIED", "blockers": [...]}}}`; a `key` is `{"head": "<workspace HEAD sha>", "tasks": [["<task id>", "<status>", <settled>], ...]}` sorted by task id. `dispatched` is written before every final-review attempt, retries included (and drops the earlier `verifiedDeferred`, never `gateJudged`); `gateJudged` (`{"key": key}`) is written when the final peer verdict gate returns a usable verdict (v0.38 B.3), and a gate entry on an equal key parks `verified_unchanged` with `judge: verdict_gate` instead of dispatching, whatever the budget now allows (an earlier record's `cureRoundsAllowed` is ignored); `verifiedDeferred` is written when a VERIFIED verdict defers to the worker and carries that dispatch's own `dispatched` key. A dispatch on a key equal to `verifiedDeferred.key` is not made: it always parks `verified_unchanged`, whatever blockers remain. Absent until the first dispatch |
 | `rejectionSignatures` | object | `{"<approach>": "<signature>"}` -- per-approach findings-channel REJECTION signature: the sorted, normalised blocking-clause set (`LoopSupervisor._review_rejection_signature`) of a review rejection, written the moment the rejection ladder (§4.2) parks it or resolves it as an unanswered park. An operator ruling filed against the park resolves its own `signature` from this entry (`RunDir.add_ruling`). It is bookkeeping for that reader only: the ladder never compares it with an earlier approach's, so a repeated signature parks or cures like any other rejection. Disk-backed and survives a resume. Absent for a run that has never recorded a review rejection |
 | `curePasses` | object | `{"<approach>": <count>}` — v0.18 requirement C.1/C.2 (#141) per-approach cure-pass counter: a `rejected` review whose blocking findings are all `curable: true` and which is an ACTUAL first review of that approach (no `kind: "granted"` `cure-lineage.json` entry names it, so `LoopSupervisor._is_confirmation_review` is false; a REFUTED-remedy insertion's own `kind: "remedy"` entry alone never makes it a confirmation review) takes the `review -> worker` cure-pass edge (cure tasks appended, `origin: "review-cure"`) instead of replanning, as long as the approach's own cure rounds are not spent. This counter's entry reading `0` is NOT on its own a first review: a pass the peer verdict gate grants increments `gateCurePasses`, never this counter, so a confirmation review that follows a gate-only pass still reads `0` here and is nonetheless a confirmation review (`_review_rejection_curable_ignoring_ceiling` checks `_is_confirmation_review` BEFORE it consults this counter); one that reopens every root that gate pass targeted is a no-progress rejection, which spends one more round and cures while the approach has rounds left. Cure rounds are counted per approach (v0.36 requirement C.2): this counter plus `gateCurePasses`' entry for the same approach (`LoopSupervisor._cure_rounds_used`) must be below that approach's allowance (`_cure_rounds_allowed`: `JobConfig.cure_pass_ceiling`, job.yaml key `cure_pass_ceiling`, default 3, plus the approach's `cureRoundTopUps` entry), so a freshly replanned approach starts at zero. A same-set or superset (no-progress) rejection with rounds left spends one round and cures; it never archives directly. The run-wide total of this counter and `gateCurePasses` (`_cure_passes_for_run`) stays readable for display and gates nothing. Disk-backed and survives a resume. Absent for a run that has never taken a cure pass |
@@ -5182,7 +5197,7 @@ the moment there is no uid boundary to raise into (`privsep.separated()` is
 | `scope` | object | `{level: no-repo\|single-repo\|multi-repo, reasoning}` |
 | `repositories` | array | repositories the plan works in |
 | `discovered` | object | facts the planner learned about the workspace |
-| `graphReplan` | string \| absent | written by the engine: the `id` of the graph fault this plan was made for (`graphReplan` on status.json). Absent on any other plan |
+| `graphReplan` | string \| absent | written by the engine: the `id` of the graph fault this plan was made for (`graphReplan` in the record of decisions, §4.2, which is `{id, approach, note, owed}` until a plan answers it). Absent on any other plan |
 | `phases[]` | array \| absent | PRD v0.37 requirement A (#313): optional, planner-declared, in order -- the plan's **plan phases**. Absent on a plan with no phases, and a plan without it writes no `phases` key at all and behaves exactly as before the field existed. Each entry is `{id, title, reviewFocus, gate, rounds, startHead, records}`: `id` (`[a-z0-9-]+`), `title` and `reviewFocus` come from the proposal; the gate fields are the engine's own. Every phase except the last ends in a phase gate (a review scoped to that phase, which must pass before any task of a later phase is scheduled); the last phase has no gate -- the final review and the peer verdict gate still judge the whole PRD. A phased plan lists at least two phases: one phase is the no-phase plan, so such a proposal omits `phases` |
 | `phases[].gate` | string | engine-owned gate state, `"closed"` at ingestion (`"reviewing"` and `"passed"` are the engine's later moves). Ingestion gives every phase `gate: "closed"`, `rounds: 0`, `startHead: null` and `records: []` and ignores any gate, rounds, head or records a proposal carries. Only the engine writes these fields, and it rebuilds them from the record on resume: a worker's raw write of `phases[].gate` lands only in the agent-readable view copy and is discarded exactly as its write of a task's `status` is, because the engine reads only the protected copy |
 | `phases[].rounds` / `phases[].startHead` / `phases[].records` | int / string \| null / array | engine-owned gate bookkeeping: review rounds spent on the phase, the workspace HEAD recorded when the phase became the open phase (`null` until then), and the phase-review and peer verdict records. A phase may also carry an optional, additive `startRepoHeads` (`{"<checkout path relative to the workspace>": <sha or null>}`, written beside `startHead` under the same write-once rule, only on a workspace whose root is not itself a checkout); a plan 0.41 wrote has none and renders unchanged |
