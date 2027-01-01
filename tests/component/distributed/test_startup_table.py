@@ -36,6 +36,7 @@ from ralphd.dist.store.mark import Mark, MarkRefused
 from ralphd.dist.store.startup import Catalogue, Found, Paths
 from ralphd.testing.distfake.faults import FaultingFilesystem
 from ralphd.testing.distfake.fs import PowerLossFilesystem
+from tests.component.distributed.b1_stores import b1_catalogue
 from tests.component.distributed.test_dist_init import (
     MIGRATIONS,
     ROW,
@@ -97,6 +98,8 @@ B1 = Catalogue(None, catalogue_id=CATALOGUE, schema_version=2)
 A1 = Catalogue(None, catalogue_id=CATALOGUE, schema_version=1)
 INITIAL = Catalogue(None, catalogue_id=CATALOGUE, schema_version=3, position=1, initial=True)
 MIGRATED = Catalogue(None, catalogue_id=CATALOGUE, schema_version=3, journal_id=JOURNAL)
+UNDRAINED_B1 = dataclasses.replace(B1, undrained="this catalogue is b1's and is not drained")
+POSITIONED = dataclasses.replace(MIGRATED, position=2, digest=THREE.entries[1].digest)
 
 
 def found(mark_found, journal_found, catalogue=MISSING, *, init=False) -> Found:
@@ -158,9 +161,19 @@ CASES: dict[str, tuple[Found, int, str, str | None]] = {
     "upgrading, an unreadable journal": (
         found(UPGRADING, UNREADABLE_JOURNAL, MIGRATED), 2, R, "upgrade_unfinished"),
     "upgrading, init": (found(UPGRADING, None, B1, init=True), 2, R, "upgrade_unfinished"),
+    "upgrading, b1 untouched and undrained": (found(UPGRADING, None, UNDRAINED_B1), 2, R, "upgrade_needs_drain"),
+    "upgrading, positioned": (found(UPGRADING, reading(2), POSITIONED), 2, S.CONTINUE_UPGRADE, None),
+    "upgrading, a journal of one entry": (found(UPGRADING, INIT, MIGRATED), 2, R, "upgrade_unfinished"),
+    "upgrading, a journal of three entries": (found(UPGRADING, THREE, MIGRATED), 2, R, "upgrade_unfinished"),
+    "upgrading, a position without its journal": (
+        found(UPGRADING, None, POSITIONED), 2, R, "upgrade_unfinished"),
+    "upgrading, a position with another digest": (
+        found(UPGRADING, reading(2), dataclasses.replace(POSITIONED, digest="e" * 64)), 2, R, "upgrade_unfinished"),
     # row 3
     "nothing": (found(None, None), 3, R, "not_initialised"),
     "b1": (found(None, None, B1), 3, S.UPGRADE, None),
+    "b1 undrained": (found(None, None, UNDRAINED_B1), 3, R, "upgrade_needs_drain"),
+    "b1 undrained, init": (found(None, None, UNDRAINED_B1, init=True), 3, R, "already_initialised"),
     "a1": (found(None, None, A1), 3, R, "mark_missing"),
     "a catalogue of this wave alone": (found(None, None, at(3)), 3, R, "mark_missing"),
     "a corrupt catalogue alone": (found(None, None, CORRUPT), 3, R, "mark_missing"),
@@ -888,11 +901,9 @@ def test_a_damaged_or_newer_mark_refuses_every_form_and_stays(tmp_path, capsys, 
 
 
 def test_an_upgrade_is_continued_only_over_the_catalogue_that_it_migrated(tmp_path, capsys):
-    controller = OnFiles(tmp_path)
-    controller.world.init()
-    ours = controller.world.mark().journal
-    mark_as(controller.world, state=mark.UPGRADING, entries=0, digest=None)
-    committed(controller.paths.catalogue, f"UPDATE catalogue_meta SET journal_id = '{ours}'")
+    controller = of_b1(tmp_path)
+    assert controller.run("start") == 0, capsys.readouterr().err
+    mark_as(controller.world, state=mark.UPGRADING, entries=0, digest=None)  # as ahead of the ready mark
     verdict = controller.decided()
     assert (verdict.row, verdict.action) == (2, startup.CONTINUE_UPGRADE)
 
@@ -901,7 +912,7 @@ def test_an_upgrade_is_continued_only_over_the_catalogue_that_it_migrated(tmp_pa
     for form in ("start", "recover"):
         assert controller.refused(form, capsys)[0] == "upgrade_unfinished"
         assert controller.files() == held, form
-    assert controller.served == 0
+    assert controller.served == 1  # of the upgrade above
 
 
 # the state of the mark and of what is beside it; the reading of each is a refusal or an action of its own
@@ -950,7 +961,11 @@ def test_a_temporary_file_of_the_mark_changes_nothing(tmp_path, capsys, agreeing
                 agreeing_stores.damaged(controller.paths.catalogue)
             seen.append((verdict.row, verdict.action, verdict.reason, status, said, controller.served))
             if with_it:
-                assert (controller.root / LEFT_OVER).read_bytes() == left
+                # a start that writes a mark removes what cut replacements of one left, as `--init` does
+                if (state, form) == ("upgrading-continued", "start"):
+                    assert not (controller.root / LEFT_OVER).exists()
+                else:
+                    assert (controller.root / LEFT_OVER).read_bytes() == left
         # `--init` as the module makes it, which the command does not call yet
         controller = over(f"init-{with_it}", with_it)
         try:
@@ -961,3 +976,110 @@ def test_a_temporary_file_of_the_mark_changes_nothing(tmp_path, capsys, agreeing
         outcomes.append(seen)
 
     assert outcomes[0] == outcomes[1]
+
+
+# --- row 0 over b1's drained catalogue: the upgrade's start -------------------------------------------
+
+
+def of_b1(root: Path, *, journal_directory: bool = True) -> OnFiles:
+    """b1's drained catalogue, and beside it the directories of the journal and of the mark, with nothing in
+    them; or no directory of a journal, as b1 leaves the installation."""
+    controller = OnFiles(root)
+    b1_catalogue(controller.paths.catalogue)
+    if not journal_directory:
+        os.rmdir(controller.root / "journal")
+    return controller
+
+
+def upgrading_mark(controller: OnFiles) -> None:
+    mark.replace(controller.paths.mark, Mark(mark.UPGRADING, JOURNAL))
+
+
+def upgraded(controller: OnFiles) -> tuple[Mark, list]:
+    """The mark and the journal of a finished upgrade, whose catalogue holds its last entry."""
+    entries = journal.read(controller.paths.journal).entries
+    found_mark = controller.world.mark()
+    assert found_mark == Mark(mark.READY, found_mark.journal, 2, entries[1].digest)
+    conn = sqlite3.connect(controller.paths.catalogue)
+    assert conn.execute("SELECT schema_version, position, digest, journal_id FROM catalogue_meta").fetchone() == (
+        3, 2, entries[1].digest, found_mark.journal)
+    conn.close()
+    return found_mark, [entries[1].statements, entries[1].facts]
+
+
+def held_of(controller: OnFiles) -> tuple[dict[str, bytes], bool, list[str]]:
+    journal_dir = controller.root / "journal"
+    listed = sorted(name for name in os.listdir(journal_dir) if name != ".lock") if journal_dir.is_dir() else []
+    return controller.files(), journal_dir.is_dir(), listed
+
+
+# a mark that is not there can fail only its look: what else fails needs the mark of an interrupted upgrade
+OVER_B1 = [("no-mark", "the-look"), *(("an-upgrading-mark", what) for what in FAILING)]
+
+
+@pytest.mark.parametrize("journal_directory", [True, False], ids=["", "no-journal-directory"])
+@pytest.mark.parametrize("state, what", OVER_B1, ids=[f"{state}-{what}" for state, what in OVER_B1])
+def test_a_mark_that_cannot_be_read_stops_the_upgrade_until_the_error_has_gone(
+    tmp_path, capsys, state, what, journal_directory
+):
+    controller = of_b1(tmp_path, journal_directory=journal_directory)
+    if state == "an-upgrading-mark":
+        upgrading_mark(controller)
+    with_wal_and_shm(controller.world)
+    held = held_of(controller)
+    assert any(name.endswith("-wal") for name in held[0]) and any(name.endswith("-shm") for name in held[0])
+    fs = controller.fs = Broken()
+    fs.path, fs.errors = controller.paths.mark, FAILING[what]
+
+    reason, said = controller.refused("start", capsys)
+
+    assert reason == "mark_unreadable" and "nothing was changed" in said, said
+    assert {step for step, path in fs.tried if path == fs.path} >= set(fs.errors), "the fault was not reached"
+    assert held_of(controller) == held
+    assert controller.served == 0
+
+    fs.errors = {}
+    if journal_directory:
+        assert controller.run("start") == 0, capsys.readouterr().err
+    elif state == "no-mark":  # the upgrade makes it
+        assert controller.run("start") == 0, capsys.readouterr().err
+    else:
+        (controller.root / "journal").mkdir(mode=0o700)
+        assert controller.run("start") == 0, capsys.readouterr().err
+    assert controller.served == 1
+    found_mark, _ = upgraded(controller)
+    assert (found_mark.journal == JOURNAL) is (state == "an-upgrading-mark")
+
+
+@pytest.mark.parametrize("journal_directory", [True, False], ids=["", "no-journal-directory"])
+@pytest.mark.parametrize("what", DAMAGED)
+def test_a_damaged_or_newer_mark_stops_the_upgrade_and_stays(tmp_path, capsys, what, journal_directory):
+    damage, expected = DAMAGED[what]
+    controller = of_b1(tmp_path, journal_directory=journal_directory)
+    upgrading_mark(controller)
+    path = Path(controller.paths.mark)
+    path.write_bytes(damage(path.read_bytes()))
+    with_wal_and_shm(controller.world)
+    held = held_of(controller)
+
+    reason, said = controller.refused("start", capsys)
+
+    assert reason == expected and str(path) in said and "nothing was changed" in said, said
+    assert held_of(controller) == held
+    assert controller.served == 0
+
+
+@pytest.mark.parametrize("temporary", TEMPORARIES)
+def test_a_temporary_file_of_the_mark_beside_no_mark_does_not_hinder_the_upgrade(tmp_path, capsys, temporary):
+    seen = []
+    for name, with_it in (("without", False), ("with", True)):
+        controller = of_b1(tmp_path / name)
+        if with_it:
+            record = codec.canonical_dumps({
+                "format": 1, "state": mark.UPGRADING, "journal": JOURNAL, "entries": 0, "digest": None})
+            (controller.root / LEFT_OVER).write_bytes(TEMPORARIES[temporary](record))
+        assert controller.run("start") == 0, capsys.readouterr().err
+        assert controller.served == 1
+        _, everything = upgraded(controller)
+        seen.append((everything, sorted(os.listdir(controller.root / "marks"))))
+    assert seen[0] == seen[1] and seen[0][1] == ["mark.json"]

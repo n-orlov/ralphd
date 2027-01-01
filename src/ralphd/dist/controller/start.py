@@ -33,6 +33,10 @@ a private copy of the catalogue and only then, having passed every row, opens it
 whose result passes the consistency check before it commits, gives that connection to the ledger and
 opens its listener and admin socket.
 
+Where the directories are given and the migrations give a catalogue its position (a test's, until the
+journal is in use), an ordinary start also upgrades b1's drained catalogue, or finishes an unfinished
+upgrade (``ralphd.dist.store.from_b1``), before it opens it.
+
 A verb, command kind or API route that names no action of the policy stops an ordinary start before
 anything else [``unlisted_route_refused``].
 
@@ -79,11 +83,11 @@ from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Decision, Ledger, View
 from ralphd.dist.lock import RunLock, lock_path, try_lock_file
 from ralphd.dist.protocol import private, seam, transport
-from ralphd.dist.protocol.clock import SystemClock
-from ralphd.dist.protocol.durable import REAL, Filesystem
+from ralphd.dist.protocol.clock import ControllerTime, SystemClock
+from ralphd.dist.protocol.durable import REAL, Filesystem, is_absent
 from ralphd.dist.store import catalogue as store
 from ralphd.dist.store import classify as cls
-from ralphd.dist.store import consistency, initialise, reading, startup, upgrading
+from ralphd.dist.store import consistency, from_b1, initialise, reading, startup, upgrading
 from ralphd.dist.store import journal as journal_mod
 from ralphd.dist.store import mark as mark_mod
 from ralphd.dist.store.consistency import INCONSISTENT
@@ -102,6 +106,8 @@ CONTROLLER_LOCKED = "controller_locked"
 ALREADY_INITIALISED = "already_initialised"
 WORKER_LISTENER_NEEDS_KEYS = "worker_listener_needs_keys"
 UNLISTED_ROUTE = "unlisted_route"
+# the actions of the start table that upgrade b1's catalogue
+_UPGRADES = {startup.UPGRADE: from_b1.upgrade, startup.CONTINUE_UPGRADE: from_b1.continue_upgrade}
 # the refusals of this module; the classifier's and the consistency check's are their own
 REFUSAL_REASONS: tuple[str, ...] = (
     CONTROLLER_LOCKED, ALREADY_INITIALISED, WORKER_LISTENER_NEEDS_KEYS, UNLISTED_ROUTE, private.NOT_PRIVATE,
@@ -389,6 +395,68 @@ def _judge(
     return found, verdict
 
 
+def _upgrades(verdict: startup.Verdict, seams: dict[str, Any]) -> bool:
+    """Whether the start upgrades b1's catalogue: only a build whose migrations give a catalogue its
+    position does, which is a test's to give until the journal is in use."""
+    latest = store.latest_version(seams.get("migrations", store.MIGRATIONS))
+    return verdict.action in _UPGRADES and latest >= startup.SCHEMA
+
+
+def _directories_of_an_upgrade(catalogue: str, stores: Stores | None, seams: dict[str, Any]) -> None:
+    """The upgrade of b1's catalogue is an ordinary start, which makes the directories of the journal and of
+    the mark: b1 has neither. The journal's lock is a file in one of them, so where that is missing beside a
+    catalogue, the start table is asked first, under the catalogue's lock: what it refuses is refused with
+    nothing made."""
+    if stores is None or store.latest_version(seams.get("migrations", store.MIGRATIONS)) < startup.SCHEMA:
+        return
+    if not is_absent(stores.journal_dir, stores.fs) or is_absent(catalogue, stores.fs):
+        return
+    with _lock_to_start(catalogue):
+        judged = _judge(catalogue, stores, seams, init=False)
+    if judged is not None and _upgrades(judged[1], seams):
+        initialise.make_directories(stores.journal_dir, stores.marks_dir, fs=stores.fs)
+
+
+def _upgrade(
+    catalogue: str, config: dict[str, Any], judged: tuple[startup.Found, startup.Verdict], stores: Stores,
+    seams: dict[str, Any],
+) -> None:
+    """The upgrade of b1's catalogue, or the rest of it, under both locks. What b1 refuses of the first
+    admin's file is refused before anything is written."""
+    found, verdict = judged
+    if config["auth"] == "token" and found.catalogue.schema_version == startup.B1_SCHEMA:
+        _open_checks(catalogue, _first_admin_file(config), seams)
+    try:
+        _UPGRADES[verdict.action](
+            found, migrations=seams["migrations"], now=ControllerTime(SystemClock()).now, fs=stores.fs,
+            connect=seams.get("connect", _connect),
+        )
+    except startup.Refused as refused:
+        raise StartRefused(refused.reason, refused.detail) from None
+    except (sqlite3.Error, store.CatalogueUnsupported, store.CatalogueInconsistent, store.MigrationFailed) as exc:
+        raise StartRefused(
+            startup.UPGRADE_UNFINISHED, f"the upgrade failed, and the next start continues it: {exc}"
+        ) from None
+
+
+def _first_admin_file(config: dict[str, Any]) -> upgrading.Also:
+    def check(copy: sqlite3.Connection, found: cls.Classification) -> None:
+        assert found.catalogue_id is not None and found.schema_version is not None
+        first_admin.check(copy, found.catalogue_id, found.schema_version, config[first_admin.KEY])
+
+    return check
+
+
+def _open_checks(catalogue: str, also: upgrading.Also, seams: dict[str, Any]) -> None:
+    """The checks of an ordinary start on a private copy of the catalogue, which writes nothing."""
+    try:
+        verdict = upgrading.inspect_upgrade(catalogue, also=also, **seams)
+    except first_admin.FileUnsafe as exc:
+        raise StartRefused(first_admin.UNSAFE, str(exc)) from None
+    if verdict.reason is not None:
+        raise StartRefused(verdict.reason, verdict.detail)
+
+
 def _start(
     catalogue: str, config: dict[str, Any], serve: Serve, seams: dict[str, Any], stores: Stores | None = None
 ) -> None:
@@ -400,18 +468,17 @@ def _start(
     if config["api_host"] is not None:
         tls.server_context(config, *API_TLS)
     check_directories(config, stores)
+    _directories_of_an_upgrade(catalogue, stores, seams)
     with journal_lock(stores), _lock_to_start(catalogue):
         judged = _judge(catalogue, stores, seams, init=False)
-        if stores is not None and judged is not None and judged[1].action == startup.START:
-            startup.start(judged[0], stores.fs)  # before anything acts: the tail, the sync, the mark
+        if stores is not None and judged is not None:
+            if judged[1].action == startup.START:
+                startup.start(judged[0], stores.fs)  # before anything acts: the tail, the sync, the mark
+            elif _upgrades(judged[1], seams):
+                _upgrade(catalogue, config, judged, stores, seams)
         tokens_on = config["auth"] == "token"
-
-        def first_admin_file(copy: sqlite3.Connection, found: cls.Classification) -> None:
-            assert found.catalogue_id is not None and found.schema_version is not None
-            first_admin.check(copy, found.catalogue_id, found.schema_version, config[first_admin.KEY])
-
         try:
-            conn = open_catalogue(catalogue, also=first_admin_file if tokens_on else None, **seams)
+            conn = open_catalogue(catalogue, also=_first_admin_file(config) if tokens_on else None, **seams)
         except first_admin.FileUnsafe as exc:
             raise StartRefused(first_admin.UNSAFE, str(exc)) from None
         try:
@@ -468,7 +535,12 @@ def _recover(
 ) -> None:
     check_directories(config, stores)
     with journal_lock(stores), _lock_to_write(catalogue):
-        _judge(catalogue, stores, seams, init=False)
+        judged = _judge(catalogue, stores, seams, init=False)
+        if judged is not None and judged[1].action == startup.CONTINUE_UPGRADE:
+            raise StartRefused(
+                startup.UPGRADE_UNFINISHED,
+                f"an upgrade is unfinished: an ordinary start continues it{startup.UNCHANGED}",
+            )
         try:
             conn = open_for_recovery(catalogue, token_file, **seams)
             try:

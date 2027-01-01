@@ -317,9 +317,13 @@ def _node_problems(conn: sqlite3.Connection, fact: Mapping[str, Any]) -> list[st
     state, key = fact.get("state"), fact.get("public_key")
     if state not in NODE_STATES:
         return [f"its state is {state!r}"]
+    installation = fact["installation"]
+    if key is None and state == "registered":  # a registration without a key, under `node_auth: none`
+        keyless = not _rows(conn, "node_keys", ("1",), {"installation": installation, "current": 1})
+        revoked = _rows(conn, "nodes", ("revoked_generation",), {"installation": installation})
+        return [] if keyless and revoked == [(None,)] else ["it says no key, and the rows have one or a revocation"]
     if key is None and state != "revoked":
         return [f"it says no key that is {state}"]
-    installation = fact["installation"]
     if key is not None:
         current = int(state in ("registered", "rotated"))
         found = _rows(conn, "node_keys", ("current",), {"installation": installation, "public_key": key})

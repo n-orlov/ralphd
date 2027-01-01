@@ -16,7 +16,7 @@ from ralphd.dist.protocol import seam
 from ralphd.dist.protocol.durable import REAL, Filesystem, UnreadableRecord, is_absent
 from ralphd.dist.store import catalogue as store
 from ralphd.dist.store import classify as cls
-from ralphd.dist.store import consistency, startup
+from ralphd.dist.store import consistency, startup, upgrading
 from ralphd.dist.store import journal as journal_mod
 from ralphd.dist.store import mark as mark_mod
 
@@ -48,9 +48,12 @@ def _catalogue(
     digest: str | None = None
     journal_id: str | None = None
     initial = False
+    undrained: str | None = None
 
     def then(conn: sqlite3.Connection, first: cls.Classification) -> cls.Classification:
-        nonlocal position, digest, journal_id, initial
+        nonlocal position, digest, journal_id, initial, undrained
+        if first.schema_version == startup.B1_SCHEMA and (causes := upgrading.refused_causes(conn)):
+            undrained = upgrading.b1_refusal(causes)
         if "position" in {column[1] for column in conn.execute("PRAGMA table_info(catalogue_meta)")}:
             position, digest, journal_id = conn.execute(
                 "SELECT position, digest, journal_id FROM catalogue_meta WHERE id = 1"
@@ -80,7 +83,7 @@ def _catalogue(
             reason, detail = cls.UNREADABLE, f"cannot copy it to try the last entry: {exc}"
     return startup.Catalogue(
         reason, detail, verdict.catalogue_id, verdict.schema_version, position, digest,
-        journal_id=journal_id, wal_alone=wal_alone, initial=initial, fits=fits,
+        journal_id=journal_id, wal_alone=wal_alone, initial=initial, fits=fits, undrained=undrained,
     )
 
 

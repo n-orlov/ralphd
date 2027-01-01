@@ -377,14 +377,19 @@ def create_catalogue(
 
 
 def migrate(
-    conn: sqlite3.Connection, migrations: Sequence[Migration] = MIGRATIONS, *, check: Check | None = None
+    conn: sqlite3.Connection,
+    migrations: Sequence[Migration] = MIGRATIONS,
+    *,
+    check: Check | None = None,
+    record: Check | None = None,
 ) -> int:
     """Apply every migration above the file's version, one per transaction; return the new version.
 
     A file newer than the newest known migration is ``catalogue_unsupported`` and untouched. A
     migration whose statements fail is rolled back whole: the version stays where it was and
     :class:`MigrationFailed` is raised. `check` judges the result before the last migration commits; a
-    :class:`CatalogueInconsistent` it raises rolls that one back too.
+    :class:`CatalogueInconsistent` it raises rolls that one back too. `record` writes what is to be committed
+    with the last migration, before `check` judges it.
     """
     _check_numbering(migrations)
     version = schema_version(conn)
@@ -405,6 +410,8 @@ def migrate(
                     tables = sorted({row[0] for row in broken})
                     raise sqlite3.IntegrityError(f"foreign keys of {tables} do not resolve")
                 conn.execute("UPDATE catalogue_meta SET schema_version = ? WHERE id = 1", (migration.version,))
+                if record is not None and migration is migrations[-1]:
+                    record(conn)
                 if check is not None and migration is migrations[-1]:
                     check(conn)
                 conn.execute("COMMIT")

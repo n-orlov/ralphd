@@ -1046,17 +1046,18 @@ not one of the three forms, is refused `mark_unreadable`, naming the file; a gre
 ### The start table
 
 `ralphd.dist.store.startup` says what a start does with the journal, the mark and the catalogue it found.
-The controller's start does not ask it yet. `decide` is a pure function over what was read, all of it
-before anything is written: the first row that matches decides. The **torn tail** of the journal (what
-follows its last entry, if the mark doesn't count it and no whole line comes after it) is left out of the
-count, and one whole entry past the mark counts as if the mark were on it.
+The controller's start asks it only where it is given the directories of the journal and of the mark, which
+no configuration names yet. `decide` is a pure function over what was read, all of it before anything is
+written: the first row that matches decides. The **torn tail** of the journal (what follows its last entry,
+if the mark doesn't count it and no whole line comes after it) is left out of the count, and one whole
+entry past the mark counts as if the mark were on it.
 
 | # | Found | Action | Refusal |
 |---|---|---|---|
 | 0 | a mark that is there, or may be, and can't be read or is damaged, or has a newer format; also for `--init` and an upgrade | none | `mark_unreadable`, `mark_newer_schema` |
 | 1 | the mark says `initialising` | `--init` begins again (`begin_again`), if the journal is missing or has the mark's journal id and no entry but `init`, and the catalogue is missing or exactly the initial one with the mark's catalogue id and no later change (what is only in a `-wal` counts as there, a `-wal` without its catalogue as a later change) | `init_unfinished` |
-| 2 | the mark says `upgrading` | `continue_upgrade`, if the journal is missing or has the mark's journal id, and the catalogue passes a1's checks and is b1's or carries that id | `upgrade_unfinished` |
-| 3 | no mark and no journal | `upgrade` for a catalogue of b1's version (2) that passes a1's checks | `not_initialised` with no catalogue, `mark_missing` with any other (a version 1 catalogue is said to be upgraded by b1's version first) |
+| 2 | the mark says `upgrading` | `continue_upgrade`, if the journal is missing or is the upgrade's two entries with the mark's journal id, and the catalogue passes a1's checks and is b1's or carries that id, a position it holds being that journal's | `upgrade_unfinished`, `upgrade_needs_drain` (b1's catalogue, no longer drained) |
+| 3 | no mark and no journal | `upgrade` for a catalogue of b1's version (2) that passes a1's checks and is drained | `not_initialised` with no catalogue, `upgrade_needs_drain` for b1's that is not drained, `mark_missing` with any other (a version 1 catalogue is said to be upgraded by b1's version first) |
 | 4 | no journal | none | `journal_missing` |
 | 5 | a journal whose first bad line has a newer format or an unknown fact, or that can't be read, breaks the chain of digests or has no `init` where it must be | none | `journal_newer_schema`, `journal_unreadable` |
 | 6 | no mark, or one of another journal id | none | `mark_missing` |
@@ -1081,6 +1082,42 @@ the stores.
 Before `start` or `apply_last_entry` acts, the torn tail is cut, the journal is synced again and the mark
 is moved to its end. Row 14 then applies all statements of the entry, the excepted ones too, and the
 catalogue's new position in one transaction.
+
+### The upgrade from b1
+
+`ralphd.dist.store.from_b1` upgrades the catalogue that b1 leaves, of version 2. A controller's start does
+it only where it is given the directories of the journal and of the mark and the migrations that give a
+catalogue its position, which no configuration does yet; it then serves what it upgraded.
+
+b1's catalogue is upgraded only when it is drained by b1's own check, the one that version 1 is held to:
+no stop, no hold, no run in the queue, no assignment without its verdict, no unanswered command and no node
+name or identity that is too long. An undrained one is refused `upgrade_needs_drain` and nothing is
+changed. The refusal names each run that is still to drain, apart from them the causes that can't be
+drained on b1 either (a stop, a hold, a name or identity too long), so that such a catalogue stays on b1,
+and gives the order of the upgrade: submit nothing more and drain with b1 running, since only its processes
+can finish their work; stop all of b1's processes, controller, workers and launchers, keep them from
+starting again and see that none is left; upgrade the controller first, with every worker and launcher
+still stopped; and upgrade no state directory or run root until the controller has passed its drain check
+and finished the upgrade.
+
+The upgrade makes the journal's and the mark's directories where they are missing, closed, and then:
+
+1. writes the mark as `upgrading` with a new journal id;
+2. migrates the catalogue in one transaction, which records that id;
+3. writes the journal under the temporary name `.journal-upgrade.<journal id>.tmp`: `init`, then one entry
+   that inserts every row of every counted table as it is, credentials in their void form (the catalogue
+   keeps them, so tokens go on working), with the facts of every registration and its current, dead and
+   revoked keys, every reservation, acceptance and verdict, every command with its answer, a1's included,
+   and every hold. What b1 never recorded, a request id, a principal or a clock reading, is `null`;
+4. syncs that file, names it and syncs its directory, then stores position 2 and its digest in the
+   catalogue;
+5. writes the mark as `ready`.
+
+A kill, a power loss or a failed step leaves what the next start finishes with the same journal id (row 2),
+or, before the first mark, b1's stores. A journal that an earlier try named is taken only if it is the one
+that the catalogue gives; another catalogue in its place is refused `upgrade_unfinished`, and so is a
+catalogue that was lost in between: nothing is initialised in its place. The offline tool writes nothing
+while the mark says `upgrading`.
 
 ### How the stores are made
 

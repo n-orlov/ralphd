@@ -15,6 +15,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import NoReturn
 
+from ralphd.dist.protocol import upgrade
 from ralphd.dist.protocol.durable import REAL, Filesystem, UnreadableRecord
 from ralphd.dist.store import classify as cls
 from ralphd.dist.store import journal as journal_mod
@@ -22,11 +23,13 @@ from ralphd.dist.store import mark as mark_mod
 
 B1_SCHEMA = 2  # the catalogue b1 leaves
 SCHEMA = 3  # the catalogue that holds its position in the journal
+UPGRADED_ENTRIES = 2  # of the journal that an upgrade makes: `init` and the one with every row
 
 NOT_INITIALISED = "not_initialised"
 ALREADY_INITIALISED = "already_initialised"
 INIT_UNFINISHED = "init_unfinished"
 UPGRADE_UNFINISHED = "upgrade_unfinished"
+UPGRADE_NEEDS_DRAIN = upgrade.UNDRAINED
 MARK_MISSING = "mark_missing"
 MARK_BEHIND = "mark_behind"
 JOURNAL_MISSING = "journal_missing"
@@ -45,6 +48,7 @@ START_REASONS: tuple[str, ...] = (
     mark_mod.NEWER,
     INIT_UNFINISHED,
     UPGRADE_UNFINISHED,
+    UPGRADE_NEEDS_DRAIN,
     NOT_INITIALISED,
     ALREADY_INITIALISED,
     MARK_MISSING,
@@ -93,6 +97,7 @@ class Catalogue:
     wal_alone: bool = False  # a `-wal` without its catalogue
     initial: bool = False  # exactly what `--init` makes, with no later change, in a `-wal` neither
     fits: bool | None = None  # row 14: whether the last entry applies to a private copy; None: not tried
+    undrained: str | None = None  # of b1's catalogue: the refusal of its upgrade, which b1 has to drain it for
 
 
 @dataclass(frozen=True)
@@ -182,19 +187,27 @@ def _row_2(found: Found) -> Verdict | None:
         return None
     reading, catalogue = found.journal, found.catalogue
     needs = []
-    if reading is not None and not (
+    ours = (
         isinstance(reading, journal_mod.Reading)
         and _torn_or_whole(reading)
-        and reading.entries
+        and len(reading.entries) == UPGRADED_ENTRIES
         and _init_of(found)["journal"] == mark.journal
-    ):
+    )
+    if reading is not None and not ours:
         needs.append(f"no journal at {found.paths.journal}, or the one of this upgrade")
+    position = catalogue.position
+    if position is not None and not (
+        ours and position == UPGRADED_ENTRIES and reading.entries[-1].digest == catalogue.digest  # type: ignore[union-attr]
+    ):
+        needs.append(f"the journal that the catalogue {found.paths.catalogue} holds its position in")
     untouched = catalogue.schema_version == B1_SCHEMA and catalogue.journal_id is None
     if not (catalogue.reason is None and (untouched or catalogue.journal_id == mark.journal)):
         needs.append(f"at {found.paths.catalogue} b1's catalogue or the one this upgrade migrated")
     if found.init:
         needs.append("an ordinary start to continue it, not `--init`")
     if not needs:
+        if untouched and catalogue.undrained is not None:  # b1 ran on it again
+            return _refuse(2, UPGRADE_NEEDS_DRAIN, catalogue.undrained)
         return Verdict(2, CONTINUE_UPGRADE)
     return _refuse(
         2,
@@ -214,6 +227,8 @@ def _row_3(found: Found) -> Verdict | None:
             text += f", but a `-wal` of the catalogue {found.paths.catalogue}"
         return _refuse(3, NOT_INITIALISED, f"{text}: only `--init` makes the stores, and only where none is")
     if catalogue.reason is None and catalogue.schema_version == B1_SCHEMA:
+        if catalogue.undrained is not None:
+            return _refuse(3, UPGRADE_NEEDS_DRAIN, catalogue.undrained)
         return Verdict(3, UPGRADE)
     text = f"no mark at {found.paths.mark} beside the catalogue {found.paths.catalogue}"
     if catalogue.schema_version == 1:

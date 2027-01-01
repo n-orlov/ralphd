@@ -117,7 +117,7 @@ def _never(found: startup.Found) -> NoReturn:
 
 def _initialise(found: startup.Found, making: _Making) -> str:
     mark = mark_mod.Mark(mark_mod.INITIALISING, uuid.uuid4().hex, catalogue=uuid.uuid4().hex)
-    _write_mark(found.paths, mark, making.fs)
+    write_mark(found.paths, mark, making.fs)
     return _make(found.paths, mark, making)
 
 
@@ -125,16 +125,16 @@ def _begin_again(found: startup.Found, making: _Making) -> str:
     paths, mark, fs = found.paths, found.mark, making.fs
     assert isinstance(mark, mark_mod.Mark) and mark.catalogue is not None
     # what was read may not be durable yet: the mark, then the names of the stores
-    _write_mark(paths, mark, fs)
+    write_mark(paths, mark, fs)
     fs.fsync_dir(os.path.dirname(paths.journal))
     fs.fsync_dir(os.path.dirname(paths.catalogue))
-    _remove(fs, _journal_temporary(paths, mark))
+    remove(fs, _journal_temporary(paths, mark))
     temporary = _catalogue_temporary(paths, mark)
-    _remove(fs, *(f"{temporary}{suffix}" for suffix in _SIDE_FILES), temporary)
+    remove(fs, *(f"{temporary}{suffix}" for suffix in _SIDE_FILES), temporary)
     # the catalogue's side files before it, and it before the journal
-    _remove(fs, *(f"{paths.catalogue}{suffix}" for suffix in _SIDE_FILES))
-    _remove(fs, paths.catalogue)
-    _remove(fs, paths.journal)
+    remove(fs, *(f"{paths.catalogue}{suffix}" for suffix in _SIDE_FILES))
+    remove(fs, paths.catalogue)
+    remove(fs, paths.journal)
     return _make(paths, mark, making)
 
 
@@ -146,9 +146,9 @@ def _keep(found: startup.Found, fs: Filesystem) -> str:
     return startup.keep_id(found)
 
 
-def _write_mark(paths: startup.Paths, mark: mark_mod.Mark, fs: Filesystem) -> None:
-    """Write the ``initialising`` mark, after removing what cut replacements of a mark left: the
-    directory's sync in the replacement confirms the removals too."""
+def write_mark(paths: startup.Paths, mark: mark_mod.Mark, fs: Filesystem) -> None:
+    """Write the first mark of `--init` or of the upgrade, after removing what cut replacements of a mark
+    left: the directory's sync in the replacement confirms the removals too."""
     directory = os.path.dirname(paths.mark)
     of_the_mark = f".{os.path.basename(paths.mark)}."
     for name in fs.list_dir(directory):
@@ -165,7 +165,7 @@ def _catalogue_temporary(paths: startup.Paths, mark: mark_mod.Mark) -> str:
     return os.path.join(os.path.dirname(paths.catalogue), f".catalogue-init.{mark.catalogue}.tmp")
 
 
-def _remove(fs: Filesystem, *paths: str) -> None:
+def remove(fs: Filesystem, *paths: str) -> None:
     """Remove what is at `paths`, all in one directory, and make that durable: also where nothing is
     there, as the removal by an earlier try may not be."""
     for path in paths:

@@ -4,6 +4,9 @@ A version 1 catalogue is migrated only when it is drained, and only when its id 
 later frame and token is sized for. `inspect_upgrade` judges a private copy, after the classification
 and a1's consistency check, so a refusal leaves the catalogue's files as they were.
 
+b1's catalogue, of version 2, is held to the same rule before it is upgraded (`b1_refusal` has the words
+for it, and the start table refuses with them).
+
 A drained catalogue has no stop, no hold, no run in the queue, no assignment without its verdict (the
 row a1 leaves of a completion beside its verdict is no reason), no unanswered command, and no node
 name or installation identity longer than A.3 allows.
@@ -46,7 +49,7 @@ def _over(text: str) -> int | None:
 
 
 def undrained(conn: sqlite3.Connection) -> list[Cause]:
-    """Every reason a consistent version 1 catalogue is not drained, each such run named."""
+    """Every reason a consistent catalogue of version 1 or 2 is not drained, each such run named."""
     found: list[Cause] = []
     for (cause,) in conn.execute("SELECT cause FROM stop"):
         found.append(Cause(f"the catalogue is stopped ({cause})", True))
@@ -73,6 +76,12 @@ def undrained(conn: sqlite3.Connection) -> list[Cause]:
     return found
 
 
+def refused_causes(conn: sqlite3.Connection) -> list[Cause]:
+    """What of `undrained` refuses the upgrade of the catalogue of `conn`, of version 1 or b1's."""
+    causes = undrained(conn)
+    return causes if causes and seam.enabled("upgrade_needs_drain") else []
+
+
 def refusal(causes: list[Cause]) -> str:
     """The controller's words: every cause, then what to do about each sort of them."""
     text = f"this catalogue {upgrade.NOT_DRAINED}: {'; '.join(c.text for c in causes)}."
@@ -90,6 +99,30 @@ def refusal(causes: list[Cause]) -> str:
     return text
 
 
+# B.5's order of the upgrade from b1, as the controller's refusal gives it
+B1_ORDER = (
+    "The order of the upgrade: submit nothing more and drain with b1 running, since only its processes can"
+    " finish their work; then stop all of b1's processes, controller, workers and launchers, keep them from"
+    " starting again, and see that none is left; upgrade the controller first, with every worker and launcher"
+    " still stopped; upgrade no state directory or run root until the controller has passed its drain check"
+    " and finished the upgrade, and until then run no new worker's `identity`, `join` or `join --rotate` over"
+    " an existing state directory"
+)
+
+
+def b1_refusal(causes: list[Cause]) -> str:
+    """The controller's words for b1's undrained catalogue: what is still to drain, apart from it what b1's
+    drain check calls permanent, and the order of the upgrade."""
+    text = "this catalogue is b1's and is not drained."
+    if drainable := [c.text for c in causes if not c.permanent]:
+        text += f" Still to drain, with b1 running: {'; '.join(drainable)}."
+    if permanent := [c.text for c in causes if c.permanent]:
+        text += (
+            f" Can't be drained, on b1 either, so this catalogue stays on b1: {'; '.join(permanent)}."
+        )
+    return f"{text} Nothing has been upgraded, and b1 may run again. {B1_ORDER}"
+
+
 def judge(conn: sqlite3.Connection, first: cls.Classification) -> cls.Classification:
     """`first`, of a catalogue that passed every other check, or the refusal to migrate it."""
     if first.schema_version != 1:
@@ -97,7 +130,7 @@ def judge(conn: sqlite3.Connection, first: cls.Classification) -> cls.Classifica
     if not _CATALOGUE_ID.match(first.catalogue_id or ""):
         reason = cls.UNSUPPORTED
         detail = f"the catalogue id {_short(first.catalogue_id or '')} is not 32 hexadecimal characters"
-    elif (causes := undrained(conn)) and seam.enabled("upgrade_needs_drain"):
+    elif causes := refused_causes(conn):
         reason, detail = upgrade.UNDRAINED, refusal(causes)
     else:
         return first

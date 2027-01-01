@@ -500,6 +500,20 @@ def test_a_node_fact_says_the_state_of_its_key(tmp_path, agreeing_stores):
     assert any("a key that is registered" in problem for problem in found), found
 
 
+def test_a_node_fact_says_no_key_only_of_a_registration_without_one(tmp_path, agreeing_stores):
+    one = Journalled(tmp_path)
+    story(one)
+    keyless = {"fact": "node", "installation": "inst-k", "name": "node-k", "public_key": None, "state": "registered"}
+    one.change(
+        [("INSERT INTO nodes (name, installation, registered_generation) VALUES ('node-k', 'inst-k', 5)", ())],
+        [keyless])
+    assert agreeing_stores.check() == []
+    one.change(facts=[{**keyless, "installation": "inst-a", "name": "node-a"}])  # it has a current key
+    agreeing_stores.damaged(one.paths.catalogue)
+    found = agreeing_stores.disagreements(one.paths.catalogue)
+    assert any("it says no key" in problem for problem in found), found
+
+
 def test_a_catalogue_declared_damaged_that_agrees_is_a_failure(tmp_path):
     one = Journalled(tmp_path)
     watch = replay.Watch(stores_agree.PRODUCT)
