@@ -1039,13 +1039,7 @@ def test_a_mark_that_cannot_be_read_stops_the_upgrade_until_the_error_has_gone(
     assert controller.served == 0
 
     fs.errors = {}
-    if journal_directory:
-        assert controller.run("start") == 0, capsys.readouterr().err
-    elif state == "no-mark":  # the upgrade makes it
-        assert controller.run("start") == 0, capsys.readouterr().err
-    else:
-        (controller.root / "journal").mkdir(mode=0o700)
-        assert controller.run("start") == 0, capsys.readouterr().err
+    assert controller.run("start") == 0, capsys.readouterr().err  # a missing directory the upgrade makes
     assert controller.served == 1
     found_mark, _ = upgraded(controller)
     assert (found_mark.journal == JOURNAL) is (state == "an-upgrading-mark")

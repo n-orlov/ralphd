@@ -294,6 +294,28 @@ LOOKS = [k for k, (step, path) in enumerate(STEPS, 1) if step == "lstat" and pat
 LOOKS = [k for k in LOOKS if STEPS[k - 2][0] != "make_dir"]
 KILLS = [f"after-{k}" for k in range(1, len(STEPS) + 1) if k not in LOOKS]
 KILLS += [f"before-{k}" for k in sorted({*LOOKS, *NAMING})]
+def _found(directory: str) -> list[tuple[str, str]]:
+    """The steps over a `directory` of ``disk`` that is there, which sync what an earlier try may have made."""
+    return [("lstat", directory), ("lstat", directory), ("fsync_dir", "."), ("lstat", "."), ("fsync_dir", ".."),
+            ("lstat", "..")]
+
+
+def _compared() -> list[tuple[str, str]]:
+    """The steps that copy the catalogue and its ``-wal``, on which the journal is compared with it."""
+    path = "../state/catalogue.db"
+    reads = [(step, path) for step in ("open_read", "read_range", "read_range", "close")]
+    wal = [(step, f"{path}-wal") for step, _ in reads]
+    return [("lstat", path), ("lstat", path), ("lstat", f"{path}-wal"), *reads, *wal]
+
+
+# the seam's steps of the rest of an upgrade whose journal is named and whose position is not stored
+REST: list[tuple[str, str]] = [
+    *_compared(), *_found("journal"), *_found("marks"), ("list_dir", "marks"), *_replaced(),
+    *((step, "journal/journal.jsonl") for step in ("open_append", "fsync", "close")), ("fsync_dir", "journal"),
+    *_replaced(),
+]
+
+
 # name: the statement of the catalogue's connection before which the process is killed, and the how-manieth
 STATEMENTS = {
     "in-the-migration": ("UPDATE catalogue_meta SET journal_id", 1),

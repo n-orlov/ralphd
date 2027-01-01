@@ -11,8 +11,8 @@ from ralphd.testing.distfake import needs
 needs.require_websockets()
 
 from tests.component.distributed.b1_stores import (
+    REST,
     Installation,
-    _replaced,
     _steps,
     ends_as_without,
     killed,
@@ -22,28 +22,6 @@ from tests.component.distributed.b1_stores import (
 from tests.component.distributed.test_dist_init import Stepper
 
 pytestmark = pytest.mark.component
-
-
-def _found(directory: str) -> list[tuple[str, str]]:
-    """The steps over a `directory` of ``disk`` that is there, which sync what an earlier try may have made."""
-    return [("lstat", directory), ("lstat", directory), ("fsync_dir", "."), ("lstat", "."), ("fsync_dir", ".."),
-            ("lstat", "..")]
-
-
-def _compared() -> list[tuple[str, str]]:
-    """The steps that copy the catalogue and its ``-wal``, on which the journal is compared with it."""
-    path = "../state/catalogue.db"
-    reads = [(step, path) for step in ("open_read", "read_range", "read_range", "close")]
-    wal = [(step, f"{path}-wal") for step, _ in reads]
-    return [("lstat", path), ("lstat", path), ("lstat", f"{path}-wal"), *reads, *wal]
-
-
-# the seam's steps of the rest of an upgrade whose journal is named and whose position is not stored
-REST: list[tuple[str, str]] = [
-    *_compared(), *_found("journal"), *_found("marks"), ("list_dir", "marks"), *_replaced(),
-    *((step, "journal/journal.jsonl") for step in ("open_append", "fsync", "close")), ("fsync_dir", "journal"),
-    *_replaced(),
-]
 
 
 def test_the_steps_of_the_rest_of_an_upgrade_are_those_that_are_killed(tmp_path, capsys):

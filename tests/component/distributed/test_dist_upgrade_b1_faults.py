@@ -23,6 +23,7 @@ from ralphd.testing.distfake.crashes import LOST, Loss
 from tests.component.distributed.b1_stores import (
     ACTIONS,
     LOSSES,
+    REST,
     STEPS,
     Installation,
     _steps,
@@ -57,6 +58,29 @@ def test_a_step_that_fails_ends_the_upgrade_and_the_next_start_finishes(
     assert one.served == 0
     if loss is not None:
         fs.power_loss(loss)
+    ends_as_without(one, capsys, without_a_kill)
+
+
+@pytest.mark.parametrize("loss", ["killed", "power-lost"])
+@pytest.mark.parametrize("k", range(1, len(REST) + 1), ids=[f"{k}-{s[0]}" for k, s in enumerate(REST, 1)])
+def test_a_step_of_the_rest_that_fails_ends_it_and_the_next_start_finishes(
+    tmp_path, capsys, without_a_kill, k, loss  # noqa: F811
+):
+    one = Installation(tmp_path / "one")
+    killed(one, "ahead-of-the-position")
+    fs = Stepper(one.disk)
+    found = reading.read(one.paths, init=False, migrations=MIGRATIONS, fs=fs)
+    fs.begin()
+    fs.broken = k
+    # a file that is open says "not found" as a failure, never as an absence
+    if REST[k - 1][0] in ("read_range", "fsync", "close"):
+        fs.broken_with = errno.ENOENT
+    with pytest.raises(FAILED):
+        from_b1.continue_upgrade(found, migrations=MIGRATIONS, now=lambda: 7, fs=fs)
+    assert _steps(fs.steps)[k - 1] == REST[k - 1]
+    assert one.served == 0
+    if LOSSES[loss] is not None:
+        fs.power_loss(LOSSES[loss])
     ends_as_without(one, capsys, without_a_kill)
 
 
