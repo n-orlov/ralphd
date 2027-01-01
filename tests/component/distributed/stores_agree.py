@@ -16,7 +16,11 @@ from ralphd.testing.distfake import needs, replay
 
 def _entries(path: str) -> tuple[journal.Entry, ...]:
     found = journal.read(path)
-    return () if found is None else found.entries
+    if found is None:
+        return ()
+    if found.bad is not None and not found.torn_tail(0):  # a start takes none of it
+        raise ValueError(found.bad.why)
+    return found.entries
 
 
 def _empty(path: Path, catalogue_id: str, connect: store.Connect):

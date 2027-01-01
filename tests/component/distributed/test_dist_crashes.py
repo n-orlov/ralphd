@@ -20,7 +20,7 @@ from ralphd.testing.distfake.crashes import LOST, CrashFilesystem, Killed, Loss
 from ralphd.testing.distfake.fs import PowerLossFilesystem
 from tests.event_wait import scaled
 
-pytestmark = pytest.mark.component
+pytestmark = [pytest.mark.component, pytest.mark.usefixtures("journals_alone")]
 
 ID = "1" * 32
 KEPT = Loss("kept", names=True)

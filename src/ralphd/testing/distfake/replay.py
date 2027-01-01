@@ -4,13 +4,13 @@ The harness takes nothing of the product's store or controller (the import bound
 hands in how a journal is read and how an empty schema 3 catalogue is made (`Product`), and hooks the
 watch to the product (`tests/component/distributed/stores_agree.py`).
 
-`judge` runs the statements of a journal's entries, from the first to the one the catalogue says it
-holds, into an empty schema 3 catalogue and compares the counted tables (`counted.EXCEPTIONS` says
-which writes are not counted). Credentials are void in the replay, and a1's generation is not
-compared. While it runs it judges each statement: its mark, what it reads, that it asks for no clock
-or random value, and that it writes out the numbers SQLite would else choose. After each entry it
-looks up what the entry's facts say in the rows. At the end the last facts still agree with them, and
-every row that means a fact has had one.
+`judge` runs the statements of all entries of a journal, from the first, into an empty schema 3 catalogue
+and compares the counted tables (`counted.EXCEPTIONS` says which writes are not counted). A catalogue that
+lacks entries is reported, and so is one whose journal is gone: the position it says is no excuse.
+Credentials are void in the replay, and a1's generation is not compared. While it runs it judges each
+statement: its mark, what it reads, that it asks for no clock or random value, and that it writes out the
+numbers SQLite would else choose. After each entry it looks up what the entry's facts say in the rows. At
+the end the last facts still agree with them, and every row that means a fact has had one.
 
 An audit row that no entry has is excepted only when the counted-refusal writer made it
 (`counted.EXCEPTIONS.writer`): an ordinary refused write makes such rows too. So the watch stands in
@@ -19,13 +19,15 @@ the ledger's transitions, tells that writer by the module of its decision, and k
 then they are reported.
 
 `Watch` stands at the end of every distributed component test (the directory's `conftest.py`): it
-judges every journal and catalogue the test leaves, so a scenario asks for nothing. Its `damaged` is for the
-tests of the stores that make them disagree on purpose. It also asks, of a running controller, that a
-live epoch without a link has an outage (`live_without_link`).
+judges every journal and catalogue the test leaves, so a scenario asks for nothing. A test that leaves
+another state on purpose says so, and its stores are judged still: `crashed` (the last commit may be
+lost), `older` (a copy from before) and `damaged` (the two disagree). It also asks, of a running
+controller, that a live epoch without a link has an outage (`live_without_link`).
 """
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import os
 import re
@@ -34,7 +36,7 @@ import sqlite3
 import stat
 import tempfile
 from collections import Counter
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -423,6 +425,11 @@ def unmeant(conn: sqlite3.Connection, named: Named) -> list[str]:
     return problems
 
 
+# how a catalogue stands to the journal's last entry: it holds it, or the test says that the file is a copy
+# from before it, or that a crash came between the commit of the mark and the catalogue's
+CURRENT, OLDER, CRASHED = "current", "older", "crashed"
+
+
 # --- the replay and the comparison ----------------------------------------------------------------------
 
 
@@ -514,36 +521,63 @@ def _first_admin_mark(replayed: sqlite3.Connection, ours: list[dict], theirs: li
         theirs[0]["first_admin_generation"] = None
 
 
+def _rest(entries: Sequence[Entry], live: sqlite3.Connection, position: int) -> list[str]:
+    """Write the entry that a crash kept from the catalogue into `live`, a private copy of it, as the next
+    start does: what its statements say, the excepted ones too, and its place."""
+    for entry in entries[position:]:
+        try:
+            for one in entry.statements:
+                live.execute(one.sql, one.params)
+        except sqlite3.Error as exc:
+            return [f"entry {entry.position} cannot run in the catalogue, which lacks it: {exc}"]
+    return []
+
+
+def _replayed(
+    product: Product, path: Path, catalogue_id: str, entries: Sequence[Entry]
+) -> tuple[sqlite3.Connection, list[str]]:
+    path.touch()
+    conn = product.empty(path, catalogue_id, connect)
+    conn.execute("PRAGMA synchronous=OFF")
+    return conn, _replay(conn, entries)
+
+
 def judge(
     product: Product, entries: Sequence[Entry], live: sqlite3.Connection, scratch: str | os.PathLike[str],
-    refused: Collection[tuple[Any, ...]] = (),
+    refused: Collection[tuple[Any, ...]] = (), stands: str = CURRENT,
 ) -> list[str]:
-    """What is wrong between the journal `entries` and the catalogue `live`, which holds a position in it.
-    `scratch` is an empty directory for the replay's catalogue, and `refused` are the rows of `audit_log`
-    that the counted-refusal writer made."""
+    """What is wrong between the whole journal `entries` and `live`, a private copy of the catalogue. It holds
+    the last entry, unless it is said to stand otherwise (`OLDER`, `CRASHED`); the entries past it are judged
+    in every case. `scratch` is an empty directory for the replay's catalogue, and `refused` are the rows of
+    `audit_log` that the counted-refusal writer made."""
     position, digest, catalogue_id = live.execute(
         "SELECT position, digest, catalogue_id FROM catalogue_meta WHERE id = 1"
     ).fetchone()
     if position > len(entries):
         return [f"the catalogue is at entry {position}, and the journal has {len(entries)}"]
-    if entries[position - 1].digest != digest:
+    if position < 1 or entries[position - 1].digest != digest:
         return [f"the catalogue has another digest than the journal at entry {position}"]
-    path = Path(scratch) / "replay.db"
-    path.touch()
-    replayed = product.empty(path, catalogue_id, connect)
+    behind = len(entries) - position
+    replayed, problems = _replayed(product, Path(scratch) / "replay.db", catalogue_id, entries)
     try:
-        replayed.execute("PRAGMA synchronous=OFF")
-        problems = _replay(replayed, entries[:position])
         if any("cannot run in the replay" in problem for problem in problems):
             return problems
+        if stands == OLDER and behind:
+            replayed.close()
+            replayed, _ = _replayed(product, Path(scratch) / "older.db", catalogue_id, entries[:position])
+        elif stands == CRASHED and behind == 1:
+            problems += _rest(entries, live, position)
+        elif behind:
+            problems.append(f"the catalogue is at entry {position}, and the journal has {len(entries)}: it lacks"
+                            f" {behind}")
         return problems + _compare(replayed, live, refused)
     finally:
+        live.rollback()  # of `_rest`
         replayed.close()
 
 
 # --- the stores a test leaves ---------------------------------------------------------------------------
 
-Journals = Mapping[str, list[Sequence[Entry]]]  # catalogue id -> the entries of each journal there is of it
 Refused = Mapping[str, Collection[tuple[Any, ...]]]  # catalogue id -> the counted-refusal writer's audit rows
 
 
@@ -558,52 +592,71 @@ def _is_database(path: str) -> bool:
 
 
 def _entries(product: Product, path: str) -> Sequence[Entry]:
-    """The entries of the journal at `path`, none of what a start would not read."""
+    """The entries of the journal at `path`, none where a start reads none."""
     try:
         if not stat.S_ISREG(os.lstat(path).st_mode):
             return ()
         return product.entries(path)
-    except Exception:  # an unreadable journal is refused by a start, and judged by the start's tests
+    except Exception:  # unreadable: a catalogue that holds a position in it is reported
         return ()
 
 
-def _judge_file(product: Product, path: str, journals: Journals, refused: Refused) -> list[str]:
-    """What is wrong between the database at `path` and every journal of its catalogue; empty when one
-    of them agrees with it, and for a file that no journal is about."""
+def _catalogue_of(entries: Sequence[Entry]) -> str:
+    return entries[0].facts[0]["catalogue"]
+
+
+def _heads(journals: Sequence[Sequence[Entry]]) -> list[Sequence[Entry]]:
+    """Those of `journals`, all of one catalogue, that no other one continues: of an older copy and the
+    journal it is from, the journal."""
+    def continues(one: Sequence[Entry], other: Sequence[Entry]) -> bool:
+        return len(other) > len(one) and other[len(one) - 1].digest == one[-1].digest
+
+    return [one for one in journals if not any(continues(one, other) for other in journals)]
+
+
+@contextlib.contextmanager
+def _opened(path: str) -> Iterator[sqlite3.Connection | None]:
+    """A private copy of the schema 3 catalogue at `path` that holds a position in a journal; None for
+    any other file."""
+    if not _is_database(path):
+        yield None
+        return
     with tempfile.TemporaryDirectory() as scratch:
         copy = os.path.join(scratch, "live.db")
         try:
             shutil.copyfile(path, copy)
             if os.path.isfile(f"{path}-wal"):
                 shutil.copyfile(f"{path}-wal", f"{copy}-wal")
-            live = sqlite3.connect(copy)
-        except (OSError, sqlite3.Error):
-            return []
+        except OSError:
+            yield None
+            return
+        live = sqlite3.connect(copy)
         try:
             try:
-                version, catalogue_id, position = live.execute(
-                    "SELECT schema_version, catalogue_id, position FROM catalogue_meta WHERE id = 1"
+                version, position = live.execute(
+                    "SELECT schema_version, position FROM catalogue_meta WHERE id = 1"
                 ).fetchone()
             except (sqlite3.Error, TypeError):
-                return []  # not a catalogue that holds a position in a journal
-            if version != 3 or position is None:
-                return []
-            found: list[str] = []
-            for number, entries in enumerate(journals.get(catalogue_id, ())):
-                beside = os.path.join(scratch, str(number))
-                os.mkdir(beside)
-                problems = judge(product, entries, live, beside, refused.get(catalogue_id, ()))
-                if not problems:
-                    return []
-                found = found or problems
-            return found
+                version = position = None
+            yield live if version == 3 and position is not None else None
         finally:
             live.close()
 
 
-def _disagreements(product: Product, path: str, journals: Journals, refused: Refused) -> list[str]:
-    # no journal: nothing to replay, and no file is opened
-    return _judge_file(product, path, journals, refused) if journals and _is_database(path) else []
+def _judge_file(
+    product: Product, live: sqlite3.Connection, journals: Sequence[Sequence[Entry]], refused: Refused, stands: str
+) -> list[str]:
+    """What is wrong between the catalogue `live` and those of `journals` that are about it; empty when one
+    of them agrees with it."""
+    [catalogue_id] = live.execute("SELECT catalogue_id FROM catalogue_meta WHERE id = 1").fetchone()
+    found: list[str] = []
+    for entries in _heads([one for one in journals if _catalogue_of(one) == catalogue_id]):
+        with tempfile.TemporaryDirectory() as scratch:
+            problems = judge(product, entries, live, scratch, refused.get(catalogue_id, ()), stands)
+        if not problems:
+            return []
+        found = found or problems
+    return found or ["no journal that can be read is about this catalogue, which holds a position in one"]
 
 
 def audit_rows(view: Any, writes: Sequence[Any]) -> list[tuple[Any, ...]]:
@@ -655,13 +708,15 @@ class Watch:
         self.product = product
         self.found: list[str] = []  # of the running controllers
         self.roots: list[Path] = []  # whose journals and catalogues are judged at the end
-        self._pairs: set[tuple[str, str]] = set()  # the journal and catalogue a start or `--init` read
+        self.journals_alone = False  # a test of the journal itself says that it makes no catalogue beside one
+        self._pairs: dict[str, str] = {}  # a catalogue -> the journal that the last start or `--init` read with it
         self._damaged: set[str] = set()
+        self._stands: dict[str, str] = {}  # the catalogues that are not said to hold the journal's last entry
         self._refused: dict[str, set[tuple[Any, ...]]] = {}
 
     def note(self, journal_path: str | os.PathLike[str], catalogue: str | os.PathLike[str]) -> None:
         """A start or `--init` read these stores."""
-        self._pairs.add((os.fspath(journal_path), os.fspath(catalogue)))
+        self._pairs[os.path.realpath(catalogue)] = os.path.realpath(journal_path)
 
     def look(self, controller: Any, ledger: Any) -> None:
         """A running controller, after its start or after a complete transition."""
@@ -691,10 +746,20 @@ class Watch:
         is a failure when the two agree at the end."""
         self._damaged.add(os.path.realpath(catalogue))
 
-    def _stores(self) -> tuple[dict[str, list[Sequence[Entry]]], set[str]]:
-        """The entries of the journals there are, by their catalogue, and the databases there are."""
-        journals = {os.path.realpath(path) for path, _ in self._pairs}
-        databases = {os.path.realpath(path) for _, path in self._pairs}
+    def older(self, catalogue: str | os.PathLike[str]) -> None:
+        """The test made this copy of a catalogue before later entries. It agrees with the journal up to its
+        own position. A catalogue that a start reads is no such copy, whatever is said of it."""
+        self._stands[os.path.realpath(catalogue)] = OLDER
+
+    def crashed(self, catalogue: str | os.PathLike[str]) -> None:
+        """The test may end between the commit of the mark and this catalogue's: it may lack the last entry, and
+        agrees with the journal once that is applied, as the next start does. Or within `--init`: beside a
+        journal of its first entry alone there may be no catalogue yet."""
+        self._stands[os.path.realpath(catalogue)] = CRASHED
+
+    def _stores(self) -> tuple[dict[str, Sequence[Entry]], set[str]]:
+        """The entries of each journal there is, by its path, and the databases there are."""
+        journals, databases = set(self._pairs.values()), set(self._pairs)
         for root in self.roots:
             for directory, _, files in os.walk(root):
                 for name in files:
@@ -703,24 +768,53 @@ class Watch:
                         journals.add(path)
                     elif not name.endswith(("-wal", "-shm")):
                         databases.add(path)
-        of_catalogue: dict[str, list[Sequence[Entry]]] = {}
-        for path in sorted(journals):
-            if entries := _entries(self.product, path):
-                of_catalogue.setdefault(entries[0].facts[0]["catalogue"], []).append(entries)
-        return of_catalogue, databases
+        found = {path: _entries(self.product, path) for path in sorted(journals)}
+        return {path: entries for path, entries in found.items() if entries}, databases
+
+    def _judged(self, path: str, journals: Mapping[str, Sequence[Entry]]) -> list[str]:
+        """What is wrong with the database at `path`: with the journal that was read with it, or with one of
+        all there are, where no start of this process read it."""
+        stands = self._stands.get(path, CURRENT)
+        if path not in self._pairs:
+            theirs = list(journals.values())
+        elif stands == OLDER:
+            return ["the test says that it is an older copy, and a start reads it"]
+        else:
+            theirs = [entries for own, entries in journals.items() if own == self._pairs[path]]
+        with _opened(path) as live:
+            if live is not None:
+                return _judge_file(self.product, live, theirs, self._refused, stands)
+        unfinished = stands == CRASHED and not os.path.lexists(path) and all(len(one) == 1 for one in theirs)
+        if path in self._pairs and theirs and not unfinished:
+            return [f"no catalogue that can be compared with the {len(theirs[0])} entries of its journal"]
+        return []
 
     def disagreements(self, catalogue: str | os.PathLike[str]) -> list[str]:
         """What is wrong now between the catalogue at this path and its journal."""
-        return _disagreements(self.product, os.path.realpath(catalogue), self._stores()[0], self._refused)
+        return self._judged(os.path.realpath(catalogue), self._stores()[0])
 
     def check(self) -> list[str]:
         """What is wrong with the running controllers looked at so far and with the stores as they are."""
         journals, databases = self._stores()
         problems = list(dict.fromkeys(self.found))
         for path in sorted(databases | self._damaged):
-            found = _disagreements(self.product, path, journals, self._refused)
+            found = self._judged(path, journals)
             if path not in self._damaged:
                 problems += [f"{path}: {problem}" for problem in found]
             elif not found:
                 problems.append(f"{path}: the test says that it and its journal disagree, and they agree")
-        return problems
+        return problems if self.journals_alone else problems + self._bereft(journals, databases)
+
+    def _bereft(self, journals: Mapping[str, Sequence[Entry]], databases: Collection[str]) -> list[str]:
+        """The journals that no start of this process read and that no catalogue there is belongs to: their
+        controller ran in another process, and its catalogue is gone. Of the others `_judged` tells."""
+        about: set[str] = set()
+        unread = {path: entries for path, entries in journals.items() if path not in self._pairs.values()}
+        for path in databases if unread else ():
+            with _opened(path) as live:
+                if live is not None:
+                    about.update(live.execute("SELECT catalogue_id FROM catalogue_meta WHERE id = 1").fetchone())
+        return [
+            f"{path}: no catalogue that can be compared with the {len(entries)} entries of this journal"
+            for path, entries in unread.items() if _catalogue_of(entries) not in about
+        ]

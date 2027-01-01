@@ -55,10 +55,12 @@ def faults(steps: list[tuple[str, str]]) -> list[tuple[int, int]]:
 
 
 @pytest.mark.parametrize("what", THERE)
-def test_a_failed_reading_is_no_missing_store_and_changes_nothing(tmp_path, what):
+def test_a_failed_reading_is_no_missing_store_and_changes_nothing(tmp_path, agreeing_stores, what):
     make, refused_for = THERE[what]
     world = World(tmp_path)
     make(world)
+    if what in ("a-change-only-in-the-wal-without-the-journal", "one-behind", "a-catalogue-alone"):
+        agreeing_stores.damaged(world.paths.catalogue)
     held, ids = world.files(), world.ids()
     world.fs.begin()
     reading.read(world.paths, init=True, migrations=MIGRATIONS, fs=world.fs)
@@ -83,10 +85,11 @@ def test_a_failed_reading_is_no_missing_store_and_changes_nothing(tmp_path, what
 
 @pytest.mark.parametrize("code", [errno.EIO, errno.ENOENT], ids=["EIO", "ENOENT"])
 @pytest.mark.parametrize("nth", [1, 2], ids=["the-first-copy", "the-copy-for-the-last-entry"])
-def test_a_catalogue_that_cannot_be_copied_is_unreadable(tmp_path, nth, code):
+def test_a_catalogue_that_cannot_be_copied_is_unreadable(tmp_path, agreeing_stores, nth, code):
     world = World(tmp_path)
     world.init()
     one_behind(world)
+    agreeing_stores.damaged(world.paths.catalogue)
     world.fs.begin()
     world.fs.fail_once("close", world.paths.catalogue, nth, code)
     found = reading.read(world.paths, init=False, migrations=MIGRATIONS, fs=world.fs)
@@ -102,8 +105,9 @@ LEFT = {**UNFINISHED, "both-stores-named": NAMED["both-stores-named"]}
 
 @pytest.mark.parametrize("part", range(SLICES))
 @pytest.mark.parametrize("which", LEFT)
-def test_a_retry_with_a_step_that_fails_is_finished_by_the_next(tmp_path, which, part):
+def test_a_retry_with_a_step_that_fails_is_finished_by_the_next(tmp_path, agreeing_stores, which, part):
     left = left_by_the_first(tmp_path / "left", LEFT[which])
+    agreeing_stores.crashed(left.paths.catalogue)  # copied as it is, and never finished itself
     ids = left.ids()
 
     def over(name: str) -> World:

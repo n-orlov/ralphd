@@ -165,6 +165,12 @@ def agreeing_stores(request, monkeypatch):
     yield from stores_agree.to_the_end(root, monkeypatch)
 
 
+@pytest.fixture
+def journals_alone(agreeing_stores):
+    """For a test of the journal itself, which makes no catalogue beside it. Elsewhere one is missed."""
+    agreeing_stores.journals_alone = True
+
+
 @pytest.fixture(autouse=True)
 def judging(monkeypatch):
     """The oracle's watch over the test. A test that shows it at work clears its `found`."""

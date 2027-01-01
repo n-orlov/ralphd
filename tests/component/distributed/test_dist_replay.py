@@ -9,7 +9,9 @@ the check that judges them here.
 from __future__ import annotations
 
 import ast
+import os
 import re
+import shutil
 import sqlite3
 from pathlib import Path
 
@@ -509,8 +511,14 @@ def test_a_catalogue_declared_damaged_that_agrees_is_a_failure(tmp_path):
 # --- the end of an ordinary scenario -----------------------------------------------------------------
 
 def scenario(tmp_path: Path, short: Path) -> Journalled:
-    """The stores of `--init`, a node and a job, and a start of the controller on them by its command."""
+    """The stores of `--init`, a node and a job, and a start of the controller on them by its command.
+    `short` keeps the catalogue as it was at each position."""
     one = Journalled(tmp_path)
+
+    def keep(position: int) -> None:
+        shutil.copyfile(one.paths.catalogue, short / f"at-{position}.db")
+
+    keep(1)
     config = {
         "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": one.paths.catalogue,
         "admin_socket": str(short / "s"), "heartbeat_interval": 5, "heartbeat_deadline": 15,
@@ -525,7 +533,9 @@ def scenario(tmp_path: Path, short: Path) -> Journalled:
         served.append(ledger.read(lambda view: view.one("SELECT COUNT(*) FROM queue"))[0])
 
     one.change(*node())
+    keep(2)
     one.change(submission())
+    keep(3)
     assert command.main([str(path)], serve=serve, stores=stores, migrations=store.JOURNALLED) == 0
     assert served == [1]
     return one
@@ -543,6 +553,151 @@ def test_the_end_of_an_ordinary_scenario_reports_a_disagreement(
     with pytest.raises(AssertionError, match=r"queue \['position', 'job_id', 'node'\] differs"):
         next(end)
     agreeing_stores.damaged(one.paths.catalogue)  # this test's own end sees it too, and is told
+
+
+def an_older_schema(one: Journalled, kept: Path) -> None:
+    os.unlink(one.paths.catalogue)
+    Path(one.paths.catalogue).touch()
+    store.create_catalogue(one.paths.catalogue, manifests.CATALOGUE, store.JOURNALLED[:2]).close()
+
+
+def older_stores_beside(one: Journalled, kept: Path) -> None:
+    """The first catalogue put back, and a backup of the journal from its time, which agrees with it."""
+    shutil.copyfile(kept / "at-1.db", one.paths.catalogue)
+    (one.root / "backup").mkdir()
+    first = Path(one.paths.journal).read_bytes().splitlines(keepends=True)[0]
+    (one.root / "backup" / journal.NAME).write_bytes(first)
+
+
+def a_wrong_fact_past_the_catalogue(one: Journalled, kept: Path) -> None:
+    """The last entry's fact names another key than its rows, and the catalogue is the one before it."""
+    statements, facts = node("node-b")
+    one.change(statements, [{**facts[0], "public_key": "bb"}])
+    shutil.copyfile(kept / "at-3.db", one.paths.catalogue)
+
+
+# what an ordinary scenario leaves behind of its stores, after a start that took them -> what its end says
+LEAVES = {
+    "a-catalogue-two-behind": (
+        lambda one, kept: shutil.copyfile(kept / "at-1.db", one.paths.catalogue),
+        r"at entry 1, and the journal has 3: it lacks 2(.|\n)*jobs \[(.|\n)*queue \["),
+    "a-catalogue-one-behind": (
+        lambda one, kept: shutil.copyfile(kept / "at-2.db", one.paths.catalogue),
+        r"at entry 2, and the journal has 3: it lacks 1(.|\n)*jobs \[(.|\n)*queue \["),
+    "a-catalogue-behind-and-a-journal-as-old": (older_stores_beside, "at entry 1, and the journal has 3"),
+    "a-wrong-fact-past-the-catalogue": (a_wrong_fact_past_the_catalogue, r"entry 4, fact `node`: a key that is"),
+    "a-catalogue-of-an-older-schema": (an_older_schema, "no catalogue that can be compared with the 3 entries"),
+    "no-catalogue": (
+        lambda one, kept: os.unlink(one.paths.catalogue), "no catalogue that can be compared with the 3 entries"),
+    "no-journal": (lambda one, kept: os.unlink(one.paths.journal), "no journal that can be read"),
+    "a-journal-with-a-bad-line-before-its-end": (
+        lambda one, kept: Path(one.paths.journal).write_bytes(
+            Path(one.paths.journal).read_bytes().replace(b'"position":2', b'"position":7')),
+        "no journal that can be read"),
+}
+
+
+@pytest.mark.parametrize("what", LEAVES)
+def test_the_end_of_an_ordinary_scenario_looks_at_every_entry_of_the_journal(
+        agreeing_stores, tmp_path_factory, monkeypatch, what):
+    """What a start took and the scenario then loses or puts back hides no committed entry."""
+    leave, words = LEAVES[what]
+    root, short = tmp_path_factory.mktemp("ordinary"), tmp_path_factory.mktemp("s")
+    end = stores_agree.to_the_end(root, monkeypatch)
+    watch = next(end)
+    one = scenario(root, short)
+    assert watch.check() == []
+    leave(one, short)
+    with pytest.raises(AssertionError, match=words):
+        next(end)
+    agreeing_stores.damaged(one.paths.catalogue)
+
+
+def lost_commit(one: Journalled, *change) -> None:
+    """What a kill between the mark and the catalogue's commit leaves of this change."""
+    before = Path(one.paths.catalogue).read_bytes()
+    one.change(*change)
+    Path(one.paths.catalogue).write_bytes(before)
+
+
+def test_a_commit_that_a_crash_lost_is_judged_with_the_entry_that_the_next_start_applies(tmp_path, agreeing_stores):
+    one = Journalled(tmp_path)
+    one.change(*node())
+    agreeing_stores.crashed(one.paths.catalogue)
+    assert agreeing_stores.check() == []  # the crash may have come before the change, or after all of it
+    lost_commit(one, submission())
+    assert agreeing_stores.check() == []
+
+
+def test_an_init_that_a_crash_ended_may_have_named_its_journal_alone(tmp_path, agreeing_stores):
+    one = Journalled(tmp_path)
+    os.unlink(one.paths.catalogue)
+    [found] = agreeing_stores.check()
+    assert "no catalogue that can be compared with the 1 entries" in found
+    agreeing_stores.crashed(one.paths.catalogue)
+    assert agreeing_stores.check() == []
+
+
+def test_a_journal_whose_controller_ran_elsewhere_misses_its_catalogue(tmp_path, agreeing_stores):
+    """No start of this process read these stores, so only the journal says that there was a catalogue."""
+    one = Journalled(tmp_path)
+    one.change(*node())
+    watch = replay.Watch(stores_agree.PRODUCT)
+    watch.roots.append(tmp_path)
+    assert watch.check() == []
+    os.unlink(one.paths.catalogue)
+    agreeing_stores.damaged(one.paths.catalogue)
+    [found] = watch.check()
+    assert "no catalogue that can be compared with the 2 entries of this journal" in found
+    watch.journals_alone = True
+    assert watch.check() == []
+
+
+CRASHED = {
+    "a-wrong-fact": (
+        lambda one: lost_commit(one, node("node-b")[0], [{**node("node-b")[1][0], "public_key": "bb"}]),
+        "entry 3, fact `node`"),
+    "a-row-that-no-entry-has": (lambda one: [lost_commit(one, submission()), one.run(job())], "jobs ['job_id'"),
+    "an-entry-that-does-not-apply": (
+        lambda one: [lost_commit(one, submission()), one.run(submission()[0])], "entry 3 cannot run in the catalogue"),
+    "no-catalogue-beside-more-than-the-first-entry": (
+        lambda one: os.unlink(one.paths.catalogue), "no catalogue that can be compared with the 2 entries"),
+    "two-entries-lost": (
+        lambda one: lost_commit(one, submission()) or lost_commit(one, [job()]), "it lacks 2"),
+}
+
+
+@pytest.mark.parametrize("case", CRASHED)
+def test_a_crash_excuses_no_more_than_the_lost_commit(tmp_path, agreeing_stores, case):
+    leave, words = CRASHED[case]
+    one = Journalled(tmp_path)
+    one.change(*node())
+    agreeing_stores.crashed(one.paths.catalogue)
+    leave(one)
+    agreeing_stores.damaged(one.paths.catalogue)
+    found = agreeing_stores.disagreements(one.paths.catalogue)
+    assert any(words in problem for problem in found), found
+
+
+def test_an_older_copy_of_a_catalogue_is_judged_at_its_own_position(tmp_path, agreeing_stores):
+    """A backup that a test makes says so, and then only what its entries do not say is a difference."""
+    one = Journalled(tmp_path)
+    one.change(*node())
+    copy = tmp_path / "backup.db"
+    shutil.copyfile(one.paths.catalogue, copy)
+    one.change(submission())
+    [found] = [problem for problem in agreeing_stores.check() if "it lacks" in problem]
+    assert str(copy) in found
+    agreeing_stores.older(copy)
+    assert agreeing_stores.check() == []
+    with sqlite3.connect(copy) as conn:
+        conn.execute(*job())
+    conn.close()
+    assert any("jobs ['job_id'" in problem for problem in agreeing_stores.disagreements(copy))
+    copy.unlink()
+    agreeing_stores.older(one.paths.catalogue)  # which `--init` read
+    assert agreeing_stores.disagreements(one.paths.catalogue) != []
+    agreeing_stores.damaged(one.paths.catalogue)
 
 
 # --- a running controller ----------------------------------------------------------------------------

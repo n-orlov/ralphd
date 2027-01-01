@@ -376,6 +376,7 @@ def read(paths: Paths) -> Found:
     return Found(paths, mark.read(paths.mark), journal.read(paths.journal), at(3))
 
 
+@pytest.mark.usefixtures("journals_alone")
 def test_a_start_cuts_the_torn_tail_and_moves_the_mark(tmp_path):
     settled = startup.start(stores(tmp_path))
     assert len(settled.entries) == 3
@@ -392,6 +393,7 @@ def steps_of_a_start(root: Path) -> list[str]:
     return [step for step, _ in disk.tried]
 
 
+@pytest.mark.usefixtures("journals_alone")
 def test_a_start_that_fails_at_any_step_leaves_what_the_next_one_finishes(tmp_path):
     (tmp_path / "clean").mkdir()
     steps = steps_of_a_start(tmp_path / "clean")
@@ -415,6 +417,7 @@ def test_a_start_that_fails_at_any_step_leaves_what_the_next_one_finishes(tmp_pa
             assert mark.read(case.paths.mark) == ready(3)
 
 
+@pytest.mark.usefixtures("journals_alone")
 @pytest.mark.parametrize("lose, left", [(False, 3), (True, 2)], ids=["the new mark stays", "the old mark is back"])
 def test_a_failed_directory_sync_after_the_marks_rename_leaves_either_mark(tmp_path, lose, left):
     case = stores(tmp_path)
@@ -445,6 +448,7 @@ def rows_of(conn: sqlite3.Connection) -> tuple[list, list]:
     return (conn.execute("SELECT * FROM catalogue_meta").fetchall(), conn.execute("SELECT x FROM t").fetchall())
 
 
+@pytest.mark.usefixtures("journals_alone")
 def test_the_last_entry_is_applied_after_the_start_step(tmp_path):
     case = stores(tmp_path)
     conn = a_catalogue()
@@ -696,6 +700,13 @@ ON_FILES = {
     "catalogue-one-behind-that-does-not-fit": (
         lambda w: [one_behind(w), committed(w.paths.catalogue, ROW)], 14, "catalogue_old", AI),
 }
+# the cases that leave a journal and a catalogue which agree, or neither; the others leave them disagreeing,
+# and so does an entry past the catalogue
+AGREEING = (
+    "mark-unreadable", "mark-newer", "init-unfinished", "init-unfinished-and-changed",
+    "upgrade-of-another-journal", "a-wal-alone", "a1-catalogue", "mark-gone", "mark-of-another-journal",
+    "journal-rolled-back",
+)
 NO_JOURNAL = ("a-wal-alone", "a1-catalogue", "catalogue-alone", "journal-missing")
 TAILS = ("as-left", "a-torn-tail", "an-extra-entry")
 AUDIT_ROW = ROW.replace("VALUES (1,", "VALUES (9,")  # an uncounted row, which is in no entry
@@ -730,7 +741,7 @@ def test_a_refusal_leaves_the_bytes_of_the_stores_as_found(tmp_path, capsys, agr
     world = controller.world
     world.init()
     change(world)
-    if what == "catalogue-ahead":
+    if what not in AGREEING or tail == "an-extra-entry":
         agreeing_stores.damaged(world.paths.catalogue)
     if tail == "a-torn-tail":
         append(world, TORN)
@@ -757,10 +768,11 @@ def test_a_refusal_leaves_the_bytes_of_the_stores_as_found(tmp_path, capsys, agr
     assert controller.served == 0
 
 
-def test_a_newer_schema_that_is_only_in_the_wal_is_seen(tmp_path, capsys):
+def test_a_newer_schema_that_is_only_in_the_wal_is_seen(tmp_path, capsys, agreeing_stores):
     controller = OnFiles(tmp_path)
     world = controller.world
     world.init()
+    agreeing_stores.damaged(world.paths.catalogue)
     only_in_the_wal(world.paths.catalogue, "UPDATE catalogue_meta SET schema_version = 4")
     alone = tmp_path / "main-file-alone.db"
     shutil.copyfile(world.paths.catalogue, alone)

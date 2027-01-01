@@ -395,7 +395,9 @@ def test_a_catalogue_that_is_not_this_initialisations_is_refused_and_untouched(
     world = World(tmp_path)
     both_named(world)
     NOT_ITS_OWN[what](world.paths.catalogue)
-    if journal_there and what in ("another-digest", "another-position"):
+    # rows of an excepted table and a1's generation are no difference; nor is a file without a position
+    agreeing = ("a-later", "a-change") if journal_there else ("an-empty", "a-schema")
+    if not what.startswith(agreeing):
         agreeing_stores.damaged(world.paths.catalogue)
     if not journal_there:
         os.unlink(world.paths.journal)
@@ -451,7 +453,7 @@ def test_over_any_other_existing_store_it_refuses_and_changes_nothing(tmp_path, 
     world = World(tmp_path)
     world.init()
     change(world)
-    if what == "stores-in-use":
+    if what not in ("rows-that-no-entry-counts", "a-mark-alone", "a-wal-alone"):
         agreeing_stores.damaged(world.paths.catalogue)
     held = world.files()
     with pytest.raises(startup.Refused) as refused:
@@ -474,9 +476,11 @@ NOT_TO_BE_REMOVED = {
 
 
 @pytest.mark.parametrize("what", NOT_TO_BE_REMOVED)
-def test_a_retry_removes_nothing_that_row_1_does_not_accept(tmp_path, what):
+def test_a_retry_removes_nothing_that_row_1_does_not_accept(tmp_path, agreeing_stores, what):
     world = World(tmp_path)
     both_named(world)
+    if what != "another-journals-mark":
+        agreeing_stores.damaged(world.paths.catalogue)
     NOT_TO_BE_REMOVED[what](world)
     held = world.files()
     with pytest.raises(startup.Refused) as refused:

@@ -19,12 +19,13 @@ pytestmark = pytest.mark.component
 
 
 @pytest.mark.parametrize("variant", ["a_torn_tail_beside_a_missing_catalogue"])
-def test_guard_classify_before_write(tmp_path, capsys, variant: str) -> None:
+def test_guard_classify_before_write(tmp_path, capsys, agreeing_stores, variant: str) -> None:
     """Refusal: a start that refuses cuts no torn tail and writes nothing else."""
     controller = OnFiles(tmp_path)
     controller.world.init()
     append(controller.world, TORN)
     os.unlink(controller.paths.catalogue)
+    agreeing_stores.damaged(controller.paths.catalogue)
     held = controller.files()
 
     with nominated.transition():

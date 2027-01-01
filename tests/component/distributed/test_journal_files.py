@@ -19,6 +19,8 @@ from ralphd.dist.store.mark import Mark, MarkRefused
 from ralphd.testing.distfake.faults import FaultingFilesystem
 from ralphd.testing.distfake.fs import PowerLossFilesystem
 
+pytestmark = pytest.mark.usefixtures("journals_alone")
+
 JOURNAL = "1" * 32
 CATALOGUE = "0" * 32
 OLD = Mark(mark.READY, JOURNAL, 1, "a" * 64)
