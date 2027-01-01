@@ -15,6 +15,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from ralphd.dist.controller import facts
 from ralphd.dist.controller.ledger import View, Write
 from ralphd.dist.protocol import codec, seam
 from ralphd.dist.protocol.causes import HOLD_CAUSES, STOP_CAUSES
@@ -108,16 +109,24 @@ def hold_writes(view: View, found: Sequence[HoldCause], judged: Sequence[str] = 
         writes.append(
             Write("INSERT OR IGNORE INTO runs (run_id, created_generation) VALUES (?, ?)", (one.run, view.next_generation))
         )
+        evidence = codec.canonical_dumps(one.evidence).decode()
+        epochs = [epoch for (epoch,) in view.rows(
+            "SELECT epoch FROM assignments WHERE run_id = ? ORDER BY epoch", (one.run,)
+        )]
         writes.append(
             Write(
                 "INSERT INTO holds (run_id, cause, installation, evidence, generation) VALUES (?, ?, ?, ?, ?)",
-                (one.run, one.cause, one.installation, codec.canonical_dumps(one.evidence).decode(), view.next_generation),
+                (one.run, one.cause, one.installation, evidence, view.next_generation),
+                fact=facts.hold(one.run, one.cause, one.installation, evidence, epochs),
             )
         )
     if standing and not seam.enabled("holds_never_lift"):
         # disabled, a judged run keeps only the causes this judgement found again
         again = {(one.run, one.cause) for one in found}
         lifted = {key for key in standing if key[0] in judged and key not in again}
-        writes.extend(Write("DELETE FROM holds WHERE run_id = ? AND cause = ?", key) for key in sorted(lifted))
+        writes.extend(
+            Write("DELETE FROM holds WHERE run_id = ? AND cause = ?", key, fact=facts.hold_end(*key))
+            for key in sorted(lifted)
+        )
         standing -= lifted
     return writes, frozenset(run for run, _ in standing | added)

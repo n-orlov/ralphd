@@ -1013,6 +1013,21 @@ knowing the old tables. The list is closed (`journal.FACTS`): `init`, `schema`, 
 `abort_disposition`, `hold`, `hold_end`, `hold_resolved`, `restriction`, `restriction_cleared`,
 `gone_confirmed`, `gone_refuted`, `remove_node`, `orphan`, `orphan_stop`, `orphan_gone`.
 
+The controller's statements carry their facts (`ralphd.dist.controller.facts`): one that writes
+`assignments`, `verdicts`, `nodes`, `node_keys`, `holds` or `command_bindings` says what it means,
+unless it writes only the excepted columns of `nodes`. An entry says each fact once. A ledger without a
+journal ignores them.
+
+| Fact | Said by, and what it holds |
+|---|---|
+| `node` | a registration, an enrolment and a revocation: the installation, the name, the public key (`null` for a registration without one) and its state. A first key is `registered`, a later one `rotated` and the one it replaces `dead`, said before it; `revoked` is the revoked registration |
+| `reserve` | dispatch and `resume`: the assignment with its job, run, epoch, owner, installation, payload and digest, catalogue and generation, and the request id and principal of the `submit` or `resume` that it goes back to |
+| `accept` | the first acceptance of an assignment, from an `accepted` frame or an inventory |
+| `verdict` | a holder's own outcome: run, epoch, outcome, no cause, the completion tuple and the clock reading, which the row keeps too |
+| `command` | the binding of a command or an abort |
+| `command_answer` | the answer a binding stores, with its run and epoch |
+| `hold`, `hold_end` | a hold's run, cause, installation and evidence, with the run's epochs |
+
 ### Reading the journal
 
 `journal.scan` takes the lines in order. An entry is a line that is canonical, carries its own digest,
@@ -1173,7 +1188,7 @@ A change is counted when it writes anything but what is excepted: the history ta
 `event_cursors`, `advertised_seqs`, `node_disconnects`), `connection_attempts`, and the columns
 `contact_at`, `manifest_bytes`, `manifest_limit` and `manifest_refused` of `nodes`. Every counted change
 is one journal entry that holds all its statements, the new generation's among them, each marked as
-counted or excepted, the facts that the transition names, and the clock reading that the transition saw
+counted or excepted, the facts that the transition and its statements name, and the clock reading that the transition saw
 ([controller time](#controller-time)). A change of excepted things alone makes no entry. The audit rows
 of [counted refusals](#counted-refusals) are excepted too, and only those: they are known by the writer
 that makes them, since an ordinary refused write makes rows of the same form.

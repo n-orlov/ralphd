@@ -35,6 +35,7 @@ from ralphd.dist.controller import (
     credentials,
     delivery,
     enrolment,
+    facts,
     node_keys,
     policy,
     reads,
@@ -225,6 +226,7 @@ class Admin:
         def register(view: View, at: str) -> tuple[list[Write], Arguments]:
             _refuse_under_stop(view)
             made: list[Write] = []
+            said = facts.node(identity, node, None if key is None else key.hex, "registered")
             found = view.one("SELECT installation, revoked_generation FROM nodes WHERE name = ?", (node,))
             if found is not None:
                 # a registration is never replaced: only a keyless node takes a key, its first
@@ -237,6 +239,7 @@ class Admin:
                 made.append(Write(
                     "INSERT INTO nodes (name, installation, registered_generation) VALUES (?, ?, ?)",
                     (node, identity, view.next_generation),
+                    fact=said,
                 ))
             if key is None:
                 if self.controller.node_auth != "none":
@@ -244,10 +247,21 @@ class Admin:
                 return made, {"node": node}
             if view.one("SELECT 1 FROM node_keys WHERE key_id = ?", (key.key_id,)):  # another node's, dead or not
                 raise admin.Refused("key_not_acceptable")
-            made.append(Write(
-                "INSERT INTO node_keys (key_id, node, public_key, current, created_generation) VALUES (?, ?, ?, 1, ?)",
-                (key.key_id, node, key.hex, view.next_generation),
-            ))
+            row = (key.key_id, node, key.hex, view.next_generation)
+            if view.journalled:  # schema 3 keeps the installation that the key is of
+                made.append(Write(
+                    "INSERT INTO node_keys (key_id, node, public_key, current, created_generation, installation)"
+                    " VALUES (?, ?, ?, 1, ?, ?)",
+                    (*row, identity),
+                    fact=said,
+                ))
+            else:
+                made.append(Write(
+                    "INSERT INTO node_keys (key_id, node, public_key, current, created_generation)"
+                    " VALUES (?, ?, ?, 1, ?)",
+                    row,
+                    fact=said,
+                ))
             if seam.enabled("key_change_closes_tokens"):
                 made.append(enrolment.close_open(node))
             return made, {"node": node}
@@ -299,7 +313,7 @@ class Admin:
         given: list[str] = []  # the node of the assignment made
 
         def resume(view: View, at: str) -> tuple[list[Write], Arguments]:
-            made = assignments.resume_decision(view, eligible, run, data)
+            made = assignments.resume_decision(view, eligible, run, data, request)
             [(node, assignment, epoch)] = made.effects
             given.append(node)
             return list(made.writes), {"run": run, "assignment": assignment, "epoch": epoch}

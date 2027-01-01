@@ -40,7 +40,7 @@ from functools import partial
 from typing import Any
 
 from ralphd.dist import admin
-from ralphd.dist.controller import assignments, audit, authority, completion, delivery, writes
+from ralphd.dist.controller import assignments, audit, authority, completion, delivery, facts, writes
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Decision, Ledger, View, Write
 from ralphd.dist.controller.stop_holds import held_causes, stop_causes
@@ -129,6 +129,7 @@ def _bind(view: View, controller: Controller, request: audit.Request, at: str) -
                     command, run, epoch, assignment, kind, arguments, view.next_generation, who.id, who.name,
                     view.number("command_bindings", "rowid"),
                 ),
+                fact=facts.command(command, run, epoch, kind, assignment, arguments, who.id),
             ),
             *audit.acceptance_rows(view, request, at=at),
         ],

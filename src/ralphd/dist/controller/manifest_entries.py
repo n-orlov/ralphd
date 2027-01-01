@@ -30,7 +30,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from ralphd.dist.controller import audit, compat, completion
+from ralphd.dist.controller import audit, compat, completion, facts
 from ralphd.dist.controller.events import committed_position
 from ralphd.dist.controller.ledger import View, Write
 from ralphd.dist.controller.stop_holds import HoldCause, held_causes, hold_writes
@@ -354,9 +354,11 @@ class _Entries:
 
     def apply(self, record: Mapping[str, Any], known: _Known) -> None:
         if known.delivery == "sent":
-            self.applied.append(
-                Write("UPDATE assignments SET delivery = 'accepted' WHERE assignment_id = ?", (known.assignment,))
-            )
+            self.applied.append(Write(
+                "UPDATE assignments SET delivery = 'accepted' WHERE assignment_id = ?",
+                (known.assignment,),
+                fact=facts.accept(known.assignment, known.run, known.epoch),
+            ))
         if record["buffered"] is not None:
             last = record["buffered"]["last"]
             self.applied += completion.advertise_writes(self.view, known.run, known.epoch, last)
@@ -373,9 +375,14 @@ class _Entries:
         for command in record["commands"]:
             if command["reply"] is None:
                 continue
-            row = self.view.one("SELECT run_id FROM command_bindings WHERE command_id = ?", (command["command"],))
+            row = self.view.one(
+                "SELECT run_id, epoch, answer FROM command_bindings WHERE command_id = ?", (command["command"],)
+            )
             if row is not None and row[0] == known.run:
-                self.applied += audit.answer_writes(command["command"], equality.answer_record(command["reply"]))
+                unanswered = None if row[2] is not None else {"run": row[0], "epoch": row[1]}
+                self.applied += audit.answer_writes(
+                    command["command"], equality.answer_record(command["reply"]), unanswered=unanswered
+                )
 
 
 def judge_entries(view: View, manifest: Mapping[str, Any], conflicts: list[HoldCause]) -> list[Write]:

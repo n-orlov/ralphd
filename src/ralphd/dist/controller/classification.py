@@ -177,7 +177,7 @@ def receive(
         if classified.kind != "ordinary":
             return Decision(writes)
         applied = ordinary(view, classified.frame)
-        return Decision([*writes, *applied.writes], applied.effects)
+        return replace(applied, writes=[*writes, *applied.writes])  # its facts and second change too
 
     committed = ledger.transition(decide)
     classified = replace(decisions[0], generation=committed.generation)

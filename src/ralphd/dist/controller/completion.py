@@ -21,6 +21,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from ralphd.dist.controller import facts
 from ralphd.dist.controller.ledger import View, Write
 from ralphd.dist.protocol import codec, equality, frames, seam
 
@@ -114,18 +115,28 @@ def tuple_causes(
 
 
 def _verdict(view: View, run: str, epoch: int, assignment: str, completion: Mapping[str, Any]) -> Write:
+    row = (
+        run,
+        epoch,
+        assignment,
+        completion["outcome"],
+        codec.canonical_dumps(completion).decode(),
+        completion["final"],
+        view.next_generation,
+    )
+    outcome = completion["outcome"]
+    if view.journalled:  # schema 3 keeps the reading of the clock, which the fact says too
+        return Write(
+            "INSERT OR IGNORE INTO verdicts (run_id, epoch, assignment_id, outcome, tuple_json, final_position,"
+            " committed_generation, clock) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (*row, view.now),
+            fact=facts.verdict(run, epoch, outcome, None, view.now, completion),
+        )
     return Write(
         "INSERT OR IGNORE INTO verdicts (run_id, epoch, assignment_id, outcome, tuple_json, final_position,"
         " committed_generation) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (
-            run,
-            epoch,
-            assignment,
-            completion["outcome"],
-            codec.canonical_dumps(completion).decode(),
-            completion["final"],
-            view.next_generation,
-        ),
+        row,
+        fact=facts.verdict(run, epoch, outcome, None, None, completion),
     )
 
 

@@ -43,7 +43,7 @@ from functools import partial
 from typing import Any
 
 from ralphd.dist import admin
-from ralphd.dist.controller import audit, classification, compat, completion, delivery, events
+from ralphd.dist.controller import audit, classification, compat, completion, delivery, events, facts
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Decision, Ledger, View, Write
 from ralphd.dist.controller.manifest_entries import ack_refusal_holds, history_holds, predecessor_holds
@@ -103,21 +103,35 @@ def _assign(view: View, eligible: frozenset[str]) -> Decision:
         assignment = uuid.uuid4().hex
         taken.add(run)
         made.append((node, assignment))
+        # 1, since no assignment was found above
+        epoch = view.number("assignments", "epoch", run_id=run)
+        # the submit that queued the job, which the journal says of its reservation. Only schema 3 has the
+        # index it is looked up by
+        asked = view.journalled and view.one(
+            "SELECT request_id, principal FROM request_bindings WHERE action = 'submit' AND target = ?", (run,)
+        )
+        request, principal = asked or (None, None)
         writes += [
+            # the run's row, new or of before (a hold names a run first). No upsert: for one SQLite looks at
+            # the rows that refer to the run, the history's among them, which no counted statement reads (P.2.4)
             Write(
                 "INSERT INTO runs (run_id, owner_job, node, installation, created_generation)"
-                " VALUES (?, ?, ?, ?, ?) ON CONFLICT (run_id) DO UPDATE SET"
-                " owner_job = excluded.owner_job, node = excluded.node, installation = excluded.installation",
+                " VALUES (?, ?, ?, ?, ?) ON CONFLICT (run_id) DO NOTHING",
                 (run, job, node, row[0], generation),
+            ),
+            Write(
+                "UPDATE runs SET owner_job = ?, node = ?, installation = ? WHERE run_id = ?",
+                (job, node, row[0], run),
             ),
             Write(
                 "INSERT INTO assignments (assignment_id, run_id, job_id, epoch, node, installation,"
                 " catalogue_id, issue_generation, payload, payload_sha256, delivery)"
                 " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'sent')",
-                (
-                    # 1, since no assignment was found above
-                    assignment, run, job, view.number("assignments", "epoch", run_id=run), node, row[0],
-                    view.catalogue_id, generation, payload, digest,
+                (assignment, run, job, epoch, node, row[0], view.catalogue_id, generation, payload, digest),
+                fact=facts.reserve(
+                    assignment=assignment, job=job, run=run, epoch=epoch, owner=node, installation=row[0],
+                    payload=payload, payload_sha256=digest, catalogue=view.catalogue_id, generation=generation,
+                    request=request, principal=principal,
                 ),
             ),
             Write("DELETE FROM queue WHERE job_id = ?", (job,)),
@@ -146,9 +160,12 @@ def require_run(view: View, run: str) -> None:
         raise admin.Refused("run_not_found")
 
 
-def resume_decision(view: View, eligible: frozenset[str], run: str, payload: bytes | None) -> Decision:
+def resume_decision(
+    view: View, eligible: frozenset[str], run: str, payload: bytes | None, asked: audit.Request | None = None
+) -> Decision:
     """The next epoch's assignment of `run`, or the refusal of it. Its effect is the node, the
-    assignment id and the epoch. Without a `payload` the current epoch's is given again."""
+    assignment id and the epoch. Without a `payload` the current epoch's is given again. `asked` is the
+    request that resumes, which the journal says of the reservation."""
     require_run(view, run)
     if stop_causes(view) and seam.enabled("stop_admission"):
         raise admin.Refused("stopped")
@@ -176,6 +193,7 @@ def resume_decision(view: View, eligible: frozenset[str], run: str, payload: byt
     if payload is not None:
         given, digest = payload, hashlib.sha256(payload).hexdigest()
     made = uuid.uuid4().hex
+    following = view.number("assignments", "epoch", run_id=run)
     return Decision(
         [
             Write(
@@ -183,8 +201,14 @@ def resume_decision(view: View, eligible: frozenset[str], run: str, payload: byt
                 " catalogue_id, issue_generation, payload, payload_sha256, delivery)"
                 " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'sent')",
                 (
-                    made, run, owner, view.number("assignments", "epoch", run_id=run), node, installation,
-                    view.catalogue_id, view.next_generation, given, digest,
+                    made, run, owner, following, node, installation, view.catalogue_id, view.next_generation, given,
+                    digest,
+                ),
+                fact=facts.reserve(
+                    assignment=made, job=owner, run=run, epoch=following, owner=node, installation=installation,
+                    payload=given, payload_sha256=digest, catalogue=view.catalogue_id,
+                    generation=view.next_generation, request=None if asked is None else asked.request_id,
+                    principal=None if asked is None else asked.principal.id,
                 ),
             )
         ],
@@ -427,7 +451,7 @@ def _result_writes(view: View, frame: frames.Frame) -> list[Write]:
     bound = _result_binding(view, frame)
     if bound is None or bound["answer"] is not None:
         return []
-    return audit.answer_writes(frame["command"], equality.answer_record(frame.fields))
+    return audit.answer_writes(frame["command"], equality.answer_record(frame.fields), unanswered=bound)
 
 
 def receive_frame(
@@ -499,10 +523,15 @@ def receive_frame(
             return Decision(_result_writes(view, frame))
         if frame.type != "accepted":
             return Decision()
+        assigned = assignment_row(view, frame["assignment"])
+        said = None
+        if assigned is not None and assigned["delivery"] == "sent":
+            said = facts.accept(assigned["assignment"], assigned["run"], assigned["epoch"])
         return Decision([
             Write(
                 "UPDATE assignments SET delivery = 'accepted' WHERE assignment_id = ? AND delivery = 'sent'",
                 (frame["assignment"],),
+                fact=said,
             )
         ])
 

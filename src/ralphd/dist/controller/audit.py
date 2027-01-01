@@ -22,6 +22,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from ralphd.dist.controller import facts
 from ralphd.dist.controller.ledger import View, Write
 from ralphd.dist.protocol import codec, seam
 from ralphd.dist.protocol.names import MAX_NAME_BYTES
@@ -178,11 +179,16 @@ def refusal_rows(view: View, request: Request, *, at: str, reason: str, count: i
     return _row(view, request, at=at, outcome="refused", reason=reason, count=count)
 
 
-def answer_writes(command: str, record: str) -> list[Write]:
+def answer_writes(command: str, record: str, *, unanswered: Mapping[str, Any] | None = None) -> list[Write]:
     """The answer of a binding that has none, stored once, and its request binding's state, final from
-    that commit (PRD D.3). A legacy binding has no request binding."""
+    that commit (PRD D.3). A legacy binding has no request binding. `unanswered` is the binding's `run`
+    and `epoch` where it has no answer yet, so that this stores one; the journal then says the fact."""
+    said = None if unanswered is None else facts.command_answer(command, unanswered["run"], unanswered["epoch"], record)
     return [
-        Write("UPDATE command_bindings SET answer = ? WHERE command_id = ? AND answer IS NULL", (record, command)),
+        Write(
+            "UPDATE command_bindings SET answer = ? WHERE command_id = ? AND answer IS NULL", (record, command),
+            fact=said,
+        ),
         Write("UPDATE request_bindings SET state = 'final' WHERE request_id = ? AND state = 'pending'", (command,)),
     ]
 

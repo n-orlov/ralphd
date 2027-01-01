@@ -40,7 +40,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, NoReturn, TypeVar
 
-from ralphd.dist.protocol import seam
+from ralphd.dist.protocol import codec, seam
 from ralphd.dist.protocol.clock import ControllerTime
 from ralphd.dist.protocol.counted import EXCEPTIONS
 from ralphd.dist.protocol.durable import REAL, Filesystem
@@ -64,11 +64,13 @@ T = TypeVar("T")
 @dataclass(frozen=True)
 class Write:
     """One statement of a transition, run in its transaction. The journal holds it as it is, unless it
-    stores a credential: then it holds `void` in its place, which writes the same row without it."""
+    stores a credential: then it holds `void` in its place, which writes the same row without it. `fact`
+    is what the statement means (P.1.2, ``ralphd.dist.controller.facts``), if it has a fact."""
 
     sql: str
     params: Sequence[Any] = ()
     void: Write | None = None
+    fact: Mapping[str, Any] | None = None
 
     @property
     def journalled(self) -> Write:
@@ -77,8 +79,9 @@ class Write:
 
 @dataclass(frozen=True)
 class Decision:
-    """What a transition found it must do: the rows to write, the effects they cause, what the writes
-    mean in the journal's facts (P.1.2), and a second transition to run once this one is committed."""
+    """What a transition found it must do: the rows to write, the effects they cause, what the change
+    means in the journal's facts (P.1.2) beyond what its writes say, and a second transition to run once
+    this one is committed."""
 
     writes: Sequence[Write] = ()
     effects: Sequence[Any] = ()
@@ -119,6 +122,12 @@ class View:
         self._numbers: dict[tuple[str, ...], int] = {}  # what `number` gave last
 
     @property
+    def journalled(self) -> bool:
+        """Whether this change is of a ledger with a journal, whose catalogue is of schema 3: a writer
+        then fills the columns that only that schema has."""
+        return self._now is not None
+
+    @property
     def now(self) -> int:
         """The clock reading of this change, which its journal entry keeps. A ledger without a journal has
         no clock, so there this raises."""
@@ -154,12 +163,19 @@ class View:
         """`decision`, made on another view, with its numbers chosen again on this one. Only a disabled
         guard writes a decision in another transaction than the one that made it."""
 
+        chosen: dict[int, int] = {}  # a number of the other view -> this one's, for the facts
+
         def again(write: Write) -> Write:
-            params = tuple(
-                self.number(one.of[0], one.of[1], **one.of[2]) if isinstance(one, _Number) else one
-                for one in write.params
-            )
-            return dataclasses.replace(write, params=params)
+            params = []
+            for one in write.params:
+                if isinstance(one, _Number):
+                    number = self.number(one.of[0], one.of[1], **one.of[2])
+                    chosen[id(one)], one = number, number
+                params.append(one)
+            fact = write.fact
+            if fact is not None:
+                fact = {key: chosen.get(id(value), value) for key, value in fact.items()}
+            return dataclasses.replace(write, params=tuple(params), fact=fact)
 
         return dataclasses.replace(decision, writes=[again(write) for write in decision.writes])
 
@@ -213,6 +229,17 @@ def exit_process(detail: str) -> NoReturn:
         print(f"controller: {COMMIT_FAILED}: {detail}", file=sys.stderr, flush=True)
     finally:
         os._exit(EXIT_COMMIT_FAILED)
+
+
+def _said(facts: Sequence[Mapping[str, Any]], writes: Sequence[Write]) -> tuple[Mapping[str, Any], ...]:
+    """The facts of a change, those of its decision and those that come with its statements: each one
+    once, in the place where it is said last, which is where a key's new state follows its old one's end."""
+    once: dict[bytes, Mapping[str, Any]] = {}
+    for fact in (*facts, *(write.fact for write in writes if write.fact is not None)):
+        key = codec.canonical_dumps(dict(fact))
+        once.pop(key, None)
+        once[key] = fact
+    return tuple(once.values())
 
 
 def _read_only(action: int, *_: object) -> int:
@@ -295,6 +322,8 @@ class Ledger:
                     raise TypeError(f"a transition returns a Decision, not {type(decision).__name__}")
                 writes, effects = tuple(decision.writes), tuple(decision.effects)
                 facts, then = tuple(decision.facts), decision.then
+                if self._records is not None:
+                    facts = _said(facts, writes)
                 if second and then is not None:
                     raise TypeError("a second change asks for no third")
             except sqlite3.Error as exc:

@@ -220,6 +220,8 @@ STATEMENTS: tuple[str, ...] = (
         " FROM node_keys k LEFT JOIN nodes n ON n.name = k.node",
     ),
     "CREATE INDEX node_keys_by_installation ON node_keys (installation)",
+    # the submit that queued a job, which the journal says of its first reservation
+    "CREATE INDEX request_bindings_submit ON request_bindings (target) WHERE action = 'submit'",
     # what the controller knew of the machine when it wrote the row, unknown in the rows of before
     "ALTER TABLE node_disconnects ADD COLUMN installation TEXT REFERENCES nodes (installation)",
     "ALTER TABLE request_bindings ADD COLUMN installation TEXT REFERENCES nodes (installation)",
