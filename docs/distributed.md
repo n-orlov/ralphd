@@ -1018,15 +1018,16 @@ The controller's statements carry their facts (`ralphd.dist.controller.facts`): 
 unless it writes only the excepted columns of `nodes`. An entry says each fact once. A ledger without a
 journal ignores them.
 
-| Fact | Said by, and what it holds |
-|---|---|
-| `node` | a registration, an enrolment and a revocation: the installation, the name, the public key (`null` for a registration without one) and its state. A first key is `registered`, a later one `rotated` and the one it replaces `dead`, said before it; `revoked` is the revoked registration |
-| `reserve` | dispatch and `resume`: the assignment with its job, run, epoch, owner, installation, payload and digest, catalogue and generation, and the request id and principal of the `submit` or `resume` that it goes back to |
-| `accept` | the first acceptance of an assignment, from an `accepted` frame or an inventory |
-| `verdict` | a holder's own outcome: run, epoch, outcome, no cause, the completion tuple and the clock reading, which the row keeps too |
-| `command` | the binding of a command or an abort |
-| `command_answer` | the answer a binding stores, with its run and epoch |
-| `hold`, `hold_end` | a hold's run, cause, installation and evidence, with the run's epochs |
+| Fact | Said by | Members beside `fact` |
+|---|---|---|
+| `node` | a registration, an enrolment and a revocation. A first key is `registered`, a later one `rotated` and the one it replaces `dead`, said before it; `revoked` is the revoked registration | `installation`, `name`, `public_key` (hex, `null` for a registration without a key) and its `state` |
+| `reserve` | dispatch and `resume` | `assignment`, `job`, `run`, `epoch`, `owner` (the node's name), `installation`, `payload` (as text) and `payload_sha256`, the `catalogue` and `generation` it is issued under, and the `request` id and the `principal` of the `submit` or `resume` that it goes back to (both `null` where none is recorded) |
+| `accept` | the first acceptance of an assignment, from an `accepted` frame or an inventory | `assignment`, `run`, `epoch` |
+| `verdict` | a holder's own outcome | `run`, `epoch`, `outcome`, `cause` (`null`), `clock` (the clock reading, which the row keeps too), `tuple` (the completion tuple) |
+| `command` | the binding of a command or an abort | `command`, `run`, `epoch`, `kind`, `assignment`, `arguments` (their canonical text), `principal` |
+| `command_answer` | the answer that a binding stores | `command`, `run`, `epoch`, `answer` |
+| `hold` | a new hold of a run | `run`, `cause`, `installation` (`null` where none reported it), `evidence` (its canonical text), `epochs` (those of the run's assignments) |
+| `hold_end` | the removal of a hold's row, which happens only with the guard `holds_never_lift` disabled | `run`, `cause` |
 
 ### Reading the journal
 

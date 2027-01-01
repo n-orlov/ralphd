@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import importlib
+import inspect
 import pkgutil
 import re
 import types
@@ -32,6 +33,7 @@ from pathlib import Path
 import pytest
 
 import ralphd.dist
+from ralphd.dist.controller import facts
 from ralphd.testing.distfake import needs
 
 REPO = Path(__file__).resolve().parents[3]
@@ -491,3 +493,38 @@ def test_the_testing_doc_names_both_drain_sets_and_the_e2e_dist_modules():
     assert e2e_dist_mismatch(text, planted) == [E2E_DIST + "unnamed.py"]
     gone = E2E_DIST + "l2_docker.py"
     assert e2e_dist_mismatch(text, [m for m in modules if m != gone]) == [gone]
+
+
+def fact_members() -> dict[str, set[str]]:
+    """Each fact that ``controller/facts.py`` builds, with its members beside its name."""
+    given = {"payload": b"{}", "record": "{}"}
+    built = [
+        build(**{name: given.get(name) for name in inspect.signature(build).parameters})
+        for _, build in inspect.getmembers(facts, inspect.isfunction)
+        if build.__module__ == facts.__name__
+    ]
+    return {fact["fact"]: set(fact) - {"fact"} for fact in built}
+
+
+def documented_facts(doc_text: str) -> dict[str, set[str]]:
+    """Each fact of the page's table of facts, with the members its row names."""
+    section = re.split(r"\n##+ ", doc_text.split("\n### The facts\n")[1], maxsplit=1)[0]
+    rows = re.findall(r"^\|([^|]*`[^|]*)\|[^|]*\|([^|]*)\|$", section, flags=re.MULTILINE)
+    return {
+        fact: set(re.findall(r"`([^`]+)`", members)) - {"fact", "null", "submit", "resume"}
+        for facts_named, members in rows
+        for fact in re.findall(r"`([^`]+)`", facts_named)
+    }
+
+
+def test_the_doc_names_exactly_the_members_of_each_fact_the_controller_says():
+    text = DOC.read_text(encoding="utf-8")
+    members = fact_members()
+    assert set(members) >= {"node", "reserve", "accept", "verdict", "command", "command_answer", "hold", "hold_end"}
+    assert documented_facts(text) == members
+    # a row that stands for two facts of different members, and a row that leaves a member out
+    shared = re.sub(r"(?m)^\| `hold_end` .*\n", "", text).replace("| `hold` |", "| `hold`, `hold_end` |")
+    assert documented_facts(shared) == {**members, "hold_end": members["hold"]}
+    assert documented_facts(text.replace("`payload_sha256`, the", "its digest, the")) == {
+        **members, "reserve": members["reserve"] - {"payload_sha256"}
+    }
