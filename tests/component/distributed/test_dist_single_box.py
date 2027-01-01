@@ -32,6 +32,7 @@ from ralphd.testing.distfake.relay import own_host
 from tests.component.distributed.test_dist_client_pull import Tap, environment
 from tests.component.distributed.test_dist_stream_viewers import REPOSITORY
 from tests.event_wait import scaled, wait_bound, wait_for_event
+from tests.component.distributed import journalled
 
 pytestmark = pytest.mark.component
 
@@ -151,7 +152,7 @@ class Box:
         return self.write(self.directory / "controller.json", {
             "listen_host": self.host, "api_host": self.host, **self.ports, **heartbeat(),
             "api_host_names": ["127.0.0.1"],  # as the taps are named
-            "catalogue": str(self.directory / "catalogue.db"), "admin_socket": str(self.directory / "admin.sock"),
+            "catalogue": str(self.directory / "catalogue.db"), **journalled.directories(str(self.directory / "catalogue.db")), "admin_socket": str(self.directory / "admin.sock"),
             "auth": "none", "node_auth": "none", "request_timeout": int(scaled(30)),
         })
 

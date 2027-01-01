@@ -9,6 +9,7 @@ alone (`ALONE`).
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import os
 from typing import Any
@@ -16,11 +17,12 @@ from typing import Any
 import pytest
 
 from ralphd.dist.controller.ledger import Ledger
-from ralphd.dist.protocol import seam
+from ralphd.dist.protocol import seam, upgrade
+from ralphd.dist.store import journal, reading
 from ralphd.testing.distfake import arrivals, needs
 from ralphd.testing.distfake.causes import Causes
 from ralphd.testing.distfake.observer import Catalogue, Durable, Observer, counted
-from tests.component.distributed import stores_agree
+from tests.component.distributed import journalled, stores_agree
 
 ALONE = ("apply_hello", "receive_frame")  # of no link, or outside its link's order
 
@@ -172,7 +174,83 @@ def journals_alone(agreeing_stores):
 
 
 @pytest.fixture(autouse=True)
-def judging(monkeypatch):
+def kept_journals(monkeypatch, agreeing_stores):
+    """A ledger that a test composes keeps the journal and the mark beside its catalogue."""
+    begin, transition = Ledger.__init__, Ledger.transition
+    catalogues: dict[int, tuple[object, str]] = {}  # of each ledger, by its id, itself kept alive
+    # the journals opened for them, each with the file it was opened on
+    writers: list[tuple[journal.Writer, os.stat_result]] = []
+
+    def opened(ledger, conn, **options) -> None:
+        [path] = [file for _, name, file in conn.execute("PRAGMA database_list") if name == "main"]
+        catalogues[id(ledger)] = ledger, path
+        if "records" not in options:
+            options["records"] = None  # a connection that the ledger refuses: nothing is kept for it
+            if conn.isolation_level is None:
+                options["records"] = journalled.records(path, conn)
+                writer = options["records"].journal
+                writers.append((writer, os.fstat(writer._fd)))
+                agreeing_stores.note(journalled.ensure(path)[0], path)
+        begin(ledger, conn, **options)
+
+    def planted(ledger, decide):
+        _, path = catalogues.get(id(ledger), (ledger, None))
+        return transition(ledger, decide if path is None else journalled.says(path, decide))
+
+    monkeypatch.setattr(Ledger, "__init__", opened)
+    monkeypatch.setattr(Ledger, "transition", planted)
+    read = reading.read
+
+    def caught_up(paths, **given):
+        # the product's own start over a catalogue that the test planted rows in
+        if paths.journal == journal.path_in(journalled.directories(paths.catalogue)["journal_dir"]):
+            with contextlib.suppress(Exception):  # what cannot be read is the start's to refuse
+                journalled.catch_up(paths.catalogue)
+        return read(paths, **given)
+
+    monkeypatch.setattr(reading, "read", caught_up)
+    yield
+    # a process that runs thousands of tests keeps no journal open behind them
+    for writer, opened_on in writers:
+        with contextlib.suppress(OSError):  # a test may have closed it itself
+            if os.path.samestat(os.fstat(writer._fd), opened_on):
+                os.close(writer._fd)
+
+
+# the modules that judge the format marks themselves: nothing is marked for them
+_JUDGE_MARKS = frozenset({"test_dist_format_marks", "test_dist_format_value"})
+
+
+@pytest.fixture(autouse=True)
+def format_marks(request, monkeypatch):
+    """A state directory or run root that a test made by hand gets the mark that `--init` would have made
+    it with, as the process that keeps it comes to judge it."""
+    if request.module.__name__.rpartition(".")[2] in _JUDGE_MARKS or needs.websockets_missing():
+        return
+    from ralphd.dist.launcher.launcher import Launcher
+    from ralphd.dist.worker.records import WorkerRecords
+
+    def marked(directory: str, name: str) -> None:
+        path = os.path.join(directory, name)
+        if os.path.isdir(directory) and not os.path.lexists(path):
+            upgrade.write_mark(path)
+
+    opened, required = Launcher.open, WorkerRecords._require_format
+
+    def open_marked(launcher) -> None:
+        marked(os.fspath(launcher.run_root), upgrade.RUN_ROOT_MARK)
+        opened(launcher)
+
+    def require_marked(records):
+        marked(records.state_dir, upgrade.STATE_MARK)
+        return required(records)
+
+    monkeypatch.setattr(Launcher, "open", open_marked)
+    monkeypatch.setattr(WorkerRecords, "_require_format", require_marked)
+
+
+@pytest.fixture(autouse=True)
+def judging(kept_journals, monkeypatch):
     """The oracle's watch over the test. A test that shows it at work clears its `found`."""
     one = Judging()
     if not needs.websockets_missing():

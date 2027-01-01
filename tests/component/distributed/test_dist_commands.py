@@ -101,7 +101,7 @@ def settle_at_the_controller(rig: Rig, run: str = "run-1") -> None:
     """A verdict for the run's assignment, written as it stands: its authority has ended."""
     completion = codec.canonical_dumps(manifests.completion(1, outcome="failed")).decode()
     rig.controlling.write(
-        "INSERT INTO verdicts VALUES (?, 1, ?, 'failed', ?, 0, 5)", (run, rig.controlling.assignment(run), completion)
+        "INSERT INTO verdicts (run_id, epoch, assignment_id, outcome, tuple_json, final_position, committed_generation) VALUES (?, 1, ?, 'failed', ?, 0, 5)", (run, rig.controlling.assignment(run), completion)
     )
 
 

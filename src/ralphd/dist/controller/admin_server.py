@@ -227,10 +227,13 @@ class Admin:
             _refuse_under_stop(view)
             made: list[Write] = []
             said = facts.node(identity, node, None if key is None else key.hex, "registered")
-            found = view.one("SELECT installation, revoked_generation FROM nodes WHERE name = ?", (node,))
+            found = view.one(
+                "SELECT installation, revoked_generation FROM nodes WHERE name = ? AND removed_generation IS NULL",
+                (node,),
+            )
             if found is not None:
                 # a registration is never replaced: only a keyless node takes a key, its first
-                keyless = found[1] is None and not view.one("SELECT 1 FROM node_keys WHERE node = ?", (node,))
+                keyless = found[1] is None and not view.one("SELECT 1 FROM node_keys WHERE installation = ?", (found[0],))
                 if key is None or not keyless or found[0] != identity:
                     raise admin.Refused("node_registered")
             else:
@@ -247,21 +250,12 @@ class Admin:
                 return made, {"node": node}
             if view.one("SELECT 1 FROM node_keys WHERE key_id = ?", (key.key_id,)):  # another node's, dead or not
                 raise admin.Refused("key_not_acceptable")
-            row = (key.key_id, node, key.hex, view.next_generation)
-            if view.journalled:  # schema 3 keeps the installation that the key is of
-                made.append(Write(
-                    "INSERT INTO node_keys (key_id, node, public_key, current, created_generation, installation)"
-                    " VALUES (?, ?, ?, 1, ?, ?)",
-                    (*row, identity),
-                    fact=said,
-                ))
-            else:
-                made.append(Write(
-                    "INSERT INTO node_keys (key_id, node, public_key, current, created_generation)"
-                    " VALUES (?, ?, ?, 1, ?)",
-                    row,
-                    fact=said,
-                ))
+            made.append(Write(
+                "INSERT INTO node_keys (key_id, node, public_key, current, created_generation, installation)"
+                " VALUES (?, ?, ?, 1, ?, ?)",
+                (key.key_id, node, key.hex, view.next_generation, identity),
+                fact=said,
+            ))
             if seam.enabled("key_change_closes_tokens"):
                 made.append(enrolment.close_open(node))
             return made, {"node": node}

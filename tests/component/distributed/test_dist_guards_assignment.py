@@ -195,7 +195,7 @@ def test_guard_ledger_atomic(seeded, monkeypatch, variant: str) -> None:
             Write("INSERT INTO queue (job_id, node) VALUES ('job-4', 'node-a')"),
         ])
     )
-    controller.links["node-a"] = NodeLink(1, eligible=True, attempt=1)
+    controller.links["node-a"] = NodeLink(1, eligible=True, attempt=1, installation="inst-a")
 
     checked, release = threading.Event(), threading.Event()
     moved = threading.Event()  # the second one waits for the lock, or has committed

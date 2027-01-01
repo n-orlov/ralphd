@@ -30,7 +30,7 @@ def _catalogue(directory: Path) -> Path:
     conn = store.open_connection(path)
     store.migrate(conn, store.MIGRATIONS)
     conn.execute(
-        "INSERT INTO api_tokens VALUES (?, 'ops', 'operator', NULL, ?, 'local', 1, 2, NULL, 1)", (TOKEN.id, "0" * 64)
+        "INSERT INTO api_tokens (token_id, name, role, actions, token_sha256, creator, created_at, expires_at, revoked_at, created_generation) VALUES (?, 'ops', 'operator', NULL, ?, 'local', 1, 2, NULL, 1)", (TOKEN.id, "0" * 64)
     )
     conn.execute("UPDATE catalogue_meta SET generation = 1")
     conn.close()
@@ -82,7 +82,7 @@ def test_an_accepted_write_has_a_binding_and_a_row_that_match(made):
     ]
     assert made.rows("audit_log", "*") == [
         (1, AT, TOKEN.id, "ops", "operator", "api", "127.0.0.1", "submit", "run-1", "r-1", "accepted", None, "final",
-         None, None, None, 1),
+         None, None, None, 1, None),
     ]
     assert made.findings() == []
 
@@ -172,10 +172,11 @@ def test_ids_that_look_like_anothers_digest_are_held_apart(made):
 
 
 @pytest.mark.parametrize("outcome", ["succeeded", "failed", "indeterminate"])
-def test_a_binding_that_disagrees_with_its_backups_journal_is_refused(made, outcome):
+def test_a_binding_that_disagrees_with_its_backups_journal_is_refused(made, agreeing_stores, outcome):
     made.commit(lambda view: audit.backup_started(view, _backup(), at=AT))
     made.commit(lambda view: audit.backup_finished(view, "b-1", at=AT, outcome=outcome))
     assert made.findings() == []
+    agreeing_stores.damaged(made.path)  # on purpose, which is what the check is to find
     conn = sqlite3.connect(made.path, isolation_level=None)  # the ledger's own lets no one else write
     conn.execute("UPDATE request_bindings SET state = 'pending', outcome = NULL WHERE request_id = 'b-1'")
     conn.close()

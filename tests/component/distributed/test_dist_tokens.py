@@ -22,6 +22,7 @@ from ralphd.dist.protocol import codec
 from ralphd.dist.store import listing, schema2
 from tests.component.distributed.test_dist_admin import Served, served, short  # noqa: F401 - fixtures
 from tests.component.distributed.test_dist_under_the_stop import assert_starts_again
+from tests.component.distributed import journalled
 
 pytestmark = pytest.mark.component
 
@@ -289,7 +290,7 @@ def test_the_writes_commit_under_the_stop_and_a_start_follows_each(made):
 def _configured(directory: Path, **keys) -> str:
     config = directory / "controller.json"
     config.write_bytes(codec.canonical_dumps({
-        "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": str(directory / "catalogue.db"),
+        "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": str(directory / "catalogue.db"), **journalled.directories(str(directory / "catalogue.db")),
         "admin_socket": str(directory / "admin.sock"), "heartbeat_interval": 5, "heartbeat_deadline": 15,
         "auth": "none", "node_auth": "none", **keys,
     }))
@@ -303,7 +304,7 @@ def _configured(directory: Path, **keys) -> str:
     ({"token_max_days": 36500}, (90, 36500)),
 ], ids=repr)
 def test_a_start_takes_the_lives_of_tokens_from_its_config(short, keys, expected):  # noqa: F811
-    start.init_catalogue(str(short / "catalogue.db"))
+    journalled.init_catalogue(str(short / "catalogue.db"))
     lives: list[tuple[int, int]] = []
 
     async def serve(controller, config, ledger) -> None:

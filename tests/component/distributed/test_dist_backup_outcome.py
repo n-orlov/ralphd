@@ -35,6 +35,7 @@ from tests.component.distributed.test_dist_closed_socket import (
 )
 from tests.component.distributed.test_dist_under_the_stop import assert_starts_again
 from tests.event_wait import wait_bound, wait_for_event
+from tests.component.distributed import journalled
 
 pytestmark = pytest.mark.component
 
@@ -49,7 +50,7 @@ REPLY_AFTER = {
 def test_the_outcome_of_a_started_backup_is_recorded_after_the_event(short, children, event: str) -> None:  # noqa: F811
     config = configure(short)
     catalogue = str(short / "catalogue.db")
-    start.init_catalogue(catalogue)
+    journalled.init_catalogue(catalogue)
     children(short).kill()  # the first start mints the first admin's token
     made = (short / "secrets" / "first-admin").read_text().strip()
     admin = id_of(made)

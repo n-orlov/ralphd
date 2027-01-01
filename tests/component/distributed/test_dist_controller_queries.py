@@ -60,12 +60,12 @@ class Connection:
 
 
 class Plane:
-    def __init__(self, directory: Path) -> None:
+    def __init__(self, directory: Path, *, seed=manifests.seed_catalogue) -> None:
         path = directory / "catalogue.db"
         path.touch()
         store.create_catalogue(path, manifests.CATALOGUE).close()
         conn = sqlite3.connect(path, isolation_level=None)
-        manifests.seed_catalogue(conn)
+        seed(conn)
         conn.close()
         self.conn = store.open_connection(path)
         self.plans = sqlite3.connect(path)

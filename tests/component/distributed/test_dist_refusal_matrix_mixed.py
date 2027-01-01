@@ -96,7 +96,7 @@ class World:
     def settled(self, n: int) -> None:
         tup = codec.canonical_dumps(completion(n)).decode()
         self.write(
-            "INSERT INTO verdicts VALUES (?, 1, ?, 'succeeded', ?, 0, 3)", (f"run-{n}", f"a-{n}", tup)
+            "INSERT INTO verdicts (run_id, epoch, assignment_id, outcome, tuple_json, final_position, committed_generation) VALUES (?, 1, ?, 'succeeded', ?, 0, 3)", (f"run-{n}", f"a-{n}", tup)
         )
 
     def completion_pending(self, n: int) -> None:
@@ -132,7 +132,7 @@ def world(tmp_path):
     for n in (2, 3):
         manifests.bind(conn, f"c-{n}", run=f"run-{n}", assignment=f"a-{n}", generation=3)
     conn.execute("INSERT INTO jobs VALUES ('job-4', ?, ?, 'node-b', 'run-4', 1)", (manifests.PAYLOAD, manifests.SHA))
-    conn.execute("INSERT INTO runs VALUES ('run-4', 'job-4', 'node-b', 'inst-b', 1)")
+    conn.execute("INSERT INTO runs (run_id, owner_job, node, installation, created_generation) VALUES ('run-4', 'job-4', 'node-b', 'inst-b', 1)")
     conn.execute(
         "INSERT INTO assignments VALUES ('a-4', 'run-4', 'job-4', 1, 'node-b', 'inst-b', ?, 2, ?, ?, 'sent')",
         (manifests.CATALOGUE, manifests.PAYLOAD, manifests.SHA),

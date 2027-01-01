@@ -30,6 +30,7 @@ from ralphd.dist.controller.ledger import (
 )
 from ralphd.dist.protocol import seam
 from ralphd.dist.store import catalogue as store
+from tests.component.distributed import journalled
 from tests.component.distributed.test_dist_refusal_matrix_start import Start
 from tests.event_wait import wait_bound
 
@@ -102,6 +103,7 @@ def path(tmp_path):
     catalogue = tmp_path / "catalogue.db"
     catalogue.touch()
     store.create_catalogue(catalogue, "cat-0001").close()
+    journalled.ensure(catalogue)
     return catalogue
 
 
@@ -173,7 +175,9 @@ def test_a_transition_returns_a_decision(path, connection, wrong):
 
 
 @pytest.mark.parametrize("table", store.CATALOGUE_TABLES)
-def test_only_a_transitions_writes_can_change_a_catalogue_table(connection, table):
+def test_only_a_transitions_writes_can_change_a_catalogue_table(connection, agreeing_stores, path, table):
+    if table in ("nodes", "runs"):  # a delete of these reads, by its references, what no counted statement may
+        agreeing_stores.damaged(path)  # (P.2.4); no writer of the product deletes them
     conn = connection()
     ledger = Ledger(conn, die=die)
     outside = f"DELETE FROM {table}"
@@ -352,7 +356,11 @@ def test_a_read_waits_for_the_running_transition(connection):
     ],
     ids=["begin", "generation", "commit", "a-write", "a-real-commit-failure"],
 )
-def test_a_failed_commit_releases_no_effect_and_ends_the_ledger(path, connection, fails, writes):
+def test_a_failed_commit_releases_no_effect_and_ends_the_ledger(
+    path, connection, agreeing_stores, fails, writes
+):
+    if _FAILS_AT_COMMIT[0] in writes:  # no writer defers a check: the journal keeps what no catalogue takes
+        agreeing_stores.damaged(path)
     conn = connection(connect=functools.partial(sqlite3.connect, factory=Failing))
     ledger = Ledger(conn, die=die)
     conn.fails = fails
@@ -368,7 +376,8 @@ def test_a_failed_commit_releases_no_effect_and_ends_the_ledger(path, connection
         ledger.read(lambda view: view.generation)
 
 
-def test_a_die_that_returns_still_releases_no_effect(path, connection):
+def test_a_die_that_returns_still_releases_no_effect(path, connection, agreeing_stores):
+    agreeing_stores.damaged(path)  # the deferred check fails the commit behind the journal's entry
     said: list = []
     ledger = Ledger(connection(), die=said.append)
     with pytest.raises(LedgerFailed):
@@ -405,8 +414,10 @@ sys.exit(start.main(sys.argv[1:], serve=serve))
     ids=["failed-commit", "committed"],
 )
 def test_a_controller_whose_commit_fails_sends_nothing_and_exits_non_zero(
-    tmp_path, path, writes, status, sent, generation
+    tmp_path, path, agreeing_stores, writes, status, sent, generation
 ):
+    if status:
+        agreeing_stores.damaged(path)
     command = Start(tmp_path, tmp_path, path)
     done = subprocess.run(
         [sys.executable, "-c", _CHILD, ";".join(write.sql for write in writes), str(command.config)],

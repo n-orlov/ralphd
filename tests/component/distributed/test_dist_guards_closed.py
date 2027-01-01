@@ -19,6 +19,7 @@ from ralphd.dist.protocol import codec
 from ralphd.dist.worker import start as worker_start
 from ralphd.testing.distfake import nominated
 from tests.component.distributed.test_dist_admin import Served, refused, short  # noqa: F401 - fixtures
+from tests.component.distributed import journalled
 
 pytestmark = pytest.mark.component
 
@@ -55,13 +56,15 @@ class Processes:
         path.write_bytes(codec.canonical_dumps(config))
         return str(path)
 
-    def controller(self, *flags: str, catalogue: str = "catalogue.db", stores: start.Stores | None = None) -> int:
+    def controller(self, *flags: str, catalogue: str = "catalogue.db", stores: dict | None = None) -> int:
+        """`stores` are the directories of the journal and of the mark, by default those of `catalogue`."""
         config = {
             "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": str(self.root / "data" / catalogue),
+            **(stores or journalled.directories(self.root / "data" / catalogue)),
             "admin_socket": str(self.root / "admin" / "s"), "heartbeat_interval": 5, "heartbeat_deadline": 15,
             "auth": "none", "node_auth": "none",
         }
-        return start.main([*flags, self._written("controller", config)], serve=self._controller, stores=stores)
+        return start.main([*flags, self._written("controller", config)], serve=self._controller)
 
     def worker(self, *flags: str, state: str = "state", run_root: str = "worker-runs", node: str = "node-a") -> int:
         config = {
@@ -217,11 +220,11 @@ def test_guard_node_names_are_bounded(short, capsys, monkeypatch, variant: str) 
 def test_guard_journal_lock(short, capsys, monkeypatch, variant: str) -> None:  # noqa: F811
     """Refusal: beside a controller that holds the journal, another with a catalogue of its own."""
     one = Processes(short, monkeypatch)
-    stores = start.Stores(str(short / "journal"), str(short / "marks"))
+    stores = {"journal_dir": str(short / "journal"), "marks_dir": str(short / "marks")}
     assert one.controller("--init", stores=stores) == 0
     capsys.readouterr()
 
-    with try_lock_directory(stores.journal_dir):
+    with try_lock_directory(stores["journal_dir"]):
         before = one.tree()
         with nominated.transition():
             status = one.controller("--init", catalogue="other.db", stores=stores)

@@ -185,10 +185,10 @@ class World(Served):
         [(assignment,)] = self.rows("SELECT assignment_id FROM assignments WHERE run_id = 'run-2'")
         ended = {"assignment": assignment, "epoch": 1, "outcome": "failed", "evidence": "child", "final": 0}
         self.write((
-            "INSERT INTO verdicts VALUES ('run-2', 1, ?, 'failed', ?, 0, (SELECT generation + 1 FROM catalogue_meta))",
+            "INSERT INTO verdicts (run_id, epoch, assignment_id, outcome, tuple_json, final_position, committed_generation) VALUES ('run-2', 1, ?, 'failed', ?, 0, (SELECT generation + 1 FROM catalogue_meta))",
             (assignment, codec.canonical_dumps(ended).decode()),
         ))
-        self.controller.links["node-a"] = self.link = NodeLink(1, True, attempt=1)
+        self.controller.links["node-a"] = self.link = NodeLink(1, True, attempt=1, installation="inst-a")
         self.link.service = self.watched = Watched()
         self.controller.auth = "token"
         self.presented = self._credentials(action)
@@ -216,8 +216,8 @@ class World(Served):
         return "local" if credential == "local" else self.presented[credential].split("_")[3]
 
     def unchanged_tables(self) -> dict[str, list]:
-        """Every table of the schema, of which a refusal may change the audit log and the generation
-        alone."""
+        """Every table of the schema, of which a refusal may change the audit log, the generation and,
+        with its entry in the journal, the place the catalogue is at alone."""
         found = {}
         for (name,) in self.rows("SELECT name FROM sqlite_master WHERE type = 'table'"):
             columns = "*"
@@ -228,7 +228,7 @@ class World(Served):
                 # the ledger's own connection takes no PRAGMA
                 with contextlib.closing(sqlite3.connect(self.path)) as other:
                     info = other.execute("PRAGMA table_info(catalogue_meta)").fetchall()
-                columns = ", ".join(column for _, column, *_ in info if column != "generation")
+                columns = ", ".join(column for _, column, *_ in info if column not in ("generation", "position", "digest"))
             if name == "sqlite_sequence":
                 where = " WHERE name != 'audit_log'"
             found[name] = self.rows(f"SELECT {columns} FROM {name}{where}")

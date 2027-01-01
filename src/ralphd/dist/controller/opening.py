@@ -176,7 +176,9 @@ def _judge(view: View, stage1: frames.Frame, node_auth: str) -> _Node:
         return _Node(reason, None, None, view.catalogue_id)
 
     name = stage1["name"]
-    row = view.one("SELECT installation, revoked_generation FROM nodes WHERE name = ?", (name,))
+    row = view.one(
+        "SELECT installation, revoked_generation FROM nodes WHERE name = ? AND removed_generation IS NULL", (name,)
+    )
     if row is None:
         return refused(NODE_UNKNOWN)
     installation, revoked = row
@@ -184,7 +186,9 @@ def _judge(view: View, stage1: frames.Frame, node_auth: str) -> _Node:
         return refused(IDENTITY_MISMATCH)
     if revoked is not None:
         return refused(NODE_REVOKED)
-    current = view.one("SELECT key_id, public_key FROM node_keys WHERE node = ? AND current = 1", (name,))
+    current = view.one(
+        "SELECT key_id, public_key FROM node_keys WHERE installation = ? AND current = 1", (installation,)
+    )
     if current is None:
         return _Node(None, None, None, view.catalogue_id) if node_auth == "none" else refused(NODE_KEY_MISSING)
     if stage1["key"] != current[0]:

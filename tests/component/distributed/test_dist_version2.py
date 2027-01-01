@@ -4,7 +4,7 @@ write by `local` commits, and the principal and history of what follows from it.
 from __future__ import annotations
 
 import asyncio
-import functools
+import contextlib
 import hashlib
 import json
 import socket
@@ -31,6 +31,7 @@ from tests.component.distributed.test_dist_admin import Served, refused, short  
 from tests.component.distributed.test_dist_loopback import HELD, NODE, RUN, Loopback, loopback
 from tests.component.distributed.test_dist_upgrade_check import SETTLED, _catalogue
 from tests.event_wait import wait_for_event_async
+from tests.component.distributed import journalled
 
 pytestmark = pytest.mark.component
 
@@ -44,7 +45,7 @@ class ProcessEnded(Exception):
 def _config(directory: Path, catalogue: Path) -> str:
     path = directory / "controller.json"
     path.write_bytes(codec.canonical_dumps({
-        "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": str(catalogue),
+        "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": str(catalogue), **journalled.directories(str(catalogue)),
         "admin_socket": str(directory / "admin.sock"), "heartbeat_interval": 5, "heartbeat_deadline": 15,
         "auth": "none", "node_auth": "none",
     }))
@@ -59,24 +60,32 @@ def _rows(path: str | Path, sql: str) -> list[tuple]:
 # ---- the migration ----------------------------------------------------------------------------------
 
 
-def test_a_drained_a1_catalogue_is_migrated_by_the_start_with_every_row_kept(short):
-    path = _catalogue(short)
+def _b1s(directory) -> object:
+    """A drained catalogue of a1's as b1 left it, which is what this build upgrades."""
+    path = _catalogue(directory)
+    with contextlib.closing(store.open_connection(path)) as conn:
+        store.migrate(conn, store.MIGRATIONS[:2])
+    return path
+
+
+def test_a_drained_b1_catalogue_is_upgraded_by_the_start_with_every_row_kept(short):
+    path = _b1s(short)
     tables = {table: _rows(path, f"SELECT * FROM {table}") for table in store.V1_TABLES}
     served: list[str] = []
 
     async def serve(controller, config, ledger) -> None:
         served.append("controller")
 
-    for _ in range(2):  # the second start finds version 2
+    for _ in range(2):  # the second start finds version 3
         assert start.main([_config(short, path)], serve=serve) == 0
     assert served == ["controller", "controller"]
-    assert frames.PROTOCOL_VERSION == 2 and frames.SUPPORTED_VERSIONS == (2,)
+    assert frames.PROTOCOL_VERSION == 3 and frames.SUPPORTED_VERSIONS == (3,)
     for table, rows in tables.items():
         if table == "catalogue_meta":
             continue
         width = len(rows[0]) if rows else 0
         assert [row[:width] for row in _rows(path, f"SELECT * FROM {table}")] == rows, table
-    assert _rows(path, "SELECT schema_version, generation FROM catalogue_meta") == [(2, 20)]
+    assert _rows(path, "SELECT schema_version, generation FROM catalogue_meta") == [(3, 20)]
     assert _rows(path, "SELECT command_id, principal, principal_name, legacy FROM command_bindings") == [
         ("c-1", None, None, 1)
     ]
@@ -84,7 +93,7 @@ def test_a_drained_a1_catalogue_is_migrated_by_the_start_with_every_row_kept(sho
 
 
 def test_the_migrated_result_is_checked_before_the_ledger_exists(short, monkeypatch):
-    path = _catalogue(short)
+    path = _b1s(short)
     order: list[object] = []
     check, ledger = consistency.check_consistency, start.Ledger
 
@@ -103,11 +112,12 @@ def test_the_migrated_result_is_checked_before_the_ledger_exists(short, monkeypa
     monkeypatch.setattr(start, "Ledger", made)
     for _ in range(2):  # the second start migrates nothing
         assert start.main([_config(short, path)], serve=serve) == 0
-    assert order == [1, 2, "ledger", "serve", 2, "ledger", "serve"]
+    # b1's catalogue is checked, then what the upgrade made of it, then what the start opens
+    assert order == [2, 3, 3, "ledger", "serve", 3, 3, "ledger", "serve"]
 
 
-def test_a_migration_whose_result_is_inconsistent_is_refused_and_leaves_version_1(short, monkeypatch, capsys):
-    path = _catalogue(short)
+def test_a_migration_whose_result_is_inconsistent_is_refused_and_leaves_b1s_version(short, capsys):
+    path = _b1s(short)
     state = "SELECT type, name, sql FROM sqlite_master ORDER BY name"
     tables = [state, *(f"SELECT * FROM {table}" for table in store.V1_TABLES)]
     before = [_rows(path, sql) for sql in tables]
@@ -116,17 +126,17 @@ def test_a_migration_whose_result_is_inconsistent_is_refused_and_leaves_version_
     async def serve(controller, config, ledger) -> None:
         served.append("controller")
 
-    first, second = store.MIGRATIONS
-    # the schema takes the row; only the check of version 2 sees that the numbers do not start at 1
+    first, second, third = store.MIGRATIONS
+    # the schema takes the row; only the check of the new version sees that the numbers do not start at 1
     gap = (
         "INSERT INTO audit_log (number, at, interface, outcome, count)"
         " VALUES (2, '2026-01-01T00:00:00+00:00', 'socket', 'refused', 1)"
     )
-    broken = store.Migration(second.version, (*second.statements, gap))
-    with monkeypatch.context() as planted:
-        planted.setattr(start.store, "migrate", functools.partial(store.migrate, migrations=(first, broken)))
-        assert start.main([_config(short, path)], serve=serve) == start.EXIT_REFUSED
-    assert "catalogue_inconsistent: the migrated catalogue: audit_numbers" in capsys.readouterr().err
+    broken = store.Migration(third.version, (*third.statements, gap), rebuilds=third.rebuilds)
+    assert start.main([_config(short, path)], serve=serve, migrations=(first, second, broken)) == start.EXIT_REFUSED
+    assert capsys.readouterr().err.startswith(
+        "controller: upgrade_unfinished: the upgrade failed, and the next start continues it: audit_numbers: "
+    )
     assert served == [] and not (short / "admin.sock").exists()
     assert [_rows(path, sql) for sql in tables] == before
 
@@ -185,7 +195,7 @@ def test_a_retry_is_answered_under_the_stop_and_a_refused_write_binds_nothing(sh
 
 
 def test_a_legacy_commands_id_is_taken_for_every_write(short):
-    path = _catalogue(short)
+    path = _b1s(short)
     served: list = []
 
     async def serve(controller, config, ledger) -> None:

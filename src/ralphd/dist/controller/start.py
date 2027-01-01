@@ -55,7 +55,6 @@ import logging
 import os
 import sqlite3
 import sys
-import uuid
 from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
@@ -125,7 +124,7 @@ _connect = functools.partial(sqlite3.connect, check_same_thread=False)
 
 @dataclass(frozen=True)
 class Stores:
-    """The directories of the journal and of the mark, which no configuration names yet; `fs` is a
+    """The directories of the journal and of the mark, as the configuration names them; `fs` is a
     test's."""
 
     journal_dir: str
@@ -160,13 +159,12 @@ def check_worker_listener(config: dict[str, Any]) -> None:
             raise StartRefused(WORKER_LISTENER_NEEDS_KEYS, str(exc)) from None
 
 
-def check_directories(config: dict[str, Any], stores: Stores | None = None) -> None:
+def check_directories(config: dict[str, Any]) -> None:
     """Refuse a directory of the catalogue, of the admin socket, of the journal or of the mark that is
     not this user's alone."""
     catalogue = config["catalogue"].rstrip(os.sep) or config["catalogue"]
     directories = [os.path.dirname(catalogue), os.path.dirname(config["admin_socket"])]
-    if stores is not None:
-        directories += [stores.journal_dir, stores.marks_dir]
+    directories += [config["journal_dir"], config["marks_dir"]]
     why = private.problem(directories)
     if why is not None:
         raise StartRefused(private.NOT_PRIVATE, why)
@@ -211,37 +209,6 @@ def _lock_to_write(catalogue: str) -> RunLock:
         return take_lock(catalogue)
     except OSError as exc:
         raise StartRefused(cls.UNREADABLE, f"cannot take the controller lock: {exc}") from None
-
-
-def _exists(path: str) -> bool:
-    return os.path.lexists(path)
-
-
-def init_catalogue(catalogue: str, *, connect: store.Connect = sqlite3.connect) -> str:
-    """``--init``'s step under the lock: create the file with ``O_EXCL`` and return its fresh id.
-
-    A file or a ``-wal`` already there is ``already_initialised`` and nothing is touched. A creation
-    that fails part-way leaves what it wrote: no later start repairs it, and ``--init`` refuses it.
-    """
-    try:
-        cls.check_path(catalogue)
-    except cls._Refused as refused:
-        raise StartRefused(refused.reason, refused.detail) from None
-    if _exists(catalogue) or _exists(f"{catalogue}-wal"):
-        raise StartRefused(ALREADY_INITIALISED, "the catalogue file or its -wal exists")
-    try:
-        try:
-            os.close(os.open(catalogue, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600))
-        except FileExistsError:
-            raise StartRefused(ALREADY_INITIALISED, "the catalogue file exists") from None
-        new_id = uuid.uuid4().hex
-        store.create_catalogue(catalogue, new_id, connect=connect).close()
-        REAL.fsync_dir(os.path.dirname(catalogue))
-    except (store.CatalogueUnsupported, store.MigrationFailed) as exc:
-        raise StartRefused(store.UNSUPPORTED, str(exc)) from None
-    except (OSError, sqlite3.Error) as exc:
-        raise StartRefused(cls.UNREADABLE, f"cannot create the catalogue: {exc}") from None
-    return new_id
 
 
 def open_catalogue(catalogue: str, *, also: upgrading.Also | None = None, **seams: Any) -> sqlite3.Connection:
@@ -377,14 +344,15 @@ def recover_backups(controller: Controller, ledger: Ledger) -> None:
 
 
 def _judge(
-    catalogue: str, stores: Stores | None, seams: dict[str, Any], *, init: bool
-) -> Judged | None:
+    catalogue: str, stores: Stores, seams: dict[str, Any], *, init: bool, offline: bool = False
+) -> Judged:
     """Under the locks (`_judged`): what is in the stores and what the start table says of it, all read before
-    anything is written; what it refuses is raised. ``None`` where no `stores` are given."""
-    if stores is None:
-        return None
+    anything is written; what it refuses is raised."""
     paths = startup.Paths(mark_mod.path_in(stores.marks_dir), journal_mod.path_in(stores.journal_dir), catalogue)
-    found = reading.read(paths, init=init, migrations=seams.get("migrations", store.MIGRATIONS), fs=stores.fs)
+    opening = {name: seams[name] for name in ("connect", "copier") if name in seams}
+    found = reading.read(
+        paths, init=init, migrations=seams.get("migrations", store.MIGRATIONS), fs=stores.fs, **opening
+    )
     # a refusal leaves every file as it was found: nothing is written ahead of the verdict
     if not seam.enabled("classify_before_write") and isinstance(found.mark, mark_mod.Mark):
         if isinstance(found.journal, journal_mod.Reading) and found.journal.entries:
@@ -392,19 +360,16 @@ def _judge(
     verdict = startup.decide(found)
     if verdict.action == startup.REFUSE:
         assert verdict.reason is not None
-        raise StartRefused(verdict.reason, verdict.detail)
+        # the offline tool is held to the start's table (P.3); disabled, it writes over what a start refuses
+        if not (offline and not seam.enabled("offline_same_table")):
+            raise StartRefused(verdict.reason, verdict.detail)
+        return found, startup.Verdict(verdict.row, startup.START)
     return found, verdict
 
 
-def _journalled(seams: dict[str, Any]) -> bool:
-    """Whether this build keeps the journal: its migrations give a catalogue its position. Only a test's do
-    until the journal is in use."""
-    return store.latest_version(seams.get("migrations", store.MIGRATIONS)) >= startup.SCHEMA
-
-
-def _upgrades(verdict: startup.Verdict, seams: dict[str, Any]) -> bool:
+def _upgrades(verdict: startup.Verdict) -> bool:
     """Whether the start upgrades b1's catalogue."""
-    return verdict.action in _UPGRADES and _journalled(seams)
+    return verdict.action in _UPGRADES
 
 
 def _settle(judged: Judged, stores: Stores, seams: dict[str, Any]) -> None:
@@ -413,7 +378,7 @@ def _settle(judged: Judged, stores: Stores, seams: dict[str, Any]) -> None:
     found, verdict = judged
     if verdict.action == startup.START:
         startup.start(found, stores.fs)
-    elif verdict.action == startup.APPLY_LAST_ENTRY and _journalled(seams):
+    elif verdict.action == startup.APPLY_LAST_ENTRY:
         try:
             conn = store.open_connection(found.paths.catalogue, connect=seams.get("connect", _connect))
             try:
@@ -427,12 +392,9 @@ def _settle(judged: Judged, stores: Stores, seams: dict[str, Any]) -> None:
 
 
 @contextlib.contextmanager
-def _records(judged: Judged | None, stores: Stores | None, seams: dict[str, Any]) -> Iterator[Records | None]:
-    """The journal and the mark as the start left them, for the ledger that keeps them; ``None`` for a
-    build that keeps none. Controller time starts here, from the journal's last reading (P.1.6)."""
-    if judged is None or stores is None or not _journalled(seams):
-        yield None
-        return
+def _records(judged: Judged, stores: Stores) -> Iterator[Records]:
+    """The journal and the mark as the start left them, for the ledger that keeps them. Controller time
+    starts here, from the journal's last reading (P.1.6)."""
     paths = judged[0].paths
     try:
         found = journal_mod.read(paths.journal, stores.fs)
@@ -455,9 +417,9 @@ def _makes_no_directory(judged: Judged) -> bool:
 
 @contextlib.contextmanager
 def _judged(
-    catalogue: str, stores: Stores | None, seams: dict[str, Any], *, init: bool = False,
+    catalogue: str, stores: Stores, seams: dict[str, Any], *, init: bool = False, offline: bool = False,
     lock: Callable[[str], RunLock] = _lock_to_write, makes: Callable[[Judged], bool] = _makes_no_directory,
-) -> Iterator[Judged | None]:
+) -> Iterator[Judged]:
     """The judgement of `_judge` under the journal's lock and the catalogue's, both held for the block.
     `makes` refuses further by raising, and says whether the form makes a missing directory of the journal.
 
@@ -467,32 +429,20 @@ def _judged(
     written only under that lock, which nobody could hold. Where another controller made the directory
     first, both locks are taken as ever and everything is read again.
     """
-    if stores is not None and _judges_first(catalogue, stores, seams, init=init):
+    if is_absent(stores.journal_dir, stores.fs):
         with lock(catalogue):
-            judged = _judge(catalogue, stores, seams, init=init)
-            assert judged is not None
-            if makes(judged):
-                with initialise.made_locked(stores.journal_dir, journal_lock, stores.fs) as made:
-                    if made:
-                        yield judged
-                        return
-    held = contextlib.nullcontext() if stores is None else journal_lock(stores.journal_dir)
-    with held, lock(catalogue):
-        judged = _judge(catalogue, stores, seams, init=init)
-        if judged is not None:
-            makes(judged)
+            judged = _judge(catalogue, stores, seams, init=init, offline=offline)
+            if not makes(judged):  # a form that writes no store, which the journal's lock guards
+                yield judged
+                return
+            with initialise.made_locked(stores.journal_dir, journal_lock, stores.fs) as made:
+                if made:
+                    yield judged
+                    return
+    with journal_lock(stores.journal_dir), lock(catalogue):
+        judged = _judge(catalogue, stores, seams, init=init, offline=offline)
+        makes(judged)
         yield judged
-
-
-def _judges_first(catalogue: str, stores: Stores, seams: dict[str, Any], *, init: bool) -> bool:
-    """Whether the journal's directory is missing and the form says what the stores are all the same:
-    ``--init``, and, where the migrations upgrade b1's catalogue, every form over a catalogue."""
-    if not is_absent(stores.journal_dir, stores.fs):
-        return False
-    if init:
-        return True
-    latest = store.latest_version(seams.get("migrations", store.MIGRATIONS))
-    return latest >= startup.SCHEMA and not is_absent(catalogue, stores.fs)
 
 
 def _will_upgrade(catalogue: str, config: dict[str, Any], seams: dict[str, Any], judged: Judged) -> bool:
@@ -500,8 +450,8 @@ def _will_upgrade(catalogue: str, config: dict[str, Any], seams: dict[str, Any],
     before anything is made or written: before an upgrade, and before the start that a journalled store
     settles."""
     found, verdict = judged
-    upgrades = _upgrades(verdict, seams)
-    settles = _journalled(seams) and verdict.action in (startup.START, startup.APPLY_LAST_ENTRY)
+    upgrades = _upgrades(verdict)
+    settles = verdict.action in (startup.START, startup.APPLY_LAST_ENTRY)
     if config["auth"] == "token" and (
         settles or (upgrades and found.catalogue.schema_version == startup.B1_SCHEMA)
     ):
@@ -514,8 +464,8 @@ def _upgrade(judged: Judged, stores: Stores, seams: dict[str, Any]) -> None:
     found, verdict = judged
     try:
         _UPGRADES[verdict.action](
-            found, migrations=seams["migrations"], now=ControllerTime(SystemClock()).now, fs=stores.fs,
-            connect=seams.get("connect", _connect),
+            found, migrations=seams.get("migrations", store.MIGRATIONS), now=ControllerTime(SystemClock()).now,
+            fs=stores.fs, connect=seams.get("connect", _connect),
         )
     except startup.Refused as refused:
         raise StartRefused(refused.reason, refused.detail) from None
@@ -544,7 +494,7 @@ def _open_checks(catalogue: str, also: upgrading.Also, seams: dict[str, Any]) ->
 
 
 def _start(
-    catalogue: str, config: dict[str, Any], serve: Serve, seams: dict[str, Any], stores: Stores | None = None
+    catalogue: str, config: dict[str, Any], serve: Serve, seams: dict[str, Any], stores: Stores
 ) -> None:
     check_actions()
     check_worker_listener(config)  # before the lock file, the catalogue, a listener or a socket
@@ -553,28 +503,27 @@ def _start(
     tls.server_context(config, *WORKER_TLS)
     if config["api_host"] is not None:
         tls.server_context(config, *API_TLS)
-    check_directories(config, stores)
+    check_directories(config)
     makes = functools.partial(_will_upgrade, catalogue, config, seams)
     with _judged(catalogue, stores, seams, lock=_lock_to_start, makes=makes) as judged:
-        if stores is not None and judged is not None:
-            if _upgrades(judged[1], seams):
-                _upgrade(judged, stores, seams)
-            else:
-                _settle(judged, stores, seams)
+        if _upgrades(judged[1]):
+            _upgrade(judged, stores, seams)
+        else:
+            _settle(judged, stores, seams)
         tokens_on = config["auth"] == "token"
         try:
             conn = open_catalogue(catalogue, also=_first_admin_file(config) if tokens_on else None, **seams)
         except first_admin.FileUnsafe as exc:
             raise StartRefused(first_admin.UNSAFE, str(exc)) from None
         try:
-            with _records(judged, stores, seams) as records:
+            with _records(judged, stores) as records:
                 _serve(conn, config, serve, records, tokens_on)
         finally:
             conn.close()
 
 
 def _serve(
-    conn: sqlite3.Connection, config: dict[str, Any], serve: Serve, records: Records | None, tokens_on: bool
+    conn: sqlite3.Connection, config: dict[str, Any], serve: Serve, records: Records, tokens_on: bool
 ) -> None:
     """The controller over the open catalogue, until `serve` returns."""
     controller = Controller(
@@ -606,14 +555,22 @@ def _serve(
         controller.refusals.write_counts(ledger)  # a stop loses no count, only a crash
 
 
-def _init(catalogue: str, seams: dict[str, Any], stores: Stores | None = None) -> None:
-    with _judged(catalogue, stores, seams, init=True, makes=lambda judged: True) as judged:
-        if stores is not None:  # also durable, where an earlier try made them
-            initialise.make_directories(stores.journal_dir, stores.marks_dir, fs=stores.fs)
-        if judged is not None and stores is not None and _journalled(seams):
-            new_id = _make_stores(judged, stores, seams)
-        else:
-            new_id = init_catalogue(catalogue, connect=seams.get("connect", sqlite3.connect))
+def _supported_path(catalogue: str, judged: Judged) -> bool:
+    """`--init`'s further refusal, ahead of anything it makes: a path that a1's checks take for no
+    catalogue's. It makes the journal's missing directory."""
+    try:
+        cls.check_path(catalogue)
+    except cls._Refused as refused:
+        raise StartRefused(refused.reason, refused.detail) from None
+    return True
+
+
+def _init(catalogue: str, seams: dict[str, Any], stores: Stores) -> None:
+    makes = functools.partial(_supported_path, catalogue)
+    with _judged(catalogue, stores, seams, init=True, makes=makes) as judged:
+        # also durable, where an earlier try made them
+        initialise.make_directories(stores.journal_dir, stores.marks_dir, fs=stores.fs)
+        new_id = _make_stores(judged, stores, seams)
     print(new_id, flush=True)
 
 
@@ -621,24 +578,21 @@ def _make_stores(judged: Judged, stores: Stores, seams: dict[str, Any]) -> str:
     """The journal, the catalogue and the mark, or the rest of them (A.3)."""
     try:
         return initialise.perform(
-            judged[0], migrations=seams["migrations"], now=ControllerTime(SystemClock()).now, fs=stores.fs,
+            judged[0], migrations=seams.get("migrations", store.MIGRATIONS), now=ControllerTime(SystemClock()).now, fs=stores.fs,
             connect=seams.get("connect", sqlite3.connect),
         )
-    except (sqlite3.Error, store.CatalogueUnsupported, store.MigrationFailed) as exc:
+    except (OSError, sqlite3.Error, store.CatalogueUnsupported, store.MigrationFailed) as exc:
         raise StartRefused(
             startup.INIT_UNFINISHED, f"`--init` failed, and the next `--init` finishes it: {exc}"
         ) from None
 
 
 def _recover(
-    catalogue: str, config: dict[str, Any], token_file: str, seams: dict[str, Any], stores: Stores | None = None
+    catalogue: str, config: dict[str, Any], token_file: str, seams: dict[str, Any], stores: Stores
 ) -> None:
-    check_directories(config, stores)
-    # disabled, the offline tool writes without reading the journal and the mark (P.3)
-    if not seam.enabled("offline_same_table"):
-        stores = None
-    with _judged(catalogue, stores, seams) as judged:
-        if judged is not None and judged[1].action == startup.CONTINUE_UPGRADE:
+    check_directories(config)
+    with _judged(catalogue, stores, seams, offline=True) as judged:
+        if judged[1].action == startup.CONTINUE_UPGRADE:
             raise StartRefused(
                 startup.UPGRADE_UNFINISHED,
                 f"an upgrade is unfinished: an ordinary start continues it{startup.UNCHANGED}",
@@ -646,9 +600,8 @@ def _recover(
         try:
             conn = open_for_recovery(catalogue, token_file, **seams)
             try:
-                if judged is not None and stores is not None:  # every refusal is behind
-                    _settle(judged, stores, seams)
-                with _records(judged, stores, seams) as records:
+                _settle(judged, stores, seams)  # every refusal is behind
+                with _records(judged, stores) as records:
                     controller = Controller(clock=SystemClock())
                     token_id = first_admin.recover(controller, Ledger(conn, records=records), token_file)
             finally:
@@ -671,11 +624,9 @@ def _arguments(argv: list[str]) -> tuple[str, str, str | None] | None:
     return None
 
 
-def main(
-    argv: list[str], *, serve: Serve = serve_forever, stores: Stores | None = None, **seams: Any
-) -> int:
-    """Run one form of the command; `serve`, `stores` and the classifier's `seams`, its `migrations`
-    among them, are a test's to give."""
+def main(argv: list[str], *, serve: Serve = serve_forever, fs: Filesystem = REAL, **seams: Any) -> int:
+    """Run one form of the command; `serve`, the filesystem `fs` of the journal and the mark, and the
+    classifier's `seams`, its `migrations` among them, are a test's to give."""
     arguments = _arguments(argv)
     if arguments is None:
         print(
@@ -687,9 +638,10 @@ def main(
     form, path, token_file = arguments
     try:
         config = load_config(path)
+        stores = Stores(config["journal_dir"], config["marks_dir"], fs)
         if form == "init":
             check_combinations(config)
-            check_directories(config, stores)
+            check_directories(config)
             _init(config["catalogue"], seams, stores)
         elif token_file is not None:
             check_combinations(config)

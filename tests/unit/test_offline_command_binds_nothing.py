@@ -23,6 +23,7 @@ from ralphd.dist.store import catalogue as store
 from ralphd.testing.distfake import line as socket_line
 from ralphd.testing.distfake import manifests
 from ralphd.testing.distfake.clock import FakeClock
+from tests.component.distributed import journalled
 
 NOTE = {"verb": "command", "id": "c-1", "run": "run-1", "kind": "note", "arguments": {}}
 BINDINGS = "SELECT command_id, run_id, epoch, assignment_id, kind, arguments, answer FROM command_bindings"
@@ -37,7 +38,7 @@ def served(tmp_path):
     manifests.seed_catalogue(conn)
     conn.close()
     conn = store.open_connection(path)
-    ledger = Ledger(conn, die=pytest.fail)
+    ledger = Ledger(conn, die=pytest.fail, records=journalled.records(path, conn))
     controller = Controller(clock=FakeClock(), node_auth="none")
     yield controller, ledger, admin_server.Admin(controller, ledger, catalogue=str(path))
     conn.close()
@@ -77,7 +78,7 @@ def test_the_refused_id_binds_once_its_node_is_welcomed(served) -> None:
 
     async def refused_then_asked_again() -> dict:
         assert not (await _asked(controller, admin))["ok"]
-        controller.links["node-a"] = NodeLink(1, eligible=True, attempt=1)
+        controller.links["node-a"] = NodeLink(1, eligible=True, attempt=1, installation="inst-a")
         return await _asked(controller, admin)
 
     reply = asyncio.run(refused_then_asked_again())

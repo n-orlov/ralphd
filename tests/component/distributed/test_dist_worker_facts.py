@@ -27,6 +27,7 @@ from ralphd.testing.distfake import manifests
 from ralphd.testing.distfake.clock import FakeClock
 from ralphd.testing.distfake.counting import CountingFilesystem, counted
 from ralphd.testing.distfake.launcher_answers import ScriptedLauncher, reply
+from tests.component.distributed import journalled
 
 pytestmark = pytest.mark.component
 
@@ -50,7 +51,7 @@ def assigned(run: str, assignment: str, epoch: int = 1) -> dict:
 async def state_with(directory: Path, finished: int) -> WorkerRecords:
     """The records of a worker that has `finished` finished runs."""
     directory.mkdir()
-    records = WorkerRecords(directory, fs=Unsynced())
+    records = journalled.opened(WorkerRecords(directory, fs=Unsynced()))
     await records.bind(manifests.CATALOGUE, 5)
     (directory / "assignments").mkdir()
     for n in range(finished):
@@ -204,7 +205,7 @@ async def work_of(case: Case, root: Path, finished: int) -> Counter[str]:
     root.mkdir()
     setup = await state_with(root / "state", finished)
     fs = CountingFilesystem()
-    operation = await case(setup, root, lambda: WorkerRecords(root / "state", fs=fs))
+    operation = await case(setup, root, lambda: journalled.opened(WorkerRecords(root / "state", fs=fs)))
     with counted(fs) as work:
         await operation()
     return work

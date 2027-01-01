@@ -27,6 +27,7 @@ needs.require_websockets()
 from ralphd.dist.controller import start
 from ralphd.dist.protocol import codec
 from ralphd.testing.distfake.relay import own_host
+from tests.component.distributed import journalled
 from tests.component.distributed.test_dist_admin import short  # noqa: F401 - fixtures
 from tests.component.distributed.test_dist_tls import certificates  # noqa: F401 - fixtures
 from tests.event_wait import wait_bound, wait_scale
@@ -81,7 +82,7 @@ class Command:
         config = {
             "listen_host": "127.0.0.1",
             "listen_port": 0,
-            "catalogue": str(self.catalogue),
+            "catalogue": str(self.catalogue), **journalled.directories(str(self.catalogue)),
             "admin_socket": str(self.admin_socket),
             "heartbeat_interval": 5 * scale,
             "heartbeat_deadline": 15 * scale,

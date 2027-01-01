@@ -447,10 +447,6 @@ class Launcher:
     def _find_run_root(self) -> None:
         """Make the run root where there is none. At the format whose value is read it is made with its
         mark."""
-        if self.format_mark < upgrade.READ_FORMAT:
-            with private.creating_closed():
-                self.fs.make_dir(self.run_root)
-            return
         with _refusing():
             upgrade.make_marked(self.run_root, self.format_mark, self.fs)
 
@@ -502,8 +498,8 @@ class Launcher:
 
     def _undrained(self) -> list[str]:
         """What keeps an unmarked or b1's run root from being upgraded: each state that is ``starting``,
-        ``live`` or ``ambiguous``, or cannot be read. Where the mark's value is read, a listing that fails
-        is a cause too, and so is a failed sync of the states that read as settled: nothing shows that the
+        ``live`` or ``ambiguous``, or cannot be read. A listing that fails is
+        a cause too, and so is a failed sync of the states that read as settled: nothing shows that the
         run root is drained, or that it stays so."""
         states = os.path.join(self.run_root, STATE_DIR)
         try:
@@ -514,8 +510,6 @@ class Launcher:
                     raise
                 found = []
         except OSError as exc:
-            if self.format_mark < upgrade.READ_FORMAT:
-                raise
             return [f"the state records cannot be listed: {exc}"]
         causes = []
         for one in found:
@@ -526,7 +520,7 @@ class Launcher:
                 continue
             if row is not None and row["state"] in _UNDRAINED:
                 causes.append(upgrade.cause(row["assignment"], row["run"], row["state"]))
-        if found and not causes and self.format_mark >= upgrade.READ_FORMAT:
+        if found and not causes:
             try:
                 self.fs.fsync_dir(states)  # a state renamed but not yet synced when its writer died
             except OSError as exc:

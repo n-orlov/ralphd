@@ -22,6 +22,7 @@ from ralphd.dist.store import reading as reading_of
 from ralphd.testing.distfake import crashes, nominated
 from ralphd.testing.distfake.clock import FakeClock
 from ralphd.testing.distfake.crashes import Killed
+from tests.component.distributed import stores_agree
 from tests.component.distributed.test_crash_points import (
     Died,
     Disk,
@@ -44,7 +45,7 @@ def stores():
 
 def refusal_of_a_start(disk: Disk) -> str | None:
     disk.gone()
-    found = reading_of.read(disk.paths, init=False, migrations=store.JOURNALLED)
+    found = reading_of.read(disk.paths, init=False, migrations=store.MIGRATIONS)
     return startup.decide(found).reason
 
 
@@ -52,6 +53,7 @@ def refusal_of_a_start(disk: Disk) -> str | None:
 def test_guard_journal_first(stores, variant: str) -> None:
     stores.fs.arm(crashes.MARKED)
     ledger = stores.ledger()
+    stores_agree.CURRENT.crashed(stores.paths.catalogue)  # no start follows the kill: it may lack the entry
 
     with nominated.transition(), pytest.raises((Died, Killed)):
         stores.send(ledger, register())

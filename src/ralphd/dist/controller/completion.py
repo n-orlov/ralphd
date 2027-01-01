@@ -125,18 +125,12 @@ def _verdict(view: View, run: str, epoch: int, assignment: str, completion: Mapp
         view.next_generation,
     )
     outcome = completion["outcome"]
-    if view.journalled:  # schema 3 keeps the reading of the clock, which the fact says too
-        return Write(
-            "INSERT OR IGNORE INTO verdicts (run_id, epoch, assignment_id, outcome, tuple_json, final_position,"
-            " committed_generation, clock) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (*row, view.now),
-            fact=facts.verdict(run, epoch, outcome, None, view.now, completion),
-        )
+    # the row keeps the reading of the clock, which the fact says too
     return Write(
         "INSERT OR IGNORE INTO verdicts (run_id, epoch, assignment_id, outcome, tuple_json, final_position,"
-        " committed_generation) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        row,
-        fact=facts.verdict(run, epoch, outcome, None, None, completion),
+        " committed_generation, clock) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (*row, view.now),
+        fact=facts.verdict(run, epoch, outcome, None, view.now, completion),
     )
 
 

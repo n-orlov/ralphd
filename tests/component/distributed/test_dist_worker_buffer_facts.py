@@ -28,6 +28,7 @@ from ralphd.testing.distfake.counting import CountingFilesystem, counted, passes
 from ralphd.testing.distfake.engine import FakeEngine
 from ralphd.testing.distfake.faults import FaultingFilesystem
 from ralphd.testing.distfake.launcher_answers import ScriptedLauncher, drive, live, reply
+from tests.component.distributed import journalled
 
 pytestmark = pytest.mark.component
 
@@ -102,7 +103,7 @@ async def backlog(root: Path, count: int, *, first: int = 1, fs=None) -> tuple[W
     path = Path(setup._buffer_path(RUN, 1))
     path.parent.mkdir()
     path.write_bytes(b"".join(line(seq) for seq in range(first, first + count)))
-    return WorkerRecords(root / "state", **({} if fs is None else {"fs": fs})), path
+    return journalled.opened(WorkerRecords(root / "state", **({} if fs is None else {"fs": fs}))), path
 
 
 class Link:
@@ -174,7 +175,7 @@ async def test_a_use_of_the_last_event_costs_the_same_at_10_and_1000_buffered(tm
 async def test_the_resume_point_and_a_completions_final_are_known_without_a_read_of_the_buffer(tmp_path) -> None:
     (tmp_path / "state").mkdir()
     fs = Watching()
-    records = WorkerRecords(tmp_path / "state", fs=fs)
+    records = journalled.opened(WorkerRecords(tmp_path / "state", fs=fs))
     await records.bind(manifests.CATALOGUE, 5)
     await records.accept(manifests.assignment_frame(1))
     run_dir = str(tmp_path / "runs" / RUN)

@@ -556,6 +556,7 @@ class OnFiles:
             "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": self.paths.catalogue,
             "admin_socket": str(self.root / "admin" / "s"), "heartbeat_interval": 5, "heartbeat_deadline": 15,
             "auth": "none", "node_auth": "none",
+            "journal_dir": str(self.root / "journal"), "marks_dir": str(self.root / "marks"),
         }
         path = self.root / "controller.json"
         path.write_bytes(codec.canonical_dumps(config))
@@ -564,10 +565,8 @@ class OnFiles:
             "init": ["--init", str(path)],
             "recover": ["--new-admin-token", str(path), "--token-file", str(self.root / "token")],
         }[form]
-        stores = command.Stores(str(self.root / "journal"), str(self.root / "marks"))
-        if self.fs is not None:
-            stores = dataclasses.replace(stores, fs=self.fs)
-        return command.main(argv, serve=self._serve, stores=stores, migrations=MIGRATIONS)
+        given = {} if self.fs is None else {"fs": self.fs}
+        return command.main(argv, serve=self._serve, migrations=MIGRATIONS, **given)
 
     def refused(self, form: str, capsys) -> tuple[str, str]:
         """The reason and the words of the refusal of `form`, which must be one."""

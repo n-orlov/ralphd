@@ -64,7 +64,8 @@ SURFACE: dict[str, set[str]] = {
         "api_host_names tls_cert_file tls_key_file api_tls_cert_file api_tls_key_file plaintext_behind_tls_proxy "
         "api_plaintext_behind_tls_proxy auth node_auth first_admin_file call_limit max_body_bytes "
         "token_default_days token_max_days max_unwelcomed_connections request_timeout link_max_calls "
-        "link_credit_frames max_clients download_stall_timeout viewer_stall_timeout"
+        "link_credit_frames max_clients download_stall_timeout viewer_stall_timeout "
+        "journal_dir marks_dir node_grace_seconds node_grace_seconds_per_node stop_timeout_seconds orphans"
     ),
     "worker config": words(
         "node controller_url state_dir run_root launcher_socket ca_file heartbeat_interval heartbeat_deadline "

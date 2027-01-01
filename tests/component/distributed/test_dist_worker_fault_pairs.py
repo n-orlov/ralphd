@@ -27,6 +27,7 @@ from ralphd.testing.distfake.counting import passes, settled
 from ralphd.testing.distfake.launcher_answers import ScriptedLauncher, reply
 from ralphd.testing.distfake.pairs import PairFilesystem, Use, World, left_wrong, run_pairs
 from tests.component.distributed.test_dist_worker_buffer_facts import RUN, Link, event, line
+from tests.component.distributed import journalled
 
 pytestmark = pytest.mark.component
 
@@ -449,12 +450,12 @@ async def base() -> World:
     fs = PairFilesystem(ROOT)
     fs.make_dir(STATE)
     fs.fsync_dir(ROOT)
-    records = WorkerRecords(STATE, fs=fs)
+    records = journalled.opened(WorkerRecords(STATE, fs=fs))
     await records.bind(manifests.CATALOGUE, 5)
     for number in (1, 2):
         await records.accept(manifests.assignment_frame(number))
     await records.finish("a-2", outcome("a-2"))
-    return World(records, fs, lambda fs: WorkerRecords(STATE, fs=fs), (ScanFailed, Unacceptable), shown={Link: shown})
+    return World(records, fs, lambda fs: journalled.opened(WorkerRecords(STATE, fs=fs)), (ScanFailed, Unacceptable), shown={Link: shown})
 
 
 async def held(count: int = HELD) -> World:

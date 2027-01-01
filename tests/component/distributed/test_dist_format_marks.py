@@ -1,8 +1,9 @@
-"""The format marks, and a worker's and a launcher's refusal of an undrained a1 directory (PRD C.8).
+"""The format marks, and a worker's and a launcher's refusal of an undrained directory of b1's (PRD C.8,
+B.5).
 
-A directory "as a1 writes it" is one this build's own writers made, records and all, with the format
-marks taken away: a1 wrote the same files and no mark. Every start is the command's own, stopped
-where it would begin to reconcile or to serve.
+A directory "as b1 writes it" is one this build's own writers made, records and all, with the format
+marks at b1's value. Every start is the command's own, stopped where it would begin to reconcile or to
+serve.
 """
 
 from __future__ import annotations
@@ -30,7 +31,8 @@ from tests.component.distributed.test_dist_worker_records import BINDING, CANCEL
 
 pytestmark = pytest.mark.component
 
-MARK = b'{"format":2}'
+MARK = b'{"format":3}'
+B1_MARK = b'{"format":2}'
 
 
 class Reached(Exception):
@@ -63,11 +65,11 @@ class Installed:
         self.state_mark = self.state / upgrade.STATE_MARK
         self.root_mark = self.run_root / upgrade.RUN_ROOT_MARK
 
-    def as_a1(self, *states: str) -> None:
-        """Without the marks, bound, with one assignment record at each of `states`, a command at
+    def as_b1(self, *states: str) -> None:
+        """With b1's marks, bound, with one assignment record at each of `states`, a command at
         ``begin`` and an unacked evidence entry, so that a reconciliation would show."""
-        self.state_mark.unlink()
-        self.root_mark.unlink()
+        self.state_mark.write_bytes(B1_MARK)
+        self.root_mark.write_bytes(B1_MARK)
 
         async def write() -> None:
             records = WorkerRecords(self.state)
@@ -111,29 +113,29 @@ def reconciling(monkeypatch) -> list[str]:
 
 
 @pytest.mark.parametrize("state", ["pending", "live"])
-def test_a_worker_refuses_an_a1_state_directory_with_an_unsettled_record(
+def test_a_worker_refuses_a_b1_state_directory_with_an_unsettled_record(
     state: str, installed, reconciling, capsys, monkeypatch
 ) -> None:
-    installed.as_a1("finished", state)
+    installed.as_b1("finished", state)
     before = tree(installed.state, installed.run_root)
     capsys.readouterr()
 
     assert installed.start() == worker_start.EXIT_REFUSED
 
     said = capsys.readouterr()
-    assert said.err == f"worker: upgrade_needs_drain: {upgrade.refusal([f'assignment a-2 of run run-2 is {state}'])}\n"
+    assert said.err == f"worker: upgrade_needs_drain: {upgrade.b1_refusal([f'assignment a-2 of run run-2 is {state}'])}\n"
     assert said.out == "" and reconciling == []
     assert tree(installed.state, installed.run_root) == before
 
-    # a1's start is this one without the format check: it accepts the directory as it was left
-    monkeypatch.setattr(WorkerRecords, "_require_format", lambda records: [])
+    # b1's start is this one without the format check: it accepts the directory as it was left
+    monkeypatch.setattr(WorkerRecords, "_require_format", WorkerRecords._open)
     with pytest.raises(Reached):
         installed.start()
     assert reconciling == [str(installed.state)]
 
 
 def test_a_worker_refuses_a_record_it_cannot_read(installed, reconciling, capsys) -> None:
-    installed.as_a1("finished")
+    installed.as_b1("finished")
     [record] = (installed.state / "assignments").iterdir()
     record.write_bytes(b'{"run":')
     before = tree(installed.state)
@@ -144,8 +146,8 @@ def test_a_worker_refuses_a_record_it_cannot_read(installed, reconciling, capsys
     assert reconciling == [] and tree(installed.state) == before
 
 
-def test_a_drained_a1_state_directory_is_marked_an_unfinished_command_notwithstanding(installed, reconciling) -> None:
-    installed.as_a1("finished", "never_started")
+def test_a_drained_b1_state_directory_is_marked_an_unfinished_command_notwithstanding(installed, reconciling) -> None:
+    installed.as_b1("finished", "never_started")
 
     async def unfinished() -> None:
         await WorkerRecords(installed.state).mark_unfinished("c-1")
@@ -158,11 +160,11 @@ def test_a_drained_a1_state_directory_is_marked_an_unfinished_command_notwithsta
 
     assert reconciling == [str(installed.state)]
     assert installed.state_mark.read_bytes() == MARK
-    assert not installed.root_mark.exists()  # the launcher's to write
+    assert installed.root_mark.read_bytes() == B1_MARK  # the launcher's to raise
 
 
 def test_a_marked_state_directory_with_a_live_record_is_not_checked(installed, reconciling, monkeypatch) -> None:
-    installed.as_a1("live", "pending")
+    installed.as_b1("live", "pending")
     upgrade.write_mark(str(installed.state_mark))
     monkeypatch.setattr(WorkerRecords, "_undrained", lambda records: pytest.fail("a marked directory was checked"))
 
@@ -189,12 +191,12 @@ def test_init_over_a_run_root_a_launcher_has_records_in_leaves_its_mark_to_the_l
     assert not installed.root_mark.exists()
 
 
-def _a1(node: Node) -> Path:
-    """Close the node's launcher and take its mark away: what is left is a1's."""
+def _b1(node: Node) -> Path:
+    """Close the node's launcher and give it b1's mark: what is left is b1's."""
     node.launcher.close()
     node.launcher = None
     mark = node.root / upgrade.RUN_ROOT_MARK
-    mark.unlink()
+    mark.write_bytes(B1_MARK)
     return mark
 
 
@@ -243,22 +245,22 @@ def node(tmp_path):
 
 
 @pytest.mark.parametrize("state", ["starting", "live", "ambiguous"])
-def test_a_launcher_refuses_an_a1_run_root_with_an_unsettled_state(
+def test_a_launcher_refuses_a_b1_run_root_with_an_unsettled_state(
     state: str, node, tmp_path, capsys, monkeypatch
 ) -> None:
     _leave(node, state)
     node.write_effect("begin", assignment="a-2")  # a start that reconciled would finish it
-    _a1(node)
+    _b1(node)
     generation = node.generation()
     before = tree(node.root)
 
     assert _launch(node, tmp_path, monkeypatch) == server.EXIT_REFUSED
 
     said = capsys.readouterr().err
-    assert said == f"launcher: upgrade_needs_drain: {upgrade.refusal([f'assignment a-1 of run run-1 is {state}'])}\n"
+    assert said == f"launcher: upgrade_needs_drain: {upgrade.b1_refusal([f'assignment a-1 of run run-1 is {state}'])}\n"
     assert tree(node.root) == before
 
-    # a1's start is this one without the format check: it accepts the run root as it was left
+    # b1's start is this one without the format check: it accepts the run root as it was left
     monkeypatch.setattr(Launcher, "_require_format", lambda launcher: None)
     node.open()
     assert node.generation() == generation + 1
@@ -267,8 +269,8 @@ def test_a_launcher_refuses_an_a1_run_root_with_an_unsettled_state(
 def test_both_processes_name_every_cause_in_the_same_words(node, installed, tmp_path, capsys, monkeypatch) -> None:
     for n, state in enumerate(("starting", "ambiguous"), 1):
         _leave(node, state, f"a-{n}")
-    _a1(node)
-    installed.as_a1("pending", "live")
+    _b1(node)
+    installed.as_b1("pending", "live")
     capsys.readouterr()
 
     assert installed.start() == worker_start.EXIT_REFUSED
@@ -282,15 +284,15 @@ def test_both_processes_name_every_cause_in_the_same_words(node, installed, tmp_
 
     def words(said: str) -> str:
         reason, _, rest = said.partition(": ")[2].partition(": this directory")
-        return reason + "|" + rest[rest.index(". Start the old version"):]
+        return reason + "|" + rest[rest.index(". Nothing in the directory"):]
 
     assert words(worker) == words(launcher)
 
 
-def test_a_drained_a1_run_root_is_marked_an_uncertain_effect_notwithstanding(node) -> None:
+def test_a_drained_b1_run_root_is_marked_an_uncertain_effect_notwithstanding(node) -> None:
     _leave(node, "cancelled")
     node.write_effect("uncertain", assignment="a-1")
-    mark = _a1(node)
+    mark = _b1(node)
 
     node.open()
 
@@ -300,7 +302,7 @@ def test_a_drained_a1_run_root_is_marked_an_uncertain_effect_notwithstanding(nod
 
 def test_a_marked_run_root_with_a_live_engine_starts_by_a1s_rules(node, monkeypatch) -> None:
     _leave(node, "live")
-    monkeypatch.setattr(upgrade, "refusal", lambda causes: pytest.fail("a marked run root was checked"))
+    monkeypatch.setattr(upgrade, "b1_refusal", lambda causes: pytest.fail("a marked run root was checked"))
 
     again = node.open()
 

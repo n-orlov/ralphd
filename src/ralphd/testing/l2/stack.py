@@ -616,6 +616,8 @@ os.chmod(state, 0o700)
 for name, value in json.load(sys.stdin).items():
     with open(os.path.join(state, name + ".json"), "w") as out:
         json.dump(value, out)
+    if "catalogue" in value:  # its directory lies beside the journal's and the mark's
+        os.makedirs(os.path.dirname(value["catalogue"]), mode=0o700, exist_ok=True)
 sys.exit(subprocess.call([sys.executable, "-m", module, "--init", os.path.join(state, config + ".json")]))
 """
 # a throwaway CA and one server certificate it signs, for the hosts named: the CA's key stays in this

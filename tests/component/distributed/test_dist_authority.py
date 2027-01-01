@@ -31,6 +31,7 @@ from ralphd.dist.protocol import codec
 from ralphd.dist.protocol import line as wire
 from tests.component.distributed.test_dist_admin import Served, refused, short  # noqa: F401 - fixtures
 from tests.component.distributed.test_dist_commands_controller import commanding  # noqa: F401 - fixtures
+from tests.component.distributed import journalled
 
 pytestmark = pytest.mark.component
 
@@ -189,12 +190,12 @@ def test_a_line_the_codec_refuses_is_not_local_s_under_auth_token(served) -> Non
 
 
 def test_a_start_gives_the_interface_the_configured_mode(short) -> None:
-    start.init_catalogue(str(short / "catalogue.db"))
+    journalled.init_catalogue(str(short / "catalogue.db"))
     secrets = short / "secrets"
     secrets.mkdir(mode=0o700)
     config = short / "controller.json"
     config.write_bytes(codec.canonical_dumps({
-        "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": str(short / "catalogue.db"),
+        "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": str(short / "catalogue.db"), **journalled.directories(str(short / "catalogue.db")),
         "admin_socket": str(short / "admin.sock"), "heartbeat_interval": 5, "heartbeat_deadline": 15,
         "auth": "token", "node_auth": "none", first_admin.KEY: str(secrets / "first-admin"),
     }))
@@ -263,7 +264,7 @@ def arguments_of(world, verb: str, table: dict) -> dict:
 @pytest.mark.parametrize("verb", list(WRITES))
 def test_a_new_write_whose_token_ended_commits_its_refusal_alone(served, monkeypatch, verb: str, how: str) -> None:
     register_as_local(served)
-    served.controller.links["node-a"] = link = NodeLink(1, True)
+    served.controller.links["node-a"] = link = NodeLink(1, True, installation="inst-a")
     made = token(served)
     stood = between(served, monkeypatch, made, how)
 
@@ -293,7 +294,7 @@ def test_a_read_whose_token_ended_before_its_snapshot_contacts_no_worker(
     served, monkeypatch, verb: str, how: str
 ) -> None:
     register_as_local(served)
-    served.controller.links["node-a"] = link = NodeLink(1, True)
+    served.controller.links["node-a"] = link = NodeLink(1, True, installation="inst-a")
     made = token(served, "viewer")
     assert ask(served, made, verb, **READS[verb])["ok"]
     stood = between(served, monkeypatch, made, how)

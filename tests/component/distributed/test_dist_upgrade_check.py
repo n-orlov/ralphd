@@ -145,8 +145,8 @@ def test_an_inconsistent_catalogue_keeps_its_own_refusal(tmp_path):
 def test_a_version_2_catalogue_is_not_judged_again(tmp_path):
     path = _catalogue(tmp_path, *STATES["queued_run"][0])
     conn = store.open_connection(path)
-    store.migrate(conn, store.MIGRATIONS)
+    store.migrate(conn, store.MIGRATIONS[:2])
     conn.close()
-    result = upgrading.inspect_upgrade(path, migrations=store.MIGRATIONS)
+    result = upgrading.inspect_upgrade(path, migrations=store.MIGRATIONS[:2])
     assert result.ok, result.detail
     assert result.schema_version == 2

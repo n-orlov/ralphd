@@ -24,6 +24,7 @@ from ralphd.dist.store import consistency, relations2
 from tests.component.distributed import test_dist_admin as admin_tests
 from tests.component.distributed import test_dist_catalogue_consistency as version1
 from tests.component.distributed import test_dist_schema2 as version2
+from tests.component.distributed import journalled
 
 pytestmark = pytest.mark.component
 
@@ -82,7 +83,7 @@ MADE_FOR_VERSION_1: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     )),
     ("assignment_ids", "one_id_for_two_runs", (
         *_without_keys("assignments", "command_bindings", "completion_pending", "verdicts"),
-        "INSERT INTO runs VALUES ('run-3', 'job-3', 'node-b', 'inst-b', 4)",
+        "INSERT INTO runs (run_id, owner_job, node, installation, created_generation) VALUES ('run-3', 'job-3', 'node-b', 'inst-b', 4)",
         ("INSERT INTO assignments SELECT assignment_id, 'run-3', 'job-3', 1, node, installation, catalogue_id, 6,"
          " payload, payload_sha256, delivery FROM assignments WHERE assignment_id = 'a-2-1'"),
     )),
@@ -116,7 +117,7 @@ def _assert_refused(directory: Path, catalogue: Path, relation: str, capsys) -> 
     config = directory / "controller.json"
     socket = directory / "admin.sock"
     config.write_bytes(codec.canonical_dumps({
-        "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": str(catalogue),
+        "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": str(catalogue), **journalled.directories(str(catalogue)),
         "admin_socket": str(socket), "heartbeat_interval": 5, "heartbeat_deadline": 15,
         "auth": "none", "node_auth": "none",
     }))
@@ -128,8 +129,9 @@ def _assert_refused(directory: Path, catalogue: Path, relation: str, capsys) -> 
     before = _files(catalogue)
     assert start.main([str(config)], serve=serve) == start.EXIT_REFUSED
     said = capsys.readouterr().err
-    assert said.startswith("controller: catalogue_inconsistent: "), said
-    assert f"{relation}: " in said, said
+    # a catalogue with neither journal nor mark is refused by P.3's row 3, with the check's reason underneath
+    assert said.startswith("controller: mark_missing: "), said
+    assert "(catalogue_inconsistent: " in said and f"{relation}: " in said, said
     assert served == [] and not socket.exists()
     assert _files(catalogue) == before
 
@@ -140,18 +142,18 @@ def _assert_refused(directory: Path, catalogue: Path, relation: str, capsys) -> 
      for relation, name, statements, flagged in VERSION_2],
 )
 def test_the_start_refuses_a_version_2_catalogue_broken_in_one_relation(relation, statements, flagged, short, capsys):
-    migrations = version2._relaxed() if flagged else version2.store.MIGRATIONS
+    migrations = version2._relaxed() if flagged else version2.store.MIGRATIONS[:2]
     catalogue = version2._version_2(short, *statements, migrations=migrations)
     findings = consistency.inspect(catalogue)[1]
     assert {finding.relation for finding in findings} == {relation}, [str(finding) for finding in findings]
     _assert_refused(short, catalogue, relation, capsys)
 
 
-def test_the_start_serves_the_version_2_catalogue_no_relation_of_which_is_broken(short):
+def test_the_version_2_catalogue_no_relation_of_which_is_broken_is_only_undrained(short, capsys):
     version2._version_2(short)
     config = short / "controller.json"
     config.write_bytes(codec.canonical_dumps({
-        "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": str(short / "catalogue.db"),
+        "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": str(short / "catalogue.db"), **journalled.directories(str(short / "catalogue.db")),
         "admin_socket": str(short / "admin.sock"), "heartbeat_interval": 5, "heartbeat_deadline": 15,
         "auth": "none", "node_auth": "none",
     }))
@@ -160,8 +162,11 @@ def test_the_start_serves_the_version_2_catalogue_no_relation_of_which_is_broken
     async def serve(controller, loaded, ledger) -> None:
         served.append("controller")
 
-    assert start.main([str(config)], serve=serve) == 0
-    assert served == ["controller"]
+    # it passes the checks, so row 3 of P.3 has one thing to say of it: its runs are to be drained on b1
+    assert start.main([str(config)], serve=serve) == start.EXIT_REFUSED
+    said = capsys.readouterr().err
+    assert said.startswith("controller: upgrade_needs_drain: ") and "catalogue_inconsistent" not in said, said
+    assert served == []
 
 
 @pytest.mark.parametrize(

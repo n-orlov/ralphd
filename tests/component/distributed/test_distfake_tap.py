@@ -601,7 +601,8 @@ async def test_j3_takes_no_engines_start_or_end_from_another_installation(cluste
     assert problem.format(assignment) in j3_commands_once(durable, tap)
 
 
-async def test_the_observer_reads_only_and_is_reopened_at_a_controller_death(cluster) -> None:
+async def test_the_observer_reads_only_and_is_reopened_at_a_controller_death(cluster, agreeing_stores) -> None:
+    agreeing_stores.damaged(cluster.observer.path)  # it ends with rows written by hand, past the journal
     await cluster.controlling.submit("run-1")
     opened = cluster.observer.opens
     cluster.tap.died(WORKER)

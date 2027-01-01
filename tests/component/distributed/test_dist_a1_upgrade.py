@@ -1,20 +1,18 @@
-"""C.8: a whole a1 installation is drained, then upgraded by the steps docs/distributed.md lists.
+"""C.8, B.5: what a1 left is b1's version's to upgrade first.
 
-An undrained catalogue is refused by the controller's own start; a worker's and a launcher's refusals
-of their undrained directories are in test_dist_format_marks. The upgrade runs real processes over an
-installation made as a1 writes one (``test_dist_history_upgrade.as_a1``).
+The controller's own start refuses an a1 catalogue, drained or not, and a1's worker and launcher directories
+are refused as unmarked. The drained case runs real processes over an installation made as a1 writes one
+(`as_a1`). a1 wrote the same files in an older
+shape: a catalogue of version 1, no format marks, no principal in any record of a command, no history field
+in an assignment's record and nothing of a run's history but what its engine's source holds.
 """
 
 from __future__ import annotations
 
-import asyncio
-import json
-import os
+import shutil
 import sqlite3
-import stat
 from contextlib import closing
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -23,18 +21,16 @@ from ralphd.testing.distfake import needs
 needs.require_websockets()
 
 from ralphd.dist.controller import start
-from ralphd.dist.protocol import codec, engine_records, frames, private, transport, upgrade
-from ralphd.dist.protocol.durable import read_record
+from ralphd.dist.protocol import codec, frames, upgrade
+from ralphd.dist.protocol.durable import read_record, write_record
+from ralphd.dist.store import catalogue as store
 from ralphd.dist.store import consistency
-from ralphd.dist.worker.records import WorkerRecords
 from ralphd.testing.distfake.proxy import of_type
+from tests.component.distributed import journalled
 from tests.component.distributed.test_dist_admin import short  # noqa: F401 - fixture
-from tests.component.distributed.test_dist_api_gate import ask
-from tests.component.distributed.test_dist_history_upgrade import as_a1
 from tests.component.distributed.test_dist_loopback import NODE, RUN, Loopback, loopback
-from tests.component.distributed.test_dist_opening import _version_1_hello, heard, said
 from tests.component.distributed.test_dist_upgrade_check import STATES, _catalogue
-from tests.event_wait import wait_bound, wait_for_event_async
+from tests.event_wait import wait_for_event_async
 
 pytestmark = pytest.mark.component
 
@@ -47,14 +43,14 @@ def _a1_config(directory: Path, path: Path) -> Path:
     """A controller's configuration with a1's keys and no others."""
     config = directory / "controller.json"
     config.write_bytes(codec.canonical_dumps({
-        "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": str(path),
+        "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": str(path), **journalled.directories(str(path)),
         "admin_socket": str(directory / "admin.sock"), "heartbeat_interval": 5, "heartbeat_deadline": 15,
     }))
     return config
 
 
 @pytest.mark.parametrize("state", STATES)
-def test_the_controller_does_not_start_over_an_undrained_a1_catalogue(state, short, capsys) -> None:  # noqa: F811
+def test_the_controller_does_not_start_over_an_a1_catalogue(state, short, capsys) -> None:  # noqa: F811
     statements, cause = STATES[state]
     path = _catalogue(short, *statements)
     before = path.read_bytes()
@@ -66,93 +62,69 @@ def test_the_controller_does_not_start_over_an_undrained_a1_catalogue(state, sho
     assert start.main([str(_a1_config(short, path))], serve=serve) == start.EXIT_REFUSED
 
     refused = capsys.readouterr().err
-    assert refused.startswith(f"controller: upgrade_needs_drain: this catalogue is a1's and is not drained: {cause}.")
-    assert "Start the old version again" in refused or "stays on the old version" in refused
+    # a catalogue of a1's, drained or not, is b1's version's to upgrade first (P.3 row 3)
+    assert refused.startswith("controller: mark_missing: "), (cause, refused)
+    assert "which is of version 1: b1's version upgrades it first" in refused
     assert served == []
     assert path.read_bytes() == before
     assert sorted(p.name for p in short.glob("catalogue.db*") if p.stat().st_size) == ["catalogue.db"]
     assert consistency.classify_with_consistency(path).ok, "a1 itself starts from this file"
 
 
-class Upgraded:
-    """The upgraded installation as its admin sees it: the API, with the first admin's token."""
-
-    def __init__(self, one: Loopback) -> None:
-        self.one = one
-        self.port = 0
-        self.token = ""
-
-    async def start_controller(self) -> None:
-        await self.one.start_controller()
-
-        def serving() -> str | None:
-            log = max(self.one.directory.glob("controller-*.log"), key=lambda path: int(path.stem.split("-")[1]))
-            lines = log.read_text().splitlines()
-            found = [line for line in lines if line.startswith("controller: API listening on ")]
-            return found[0].rsplit(":", 1)[1].strip("/") if found else None
-
-        self.port = int(await wait_for_event_async(serving, what="the API to listen"))
-        self.token = (self.one.directory / "first-admin").read_text().strip()
-
-    async def get(self, path: str) -> Any:
-        status, found = await ask(self.port, f"/api/v1/{path}", bearer=self.token)
-        assert status == 200, found
-        return found
-
-    async def post(self, path: str, request: str, **body: Any) -> tuple[int, Any]:
-        return await ask(
-            self.port, f"/api/v1/{path}", method="POST", bearer=self.token, body=codec.canonical_dumps(body),
-            headers=("Content-Type: application/json", f"Idempotency-Key: {request}"),
-        )
-
-    async def eligible(self) -> None:
-        async def welcomed() -> bool:
-            return any(node["eligible"] for node in (await self.get("nodes"))["items"])
-
-        await _until(welcomed)
-
-    async def verdict(self, run: str, epoch: int) -> str:
-        async def found() -> str | None:
-            pending = (await self.get("catalogue"))["completion_pending"]
-            return next((e["tuple"]["outcome"] for e in pending if (e["run"], e["epoch"]) == (run, epoch)), None)
-
-        return await _until(found)
+def _version_1(path: Path) -> None:
+    """The catalogue at `path` as one of version 1 with the rows its version 1 tables hold."""
+    with closing(sqlite3.connect(path)) as conn:  # a killed controller's log goes into the file
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        [(cid,)] = conn.execute("SELECT catalogue_id FROM catalogue_meta").fetchall()
+    newer = path.rename(path.with_name("newer.db"))
+    path.touch(mode=0o600)
+    store.create_catalogue(path, cid, store.MIGRATIONS[:1]).close()
+    with closing(sqlite3.connect(path, isolation_level=None)) as conn:
+        conn.execute("ATTACH ? AS newer", (str(newer),))
+        for table in store.V1_TABLES:
+            columns = ", ".join(row[1] for row in conn.execute(f"PRAGMA main.table_info({table})"))
+            conn.execute(f"DELETE FROM main.{table}")
+            conn.execute(f"INSERT INTO main.{table} ({columns}) SELECT {columns} FROM newer.{table}")
+        conn.execute("UPDATE main.catalogue_meta SET schema_version = 1")
+    newer.unlink()
 
 
-async def _until(found) -> Any:
-    """Ask `found` again until it answers something."""
-
-    async def asked() -> Any:
-        while not (value := await found()):
-            pass
-        return value
-
-    return await asyncio.wait_for(asked(), wait_bound())
-
-
-def _tables(one: Loopback) -> dict[str, list[tuple]]:
-    """What the catalogue holds of jobs, runs, assignments, verdicts and nodes, by a1's columns."""
-    path = one.directory / "catalogue.db"
-    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as conn:
-        return {
-            table: conn.execute(f"SELECT {columns} FROM {table} ORDER BY 1, 2").fetchall()
-            for table, columns in {
-                "catalogue_meta": "id, catalogue_id",
-                "nodes": "name, installation, registered_generation",
-                "jobs": "job_id, run_id, payload_sha256",
-                "runs": "run_id, owner_job, node, installation, created_generation",
-                "assignments": "assignment_id, run_id, epoch, node, payload_sha256",
-                "verdicts": "*",
-            }.items()
-        }
+def _drop(path: Path, *members: str) -> None:
+    """Rewrite the record at `path` without the member `members` leads to, if it has it."""
+    record = read_record(path, None)
+    holder = record
+    for name in members[:-1]:
+        holder = holder[name]
+    if holder.pop(members[-1], None) is not None:
+        write_record(path, record)
 
 
-def _kept(one: Loopback) -> dict[str, bytes]:
-    """The worker's identity and records, and the run root's marker, as their bytes."""
-    found = [one.directory / "state" / "installation.json", Path(engine_records.run_root_marker_path(one.root))]
-    for name in ("assignments", "commands"):
-        found += sorted((one.directory / "state" / name).glob("*.json"))
-    return {str(path): path.read_bytes() for path in found}
+def as_a1(catalogue: Path, state_dir: Path, run_root: Path) -> None:
+    """Turn the stopped installation of `catalogue`, `state_dir` and `run_root` into a1's."""
+    _version_1(catalogue)
+
+    (state_dir / upgrade.STATE_MARK).unlink()
+    for record in (state_dir / "assignments").glob("*.json"):
+        _drop(record, "history")
+    for log in (state_dir / "commands").glob("*.json"):
+        _drop(log, "binding", "principal")
+
+    (run_root / upgrade.RUN_ROOT_MARK).unlink()
+    for run_dir in run_root.iterdir():
+        if run_dir.name.startswith("."):
+            continue
+        for entry in run_dir.glob("inbox/*/*.json"):
+            _drop(entry, "principal")
+        for name in ("iterations", "artifacts"):
+            shutil.rmtree(run_dir / name, ignore_errors=True)
+        for name in ("status.json", "tasks.json", "notes.md"):
+            (run_dir / name).unlink(missing_ok=True)
+
+
+def _stored(one: Loopback) -> dict[str, bytes]:
+    """Every file of the three processes' stores, by its bytes."""
+    found = [one.directory / "catalogue.db", *(one.directory / "state").rglob("*.json"), *one.root.rglob("*.json")]
+    return {str(path): path.read_bytes() for path in sorted(found) if path.is_file()}
 
 
 async def _a1_history(one: Loopback) -> None:
@@ -183,105 +155,22 @@ async def _a1_history(one: Loopback) -> None:
     losing.clear()
 
 
-async def test_a_drained_a1_installation_is_upgraded_by_the_documented_steps() -> None:
+async def test_a_drained_a1_installation_is_left_to_b1s_version_to_upgrade_first() -> None:
+    """Every process of this version refuses what a1 left, drained as it is, and changes nothing: b1's
+    version upgrades it first (P.3 row 3, B.5)."""
     async with loopback() as one:
         await _a1_history(one)
         state = one.directory / "state"
         as_a1(one.directory / "catalogue.db", state, one.root)
-        os.chmod(one.directory, 0o755)  # as the umask left the catalogue's directory and a1 the run root
-        os.chmod(one.root, 0o755)
-        assert WorkerRecords(state).watermark(RUN, 1) < FAILS["events"], "an acknowledgement was lost"
-        before, kept = _tables(one), _kept(one)
-        bound = read_record(state / "binding.json", None)["catalogue"]
-        identity = read_record(state / "installation.json", None)["identity"]
-        upgraded = Upgraded(one)
-        a1_keys = {
-            name: value for name, value in codec.decode((one.directory / "controller.json").read_bytes()).items()
-            if name not in ("auth", "node_auth")
-        }
-        one.configure(
-            "controller", **a1_keys, api_host="127.0.0.1", api_port=0,
-            first_admin_file=str(one.directory / "first-admin"),
-        )
+        stores = journalled.directories(str(one.directory / "catalogue.db"))
+        shutil.rmtree(Path(stores["journal_dir"]).parent)  # a1 kept neither a journal nor a mark
+        before = _stored(one)
 
-        # step 3: close the directories
-        status, output = await one.run(*one.command_line("controller"))
-        assert status != 0 and private.NOT_PRIVATE in output, output
-        os.chmod(one.directory, 0o700)
-        os.chmod(one.root, 0o700)
-        assert stat.S_IMODE(os.stat(state).st_mode) == 0o700
-
-        # step 5: start the controller
-        await upgraded.start_controller()
-
-        async with transport.dial(one.relay.target) as old:  # a1's worker
-            await said(old, _version_1_hello(0))
-            assert await heard(old) == ("closed", "unsupported_version")
-
-        one.spawn("launcher")
-        one.spawn("worker")  # upgraded, not yet joined
-
-        async def keyless() -> bool:
-            rows = (await upgraded.get("audit?order=newest"))["items"]
-            return any(row["reason"] == "node_key_missing" for row in rows)
-
-        await _until(keyless)
-        assert [node["eligible"] for node in (await upgraded.get("nodes"))["items"]] == [False]
-        one.kill("worker")
-
-        # steps 6 and 7: an enrolment token for each node's existing name, and `join`
-        for node in (await upgraded.get("nodes"))["items"]:
-            status, issued = await upgraded.post("nodes/enrolment-tokens", f"e-{node['node']}", node=node["node"])
-            assert status == 200, issued
-            token = one.directory / "enrolment-token"
-            token.write_text(issued["token"] + "\n")
-            status, output = await one.run(*one.command_line("worker", "join"), "--token-file", str(token))
-            assert status == 0, output
-
-        # step 8: start
-        one.spawn("worker")
-        await upgraded.eligible()
-
-        await wait_for_event_async(
-            lambda: WorkerRecords(state).watermark(RUN, 1) == FAILS["events"] or None,
-            what="the lost acknowledgement to be made good",
-        )
-
-        # what is kept
-        assert _tables(one) == before
-        assert _kept(one) == kept
-        assert read_record(state / "binding.json", None)["catalogue"] == bound
-        assert (await upgraded.get("catalogue"))["id"] == bound
-        assert [(n["node"], n["identity"]) for n in (await upgraded.get("nodes"))["items"]] == [(NODE, identity)]
-        assert (state / upgrade.STATE_MARK).exists() and (one.root / upgrade.RUN_ROOT_MARK).exists()
-
-        # the settled runs of a1 are readable, and say what they are
-        runs = {run["run_id"]: run["legacy"] for run in (await upgraded.get("runs"))["items"]}
-        assert runs == {DONE: True, RUN: True}
-        assert (await upgraded.get(f"runs/{RUN}"))["legacy"] is True
-        commands = (await upgraded.get(f"commands?run={RUN}"))["items"]
-        assert [(c["command_id"], c["principal"], c["legacy"], c["state"]) for c in commands] == [
-            ("a1-note", "unknown", True, "answered"), ("a1-release", "unknown", True, "answered")
-        ]
-        events = (await upgraded.get(f"events?run={RUN}"))["items"]
-        assert [(e["epoch"], e["seq"]) for e in events] == [(1, 1), (1, 2)]
-
-        # the failed one is resumed to success, and only its new epoch records history
-        status, resumed = await upgraded.post(f"runs/{RUN}/resume", "r-1", payload={"events": 2})
-        assert (status, resumed["epoch"]) == (200, 2), resumed
-        assert await upgraded.verdict(RUN, 2) == "succeeded"
-        status, refused = await upgraded.post(f"runs/{RUN}/resume", "r-2")
-        assert (status, refused["reason"]) == (409, "succeeded")
-        records = [read_record(path, None) for path in (state / "assignments").glob("*.json")]
-        assert sorted((r["run"], r["epoch"], r.get("history")) for r in records) == [
-            (RUN, 1, None), (RUN, 2, True), (DONE, 1, None)
-        ]
-        found = (one.root / RUN / "iterations").iterdir()
-        assert [json.loads((path / "meta.json").read_bytes())["epoch"] for path in found] == [2]
-        assert not (one.root / DONE / "iterations").exists()
-
-        # a run made since the upgrade is not a1's
-        status, submitted = await upgraded.post("runs", "s-2", run=AFTER, payload={"events": 1}, node=NODE)
-        assert status == 200, submitted
-        assert await upgraded.verdict(AFTER, 1) == "succeeded"
-        assert (await upgraded.get(f"runs/{AFTER}"))["legacy"] is False
+        for role, refusal in (
+            ("controller", "controller: mark_missing: "), ("launcher", "launcher: format_mark_missing: "),
+            ("worker", "worker: format_mark_missing: "),
+        ):
+            status, output = await one.run(*one.command_line(role))
+            assert status != 0 and refusal in output, output
+            assert "b1's version upgrades it first" in output, output
+        assert _stored(one) == before

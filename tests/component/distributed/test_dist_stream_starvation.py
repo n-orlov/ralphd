@@ -71,6 +71,7 @@ from tests.component.distributed.test_dist_stream_viewers import (
     open_stream,
 )
 from tests.event_wait import wait_for_event_async, wait_scale
+from tests.component.distributed import journalled
 
 pytestmark = pytest.mark.component
 
@@ -368,11 +369,11 @@ async def starved(one: Stack, relay: PacedRelay, properties: list, judging: Any)
 
 def scenario(capsys, directory: Path, properties: list, judging: Any) -> None:
     identity = worker_start.init_installation(str(directory / "state"), str(directory / "runs"))
-    start.init_catalogue(str(directory / "catalogue.db"))
+    journalled.init_catalogue(str(directory / "catalogue.db"))
     config = directory / "controller.json"
     config.write_bytes(codec.canonical_dumps({
         "listen_host": own_host(), "listen_port": 0,
-        "catalogue": str(directory / "catalogue.db"), "admin_socket": str(directory / "admin.sock"),
+        "catalogue": str(directory / "catalogue.db"), **journalled.directories(str(directory / "catalogue.db")), "admin_socket": str(directory / "admin.sock"),
         "heartbeat_interval": INTERVAL, "heartbeat_deadline": DEADLINE, "call_limit": CALL_LIMIT,
         "link_max_calls": PLACES, "link_credit_frames": POOL,
         "auth": "none", "node_auth": "none", "api_host": "127.0.0.1", "api_port": 0,

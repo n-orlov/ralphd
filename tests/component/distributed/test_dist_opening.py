@@ -36,6 +36,7 @@ from ralphd.testing.distfake.clock import FakeClock
 from tests.component.distributed.test_dist_manifest_admission import World
 from tests.component.distributed.test_dist_worker_start import Admitting, node  # noqa: F401  (a fixture)
 from tests.event_wait import wait_bound, wait_for_event_async
+from tests.component.distributed import journalled
 
 pytestmark = pytest.mark.component
 
@@ -57,7 +58,7 @@ def a_world(tmp_path, node_auth: str = "key"):
     one.controller = Controller(clock=FakeClock(), node_auth=node_auth)
     one.ledger.transition(lambda view: Decision([
         Write(
-            "INSERT INTO node_keys (key_id, node, public_key, current, created_generation) VALUES (?, ?, ?, 1, 5)",
+            "INSERT INTO node_keys (key_id, node, public_key, current, created_generation, installation) VALUES (?, ?, ?, 1, 5, 'inst-a')",
             (CURRENT.key_id, "node-a", CURRENT.public_key),
         ),
         Write(
@@ -267,7 +268,7 @@ async def test_any_other_frame_at_a_stage_ends_the_link(world, stage: str, frame
 
 _CHALLENGE = frames.encode_frame("challenge", catalogue="f" * 32, random="f" * 64).decode()
 _WELCOME = frames.encode_frame(
-    "welcome", link=1, attempt=1, version=2, catalogue="f" * 32, generation=1, positions=[]
+    "welcome", link=1, attempt=1, version=frames.PROTOCOL_VERSION, catalogue="f" * 32, generation=1, positions=[]
 ).decode()
 # what the controller sends -> whether the worker has a key, and what it sends before it gives up
 UNWANTED = {
@@ -334,7 +335,8 @@ async def test_a_version_1_hello_of_any_size_is_refused_as_that(world, size: int
 
 @pytest.mark.parametrize("frame_type", ["connect", "join"])
 async def test_a_connect_of_another_version_is_refused_as_that(world, frame_type: str) -> None:
-    message = stage1(key=CURRENT, frame_type=frame_type).replace('"version":2', '"version":3')
+    ours = frames.PROTOCOL_VERSION
+    message = stage1(key=CURRENT, frame_type=frame_type).replace(f'"version":{ours}', f'"version":{ours + 1}')
     async with listening(world) as url, transport.dial(url) as worker:
         await said(worker, message)
         assert await heard(worker) == ("closed", "unsupported_version")
@@ -549,7 +551,7 @@ async def _worker_stages(delays: dict[str, float]) -> tuple[str, str | None]:
             await connection.recv()
             await stage("welcome")
             await connection.send(frames.encode_frame(
-                "welcome", link=1, attempt=1, version=2, catalogue="f" * 32, generation=1, positions=[]
+                "welcome", link=1, attempt=1, version=frames.PROTOCOL_VERSION, catalogue="f" * 32, generation=1, positions=[]
             ).decode())
             await connection.wait_closed()
 
@@ -639,7 +641,7 @@ async def test_a_welcomed_connection_is_no_longer_one_of_them(world, monkeypatch
 
 def test_the_start_gives_the_controller_its_configuration_s_mode_and_bound(tmp_path) -> None:
     config = {
-        "catalogue": str(tmp_path / "catalogue.db"), "admin_socket": str(tmp_path / "admin.sock"),
+        "catalogue": str(tmp_path / "catalogue.db"), **journalled.directories(str(tmp_path / "catalogue.db")), "admin_socket": str(tmp_path / "admin.sock"),
         "listen_host": "127.0.0.1", "listen_port": 0, "heartbeat_interval": 5, "heartbeat_deadline": 15,
         "auth": "none", "node_auth": "none", "max_unwelcomed_connections": 3,
     }
@@ -797,7 +799,7 @@ async def test_a_worker_with_two_keys_tries_them_in_turn_and_deletes_neither(
     controller = Admitting(tmp_path / "admitting", monkeypatch)
     controller.controller = Controller(clock=FakeClock())
     controller.ledger.transition(lambda view: Decision([Write(
-        "INSERT INTO node_keys (key_id, node, public_key, current, created_generation) VALUES (?, ?, ?, 1, 5)",
+        "INSERT INTO node_keys (key_id, node, public_key, current, created_generation, installation) VALUES (?, ?, ?, 1, 5, 'inst-a')",
         (new.key_id, "node-a", new.public_key),
     )]))
     await node.take_assignments()
@@ -849,8 +851,8 @@ async def _elsewhere(node, tmp_path, monkeypatch, mode: str, key) -> Admitting: 
     controller.controller = Controller(clock=FakeClock(), node_auth=mode)
     if key is not None:
         controller.ledger.transition(lambda view: Decision([Write(
-            "INSERT INTO node_keys (key_id, node, public_key, current, created_generation)"
-            " VALUES (?, 'node-a', ?, 1, 5)",
+            "INSERT INTO node_keys (key_id, node, public_key, current, created_generation, installation)"
+            " VALUES (?, 'node-a', ?, 1, 5, 'inst-a')",
             (key.key_id, key.public_key),
         )]))
     await node.records.bind(ANOTHER_CATALOGUE, 5)

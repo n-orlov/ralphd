@@ -94,6 +94,7 @@ class Read:
         self.operation = operation
         self.arguments = arguments
         self.node: str | None = None  # the run's, once the catalogue has said it
+        self.installation: str | None = None  # the machine of that name that holds or held the run
 
     async def __call__(self, scope: Mapping[str, Any], receive: Receive, send: Send) -> None:
         if self.operation == "artifact":
@@ -121,16 +122,18 @@ class Read:
             authority.still_holds(view, self.asked.principal, now=self.controller.clock.time())
             assignments.require_run(view, run)
             made = view.rows(
-                "SELECT assignment_id, node, delivery FROM assignments WHERE run_id = ? ORDER BY epoch", (run,)
+                "SELECT assignment_id, installation, delivery, node FROM assignments WHERE run_id = ? ORDER BY epoch",
+                (run,),
             )
             if not made:
                 raise admin.Refused("not_assigned")
-            node = made[-1][1]
-            return node, [one for one, held_by, delivery in made if delivery == "accepted" and held_by == node]
+            installation, node = made[-1][1], made[-1][3]
+            named = [one for one, held_by, delivery, _ in made if delivery == "accepted" and held_by == installation]
+            return node, installation, named
 
-        node, named = self.ledger.read(look)
-        self.node = node
-        link = self.controller.links.get(node)
+        node, installation, named = self.ledger.read(look)
+        self.node, self.installation = node, installation
+        link = self.controller.link_to(node, installation)
         if link is None or not link.eligible or link.service is None:
             raise admin.Refused("node_unreachable")
         if not named:
@@ -143,7 +146,7 @@ class Read:
             raise
 
     async def _refuse(self, send: Send, reason: str, detail: str = "") -> None:
-        await refuse(self.controller, self.ledger, self.asked, self.node, send, reason, detail)
+        await refuse(self.controller, self.ledger, self.asked, self.node, self.installation, send, reason, detail)
 
     async def _answer(self, call: calling.Call, watch: _Watch, send: Send) -> None:
         """The response of `call`. Returning with it unfinished drops the client's connection."""
@@ -213,15 +216,15 @@ class Read:
 
 
 async def refuse(
-    controller: Controller, ledger: Ledger, asked: audit.Request, node: str | None, send: Send, reason: str,
-    detail: str = "",
+    controller: Controller, ledger: Ledger, asked: audit.Request, node: str | None, installation: str | None,
+    send: Send, reason: str, detail: str = "",
 ) -> None:
     """Say the refusal of a history request before the head of its answer, of the run of `asked.target`
     on `node`, with what the worker named beside its reason: the iteration whose record is missing, or the
     size that no part of the range asked for lies in. One with the status `503` says too that the history
     is unavailable, and of which node and run."""
     if reason in ABSENT and node is not None:
-        reason = ledger.read(lambda view: reads.refusal_of(view, node)) or reason
+        reason = ledger.read(lambda view: reads.refusal_of(view, installation)) or reason
     controller.refusals.tally(ledger, asked, reason)
     status = STATUS.get(reason, admin.STATUS[reason])
     named, more = {}, []
@@ -233,7 +236,7 @@ async def refuse(
     if status == 503 and seam.enabled("history_unavailable_is_said"):
         named |= {
             "history": "unavailable", "node": node, "run": str(asked.target),
-            **ledger.read(lambda view: reads.stale(view, node, controller)),
+            **ledger.read(lambda view: reads.stale(view, node, installation, controller)),
         }
         more.append((b"x-history", b"unavailable"))
     said = codec.canonical_dumps({**admin.refusal(reason), **named, "status": status})

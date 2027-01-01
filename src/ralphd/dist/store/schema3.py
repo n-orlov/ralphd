@@ -1,7 +1,7 @@
 """Migration 3 (PRD B.3): the installation as the machine a row means, and the tables of P.
 
-:data:`STATEMENTS` are migration 3 of ``catalogue.JOURNALLED``. No start and no ``--init`` of the
-product runs it: ``catalogue.MIGRATIONS``, the default of every constructor, ends at migration 2.
+:data:`STATEMENTS` are migration 3 of ``catalogue.MIGRATIONS``: ``--init`` runs it, and a start where it
+upgrades b1's catalogue.
 
 A rebuilt table keeps its rows' rowids. The migration rebuilds tables that others refer to, so it runs
 with foreign keys off and checks them before it commits (``Migration.rebuilds``).

@@ -161,7 +161,7 @@ class Controlling:
 
     def welcome(self, *nodes: str) -> None:
         for number, name in enumerate(nodes, 1):
-            self.controller.links[name] = NodeLink(number, eligible=True, attempt=1)
+            self.controller.links[name] = NodeLink(number, eligible=True, attempt=1, installation=manifests.NODES[name])
 
     def sent(self, node: str = "node-a") -> list[tuple]:
         """The frames queued on the node's link since the last look."""
@@ -237,7 +237,7 @@ async def test_what_is_not_dispatched_stays_queued(controlling, barred: str) -> 
         controlling.controller.links["node-a"].eligible = False
     else:  # a planted row naming another owner
         controlling.write("INSERT INTO jobs VALUES ('job-x', x'7b7d', 'sha', NULL, 'run-1', 1)")
-        controlling.write("INSERT INTO runs VALUES ('run-1', 'job-x', 'node-a', 'inst-a', 1)")
+        controlling.write("INSERT INTO runs (run_id, owner_job, node, installation, created_generation) VALUES ('run-1', 'job-x', 'node-a', 'inst-a', 1)")
 
     assignments.dispatch(controlling.controller, controlling.ledger)
 
@@ -280,7 +280,7 @@ async def test_a_welcome_reissues_what_may_be_lost(controlling) -> None:
     assert resends(controlling, {"identity": "inst-b", "entries": []}) == []
 
 
-ENDED = "INSERT INTO verdicts VALUES ('run-1', 1, ?, 'failed', '{}', 0, 2)"
+ENDED = "INSERT INTO verdicts (run_id, epoch, assignment_id, outcome, tuple_json, final_position, committed_generation) VALUES ('run-1', 1, ?, 'failed', '{}', 0, 2)"
 
 
 @pytest.mark.parametrize(

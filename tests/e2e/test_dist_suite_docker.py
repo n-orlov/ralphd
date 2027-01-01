@@ -78,7 +78,8 @@ CONTROLLER_CONFIG = {
     "listen_host": "0.0.0.0", "listen_port": LISTEN, "tls_cert_file": TLS_CERT, "tls_key_file": TLS_KEY,
     "api_host": "0.0.0.0", "api_port": API, "api_host_names": [CONTROLLER],
     "api_tls_cert_file": TLS_CERT, "api_tls_key_file": TLS_KEY,
-    "catalogue": f"{STATE_DIR}/catalogue.db", "admin_socket": f"{STATE_DIR}/admin.sock",
+    "catalogue": f"{STATE_DIR}/db/catalogue.db", "admin_socket": f"{STATE_DIR}/admin.sock",
+    "journal_dir": f"{STATE_DIR}/journal", "marks_dir": f"{STATE_DIR}/marks",
     "auth": "token", "node_auth": "key", "first_admin_file": FIRST_ADMIN,
     "heartbeat_interval": HEARTBEAT, "heartbeat_deadline": DEADLINE, "request_timeout": int(scaled(30)),
 }

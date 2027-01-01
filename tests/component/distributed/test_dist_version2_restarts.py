@@ -369,9 +369,13 @@ async def _again(one: Restarted, command: str, run: str, kind: str, arguments: d
 
 @GUARD
 @pytest.mark.parametrize("difference", FAMILY)
-async def test_the_binding_alone_judges_a_difference_within_the_command_family(tmp_path, difference, guard) -> None:
+async def test_the_binding_alone_judges_a_difference_within_the_command_family(
+    tmp_path, agreeing_stores, difference, guard
+) -> None:
     command, run, kind, arguments = FAMILY[difference]
     async with _restarted(tmp_path) as one:
+        if not guard and command == "new-done":  # the new binding takes the answered one's place
+            agreeing_stores.damaged(one.path)
         bound, log, before = one.both(command), one.log(), one.generation()
 
         with _guard(guard):

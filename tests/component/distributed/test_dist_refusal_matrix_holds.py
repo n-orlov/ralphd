@@ -1665,13 +1665,12 @@ def reported(kind: str, **body) -> dict:
 
 
 def only_sent(world: Commanding) -> None:
-    world.write("UPDATE assignments SET delivery = 'sent' WHERE assignment_id = 'a-1'")
+    world.replant("UPDATE assignments SET delivery = 'sent' WHERE assignment_id = 'a-1'")
 
 
 def settled_and_resumed(world: Commanding) -> None:
     world.settle()
-    world.resume()
-    world.write("UPDATE assignments SET delivery = 'sent' WHERE assignment_id = 'a-1-2'")
+    world.resume(delivery="sent")
 
 
 def bound_note(world: Commanding) -> None:

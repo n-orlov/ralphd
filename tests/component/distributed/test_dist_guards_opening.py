@@ -87,8 +87,8 @@ async def _replaced(world) -> None:
     world.ledger.transition(lambda view: Decision([
         Write("UPDATE node_keys SET current = 0 WHERE node = 'node-a'"),
         Write(
-            "INSERT INTO node_keys (key_id, node, public_key, current, created_generation)"
-            " VALUES (?, 'node-a', ?, 1, 5)",
+            "INSERT INTO node_keys (key_id, node, public_key, current, created_generation, installation)"
+            " VALUES (?, 'node-a', ?, 1, 5, 'inst-a')",
             (OTHER.key_id, OTHER.public_key),
         ),
     ]))
@@ -150,7 +150,7 @@ async def test_guard_mismatch_reaches_the_stop(variant: str, node, tmp_path, mon
     key = keys.generate()
     keys.write(node.state / keys.CURRENT_FILE, key)
     admitting.ledger.transition(lambda view: Decision([Write(
-        "INSERT INTO node_keys (key_id, node, public_key, current, created_generation) VALUES (?, 'node-a', ?, 1, 5)",
+        "INSERT INTO node_keys (key_id, node, public_key, current, created_generation, installation) VALUES (?, 'node-a', ?, 1, 5, 'inst-a')",
         (key.key_id, key.public_key),
     )]))
     await node.records.bind(ANOTHER_CATALOGUE, 5)

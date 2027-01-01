@@ -24,6 +24,7 @@ from ralphd.testing.distfake import manifests
 from ralphd.testing.distfake.faults import EFFECTS, Use, World, probe
 from tests.component.distributed.test_dist_worker_buffer_facts import RUN, Link, event, hello, line
 from tests.component.distributed.test_dist_worker_unreadable_faults import worker
+from tests.component.distributed import journalled
 
 pytestmark = pytest.mark.component
 
@@ -39,7 +40,7 @@ def owed_buffer(step: str):
         path = records._buffer_path(RUN, 1)
         world = World(records, fs, path, (ScanFailed,), {"root": root})
         if step == "fsync_dir":  # the first append of a new process syncs the directory
-            world.records = WorkerRecords(records.state_dir, fs=fs)
+            world.records = journalled.opened(WorkerRecords(records.state_dir, fs=fs))
             fs.fail_once(step, str(Path(path).parent), 2, 5)  # after the one that recovers the buffer
         else:
             fs.failing = lambda found, where: found == step and where == path
@@ -378,7 +379,7 @@ def started(make):
 
     async def made(root: Path) -> World:
         world = await make(root)
-        world.records = WorkerRecords(world.records.state_dir, fs=world.fs)
+        world.records = journalled.opened(WorkerRecords(world.records.state_dir, fs=world.fs))
         return world
 
     return made

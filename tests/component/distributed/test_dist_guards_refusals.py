@@ -139,7 +139,7 @@ async def test_guard_format_value_read(tmp_path, variant: str) -> None:
     await records.bind(manifests.CATALOGUE, 5)
     await records.accept(manifests.assignment_frame(1))
     upgrade.write_mark(str(mark), value=upgrade.B1_FORMAT)
-    keeper = WorkerRecords(tmp_path, format_mark=upgrade.READ_FORMAT)
+    keeper = WorkerRecords(tmp_path, format_mark=upgrade.FORMAT)
     said = []
     with nominated.transition():
         try:

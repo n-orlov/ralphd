@@ -337,7 +337,7 @@ def test_a_lost_answer_is_repeated_and_changes_nothing(served) -> None:
     token = _used(served)
     before = (tokens_of(served), nodes_of(served), served.rows("SELECT * FROM node_keys ORDER BY key_id"))
     mark = last_number(served)
-    served.controller.links["node-a"] = NodeLink(100, eligible=True, attempt=1, connection=Cut())
+    served.controller.links["node-a"] = NodeLink(100, eligible=True, attempt=1, connection=Cut(), installation="inst-a")
     assert enrol(served, SECOND, token) == "enrolled"
     assert (tokens_of(served), nodes_of(served), served.rows("SELECT * FROM node_keys ORDER BY key_id")) == before
     assert audit_after(served, mark) == [("node:node-a", "worker", "enrol", token_id(token), "replayed", None)]
@@ -347,7 +347,7 @@ def test_a_lost_answer_is_repeated_and_changes_nothing(served) -> None:
 def test_the_current_key_uses_the_token_and_keeps_the_link(served) -> None:
     token = _keyed(served)
     mark, link = last_number(served), Cut()
-    served.controller.links["node-a"] = NodeLink(100, eligible=True, attempt=1, connection=link)
+    served.controller.links["node-a"] = NodeLink(100, eligible=True, attempt=1, connection=link, installation="inst-a")
     assert enrol(served, FIRST, token) == "enrolled"
     assert (tokens_of(served), keys_of(served)) == ([("node-a", "used", FIRST.key_id)], [(FIRST.key_id, 1)])
     assert audit_after(served, mark) == [("node:node-a", "worker", "enrol", token_id(token), "accepted", None)]
@@ -550,10 +550,9 @@ def stale_frame_after_a_replacement(served) -> tuple[str, int]:
     """node-a's link is up with a sent assignment, its key is replaced by `enrol`, and then the
     `accepted` of that link is taken: the assignment's delivery and how often the link was cut."""
     register(served, key=FIRST)
-    assignment = served.assign()
-    served.write(("UPDATE assignments SET delivery = 'sent'", ()))
+    assignment = served.assign(delivery="sent")
     connection = Cut()
-    served.controller.links["node-a"] = NodeLink(100, eligible=True, attempt=1, connection=connection)
+    served.controller.links["node-a"] = NodeLink(100, eligible=True, attempt=1, connection=connection, installation="inst-a")
     assert enrol(served, SECOND, issue(served)["token"]) == "enrolled"
     frame = frames.encode_frame(
         "accepted", link=100, attempt=1, number=1, run="run-1", epoch=1, assignment=assignment

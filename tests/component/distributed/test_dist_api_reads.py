@@ -86,7 +86,7 @@ def populate(world) -> None:  # noqa: F811
         "INSERT INTO node_disconnects (node, link, cause, at) VALUES (?, ?, ?, ?)",
         ("node-a", 1, "closed", "2026-01-01T00:00:00+00:00"),
     ))
-    world.controller.links["node-a"] = NodeLink(2, True, attempt=1)
+    world.controller.links["node-a"] = NodeLink(2, True, attempt=1, installation="inst-a")
 
 
 # -- (1) what the socket answers ------------------------------------------------------------------------

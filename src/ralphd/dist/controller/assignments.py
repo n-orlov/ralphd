@@ -90,8 +90,8 @@ def _assign(view: View, eligible: frozenset[str]) -> Decision:
     )
     for job, wanted, run, payload, digest in queued:
         node = min(eligible) if wanted is None else wanted
-        row = view.one("SELECT installation FROM nodes WHERE name = ?", (node,))
-        if node not in eligible or row is None or run in taken:
+        installation = view.installation_of(node)
+        if node not in eligible or installation is None or run in taken:
             continue
         if held_causes(view, run) and seam.enabled("hold_admission"):
             continue
@@ -105,9 +105,8 @@ def _assign(view: View, eligible: frozenset[str]) -> Decision:
         made.append((node, assignment))
         # 1, since no assignment was found above
         epoch = view.number("assignments", "epoch", run_id=run)
-        # the submit that queued the job, which the journal says of its reservation. Only schema 3 has the
-        # index it is looked up by
-        asked = view.journalled and view.one(
+        # the submit that queued the job, which the journal says of its reservation
+        asked = view.one(
             "SELECT request_id, principal FROM request_bindings WHERE action = 'submit' AND target = ?", (run,)
         )
         request, principal = asked or (None, None)
@@ -117,19 +116,19 @@ def _assign(view: View, eligible: frozenset[str]) -> Decision:
             Write(
                 "INSERT INTO runs (run_id, owner_job, node, installation, created_generation)"
                 " VALUES (?, ?, ?, ?, ?) ON CONFLICT (run_id) DO NOTHING",
-                (run, job, node, row[0], generation),
+                (run, job, node, installation, generation),
             ),
             Write(
                 "UPDATE runs SET owner_job = ?, node = ?, installation = ? WHERE run_id = ?",
-                (job, node, row[0], run),
+                (job, node, installation, run),
             ),
             Write(
                 "INSERT INTO assignments (assignment_id, run_id, job_id, epoch, node, installation,"
                 " catalogue_id, issue_generation, payload, payload_sha256, delivery)"
                 " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'sent')",
-                (assignment, run, job, epoch, node, row[0], view.catalogue_id, generation, payload, digest),
+                (assignment, run, job, epoch, node, installation, view.catalogue_id, generation, payload, digest),
                 fact=facts.reserve(
-                    assignment=assignment, job=job, run=run, epoch=epoch, owner=node, installation=row[0],
+                    assignment=assignment, job=job, run=run, epoch=epoch, owner=node, installation=installation,
                     payload=payload, payload_sha256=digest, catalogue=view.catalogue_id, generation=generation,
                     request=request, principal=principal,
                 ),
@@ -187,8 +186,7 @@ def resume_decision(
     verdict = view.one("SELECT outcome FROM verdicts WHERE run_id = ? AND epoch = ?", (run, epoch))
     if (verdict is None or verdict[0] not in RESUMABLE) and seam.enabled("resume_needs_verdict"):
         raise admin.Refused("not_settled" if verdict is None else "succeeded")
-    registered = view.one("SELECT installation FROM nodes WHERE name = ?", (node,))
-    if node not in eligible or registered is None or registered[0] != installation:
+    if node not in eligible or view.installation_of(node) != installation:
         raise admin.Refused("node_absent")
     if payload is not None:
         given, digest = payload, hashlib.sha256(payload).hexdigest()
@@ -278,8 +276,8 @@ def resends_for(view: View, manifest: Mapping[str, Any]) -> list[str]:
 
 def of_node(view: View, node: str, assigned: Mapping[str, Any]) -> bool:
     """Whether the assignment is of the installation registered as `node`."""
-    row = view.one("SELECT installation FROM nodes WHERE name = ?", (node,))
-    return row is not None and (assigned["node"], assigned["installation"]) == (node, row[0])
+    registered = view.installation_of(node)
+    return registered is not None and (assigned["node"], assigned["installation"]) == (node, registered)
 
 
 def sendable(view: View, node: str, assigned: Mapping[str, Any], kind: str) -> bool:

@@ -12,6 +12,7 @@ from ralphd.dist.controller import start
 from ralphd.dist.protocol import codec
 from ralphd.testing.distfake import nominated
 from tests.component.distributed.test_dist_admin import short  # noqa: F401 - fixtures
+from tests.component.distributed import journalled
 
 pytestmark = pytest.mark.component
 
@@ -28,7 +29,7 @@ def test_guard_offloopback_needs_node_key(short, capsys, variant: str) -> None: 
         config = {
             "listen_host": "127.0.0.1",
             "listen_port": 0,
-            "catalogue": str(short / "catalogue.db"),
+            "catalogue": str(short / "catalogue.db"), **journalled.directories(str(short / "catalogue.db")),
             "admin_socket": str(short / "admin.sock"),
             "heartbeat_interval": 5,
             "heartbeat_deadline": 15,

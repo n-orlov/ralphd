@@ -20,6 +20,7 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
+from ralphd.dist.controller.ledger import Decision, Write
 from ralphd.dist.launcher.launcher import effect_path
 from ralphd.dist.lock import try_lock
 from ralphd.dist.protocol import codec, command_records, engine_records, frames, manifest, seam
@@ -1041,7 +1042,6 @@ async def test_a_started_worker_answers_the_commands_its_welcome_brings(tmp_path
 
 
 async def test_a_started_worker_cancels_what_an_abort_names_and_its_run_ends_aborted(tmp_path, monkeypatch) -> None:
-    import sqlite3
     import tempfile
 
     from ralphd.dist.controller import assignments
@@ -1051,8 +1051,7 @@ async def test_a_started_worker_cancels_what_an_abort_names_and_its_run_ends_abo
 
     monkeypatch.setattr(assignments, "resends_for", lambda view, manifest: [])
     controller = Admitting(tmp_path, monkeypatch)
-    with contextlib.closing(sqlite3.connect(tmp_path / "catalogue.db", isolation_level=None)) as conn:
-        conn.execute("UPDATE command_bindings SET kind = 'abort'")
+    controller.ledger.transition(lambda view: Decision([Write("UPDATE command_bindings SET kind = 'abort'")]))
     with tempfile.TemporaryDirectory(prefix="wa-") as short, contextlib.closing(controller.conn):
         node = Started(tmp_path, Path(short))
         try:

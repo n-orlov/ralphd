@@ -111,14 +111,16 @@ class LogStream:
                 self.controller, self.ledger, self.asked, cursor=self.cursor, tail=self.tail
             )
         except admin.Refused as refused:
-            node = self.ledger.read(  # whom a `503` says it of
+            of = self.ledger.read(  # whom a `503` says it of
                 lambda view: view.one(
-                    "SELECT node FROM assignments WHERE run_id = ? ORDER BY epoch DESC LIMIT 1",
+                    "SELECT node, installation FROM assignments WHERE run_id = ? ORDER BY epoch DESC LIMIT 1",
                     (str(self.asked.target),),
                 )
             )
-            node = None if node is None else node[0]
-            await history.refuse(self.controller, self.ledger, self.asked, node, send, refused.reason)
+            node, installation = (None, None) if of is None else of
+            await history.refuse(
+                self.controller, self.ledger, self.asked, node, installation, send, refused.reason
+            )
             return
         leaving = asyncio.ensure_future(_left(receive))
         try:
@@ -156,7 +158,7 @@ class EventStream:
         try:
             after = self._admit()
         except admin.Refused as refused:
-            await history.refuse(self.controller, self.ledger, self.asked, None, send, refused.reason)
+            await history.refuse(self.controller, self.ledger, self.asked, None, None, send, refused.reason)
             return
         leaving = asyncio.ensure_future(_left(receive))
         try:

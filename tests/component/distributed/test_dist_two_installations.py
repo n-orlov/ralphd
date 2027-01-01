@@ -42,6 +42,7 @@ from ralphd.testing.distfake.proxy import Data, FrameProxy
 from ralphd.testing.distfake.relay import FrameRelay, own_host
 from tests.component.distributed.test_dist_links import ANSWERS, Answering, decoded
 from tests.event_wait import wait_bound, wait_for_event_async
+from tests.component.distributed import journalled
 
 pytestmark = pytest.mark.component
 
@@ -354,7 +355,7 @@ class Cluster:
         self.directory = directory
         self.processes: list[subprocess.Popen] = []
         self.catalogue = directory / "catalogue.db"
-        start.init_catalogue(str(self.catalogue))
+        journalled.init_catalogue(str(self.catalogue))
         self.a = Host(directory, "node-a", self.processes)
         self.b = Host(directory, "node-b", self.processes)
 
@@ -363,7 +364,7 @@ class Cluster:
         config.write_bytes(codec.canonical_dumps({
             "listen_host": own_host(),
             "listen_port": 0,
-            "catalogue": str(self.catalogue),
+            "catalogue": str(self.catalogue), **journalled.directories(str(self.catalogue)),
             "admin_socket": str(self.directory / "admin.sock"),
             "heartbeat_interval": 1,
             "heartbeat_deadline": 600,

@@ -205,7 +205,7 @@ ROWS: tuple[str, ...] = (
 
 def _catalogue(directory: Path, *statements: str) -> Path:
     path = version2._version_2(directory)
-    version2._migrate(path, store.JOURNALLED)
+    version2._migrate(path, store.MIGRATIONS)
     conn = sqlite3.connect(path, isolation_level=None)
     for statement in ROWS:
         conn.execute(statement)
@@ -219,7 +219,7 @@ def _catalogue(directory: Path, *statements: str) -> Path:
 
 
 def _inspect(path: Path):
-    return cons.inspect(path, migrations=store.JOURNALLED)
+    return cons.inspect(path, migrations=store.MIGRATIONS)
 
 
 @pytest.fixture

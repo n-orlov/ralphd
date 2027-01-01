@@ -399,6 +399,7 @@ def _on_another_run_root(node: Node) -> None:
     other = node.path / "other"
     other.mkdir()
     write_record(engine_records.run_root_marker_path(other), {"identity": "inst-a"})
+    upgrade.write_mark(str(other / upgrade.RUN_ROOT_MARK))
     node.launcher = node.open_launcher(other)
 
 

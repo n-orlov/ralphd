@@ -28,6 +28,7 @@ from ralphd.testing.distfake import manifests
 from ralphd.testing.distfake.clock import FakeClock
 from ralphd.testing.distfake.counting import CountingFilesystem, counted
 from ralphd.testing.distfake.launcher_answers import ScriptedLauncher
+from tests.component.distributed import journalled
 
 pytestmark = pytest.mark.component
 
@@ -60,7 +61,7 @@ async def state_with(directory: Path, acked: int) -> WorkerRecords:
     """The records of a worker with a live run, a logged command, `acked` acknowledged entries and two
     history reports it still owes."""
     directory.mkdir()
-    records = WorkerRecords(directory, fs=Unsynced())
+    records = journalled.opened(WorkerRecords(directory, fs=Unsynced()))
     await records.bind(manifests.CATALOGUE, 5)
     await records.accept({**manifests.assignment_frame(1), "run": "run-r", "assignment": "a-1"})
     await records.mark_live("a-1")
@@ -152,7 +153,7 @@ async def work_of(case: Case, root: Path, acked: int) -> Counter[str]:
     root.mkdir()
     await state_with(root / "state", acked)
     fs = CountingFilesystem()
-    records = WorkerRecords(root / "state", fs=fs)
+    records = journalled.opened(WorkerRecords(root / "state", fs=fs))
     with counted(fs) as work:
         await case(records, root)
     return work
@@ -179,7 +180,7 @@ REFUSALS: tuple[tuple[str, Case], ...] = (
 @pytest.mark.parametrize("acked", [False, True], ids=["unacknowledged", "acknowledged"])
 async def test_a_refusal_given_again_logs_no_second_entry(tmp_path, acked: bool, restarted: bool) -> None:
     await state_with(tmp_path / "state", 0)
-    records = WorkerRecords(tmp_path / "state")
+    records = journalled.opened(WorkerRecords(tmp_path / "state"))
     for _, refuse in REFUSALS:
         await refuse(records, tmp_path)
     logged = records.evidence()
@@ -189,7 +190,7 @@ async def test_a_refusal_given_again_logs_no_second_entry(tmp_path, acked: bool,
         for one in refused:
             await records.ack_evidence(one["id"], 6)
     if restarted:
-        records = WorkerRecords(tmp_path / "state")
+        records = journalled.opened(WorkerRecords(tmp_path / "state"))
     for _, refuse in REFUSALS:
         await refuse(records, tmp_path)
     assert len(list((tmp_path / "state" / "evidence").iterdir())) == len(OWED) + len(REFUSALS)

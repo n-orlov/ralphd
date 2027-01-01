@@ -38,13 +38,14 @@ from ralphd.testing.distfake.schedule import (
     seed_of,
     step,
 )
+from tests.component.distributed import journalled
 
 pytestmark = pytest.mark.component
 
 PARTS = Parts(
     controller=Controller, ledger=Ledger, links=links, admin_server=admin_server,
     controller_start=controller_start, assignments=assignments, launcher=launcher, worker=Worker,
-    worker_start=worker_start, records=WorkerRecords, launches=Launches,
+    worker_start=worker_start, records=WorkerRecords, launches=Launches, init_catalogue=journalled.init_catalogue,
 )
 
 # F.1's step alphabet, listed apart from the driver's own list

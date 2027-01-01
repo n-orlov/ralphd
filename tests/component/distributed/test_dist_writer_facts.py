@@ -56,7 +56,7 @@ AUTHORITY = {"assignments", "verdicts", "nodes", "node_keys", "holds", "command_
 @pytest.fixture
 def schema3_conn(tmp_path):
     (tmp_path / "empty.db").touch()
-    conn = store.create_catalogue(tmp_path / "empty.db", manifests.CATALOGUE, store.JOURNALLED, connect=replay.connect)
+    conn = store.create_catalogue(tmp_path / "empty.db", manifests.CATALOGUE, store.MIGRATIONS, connect=replay.connect)
     yield conn
     conn.close()
 
@@ -144,7 +144,7 @@ class Made:
         return await self.admin.perform(action, self.asked(action, target, request, **given))
 
     def link(self, node: str) -> None:
-        self.controller.links[node] = NodeLink(len(self.controller.links) + 1, eligible=True, attempt=1)
+        self.controller.links[node] = NodeLink(len(self.controller.links) + 1, eligible=True, attempt=1, installation=manifests.NODES[node])
 
     def frame(self, node: str, installation: str, kind: str, **fields) -> str:
         """Deliver one numbered frame of `node`'s link; its class."""
@@ -352,10 +352,10 @@ def test_classification_passes_on_the_facts_and_the_second_change_of_an_ordinary
 
 
 def test_a_number_chosen_again_is_chosen_again_in_the_statement_s_fact(schema3_conn):
-    first = View(schema3_conn)
+    first = View(schema3_conn, 0)
     epoch = first.number("assignments", "epoch", run_id="run-1")
     decision = Decision([Write("SELECT ?, ?", (epoch, 1), fact={"epoch": epoch, "other": 1})])
-    later = View(schema3_conn)
+    later = View(schema3_conn, 0)
     later.number("assignments", "epoch", run_id="run-1")
 
     [write] = later.renumbered(decision).writes

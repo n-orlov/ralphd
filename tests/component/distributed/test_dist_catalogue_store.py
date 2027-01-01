@@ -308,7 +308,7 @@ def test_the_meta_record_is_one_row_and_reopens_with_the_same_id(path):
         assert conn.execute("SELECT count(*) FROM catalogue_meta").fetchone()[0] == 1
         assert store.catalogue_id(conn) == CATALOGUE_ID
         with pytest.raises(sqlite3.IntegrityError):
-            conn.execute("INSERT INTO catalogue_meta VALUES (2, 'other', 1, 0, NULL, NULL)")
+            conn.execute("INSERT INTO catalogue_meta (id, catalogue_id, schema_version, generation, first_admin_generation, upgraded_generation) VALUES (2, 'other', 1, 0, NULL, NULL)")
     finally:
         conn.close()
 
@@ -348,11 +348,11 @@ M3_HALF_FAILED = store.Migration(
 
 
 def test_one_migration_applies_and_the_catalogue_reopens_at_the_new_version(path):
-    store.create_catalogue(path, CATALOGUE_ID).close()
+    store.create_catalogue(path, CATALOGUE_ID, store.MIGRATIONS[:2]).close()  # b1's version
     conn = store.open_connection(path)
     try:
         assert store.schema_version(conn) == 2
-        assert store.migrate(conn, (*store.MIGRATIONS, M2)) == 3
+        assert store.migrate(conn, (*store.MIGRATIONS[:2], M2)) == 3
     finally:
         conn.close()
     reopened = store.open_connection(path)
@@ -360,17 +360,17 @@ def test_one_migration_applies_and_the_catalogue_reopens_at_the_new_version(path
         assert store.schema_version(reopened) == 3
         assert "extra_two" in _tables(reopened)
         assert store.catalogue_id(reopened) == CATALOGUE_ID
-        assert store.migrate(reopened, (*store.MIGRATIONS, M2)) == 3  # nothing left to apply
+        assert store.migrate(reopened, (*store.MIGRATIONS[:2], M2)) == 3  # nothing left to apply
     finally:
         reopened.close()
 
 
 def test_a_half_failed_migration_leaves_the_previous_version_and_none_of_its_changes(path):
-    store.create_catalogue(path, CATALOGUE_ID).close()
+    store.create_catalogue(path, CATALOGUE_ID, store.MIGRATIONS[:2]).close()  # b1's version
     conn = store.open_connection(path)
     try:
         with pytest.raises(store.MigrationFailed) as info:
-            store.migrate(conn, (*store.MIGRATIONS, M2, M3_HALF_FAILED))
+            store.migrate(conn, (*store.MIGRATIONS[:2], M2, M3_HALF_FAILED))
         assert info.value.version == 4
         assert not conn.in_transaction
     finally:
@@ -386,12 +386,12 @@ def test_a_half_failed_migration_leaves_the_previous_version_and_none_of_its_cha
 
 
 def test_a_failed_first_migration_leaves_the_catalogue_at_its_own_version(path):
-    store.create_catalogue(path, CATALOGUE_ID).close()
+    store.create_catalogue(path, CATALOGUE_ID, store.MIGRATIONS[:2]).close()  # b1's version
     broken = store.Migration(3, ("CREATE TABLE half_two (x INTEGER) STRICT", "NOT A STATEMENT"))
     conn = store.open_connection(path)
     try:
         with pytest.raises(store.MigrationFailed):
-            store.migrate(conn, (*store.MIGRATIONS, broken))
+            store.migrate(conn, (*store.MIGRATIONS[:2], broken))
         assert store.schema_version(conn) == 2
         assert "half_two" not in _tables(conn)
     finally:
@@ -399,12 +399,12 @@ def test_a_failed_first_migration_leaves_the_catalogue_at_its_own_version(path):
 
 
 def test_a_later_start_applies_the_fixed_migration_after_a_failed_one(path):
-    store.create_catalogue(path, CATALOGUE_ID).close()
+    store.create_catalogue(path, CATALOGUE_ID, store.MIGRATIONS[:2]).close()  # b1's version
     conn = store.open_connection(path)
     try:
         with pytest.raises(store.MigrationFailed):
-            store.migrate(conn, (*store.MIGRATIONS, M2, M3_HALF_FAILED))
-        assert store.migrate(conn, (*store.MIGRATIONS, M2, M3_GOOD)) == 4
+            store.migrate(conn, (*store.MIGRATIONS[:2], M2, M3_HALF_FAILED))
+        assert store.migrate(conn, (*store.MIGRATIONS[:2], M2, M3_GOOD)) == 4
         assert {"extra_two", "extra_three"} <= _tables(conn)
         assert "half_built" not in _tables(conn)
     finally:
@@ -412,12 +412,12 @@ def test_a_later_start_applies_the_fixed_migration_after_a_failed_one(path):
 
 
 def test_each_migration_commits_in_its_own_transaction(path):
-    store.create_catalogue(path, CATALOGUE_ID).close()
+    store.create_catalogue(path, CATALOGUE_ID, store.MIGRATIONS[:2]).close()  # b1's version
     seen: list[int] = []
     conn = store.open_connection(path)
     conn.set_trace_callback(lambda sql: seen.append(sql.split()[0].upper()) if sql else None)
     try:
-        store.migrate(conn, (*store.MIGRATIONS, M2, M3_GOOD))
+        store.migrate(conn, (*store.MIGRATIONS[:2], M2, M3_GOOD))
     finally:
         conn.close()
     assert seen.count("BEGIN") == 2
@@ -425,13 +425,13 @@ def test_each_migration_commits_in_its_own_transaction(path):
 
 
 def test_a_catalogue_newer_than_the_build_is_unsupported_and_untouched(path):
-    store.create_catalogue(path, CATALOGUE_ID, (*store.MIGRATIONS, M2)).close()
+    store.create_catalogue(path, CATALOGUE_ID, (*store.MIGRATIONS, M3_GOOD)).close()
     conn = store.open_connection(path)
     try:
         with pytest.raises(store.CatalogueUnsupported) as info:
             store.migrate(conn)  # this build knows only MIGRATIONS
         assert info.value.reason == "catalogue_unsupported"
-        assert store.schema_version(conn) == 3
+        assert store.schema_version(conn) == 4
     finally:
         conn.close()
 
@@ -439,4 +439,4 @@ def test_a_catalogue_newer_than_the_build_is_unsupported_and_untouched(path):
 def test_migrations_must_be_numbered_from_one_without_gaps(path):
     gap = store.Migration(4, ("CREATE TABLE gap (x INTEGER) STRICT",))
     with pytest.raises(ValueError):
-        store.create_catalogue(path, CATALOGUE_ID, (*store.MIGRATIONS, gap))
+        store.create_catalogue(path, CATALOGUE_ID, (*store.MIGRATIONS[:2], gap))

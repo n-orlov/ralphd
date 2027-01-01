@@ -55,6 +55,7 @@ from tests.component.distributed.test_dist_stream_viewers import (
     cpu_seconds,
 )
 from tests.event_wait import scaled, wait_bound, wait_for_event
+from tests.component.distributed import journalled
 
 pytestmark = pytest.mark.component
 
@@ -124,10 +125,10 @@ def pilot() -> Iterator[Pilot]:
     with tempfile.TemporaryDirectory(prefix="hp-") as short:  # a socket path is short
         directory = Path(short)
         identity = worker_start.init_installation(str(directory / "state"), str(directory / "runs"))
-        start.init_catalogue(str(directory / "catalogue.db"))
+        journalled.init_catalogue(str(directory / "catalogue.db"))
         (directory / "controller.json").write_bytes(codec.canonical_dumps({
             "listen_host": own_host(), "listen_port": 0,
-            "catalogue": str(directory / "catalogue.db"), "admin_socket": str(directory / "admin.sock"),
+            "catalogue": str(directory / "catalogue.db"), **journalled.directories(str(directory / "catalogue.db")), "admin_socket": str(directory / "admin.sock"),
             "heartbeat_interval": 1, "heartbeat_deadline": DEADLINE, "call_limit": DEADLINE,
             "auth": "none", "node_auth": "none", "api_host": "127.0.0.1", "api_port": 0,
         }))

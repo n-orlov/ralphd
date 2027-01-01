@@ -28,8 +28,8 @@ from ralphd.testing.distfake import manifests
 pytestmark = pytest.mark.component
 
 # `sqlite_master` of a catalogue that commit 62b857f1 makes, and its schema version
-SCHEMA_DIGEST = "d1b87094f1622a06594fc12b35f74aae7a3de66b7e8a054e01d523b544baf41c"
-SCHEMA_VERSION = 2
+SCHEMA_DIGEST = "104b09fed78b2f38eb14e88894af8e03ebaf49a37f2bb488a5d44294e83098e4"
+SCHEMA_VERSION = 3
 
 # assignment -> (run, epoch, outcome, final, whether pending, whether a verdict)
 SETTLED = {
@@ -80,7 +80,7 @@ def ledger(made: Path) -> Iterator[Ledger]:
             if final:
                 conn.execute("INSERT INTO event_cursors VALUES (?, ?, ?)", (run, epoch, final))
             conn.execute(
-                "INSERT INTO verdicts VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO verdicts (run_id, epoch, assignment_id, outcome, tuple_json, final_position, committed_generation) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (run, epoch, assignment, outcome, tup, final, issued + 2),
             )
     # one run waits in the queue, which `jobs` alone names, and one has a hold, which `runs` alone does

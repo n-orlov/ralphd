@@ -47,6 +47,7 @@ from tests.component.distributed.test_dist_tls import certificates  # noqa: F401
 from tests.component.distributed.test_dist_admin import short  # noqa: F401 - a fixture
 from tests.component.distributed.test_dist_worker_start import node  # noqa: F401 - a fixture
 from tests.event_wait import wait_bound, wait_for_event_async
+from tests.component.distributed import journalled
 
 pytestmark = pytest.mark.component
 
@@ -427,12 +428,12 @@ async def test_a_viewer_that_takes_nothing_is_lent_no_more_credit(
 
 
 def test_a_start_gives_the_viewers_the_configured_stall_time(short) -> None:  # noqa: F811
-    start.init_catalogue(str(short / "catalogue.db"))
+    journalled.init_catalogue(str(short / "catalogue.db"))
     secrets = short / "secrets"
     secrets.mkdir(mode=0o700)
     config = short / "controller.json"
     config.write_bytes(codec.canonical_dumps({
-        "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": str(short / "catalogue.db"),
+        "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": str(short / "catalogue.db"), **journalled.directories(str(short / "catalogue.db")),
         "admin_socket": str(short / "admin.sock"), "heartbeat_interval": 5, "heartbeat_deadline": 15,
         "auth": "token", "node_auth": "none", first_admin.KEY: str(secrets / "first-admin"),
         "viewer_stall_timeout": 7,

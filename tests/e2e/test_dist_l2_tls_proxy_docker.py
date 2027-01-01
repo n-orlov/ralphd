@@ -41,6 +41,7 @@ from tests.e2e.test_dist_l2_docker import (
     ADMIN,
     AUTHENTICATED,
     CATALOGUE,
+    STORES,
     CONTROLLER,
     HELD,
     LAUNCHER_CONFIG,
@@ -79,7 +80,7 @@ SCENARIO_DEADLINE = scaled(SCENARIO_DEADLINE_S)
 
 ROLES = {CONTROLLER: "dist-controller", WORKER: "dist-worker", CLI: "cli", TLSPROXY: "tlsproxy"}
 CONTROLLER_CONFIG = {
-    "listen_host": "0.0.0.0", "listen_port": PORT, "catalogue": CATALOGUE, "admin_socket": ADMIN,
+    "listen_host": "0.0.0.0", "listen_port": PORT, "catalogue": CATALOGUE, **STORES, "admin_socket": ADMIN,
     "heartbeat_interval": HEARTBEAT, "heartbeat_deadline": DEADLINE,
     "plaintext_behind_tls_proxy": True, **AUTHENTICATED,
 }

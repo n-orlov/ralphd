@@ -53,7 +53,7 @@ from typing import Any, NamedTuple
 from ralphd.dist.protocol import codec, seam
 from ralphd.dist.protocol.codec import ANY, BOOL, POS, STR, UINT, CodecError, Field, nullable
 
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 3
 SUPPORTED_VERSIONS: tuple[int, ...] = (PROTOCOL_VERSION,)
 
 # the frames of the opening's stages 1 and 2 (PRD C.2), which come before the `hello`

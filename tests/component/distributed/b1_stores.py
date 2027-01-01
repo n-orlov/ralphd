@@ -131,7 +131,7 @@ def b1_catalogue(path: str | Path) -> None:
     for one in (path, path.with_name(f"{path.name}-wal"), path.with_name(f"{path.name}-shm")):
         one.unlink(missing_ok=True)
     path.touch(mode=0o600)
-    store.create_catalogue(path, CATALOGUE_ID, store.MIGRATIONS).close()
+    store.create_catalogue(path, CATALOGUE_ID, store.MIGRATIONS[:2]).close()
     conn = sqlite3.connect(path)
     with conn:
         for table, rows in _ROWS:
@@ -199,6 +199,7 @@ class Installation:
         config = {
             "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": self.paths.catalogue,
             "admin_socket": str(self.root / "admin" / "s"), "heartbeat_interval": 5, "heartbeat_deadline": 15,
+            "journal_dir": os.path.dirname(self.paths.journal), "marks_dir": os.path.dirname(self.paths.mark),
             **self.config,
         }
         path = self.root / "controller.json"
@@ -208,8 +209,7 @@ class Installation:
             "init": ["--init", str(path)],
             "recover": ["--new-admin-token", str(path), "--token-file", str(self.root / "token")],
         }[form]
-        stores = command.Stores(os.path.dirname(self.paths.journal), os.path.dirname(self.paths.mark), self.fs)
-        return command.main(argv, serve=self._serve, stores=stores, **{"migrations": MIGRATIONS, **seams})
+        return command.main(argv, serve=self._serve, fs=self.fs, **{"migrations": MIGRATIONS, **seams})
 
     def refused(self, capsys, form: str = "start", **seams) -> tuple[str, str]:
         capsys.readouterr()

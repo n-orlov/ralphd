@@ -44,7 +44,7 @@ V1_TABLES: tuple[str, ...] = (
     "node_disconnects",
 )
 # every table of the catalogue this build keeps (the docs check names every one)
-CATALOGUE_TABLES: tuple[str, ...] = (*V1_TABLES, *schema2.TABLES)
+CATALOGUE_TABLES: tuple[str, ...] = (*V1_TABLES, *schema2.TABLES, *schema3.TABLES)
 
 
 class CatalogueUnsupported(Exception):
@@ -294,9 +294,11 @@ _SCHEMA_V1: tuple[str, ...] = (
     ) STRICT""",
 )
 
-MIGRATIONS: tuple[Migration, ...] = (Migration(1, _SCHEMA_V1), Migration(2, schema2.STATEMENTS))
-# with schema 3, which holds its position in the journal: reached only by a `migrations` argument
-JOURNALLED: tuple[Migration, ...] = (*MIGRATIONS, Migration(3, schema3.STATEMENTS, rebuilds=True))
+MIGRATIONS: tuple[Migration, ...] = (
+    Migration(1, _SCHEMA_V1),
+    Migration(2, schema2.STATEMENTS),
+    Migration(3, schema3.STATEMENTS, rebuilds=True),  # it holds its position in the journal
+)
 
 
 def _check_numbering(migrations: Sequence[Migration]) -> None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import sqlite3
@@ -22,8 +23,10 @@ from ralphd.dist.protocol import codec, durable
 from ralphd.dist.protocol.clock import SystemClock
 from ralphd.dist.store import catalogue as store
 from ralphd.testing.distfake.fs import RecordingFilesystem
+from tests.component.distributed.b1_stores import CATALOGUE_ID as B1_CATALOGUE
+from tests.component.distributed.b1_stores import b1_catalogue
 from tests.component.distributed.test_dist_admin import short  # noqa: F401 - fixtures
-from tests.component.distributed.test_dist_upgrade_check import CATALOGUE_ID, _catalogue
+from tests.component.distributed import journalled
 
 pytestmark = pytest.mark.component
 
@@ -33,7 +36,7 @@ DAY = 24 * 60 * 60
 
 def _config(directory: Path, catalogue: str, token_file: Path | None) -> Path:
     config = {
-        "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": catalogue,
+        "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": catalogue, **journalled.directories(catalogue),
         "admin_socket": str(directory / "admin.sock"), "heartbeat_interval": 5, "heartbeat_deadline": 15,
         "auth": "token", "node_auth": "none",
     }
@@ -58,10 +61,11 @@ def _start(directory: Path, catalogue: str, token_file: Path | None) -> tuple[in
 class Catalogue:
     """An initialised catalogue that no start has run over, and where its first token goes."""
 
-    def __init__(self, directory: Path) -> None:
+    def __init__(self, directory: Path, stores=None) -> None:
         self.directory = directory
+        self.stores = stores
         self.path = str(directory / "catalogue.db")
-        self.id = start.init_catalogue(self.path)
+        self.id = journalled.init_catalogue(self.path)
         self.files = directory / "secrets"
         self.files.mkdir(mode=0o700)
         self.file = self.files / "first-admin"
@@ -77,6 +81,7 @@ class Catalogue:
             conn.close()
 
     def write(self, sql: str, params: tuple = ()) -> None:
+        self.stores.damaged(self.path)  # a state the journal never had
         conn = start.open_catalogue(self.path)
         try:
             conn.execute(sql, params)
@@ -110,8 +115,8 @@ class Catalogue:
 
 
 @pytest.fixture
-def catalogue(short):  # noqa: F811
-    return Catalogue(short)
+def catalogue(short, agreeing_stores):  # noqa: F811
+    return Catalogue(short, agreeing_stores)
 
 
 # -- (1) the first start -------------------------------------------------------------------------------
@@ -441,12 +446,15 @@ def _assert_refused(directory: Path, database: str, file: Path, capsys) -> None:
 
 
 class Due:
-    """A drained version 1 catalogue, which the next start has to migrate."""
+    """b1's drained catalogue, which the next start has to upgrade."""
 
     def __init__(self, directory: Path) -> None:
         self.directory = directory
-        self.path = str(_catalogue(directory))
-        self.id = CATALOGUE_ID
+        self.path = str(directory / "catalogue.db")
+        b1_catalogue(self.path)
+        with contextlib.closing(sqlite3.connect(self.path)) as conn, conn:  # no first admin was ever minted
+            conn.execute("UPDATE catalogue_meta SET first_admin_generation = NULL")
+        self.id = B1_CATALOGUE
         files = directory / "secrets"
         files.mkdir(mode=0o700)
         self.file = files / "first-admin"
@@ -492,11 +500,12 @@ def test_a_known_token_is_refused(catalogue, capsys):
         conn.execute("BEGIN")
         conn.execute("UPDATE catalogue_meta SET generation = 1")
         conn.execute(
-            "INSERT INTO api_tokens VALUES (?, 'ci', 'viewer', NULL, ?, 'local', 1, 2, NULL, 1)",
+            "INSERT INTO api_tokens (token_id, name, role, actions, token_sha256, creator, created_at, expires_at, revoked_at, created_generation) VALUES (?, 'ci', 'viewer', NULL, ?, 'local', 1, 2, NULL, 1)",
             (minted.token_id, "0" * 64),
         )
         conn.execute("COMMIT")
     _put(catalogue.file, minted.token + "\n")
+    journalled.catch_up(catalogue.path)  # the row, in the journal, before the start that must change nothing
 
     _assert_refused(catalogue.directory, catalogue.path, catalogue.file, capsys)
 
@@ -508,12 +517,12 @@ def test_a_refusal_leaves_our_leftover_temporary_files_too(catalogue, capsys):
     _assert_refused(catalogue.directory, catalogue.path, catalogue.file, capsys)
 
 
-def test_a_due_migration_happens_once_the_file_is_taken(short):  # noqa: F811
+def test_a_due_upgrade_happens_once_the_file_is_taken(short):  # noqa: F811
     due = Due(short)
 
     assert _start(due.directory, due.path, due.file) == (0, True)
 
-    assert due.version() == 2 and tokens.named(due.file.read_text().strip())[0] == due.id
+    assert due.version() == 3 and tokens.named(due.file.read_text().strip())[0] == due.id
 
 
 # -- (4) no path ---------------------------------------------------------------------------------------

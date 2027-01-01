@@ -96,7 +96,9 @@ def test_a_disconnect_with_a_counted_change_is_one_entry_of_all_its_statements(d
 
     def change(ledger):
         adding(monkeypatch, ledger, revocation, [REVOKED])
-        delivery.record_disconnect(Controller(clock=clock), ledger, "node-a", 1, "closed", heard=clock.time())
+        delivery.record_disconnect(
+            Controller(clock=clock), ledger, "node-a", 1, "closed", heard=clock.time(), installation=NODE
+        )
 
     if commit == "kept":
         change(disk.ledger())
@@ -304,7 +306,7 @@ CREDENTIALS = {("api_tokens", "token_sha256"), ("enrolment_tokens", "token_sha25
 @pytest.fixture
 def schema3_conn(tmp_path):
     (tmp_path / "empty.db").touch()
-    conn = store.create_catalogue(tmp_path / "empty.db", manifests.CATALOGUE, store.JOURNALLED, connect=replay.connect)
+    conn = store.create_catalogue(tmp_path / "empty.db", manifests.CATALOGUE, store.MIGRATIONS, connect=replay.connect)
     yield conn
     conn.close()
 

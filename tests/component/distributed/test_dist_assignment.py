@@ -87,7 +87,7 @@ def later_epoch(controlling: Controlling, older: str, epoch: int = 2, *, verdict
     """Plant run-1's assignment of `epoch`, a copy of `older`, after `older`'s failed verdict."""
     newer = f"a-{epoch}"
     if verdict:
-        controlling.write("INSERT INTO verdicts VALUES ('run-1', ?, ?, 'failed', '{}', 0, 2)", (epoch - 1, older))
+        controlling.write("INSERT INTO verdicts (run_id, epoch, assignment_id, outcome, tuple_json, final_position, committed_generation) VALUES ('run-1', ?, ?, 'failed', '{}', 0, 2)", (epoch - 1, older))
     controlling.write(
         "INSERT INTO assignments SELECT ?, run_id, job_id, ?, node, installation, catalogue_id, 3,"
         " payload, payload_sha256, 'sent' FROM assignments WHERE assignment_id = ?",
@@ -525,7 +525,7 @@ async def test_a_planted_non_owner_row_is_not_dispatched(controlling) -> None:
     controlling.welcome("node-a")
     # the run belongs to another job than the queued one
     controlling.write("INSERT INTO jobs VALUES ('job-x', x'7b7d', 'sha', NULL, 'run-1', 1)")
-    controlling.write("INSERT INTO runs VALUES ('run-1', 'job-x', 'node-a', 'inst-a', 1)")
+    controlling.write("INSERT INTO runs (run_id, owner_job, node, installation, created_generation) VALUES ('run-1', 'job-x', 'node-a', 'inst-a', 1)")
 
     assignments.dispatch(controlling.controller, controlling.ledger)
 

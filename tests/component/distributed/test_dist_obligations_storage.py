@@ -69,6 +69,7 @@ from tests.component.distributed.test_dist_worker_records import (
     turns,
 )
 from tests.event_wait import wait_bound
+from tests.component.distributed import journalled
 
 pytestmark = pytest.mark.component
 
@@ -929,6 +930,8 @@ def test_an_inconsistent_catalogue_is_refused_before_any_socket_is_opened(tmp_pa
     # of this build's version: a1's, with its stop and holds, would be refused for not being drained
     with contextlib.closing(store.open_connection(path)) as conn:
         store.migrate(conn)
+    journalled.ensure(path)
+    journalled.catch_up(path)
     if broken:
         with contextlib.ExitStack() as opened:
             related._break(path, statements, opened, keep_wal=False)
@@ -939,7 +942,7 @@ def test_an_inconsistent_catalogue_is_refused_before_any_socket_is_opened(tmp_pa
         config.write_bytes(
             codec.canonical_dumps(
                 {
-                    "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": str(path), "admin_socket": str(admin),
+                    "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": str(path), **journalled.directories(str(path)), "admin_socket": str(admin),
                     "heartbeat_interval": 5, "heartbeat_deadline": 15, "auth": "none", "node_auth": "none",
                 }
             )
@@ -948,7 +951,9 @@ def test_an_inconsistent_catalogue_is_refused_before_any_socket_is_opened(tmp_pa
         if broken:
             done = subprocess.run(argv, capture_output=True, text=True, timeout=wait_bound(), check=False)
             assert (done.returncode, done.stdout) == (1, ""), done.stderr
-            assert done.stderr.startswith("controller: catalogue_inconsistent: ") and relation in done.stderr
+            # the start table's refusal, which names what the consistency check said
+            assert done.stderr.startswith("controller: catalogue_unusable: "), done.stderr
+            assert "catalogue_inconsistent: " in done.stderr and relation in done.stderr
             assert not log.exists(), log.read_text()
             assert not admin.exists()
         else:  # the same watch does see the sockets of a controller that starts

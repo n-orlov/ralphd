@@ -31,6 +31,7 @@ from ralphd.dist.controller import start
 from ralphd.testing.distfake import children as fake
 from ralphd.testing.distfake import line as socket_line
 from ralphd.testing.distfake.engine import read_counter
+from tests.component.distributed import journalled
 from tests.component.distributed.test_dist_admin import AFTER_COMMIT, BEFORE_COMMIT
 from tests.component.distributed.test_dist_loopback import (
     EVENTS,
@@ -65,9 +66,10 @@ def _trapped_controller(directory: str, barrier_name: str, point: str, ident: st
                 self.marked = self.marked or parameters[0][0] == ident
             elif point == FINISHED and sql.startswith("UPDATE request_bindings SET state = 'final', outcome"):
                 self.marked = self.marked or parameters[0][1] == ident
+            if journalled.at_decision(self, sql) and self.marked:
+                barrier.reach(BEFORE_COMMIT)
             if sql != "COMMIT" or not self.marked:
                 return super().execute(sql, *parameters)
-            barrier.reach(BEFORE_COMMIT)
             done = super().execute(sql, *parameters)
             barrier.reach(AFTER_COMMIT)
             return done
@@ -75,6 +77,7 @@ def _trapped_controller(directory: str, barrier_name: str, point: str, ident: st
     def connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
         return sqlite3.connect(*args, **{**kwargs, "factory": Trapped, "check_same_thread": False})
 
+    journalled.say_decisions()
     return start.main([config], connect=connect)
 
 

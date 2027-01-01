@@ -1,16 +1,11 @@
 """The format marks of a node's two directories, and the refusals over them (PRD C.8, B.5).
 
-The state directory and the run root each hold a mark of their own, the record ``{"format": n}``. A
-fresh ``--init`` makes both with the directories. The process that keeps a directory, the worker or
-the launcher, judges its mark before it syncs, writes or dials anything [``judge``], by the format that
-process is of:
-
-* `FORMAT`, what the processes are of: a mark is judged by its existence alone. A directory without
-  one is a1's and is refused until it is drained, then marked;
-* `READ_FORMAT`, which only a constructor argument gives: the value is read [``format_value_read``].
-  Its own goes on; b1's is refused until it is drained by b1's own check, then raised; no mark is
-  a1's and is refused, as are a newer and an unreadable one. So a directory is there only with its
-  mark: a run root that a launcher has to make gets its name with the mark in it [`make_marked`].
+The state directory and the run root each hold a mark of their own, the record ``{"format": n}``. A fresh ``--init`` makes both with the directories. The process that keeps a directory, the worker or
+the launcher, judges its mark before it syncs, writes or dials anything [``judge``]. The value is read
+[``format_value_read``]: `FORMAT` goes on; b1's is refused until it is drained by b1's own check, then
+raised; no mark is a1's and is refused, as are a newer and an unreadable one. So a directory is there
+only with its mark: a run root that a launcher has to make gets its name with the mark in it
+[`make_marked`].
 """
 
 from __future__ import annotations
@@ -30,8 +25,7 @@ from ralphd.dist.protocol.durable import (
     write_record,
 )
 
-FORMAT = 2
-READ_FORMAT = 3  # the first whose value is read
+FORMAT = 3  # of the worker's and the launcher's directories
 B1_FORMAT = 2
 STATE_MARK = "format.json"  # in the state directory
 RUN_ROOT_MARK = ".format.json"  # in the run root, where no run id starts with a dot
@@ -78,9 +72,8 @@ def _value(path: str, own: int, fs: Filesystem) -> int:
 
 
 def look(path: str, own: int, fs: Filesystem = REAL) -> int | None:
-    """The value of the mark at `path`, or `Refused`; ``None`` where a process of format `own` does not
-    go by the value."""
-    if own >= READ_FORMAT and seam.enabled("format_value_read"):
+    """The value of the mark at `path`, or `Refused`; ``None`` where the value is not read."""
+    if seam.enabled("format_value_read"):
         return _value(path, own, fs)
     return None
 
@@ -112,7 +105,7 @@ def judge(path: str, own: int, undrained: Callable[[], list[str]], fs: Filesyste
     if found is None and not is_absent(path, fs):
         return False
     if causes := undrained():
-        raise Refused(UNDRAINED, b1_refusal(causes) if own >= READ_FORMAT else refusal(causes))
+        raise Refused(UNDRAINED, b1_refusal(causes))
     return True
 
 
@@ -164,14 +157,6 @@ NOT_DRAINED = "is a1's and is not drained"
 UPGRADE_STEPS = "Start the old version again, let each run finish or abort it, then upgrade"
 
 
-def refusal(causes: Iterable[str]) -> str:
-    """The words the worker and the launcher refuse with, each cause named."""
-    return (
-        f"this directory {NOT_DRAINED}: {'; '.join(causes)}. {UPGRADE_STEPS}. A held run can never be "
-        "drained: such an installation stays on the old version"
-    )
-
-
 # B.5's order of the upgrade from b1, as all three processes' refusals give it
 B1_ORDER = (
     "The order of the upgrade: submit nothing more and drain with b1 running, since only its processes can"
@@ -184,7 +169,7 @@ B1_ORDER = (
 
 
 def b1_refusal(causes: Iterable[str]) -> str:
-    """The words a worker and a launcher of format 3 refuse b1's undrained directory with."""
+    """The words a worker and a launcher refuse b1's undrained directory with."""
     return (
         f"this directory is b1's and is not drained: {'; '.join(causes)}. {UNCHANGED}. {B1_ORDER}. A"
         " controller that refused `upgrade_needs_drain` has upgraded nothing, and b1 may run again to finish"

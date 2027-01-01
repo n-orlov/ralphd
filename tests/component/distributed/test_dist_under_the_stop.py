@@ -17,6 +17,7 @@ needs.require_websockets()
 from ralphd.dist.controller import start
 from ralphd.dist.protocol import codec
 from tests.component.distributed.test_dist_admin import refused, served, short  # noqa: F401 - fixtures
+from tests.component.distributed import journalled
 
 pytestmark = pytest.mark.component
 
@@ -26,7 +27,7 @@ def assert_starts_again(catalogue: str, directory: Path) -> None:
     serving is left out. `directory` is a private one with a short path, for the start's config."""
     config = directory / "starts.json"
     config.write_bytes(codec.canonical_dumps({
-        "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": catalogue,
+        "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": catalogue, **journalled.directories(catalogue),
         "admin_socket": str(directory / "starts.sock"), "heartbeat_interval": 5, "heartbeat_deadline": 15,
         "auth": "none", "node_auth": "none",
     }))

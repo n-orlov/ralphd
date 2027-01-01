@@ -161,20 +161,28 @@ def revoke(controller: Controller, ledger: Ledger, request: audit.Request) -> di
         if found is not None:
             replay = audit.replay_rows(view, request, at=at, state=found.state)
             return Decision(replay, [writes.Done(found.outcome, replayed=True)])
-        registered = view.one("SELECT revoked_generation, installation FROM nodes WHERE name = ?", (node,))
+        registered = view.one(
+            "SELECT revoked_generation, installation FROM nodes WHERE name = ? AND removed_generation IS NULL", (node,)
+        )
         if registered is None and not view.one(
             "SELECT 1 FROM enrolment_tokens WHERE node = ? AND state = 'open'", (node,)
         ):
             raise admin.Refused(NODE_NOT_FOUND)
         made = [close_open(node)] if seam.enabled("key_change_closes_tokens") else []
         if registered is not None and registered[0] is None:
-            key = view.one("SELECT public_key FROM node_keys WHERE node = ? AND current = 1", (node,))
+            key = view.one(
+                "SELECT public_key FROM node_keys WHERE installation = ? AND current = 1", (registered[1],)
+            )
             said = facts.node(registered[1], node, None if key is None else key[0], "revoked")
             made += [
                 Write(
-                    "UPDATE nodes SET revoked_generation = ? WHERE name = ?", (view.next_generation, node), fact=said
+                    "UPDATE nodes SET revoked_generation = ? WHERE installation = ?",
+                    (view.next_generation, registered[1]), fact=said,
                 ),
-                Write("UPDATE node_keys SET current = 0 WHERE node = ? AND current = 1", (node,), fact=said),
+                Write(
+                    "UPDATE node_keys SET current = 0 WHERE installation = ? AND current = 1", (registered[1],),
+                    fact=said,
+                ),
             ]
         outcome = {"node": node}
         made += audit.acceptance_rows(view, request, at=at, outcome=outcome)
@@ -232,8 +240,8 @@ def enrol(controller: Controller, ledger: Ledger, offer: Offer) -> str | None:
         token_id, state, expires_at, used_by = token
         if stop_causes(view) and seam.enabled("stop_admission"):
             return refused(STOPPED)
-        registered = view.one("SELECT installation FROM nodes WHERE name = ?", (name,))
-        if registered is not None and registered[0] != identity:
+        registered = view.installation_of(name)
+        if registered is not None and registered != identity:
             return refused(NODE_REGISTERED)
         if registered is None and view.one("SELECT 1 FROM nodes WHERE installation = ?", (identity,)):
             return refused(IDENTITY_REGISTERED)
@@ -259,8 +267,8 @@ def enrol(controller: Controller, ledger: Ledger, offer: Offer) -> str | None:
             return refused(KEY_NOT_ACCEPTABLE)
         made: list[Write] = []
         if not current:
-            had = view.one("SELECT 1 FROM node_keys WHERE node = ?", (name,))
-            old = view.one("SELECT public_key FROM node_keys WHERE node = ? AND current = 1", (name,))
+            had = view.one("SELECT 1 FROM node_keys WHERE installation = ?", (identity,))
+            old = view.one("SELECT public_key FROM node_keys WHERE installation = ? AND current = 1", (identity,))
             said = facts.node(identity, name, key.hex, "rotated" if had else "registered")
             dead = None if old is None else facts.node(identity, name, old[0], "dead")
             if registered is None:
@@ -271,23 +279,17 @@ def enrol(controller: Controller, ledger: Ledger, offer: Offer) -> str | None:
                 ))
             row = (key.key_id, name, key.hex, view.next_generation)
             made += [
-                Write("UPDATE nodes SET revoked_generation = NULL WHERE name = ?", (name,), fact=said),
-                Write("UPDATE node_keys SET current = 0 WHERE node = ? AND current = 1", (name,), fact=dead),
+                Write("UPDATE nodes SET revoked_generation = NULL WHERE installation = ?", (identity,), fact=said),
+                Write(
+                    "UPDATE node_keys SET current = 0 WHERE installation = ? AND current = 1", (identity,), fact=dead
+                ),
             ]
-            if view.journalled:  # schema 3 keeps the installation that the key is of
-                made.append(Write(
-                    "INSERT INTO node_keys (key_id, node, public_key, current, created_generation, installation)"
-                    " VALUES (?, ?, ?, 1, ?, ?) ON CONFLICT (key_id) DO UPDATE SET current = 1",
-                    (*row, identity),
-                    fact=said,
-                ))
-            else:
-                made.append(Write(
-                    "INSERT INTO node_keys (key_id, node, public_key, current, created_generation)"
-                    " VALUES (?, ?, ?, 1, ?) ON CONFLICT (key_id) DO UPDATE SET current = 1",
-                    row,
-                    fact=said,
-                ))
+            made.append(Write(
+                "INSERT INTO node_keys (key_id, node, public_key, current, created_generation, installation)"
+                " VALUES (?, ?, ?, 1, ?, ?) ON CONFLICT (key_id) DO UPDATE SET current = 1",
+                (*row, identity),
+                fact=said,
+            ))
             if seam.enabled("key_change_closes_tokens"):
                 made.append(close_open(name))
         # after the closing, so the token that did this ends used

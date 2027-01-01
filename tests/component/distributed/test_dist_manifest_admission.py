@@ -171,7 +171,7 @@ REFUSALS = {
         for case, entries in COMMAND_REPEATS.items()
     },
     "version": (
-        lambda world: hello(attempt=6).replace('"version":2', '"version":9'),
+        lambda world: hello(attempt=6).replace(f'"version":{frames.PROTOCOL_VERSION}', '"version":9'),
         "refused",
         "unsupported_version",
     ),
@@ -475,7 +475,7 @@ def of_run_1(n: int, **changes) -> dict:
 def two_epochs(world) -> None:
     """run-1 has a failed first epoch and a second assignment, a-4."""
     tup = codec.canonical_dumps(completion(1, outcome="failed")).decode()
-    world.write("INSERT INTO verdicts VALUES ('run-1', 1, 'a-1', 'failed', ?, 0, 3)", (tup,))
+    world.write("INSERT INTO verdicts (run_id, epoch, assignment_id, outcome, tuple_json, final_position, committed_generation) VALUES ('run-1', 1, 'a-1', 'failed', ?, 0, 3)", (tup,))
     world.write(
         "INSERT INTO assignments SELECT 'a-4', run_id, job_id, 2, node, installation, catalogue_id, 4, payload,"
         " payload_sha256, delivery FROM assignments WHERE assignment_id = 'a-1'"
@@ -686,7 +686,7 @@ async def closed_with(connection) -> str:
     [
         (hello(identity="inst-z"), "identity_mismatch"),
         (hello(name="node-z"), "node_unknown"),
-        (hello().replace('"version":2', '"version":9'), "unsupported_version"),
+        (hello().replace(f'"version":{frames.PROTOCOL_VERSION}', '"version":9'), "unsupported_version"),
         (hello(digest="0" * 64), ""),
         ("{", ""),
     ],

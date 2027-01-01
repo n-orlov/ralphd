@@ -21,6 +21,7 @@ from ralphd.testing.distfake import manifests
 from tests.component.distributed.test_dist_commands_controller import Commanding, answer, pending, refused
 from tests.component.distributed.test_dist_links import ANSWERS, Answering, assigned, decoded
 from tests.component.distributed.test_dist_refusal_matrix_holds import refused_start
+from tests.component.distributed import stores_agree
 
 pytestmark = pytest.mark.component
 
@@ -75,6 +76,8 @@ def not_eligible(aborts: Aborts) -> None:
 
 
 def not_accepted(aborts: Aborts) -> None:
+    # a state the journal never had: the row is put back to before its acceptance
+    stores_agree.CURRENT.damaged(aborts.path)
     aborts.write("UPDATE assignments SET delivery = 'sent' WHERE assignment_id = 'a-1'")
 
 

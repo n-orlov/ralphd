@@ -254,7 +254,7 @@ async def test_the_private_key_is_in_no_frame_or_output_of_a_worker_that_holds_i
     proxy.set_mode("drop", match=keep)
     await submitted(admin, HELD)
     controller.ledger.transition(lambda view: Decision([Write(
-        "INSERT INTO node_keys (key_id, node, public_key, current, created_generation) VALUES (?, ?, ?, 1, ?)",
+        "INSERT INTO node_keys (key_id, node, public_key, current, created_generation, installation) VALUES (?, ?, ?, 1, ?, 'inst-a')",
         (current.key_id, "node-a", current.public_key, view.next_generation),
     )]))
     controller.controller.node_auth = "key"  # node-a has a key, which each link proves

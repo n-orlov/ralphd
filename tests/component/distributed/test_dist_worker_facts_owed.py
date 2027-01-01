@@ -493,6 +493,7 @@ async def test_a_start_reads_the_records_and_then_syncs_their_directory(state) -
     await durable_live_record(state, Disk())
     disk = Disk()
     records = WorkerRecords(state, fs=disk)
+    await records.require_format()  # what a start does first
     steps = [(op.op, op.path) for op in disk.ops]
     path = records._assignment_path("a-1")
     assert steps.index(("read", path)) < steps.index(("fsync_dir", os.path.dirname(path)))

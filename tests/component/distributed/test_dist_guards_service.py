@@ -97,7 +97,7 @@ async def test_guard_service_passes_the_backlog(variant: str, monkeypatch) -> No
         await link.open(f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}")
         try:
             await wait_for_event_async(lambda: peers or None, what="the peer")
-            await peers[0].send(text("welcome", version=2, catalogue="c", generation=1, positions=[]))
+            await peers[0].send(text("welcome", version=frames.PROTOCOL_VERSION, catalogue="c", generation=1, positions=[]))
             serving = asyncio.ensure_future(link.serve(handle, await link.welcome()))
             await wait_for_event_async(lambda: handled or None, what="the handler to block")
             for n in range(1, worker_link.INBOX + 1):

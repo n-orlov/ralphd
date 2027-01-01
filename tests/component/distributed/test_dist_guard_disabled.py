@@ -26,6 +26,7 @@ needs.require_websockets()
 from ralphd.dist.controller.guards import WAVE_GUARDS
 from ralphd.dist.protocol import seam
 from ralphd.testing.distfake import nominated
+from tests.component.distributed import stores_agree
 from tests.component.distributed.test_dist_guard_inventory import (
     MODULES,
     fencing_rows,
@@ -233,7 +234,7 @@ NOMINATED_WAVE: dict[tuple[str, str], str] = {
     ("no_wider_delegation", "a_narrowed_creator"):
         "refusal: a creator granting actions it lacks was not refused not_allowed",
     ("upgrade_needs_drain", "queued_run"):
-        "refusal: an undrained version 1 catalogue was not refused upgrade_needs_drain",
+        "refusal: b1's undrained catalogue was not refused upgrade_needs_drain",
     ("authorized_is_performed", "a_verb_of_another_action"):
         "audit: a write performed another action than the one it was authorized for and is audited as",
     ("unlisted_route_refused", "a_verb_without_an_action"):
@@ -344,10 +345,18 @@ def kill_problems(
     return found
 
 
+# the witnesses whose broken run is a journal and a catalogue that disagree
+LEAVES_STORES_DISAGREEING = (
+    "[second_binding]", "[two_results]", "[counted_refusals_between_changes]", "[a_change_the_catalogue_refuses]",
+)
+
+
 def disabled_run(guards: list[str], node: str, request: pytest.FixtureRequest) -> list[AssertionError]:
     """What the witness at `node` fails with `guards` disabled."""
     seam.reset_hits()
     failed: list[AssertionError] = []
+    if node.endswith(LEAVES_STORES_DISAGREEING):
+        stores_agree.CURRENT.breaks_on_purpose()
     with seam.disabled(*guards):
         run_witness(node, request, failed)
     return failed

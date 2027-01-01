@@ -45,7 +45,7 @@ ORPHAN = {
 
 def hello(**override: Any) -> dict[str, Any]:
     fields = {
-        "version": 2,
+        "version": 3,
         "attempt": 3,
         "name": "node-a",
         "identity": "i-1",

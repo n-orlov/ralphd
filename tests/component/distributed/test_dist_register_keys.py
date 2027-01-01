@@ -46,7 +46,7 @@ class Cut:
 
 def linked(served, node: str, number: int = 100) -> Cut:
     connection = Cut()
-    served.controller.links[node] = NodeLink(number, eligible=True, attempt=1, connection=connection)
+    served.controller.links[node] = NodeLink(number, eligible=True, attempt=1, connection=connection, installation=manifests.NODES[node])
     return connection
 
 

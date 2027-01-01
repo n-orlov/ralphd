@@ -76,10 +76,9 @@ def stale_frame_after_a_revocation(served) -> tuple[str, int]:  # noqa: F811
     """node-a's link is up with a sent assignment, the node is revoked, and then the `accepted` of
     that link is taken: the assignment's delivery and how often the link was cut."""
     register(served, key=FIRST)
-    assignment = served.assign()
-    served.write(("UPDATE assignments SET delivery = 'sent'", ()))
+    assignment = served.assign(delivery="sent")
     connection = Cut()
-    served.controller.links["node-a"] = NodeLink(100, eligible=True, attempt=1, connection=connection)
+    served.controller.links["node-a"] = NodeLink(100, eligible=True, attempt=1, connection=connection, installation="inst-a")
     revoke(served)
     frame = frames.encode_frame(
         "accepted", link=100, attempt=1, number=1, run="run-1", epoch=1, assignment=assignment
@@ -93,7 +92,7 @@ def stale_frame_after_a_revocation(served) -> tuple[str, int]:  # noqa: F811
 
 def _linked(served) -> Cut:  # noqa: F811
     connection = Cut()
-    served.controller.links["node-a"] = NodeLink(100, eligible=True, attempt=1, connection=connection)
+    served.controller.links["node-a"] = NodeLink(100, eligible=True, attempt=1, connection=connection, installation="inst-a")
     return connection
 
 
@@ -216,14 +215,13 @@ def test_the_node_s_runs_are_not_settled_moved_or_held(served) -> None:  # noqa:
     register(served, key=FIRST)
     register(served, "node-b", "inst-b")
     served.assign("run-1")
-    served.assign("run-2")
+    served.assign("run-2", delivery="sent")
     served.hold("run-2")
-    served.write(("UPDATE assignments SET delivery = 'sent' WHERE run_id = 'run-2'", ()))
     assert served.ask("submit", run="run-3", payload={}, node="node-a")["ok"]  # queued for the node
     assert served.ask("submit", run="run-4", payload={})["ok"]  # queued for any node
     served.write(("INSERT INTO events (run_id, epoch, seq, content) VALUES ('run-1', 1, 1, '{}')", ()))
     _linked(served)
-    served.controller.links["node-b"] = NodeLink(101, eligible=False, attempt=1, connection=Cut())
+    served.controller.links["node-b"] = NodeLink(101, eligible=False, attempt=1, connection=Cut(), installation="inst-b")
     before = _other_tables(served)
     before.pop("catalogue_meta")
     assert before["assignments"] and before["events"] and before["queue"] and before["holds"] and before["runs"]

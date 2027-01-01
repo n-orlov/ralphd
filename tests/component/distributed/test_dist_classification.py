@@ -142,7 +142,7 @@ def controller(tmp_path):
     conn.execute("INSERT INTO nodes (name, installation, registered_generation) VALUES ('node-a', 'inst-a', 1)")
     for n in (1, 2):
         conn.execute("INSERT INTO jobs VALUES (?, ?, ?, 'node-a', ?, 1)", (f"job-{n}", PAYLOAD, SHA, f"run-{n}"))
-        conn.execute("INSERT INTO runs VALUES (?, ?, 'node-a', 'inst-a', 1)", (f"run-{n}", f"job-{n}"))
+        conn.execute("INSERT INTO runs (run_id, owner_job, node, installation, created_generation) VALUES (?, ?, 'node-a', 'inst-a', 1)", (f"run-{n}", f"job-{n}"))
         conn.execute(
             "INSERT INTO assignments VALUES (?, ?, ?, 1, 'node-a', 'inst-a', 'cat-0001', 1, ?, ?, 'accepted')",
             (f"a-{n}", f"run-{n}", f"job-{n}", PAYLOAD, SHA),
@@ -342,7 +342,7 @@ def test_the_stop_is_one_row_of_every_cause_found(controller):
     assert again == generation
 
 
-def test_under_the_stop_only_evidence_is_recorded(controller):
+def test_under_the_stop_only_evidence_is_recorded(controller, agreeing_stores):
     stopped(controller)
     controller.evidence.holds = [hold_cause(run="run-2"), hold_cause("unknown_run", run="run-nowhere")]
     assert controller.send(controller.events()).kind == "stop"
@@ -355,6 +355,7 @@ def test_under_the_stop_only_evidence_is_recorded(controller):
     controller.close()
     assert consistency.classify_with_consistency(controller.path).ok
     # the unknown run is evidence only through its hold
+    agreeing_stores.damaged(controller.path)
     conn = sqlite3.connect(controller.path, isolation_level=None)
     conn.execute("DELETE FROM holds WHERE run_id = 'run-nowhere'")
     conn.close()

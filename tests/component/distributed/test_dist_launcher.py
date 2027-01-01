@@ -28,7 +28,7 @@ from ralphd.dist.launcher.launcher import (
 )
 from ralphd.dist.launcher.server import BadConfig, load_config, serve
 from ralphd.dist.lock import LockState, read_lock, try_lock
-from ralphd.dist.protocol import codec, engine_records, launcher_wire
+from ralphd.dist.protocol import codec, engine_records, launcher_wire, upgrade
 from ralphd.dist.protocol.durable import write_record
 from ralphd.testing.distfake.clock import FakeClock
 from ralphd.testing.distfake.engine import read_oracle
@@ -70,6 +70,7 @@ class Spawns:
 def provision(root: Path) -> None:
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     write_record(engine_records.run_root_marker_path(root), {"identity": "install-1"})
+    upgrade.write_mark(str(root / upgrade.RUN_ROOT_MARK))
 
 
 def open_launcher(root: Path, **kwargs) -> Launcher:
@@ -194,7 +195,7 @@ def test_a_request_that_is_no_request_changes_nothing(root, request_, reason: st
     assert reason in REFUSAL_REASONS
     assert list((root / ".launcher" / "state").iterdir()) == []
     assert sorted(p.name for p in root.iterdir()) == [".format.json", ".installation", ".launcher", ".launcher.lock"]
-    assert (root / ".format.json").read_bytes() == b'{"format":2}'
+    assert (root / ".format.json").read_bytes() == b'{"format":3}'
 
 
 @pytest.mark.parametrize(

@@ -33,6 +33,7 @@ from ralphd.testing.distfake.proxy import FrameProxy, of_type
 from ralphd.testing.distfake.relay import FrameRelay, own_host
 from tests.component.distributed.test_dist_worker_start import Admitting, Node
 from tests.event_wait import wait_for_event_async
+from tests.component.distributed import journalled
 
 pytestmark = pytest.mark.component
 
@@ -200,7 +201,7 @@ async def clustered(node: Beating, controller: Admitting, monkeypatch, capsys):
     config = {
         "listen_host": own_host(),
         "listen_port": 0,
-        "catalogue": str(node.path / "catalogue.db"),
+        "catalogue": str(node.path / "catalogue.db"), **journalled.directories(str(node.path / "catalogue.db")),
         "admin_socket": str(node.socket.parent / "admin.sock"),
         "heartbeat_interval": INTERVAL,
         "heartbeat_deadline": DEADLINE,
@@ -796,7 +797,7 @@ def test_a_deadline_no_longer_than_the_interval_is_a_bad_config(tmp_path, node, 
         config = node.config("ws://127.0.0.1:1")
     else:
         config = {
-            "listen_host": own_host(), "listen_port": 0, "catalogue": str(tmp_path / "c.db"),
+            "listen_host": own_host(), "listen_port": 0, "catalogue": str(tmp_path / "c.db"), **journalled.directories(str(tmp_path / "c.db")),
             "admin_socket": str(tmp_path / "a.sock"), "heartbeat_interval": 2, "heartbeat_deadline": 6,
         }
     path = tmp_path / "config.json"

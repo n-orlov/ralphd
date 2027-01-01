@@ -37,6 +37,7 @@ from ralphd.dist.worker.serving import ServedCall
 from tests.component.distributed.test_dist_dispatch import ENGINE, ask
 from tests.component.distributed.test_dist_worker_start import Admitting, Node
 from tests.event_wait import wait_for_event_async
+from tests.component.distributed import journalled
 
 pytestmark = pytest.mark.component
 
@@ -291,7 +292,7 @@ async def slow_link(
             {
                 "listen_host": "127.0.0.1",
                 "listen_port": 0,
-                "catalogue": str(path / "catalogue.db"),
+                "catalogue": str(path / "catalogue.db"), **journalled.directories(str(path / "catalogue.db")),
                 "admin_socket": str(path / "admin.sock"),
                 "heartbeat_interval": INTERVAL,
                 "heartbeat_deadline": DEADLINE,

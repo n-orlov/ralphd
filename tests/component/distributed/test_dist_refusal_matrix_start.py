@@ -41,6 +41,7 @@ from ralphd.dist.store import catalogue as store
 from ralphd.dist.store import classify as cls
 from ralphd.dist.store import consistency as cons
 from ralphd.dist.worker import start as worker_start
+from tests.component.distributed import journalled
 from tests.component.distributed import test_dist_admin as admin_cases
 from tests.component.distributed import test_dist_catalogue_classify as supplied
 from tests.component.distributed import test_dist_catalogue_consistency as related
@@ -89,6 +90,20 @@ def sockets(monkeypatch):
     return calls
 
 
+def outer_reason(reason: str) -> tuple[str, str]:
+    """The reason the start says for what a1 refused as `reason`, and what stands underneath: these stores
+    have neither journal nor mark, so row 3 of P.3 decides, ahead of a1's own reason (B.6). One that is said
+    before the stores are judged is written with a leading ``=``."""
+    if reason.startswith("="):
+        return reason[1:], ""
+    if reason == cls.MISSING:
+        return "not_initialised", ""
+    if reason in (cls.EMPTY, cls.CORRUPT, cls.UNREADABLE, cls.TOO_NEW, cls.PATH_UNSUPPORTED, store.UNSUPPORTED,
+                  "catalogue_inconsistent"):
+        return "mark_missing", f"({reason}"
+    return reason, ""
+
+
 class Start:
     """One controller configuration and the two ways of running the command on it."""
 
@@ -104,7 +119,7 @@ class Start:
                 {
                     "listen_host": "127.0.0.1",
                     "listen_port": 0,
-                    "catalogue": self.catalogue,
+                    "catalogue": self.catalogue, **journalled.directories(self.catalogue),
                     "admin_socket": str(self.admin_socket),
                     "heartbeat_interval": 5,
                     "heartbeat_deadline": 15,
@@ -145,13 +160,14 @@ class Start:
         expected = files | ({self.lock_name()} if lock else set())
         assert self.here(*flags, **seams) == start.EXIT_REFUSED
         diagnostic = capsys.readouterr().err
-        assert diagnostic.startswith(f"controller: {reason}: "), diagnostic
+        outer, underneath = outer_reason(reason)
+        assert diagnostic.startswith(f"controller: {outer}: ") and underneath in diagnostic, diagnostic
         assert self.state() == (members, expected)
         assert (self.served, sockets) == ([], [])
         if not seams:
             done = self.child(*flags)
             assert (done.returncode, done.stdout) == (start.EXIT_REFUSED, ""), done.stderr
-            assert done.stderr.startswith(f"controller: {reason}: "), done.stderr
+            assert done.stderr.startswith(f"controller: {outer}: ") and underneath in done.stderr, done.stderr
             assert self.state() == (members, expected)
             assert not self.log.exists(), self.log.read_text()
         assert not self.admin_socket.exists()
@@ -217,9 +233,8 @@ def test_init_refuses_a_catalogue_that_is_in_use_beside_its_wal_and_shm(tmp_path
     Start(tmp_path, path.parent, path).refused("already_initialised", capsys, sockets, "--init")
 
 
-def test_init_creates_the_file_exclusively_even_past_the_existence_check(case, work, capsys, sockets, monkeypatch):
+def test_init_over_a_catalogue_without_journal_and_mark_makes_nothing(case, work, capsys, sockets):
     path = _catalogue(work)
-    monkeypatch.setattr(start, "_exists", lambda path: False)
     case(path).refused("already_initialised", capsys, sockets, "--init", connect=sqlite3.connect)
 
 
@@ -241,16 +256,16 @@ def test_init_creates_an_owner_only_catalogue_with_a_fresh_id_that_a_start_accep
     assert cons.classify_with_consistency(work / "three.db").catalogue_id == done.stdout.strip()
 
 
-def test_init_that_fails_part_way_is_not_repaired_by_a_later_start(case, work, capsys, sockets):
+def test_init_that_fails_part_way_is_finished_by_the_next_init(case, work, capsys, sockets):
     command = case(work / "catalogue.db")
 
     def connect(*args, **kwargs):
         raise sqlite3.OperationalError("disk I/O error")
 
     assert command.here("--init", connect=connect) == start.EXIT_REFUSED
-    assert capsys.readouterr().err.startswith("controller: catalogue_unsupported: ")
-    command.refused("catalogue_empty", capsys, sockets)
-    command.refused("already_initialised", capsys, sockets, "--init")
+    assert capsys.readouterr().err.startswith("controller: init_unfinished: ")
+    command.refused("init_unfinished", capsys, sockets)
+    assert command.here("--init") == 0
 
 
 # --- row 2 --------------------------------------------------------------------------------------------
@@ -265,8 +280,8 @@ def test_start_refuses_missing_catalogue(build, reason, case, work, opened, caps
 
 
 def test_start_in_a_missing_directory_creates_nothing(case, work, capsys, sockets):
-    case(work / "nowhere" / "catalogue.db").refused("catalogue_missing", capsys, sockets, lock=False)
-    case(work / "nowhere" / "catalogue.db").refused("catalogue_unreadable", capsys, sockets, "--init", lock=False)
+    case(work / "nowhere" / "catalogue.db").refused("=catalogue_missing", capsys, sockets, lock=False)
+    case(work / "nowhere" / "catalogue.db").refused("=catalogue_unreadable", capsys, sockets, "--init", lock=False)
     assert os.listdir(work) == []
 
 
@@ -310,6 +325,13 @@ def _fail_copy(suffix: str):
     return copier
 
 
+def _passing(work):
+    """A catalogue with its journal and mark, which a start takes."""
+    path = _catalogue(work)
+    journalled.ensure(path)
+    return path
+
+
 def _fail_driver(*args, **kwargs):
     error = sqlite3.OperationalError("disk I/O error")
     error.sqlite_errorcode = 10  # SQLITE_IOERR
@@ -321,7 +343,8 @@ def _fail_driver(*args, **kwargs):
     [
         (supplied._wal_is_a_directory, {}),
         (_existing_catalogue, {"copier": _fail_copy("catalogue.db")}),
-        (lambda work, opened: supplied._with_live_wal(work, opened, "UPDATE catalogue_meta SET generation = 5"),
+        (lambda work, opened: supplied._with_live_wal(
+            work, opened, "UPDATE catalogue_meta SET generation = 5", store.MIGRATIONS),
          {"copier": _fail_copy("-wal")}),
         (_existing_catalogue, {"connect": _fail_driver}),
     ],
@@ -382,7 +405,7 @@ def _running(command: Start):
 
 
 def test_a_start_that_passes_opens_the_listener_and_an_owner_only_admin_socket(case, work):
-    command = case(_catalogue(work))
+    command = case(_passing(work))
     with _running(command) as (_, address):
         assert stat.S_IMODE(os.stat(command.admin_socket).st_mode) == 0o600
         with socket.create_connection(address, timeout=wait_bound()):
@@ -397,7 +420,7 @@ def test_a_start_that_passes_opens_the_listener_and_an_owner_only_admin_socket(c
 
 
 def test_second_controller_fails_closed(tmp_path, case, work, capsys, sockets):
-    command = case(_catalogue(work))
+    command = case(_passing(work))
     with _running(command):
         (tmp_path / "second").mkdir(mode=0o700)
         second = Start(tmp_path / "second", work, command.catalogue, root=tmp_path)
@@ -417,7 +440,7 @@ def test_the_lock_is_taken_before_the_catalogue_is_looked_at(case, work, capsys,
 
 
 def test_a_start_that_passes_holds_the_lock_and_serves_on_the_migrated_catalogue(case, work):
-    command = case(_catalogue(work))
+    command = case(_passing(work))
     observed: list = []
 
     async def serve(controller, config, ledger):
@@ -438,7 +461,7 @@ def test_a_start_that_passes_holds_the_lock_and_serves_on_the_migrated_catalogue
     [
         {"listen_port": 65536},
         {"admin_socket": "relative.sock"},
-        {"catalogue": ""},
+        {"catalogue": "", **journalled.directories("")},
         {"heartbeat_interval": 0},
         {"unknown": 1},
     ],

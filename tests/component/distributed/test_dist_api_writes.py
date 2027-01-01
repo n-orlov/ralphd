@@ -497,7 +497,7 @@ async def test_a_node_of_any_name_is_revoked_over_the_api(world, name: str) -> N
     world.controller.auth = "none"
     assert (await socket_says(world, "register", "r-1", {"node": name, "identity": "inst-r"}))["ok"]
     world.controller.auth = "token"
-    world.controller.links[name] = NodeLink(1, True, attempt=1)
+    world.controller.links[name] = NodeLink(1, True, attempt=1, installation="inst-r")
     async with listening(world) as port:
         answer = await post(port, key_of(quote(name, safe="")), b"", method="DELETE", bearer=admin_token)
     assert answer == (200, {"node": name})

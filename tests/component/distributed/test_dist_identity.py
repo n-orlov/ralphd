@@ -266,14 +266,14 @@ async def test_identity_beside_a_running_worker_is_worker_locked(installed, tmp_
 def test_identity_refuses_an_undrained_a1_directory_as_the_start_does(
     state: str, installed, capsys  # noqa: F811
 ) -> None:
-    installed.as_a1("finished", state)
+    installed.as_b1("finished", state)
     before = tree(installed.state, installed.run_root)
     capsys.readouterr()
 
     assert worker_start.main(["identity", str(installed.config)]) == worker_start.EXIT_REFUSED
 
     said = capsys.readouterr()
-    assert said.err == f"worker: upgrade_needs_drain: {upgrade.refusal([f'assignment a-2 of run run-2 is {state}'])}\n"
+    assert said.err == f"worker: upgrade_needs_drain: {upgrade.b1_refusal([f'assignment a-2 of run run-2 is {state}'])}\n"
     assert said.out == ""
     assert tree(installed.state, installed.run_root) == before
     assert installed.start() == worker_start.EXIT_REFUSED  # the start says the same
@@ -282,7 +282,7 @@ def test_identity_refuses_an_undrained_a1_directory_as_the_start_does(
 
 
 def test_identity_marks_a_drained_a1_directory_before_it_makes_a_key(installed, capsys) -> None:  # noqa: F811
-    installed.as_a1("finished")
+    installed.as_b1("finished")
     assert worker_start.main(["identity", str(installed.config)]) == 0
     assert installed.state_mark.read_bytes() == MARK
     assert held(installed.state)[1] is not None

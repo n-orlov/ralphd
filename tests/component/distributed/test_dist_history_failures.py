@@ -50,6 +50,7 @@ from ralphd.testing.distfake.paced import Paced, allow
 from ralphd.testing.distfake.proxy import SENDERS, Data, FrameProxy, of_type
 from ralphd.testing.distfake.relay import FrameRelay, own_host
 from tests.event_wait import scaled, wait_bound, wait_for_event, wait_for_event_async
+from tests.component.distributed import journalled
 
 pytestmark = pytest.mark.component
 
@@ -335,12 +336,12 @@ def scenario(capsys, body: Callable[[Stack], Awaitable[None]]) -> None:
     with tempfile.TemporaryDirectory(prefix="hf-") as short:  # a socket path is short
         directory = Path(short)
         identity = worker_start.init_installation(str(directory / "state"), str(directory / "runs"))
-        start.init_catalogue(str(directory / "catalogue.db"))
+        journalled.init_catalogue(str(directory / "catalogue.db"))
         config = directory / "controller.json"
         config.write_bytes(codec.canonical_dumps({
             "listen_host": own_host(),
             "listen_port": 0,
-            "catalogue": str(directory / "catalogue.db"),
+            "catalogue": str(directory / "catalogue.db"), **journalled.directories(str(directory / "catalogue.db")),
             "admin_socket": str(directory / "admin.sock"),
             "heartbeat_interval": 1,
             "heartbeat_deadline": LIMIT,

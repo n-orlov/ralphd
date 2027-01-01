@@ -464,7 +464,7 @@ async def test_a_nack_has_the_missing_frame_sent_at_once(wire) -> None:
 def settle(wire: Wire) -> None:
     """A verdict on run-1's assignment."""
     [assignment] = wire.rows("SELECT assignment_id FROM assignments")[0]
-    wire.controlling.write("INSERT INTO verdicts VALUES ('run-1', 1, ?, 'failed', '{}', 0, 2)", (assignment,))
+    wire.controlling.write("INSERT INTO verdicts (run_id, epoch, assignment_id, outcome, tuple_json, final_position, committed_generation) VALUES ('run-1', 1, ?, 'failed', '{}', 0, 2)", (assignment,))
 
 
 def abort_bound(wire: Wire) -> None:

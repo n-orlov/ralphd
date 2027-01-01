@@ -67,22 +67,26 @@ def _told_runs(view: View, items: list[dict[str, Any]], controller: Controller) 
     return _told_cause(view, _told_stale(view, _told_legacy(view, items), controller))
 
 
-def stale(view: View, node: str | None, controller: Controller) -> dict[str, Any]:
-    """What is said of a run of `node` while the node is not there (E.5): `stale` when the node has no
+def stale(view: View, node: str | None, installation: str | None, controller: Controller) -> dict[str, Any]:
+    """What is said of a run of `node`, on that `installation`, while the machine is not there (E.5): `stale` when the node has no
     welcomed link, with the time of the last contact with it, ``null`` when none is known. That is the
     catalogue's, or a later one of which only this controller knows. A run that no node has yet is not stale."""
-    link = None if node is None else controller.links.get(node)
+    link = None if node is None else controller.link_to(node, installation)
     if node is None or link is not None and link.eligible:
         return {"stale": False, "last_contact": None}
-    found = view.one("SELECT contact_at FROM nodes WHERE name = ?", (node,))
+    found = view.one("SELECT contact_at FROM nodes WHERE installation = ?", (installation,))
     known = [] if found is None or found[0] is None else [found[0]]
-    if node in controller.heard:
-        known.append(contact_time(controller.heard[node]))
+    if installation in controller.heard:
+        known.append(contact_time(controller.heard[installation]))
     return {"stale": True, "last_contact": max(known, default=None)}
 
 
 def _told_stale(view: View, items: list[dict[str, Any]], controller: Controller) -> list[dict[str, Any]]:
-    return [{**item, **stale(view, item["node"], controller)} for item in items]
+    told = []
+    for item in items:
+        of = view.one("SELECT installation FROM runs WHERE run_id = ?", (item["run_id"],))
+        told.append({**item, **stale(view, item["node"], None if of is None else of[0], controller)})
+    return told
 
 
 def _told_cause(view: View, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -97,10 +101,12 @@ def _told_cause(view: View, items: list[dict[str, Any]]) -> list[dict[str, Any]]
     return told
 
 
-def refusal_of(view: View, node: str) -> str | None:
-    """The refusal `node` stands under, ``None`` when it stands under none: revoked, or else its
+def refusal_of(view: View, installation: str | None) -> str | None:
+    """The refusal `installation` stands under, ``None`` when it stands under none: revoked, or else its
     manifest over the limit (C.3)."""
-    found = view.one("SELECT revoked_generation, manifest_refused FROM nodes WHERE name = ?", (node,))
+    found = view.one(
+        "SELECT revoked_generation, manifest_refused FROM nodes WHERE installation = ?", (installation,)
+    )
     if found is None:
         return None
     if found[0] is not None:
@@ -123,12 +129,14 @@ def _told_waiting(view: View, items: list[dict[str, Any]], key: str) -> list[dic
     """`items`, each that waits for a node refused ``manifest_too_large`` saying so, in `waiting_on`
     (C.3): a job queued for that node, and an assignment to it that has no verdict."""
     rows = view.rows(
-        "SELECT w.run_id, w.job_id, w.node FROM ("
-        "SELECT j.run_id, j.job_id, q.node FROM queue q JOIN jobs j ON j.job_id = q.job_id"
-        " UNION ALL SELECT a.run_id, a.job_id, a.node FROM assignments a"
+        "SELECT w.run_id, w.job_id, n.name FROM ("
+        # a queued job is pinned to a name, which means the current registration
+        "SELECT j.run_id, j.job_id, c.installation FROM queue q JOIN jobs j ON j.job_id = q.job_id"
+        " JOIN nodes c ON c.name = q.node AND c.removed_generation IS NULL"
+        " UNION ALL SELECT a.run_id, a.job_id, a.installation FROM assignments a"
         " WHERE a.epoch = (SELECT MAX(epoch) FROM assignments WHERE run_id = a.run_id)"
         " AND NOT EXISTS (SELECT 1 FROM verdicts v WHERE v.run_id = a.run_id AND v.epoch = a.epoch)"
-        ") w JOIN nodes n ON n.name = w.node"
+        ") w JOIN nodes n ON n.installation = w.installation"
         " WHERE n.manifest_refused IS NOT NULL AND n.revoked_generation IS NULL"
     )
     column = ("run_id", "job_id").index(key)
@@ -138,19 +146,25 @@ def _told_waiting(view: View, items: list[dict[str, Any]], key: str) -> list[dic
 
 def nodes(view: View, links: Mapping[str, NodeLink]) -> dict[str, Any]:
     """Each registered node, by name, with what `links` says of it now."""
-    registered = dict(view.rows("SELECT name, installation FROM nodes"))
+    # a name means the current registration here: what a removed installation left is not its (B.3)
+    registered = dict(view.rows("SELECT name, installation FROM nodes WHERE removed_generation IS NULL"))
     sizes = {
         name: found
-        for name, *found in view.rows("SELECT name, manifest_bytes, manifest_limit, manifest_refused FROM nodes")
+        for name, *found in view.rows(
+            "SELECT name, manifest_bytes, manifest_limit, manifest_refused FROM nodes WHERE removed_generation IS NULL"
+        )
     }
-    revoked = {name for (name,) in view.rows("SELECT name FROM nodes WHERE revoked_generation IS NOT NULL")}
+    revoked = {name for (name,) in view.rows(
+        "SELECT name FROM nodes WHERE revoked_generation IS NOT NULL AND removed_generation IS NULL"
+    )}
     # an unregistered name is known only by its disconnect history
     names = set(registered).union(name for (name,) in view.rows("SELECT DISTINCT node FROM node_disconnects"))
     found = []
     for name in sorted(names):
         last = view.rows(
-            "SELECT link, cause, at FROM node_disconnects WHERE node = ? ORDER BY id DESC LIMIT ?",
-            (name, MAX_DISCONNECTS),
+            "SELECT link, cause, at FROM node_disconnects WHERE node = ? AND (installation IS NULL OR installation = ?)"
+            " ORDER BY id DESC LIMIT ?",
+            (name, registered.get(name), MAX_DISCONNECTS),
         )
         current = links.get(name)
         size, limit, refused = sizes.get(name, (None, None, None))

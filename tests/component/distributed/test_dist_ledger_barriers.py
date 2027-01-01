@@ -65,6 +65,7 @@ from tests.component.distributed.test_dist_redelivery_processes import (
     Quick,
 )
 from tests.event_wait import wait_bound, wait_for_event_async
+from tests.component.distributed import journalled
 
 pytestmark = pytest.mark.component
 
@@ -97,10 +98,10 @@ def controller_process(directory: str, point: str, config: str) -> int:
                 self.writing = "assignment"
             elif sql.startswith("UPDATE assignments SET delivery") and sql.endswith("delivery = 'sent'"):
                 self.writing = "accept"
+            if journalled.at_decision(self, sql) and self.writing is not None:
+                barrier.reach(f"before_{self.writing}_commit")
             if sql != "COMMIT":
                 return super().execute(sql, *parameters)
-            if self.writing is not None:
-                barrier.reach(f"before_{self.writing}_commit")
             done = super().execute(sql, *parameters)
             if self.writing is not None:
                 barrier.reach(f"after_{self.writing}_commit")
@@ -115,6 +116,7 @@ def controller_process(directory: str, point: str, config: str) -> int:
 
     transport.send_text = send_text
     connect = functools.partial(sqlite3.connect, factory=Trapped, check_same_thread=False)
+    journalled.say_decisions()
     return start.main([config], connect=connect)
 
 
@@ -172,7 +174,7 @@ class Node(Cluster):
         config.write_bytes(codec.canonical_dumps({
             "listen_host": own_host(),
             "listen_port": port,
-            "catalogue": self.catalogue,
+            "catalogue": self.catalogue, **journalled.directories(self.catalogue),
             "admin_socket": str(self.directory / "admin.sock"),
             "heartbeat_interval": 5,
             "heartbeat_deadline": 15,
@@ -268,7 +270,7 @@ async def node(point: str, *, kind: type[Node] = Node, engine: list[str] = proce
     with tempfile.TemporaryDirectory(prefix="lb-") as short:  # a socket path is short
         directory = Path(short)
         identity = worker_start.init_installation(str(directory / "state"), str(directory / "runs"))
-        start.init_catalogue(str(directory / "catalogue.db"))
+        journalled.init_catalogue(str(directory / "catalogue.db"))
         os.mkfifo(directory / fake.RELEASE_FIFO)
         (directory / "config.json").write_bytes(codec.canonical_dumps({
             "socket": str(directory / "s"),

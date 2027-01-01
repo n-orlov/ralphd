@@ -345,7 +345,7 @@ async def test_a_resume_retried_after_a_later_resume_answers_its_own_epoch(short
         await made(one, "resume", request)
         first, binding = one.outcome("resume"), one.one_binding("resume")
         one.write(
-            "INSERT INTO verdicts VALUES ('run-1', 2, ?, 'failed', ?, 0, 7)",
+            "INSERT INTO verdicts (run_id, epoch, assignment_id, outcome, tuple_json, final_position, committed_generation) VALUES ('run-1', 2, ?, 'failed', ?, 0, 7)",
             (first["assignment"], codec.canonical_dumps({
                 "assignment": first["assignment"], "epoch": 2, "outcome": "failed", "evidence": "child", "final": 0,
             }).decode()),

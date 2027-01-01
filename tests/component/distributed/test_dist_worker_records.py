@@ -492,7 +492,7 @@ async def test_every_record_is_durable_when_its_write_returns(tmp_path) -> None:
 async def test_a_restart_makes_durable_what_it_finds(tmp_path) -> None:
     records, _ = await prepare(tmp_path)
     fs = RecordingFilesystem()
-    WorkerRecords(records.state_dir, fs=fs)
+    await WorkerRecords(records.state_dir, fs=fs).require_format()  # what a start does first
     synced = {op.path for op in fs.ops if op.op in ("fsync", "fsync_dir")}
     root = records.state_dir
     for name in (layout.ASSIGNMENTS_DIR, layout.COMMANDS_DIR, layout.EVIDENCE_DIR, layout.EVENTS_DIR):
@@ -623,7 +623,7 @@ def test_a_second_worker_on_a_state_directory_is_refused(tmp_path, capsys) -> No
         assert capsys.readouterr().err.startswith("worker: worker_locked: ")
         assert node.served == []
         assert sorted(os.listdir(node.state)) == [upgrade.STATE_MARK, worker_start.IDENTITY_FILE]
-        assert (node.state / upgrade.STATE_MARK).read_bytes() == b'{"format":2}'
+        assert (node.state / upgrade.STATE_MARK).read_bytes() == b'{"format":3}'
     assert seam.hits()["worker_locked"] == 1
     assert node.main() == 0
     assert [records.state_dir for records in node.served] == [str(node.state)]

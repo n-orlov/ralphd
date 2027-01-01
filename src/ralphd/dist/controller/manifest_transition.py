@@ -136,9 +136,9 @@ def apply_hello(
         welcome = unshown = None
         if outcome == "admitted":
             if at is not None:
-                writes.append(contacted(manifest["name"], at))
-            if _refused_at(view, manifest["name"]) is None:
-                writes.append(_manifest_size(manifest["name"], size, transport.MAX_FRAME_BYTES))
+                writes.append(contacted(manifest["identity"], at))
+            if _refused_at(view, manifest["identity"]) is None:
+                writes.append(_manifest_size(manifest["identity"], size, transport.MAX_FRAME_BYTES))
             else:
                 unshown = size
             # nothing this transition writes moves a committed position
@@ -153,13 +153,13 @@ def apply_hello(
     return replace(admission, welcome={**admission.welcome, "generation": committed.generation})
 
 
-def _still_proven(view: View, node: str, proven: Proven) -> bool:
-    """Whether what the opening proved still holds of `node`: its key is the node's current one, or,
+def _still_proven(view: View, installation: str, proven: Proven) -> bool:
+    """Whether what the opening proved still holds of `installation`: its key is the node's current one, or,
     without a key, the node still never had one and the mode still asks for none."""
-    revoked = view.one("SELECT revoked_generation FROM nodes WHERE name = ?", (node,))
+    revoked = view.one("SELECT revoked_generation FROM nodes WHERE installation = ?", (installation,))
     if revoked is None or revoked[0] is not None:
         return False
-    current = view.one("SELECT key_id FROM node_keys WHERE node = ? AND current = 1", (node,))
+    current = view.one("SELECT key_id FROM node_keys WHERE installation = ? AND current = 1", (installation,))
     if proven.key is None:
         return current is None and proven.node_auth == "none"
     return current is not None and current[0] == proven.key
@@ -173,7 +173,7 @@ def welcomed(ledger: Ledger, admission: Admission) -> None:
     manifest = admission.manifest
 
     def decide(view: View) -> Decision:
-        refused = _refused_at(view, manifest["name"])
+        refused = _refused_at(view, manifest["identity"])
         if refused is None:  # an earlier hello's welcome ended it: the newest one's size stays
             newest = view.one("SELECT attempt FROM connection_attempts WHERE installation = ?", (manifest["identity"],))
             superseded = newest is not None and newest[0] > manifest["attempt"]
@@ -181,21 +181,22 @@ def welcomed(ledger: Ledger, admission: Admission) -> None:
             superseded = refused > admission.welcome["generation"]
         if superseded:
             return Decision()
-        return Decision([_manifest_size(manifest["name"], admission.unshown, transport.MAX_FRAME_BYTES)])
+        return Decision([_manifest_size(manifest["identity"], admission.unshown, transport.MAX_FRAME_BYTES)])
 
     ledger.transition(decide)
 
 
-def _refused_at(view: View, node: str) -> int | None:
-    """The generation of the notice `node` stands refused for, None when it does not."""
-    return view.one("SELECT manifest_refused FROM nodes WHERE name = ?", (node,))[0]
+def _refused_at(view: View, installation: str) -> int | None:
+    """The generation of the notice `installation` stands refused for, None when it does not."""
+    found = view.one("SELECT manifest_refused FROM nodes WHERE installation = ?", (installation,))
+    return None if found is None else found[0]
 
 
-def _manifest_size(node: str, size: int, limit: int, *, refused: int | None = None) -> Write:
+def _manifest_size(installation: str, size: int, limit: int, *, refused: int | None = None) -> Write:
     """What `nodes` shows of the node's last manifest (C.3); `refused` is a notice's generation."""
     return Write(
-        "UPDATE nodes SET manifest_bytes = ?, manifest_limit = ?, manifest_refused = ? WHERE name = ?",
-        (size, limit, refused, node),
+        "UPDATE nodes SET manifest_bytes = ?, manifest_limit = ?, manifest_refused = ? WHERE installation = ?",
+        (size, limit, refused, installation),
     )
 
 
@@ -203,13 +204,12 @@ def _judge(
     view: View, hello: Mapping[str, Any], manifest: Mapping[str, Any], proven: Proven
 ) -> tuple[str, str, list[Write]]:
     # 1. admission
-    row = view.one("SELECT installation FROM nodes WHERE name = ?", (manifest["name"],))
-    if row is None:
+    installation = view.installation_of(manifest["name"])
+    if installation is None:
         return "refused", NODE_UNKNOWN, []
-    installation = row[0]
     if manifest["identity"] != installation and seam.enabled("impostor_refused"):
         return "refused", IDENTITY_MISMATCH, []
-    if not _still_proven(view, manifest["name"], proven) and seam.enabled("key_current_at_admission"):
+    if not _still_proven(view, installation, proven) and seam.enabled("key_current_at_admission"):
         return "refused", NODE_KEY_NOT_CURRENT, []
     if manifest["catalogue"] is None and manifest.get("entries") and seam.enabled("first_binding_needs_empty_manifest"):
         return "refused", UNBOUND_MANIFEST, []
@@ -240,7 +240,7 @@ def _judge(
     if notice:
         withdrawn = MANIFEST_TOO_LARGE
         writes.append(
-            _manifest_size(manifest["name"], manifest["size"], manifest["limit"], refused=view.next_generation)
+            _manifest_size(manifest["identity"], manifest["size"], manifest["limit"], refused=view.next_generation)
         )
     if failed and not seam.enabled("header_before_withdrawal"):
         return "withdrawn", withdrawn, writes

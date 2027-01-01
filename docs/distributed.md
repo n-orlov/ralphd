@@ -109,7 +109,7 @@ which are `null` together or not at all.
 
 ### Versioning and unknown types
 
-`connect`, `join` and `hello` carry the protocol version, 2; a controller speaks no other. One that cannot drive it
+`connect`, `join` and `hello` carry the protocol version, 3; a controller speaks no other. One that cannot drive it
 refuses the frame with the reason `unsupported_version`, before judging any other field, and the worker retries at
 its backoff. A worker of version 1 begins with its `hello`, which is refused so at any size the transport takes.
 A frame of a type that is not listed under "Frame types" is refused with the reason `unknown_frame_type`,
@@ -582,9 +582,8 @@ or a target over 255 bytes, or shaped like one of our tokens, is held as its SHA
 
 #### Schema 3
 
-Migration 3 makes schema 3. No start and no `--init` runs it yet: the migrations that the controller
-passes to its stores end at 2, and schema 3 is made only where a caller passes its migrations
-(`catalogue.JOURNALLED`).
+Migration 3 makes schema 3, the catalogue this build keeps: `--init` makes it, and
+[the upgrade from b1](#the-upgrade-from-b1) brings b1's catalogue to it.
 
 `catalogue_meta` gains the `position` and `digest` of the last [journal](#the-journal-and-the-mark) entry
 that the catalogue holds, and the `journal_id` that an upgrade records.
@@ -636,6 +635,8 @@ The configuration is one JSON object (`ralphd.dist.controller.config`). It holds
 | `listen_host`, `listen_port` | the worker listener: where workers connect |
 | `catalogue` | the catalogue file |
 | `admin_socket` | the admin socket, an absolute path |
+| `journal_dir` | the directory of [the journal](#the-journal-and-the-mark), an absolute path |
+| `marks_dir` | the directory of the mark, an absolute path outside the journal's and the catalogue's directories, so that no copy of either takes it along |
 | `heartbeat_interval`, `heartbeat_deadline` | whole seconds, the deadline longer than the interval (here and in the worker's) |
 
 It may hold these. A path is absolute, a number is a whole number of at least 1 unless the table says
@@ -652,6 +653,10 @@ otherwise, and a key left out takes its default.
 | `auth` | `token` or `none`: how a client proves who it is | `token` |
 | `node_auth` | `key` or `none`: how a worker proves which node it is | `key` |
 | `first_admin_file` | where the first admin's token is written | none |
+| `node_grace_seconds` | the seconds a node may be away before its runs are given up, at least 60 | 1800 |
+| `node_grace_seconds_per_node` | an object of node names, each with its own grace, at least 60 | empty |
+| `stop_timeout_seconds` | the seconds an engine is given to end before it is killed | 30 |
+| `orphans` | `hold` or `stop`: what happens to an assignment that a machine reports and the journal does not know; `adopt` is refused | `hold` |
 | `max_body_bytes` | the largest body of an API request | 524288 |
 | `token_default_days`, `token_max_days` | the days an API token created without a life has, and the longest one it may be given, at most 36500 | 90 (`token_max_days` when that is less), 365 |
 | `max_unwelcomed_connections` | worker connections without a `welcome` | 64 |
@@ -734,15 +739,19 @@ opened at all (no such directory), nothing starts and no file is created; where 
 ordinary start gives the file's own reason from the classification below, `--init` and a recovery
 `catalogue_unreadable`.
 
-`--init` is the only path that creates a catalogue. It refuses a path that is not the one allowed form
-(`catalogue_path_unsupported`) and an existing file or `-wal` (`already_initialised`), then creates the file
-with `O_EXCL`, mode `0600`, writes a fresh catalogue id and every migration, syncs the directory and
-prints the id. A creation cut short leaves what it wrote: no start repairs it (the classification refuses
-it) and a further `--init` is `already_initialised`.
+`--init` is the only path that creates the stores: the journal, the mark and the catalogue. It refuses a
+path that is not the one allowed form (`catalogue_path_unsupported`), makes them by the steps of
+[how the stores are made](#how-the-stores-are-made) and prints the catalogue's id. Over stores that are
+there it is `already_initialised`, with the message a start would refuse them with where it would refuse
+them. One that was cut short is `init_unfinished` to a start, and the next `--init` finishes it.
 
-An ordinary start never creates, recreates or repairs a catalogue. It classifies a private copy (below) and
-runs the consistency check on it; only a file that passes both is then opened and migrated. What a
-migration made passes the check of its new version before it commits, and only after that does the controller open its worker listener, its API listener when the configuration names one and its admin
+Every form of the command reads the journal, the mark and the catalogue and judges them by
+[the start table](#the-start-table) before it writes anything, [the offline recovery](#recovering-an-admin-token)
+as a start does [`offline_same_table`]. An ordinary start never creates, recreates or repairs a store,
+except as that table says: it applies the journal's last entry to a catalogue that a crash left one behind,
+and it [upgrades b1's](#the-upgrade-from-b1). It classifies a private copy of the catalogue (below) and
+runs the consistency check on it; only a file that passes both is then opened. What a migration made passes
+the check of its new version before it commits, and only after that does the controller open its worker listener, its API listener when the configuration names one and its admin
 socket (above), and print the address the worker listener is on, then the API listener's. Nothing is sent
 to a worker before its `hello`.
 
@@ -795,9 +804,11 @@ never the token, and exits 0. Earlier tokens stay as they are; revoke those that
 It works under a hold and under the stop, which govern runs and not security. Run before the first start
 with `auth` `token`, it sets the first-admin mark too, so that start makes no token.
 
-A catalogue of another schema version is refused and left unchanged (`catalogue_unsupported`, or
-`catalogue_too_new`): the recovery migrates nothing, so an older catalogue has to be migrated by a start
-first. A catalogue is otherwise judged as on a start, by the classification and the consistency check.
+A catalogue of another schema version is refused and left unchanged (`catalogue_unsupported`,
+`catalogue_too_new` or what [the start table](#the-start-table) says of it): the recovery migrates nothing,
+so an older catalogue has to be upgraded by a start first. Every other state of the stores is judged as on
+a start, by the table, the classification and the consistency check, and the recovery writes nothing while
+an upgrade is unfinished.
 
 The file at `--token-file` is judged as `first_admin_file` is: it has to be new, or what a recovery that
 crashed between publishing and committing left, which is adopted. So after an interrupted recovery, run
@@ -979,8 +990,8 @@ cursor. A page is one read snapshot, and listing never writes.
 
 `ralphd.dist.store.journal` and `ralphd.dist.store.mark` hold the two stores that record what the
 controller has decided, beside the catalogue: the journal, an append-only file of every catalogue change,
-and the mark, which says how much of it counts. The controller writes neither yet. All their file work goes
-through the seam of [durable writes](#durable-writes).
+and the mark, which says how much of it counts. The controller keeps both
+([the ledger](#the-ledger)). All their file work goes through the seam of [durable writes](#durable-writes).
 
 ### The journal's entry
 
@@ -1066,9 +1077,8 @@ not one of the three forms, is refused `mark_unreadable`, naming the file; a gre
 
 ### The start table
 
-`ralphd.dist.store.startup` says what a start does with the journal, the mark and the catalogue it found.
-The controller's start asks it only where it is given the directories of the journal and of the mark, which
-no configuration names yet. `decide` is a pure function over what was read, all of it before anything is
+`ralphd.dist.store.startup` says what a start does with the journal, the mark and the catalogue it found,
+and every form of the controller's command asks it. `decide` is a pure function over what was read, all of it before anything is
 written: the first row that matches decides. The **torn tail** of the journal (what follows its last entry,
 if the mark doesn't count it and no whole line comes after it) is left out of the count, and one whole
 entry past the mark counts as if the mark were on it.
@@ -1107,19 +1117,23 @@ catalogue's new position in one transaction.
 ### The upgrade from b1
 
 `ralphd.dist.store.from_b1` upgrades the catalogue that b1 leaves, of version 2. A controller's start does
-it only where it is given the directories of the journal and of the mark and the migrations that give a
-catalogue its position, which no configuration does yet; it then serves what it upgraded.
+it, and then serves what it upgraded.
 
 b1's catalogue is upgraded only when it is drained by b1's own check, the one that version 1 is held to:
 no stop, no hold, no run in the queue, no assignment without its verdict, no unanswered command and no node
 name or identity that is too long. An undrained one is refused `upgrade_needs_drain` and nothing is
 changed. The refusal names each run that is still to drain, apart from them the causes that can't be
 drained on b1 either (a stop, a hold, a name or identity too long), so that such a catalogue stays on b1,
-and gives the order of the upgrade: submit nothing more and drain with b1 running, since only its processes
-can finish their work; stop all of b1's processes, controller, workers and launchers, keep them from
-starting again and see that none is left; upgrade the controller first, with every worker and launcher
-still stopped; and upgrade no state directory or run root until the controller has passed its drain check
-and finished the upgrade.
+and gives the order of the upgrade, which a worker's and a launcher's refusal give too:
+
+1. Submit nothing more and drain with b1 running, since only its processes can finish their work.
+2. Stop all of b1's processes, controller, workers and launchers, keep them from starting again and see
+   that none is left.
+3. Upgrade the controller first, with every worker and launcher still stopped. Its configuration now names
+   [`journal_dir` and `marks_dir`](#the-controllers-configuration).
+4. Upgrade no state directory or run root until the controller has passed its drain check and finished the
+   upgrade, and until then run no new worker's `identity`, `join` or `join --rotate` over an existing state
+   directory.
 
 The upgrade makes the journal's and the mark's directories where they are missing, closed, once nothing is
 left to refuse, and then:
@@ -1143,7 +1157,7 @@ while the mark says `upgrading`.
 
 ### How the stores are made
 
-`ralphd.dist.store.initialise` makes the stores; the controller's `--init` does not call it yet. It writes
+`ralphd.dist.store.initialise` makes the stores for the controller's `--init`. It writes
 the mark as `initialising` with two new ids, then the journal with its `init` entry, then the catalogue
 with all its migrations at position 1, then the mark as `ready`. The journal and the catalogue are each
 made whole under a temporary name in their own directory, `.journal-init.<journal id>.tmp` and
@@ -1182,8 +1196,8 @@ what is performed is what was authorized (`authorized_is_performed`).
 The ledger owns the catalogue's one writing connection. Outside a transition's writes SQLite refuses
 every statement on it but a read.
 
-The ledger can be built with the [journal and the mark](#the-journal-and-the-mark), over a catalogue
-of schema 3; the controller does not build it that way yet. Its entries then follow these rules.
+The ledger keeps the [journal and the mark](#the-journal-and-the-mark) too, over a catalogue of
+schema 3. Its entries follow these rules.
 
 A change is counted when it writes anything but what is excepted: the history tables (`events`,
 `event_cursors`, `advertised_seqs`, `node_disconnects`), `connection_attempts`, and the columns
@@ -1223,10 +1237,8 @@ between steps leaves what the next start recovers by [the start table](#the-star
 whole entry is on the disk the change never happened; from then on it counts, and a catalogue one entry
 behind gets it applied.
 
-With or without a journal, a decision may ask for a second one, which starts once the first is committed
-and reads the catalogue anew. With a journal it also gets a clock reading of its own; a ledger built without
-one has no clock, and a decision that asks it for a reading fails. The effects of both are handed back after
-the second commit.
+A decision may ask for a second one, which starts once the first is committed, reads the catalogue anew
+and gets a clock reading of its own. The effects of both are handed back after the second commit.
 Any failure in the second, a refusal of its own decision included, ends the controller
 [`second_change_fatal`]. A second change asks for no third.
 
@@ -1720,7 +1732,7 @@ dot. A fresh `--init` makes both with the directories. A run root that a launche
 in (`<run root>/.launcher`) gets no mark from `--init`: that is left to the launcher's own check, as is a
 mark that is there already.
 
-A directory without its mark is a1's. The process that keeps it checks it before it reconciles anything,
+A directory whose mark is b1's is checked by the process that keeps it before it reconciles anything,
 each on the evidence it can reach:
 
 | Process | Checks | Refuses while |
@@ -1731,58 +1743,13 @@ each on the evidence it can reach:
 A record that cannot be read, or assignment records that cannot be listed, refuse the start too. A command
 log without its answer (`unfinished`) and a launcher effect without its end (`uncertain`) can remain
 beside a settled run and are no reason to refuse. The refusal is `upgrade_needs_drain` in both processes:
-it exits 1, names each cause (`assignment <id> of run <run> is <state>`) and says to start the old version
-again, let each run finish or abort it, then upgrade, and that a held run can never be drained. A refused
-start changes nothing in the directory, so the old version starts again over the same files.
-
-#### The upgrade from a1
-
-The protocol version changed, so this one upgrade needs a drain. A later upgrade that keeps the protocol
-version needs none. The steps are:
-
-1. **Drain.** Submit nothing more, and let each run finish or abort it.
-2. **Stop** the workers, the launchers and the controller.
-3. **Close the directories** of the catalogue and the sockets, the state directories and the run roots to
-   others (`chmod 700`, [closed directories](#closed-directories-and-bounded-names)). An a1 `--init` made
-   the state directory `0700` but the run root with whatever the umask gave.
-4. **Upgrade all** of them.
-5. **Start the controller.** An a1 config has no `auth` and no `node_auth`, which now mean `token` and
-   `key`. Give it first `first_admin_file`, where the first admin's token is written, and an API listener
-   (`api_host` and `api_port`, [the API](controller-api.md)), over which enrolment tokens are issued.
-6. **Issue an enrolment token** for each node, under its existing name, with the admin token
-   ([enrolment tokens](controller-api.md#enrolment-tokens)).
-7. **`join`** each node with its token ([join](#enrolment)): `python -m ralphd.dist.worker join <config>
-   --token-file <file>`.
-8. **Start** the launchers and the workers.
-
-Each installation keeps its identity, the catalogue id it is bound to and its records, and the catalogue
-keeps its settled runs. Until a node has joined, an a1 worker is refused `unsupported_version` and an
-upgraded one `node_key_missing`. A completion or an event that an a1 worker had not seen acknowledged is no
-reason to wait: the first complete `hello` that is admitted settles it.
-
-**Runs from before the upgrade** stay readable. `runs` shows each with `legacy` `true`, and `commands` shows
-its commands with `legacy` `true` and the author `unknown`, never a name. One that a1 let be resumed is
-resumed as any other. Its engine records history from that epoch on, not for the epochs before.
-
-**An installation that cannot be drained** (one with the stop or a hold, a node name or identity over the
-bound, or a run that waits for a node that never returns) stays on the old version. A new installation
-beside it starts with a new catalogue and new worker state directories, and the old one is retired as the
-[known limits](#known-limits-f3) say.
-
-The controller refuses the same way (`upgrade_needs_drain`) to migrate a version 1 catalogue that is not
-drained: one with the stop, a hold, a queued run, an assignment without its verdict, an unanswered command,
-or a node name or identity over the bound. It names every cause and leaves the catalogue's files as they
-were. A version 1 catalogue whose id is not 32 hexadecimal characters is `catalogue_unsupported`. A drained
-one is migrated on the start path and keeps every row, and the result is checked before the migration commits.
-
-A directory that passes the check is marked at once. From then on every start over it, over live engines
-too, follows the ordinary rules of this page and does not repeat the check. An a1 directory with
-nothing recorded passes.
+it exits 1, names each cause (`assignment <id> of run <run> is <state>`) and gives the order of
+[the upgrade from b1](#the-upgrade-from-b1). A refused start changes nothing in the directory, so b1 starts
+again over the same files.
 
 #### The value of a format mark
 
-A worker or a launcher made for format 3, which no command line or configuration makes one yet, reads
-the value of its directory's mark (`format_value_read`) and judges it before it syncs or writes anything in
+A worker and a launcher read the value of their directory's mark (`format_value_read`) and judges it before it syncs or writes anything in
 that directory: the worker at its start and in `identity`, `join` and `join --rotate`, each before it dials;
 the launcher before it raises its generation. b1 judged a mark by its existence alone.
 

@@ -435,9 +435,10 @@ async def test_a_restart_reports_no_tuple_it_has_not_synced(rig, form: str) -> N
     built = record(rig)["completion"]
     assert record(rig)["state"] == form and built is not None
 
-    with pytest.raises(OSError, match="no sync"):  # the start itself is refused
-        WorkerRecords(rig.state, fs=fs)
+    with pytest.raises(OSError, match="no sync"):  # the start itself is refused, once the mark is judged
+        await WorkerRecords(rig.state, fs=fs).require_format()
     rig.restart()
+    await rig.records.require_format()  # what a worker does first: what it found is synced, the disk willing
     rig.records.fs = fs
 
     failed, hello = await scanned(rig, 1)

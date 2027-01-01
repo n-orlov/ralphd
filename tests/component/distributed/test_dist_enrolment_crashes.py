@@ -60,6 +60,7 @@ from tests.component.distributed.test_dist_opening import heard, listening, said
 from tests.component.distributed.test_dist_revocation import revoke
 from tests.component.distributed.test_dist_worker_start import node  # noqa: F401 - fixture
 from tests.event_wait import wait_bound, wait_for_event, wait_for_event_async
+from tests.component.distributed import journalled
 
 pytestmark = pytest.mark.component
 
@@ -79,8 +80,8 @@ def current_key(served) -> str | None:  # noqa: F811
 def dead(served, key: keys.NodeKey) -> None:  # noqa: F811
     """`key` was node-a's once."""
     insert = (
-        "INSERT INTO node_keys (key_id, node, public_key, current, created_generation)"
-        " VALUES (?, 'node-a', ?, 0, 1)"
+        "INSERT INTO node_keys (key_id, node, public_key, current, created_generation, installation)"
+        " VALUES (?, 'node-a', ?, 0, 1, 'inst-a')"
     )
     served.write((insert, (key.key_id, key.public_key)))
 
@@ -230,7 +231,7 @@ async def killed_controller(
     """`join` against a controller process that is killed on one side of the commit of its `enrol`."""
     config = short / "controller.json"
     config.write_bytes(codec.canonical_dumps({
-        "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": served.path,
+        "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": served.path, **journalled.directories(served.path),
         "admin_socket": str(short / "admin.sock"), "heartbeat_interval": 1000, "heartbeat_deadline": 3000,
         "auth": "none", "node_auth": "key",
     }))

@@ -20,7 +20,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from ralphd.dist.protocol import codec, seam
+from ralphd.dist.protocol import codec, names, seam
 from ralphd.dist.protocol.loopback import is_loopback
 
 # the keys every configuration holds
@@ -32,6 +32,16 @@ CONFIG_FIELDS: dict[str, codec.Field] = {
     "heartbeat_interval": codec.POS,
     "heartbeat_deadline": codec.POS,
 }
+# the directories of the journal and of the mark, required too (added below, where a path's type is)
+STORE_DIRS: tuple[str, ...] = ("journal_dir", "marks_dir")
+
+GRACE = "node_grace_seconds"  # how long a node may be away before its runs are given up (P.9)
+GRACE_PER_NODE = "node_grace_seconds_per_node"  # node name -> its own grace
+GRACE_DEFAULT = 1800
+GRACE_FLOOR = 60
+STOP_TIMEOUT = "stop_timeout_seconds"  # the wait for an engine's end before it is killed (P.7.3)
+STOP_TIMEOUT_DEFAULT = 30
+ORPHAN_MODES: tuple[str, ...] = ("hold", "stop")  # `adopt` is a later wave's
 
 PROXY_KEY = "plaintext_behind_tls_proxy"  # the worker listener's
 AUTH_MODES: tuple[str, ...] = ("token", "none")
@@ -79,9 +89,22 @@ def _hosts(value: Any) -> list[str]:
     return value
 
 
+def _grace(value: Any) -> int:
+    if type(value) is not int or not GRACE_FLOOR <= value < codec.INT_LIMIT:
+        raise codec.CodecError("not_allowed", f"a whole number of seconds, at least {GRACE_FLOOR}")
+    return value
+
+
+def _per_node(value: Any) -> dict[str, int]:
+    if not isinstance(value, dict) or not all(name and not names.too_long(name) for name in value):
+        raise codec.CodecError("not_allowed", "an object of node names, each with its grace in seconds")
+    return {name: _grace(seconds) for name, seconds in value.items()}
+
+
 BOOL = codec.Field("bool", _bool)
 HOSTS = codec.Field("hosts", _hosts)
 PATH = codec.Field("path", _path)
+CONFIG_FIELDS.update(dict.fromkeys(STORE_DIRS, PATH))
 
 # the limits, each a number of at least 1; a key left out takes the number here
 LIMITS: dict[str, int] = {
@@ -122,6 +145,10 @@ OPTIONAL: dict[str, Optional] = {
     "node_auth": Optional(_one_of(NODE_AUTH_MODES), "key"),
     "first_admin_file": Optional(PATH),
     CALL_LIMIT: Optional(codec.POS),
+    GRACE: Optional(codec.Field("grace", _grace), GRACE_DEFAULT),
+    GRACE_PER_NODE: Optional(codec.Field("graces", _per_node), {}),
+    STOP_TIMEOUT: Optional(codec.POS, STOP_TIMEOUT_DEFAULT),
+    "orphans": Optional(_one_of(ORPHAN_MODES), "hold"),
     **{name: Optional(codec.POS, default) for name, default in LIMITS.items()},
 }
 
@@ -225,6 +252,7 @@ def load_config(path: str) -> dict[str, Any]:
                 raise BadConfig(f"{lack} is missing: {have} is set")
     if not os.path.isabs(config["admin_socket"]):
         raise BadConfig("admin_socket is an absolute path")
+    _check_marks_apart(config)
     if config["heartbeat_deadline"] <= config["heartbeat_interval"]:
         raise BadConfig("heartbeat_deadline is longer than heartbeat_interval")
     if config[CALL_LIMIT] < config["heartbeat_deadline"] and seam.enabled("call_limit_covers_heartbeat"):
@@ -234,6 +262,16 @@ def load_config(path: str) -> dict[str, Any]:
     if config["link_credit_frames"] < 2 * config["link_max_calls"]:
         raise BadConfig("link_credit_frames is at least twice link_max_calls")
     return config
+
+
+def _check_marks_apart(config: dict[str, Any]) -> None:
+    """The mark lies outside the journal's and the catalogue's directories (P.1.3): a copy of either never
+    takes it along."""
+    marks = os.path.normpath(config["marks_dir"])
+    for name, other in (("journal_dir", config["journal_dir"]), ("catalogue", os.path.dirname(config["catalogue"]))):
+        other = os.path.normpath(os.path.abspath(other))
+        if os.path.commonpath([marks, other]) == other:
+            raise BadConfig(f"marks_dir is outside the directory of {name}")
 
 
 @dataclass(frozen=True)

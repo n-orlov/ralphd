@@ -466,8 +466,8 @@ def test_a_token_file_that_is_not_there_is_named(installed, capsys) -> None:  # 
     assert capsys.readouterr().err.startswith("worker: the token cannot be read: ")
 
 
-async def test_join_refuses_an_undrained_a1_directory_as_the_start_does(installed, capsys) -> None:  # noqa: F811
-    await asyncio.to_thread(installed.as_a1, "finished", "live")
+async def test_join_refuses_an_undrained_b1_directory_as_the_start_does(installed, capsys) -> None:  # noqa: F811
+    await asyncio.to_thread(installed.as_b1, "finished", "live")
     dialled: list[object] = []
 
     async def serve(connection) -> None:

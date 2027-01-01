@@ -15,6 +15,7 @@ from ralphd.dist.controller.controller import NodeLink
 from ralphd.dist.protocol import codec, frames
 from ralphd.dist.worker import serving
 from ralphd.testing.distfake.clock import FakeClock
+from tests.component.distributed import journalled
 
 pytestmark = pytest.mark.component
 
@@ -73,7 +74,7 @@ def test_guard_call_limit_covers_heartbeat(variant: str, tmp_path) -> None:
             {
                 "listen_host": "127.0.0.1",
                 "listen_port": 0,
-                "catalogue": str(tmp_path / "catalogue.db"),
+                "catalogue": str(tmp_path / "catalogue.db"), **journalled.directories(str(tmp_path / "catalogue.db")),
                 "admin_socket": str(tmp_path / "admin.sock"),
                 "heartbeat_interval": 1,
                 "heartbeat_deadline": 15,

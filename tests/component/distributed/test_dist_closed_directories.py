@@ -16,8 +16,10 @@ needs.require_websockets()
 from ralphd.dist.controller import start
 from ralphd.dist.launcher.launcher import Launcher
 from ralphd.dist.protocol import private
+from ralphd.dist.protocol.durable import REAL
 from ralphd.dist.worker import start as worker_start
 from ralphd.testing.distfake.clock import FakeClock
+from tests.component.distributed import journalled
 
 pytestmark = pytest.mark.component
 
@@ -63,9 +65,13 @@ def test_a_controller_init_creates_its_files_closed(tmp_path, open_umask) -> Non
     data = tmp_path / "data"
     data.mkdir(mode=0o700)
 
-    start._init(str(data / "catalogue.db"), {})
+    catalogue = str(data / "catalogue.db")
+    stores = journalled.directories(catalogue)
+    start._init(catalogue, {}, start.Stores(stores["journal_dir"], stores["marks_dir"], REAL))
 
     assert modes(data) == {"catalogue.db": 0o600, "catalogue.db.lock": 0o600}
+    assert list(modes(Path(stores["journal_dir"])).values()) == [0o600]
+    assert list(modes(Path(stores["marks_dir"])).values()) == [0o600]
 
 
 @pytest.mark.parametrize("mode", [0o700, 0o500])

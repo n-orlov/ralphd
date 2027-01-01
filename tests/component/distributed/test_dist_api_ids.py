@@ -202,7 +202,7 @@ class Both:
             {"assignment": assignment, "epoch": epoch, "outcome": "failed", "evidence": "child", "final": 0}
         ).decode()
         self.world.write(
-            "INSERT INTO verdicts VALUES (?, ?, ?, 'failed', ?, 0, (SELECT generation + 1 FROM catalogue_meta))",
+            "INSERT INTO verdicts (run_id, epoch, assignment_id, outcome, tuple_json, final_position, committed_generation) VALUES (?, ?, ?, 'failed', ?, 0, (SELECT generation + 1 FROM catalogue_meta))",
             (run, epoch, assignment, record),
         )
 

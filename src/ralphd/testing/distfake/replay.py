@@ -454,7 +454,11 @@ def _replay(conn: sqlite3.Connection, entries: Sequence[Entry]) -> list[str]:
             except sqlite3.Error as exc:
                 conn.execute("ROLLBACK")
                 return [*problems, f"{at} cannot run in the replay: {exc}: {one.sql}"]
-        conn.execute("COMMIT")
+        try:
+            conn.execute("COMMIT")
+        except sqlite3.Error as exc:  # a check that was deferred to here
+            conn.execute("ROLLBACK")
+            return [*problems, f"entry {entry.position} cannot be committed in the replay: {exc}"]
         for fact in entry.facts:
             found = fact_problems(conn, fact, named)
             problems += [f"entry {entry.position}, fact `{fact['fact']}`: {problem}" for problem in found]
@@ -720,6 +724,10 @@ class Watch:
         self._damaged: set[str] = set()
         self._stands: dict[str, str] = {}  # the catalogues that are not said to hold the journal's last entry
         self._refused: dict[str, set[tuple[Any, ...]]] = {}
+        self._ran: set[str] = set()  # the ids of the catalogues that a ledger of this process wrote
+        self._left: set[str] = set()  # of the catalogues judged as their directory was removed
+        self._connections: dict[Any, str | None] = {}  # a connection of a ledger -> its catalogue's id
+        self._on_purpose = False  # a disabled guard's breakage is what the test leaves disagreeing
 
     def note(self, journal_path: str | os.PathLike[str], catalogue: str | os.PathLike[str]) -> None:
         """A start or `--init` read these stores."""
@@ -734,19 +742,30 @@ class Watch:
         self._refused.setdefault(catalogue_id, set()).update(rows)
 
     def decided(self, decide: Callable[[Any], Any]) -> Callable[[Any], Any]:
-        """The decision function of a transition that is about to run, which keeps the rows it writes if it
-        is the counted-refusal writer's. No other module's rows are excepted, whatever they look like."""
-        if getattr(decide, "__module__", None) != EXCEPTIONS.writer:
-            return decide
+        """The decision function of a transition that is about to run, which notes the catalogue it writes,
+        whose journal the end of the test then has to read, and keeps the rows it writes if it is the
+        counted-refusal writer's. No other module's rows are excepted, whatever they look like."""
+        writer = getattr(decide, "__module__", None) == EXCEPTIONS.writer
 
         @functools.wraps(decide)  # its module too, which another watch over the same ledger asks for
         def noted(view: Any) -> Any:
             decision = decide(view)
-            if decision.writes and view.one("SELECT 1 FROM sqlite_master WHERE name = 'outages'"):  # schema 3
-                self.refused(view.catalogue_id, audit_rows(view, decision.writes))
+            if getattr(decision, "writes", None) and (catalogue := self._written(view)) is not None:
+                self._ran.add(catalogue)
+                if writer:
+                    self.refused(catalogue, audit_rows(view, decision.writes))
             return decision
 
         return noted
+
+    def _written(self, view: Any) -> str | None:
+        """The id of the schema 3 catalogue of `view`, asked once of each connection: a test may watch the
+        statements that its own transitions run."""
+        conn = view._conn
+        if conn not in self._connections:
+            journalled = view.one("SELECT 1 FROM sqlite_master WHERE name = 'outages'")
+            self._connections[conn] = view.catalogue_id if journalled else None
+        return self._connections[conn]
 
     def damaged(self, catalogue: str | os.PathLike[str]) -> None:
         """The test makes this catalogue and its journal disagree on purpose. It is judged still, and it
@@ -796,9 +815,33 @@ class Watch:
             return [f"no catalogue that can be compared with the {len(theirs[0])} entries of its journal"]
         return []
 
+    def leaving(self, directory: str | os.PathLike[str]) -> None:
+        """`directory` is about to be removed, which a test may do before it ends: the catalogues in it are
+        judged now, with their journals."""
+        below = os.path.join(os.path.realpath(directory), "")
+        journals, databases = self._stores()
+        for path in sorted(databases | set(self._pairs) | self._damaged):
+            if not path.startswith(below) or not os.path.exists(path):
+                continue
+            found = self._judged(path, journals)
+            if path not in self._damaged:
+                self.found += [f"{path}: {problem}" for problem in found]
+            elif not found:
+                self.found.append(f"{path}: the test says that it and its journal disagree, and they agree")
+            with _opened(path) as live:
+                if live is not None:
+                    self._left.update(live.execute("SELECT catalogue_id FROM catalogue_meta WHERE id = 1").fetchone())
+            self._pairs.pop(path, None)
+            self._damaged.discard(path)
+
     def disagreements(self, catalogue: str | os.PathLike[str]) -> list[str]:
         """What is wrong now between the catalogue at this path and its journal."""
         return self._judged(os.path.realpath(catalogue), self._stores()[0])
+
+    def breaks_on_purpose(self) -> None:
+        """A guard of the product is disabled and what that breaks is a journal and its catalogue that
+        disagree: nothing of it is reported, and it is a failure when nothing disagrees."""
+        self._on_purpose = True
 
     def check(self) -> list[str]:
         """What is wrong with the running controllers looked at so far and with the stores as they are."""
@@ -810,12 +853,20 @@ class Watch:
                 problems += [f"{path}: {problem}" for problem in found]
             elif not found:
                 problems.append(f"{path}: the test says that it and its journal disagree, and they agree")
-        return problems if self.journals_alone else problems + self._bereft(journals, databases)
+        unread = self._ran - self._left - {_catalogue_of(entries) for entries in journals.values()}
+        problems += [
+            f"a controller ran on the catalogue {catalogue}, and the check read no journal of it"
+            for catalogue in sorted(unread)
+        ]
+        problems += [] if self.journals_alone else self._bereft(journals, databases)
+        if not self._on_purpose:
+            return problems
+        return [] if problems else ["the test says that a disabled guard leaves the stores disagreeing, and it does not"]
 
     def _bereft(self, journals: Mapping[str, Sequence[Entry]], databases: Collection[str]) -> list[str]:
         """The journals that no start of this process read and that no catalogue there is belongs to: their
         controller ran in another process, and its catalogue is gone. Of the others `_judged` tells."""
-        about: set[str] = set()
+        about = set(self._left)
         unread = {path: entries for path, entries in journals.items() if path not in self._pairs.values()}
         for path in databases if unread else ():
             with _opened(path) as live:

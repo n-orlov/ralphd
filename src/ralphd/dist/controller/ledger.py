@@ -8,7 +8,7 @@ the commit has returned. A decision with no writes commits nothing and keeps the
 function that raises to refuse leaves the catalogue as it was. The function is synchronous: nothing
 awaits inside a transition but the store.
 
-A ledger built with :class:`Records` keeps the journal and the mark too (P.2.2): a counted change is
+The ledger keeps the journal and the mark too (:class:`Records`, P.2.2): a counted change is
 tried in the catalogue's transaction [``tried_before_journal``], appended to the journal
 [``journal_first``], committed by replacing the mark [``mark_before_effect``], and only then committed
 in the catalogue with the entry's place. A change that writes only what P.2.1 excepts makes no entry:
@@ -116,23 +116,14 @@ class _Number(int):
 class View:
     """The live catalogue as a transition sees it, before any of its writes."""
 
-    def __init__(self, conn: sqlite3.Connection, now: int | None = None) -> None:
+    def __init__(self, conn: sqlite3.Connection, now: int) -> None:
         self._conn = conn
         self._now = now
         self._numbers: dict[tuple[str, ...], int] = {}  # what `number` gave last
 
     @property
-    def journalled(self) -> bool:
-        """Whether this change is of a ledger with a journal, whose catalogue is of schema 3: a writer
-        then fills the columns that only that schema has."""
-        return self._now is not None
-
-    @property
     def now(self) -> int:
-        """The clock reading of this change, which its journal entry keeps. A ledger without a journal has
-        no clock, so there this raises."""
-        if self._now is None:
-            raise RuntimeError("a ledger without a journal takes no clock reading")
+        """The clock reading of this change, which its journal entry keeps."""
         return self._now
 
     def execute(self, sql: str, params: Sequence[Any] = ()) -> sqlite3.Cursor:
@@ -143,6 +134,12 @@ class View:
 
     def one(self, sql: str, params: Sequence[Any] = ()) -> tuple[Any, ...] | None:
         return self.execute(sql, params).fetchone()
+
+    def installation_of(self, name: str) -> str | None:
+        """The installation registered as `name` now, the current one of any it has had: which machine a
+        name means where a person or a pin gives it (B.3)."""
+        found = self.one("SELECT installation FROM nodes WHERE name = ? AND removed_generation IS NULL", (name,))
+        return None if found is None else found[0]
 
     def number(self, table: str, column: str, **of: str) -> int:
         """The number of the next new row of `table` in `column`, among the rows that hold `of`: the
@@ -256,11 +253,12 @@ class Ledger:
         conn: sqlite3.Connection,
         *,
         die: Callable[[str], None] = exit_process,
-        records: Records | None = None,
+        records: Records,
     ) -> None:
         """`conn` is the migrated catalogue's one writing connection, in autocommit mode, and from
-        here on the ledger's. `die` is how a failed commit ends the process; a test replaces it. With
-        `records` every counted change is journalled, and the catalogue is of schema 3."""
+        here on the ledger's. `die` is how a failed commit ends the process; a test replaces it.
+        `records` are the journal and the mark, which every counted change is committed to; the
+        catalogue is of schema 3."""
         if conn.isolation_level is not None:
             raise ValueError("the ledger runs its own transactions: the connection is in autocommit mode")
         self._conn = conn
@@ -274,7 +272,7 @@ class Ledger:
     def read(self, look: Callable[[View], T]) -> T:
         """`look` at the catalogue with no transition running: it sees no half-written one."""
         with self._locked():
-            return look(View(self._conn))
+            return look(View(self._conn, self._reading()))
 
     def transition(self, decide: Transition) -> Committed:
         """Run one transition and return its effects, after its commit: after the commit of the second
@@ -287,8 +285,8 @@ class Ledger:
         with self._locked():
             return self._commit(lambda view: view.renumbered(decision))
 
-    def _reading(self) -> int | None:
-        return None if self._records is None else self._records.time.now()
+    def _reading(self) -> int:
+        return self._records.time.now()
 
     @contextmanager
     def _locked(self) -> Iterator[None]:
@@ -322,8 +320,7 @@ class Ledger:
                     raise TypeError(f"a transition returns a Decision, not {type(decision).__name__}")
                 writes, effects = tuple(decision.writes), tuple(decision.effects)
                 facts, then = tuple(decision.facts), decision.then
-                if self._records is not None:
-                    facts = _said(facts, writes)
+                facts = _said(facts, writes)
                 if second and then is not None:
                     raise TypeError("a second change asks for no third")
             except sqlite3.Error as exc:
@@ -333,8 +330,8 @@ class Ledger:
                 raise
             try:
                 conn.set_authorizer(_anything)
-                records, entry = self._records, None
-                if records is not None and not seam.enabled("tried_before_journal"):
+                entry = None
+                if not seam.enabled("tried_before_journal"):
                     # disabled, the entry is appended before the catalogue has said whether it takes the change
                     untried = [
                         journal_mod.Statement(write.journalled.sql, tuple(write.journalled.params)) for write in writes
@@ -346,8 +343,7 @@ class Ledger:
                 uncounted = frozenset({"audit_log"}) if refusals else frozenset()
                 for write in writes:
                     noted = _Writes(uncounted)
-                    if records is not None:
-                        conn.set_authorizer(noted.note)  # expires a prepared statement, so it is asked again
+                    conn.set_authorizer(noted.note)  # expires a prepared statement, so it is asked again
                     conn.execute(write.sql, write.params)
                     held = write.journalled
                     statements.append(journal_mod.Statement(held.sql, tuple(held.params), noted.counted))
@@ -358,11 +354,10 @@ class Ledger:
                     raise_generation = "UPDATE catalogue_meta SET generation = ? WHERE id = 1"
                     conn.execute(raise_generation, (generation,))
                     statements.append(journal_mod.Statement(raise_generation, (generation,)))
-                if records is not None:
-                    if counted and entry is None:
-                        entry = self._journal(view.now, statements, facts)
-                    if entry is not None:
-                        startup.set_position(conn, entry.position, entry.digest)
+                if counted and entry is None:
+                    entry = self._journal(view.now, statements, facts)
+                if entry is not None:
+                    startup.set_position(conn, entry.position, entry.digest)
                 conn.execute("COMMIT")
             except BaseException as exc:
                 self._fail(exc)

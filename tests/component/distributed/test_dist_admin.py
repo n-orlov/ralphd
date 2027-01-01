@@ -41,6 +41,7 @@ from ralphd.dist.store import consistency
 from ralphd.testing.distfake import children as fake
 from ralphd.testing.distfake.clock import FakeClock
 from tests.event_wait import wait_bound, wait_for_event
+from tests.component.distributed import journalled
 
 pytestmark = pytest.mark.component
 
@@ -73,7 +74,7 @@ class Served:
     def __init__(self, directory: Path) -> None:
         self.path = str(directory / "catalogue.db")
         self.directory = directory
-        self.id = start.init_catalogue(self.path)
+        self.id = journalled.init_catalogue(self.path)
         self.conn = start.open_catalogue(self.path)
         self.ledger = Ledger(self.conn, die=_die)
         self.controller = Controller(clock=FakeClock(), node_auth="none")
@@ -107,7 +108,9 @@ class Served:
     def register(self, node: str = "node-a", identity: str = "inst-a") -> None:
         assert self.ask("register", node=node, identity=identity) == {"ok": True, "node": node}
 
-    def assign(self, run: str = "run-1", node: str = "node-a", identity: str = "inst-a") -> str:
+    def assign(
+        self, run: str = "run-1", node: str = "node-a", identity: str = "inst-a", delivery: str = "accepted"
+    ) -> str:
         """Submit `run` and write the assignment a dispatch would: returns its id."""
         job = self.ask("submit", run=run, payload={}, node=node)["job"]
         assignment = f"a-{run}"
@@ -115,11 +118,11 @@ class Served:
         def decide(view):
             generation = view.next_generation
             return Decision([
-                Write("INSERT INTO runs VALUES (?, ?, ?, ?, ?)", (run, job, node, identity, generation)),
+                Write("INSERT INTO runs (run_id, owner_job, node, installation, created_generation) VALUES (?, ?, ?, ?, ?)", (run, job, node, identity, generation)),
                 Write("DELETE FROM queue WHERE job_id = ?", (job,)),
                 Write(
-                    "INSERT INTO assignments VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, 'accepted')",
-                    (assignment, run, job, node, identity, self.id, generation, PAYLOAD, SHA),
+                    "INSERT INTO assignments VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)",
+                    (assignment, run, job, node, identity, self.id, generation, PAYLOAD, SHA, delivery),
                 ),
             ])
 
@@ -169,7 +172,7 @@ def _configure(directory: Path) -> Path:
             {
                 "listen_host": "127.0.0.1",
                 "listen_port": 0,
-                "catalogue": str(directory / "catalogue.db"),
+                "catalogue": str(directory / "catalogue.db"), **journalled.directories(str(directory / "catalogue.db")),
                 "admin_socket": str(directory / "admin.sock"),
                 "heartbeat_interval": 5,
                 "heartbeat_deadline": 15,
@@ -232,7 +235,7 @@ def _connect(path: Path) -> socket.socket:
 
 def test_the_admin_socket_is_private_and_takes_one_json_request_and_reply_per_line(short, children):
     _configure(short)
-    start.init_catalogue(str(short / "catalogue.db"))
+    journalled.init_catalogue(str(short / "catalogue.db"))
     path = short / "admin.sock"
     children(short)
 
@@ -532,7 +535,7 @@ def test_nodes_shows_identity_link_eligibility_and_the_last_64_disconnects(serve
         for node, links in (("node-a", range(1, 71)), ("node-x", range(71, 72)))
         for link in links
     ]))
-    served.controller.links["node-a"] = NodeLink(link=72, eligible=True)
+    served.controller.links["node-a"] = NodeLink(link=72, eligible=True, installation="inst-a")
     a, b, x = served.ask("nodes")["items"]
     assert (a["node"], a["identity"], a["eligible"], a["link"]) == ("node-a", "inst-a", True, 72)
     assert [d["link"] for d in a["disconnects"]] == list(range(7, 71))
@@ -543,7 +546,7 @@ def test_nodes_shows_identity_link_eligibility_and_the_last_64_disconnects(serve
     }
     # an unregistered name is known by its history alone
     assert (x["node"], x["identity"], [d["link"] for d in x["disconnects"]]) == ("node-x", None, [71])
-    served.controller.links["node-b"] = NodeLink(link=73, eligible=False)
+    served.controller.links["node-b"] = NodeLink(link=73, eligible=False, installation="inst-b")
     assert served.ask("nodes")["items"][1]["eligible"] is False
 
 
@@ -668,7 +671,7 @@ def test_registration_crash(barrier, short, children):
     """The controller is killed inside a registration, on either side of its commit."""
     config = _configure(short)
     path = short / "admin.sock"
-    start.init_catalogue(str(short / "catalogue.db"))
+    journalled.init_catalogue(str(short / "catalogue.db"))
     os.mkfifo(short / fake.RELEASE_FIFO)
     trapped = children(short, [*TRAP, str(short), barrier, str(config)])
     with _connect(path) as client:
@@ -703,13 +706,15 @@ def _trapped_controller(directory: str, barrier_name: str, config: str) -> int:
 
     class Trapped(sqlite3.Connection):
         def execute(self, sql, *parameters):
+            if journalled.at_decision(self, sql):
+                barrier.reach(BEFORE_COMMIT)
             if sql != "COMMIT":
                 return super().execute(sql, *parameters)
-            barrier.reach(BEFORE_COMMIT)
             done = super().execute(sql, *parameters)
             barrier.reach(AFTER_COMMIT)
             return done
 
+    journalled.say_decisions()
     return start.main([config], connect=functools.partial(sqlite3.connect, factory=Trapped, check_same_thread=False))
 
 

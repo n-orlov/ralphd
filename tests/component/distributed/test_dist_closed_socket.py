@@ -41,6 +41,7 @@ from tests.component.distributed.test_dist_admin import (
 )
 from tests.component.distributed.test_dist_authority import ask, id_of, token, wrong_secret
 from tests.event_wait import wait_bound
+from tests.component.distributed import journalled
 
 pytestmark = pytest.mark.component
 
@@ -150,7 +151,7 @@ def running(world) -> NodeLink:
     world.register()
     world.assign()
     world.controller.auth = "token"
-    world.controller.links["node-a"] = link = NodeLink(1, True, attempt=1)
+    world.controller.links["node-a"] = link = NodeLink(1, True, attempt=1, installation="inst-a")
     return link
 
 
@@ -340,7 +341,7 @@ def configure(directory: Path) -> Path:
     (directory / "secrets").mkdir(mode=0o700)
     config = directory / "controller.json"
     config.write_bytes(codec.canonical_dumps({
-        "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": str(directory / "catalogue.db"),
+        "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": str(directory / "catalogue.db"), **journalled.directories(str(directory / "catalogue.db")),
         "admin_socket": str(directory / "admin.sock"), "heartbeat_interval": 5, "heartbeat_deadline": 15,
         "auth": "token", "node_auth": "none", first_admin.KEY: str(directory / "secrets" / "first-admin"),
     }))
@@ -391,7 +392,7 @@ def catalogue_rows(directory: Path, sql: str) -> list[tuple]:
 
 def test_two_principals_over_a_real_controller_s_socket(short, children) -> None:  # noqa: F811
     config = configure(short)
-    start.init_catalogue(str(short / "catalogue.db"))
+    journalled.init_catalogue(str(short / "catalogue.db"))
     first_file = short / "secrets" / "first-admin"
     children(short).kill()  # the first start mints the first admin's token
     alice = first_file.read_text().strip()
@@ -443,7 +444,7 @@ def test_two_principals_over_a_real_controller_s_socket(short, children) -> None
 
 def test_a_start_after_a_recovery_that_set_the_mark_mints_nothing(short, children) -> None:  # noqa: F811
     config = configure(short)
-    start.init_catalogue(str(short / "catalogue.db"))
+    journalled.init_catalogue(str(short / "catalogue.db"))
     made = recover(config, short / "secrets" / "recovered")
     children(short)
     assert over_socket(short, made, "runs") == {"ok": True, "items": [], "cursor": None}

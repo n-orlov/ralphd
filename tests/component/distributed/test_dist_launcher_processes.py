@@ -37,7 +37,7 @@ from ralphd.dist.launcher.launcher import (
 )
 from ralphd.dist.launcher.server import load_config, serve_forever
 from ralphd.dist.lock import LockState, read_lock
-from ralphd.dist.protocol import engine_records, launcher_wire
+from ralphd.dist.protocol import engine_records, launcher_wire, upgrade
 from ralphd.dist.protocol.clock import SystemClock
 from ralphd.dist.protocol.durable import Filesystem, write_record
 from ralphd.testing.distfake import children as fake
@@ -160,6 +160,7 @@ class Node:
         self.spawned_by_restart: list[list[str]] = []
         self.root.mkdir(mode=0o700)
         write_record(engine_records.run_root_marker_path(self.root), {"identity": MARKER})
+        upgrade.write_mark(str(self.root / upgrade.RUN_ROOT_MARK))
         os.mkfifo(self.gate)
         os.mkfifo(directory / fake.RELEASE_FIFO)
         config = {

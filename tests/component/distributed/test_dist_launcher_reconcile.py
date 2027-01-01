@@ -23,7 +23,7 @@ from ralphd.dist.launcher.launcher import (
     state_path,
 )
 from ralphd.dist.lock import LockState, read_lock, try_lock
-from ralphd.dist.protocol import engine_records, seam
+from ralphd.dist.protocol import engine_records, seam, upgrade
 from ralphd.dist.protocol.durable import Filesystem, write_record
 from ralphd.testing.distfake.clock import FakeClock
 from ralphd.testing.distfake.engine import FakeEngine
@@ -76,6 +76,7 @@ class Node:
         self.launcher: Launcher | None = None
         root.mkdir(mode=0o700)
         write_record(engine_records.run_root_marker_path(root), {"identity": MARKER})
+        upgrade.write_mark(str(root / upgrade.RUN_ROOT_MARK))
 
     def spawn(self, argv) -> Spawned:
         self.spawned.append(Spawned(argv, self.clock))

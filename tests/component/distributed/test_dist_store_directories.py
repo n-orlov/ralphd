@@ -9,6 +9,8 @@ from __future__ import annotations
 import errno
 import os
 import stat
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -21,9 +23,11 @@ from ralphd.dist.controller import start
 from ralphd.dist.lock import try_lock_directory
 from ralphd.dist.protocol import codec
 from ralphd.dist.protocol.durable import REAL, Filesystem
+from ralphd.dist.store import catalogue as store
 from ralphd.dist.store import initialise, journal, mark, startup
 from ralphd.testing.distfake.crashes import LOST, CrashFilesystem, Killed, Point
 from tests.component.distributed.test_dist_init import MIGRATIONS
+from tests.event_wait import wait_bound
 
 pytestmark = pytest.mark.component
 
@@ -68,6 +72,7 @@ class Site:
             "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": str(self.root / "data" / catalogue),
             "admin_socket": str(self.root / "admin" / "s"), "heartbeat_interval": 5, "heartbeat_deadline": 15,
             "auth": "none", "node_auth": "none",
+            "journal_dir": str(self.directories["journal"]), "marks_dir": str(self.directories["marks"]),
         }
         path = self.root / "controller.json"
         path.write_bytes(codec.canonical_dumps(config))
@@ -76,7 +81,7 @@ class Site:
             "init": ["--init", str(path)],
             "recover": ["--new-admin-token", str(path), "--token-file", str(self.root / "admin-token")],
         }[form]
-        return start.main(argv, serve=serve or self._serve, stores=self.stores)
+        return start.main(argv, serve=serve or self._serve, fs=self.fs)
 
     def tree(self) -> dict[str, tuple[int, bytes | None]]:
         return {
@@ -109,14 +114,14 @@ def test_init_makes_a_missing_directory_closed_and_durable_before_it_uses_it(
 ):
     site = Site(tmp_path, **{which: f"{nested}{which}"})
     at_the_first_store: list[tuple[set[str], bool]] = []
-    real = start.init_catalogue
+    real = start.initialise.perform
 
-    def making(catalogue: str, **given) -> str:
+    def making(found, **given) -> str:
         held = try_lock_directory(site.directories["journal"]) is None
         at_the_first_store.append(({op.path for op in site.fs.ops if op.op == "fsync_dir"}, held))
-        return real(catalogue, **given)
+        return real(found, **given)
 
-    monkeypatch.setattr(start, "init_catalogue", making)
+    monkeypatch.setattr(start.initialise, "perform", making)
 
     assert site.run("init") == 0
 
@@ -269,7 +274,9 @@ def test_no_other_form_makes_a_missing_journal_directory(tmp_path, form):
 
     assert site.run(form) == start.EXIT_REFUSED
 
-    assert (site.tree(), site.served) == (before, 0)
+    after = site.tree()
+    after.pop("data/catalogue.db.lock", None)  # a1's lock file, which a refusal may leave (P.3)
+    assert (after, site.served) == (before, 0)
 
 
 # --- an open directory is refused ---------------------------------------------------------------------
@@ -277,12 +284,15 @@ def test_no_other_form_makes_a_missing_journal_directory(tmp_path, form):
 
 @pytest.mark.parametrize("form", ["start", "init", "recover"])
 @pytest.mark.parametrize("which", STORES)
-def test_an_open_directory_is_refused_and_nothing_is_written(tmp_path, capsys, which, form):
+def test_an_open_directory_is_refused_and_nothing_is_written(tmp_path, capsys, agreeing_stores, which, form):
     site = Site(tmp_path)
     assert site.run("init") == 0
     if form == "init":  # over nothing, and the other directory is not there to be made
         other = "marks" if which == "journal" else "journal"
         site.directories[other] = site.disk / "not-there" / other
+        for store_file in (*site.directories[which].iterdir(), *(site.root / "data").glob("catalogue.db*")):
+            store_file.unlink()
+        agreeing_stores.damaged(site.root / "data" / "catalogue.db")  # removed, its journal with it
     site.forget_locks()
     capsys.readouterr()
     directory = site.directories[which]
@@ -310,7 +320,9 @@ def test_an_open_directory_is_refused_and_nothing_is_written(tmp_path, capsys, w
 def test_a_second_controller_on_the_journal_is_refused_and_writes_nothing(tmp_path, capsys, form, catalogue):
     site = Site(tmp_path)
     assert site.run("init") == 0
-    assert site.run("init", catalogue="other.db") == 0
+    other = site.root / "data" / "other.db"
+    other.touch(mode=0o600)
+    store.create_catalogue(other, "e" * 32).close()
     (site.root / "data" / "not-a-database.db").write_bytes(b"not a database" * 100)
     seen: list[tuple[int, str, bool]] = []
 
@@ -329,3 +341,52 @@ def test_a_second_controller_on_the_journal_is_refused_and_writes_nothing(tmp_pa
     assert seen == [(start.EXIT_REFUSED, refusal, True)]
     # the lock goes with its holder
     assert site.run("start") == 0
+
+
+# --- through the command as it is run ------------------------------------------------------------------
+
+
+def _command_init(root: Path) -> subprocess.CompletedProcess:
+    """``python -m ralphd.dist.controller --init`` over the configuration written below `root`."""
+    config = {
+        "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": str(root / "data" / "catalogue.db"),
+        "admin_socket": str(root / "admin" / "s"), "heartbeat_interval": 5, "heartbeat_deadline": 15,
+        "auth": "none", "node_auth": "none",
+        "journal_dir": str(root / "disk" / "journal"), "marks_dir": str(root / "disk" / "marks"),
+    }
+    (root / "controller.json").write_bytes(codec.canonical_dumps(config))
+    return subprocess.run(
+        [sys.executable, "-m", "ralphd.dist.controller", "--init", str(root / "controller.json")],
+        capture_output=True, text=True, timeout=wait_bound(), check=False,
+    )
+
+
+def _closed_root(root: Path) -> Path:
+    root.chmod(0o755)
+    for name in ("data", "admin"):
+        (root / name).mkdir(mode=0o700)
+    return root
+
+
+def test_the_command_s_init_makes_the_missing_directories_closed(tmp_path, open_umask) -> None:
+    root = _closed_root(tmp_path)
+
+    done = _command_init(root)
+
+    assert done.returncode == 0, done.stderr
+    for name in ("journal", "marks"):
+        assert stat.S_IMODE((root / "disk" / name).stat().st_mode) == 0o700, name
+
+
+@pytest.mark.parametrize("which", ["journal", "marks"])
+def test_the_command_s_init_refuses_an_open_directory(tmp_path, which: str) -> None:
+    root = _closed_root(tmp_path)
+    directory = root / "disk" / which
+    directory.mkdir(parents=True)
+    directory.chmod(0o750)
+
+    done = _command_init(root)
+
+    assert done.returncode == start.EXIT_REFUSED, done.stderr
+    assert f"controller: directory_not_private: {directory} " in done.stderr
+    assert list(directory.iterdir()) == [] and not (root / "data" / "catalogue.db").exists()

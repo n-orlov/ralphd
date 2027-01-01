@@ -31,6 +31,7 @@ from ralphd.testing.distfake import manifests, opening
 from ralphd.testing.distfake.clock import FakeClock
 from tests.component.distributed.test_dist_admin import refused, served, short  # noqa: F401 - fixtures
 from tests.event_wait import wait_bound, wait_for_event_async
+from tests.component.distributed import journalled
 
 pytestmark = pytest.mark.component
 
@@ -158,10 +159,10 @@ def test_a_restart_within_a_minute_writes_a_first_row_again_and_may_lose_a_count
 
 def test_a_controller_that_is_stopped_writes_what_it_counted(short):
     catalogue = str(short / "catalogue.db")
-    start.init_catalogue(catalogue)
+    journalled.init_catalogue(catalogue)
     config = short / "controller.json"
     config.write_bytes(codec.canonical_dumps({
-        "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": catalogue,
+        "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": catalogue, **journalled.directories(catalogue),
         "admin_socket": str(short / "admin.sock"), "heartbeat_interval": 5, "heartbeat_deadline": 15,
         "auth": "none", "node_auth": "none",
     }))

@@ -80,9 +80,9 @@ def _plain_db(directory: Path, statements: tuple[str, ...], name: str = "catalog
     return path
 
 
-def _with_live_wal(directory: Path, opened, statement: str) -> Path:
+def _with_live_wal(directory: Path, opened, statement: str, migrations=store.MIGRATIONS) -> Path:
     """A catalogue whose last commit sits only in the -wal, with the writer still open (so -shm exists)."""
-    path = _catalogue(directory)
+    path = _catalogue(directory, migrations=migrations)
     conn = sqlite3.connect(path, isolation_level=None)
     opened.callback(conn.close)
     conn.execute("PRAGMA wal_autocheckpoint=0")
@@ -189,7 +189,7 @@ def _invalid_metadata_type(work, opened):
         work,
         (
             "CREATE TABLE catalogue_meta (id INTEGER PRIMARY KEY, catalogue_id TEXT, schema_version INTEGER, generation INTEGER)",
-            "INSERT INTO catalogue_meta VALUES (1, 'cat-0001', 'one', 0)",
+            "INSERT INTO catalogue_meta (id, catalogue_id, schema_version, generation) VALUES (1, 'cat-0001', 'one', 0)",
         ),
     )
 
@@ -199,7 +199,7 @@ def _invalid_metadata_negative(work, opened):
         work,
         (
             "CREATE TABLE catalogue_meta (id INTEGER PRIMARY KEY, catalogue_id TEXT, schema_version INTEGER, generation INTEGER)",
-            "INSERT INTO catalogue_meta VALUES (1, 'cat-0001', 1, -3)",
+            "INSERT INTO catalogue_meta (id, catalogue_id, schema_version, generation) VALUES (1, 'cat-0001', 1, -3)",
         ),
     )
 
@@ -209,7 +209,7 @@ def _invalid_metadata_empty_id(work, opened):
         work,
         (
             "CREATE TABLE catalogue_meta (id INTEGER PRIMARY KEY, catalogue_id TEXT, schema_version INTEGER, generation INTEGER)",
-            "INSERT INTO catalogue_meta VALUES (1, '', 1, 0)",
+            "INSERT INTO catalogue_meta (id, catalogue_id, schema_version, generation) VALUES (1, '', 1, 0)",
         ),
     )
 
@@ -219,8 +219,8 @@ def _two_meta_rows(work, opened):
         work,
         (
             "CREATE TABLE catalogue_meta (id INTEGER, catalogue_id TEXT, schema_version INTEGER, generation INTEGER)",
-            "INSERT INTO catalogue_meta VALUES (1, 'a', 1, 0)",
-            "INSERT INTO catalogue_meta VALUES (2, 'b', 1, 0)",
+            "INSERT INTO catalogue_meta (id, catalogue_id, schema_version, generation) VALUES (1, 'a', 1, 0)",
+            "INSERT INTO catalogue_meta (id, catalogue_id, schema_version, generation) VALUES (2, 'b', 1, 0)",
         ),
     )
 
@@ -254,7 +254,7 @@ def _newer_only_in_wal(work, opened):
 def _newer_in_main(work, opened):
     path = _catalogue(work)
     conn = sqlite3.connect(path, isolation_level=None)
-    conn.execute("UPDATE catalogue_meta SET schema_version = 3")
+    conn.execute(f"UPDATE catalogue_meta SET schema_version = {store.latest_version() + 1}")
     conn.close()
     return path
 

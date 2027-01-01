@@ -549,13 +549,14 @@ CALLS: dict[str, str] = {
     "controller.start._serve": ".serve controller.first_admin.start_step controller.refusals.Refusals.write_counts",
     "controller.start._settle": "store.startup.start store.startup.apply_last_entry",
     "controller.start._recover": "check_directories _judged open_for_recovery _settle _records"
-    " controller.first_admin.recover !offline_same_table",
+    " controller.first_admin.recover",
     "controller.start._make_stores": "store.initialise.perform",
     "store.reading._catalogue": "_fits !predecessor_fits",
-    "controller.start._init": "_judged init_catalogue _make_stores",
+    "controller.start._init": "_judged _make_stores",
     "controller.start._judged": "journal_lock &journal_lock _judge*2 store.initialise.made_locked",
     "store.initialise.made_locked": ".lock protocol.private.problem",
-    "controller.start._judge": "store.reading.read store.startup.decide store.startup.start !classify_before_write",
+    "controller.start._judge": "store.reading.read store.startup.decide store.startup.start !classify_before_write"
+    " !offline_same_table",
     "store.reading.read": "_catalogue !unreadable_mark_refuses !crash_never_refuses",
     "controller.start.journal_lock": "!journal_lock",
     "controller.first_admin.start_step": "_commit !no_token_per_restart",
@@ -1417,13 +1418,12 @@ ALONE: dict[str, str] = {
     ".executemany": "",
     ".backup": "store.backup.backup",
     ".?": "",
-    "store.catalogue.create_catalogue": "controller.start.init_catalogue store.initialise._make_catalogue"
+    "store.catalogue.create_catalogue": "store.initialise._make_catalogue"
     " store.reading._made",
     "store.catalogue.migrate": "create_catalogue controller.start.open_catalogue store.from_b1._migrate",
     "store.catalogue.open_connection": "create_catalogue controller.start.open_catalogue"
     " controller.start.open_for_recovery store.backup.backup store.reading._fits"
     " controller.start._settle store.from_b1._finish store.from_b1._check_repeats",  # the latter on a private copy
-    "controller.start.init_catalogue": "_init",
     "controller.start.open_catalogue": "_start",
     "store.startup.apply_entry": "apply_last_entry store.reading._fits",  # the latter on a private copy
     "store.startup.set_position": "apply_entry store.initialise._make_catalogue store.reading._made"
@@ -2055,15 +2055,15 @@ COMMITS = "controller.ledger.Ledger.{} calls controller.ledger.Ledger._commit "
     [
         pytest.param(
             "controller.ledger",
-            "        with self._locked():\n            return look(View(self._conn))",
-            "        self._commit(look)\n        with self._locked():\n            return look(View(self._conn))",
+            "        with self._locked():\n            return look(View(self._conn, self._reading()))",
+            "        self._commit(look)\n        with self._locked():\n            return look(View(self._conn, self._reading()))",
             COMMITS.format("read") + "and may not",
             id="a_commit_from_a_read",
         ),
         pytest.param(
             "controller.ledger",
-            "        with self._locked():\n            return look(View(self._conn))",
-            "        with self._locked():\n            self._commit(look)\n            return look(View(self._conn))",
+            "        with self._locked():\n            return look(View(self._conn, self._reading()))",
+            "        with self._locked():\n            self._commit(look)\n            return look(View(self._conn, self._reading()))",
             COMMITS.format("read") + "and may not",
             id="a_commit_from_a_read_under_the_lock",
         ),
@@ -2418,7 +2418,7 @@ def test_no_path_but_the_opening_reaches_a1s_admission(package: Package) -> None
         "controller.service.sneak reaches controller.links._serve, past the opening", id="looked_up_by_name",
     ),
     pytest.param(
-        "def sneak(controller, node):\n    controller.links[node] = NodeLink(1, eligible=True)",
+        "def sneak(controller, node):\n    controller.links[node] = NodeLink(1, eligible=True, installation=manifests.NODES[node])",
         "controller.service.sneak makes a node's link, past the opening", id="a_link_of_its_own",
     ),
 ])

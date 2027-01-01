@@ -420,9 +420,9 @@ class WorkerRecords:
         format_mark: int = upgrade.FORMAT,
     ) -> None:
         """Make durable what a process before this one left, creating nothing. `format_mark` is the
-        format of the state directory's mark that this process is of. At the format whose value is read
-        nothing is touched here: that waits until `require_format` has judged the mark, and until then
-        everything is owed, as it is after a failure."""
+        format of the state directory's mark that this process is of. Nothing is touched here: that waits
+        until `require_format` has judged the mark, and until then everything is owed, as it is after a
+        failure."""
         self.state_dir = os.path.abspath(state_dir)
         self.serializer = serializer or Serializer()
         self.fs = fs
@@ -477,10 +477,7 @@ class WorkerRecords:
         # found so, or whose recovery a failed step left owed, and not recovered since
         self._found_unreadable: set[str] = set()
         self._opened = False  # whether `_open` was done
-        if format_mark < upgrade.READ_FORMAT:
-            self._open()
-        else:
-            self._unconfirmed.update(ENTRY_DIRS)
+        self._unconfirmed.update(ENTRY_DIRS)  # all is owed until the mark is judged
 
     def _open(self) -> None:
         """Read the facts of what a process before this one left, and make it durable. Where a sync

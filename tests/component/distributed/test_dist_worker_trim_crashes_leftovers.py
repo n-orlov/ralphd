@@ -141,8 +141,9 @@ def test_a_start_that_is_refused_for_the_lock_keeps_the_leftover(installed, monk
     installed.kept()
 
 
-def test_a_start_over_an_undrained_a1_directory_keeps_the_leftover(installed, monkeypatch, capsys) -> None:
-    (installed.state / upgrade.STATE_MARK).unlink()  # a1's, and its assignment is pending
+def test_a_start_over_an_undrained_b1_directory_keeps_the_leftover(installed, monkeypatch, capsys) -> None:
+    # b1's, and its assignment is pending
+    upgrade.write_mark(str(installed.state / upgrade.STATE_MARK), value=upgrade.B1_FORMAT)
     begun: list = []
     assert worker_start.main([str(installed.config)], serve=serving(monkeypatch, begun)) == 1
     assert capsys.readouterr().err.startswith(f"worker: {upgrade.UNDRAINED}: ")

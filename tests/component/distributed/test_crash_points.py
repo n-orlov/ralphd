@@ -120,7 +120,7 @@ class Disk:
         if not os.path.exists(self.paths.mark):
             for directory in (disk / "marks", disk / "journal", root / "state"):
                 directory.mkdir(parents=True, mode=0o700)
-            initialise.init(self.paths, migrations=store.JOURNALLED, now=lambda: 1)
+            initialise.init(self.paths, migrations=store.MIGRATIONS, now=lambda: 1)
         self.root = root
         self.fs = filesystem(disk, root / "state" / "unsynced")
         self.clock = FakeClock()
@@ -167,7 +167,7 @@ class Disk:
     def start(self) -> str:
         """The next start: what the start table says of the stores, done. No refusal is one."""
         self.gone()
-        found = reading_of.read(self.paths, init=False, migrations=store.JOURNALLED, fs=self.fs)
+        found = reading_of.read(self.paths, init=False, migrations=store.MIGRATIONS, fs=self.fs)
         verdict = startup.decide(found)
         assert verdict.action in (startup.START, startup.APPLY_LAST_ENTRY), verdict.detail
         if verdict.action == startup.START:
@@ -584,38 +584,6 @@ def test_a_kill_in_the_second_change_sends_nothing_of_the_first(disk, kill) -> N
     disk.start()
     assert disk.facts() == (["node-a"] if files[0] == 2 else ["node-a", "node-b"])
     assert disk.left() == (files[0],) * 3
-
-
-@pytest.mark.parametrize("fails", [False, True], ids=["both-commit", "the-second-raises"])
-def test_a_ledger_without_a_journal_ignores_facts_and_runs_the_second_change(disk, agreeing_stores, fails) -> None:
-    agreeing_stores.damaged(disk.paths.catalogue)  # rows that the journal is not told of
-    conn = store.open_connection(disk.paths.catalogue)
-    disk.connections.append(conn)
-    ledger = Ledger(conn, die=die)
-    unread = []
-
-    def without_a_reading(decide):
-        def deciding(view):
-            with pytest.raises(RuntimeError, match="takes no clock reading"):
-                _ = view.now
-            unread.append(decide)
-            return decide(view)
-
-        return deciding
-
-    second = raising if fails else register("node-b")
-    decide = without_a_reading(register(then=without_a_reading(second)))
-
-    if fails:
-        with pytest.raises(Died, match="the second decision refuses"):
-            disk.send(ledger, decide)
-    else:
-        disk.send(ledger, decide)
-
-    assert disk.sent == ([] if fails else [registered("node-a"), registered("node-b")])
-    assert disk.nodes() == (1 if fails else 2)
-    assert len(disk.entries()) == 1
-    assert len(unread) == 2
 
 
 _CHILD = """

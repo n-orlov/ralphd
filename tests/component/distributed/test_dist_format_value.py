@@ -38,7 +38,7 @@ from tests.event_wait import scaled
 
 pytestmark = pytest.mark.component
 
-OWN = upgrade.READ_FORMAT
+OWN = upgrade.FORMAT
 REPOSITORY = Path(__file__).resolve().parents[3]
 TOKEN = f"rdc_n_{'0' * 32}_{'1' * 32}_{'2' * 64}"
 # the mark found, by name; ``None``: none at all
@@ -149,7 +149,7 @@ def refused(form: str, installed, reached, capsys) -> str:
 def test_a_workers_command_goes_by_the_value_of_its_mark(
     mark: str, records: str, form: str, installed, past_the_check, capsys
 ) -> None:
-    installed.as_a1(*WORKER_RECORDS[records])
+    installed.as_b1(*WORKER_RECORDS[records])
     put(installed.state_mark, MARKS[mark])
 
     if mark == "own" or (mark == "b1" and records == "drained"):
@@ -174,7 +174,7 @@ def test_a_workers_command_goes_by_the_value_of_its_mark(
 
 @pytest.mark.parametrize("content", UNREADABLE, ids=repr)
 def test_what_is_no_mark_of_either_format_is_unreadable(content: bytes, installed, past_the_check, capsys) -> None:
-    installed.as_a1("finished")
+    installed.as_b1("finished")
     put(installed.state_mark, content)
 
     assert refused("start", installed, past_the_check, capsys).startswith(f"{upgrade.MARK_UNREADABLE}: ")
@@ -597,7 +597,7 @@ def _judged_first(tried: list[tuple[str, str]], mark: Path, found: str) -> None:
 def test_a_workers_command_judges_the_mark_before_it_syncs_anything(
     form: str, found: str, installed, past_the_check, capsys, monkeypatch
 ) -> None:
-    installed.as_a1(*WORKER_RECORDS["drained"])
+    installed.as_b1(*WORKER_RECORDS["drained"])
     for name in ENTRY_DIRS:
         (installed.state / name).mkdir(exist_ok=True)
     put(installed.state_mark, MARKS[found])
@@ -661,7 +661,7 @@ def test_a_directory_of_b1_whose_records_cannot_be_synced_is_not_shown_drained(
     """A settled record that a power loss may take back shows nothing drained."""
     fs = FaultingFilesystem()
     if who == "worker":
-        installed.as_a1(*WORKER_RECORDS["drained"])
+        installed.as_b1(*WORKER_RECORDS["drained"])
         root, records = installed.state, installed.state / "assignments"
     else:
         _leave(node, LAUNCHER_RECORDS["drained"])
@@ -856,7 +856,7 @@ def _in_the_child(form: str, directory: Path, kill: str) -> None:
 def test_a_worker_killed_at_the_new_mark_ends_as_one_that_was_not(
     form: str, kill: str, installed, past_the_check, capsys
 ) -> None:
-    installed.as_a1(*WORKER_RECORDS["drained"])
+    installed.as_b1(*WORKER_RECORDS["drained"])
     put(installed.state_mark, MARKS["b1"])
     arguments(form, installed.config.parent)  # the token's file, before the child's disk is taken
 
@@ -940,7 +940,7 @@ def test_a_second_kill_in_the_restart_ends_the_same(
             "launch_timeout": 10,
         }))
     else:
-        installed.as_a1(*WORKER_RECORDS["drained"])
+        installed.as_b1(*WORKER_RECORDS["drained"])
         directory, mark = installed.config.parent, installed.state_mark
     put(mark, MARKS["b1"])
 

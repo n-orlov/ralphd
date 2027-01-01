@@ -69,9 +69,10 @@ Item = Source | Mark | Failed | frames.Record
 
 
 class _Seen(NamedTuple):
-    """The run's latest assignment, and the accepted ones of its node."""
+    """The run's latest assignment, and the accepted ones of its installation."""
 
     node: str
+    installation: str
     named: list[str]
     accepted: bool
     epoch: int
@@ -214,7 +215,7 @@ class Follower:
         seen = self._look()
         if seen is None or not seen.accepted:
             return await self._say(WAITING)
-        link = self.controller.links.get(seen.node)
+        link = self.controller.link_to(seen.node, seen.installation)
         if link is None or not link.eligible or link.service is None:
             return await self._say(OFFLINE)
         arguments = {"run": self.run, "assignments": seen.named, "epoch": seen.epoch}
@@ -269,14 +270,15 @@ class Follower:
             authority.still_holds(view, self.asked.principal, now=self.controller.clock.time())
             assignments.require_run(view, self.run)
             made = view.rows(
-                "SELECT assignment_id, node, delivery, epoch FROM assignments WHERE run_id = ? ORDER BY epoch",
+                "SELECT assignment_id, installation, delivery, epoch, node FROM assignments WHERE run_id = ?"
+                " ORDER BY epoch",
                 (self.run,),
             )
             if not made:
                 return None
-            _, node, delivery, epoch = made[-1]
-            named = [one for one, held_by, held, _ in made if held == "accepted" and held_by == node]
-            return _Seen(node, named, delivery == "accepted", epoch)
+            _, installation, delivery, epoch, node = made[-1]
+            named = [one for one, held_by, held, _, _ in made if held == "accepted" and held_by == installation]
+            return _Seen(node, installation, named, delivery == "accepted", epoch)
 
         return self.ledger.read(look)
 

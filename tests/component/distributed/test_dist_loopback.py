@@ -46,6 +46,7 @@ from ralphd.dist.worker import keys
 from ralphd.testing.distfake.engine import read_counter, read_oracle
 from ralphd.testing.distfake.proxy import FrameProxy
 from ralphd.testing.distfake.relay import FrameRelay, own_host
+from tests.component.distributed import journalled
 from tests.event_wait import scaled, wait_bound, wait_for_event, wait_for_event_async
 
 pytestmark = pytest.mark.component
@@ -87,6 +88,7 @@ class Loopback:
             listen_host=own_host(),
             listen_port=0,
             catalogue=str(directory / "catalogue.db"),
+            **journalled.directories(directory / "catalogue.db"),
             admin_socket=self.admin,
             heartbeat_interval=1,
             heartbeat_deadline=heartbeat_deadline,

@@ -213,7 +213,7 @@ class Turns:
 
 def settle(world) -> None:
     world.ledger.transition(lambda view: Decision([Write(
-        "INSERT INTO verdicts VALUES ('run-1', 1, 'a-1', 'succeeded', '{}', 0, 5)"
+        "INSERT INTO verdicts (run_id, epoch, assignment_id, outcome, tuple_json, final_position, committed_generation) VALUES ('run-1', 1, 'a-1', 'succeeded', '{}', 0, 5)"
     )]))
 
 

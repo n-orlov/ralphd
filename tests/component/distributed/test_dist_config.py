@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from typing import Any
 
 import pytest
@@ -20,6 +21,7 @@ needs.require_websockets()
 from ralphd.dist.controller import config as configuration
 from ralphd.dist.controller import start
 from ralphd.dist.protocol import codec
+from tests.component.distributed import journalled
 from tests.component.distributed.test_dist_admin import short  # noqa: F401 - fixtures
 from tests.component.distributed.test_dist_tls import certificates  # noqa: F401 - fixtures
 from tests.component.distributed.test_dist_worker_listener import Command, command  # noqa: F401 - fixtures
@@ -55,6 +57,12 @@ WRONG: dict[str, list[Any]] = {
     "node_auth": ["token", "", 0],
     "first_admin_file": [1, "relative", None],
     "call_limit": ["10", 0],
+    "journal_dir": [1, "relative", None],
+    "marks_dir": [False, "relative", None],
+    "node_grace_seconds": [59, "60", True, None],
+    "node_grace_seconds_per_node": [[], 5, None, {"node-a": 59}, {"node-a": "60"}, {"": 60}, {"n" * 256: 60}],
+    "stop_timeout_seconds": [0, "30", None],
+    "orphans": ["adopt", "keep", 1, None],
     **{name: ["1", 0, None] for name in configuration.LIMITS},
 }
 
@@ -190,9 +198,9 @@ def test_auth_token_needs_its_first_admin_file(command, capsys, key, value) -> N
     assert start.main([str(command.config)], serve=serve) == start.EXIT_BAD_CONFIG
     assert served == []
     assert capsys.readouterr().err.startswith("controller: bad config: first_admin_file ")
-    # `--init` takes the file: it gets as far as the catalogue already there
-    assert start.main(["--init", str(command.config)]) == start.EXIT_REFUSED
-    assert capsys.readouterr().err.startswith("controller: already_initialised: ")
+    # `--init` takes the file: it gets as far as the stores already there, which hold nothing yet (A.3)
+    assert start.main(["--init", str(command.config)]) == 0
+    assert capsys.readouterr().err == ""
 
 
 # --- what is accepted ------------------------------------------------------------------------------------
@@ -247,12 +255,12 @@ def test_every_key_is_taken_and_the_request_timeout_reaches_the_controller(comma
 
 
 def test_what_a_configuration_leaves_out_takes_its_default(tmp_path) -> None:
-    """An a1 configuration, which holds the six keys alone."""
+    """A configuration that holds the required keys alone."""
     path = tmp_path / "controller.json"
     a1 = {
         "listen_host": "127.0.0.1",
         "listen_port": 0,
-        "catalogue": str(tmp_path / "catalogue.db"),
+        "catalogue": str(tmp_path / "catalogue.db"), **journalled.directories(str(tmp_path / "catalogue.db")),
         "admin_socket": str(tmp_path / "admin.sock"),
         "heartbeat_interval": 1,
         "heartbeat_deadline": 5,
@@ -285,6 +293,39 @@ def test_what_a_configuration_leaves_out_takes_its_default(tmp_path) -> None:
         "max_clients": 256,
         "download_stall_timeout": 30,
         "viewer_stall_timeout": 5,
+        "node_grace_seconds": 1800,
+        "node_grace_seconds_per_node": {},
+        "stop_timeout_seconds": 30,
+        "orphans": "hold",
+    }
+
+
+def test_the_orphan_mode_of_a_later_wave_is_refused_naming_the_two(tmp_path) -> None:
+    path = tmp_path / "controller.json"
+    path.write_bytes(codec.canonical_dumps(_six(tmp_path) | {"orphans": "adopt"}))
+
+    with pytest.raises(configuration.BadConfig, match="orphans .*hold or stop"):
+        start.load_config(str(path))
+
+
+@pytest.mark.parametrize("where", ["marks_dir is the catalogue's", "marks_dir is in the journal's"])
+def test_a_marks_directory_that_a_copy_of_a_store_would_take_is_refused(tmp_path, where: str) -> None:
+    config = _six(tmp_path)
+    inside = str(tmp_path) if "catalogue" in where else os.path.join(config["journal_dir"], "marks")
+    path = tmp_path / "controller.json"
+    path.write_bytes(codec.canonical_dumps(config | {"marks_dir": inside}))
+
+    with pytest.raises(configuration.BadConfig, match="marks_dir is outside"):
+        start.load_config(str(path))
+
+
+def _six(tmp_path) -> dict:
+    """The keys every configuration holds."""
+    catalogue = str(tmp_path / "catalogue.db")
+    return {
+        "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": catalogue,
+        "admin_socket": str(tmp_path / "admin.sock"), "heartbeat_interval": 1, "heartbeat_deadline": 5,
+        **journalled.directories(catalogue),
     }
 
 
@@ -298,7 +339,7 @@ def test_the_call_limit_left_out_is_the_longer_of_ten_seconds_and_the_heartbeat_
             {
                 "listen_host": "127.0.0.1",
                 "listen_port": 0,
-                "catalogue": str(tmp_path / "catalogue.db"),
+                "catalogue": str(tmp_path / "catalogue.db"), **journalled.directories(str(tmp_path / "catalogue.db")),
                 "admin_socket": str(tmp_path / "admin.sock"),
                 "heartbeat_interval": 1,
                 "heartbeat_deadline": deadline,
@@ -317,7 +358,7 @@ def test_a_call_limit_set_equal_to_the_heartbeat_deadline_starts_and_a_shorter_o
     config = {
         "listen_host": "127.0.0.1",
         "listen_port": 0,
-        "catalogue": str(tmp_path / "catalogue.db"),
+        "catalogue": str(tmp_path / "catalogue.db"), **journalled.directories(str(tmp_path / "catalogue.db")),
         "admin_socket": str(tmp_path / "admin.sock"),
         "heartbeat_interval": 1,
         "heartbeat_deadline": deadline,
@@ -358,7 +399,7 @@ def test_the_decisions_allow_these(tmp_path, change) -> None:
     base = {
         "listen_host": "127.0.0.1",
         "listen_port": 0,
-        "catalogue": str(tmp_path / "catalogue.db"),
+        "catalogue": str(tmp_path / "catalogue.db"), **journalled.directories(str(tmp_path / "catalogue.db")),
         "admin_socket": str(tmp_path / "admin.sock"),
         "heartbeat_interval": 1,
         "heartbeat_deadline": 5,

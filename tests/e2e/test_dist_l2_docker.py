@@ -41,7 +41,8 @@ pytestmark = [pytest.mark.docker, pytest.mark.ambient]
 NODES = {"worker-a": "node-a", "worker-b": "node-b"}
 CONTROLLER = "controller"
 ADMIN = "/state/admin.sock"
-CATALOGUE = "/state/catalogue.db"
+CATALOGUE = "/state/db/catalogue.db"
+STORES = {"journal_dir": "/state/journal", "marks_dir": "/state/marks"}
 STATE = "/state/worker"
 RUNS = "/state/runs"
 PORT = 8765
@@ -59,7 +60,7 @@ CUT_EVENTS = 40  # more than the worker's window of unacknowledged frames
 # a token for every admin line and a key for every node
 AUTHENTICATED = {"auth": "token", "node_auth": "key", "first_admin_file": FIRST_ADMIN}
 CONTROLLER_CONFIG = {
-    "listen_host": "0.0.0.0", "listen_port": PORT, "catalogue": CATALOGUE, "admin_socket": ADMIN,
+    "listen_host": "0.0.0.0", "listen_port": PORT, "catalogue": CATALOGUE, **STORES, "admin_socket": ADMIN,
     "heartbeat_interval": HEARTBEAT, "heartbeat_deadline": DEADLINE,
     "tls_cert_file": TLS_CERT, "tls_key_file": TLS_KEY, **AUTHENTICATED,
 }
@@ -76,6 +77,8 @@ os.chmod("/state", 0o700)
 for name, config in json.load(sys.stdin).items():
     with open("/state/" + name + ".json", "w") as out:
         json.dump(config, out)
+    if "catalogue" in config:  # its directory lies beside the journal's and the mark's
+        os.makedirs(os.path.dirname(config["catalogue"]), mode=0o700, exist_ok=True)
 sys.exit(subprocess.call([sys.executable, "-m", sys.argv[1], "--init", sys.argv[2]]))
 """
 # the launcher, then the worker, started again each time it ends; its pid is in /state/worker.pid
@@ -607,7 +610,7 @@ def test_a_missing_catalogue_is_refused_and_a_fresh_one_stops_on_the_old_binding
         old = one.look("catalogue")["id"]
 
         def files() -> list[str]:
-            listed = one.stack.helper(CONTROLLER, "ls", "/state").stdout.split()
+            listed = one.stack.helper(CONTROLLER, "ls", "/state/db").stdout.split()
             return [name for name in listed if name.startswith("catalogue.db")
                     and name != "catalogue.db.lock"]
 
@@ -635,8 +638,10 @@ def test_a_missing_catalogue_is_refused_and_a_fresh_one_stops_on_the_old_binding
         assert one.starts("worker-a", "run-1") == [("start", 1), ("lock", 1)]
         one.sh("worker-b", "test", "!", "-e", f"{RUNS}/run-1")
 
-        # a destructive fixture: a fresh catalogue, with node-a kept from reaching it
+        # a destructive fixture: fresh stores, the journal and the mark gone with the catalogue (P.3 refuses
+        # `--init` over what is left of them), with node-a kept from reaching them
         one.stack.disconnect("worker-a")
+        one.stack.helper(CONTROLLER, "rm", "-r", STORES["journal_dir"], STORES["marks_dir"])
         one.token_file = f"{FIRST_ADMIN}-fresh"  # the old file holds the lost catalogue's token
         one.provision(CONTROLLER, {"controller": {**CONTROLLER_CONFIG, "first_admin_file": one.token_file}},
                       "ralphd.dist.controller", "controller")

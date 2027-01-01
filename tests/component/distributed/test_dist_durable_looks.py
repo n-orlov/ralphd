@@ -192,6 +192,7 @@ async def test_a_use_ends_where_the_file_it_read_well_says_it_failed_once_open(
     await written(root)
     fs = FaultingFilesystem()
     records = WorkerRecords(root, fs=fs)
+    await records.require_format()
     where, use = RESTED_ON[name]
     path = where(records)
     if name == "buffer":  # its recovery is owed from a failed look at its directory on

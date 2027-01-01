@@ -34,7 +34,7 @@ _UNREGISTERED_NAMES = (
 
 def record_disconnect(
     controller: Controller, ledger: Ledger, node: str, link: int, cause: str, *, refused_dial: bool = False,
-    heard: float | None = None,
+    heard: float | None = None, installation: str | None = None,
 ) -> None:
     """A row of `node`'s disconnect history. That of a `refused_dial` is written only if it is due. With
     `heard`, the link's `heard_at`, that is the node's last contact from here (E.5)."""
@@ -44,11 +44,12 @@ def record_disconnect(
         if refused_dial and seam.enabled("refused_dials_are_bounded") and not _dial_is_due(view, node, at):
             return Decision()
         writes = [Write(
-            "INSERT INTO node_disconnects (node, link, cause, at, id) VALUES (?, ?, ?, ?, ?)",
-            (node, link, cause, at, view.number("node_disconnects", "id")),
+            "INSERT INTO node_disconnects (node, link, cause, at, installation, id) VALUES (?, ?, ?, ?,"
+            " (SELECT installation FROM nodes WHERE installation = ?), ?)",
+            (node, link, cause, at, installation, view.number("node_disconnects", "id")),
         )]
-        if heard is not None:
-            writes.append(contacted(node, heard))
+        if heard is not None and installation is not None:
+            writes.append(contacted(installation, heard))
         return Decision(writes)
 
     ledger.transition(decide)
@@ -64,10 +65,11 @@ def contact_time(at: float) -> str:
     return stamp(int(at))
 
 
-def contacted(node: str, at: float) -> Write:
-    """The controller had contact with `node` at `at`; an earlier time than the catalogue holds changes nothing."""
+def contacted(installation: str, at: float) -> Write:
+    """The controller had contact with `installation` at `at`; an earlier time than the catalogue holds changes nothing."""
     return Write(
-        "UPDATE nodes SET contact_at = MAX(COALESCE(contact_at, ''), ?) WHERE name = ?", (contact_time(at), node)
+        "UPDATE nodes SET contact_at = MAX(COALESCE(contact_at, ''), ?) WHERE installation = ?",
+        (contact_time(at), installation)
     )
 
 
@@ -77,14 +79,14 @@ def record_contact(ledger: Ledger, node: str, link: NodeLink) -> None:
     if link.heard_at is None or int(link.heard_at) <= link.contact:
         return
     link.contact = int(link.heard_at)
-    commit_contact(ledger, node, link.heard_at)
+    commit_contact(ledger, link.installation, link.heard_at)
 
 
-def commit_contact(ledger: Ledger, node: str, at: float) -> None:
-    """Commit that `node` was heard at `at`, and nothing else."""
+def commit_contact(ledger: Ledger, installation: str, at: float) -> None:
+    """Commit that `installation` was heard at `at`, and nothing else."""
 
     def record(view: View) -> Decision:
-        return Decision([contacted(node, at)])
+        return Decision([contacted(installation, at)])
 
     ledger.transition(record)
 
@@ -124,7 +126,9 @@ def end_link(controller: Controller, ledger: Ledger, node: str, link: int, cause
         return
     del controller.links[node]
     forget(current)
-    record_disconnect(controller, ledger, node, link, cause, heard=current.heard_at)
+    record_disconnect(
+        controller, ledger, node, link, cause, heard=current.heard_at, installation=current.installation
+    )
 
 
 def drop_link(controller: Controller, ledger: Ledger, node: str) -> None:
@@ -136,7 +140,9 @@ def drop_link(controller: Controller, ledger: Ledger, node: str) -> None:
     forget(old)
     if old.connection is not None:
         transport.abort(old.connection)
-    record_disconnect(controller, ledger, node, old.link, "closed", heard=old.heard_at)
+    record_disconnect(
+        controller, ledger, node, old.link, "closed", heard=old.heard_at, installation=old.installation
+    )
 
 
 def key_changed(controller: Controller, ledger: Ledger, node: str) -> None:

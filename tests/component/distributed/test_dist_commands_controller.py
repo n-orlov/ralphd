@@ -27,6 +27,7 @@ from ralphd.dist.store import catalogue as store
 from ralphd.dist.store import consistency
 from ralphd.testing.distfake import manifests
 from ralphd.testing.distfake.clock import FakeClock
+from tests.component.distributed import journalled
 
 pytestmark = pytest.mark.component
 
@@ -62,6 +63,14 @@ class Commanding:
         self.admin = admin_server.Admin(self.controller, self.ledger, catalogue=str(self.path))
         self.attempt = 0
         self.numbered: dict[str, int] = {}  # by node: the worker's frames on its link
+
+    def replant(self, sql: str) -> None:
+        """A state that no change of the ledger's leads to, and a ledger that starts its journal from it."""
+        self.conn.close()  # the old ledger's
+        journalled.replant(self.path, (sql, ()))
+        self.conn = store.open_connection(self.path)
+        self.ledger = Ledger(self.conn, die=pytest.fail)
+        self.admin = admin_server.Admin(self.controller, self.ledger, catalogue=str(self.path))
 
     # ---- the links ---------------------------------------------------------------------------------
 
@@ -159,14 +168,14 @@ class Commanding:
 
     def settle(self, n: int = 1) -> None:
         self.write(
-            "INSERT INTO verdicts VALUES (?, 1, ?, 'failed', ?, 0, 5)",
+            "INSERT INTO verdicts (run_id, epoch, assignment_id, outcome, tuple_json, final_position, committed_generation) VALUES (?, 1, ?, 'failed', ?, 0, 5)",
             (f"run-{n}", f"a-{n}", codec.canonical_dumps(manifests.completion(n, outcome="failed")).decode()),
         )
 
-    def resume(self, n: int = 1) -> None:
+    def resume(self, n: int = 1, delivery: str = "accepted") -> None:
         self.write(
-            "INSERT INTO assignments VALUES (?, ?, ?, 2, 'node-a', 'inst-a', ?, 6, ?, ?, 'accepted')",
-            (f"a-{n}-2", f"run-{n}", f"job-{n}", manifests.CATALOGUE, manifests.PAYLOAD, manifests.SHA),
+            "INSERT INTO assignments VALUES (?, ?, ?, 2, 'node-a', 'inst-a', ?, 6, ?, ?, ?)",
+            (f"a-{n}-2", f"run-{n}", f"job-{n}", manifests.CATALOGUE, manifests.PAYLOAD, manifests.SHA, delivery),
         )
 
 

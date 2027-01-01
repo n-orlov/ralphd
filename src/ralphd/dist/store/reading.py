@@ -11,6 +11,7 @@ import os
 import sqlite3
 import tempfile
 from collections.abc import Sequence
+from typing import Any
 
 from ralphd.dist.protocol import seam
 from ralphd.dist.protocol.durable import REAL, Filesystem, UnreadableRecord, is_absent
@@ -23,8 +24,11 @@ from ralphd.dist.store import mark as mark_mod
 Migrations = Sequence[store.Migration]
 
 
-def read(paths: startup.Paths, *, init: bool, migrations: Migrations, fs: Filesystem = REAL) -> startup.Found:
-    """What is at `paths`. `migrations` are those of this build, which give a catalogue its position."""
+def read(
+    paths: startup.Paths, *, init: bool, migrations: Migrations, fs: Filesystem = REAL, **seams: Any
+) -> startup.Found:
+    """What is at `paths`. `migrations` are those of this build, which give a catalogue its position, and
+    `seams` the classifier's (`connect`, `copier`), which a start also opens the catalogue with."""
     found_mark: mark_mod.Mark | mark_mod.MarkRefused | None
     found_journal: journal_mod.Reading | UnreadableRecord | None
     try:
@@ -37,14 +41,15 @@ def read(paths: startup.Paths, *, init: bool, migrations: Migrations, fs: Filesy
     except UnreadableRecord as exc:
         found_journal = exc
     entries = found_journal.entries if isinstance(found_journal, journal_mod.Reading) else ()
-    found = _catalogue(paths.catalogue, entries, migrations, fs)
+    found = _catalogue(paths.catalogue, entries, migrations, fs, seams)
     return startup.Found(
         paths, found_mark, found_journal, found, init, one_past_counts=seam.enabled("crash_never_refuses")
     )
 
 
 def _catalogue(
-    path: str, entries: tuple[journal_mod.Entry, ...], migrations: Migrations, fs: Filesystem
+    path: str, entries: tuple[journal_mod.Entry, ...], migrations: Migrations, fs: Filesystem,
+    seams: dict[str, Any],
 ) -> startup.Catalogue:
     position: int | None = None
     digest: str | None = None
@@ -69,7 +74,7 @@ def _catalogue(
             )
         return first
 
-    verdict = consistency.inspect(path, migrations=migrations, then=then, fs=fs)[0]
+    verdict = consistency.inspect(path, migrations=migrations, then=then, fs=fs, **seams)[0]
     wal_alone = False
     reason, detail = verdict.reason, verdict.detail
     if reason == cls.MISSING:

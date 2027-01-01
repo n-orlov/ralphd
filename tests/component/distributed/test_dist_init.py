@@ -26,7 +26,7 @@ from ralphd.dist.store.mark import Mark
 from ralphd.testing.distfake.crashes import LOST, CrashFilesystem, Killed, Loss, Point
 from tests.event_wait import scaled
 
-MIGRATIONS = store.JOURNALLED
+MIGRATIONS = store.MIGRATIONS
 FILES = {"marks": "mark.json", "journal": "journal.jsonl", "state": "catalogue.db"}
 # what a step of `--init` may raise where it fails
 FAILED = (OSError, UnreadableRecord, startup.Refused, sqlite3.Error, store.MigrationFailed, store.CatalogueUnsupported)

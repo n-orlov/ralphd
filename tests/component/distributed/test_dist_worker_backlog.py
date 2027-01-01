@@ -11,6 +11,7 @@ in this process. Only the launcher stands in, and the engines are `FakeEngine`s.
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 import contextlib
 import hashlib
 import json
@@ -25,6 +26,7 @@ from ralphd.testing.distfake import needs
 needs.require_websockets()
 
 from ralphd.dist.controller import assignments, links
+from ralphd.dist.controller.ledger import Decision, Write
 from ralphd.dist.protocol import codec, engine_records
 from ralphd.dist.worker.scan import Scanner
 from ralphd.testing.distfake import manifests
@@ -44,6 +46,13 @@ RUNS = range(1, SHORTS + 2)
 STILL = 50  # passes without any work after which the worker is idle
 
 
+def _no_runs(conn: sqlite3.Connection) -> None:
+    """The seeded catalogue without its jobs, runs and assignments."""
+    for name, identity in manifests.NODES.items():
+        conn.execute("INSERT INTO nodes (name, installation, registered_generation) VALUES (?, ?, 1)", (name, identity))
+    conn.execute("UPDATE catalogue_meta SET generation = 5")
+
+
 class Backed(Wired):
     """The wired worker and a controller whose catalogue holds what `assigned` gave it. Frames go both
     ways in order, one at a time; `lost` drops some of the controller's, and once `severed` nothing more
@@ -52,10 +61,7 @@ class Backed(Wired):
     def __init__(self, root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         super().__init__(root, monkeypatch)
         (root / "controller").mkdir()
-        self.plane = Plane(root / "controller")
-        with self.plane.plans as conn:  # the seeded runs would be held: this worker holds none of them
-            for table in ("assignments", "runs", "jobs"):
-                conn.execute(f"DELETE FROM {table}")
+        self.plane = Plane(root / "controller", seed=_no_runs)  # a seeded run would be held: this worker has none
         self.up: asyncio.Queue[str | None] = asyncio.Queue()
         self.pumping: asyncio.Task[None] | None = None
         self.busy = False
@@ -67,13 +73,15 @@ class Backed(Wired):
     def assigned(self, n: int, delivery: str = "accepted") -> None:
         """Run `n`, assigned to the node by the controller."""
         sha, payload = manifests.SHA, manifests.PAYLOAD
-        with self.plane.plans as conn:
-            conn.execute("INSERT INTO jobs VALUES (?, ?, ?, 'node-a', ?, 1)", (f"job-{n}", payload, sha, f"run-{n}"))
-            conn.execute("INSERT INTO runs VALUES (?, ?, 'node-a', 'inst-a', 1)", (f"run-{n}", f"job-{n}"))
-            conn.execute(
+        rows = [
+            Write("INSERT INTO jobs VALUES (?, ?, ?, 'node-a', ?, 1)", (f"job-{n}", payload, sha, f"run-{n}")),
+            Write("INSERT INTO runs (run_id, owner_job, node, installation, created_generation) VALUES (?, ?, 'node-a', 'inst-a', 1)", (f"run-{n}", f"job-{n}")),
+            Write(
                 "INSERT INTO assignments VALUES (?, ?, ?, 1, 'node-a', 'inst-a', ?, 2, ?, ?, ?)",
                 (f"a-{n}", f"run-{n}", f"job-{n}", manifests.CATALOGUE, payload, sha, delivery),
-            )
+            ),
+        ]
+        self.plane.ledger.transition(lambda view: Decision(rows))
 
     async def link(self) -> None:
         """A new welcomed link of the next dial, its `hello` that of a real scan."""

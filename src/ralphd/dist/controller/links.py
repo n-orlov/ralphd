@@ -69,11 +69,11 @@ def accept_hello(
     link = next(controller.link_ids)
     delivery.drop_link(controller, ledger, node)
     if admission.outcome != "admitted":
-        record_disconnect(controller, ledger, node, link, "closed")
+        record_disconnect(controller, ledger, node, link, "closed", installation=admission.manifest["identity"])
         return admission, None
     current = controller.links[node] = NodeLink(
         link, eligible=False, attempt=admission.manifest["attempt"], connection=connection,
-        contact=int(at),
+        installation=admission.manifest["identity"], contact=int(at),
         credit=credit.Account(controller.link_max_calls, controller.link_credit_frames),
     )
     current.service = calling.LinkCalls(
@@ -253,7 +253,7 @@ def _heard(controller: Controller, node: str, link: NodeLink, message: str | byt
     """The link was heard, by `message`. Whether that may be recorded: a frame of the run service never
     changes what is durable (E.1), so only the running controller knows of it."""
     link.heard = controller.clock.monotonic()
-    at = controller.heard[node] = controller.clock.time()
+    at = controller.heard[link.installation] = controller.clock.time()
     if not isinstance(message, str) or frames.service_type(message) is not None:
         return False
     link.heard_at = at
@@ -319,7 +319,7 @@ async def _serve(
         return
     admission, link = accept_hello(controller, ledger, message, connection)
     if record_contacts and link is None and admission.contact:  # heard, by a hello that got no link
-        delivery.commit_contact(ledger, admission.manifest["name"], controller.clock.time())
+        delivery.commit_contact(ledger, admission.manifest["identity"], controller.clock.time())
     too_large = (admission.outcome, admission.reason) == ("withdrawn", manifest_transition.MANIFEST_TOO_LARGE)
     if too_large or admission.outcome in ("unreadable", "refused", "dropped"):
         name = None if admission.manifest is None else admission.manifest["name"]

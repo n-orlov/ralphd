@@ -48,6 +48,7 @@ class NodeLink:
     eligible: bool
     attempt: int | None = None  # of the hello that opened it
     connection: Any = None
+    installation: str | None = None  # of the hello that opened it: the machine at the other end (B.3)
     heard: float | None = None  # when the last frame came after the hello, on the clock
     # the clock's time of day when the last frame came that may change what is durable: none of the run service's
     heard_at: float | None = None
@@ -116,7 +117,13 @@ class Controller:
         # the requests waiting for a command's answer, by command id
         self.awaited: dict[str, list[asyncio.Future[None]]] = {}
         self.links: dict[str, NodeLink] = {}  # by node name: what is connected now, never durable
-        # node name -> the time of day of the last frame of a link of its, of any kind; never durable
+        # installation -> the time of day of the last frame of a link of its, of any kind; never durable
         self.heard: dict[str, float] = {}
         self.link_ids = itertools.count(1)
         self.refusals = Refusals(clock)  # what is counted of this minute's refusals, never durable
+
+    def link_to(self, node: str, installation: str) -> NodeLink | None:
+        """The link of `node` if it is that installation's. A name may have had others, and what is one
+        machine's is never asked of another that bears its name (B.3)."""
+        link = self.links.get(node)
+        return link if link is not None and link.installation == installation else None

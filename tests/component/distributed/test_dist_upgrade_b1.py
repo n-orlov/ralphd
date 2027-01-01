@@ -10,6 +10,7 @@ that this build's own processes write.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import os
 import re
@@ -25,7 +26,7 @@ needs.require_websockets()
 from ralphd.dist.controller import start as command
 from ralphd.dist.lock import try_lock_directory
 from ralphd.dist.protocol.durable import Filesystem
-from ralphd.dist.store import catalogue as store
+from ralphd.dist.store import catalogue as store, schema2
 from ralphd.dist.store import classify as cls
 from ralphd.dist.store import from_b1, initialise, journal, mark
 from tests.component.distributed.b1_stores import (
@@ -85,7 +86,7 @@ def test_an_ordinary_start_upgrades_b1s_drained_catalogue(tmp_path, capsys):
     assert init.facts == (journal.init_fact(one.mark().journal, held[0][0]),)
     assert all(statement.counted for statement in everything.statements)
     # b1 refuses what this leaves: its newest migration is an earlier one
-    assert cls.classify(one.paths.catalogue, migrations=store.MIGRATIONS).reason == cls.TOO_NEW
+    assert cls.classify(one.paths.catalogue, migrations=store.MIGRATIONS[:2]).reason == cls.TOO_NEW
     # a second start is an ordinary one
     left = one.stores()
     one.started(capsys)
@@ -163,9 +164,26 @@ def test_the_entry_has_every_counted_table_and_says_a_hold(tmp_path):
     assert any(statement.sql.startswith("INSERT INTO holds ") for statement in statements)
 
 
+def _as_b1s(written: Path) -> None:
+    """The catalogue at `written` as b1 keeps it: the same rows of b1's tables, by b1's columns."""
+    with contextlib.closing(sqlite3.connect(written)) as conn:
+        [(cid,)] = conn.execute("SELECT catalogue_id FROM catalogue_meta").fetchall()
+    newer = written.rename(written.with_name("newer"))
+    written.touch(mode=0o600)
+    store.create_catalogue(written, cid, store.MIGRATIONS[:2]).close()
+    with contextlib.closing(sqlite3.connect(written, isolation_level=None)) as conn:
+        conn.execute("ATTACH ? AS newer", (str(newer),))
+        for table in (*store.V1_TABLES, *schema2.TABLES):
+            columns = ", ".join(row[1] for row in conn.execute(f"PRAGMA main.table_info({table})"))
+            conn.execute(f"DELETE FROM main.{table}")
+            conn.execute(f"INSERT INTO main.{table} ({columns}) SELECT {columns} FROM newer.{table}")
+        conn.execute("UPDATE main.catalogue_meta SET schema_version = 2")
+    newer.unlink()
+
+
 def test_the_upgrade_takes_the_catalogue_that_b1s_own_processes_write(tmp_path, capsys):
-    """A history that this build's controller, worker and launcher write, which is b1's until the journal is
-    in use: a registration with its key, a run with two commands that fails, its resumption."""
+    """A history that a controller, worker and launcher write, put back into b1's tables: a registration with
+    its key, a run with two commands that fails, its resumption."""
 
     async def history() -> bytes:
         async with loopback(node_auth="key") as one:
@@ -189,9 +207,11 @@ def test_the_upgrade_takes_the_catalogue_that_b1s_own_processes_write(tmp_path, 
                 conn.backup(copy)
             copy.close()
             conn.close()
+        _as_b1s(tmp_path / "written.db")
         return (tmp_path / "written.db").read_bytes()
 
     written = asyncio.run(history())
+    (tmp_path / "written.db").unlink()
     one = Installation(tmp_path / "one")
     one.config = {"auth": "none", "node_auth": "key"}
     Path(one.paths.catalogue).write_bytes(written)
@@ -421,7 +441,7 @@ def test_b1_that_ran_again_during_an_unfinished_upgrade_has_to_drain_again(tmp_p
 def test_the_offline_tool_makes_no_directory_over_b1s_drained_catalogue(tmp_path, capsys):
     one = Installation(tmp_path / "one")
     held = one.files()
-    assert "No such file or directory" in one.refused(capsys, "recover")[1]
+    assert "a recovery migrates nothing" in one.refused(capsys, "recover")[1]
     assert one.files() == held and not (one.root / "token").exists()
     one.started(capsys)
 

@@ -43,6 +43,7 @@ from ralphd.testing.distfake import children as fake
 from ralphd.testing.distfake import manifests, opening
 from ralphd.testing.distfake.proxy import Data
 from ralphd.testing.distfake.relay import own_host
+from tests.component.distributed import journalled
 from tests.component.distributed import test_dist_redelivery_processes as processes
 from tests.component.distributed.test_dist_ledger_barriers import Node, node
 from tests.component.distributed.test_dist_redelivery_processes import (
@@ -89,16 +90,17 @@ def controller_process(directory: str, point: str, config: str) -> int:
                 self.writing = "hold"
             elif sql.startswith("INSERT INTO stop"):
                 self.writing = "stop"
+            if journalled.at_decision(self, sql) and self.writing is not None:
+                barrier.reach(f"before_{self.writing}_commit")
             if sql != "COMMIT":
                 return super().execute(sql, *parameters)
-            if self.writing is not None:
-                barrier.reach(f"before_{self.writing}_commit")
             done = super().execute(sql, *parameters)
             if self.writing is not None:
                 barrier.reach(f"after_{self.writing}_commit")
             return done
 
     connect = functools.partial(sqlite3.connect, factory=Trapped, check_same_thread=False)
+    journalled.say_decisions()
     return start.main([config], connect=connect)
 
 

@@ -102,13 +102,14 @@ def _bind(view: View, controller: Controller, request: audit.Request, at: str) -
     if held_causes(view, run) and seam.enabled("hold_admission"):
         raise admin.Refused("held")
     current = view.one(
-        "SELECT assignment_id, epoch, node, delivery FROM assignments WHERE run_id = ? ORDER BY epoch DESC LIMIT 1",
+        "SELECT assignment_id, epoch, node, delivery, installation FROM assignments WHERE run_id = ?"
+        " ORDER BY epoch DESC LIMIT 1",
         (run,),
     )
     if current is None:
         raise admin.Refused("abort_not_accepted" if kind == ABORT else "not_assigned")
-    assignment, epoch, node, delivered = current
-    link = controller.links.get(node)
+    assignment, epoch, node, delivered, installation = current
+    link = controller.link_to(node, installation)
     offline = link is None or not link.eligible
     if kind == ABORT:
         refusal = _abort_refusal(view, assignment, delivered, offline)
@@ -203,7 +204,7 @@ def hand_out(controller: Controller, ledger: Ledger, command: str) -> None:
             return
         frame_type, bound, assigned = found
         node = assigned["node"]
-        link = controller.links.get(node)
+        link = controller.link_to(node, assigned["installation"])
         if link is None or not link.eligible:
             return
         if seam.enabled("send_revalidates") and not _passes(view, node, assigned, frame_type):

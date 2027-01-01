@@ -38,6 +38,7 @@ from websockets.sync.client import connect
 from ralphd.dist.protocol import codec
 from ralphd.dist.protocol import line as wire
 from ralphd.dist.worker import keys
+from tests.component.distributed import journalled
 from tests.component.distributed.test_dist_stream_viewers import Processes
 from tests.event_wait import wait_bound, wait_for_event
 
@@ -282,6 +283,7 @@ def start_controller(world: World) -> None:
     directory = world.directory
     config = world.configure(
         "controller", listen_host="127.0.0.1", listen_port=0, catalogue=str(directory / "catalogue.db"),
+        **journalled.directories(directory / "catalogue.db"),
         admin_socket=str(directory / "admin.sock"), heartbeat_interval=1, heartbeat_deadline=30,
         auth="token", node_auth="key", api_host="127.0.0.1", api_port=0,
         first_admin_file=str(directory / "first-admin"),

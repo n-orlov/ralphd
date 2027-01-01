@@ -44,6 +44,7 @@ from tests.component.distributed.test_dist_admin import (
     _configure,
 )
 from tests.event_wait import wait_bound, wait_for_event, wait_for_event_async
+from tests.component.distributed import journalled
 
 pytestmark = pytest.mark.component
 
@@ -89,7 +90,7 @@ def killed_at(barrier: str, operation: str, directory, children, trigger) -> Non
 @pytest.mark.parametrize("barrier", [BEFORE_COMMIT, AFTER_COMMIT])
 def test_a_submission_commit_survives_a_controller_kill(barrier, short, children):
     catalogue = str(short / "catalogue.db")
-    start.init_catalogue(catalogue)
+    journalled.init_catalogue(catalogue)
     before = observe(catalogue)
     assert before["jobs"] == before["queue"] == []
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
@@ -169,6 +170,8 @@ async def test_an_event_commit_survives_a_controller_kill(barrier, short, childr
     conn = sqlite3.connect(catalogue, isolation_level=None)
     manifests.seed_catalogue(conn)
     conn.close()
+    journalled.ensure(catalogue)
+    journalled.catch_up(catalogue)
     config = _configure(short)
     os.mkfifo(short / fake.RELEASE_FIFO)
     trapped: Child = children(short, [*SELF, str(short), barrier, "event", str(config)])
@@ -220,9 +223,11 @@ def _trapped_controller(directory: str, barrier_name: str, operation: str, confi
             elif sql.startswith("INSERT INTO events"):
                 self.events = True
             # the hello that precedes an event commits too, and is not the commit to stop at
-            if sql != "COMMIT" or (operation == "event" and not self.events):
+            stopping = operation != "event" or self.events
+            if journalled.at_decision(self, sql) and stopping:
+                barrier.reach(BEFORE_COMMIT)
+            if sql != "COMMIT" or not stopping:
                 return super().execute(sql, *parameters)
-            barrier.reach(BEFORE_COMMIT)
             done = super().execute(sql, *parameters)
             barrier.reach(AFTER_COMMIT)
             return done
@@ -233,6 +238,7 @@ def _trapped_controller(directory: str, barrier_name: str, operation: str, confi
         await start.serve_forever(controller, loaded, ledger)
 
     connect = functools.partial(sqlite3.connect, factory=Trapped, check_same_thread=False)
+    journalled.say_decisions()
     return start.main([config], serve=serve, connect=connect)
 
 

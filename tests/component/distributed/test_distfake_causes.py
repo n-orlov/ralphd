@@ -63,7 +63,7 @@ class Judged:
         return self.look()
 
     def link(self, attempt: int = 1) -> None:
-        self.controller.links["node-a"] = NodeLink(attempt, eligible=True, attempt=attempt)
+        self.controller.links["node-a"] = NodeLink(attempt, eligible=True, attempt=attempt, installation="inst-a")
         self.write("link_acceptance", node="node-a", link=attempt, attempt=attempt)
 
     def frame(self, frame_type: str, number: int | None = None, *, link: int = 1, attempt: int = 1, **fields: Any) -> list[str]:

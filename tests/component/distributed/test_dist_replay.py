@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import sqlite3
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -25,15 +26,16 @@ from ralphd.dist import admin
 from ralphd.dist.controller import audit, writes
 from ralphd.dist.controller import start as command
 from ralphd.dist.controller.controller import Controller, NodeLink
-from ralphd.dist.controller.ledger import Decision, Ledger, Write
+from ralphd.dist.controller.ledger import Decision, Ledger, Records, Write
 from ralphd.dist.controller.refusals import Refusals
 from ralphd.dist.protocol import codec, counted
-from ralphd.dist.protocol.clock import SystemClock
+from ralphd.dist.protocol.clock import ControllerTime, SystemClock
 from ralphd.dist.store import catalogue as store
 from ralphd.dist.store import initialise, journal, mark, startup
 from ralphd.testing.distfake import manifests, replay
 from ralphd.testing.distfake.clock import FakeClock
 from tests.component.distributed import stores_agree
+from tests.component.distributed import journalled
 
 pytestmark = pytest.mark.component
 
@@ -55,7 +57,7 @@ class Journalled:
             str(root / "marks" / "mark.json"), str(root / "journal" / "journal.jsonl"),
             str(root / "state" / "catalogue.db"),
         )
-        initialise.init(self.paths, migrations=store.JOURNALLED, now=lambda: 7)
+        initialise.init(self.paths, migrations=store.MIGRATIONS, now=lambda: 7)
 
     def change(self, counted=(), facts=(), *, excepted=(), live=None) -> None:
         """Append the entry of these statements and facts and commit them to the catalogue and the
@@ -85,12 +87,27 @@ class Journalled:
             conn.close()
 
     def ledger(self, act) -> None:
-        """What `act` does with the product's ledger, which does not journal yet."""
+        """What `act` does with the product's ledger, which keeps another journal than this one: what it
+        commits is in no entry of these stores."""
         conn = sqlite3.connect(self.paths.catalogue, isolation_level=None)
+        held = conn.execute("SELECT position, digest FROM catalogue_meta WHERE id = 1").fetchone()
         try:
-            act(Ledger(conn, die=pytest.fail))
+            with tempfile.TemporaryDirectory() as scratch:
+                act(Ledger(conn, die=pytest.fail, records=elsewhere(Path(scratch), conn)))
         finally:
-            conn.close()
+            conn.close()  # the ledger's, which bars it from writing now
+            self.run(("UPDATE catalogue_meta SET position = ?, digest = ?", held))
+
+
+def elsewhere(scratch: Path, conn: sqlite3.Connection) -> Records:
+    """The records of a ledger over `conn` whose journal and mark are in `scratch`, outside the test's."""
+    journal_path, mark_path = str(scratch / journal.NAME), str(scratch / "mark.json")
+    catalogue_id = store.catalogue_id(conn)
+    entry, line = journal.encode(1, None, 0, (), [journal.init_fact("a" * 32, catalogue_id)])
+    journal.make(journal_path, f"{journal_path}.tmp", line)
+    startup.set_position(conn, entry.position, entry.digest)
+    writer = journal.Writer(journal_path, journal.read(journal_path))
+    return Records(writer, "a" * 32, mark_path, ControllerTime(SystemClock()))
 
 
 # a caller's submission: refused as a write, or counted by the counted-refusal writer, it makes one form of row
@@ -535,12 +552,12 @@ def scenario(tmp_path: Path, short: Path) -> Journalled:
     keep(1)
     config = {
         "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": one.paths.catalogue,
+        "journal_dir": str(tmp_path / "journal"), "marks_dir": str(tmp_path / "marks"),
         "admin_socket": str(short / "s"), "heartbeat_interval": 5, "heartbeat_deadline": 15,
         "auth": "none", "node_auth": "none",
     }
     path = tmp_path / "controller.json"
     path.write_bytes(codec.canonical_dumps(config))
-    stores = command.Stores(str(tmp_path / "journal"), str(tmp_path / "marks"))
     served = []
 
     async def serve(controller, config, ledger) -> None:
@@ -550,7 +567,7 @@ def scenario(tmp_path: Path, short: Path) -> Journalled:
     keep(2)
     one.change(submission())
     keep(3)
-    assert command.main([str(path)], serve=serve, stores=stores, migrations=store.JOURNALLED) == 0
+    assert command.main([str(path)], serve=serve) == 0
     assert served == [1]
     return one
 
@@ -569,10 +586,31 @@ def test_the_end_of_an_ordinary_scenario_reports_a_disagreement(
     agreeing_stores.damaged(one.paths.catalogue)  # this test's own end sees it too, and is told
 
 
+def test_the_end_of_a_scenario_reports_a_controller_whose_journal_it_did_not_read(
+        tmp_path_factory, monkeypatch):
+    """A controller writes a catalogue whose stores lie outside what the scenario's end looks at, and no start
+    that it watches reads them: the end says so, and does not pass it over."""
+    catalogue = tmp_path_factory.mktemp("elsewhere") / "catalogue.db"
+    journalled.init_catalogue(catalogue)
+    conn = store.open_connection(catalogue)
+    ledger = Ledger(conn, die=pytest.fail)  # composed outside the scenario, which is not told of its journal
+    end = stores_agree.to_the_end(tmp_path_factory.mktemp("ordinary"), monkeypatch)
+    next(end)
+    fact = {"fact": "node", "installation": "inst-a", "name": "node-a", "public_key": None, "state": "registered"}
+
+    ledger.transition(lambda view: Decision([Write(
+        "INSERT INTO nodes (name, installation, registered_generation) VALUES ('node-a', 'inst-a', 1)", fact=fact
+    )]))
+
+    with pytest.raises(AssertionError, match="a controller ran on the catalogue .* read no journal of it"):
+        next(end)
+    conn.close()
+
+
 def an_older_schema(one: Journalled, kept: Path) -> None:
     os.unlink(one.paths.catalogue)
     Path(one.paths.catalogue).touch()
-    store.create_catalogue(one.paths.catalogue, manifests.CATALOGUE, store.JOURNALLED[:2]).close()
+    store.create_catalogue(one.paths.catalogue, manifests.CATALOGUE, store.MIGRATIONS[:2]).close()
 
 
 def older_stores_beside(one: Journalled, kept: Path) -> None:
@@ -728,10 +766,10 @@ def uncovered(found: list[str]) -> list[str]:
     return sorted({problem.split()[1] for problem in found})
 
 
-def test_a_live_epoch_without_a_link_is_looked_for_after_each_transition(tmp_path, monkeypatch):
+def test_a_live_epoch_without_a_link_is_looked_for_after_each_transition(tmp_path, monkeypatch, agreeing_stores):
     monkeypatch.setattr(replay, "LIVE_WITHOUT_LINK_ON", True)
     watch = stores_agree.watch(monkeypatch)
-    conn = live_catalogue(tmp_path / "c.db", store.JOURNALLED)
+    conn = live_catalogue(tmp_path / "c.db", store.MIGRATIONS)
     controller, ledger = Controller(clock=SystemClock()), Ledger(conn)
     every = [f"run-{n}" for n in range(1, manifests.RUNS + 1)]
 
@@ -741,7 +779,7 @@ def test_a_live_epoch_without_a_link_is_looked_for_after_each_transition(tmp_pat
         return uncovered(watch.found)
 
     assert commit() == sorted(every)
-    controller.links["node-a"] = NodeLink(1, True)
+    controller.links["node-a"] = NodeLink(1, True, installation="inst-a")
     assert commit() == []
     del controller.links["node-a"]
 
@@ -752,6 +790,7 @@ def test_a_live_epoch_without_a_link_is_looked_for_after_each_transition(tmp_pat
         ])
 
     watch.found.clear()
+    agreeing_stores.damaged(tmp_path / "c.db")  # no writer of outages is there yet, and none says their fact
     ledger.transition(cover)
     assert uncovered(watch.found) == every[:1]
     ledger.transition(lambda view: Decision([Write("UPDATE outages SET ended = 2")]))
@@ -766,8 +805,10 @@ def test_a_live_epoch_without_a_link_is_looked_for_after_the_start(tmp_path, mon
     watch = stores_agree.watch(monkeypatch)
     catalogue = tmp_path / "c.db"
     live_catalogue(catalogue, store.MIGRATIONS).close()
+    journalled.ensure(catalogue)
     config = {
         "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": str(catalogue),
+        **journalled.directories(catalogue),
         "admin_socket": str(tmp_path_factory.mktemp("s") / "s"), "heartbeat_interval": 5,
         "heartbeat_deadline": 15, "auth": "none", "node_auth": "none",
     }
@@ -826,7 +867,7 @@ def strays(sources: dict[str, str], conn: sqlite3.Connection) -> list[str]:
 @pytest.fixture
 def schema3_conn(tmp_path):
     (tmp_path / "empty.db").touch()
-    conn = store.create_catalogue(tmp_path / "empty.db", manifests.CATALOGUE, store.JOURNALLED, connect=replay.connect)
+    conn = store.create_catalogue(tmp_path / "empty.db", manifests.CATALOGUE, store.MIGRATIONS, connect=replay.connect)
     yield conn
     conn.close()
 

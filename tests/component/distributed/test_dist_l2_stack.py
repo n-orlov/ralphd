@@ -1348,7 +1348,8 @@ def test_the_stack_makes_a_ca_closes_the_directories_and_enrols_a_worker_that_ru
     interval, deadline = int(scaled(5)), int(scaled(15))
     heartbeat = {"heartbeat_interval": interval, "heartbeat_deadline": deadline}
     controller = {
-        "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": f"{STATE_DIR}/catalogue.db",
+        "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": f"{STATE_DIR}/db/catalogue.db",
+        "journal_dir": f"{STATE_DIR}/journal", "marks_dir": f"{STATE_DIR}/marks",
         "admin_socket": ADMIN_SOCKET, "tls_cert_file": TLS_CERT, "tls_key_file": TLS_KEY,
         "auth": "token", "first_admin_file": FIRST_ADMIN, "node_auth": "key", **heartbeat,
     }

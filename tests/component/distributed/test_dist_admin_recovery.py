@@ -194,19 +194,21 @@ def _assert_unchanged(directory: Path, database: str, file: Path, reason: str, c
     assert _tree(file.parent) == tokens_there and _files(database) == held
 
 
-def test_a_catalogue_of_version_1_is_refused_and_not_migrated(short, capsys):  # noqa: F811
+def test_b1s_catalogue_is_refused_and_not_upgraded(short, capsys):  # noqa: F811
     due = Due(short)
 
     _assert_unchanged(due.directory, due.path, due.file, "catalogue_unsupported", capsys)
 
-    assert due.version() == 1
+    assert due.version() == 2
 
 
-def test_a_catalogue_of_a_newer_version_is_refused(catalogue, capsys):
+def test_a_catalogue_of_a_newer_version_is_refused(catalogue, agreeing_stores, capsys):
+    agreeing_stores.damaged(catalogue.path)  # a version that this build reads no catalogue of
     with closing(sqlite3.connect(catalogue.path, isolation_level=None)) as conn:
         conn.execute("UPDATE catalogue_meta SET schema_version = ?", (store.latest_version() + 1,))
 
-    _assert_unchanged(catalogue.directory, catalogue.path, catalogue.files / "recovered", "catalogue_too_new", capsys)
+    # the start table's refusal, which names what the classification said
+    _assert_unchanged(catalogue.directory, catalogue.path, catalogue.files / "recovered", "catalogue_unusable", capsys)
 
 
 @pytest.mark.parametrize("kind", UNSAFE_FILES)

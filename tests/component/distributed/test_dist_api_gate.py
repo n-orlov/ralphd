@@ -22,6 +22,7 @@ from ralphd.dist.controller import api, api_listener, audit, policy, start, toke
 from ralphd.dist.protocol import codec
 from tests.component.distributed.test_dist_admin import Served, short  # noqa: F401 - fixtures
 from tests.event_wait import wait_bound
+from tests.component.distributed import journalled
 
 pytestmark = pytest.mark.component
 
@@ -407,10 +408,10 @@ def test_the_application_serves_the_table_s_routes_and_no_other(world) -> None:
 
 @pytest.mark.parametrize("action", [None, "purge", "delete"], ids=["none", "unknown", "reserved"])
 def test_a_route_without_an_action_stops_the_start(short, monkeypatch, capsys, action) -> None:  # noqa: F811
-    start.init_catalogue(str(short / "catalogue.db"))
+    journalled.init_catalogue(str(short / "catalogue.db"))
     config = short / "controller.json"
     config.write_bytes(codec.canonical_dumps({
-        "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": str(short / "catalogue.db"),
+        "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": str(short / "catalogue.db"), **journalled.directories(str(short / "catalogue.db")),
         "admin_socket": str(short / "admin.sock"), "heartbeat_interval": 5, "heartbeat_deadline": 15,
         "auth": "none", "node_auth": "none",
     }))

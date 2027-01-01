@@ -2,8 +2,6 @@
 journal and the mark and applies the one entry a catalogue lacks, and the offline tool, which judges the
 stores as a start does. With the witnesses of ``crash_never_refuses``, ``predecessor_fits`` and
 ``offline_same_table``.
-
-The product's command keeps no journal yet, so the command is given the directories and the migrations.
 """
 
 from __future__ import annotations
@@ -22,7 +20,6 @@ needs.require_websockets()
 from ralphd.dist.controller import start as command
 from ralphd.dist.protocol import codec
 from ralphd.dist.protocol.durable import REAL, Filesystem
-from ralphd.dist.store import catalogue as store
 from ralphd.dist.store import journal, mark
 
 pytestmark = pytest.mark.component
@@ -55,6 +52,7 @@ class Stores:
             "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": str(self.catalogue),
             "admin_socket": str(self.root / "admin" / "s"), "heartbeat_interval": 5, "heartbeat_deadline": 15,
             "auth": "token", "node_auth": "none", "first_admin_file": str(self.state / "first-admin"),
+            "journal_dir": str(self.journal_dir), "marks_dir": str(self.marks_dir),
         }
         path = self.root / "controller.json"
         path.write_bytes(codec.canonical_dumps(config))
@@ -66,10 +64,7 @@ class Stores:
         }[form]
         if capsys is not None:
             capsys.readouterr()
-        status = command.main(
-            argv, serve=self._serve, stores=command.Stores(str(self.journal_dir), str(self.marks_dir), self.fs),
-            migrations=store.JOURNALLED, **self.connect,
-        )
+        status = command.main(argv, serve=self._serve, fs=self.fs, **self.connect)
         return status, "" if capsys is None else capsys.readouterr().err
 
     def ran(self, form: str = "start") -> None:

@@ -38,6 +38,7 @@ from ralphd.dist.protocol import codec, transport
 from ralphd.dist.worker.records import WorkerRecords
 from ralphd.testing.distfake.engine import read_counter
 from ralphd.testing.distfake.proxy import Data
+from tests.component.distributed import journalled
 from tests.component.distributed import test_dist_ledger_barriers as ledger
 from tests.component.distributed.test_dist_ledger_barriers import Node, node
 from tests.component.distributed.test_dist_redelivery_processes import FAULTED, SCRIPTS, Armed
@@ -78,10 +79,10 @@ def controller_process(directory: str, point: str, config: str) -> int:
                 self.binding = False
             elif sql.startswith("INSERT OR REPLACE INTO command_bindings"):
                 self.binding = True
+            if journalled.at_decision(self, sql) and self.binding:
+                barrier.reach(BEFORE_BINDING)
             if sql != "COMMIT":
                 return super().execute(sql, *parameters)
-            if self.binding:
-                barrier.reach(BEFORE_BINDING)
             done = super().execute(sql, *parameters)
             if self.binding:
                 barrier.reach(AFTER_BINDING)
@@ -96,6 +97,7 @@ def controller_process(directory: str, point: str, config: str) -> int:
 
     transport.send_text = send_text
     connect = functools.partial(sqlite3.connect, factory=Trapped, check_same_thread=False)
+    journalled.say_decisions()
     return start.main([config], connect=connect)
 
 

@@ -424,7 +424,7 @@ async def test_only_a1_s_evidence_names_an_epoch_in_a_mark(world, node, growing,
 
 def verdict(run: str, epoch: int, assignment: str, outcome: str = "succeeded") -> Decision:
     return Decision([Write(
-        "INSERT INTO verdicts VALUES (?, ?, ?, ?, '{}', 0, 5)", (run, epoch, assignment, outcome)
+        "INSERT INTO verdicts (run_id, epoch, assignment_id, outcome, tuple_json, final_position, committed_generation) VALUES (?, ?, ?, ?, '{}', 0, 5)", (run, epoch, assignment, outcome)
     )])
 
 

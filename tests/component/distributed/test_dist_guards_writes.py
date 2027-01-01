@@ -20,11 +20,13 @@ from ralphd.dist.controller.controller import NodeLink
 from ralphd.dist.controller.ledger import Decision, Write
 from ralphd.dist.protocol import codec
 from ralphd.dist.protocol import line as wire
+from ralphd.dist.store import catalogue as store
 from ralphd.testing.distfake import manifests, nominated
 from tests.component.distributed.test_dist_admin import Served, refused, short  # noqa: F401 - fixtures
 from tests.component.distributed.test_dist_authority import between, token
 from tests.component.distributed.test_dist_manifest_admission import Connection
 from tests.component.distributed.test_dist_upgrade_check import STATES, _catalogue
+from tests.component.distributed import journalled
 
 pytestmark = pytest.mark.component
 
@@ -144,9 +146,11 @@ def test_guard_no_wider_delegation(creator, served):
 @pytest.mark.parametrize("state", ["queued_run"])
 def test_guard_upgrade_needs_drain(state, short):
     path = _catalogue(short, *STATES[state][0])
+    with contextlib.closing(store.open_connection(path)) as conn:
+        store.migrate(conn, store.MIGRATIONS[:2])  # b1's catalogue, which is the one this build upgrades
     config = short / "controller.json"
     config.write_bytes(codec.canonical_dumps({
-        "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": str(path),
+        "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": str(path), **journalled.directories(str(path)),
         "admin_socket": str(short / "admin.sock"), "heartbeat_interval": 5, "heartbeat_deadline": 15,
         "auth": "none", "node_auth": "none",
     }))
@@ -158,14 +162,14 @@ def test_guard_upgrade_needs_drain(state, short):
     with nominated.transition():
         code = start.main([str(config)], serve=serve)
     assert (code, served) == (start.EXIT_REFUSED, []), (
-        "refusal: an undrained version 1 catalogue was not refused upgrade_needs_drain"
+        "refusal: b1's undrained catalogue was not refused upgrade_needs_drain"
     )
 
 
 def _config(short, path) -> str:
     config = short / "controller.json"
     config.write_bytes(codec.canonical_dumps({
-        "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": str(path),
+        "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": str(path), **journalled.directories(str(path)),
         "admin_socket": str(short / "admin.sock"), "heartbeat_interval": 5, "heartbeat_deadline": 15,
         "auth": "none", "node_auth": "none",
     }))
@@ -174,7 +178,7 @@ def _config(short, path) -> str:
 
 @pytest.mark.parametrize("planted", ["a_verb_without_an_action"])
 def test_guard_unlisted_route_refused(planted, short, monkeypatch):
-    start.init_catalogue(str(short / "catalogue.db"))
+    journalled.init_catalogue(str(short / "catalogue.db"))
     made = admin_server.Admin.__init__
 
     def with_one_more(self, *given, **named):
@@ -213,7 +217,7 @@ def test_guard_authorized_is_performed(plant, served, monkeypatch):
         " VALUES ('run-1', 1, ?, 'failed', '{}', 0, 1)",
         (assignment,),
     ))
-    served.controller.links["node-a"] = NodeLink(1, True, attempt=1)
+    served.controller.links["node-a"] = NodeLink(1, True, attempt=1, installation="inst-a")
     # the policy now judges a `resume` line as a `submit`
     monkeypatch.setitem(policy.VERB_ACTIONS, "resume", "submit")
     with nominated.transition():

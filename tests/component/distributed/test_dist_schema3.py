@@ -34,7 +34,7 @@ WITHOUT_A_TUPLE = (
 WITH_A_TUPLE = (None, "indeterminate")
 
 
-def _new(path: Path, migrations=store.MIGRATIONS) -> sqlite3.Connection:
+def _new(path: Path, migrations=store.MIGRATIONS[:2]) -> sqlite3.Connection:
     path.touch()
     return store.create_catalogue(path, manifests.CATALOGUE, migrations)
 
@@ -88,7 +88,7 @@ def b1(tmp_path: Path) -> Iterator[sqlite3.Connection]:
 @pytest.fixture
 def conn(tmp_path: Path) -> Iterator[sqlite3.Connection]:
     """A schema 3 catalogue of three runs on node-a (`inst-a`), with node-b (`inst-b`)."""
-    conn = _new(tmp_path / "catalogue.db", store.JOURNALLED)
+    conn = _new(tmp_path / "catalogue.db", store.MIGRATIONS)
     manifests.seed_catalogue(conn, bindings=("c-1",))
     yield conn
     conn.close()
@@ -99,19 +99,11 @@ def _refused(conn: sqlite3.Connection, statement: str, *params: object) -> None:
         conn.execute(statement, params)
 
 
-def test_the_products_migrations_still_stop_at_schema_2(tmp_path: Path) -> None:
-    made = _new(tmp_path / "catalogue.db")
-    assert store.schema_version(made) == 2
-    assert not set(schema3.TABLES) & set(_tables(made))
-    assert "position" not in _columns(made, "catalogue_meta")
-    made.close()
-
-
 def test_the_migration_keeps_every_row_and_rowid_of_b1(b1) -> None:
     before = {table: (_columns(b1, table), _rows(b1, table, _columns(b1, table))) for table in _tables(b1)}
     assert all(before[table][1] for table in REBUILT), "a rebuilt table without a row shows nothing"
 
-    assert store.migrate(b1, store.JOURNALLED) == 3
+    assert store.migrate(b1, store.MIGRATIONS) == 3
 
     for table, (columns, rows) in before.items():
         if table == "catalogue_meta":
@@ -144,7 +136,7 @@ def test_a_migration_3_that_cannot_keep_the_rows_leaves_schema_2(b1, broken: str
     before = list(b1.iterdump())
 
     with pytest.raises(store.MigrationFailed) as failed:
-        store.migrate(b1, store.JOURNALLED)
+        store.migrate(b1, store.MIGRATIONS)
 
     assert failed.value.version == 3
     assert list(b1.iterdump()) == before

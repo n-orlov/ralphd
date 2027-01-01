@@ -58,6 +58,7 @@ from ralphd.testing.distfake.paced import Paced
 from ralphd.testing.distfake.relay import own_host
 from tests.component.distributed.test_dist_history_failures import ALLOWED
 from tests.event_wait import scaled, wait_bound, wait_for_event_async, wait_scale
+from tests.component.distributed import journalled
 
 pytestmark = pytest.mark.component
 
@@ -252,10 +253,10 @@ async def running():
     with tempfile.TemporaryDirectory(prefix="vw-") as short:  # a socket path is short
         directory = Path(short)
         identity = worker_start.init_installation(str(directory / "state"), str(directory / "runs"))
-        start.init_catalogue(str(directory / "catalogue.db"))
+        journalled.init_catalogue(str(directory / "catalogue.db"))
         (directory / "controller.json").write_bytes(codec.canonical_dumps({
             "listen_host": own_host(), "listen_port": 0,
-            "catalogue": str(directory / "catalogue.db"), "admin_socket": str(directory / "admin.sock"),
+            "catalogue": str(directory / "catalogue.db"), **journalled.directories(str(directory / "catalogue.db")), "admin_socket": str(directory / "admin.sock"),
             "heartbeat_interval": 1, "heartbeat_deadline": int(scaled(15)),
             "auth": "none", "node_auth": "none", "api_host": "127.0.0.1", "api_port": 0,
             "viewer_stall_timeout": STALL_SECONDS,

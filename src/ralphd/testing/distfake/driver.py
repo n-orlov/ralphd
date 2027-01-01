@@ -103,6 +103,7 @@ class Parts:
     worker_start: Any  # worker.start
     records: type  # worker.records.WorkerRecords
     launches: type  # worker.launch.Launches
+    init_catalogue: Callable[[str], object]  # a fresh catalogue with its journal and mark
 
 
 class ProcessDied(BaseException):
@@ -139,7 +140,9 @@ class Driver:
         self.world = FakeClock()  # the tap's
         self.engine_clock = FakeClock()
         self.proxy = FrameProxy(seed=seed % 2**32)
-        self.catalogue = str(self.directory / "catalogue.db")
+        # in a directory of its own, so that the journal's and the mark's, which lie beside that one, are
+        # within the driver's
+        self.catalogue = str(self.directory / "data" / "catalogue.db")
         self.done: Counter[str] = Counter()  # the steps that did something
         self.reached: Counter[str] = Counter()  # the barriers a process died at
         self.transitions = 0
@@ -198,9 +201,10 @@ class Driver:
         delivery = self.parts.links.delivery
         self.patch(delivery, "retransmit", self._retransmitting(delivery.retransmit))
 
+        Path(self.catalogue).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         lock = self.parts.controller_start.take_lock(self.catalogue)
         try:
-            self.parts.controller_start.init_catalogue(self.catalogue)
+            self.parts.init_catalogue(self.catalogue)
         finally:
             lock.release()
         self.observer = observed.Observer(self.catalogue)
@@ -562,15 +566,21 @@ class Driver:
 
         class Trapped(sqlite3.Connection):
             writing: set[str] = set()
+            decided = False  # whether the change in progress has passed its "before" point
+
+            def reach_before(self) -> None:
+                if not self.decided:
+                    self.decided = True
+                    driver._reach_commit("before", self.writing)
 
             def execute(self, sql, *parameters):
                 if sql.startswith("BEGIN"):
-                    self.writing = set()
+                    self.writing, self.decided = set(), False
                 else:
                     self.writing = self.writing | _commit_of(sql)
                 if sql != "COMMIT":
                     return super().execute(sql, *parameters)
-                driver._reach_commit("before", self.writing)
+                self.reach_before()
                 done = super().execute(sql, *parameters)
                 driver._committed()
                 driver._reach_commit("after", self.writing)
@@ -589,6 +599,15 @@ class Driver:
         self.tap.links(controller)
         # counted, so that J5 knows of a commit that wrote nothing in a delivery the controller died in
         ledger = parts.ledger(observed.counted(conn), die=self._commit_failed)
+        # a change is decided once it is in the journal and counted by the mark (P.2.2): a death "before"
+        # it comes ahead of that, one between the mark and the catalogue being a crash point's own test
+        append = ledger._journal
+
+        def dying_before(*args):
+            conn.reach_before()
+            return append(*args)
+
+        ledger._journal = dying_before
         admin = parts.admin_server.Admin(controller, ledger, catalogue=self.catalogue)
         self.control = _Control(lock, conn, clock, controller, ledger, admin)
         self.tap.started(CONTROLLER)

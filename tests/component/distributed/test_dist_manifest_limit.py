@@ -620,7 +620,9 @@ async def test_any_other_refusal_is_dialled_again(node, tmp_path, monkeypatch) -
     path = tmp_path / "controller"
     path.mkdir()
     with a_world(path) as world:
-        world.write("UPDATE nodes SET installation = 'inst-z' WHERE name = 'node-a'")
+        # the name's registration is another installation's now: what refers to the first one stays
+        world.write("UPDATE nodes SET removed_generation = 1 WHERE name = 'node-a'")
+        world.write("INSERT INTO nodes (name, installation, registered_generation) VALUES ('node-a', 'inst-z', 1)")
         dials: list[str] = []
         refuse = transport.refuse
 
@@ -666,7 +668,7 @@ def test_the_welcome_of_an_admitted_hello_is_within_the_frame_limit(tmp_path, ca
         def seed(view):
             writes = [
                 Write("INSERT INTO jobs VALUES ('job-many', x'7b7d', ?, 'node-a', ?, 1)", (manifests.SHA, run)),
-                Write("INSERT INTO runs VALUES (?, 'job-many', 'node-a', 'inst-a', 1)", (run,)),
+                Write("INSERT INTO runs (run_id, owner_job, node, installation, created_generation) VALUES (?, 'job-many', 'node-a', 'inst-a', 1)", (run,)),
             ]
             for assignment, epoch in assignments:
                 writes.append(Write(
