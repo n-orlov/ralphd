@@ -107,7 +107,10 @@ both writes and lists the tokens over the API ([routes](#routes)); the admin soc
   is for display. A narrowed token may do, of its role's actions, those its list names; `healthz` and
   `meta` need no role.
 - **A name** is 1 to 255 bytes of UTF-8, holds nothing shaped like a token, and is unique among unrevoked
-  tokens, expired ones included (`token_name_taken`).
+  tokens that are not void, expired ones included (`token_name_taken`).
+- **A void token** is one that a crash left without its hash
+  ([distributed.md](distributed.md#the-ledger)). It never authenticates and its name is free. It is listed
+  like any token and may be revoked; create another.
 - **Narrowing** takes only actions the role has, or the creation is `bad_request`. `delete` is nobody's.
 - **Delegation.** A creator grants only actions it has itself, its own narrowing counted, or the creation
   is `not_allowed` (`no_wider_delegation`).
@@ -481,7 +484,7 @@ with the reasons of its verb; the table lists those the API's routes add or shar
 | 404 | `not_found` | a history read of what the run directory has not, or of a file that is none of the operation's own |
 | 404 | `not_recorded` | a history read of what a run that records no history does not hold |
 | 409 | `command_id_reused` | the request id is bound to another request or to another principal's |
-| 409 | `token_name_taken` | a creation under the name of an unrevoked token |
+| 409 | `token_name_taken` | a creation under the name of an unrevoked token that is not void |
 | 413 | `body_too_large` | a body over `max_body_bytes`; the connection is closed after it |
 | 415 | `content_type_not_json` | a write whose content type is not `application/json` |
 | 416 | `range_not_satisfiable` | a [download](#artifacts) of a range that holds no byte of the artifact |

@@ -1,5 +1,5 @@
 """The witnesses of the ledger's guards, ``journal_first``, ``mark_before_effect``, ``tried_before_journal``,
-``second_change_fatal`` and ``journal_repeats_catalogue``: a ledger with journal and mark over the stores of
+``second_change_fatal``, ``journal_repeats_catalogue`` and ``no_credential_journalled``: a ledger with journal and mark over the stores of
 `test_crash_points.py`."""
 
 from __future__ import annotations
@@ -13,8 +13,9 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
-from ralphd.dist.controller import audit, writes
+from ralphd.dist.controller import audit, tokens, writes
 from ralphd.dist.controller.controller import Controller
+from ralphd.dist.controller.ledger import Decision
 from ralphd.dist.controller.refusals import Refusals
 from ralphd.dist.store import catalogue as store
 from ralphd.dist.store import mark, startup
@@ -100,6 +101,25 @@ def test_guard_second_change_fatal(stores, variant: str) -> None:
             pass
 
     assert died, "drain: a second change failed and the controller ran on, the frames of the first never sent"
+
+
+@pytest.mark.parametrize("variant", ["a_token_made_through_the_ledger"])
+def test_guard_no_credential_journalled(stores, agreeing_stores, variant: str) -> None:
+    ledger = stores.ledger()
+    minted = tokens.mint(ledger.read(lambda view: view.catalogue_id))
+
+    def made(view):
+        return Decision([tokens.row_of(
+            view, minted, name="ci", role="viewer", actions=None, creator="local", created_at=1, expires_at=2,
+        )])
+
+    with nominated.transition():
+        ledger.transition(made)
+
+    leaked = tokens.sha256(minted.token).encode() in Path(stores.paths.journal).read_bytes()
+    if leaked:
+        agreeing_stores.damaged(stores.paths.catalogue)  # a journal with a credential repeats no catalogue
+    assert not leaked, "leak: the journal holds a token's digest"
 
 
 @pytest.mark.parametrize("variant", ["counted_refusals_between_changes"])

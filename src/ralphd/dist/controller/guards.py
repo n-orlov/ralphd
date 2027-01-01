@@ -38,7 +38,7 @@ DRAIN = "drain"
 AUDIT = "audit"  # a write took effect without its audit row, or under another action's (PRD B.1, B.7)
 MINT = "mint"  # a start made a credential that it must not (PRD B.6)
 KEY = "key"  # a worker took as current a key that the controller had not accepted (PRD C.1)
-LEAK = "leak"  # a credential went to a controller it was not meant for (PRD G.1)
+LEAK = "leak"  # a credential went where it must not: to another controller (PRD G.1), into the journal (P.2.5)
 # a rule of the run service did not hold: a frame of it took a1's path (E.1), a link's credit account did
 # not balance, a call's deadline, disposal or one ending did not apply (E.2), or the shared connection's
 # writer let one kind of frame take another's place (E.3), or an operation served another file (E.4)
@@ -447,6 +447,7 @@ FENCING_GUARDS: dict[str, tuple[Witness, ...]] = {
         ),
     ),
     "mark_before_effect": (_row("ledger", "mark_before_effect", "two_changes_and_their_frames", DRAIN),),
+    "no_credential_journalled": (_row("ledger", "no_credential_journalled", "a_token_made_through_the_ledger", LEAK),),
     "offline_same_table": (
         _row("table", "offline_same_table", "a_rolled_back_journal", REFUSAL)._replace(
             codes=("journal_rolled_back",)

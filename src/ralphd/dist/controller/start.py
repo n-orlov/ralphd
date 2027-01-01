@@ -238,10 +238,36 @@ def open_catalogue(catalogue: str, *, also: upgrading.Also | None = None, **seam
     return conn
 
 
-def open_for_recovery(catalogue: str, token_file: str, **seams: Any) -> sqlite3.Connection:
+@contextlib.contextmanager
+def _as_started(copy: sqlite3.Connection, pending: journal_mod.Entry | None) -> Iterator[sqlite3.Connection]:
+    """`copy`, a private copy of the catalogue, as the start will have it: where the catalogue is one entry
+    behind (row 14), with that `pending` entry applied, on a copy in memory. So a token file is judged by what
+    the entry leaves, and what is refused of it is refused before anything is written."""
+    if pending is None:
+        yield copy
+        return
+    with contextlib.closing(sqlite3.connect(":memory:", isolation_level=None)) as ahead:
+        copy.backup(ahead)
+        startup.apply_entry(ahead, pending)
+        yield ahead
+
+
+def _pending(judged: Judged) -> journal_mod.Entry | None:
+    """The journal's entry that the catalogue does not hold yet, which the start or the recovery applies."""
+    found, verdict = judged
+    if verdict.action != startup.APPLY_LAST_ENTRY:
+        return None
+    assert isinstance(found.journal, journal_mod.Reading)
+    return found.journal.entries[-1]
+
+
+def open_for_recovery(
+    catalogue: str, token_file: str, *, pending: journal_mod.Entry | None = None, **seams: Any
+) -> sqlite3.Connection:
     """The offline recovery's open, under the lock: a catalogue that passes the classification and the
     consistency check, holds this build's schema version, which nothing here changes, and whose token
-    file `first_admin.check_new` takes. A refusal leaves every file as it was."""
+    file `first_admin.check_new` takes, once the `pending` entry is applied. A refusal leaves every file as
+    it was."""
 
     latest = store.latest_version(seams.get("migrations", store.MIGRATIONS))
 
@@ -253,7 +279,8 @@ def open_for_recovery(catalogue: str, token_file: str, **seams: Any) -> sqlite3.
                 " and a recovery migrates nothing",
             )
         assert found.catalogue_id is not None
-        first_admin.check_new(copy, found.catalogue_id, token_file)
+        with _as_started(copy, pending) as started:
+            first_admin.check_new(started, found.catalogue_id, token_file)
         return found
 
     verdict = consistency.inspect(catalogue, then=then, **seams)[0]
@@ -455,7 +482,7 @@ def _will_upgrade(catalogue: str, config: dict[str, Any], seams: dict[str, Any],
     if config["auth"] == "token" and (
         settles or (upgrades and found.catalogue.schema_version == startup.B1_SCHEMA)
     ):
-        _open_checks(catalogue, _first_admin_file(config), seams)
+        _open_checks(catalogue, _first_admin_file(config, _pending(judged)), seams)
     return upgrades
 
 
@@ -475,10 +502,11 @@ def _upgrade(judged: Judged, stores: Stores, seams: dict[str, Any]) -> None:
         ) from None
 
 
-def _first_admin_file(config: dict[str, Any]) -> upgrading.Also:
+def _first_admin_file(config: dict[str, Any], pending: journal_mod.Entry | None = None) -> upgrading.Also:
     def check(copy: sqlite3.Connection, found: cls.Classification) -> None:
         assert found.catalogue_id is not None and found.schema_version is not None
-        first_admin.check(copy, found.catalogue_id, found.schema_version, config[first_admin.KEY])
+        with _as_started(copy, pending) as started:
+            first_admin.check(started, found.catalogue_id, found.schema_version, config[first_admin.KEY])
 
     return check
 
@@ -598,7 +626,7 @@ def _recover(
                 f"an upgrade is unfinished: an ordinary start continues it{startup.UNCHANGED}",
             )
         try:
-            conn = open_for_recovery(catalogue, token_file, **seams)
+            conn = open_for_recovery(catalogue, token_file, pending=_pending(judged), **seams)
             try:
                 _settle(judged, stores, seams)  # every refusal is behind
                 with _records(judged, stores) as records:

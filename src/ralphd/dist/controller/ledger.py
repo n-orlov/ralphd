@@ -16,7 +16,7 @@ the audit rows of the counted-refusal writer's transitions are among that.
 
 The journal repeats the catalogue (P.2.4). A row's number that SQLite would choose by itself is chosen
 in the decision (`View.number`), and a statement that stores a credential is journalled in its second
-form (`Write.void`), which holds none (P.2.5).
+form (`Write.void`), which holds none (P.2.5) [``no_credential_journalled``].
 
 A decision may ask for a second one (P.2.7), which starts once the first is committed; the effects of
 both are handed back after the second. A failure in it ends the process [``second_change_fatal``].
@@ -345,7 +345,8 @@ class Ledger:
                     noted = _Writes(uncounted)
                     conn.set_authorizer(noted.note)  # expires a prepared statement, so it is asked again
                     conn.execute(write.sql, write.params)
-                    held = write.journalled
+                    # P.2.5: disabled, the journal gets the statement as it is, with the credential it stores
+                    held = write.journalled if seam.enabled("no_credential_journalled") else write
                     statements.append(journal_mod.Statement(held.sql, tuple(held.params), noted.counted))
                 conn.set_authorizer(_anything)
                 counted = bool(facts) or any(one.counted for one in statements)

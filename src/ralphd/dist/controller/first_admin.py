@@ -13,6 +13,11 @@ crash between publishing and committing leaves: a regular file of this user's, m
 link, holding a token of this catalogue whose id the catalogue does not know. That token is adopted.
 Anything else is `FileUnsafe`, with nothing changed; a second link is so under any name.
 
+One file is replaced, by a rename over it (P.2.5). A crash between the journal's mark and the catalogue
+leaves the published token **void**: it never authenticates and sets no first-admin mark. A start replaces
+a file that passes the same checks and holds this catalogue's id and the token id of a void first-admin
+row. The recovery does so where the void row is one of its own.
+
 A start that also has to migrate asks `check` of the classified copy first, so that it refuses before
 the migration.
 
@@ -37,6 +42,7 @@ from ralphd.dist.controller.ledger import Decision, Ledger, View, Write
 from ralphd.dist.controller.writes import now
 from ralphd.dist.protocol import seam
 from ralphd.dist.protocol.durable import REAL, Filesystem
+from ralphd.dist.store import startup
 
 UNSAFE = "first_admin_file_unsafe"
 KEY = "first_admin_file"
@@ -59,6 +65,12 @@ def _marked(look: Any) -> bool:
 
 def _known(look: Any) -> frozenset[str]:
     return frozenset(row[0] for row in look.execute("SELECT token_id FROM api_tokens").fetchall())
+
+
+def _voided(look: Any, by: audit.Principal) -> frozenset[str]:
+    """The void tokens that `by` made: what a crash between the mark and the catalogue leaves of each."""
+    found = look.execute("SELECT token_id FROM api_tokens WHERE void = 1 AND creator = ?", (by.id,))
+    return frozenset(row[0] for row in found.fetchall())
 
 
 def _leftovers(path: str, fs: Filesystem) -> list[str]:
@@ -101,12 +113,15 @@ def _content(path: str) -> bytes:
         os.close(fd)
 
 
-def _examine(path: str, catalogue_id: str, known: frozenset[str], fs: Filesystem) -> tokens.Minted | None:
-    """The token to adopt from the file at `path`; ``None`` when there is none; else `FileUnsafe`."""
+def _examine(
+    path: str, catalogue_id: str, known: frozenset[str], void: frozenset[str], fs: Filesystem
+) -> tuple[tokens.Minted | None, bool]:
+    """The token to adopt from the file at `path`, and whether the file is to be replaced, as one that holds
+    a token of `void` is; neither when there is no file; else `FileUnsafe`."""
     try:
         found = fs.lstat(path)
     except FileNotFoundError:
-        return None
+        return None, False
     why = _problem(found)
     if why is None:
         data = _content(path)
@@ -116,17 +131,21 @@ def _examine(path: str, catalogue_id: str, known: frozenset[str], fs: Filesystem
             why = "does not hold a token"
         elif named[0] != catalogue_id:
             why = "holds another controller's token"
+        elif named[1] in void:
+            return None, True
         elif named[1] in known:
             why = "holds a token the catalogue already knows"
         else:
-            return tokens.Minted(named[1], token)
+            return tokens.Minted(named[1], token), False
     raise FileUnsafe(f"{path} {why}")
 
 
-def _look(path: str, catalogue_id: str, known: frozenset[str], fs: Filesystem) -> tuple[list[str], tokens.Minted | None]:
-    """The leftovers to remove and the token to adopt; changes nothing."""
+def _look(
+    path: str, catalogue_id: str, known: frozenset[str], void: frozenset[str], fs: Filesystem
+) -> tuple[list[str], tokens.Minted | None, bool]:
+    """The leftovers to remove, the token to adopt and whether the file is to be replaced; changes nothing."""
     try:
-        return _leftovers(path, fs), _examine(path, catalogue_id, known, fs)
+        return _leftovers(path, fs), *_examine(path, catalogue_id, known, void, fs)
     except OSError as exc:
         raise FileUnsafe(f"{path} cannot be examined: {exc}") from None
 
@@ -142,13 +161,17 @@ def check(conn: sqlite3.Connection, catalogue_id: str, version: int, path: str |
     migrated = version > 1  # version 1 has neither the mark nor a token
     if migrated and _marked(conn):
         return
-    _look(_needed(path), catalogue_id, _known(conn) if migrated else frozenset(), fs)
+    # a catalogue of b1's version has no void token
+    void = _voided(conn, audit.BOOTSTRAP) if version > startup.B1_SCHEMA else frozenset()
+    _look(_needed(path), catalogue_id, _known(conn) if migrated else frozenset(), void, fs)
 
 
-def publish(path: str, catalogue_id: str, known: frozenset[str], fs: Filesystem = REAL) -> tokens.Minted:
+def publish(
+    path: str, catalogue_id: str, known: frozenset[str], fs: Filesystem = REAL, *, void: frozenset[str] = frozenset()
+) -> tokens.Minted:
     """The token that is durably in the file at `path` when this returns: the one a crash left there,
-    or a new one. Its caller commits it."""
-    leftovers, adopted = _look(path, catalogue_id, known, fs)
+    or a new one, which also takes the place of a file that holds a token of `void`. Its caller commits it."""
+    leftovers, adopted, replaces = _look(path, catalogue_id, known, void, fs)
     for there in leftovers:
         fs.unlink(there)
     directory = os.path.dirname(path)
@@ -162,7 +185,7 @@ def publish(path: str, catalogue_id: str, known: frozenset[str], fs: Filesystem 
         finally:
             fs.close(fd)
         try:
-            fs.rename_new(temporary, path)
+            (fs.rename if replaces else fs.rename_new)(temporary, path)
         except FileExistsError:
             fs.unlink(temporary)
             raise FileUnsafe(f"{path} appeared while it was being written") from None
@@ -172,7 +195,7 @@ def publish(path: str, catalogue_id: str, known: frozenset[str], fs: Filesystem 
 
 def check_new(conn: sqlite3.Connection, catalogue_id: str, path: str, fs: Filesystem = REAL) -> None:
     """Refuse, changing nothing, what `recover` would refuse of the catalogue `conn` reads."""
-    _look(path, catalogue_id, _known(conn), fs)
+    _look(path, catalogue_id, _known(conn), _voided(conn, audit.OFFLINE), fs)
 
 
 def _commit(
@@ -209,16 +232,20 @@ def _commit(
 
 def start_step(controller: Controller, ledger: Ledger, path: str | None, fs: Filesystem = REAL) -> None:
     """The step of a start with ``auth: token``, before anything is served."""
-    marked, catalogue_id, known = ledger.read(lambda view: (_marked(view), view.catalogue_id, _known(view)))
+    marked, catalogue_id, known, void = ledger.read(
+        lambda view: (_marked(view), view.catalogue_id, _known(view), _voided(view, audit.BOOTSTRAP))
+    )
     if marked and seam.enabled("no_token_per_restart"):
         return
-    minted = publish(_needed(path), catalogue_id, known, fs)
+    minted = publish(_needed(path), catalogue_id, known, fs, void=void)
     _commit(controller, ledger, minted, audit.BOOTSTRAP, ACTION, NAME)
 
 
 def recover(controller: Controller, ledger: Ledger, path: str, fs: Filesystem = REAL) -> str:
     """Publish a new admin token to `path` and commit it; its id."""
-    catalogue_id, known = ledger.read(lambda view: (view.catalogue_id, _known(view)))
-    minted = publish(path, catalogue_id, known, fs)
+    catalogue_id, known, void = ledger.read(
+        lambda view: (view.catalogue_id, _known(view), _voided(view, audit.OFFLINE))
+    )
+    minted = publish(path, catalogue_id, known, fs, void=void)
     _commit(controller, ledger, minted, audit.OFFLINE, RECOVERY, f"{RECOVERY_NAME}-{minted.token_id}")
     return minted.token_id

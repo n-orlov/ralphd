@@ -77,7 +77,8 @@ def named(presented: str, prefix: str = PREFIX) -> tuple[str, str] | None:
 
 
 def match(view: View, presented: str) -> Stored | None:
-    """The token that `presented` is, by its id and its digest; ``None`` when it is none of ours."""
+    """The token that `presented` is, by its id and its digest; ``None`` when it is none of ours. A void
+    token has no digest and is none (P.2.5)."""
     found = named(presented)
     if found is None:
         return None
@@ -86,7 +87,7 @@ def match(view: View, presented: str) -> Stored | None:
         "SELECT token_sha256, name, role, actions, expires_at, revoked_at FROM api_tokens WHERE token_id = ?",
         (token_id,),
     )
-    if row is None or not hmac.compare_digest(row[0], sha256(presented)):
+    if row is None or row[0] is None or not hmac.compare_digest(row[0], sha256(presented)):
         return None
     _, name, role, actions, expires_at, revoked_at = row
     narrowed = None if actions is None else frozenset(codec.decode(actions))
@@ -174,7 +175,7 @@ def create(controller: Controller, ledger: Ledger, request: audit.Request) -> di
     """Create the token `request` asks, whose `given` `shape` typed and whose target is its name.
 
     The answer is its ``id``, ``name`` and ``expires_at``, and the first time its ``token``; a retry has
-    no token. Refused: a name an unrevoked token has (``token_name_taken``), an action the role lacks
+    no token. Refused: a name that an unrevoked token has which is not void (``token_name_taken``), an action the role lacks
     and a life over the longest allowed (``bad_request``), and an action the creator lacks
     (``not_allowed``).
     """
@@ -189,7 +190,8 @@ def create(controller: Controller, ledger: Ledger, request: audit.Request) -> di
         if found is not None:
             replay = audit.replay_rows(view, request, at=at, state=found.state)
             return Decision(replay, [writes.Done(found.outcome, replayed=True)])
-        if view.one("SELECT 1 FROM api_tokens WHERE name = ? AND revoked_at IS NULL", (name,)):
+        # a void token occupies no name (P.2.5)
+        if view.one("SELECT 1 FROM api_tokens WHERE name = ? AND revoked_at IS NULL AND void = 0", (name,)):
             raise admin.Refused("token_name_taken")
         if actions is not None and not set(actions) <= policy.grants(role):
             raise admin.Refused("bad_request", "actions holds one the role lacks")

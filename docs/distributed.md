@@ -219,7 +219,7 @@ takes a new key. It is judged in this order, the first refusal winning:
 | # | What is judged | Refusal |
 |---|---|---|
 | 1 | the public key is a valid one, it is the one the `join` named, and the signature is its own | `bad_proof` |
-| 2 | the token is one this controller issued for the `join`'s node name | `enrolment_token_invalid` |
+| 2 | the token is one this controller issued for the `join`'s node name, and not a [void](#the-ledger) one | `enrolment_token_invalid` |
 | 3 | the stop does not stand | `stopped` |
 | 4 | the name is not registered with another identity | `node_registered` |
 | 5 | the identity is not registered under another name | `identity_registered` |
@@ -773,11 +773,14 @@ directory is synced, and only then does the commit happen. The file never has tw
 such a crash left is removed by the next attempt. The filesystem has to support such a rename
 (`renameat2` with `RENAME_NOREPLACE`); on one that does not, the start fails and commits nothing.
 
-A file already at the path is used only as what a crash between publishing and committing leaves: a
-regular file, not a symlink, with one link (a second hard link is refused under any name), owned by the
-service's user, mode `0600`, holding a token of this catalogue whose id the catalogue does not know. That
-token is adopted. Anything else is refused `first_admin_file_unsafe` with nothing changed, and before the
-catalogue is migrated when a migration is due. A start that has to write the file and has no
+A file already at the path is used only as what a crash leaves. It has to be a regular file, not a
+symlink, with one link (a second hard link is refused under any name), owned by the service's user, mode
+`0600`, holding a token of this catalogue. A token whose id the catalogue does not know, left by a crash
+between publishing and committing, is adopted. A file that holds the token id of a
+[void](#the-ledger) first-admin token, left by a crash between the journal's mark and the catalogue, is
+replaced: a new token is published by the same steps, its temporary file renamed over the old one. Anything
+else is refused `first_admin_file_unsafe` with nothing changed, judged by the catalogue as the start will
+have it, its last journal entry applied, and before the catalogue is migrated when a migration is due. A start that has to write the file and has no
 `first_admin_file` is a configuration that cannot be used (exit 2), the message naming the key.
 
 Once the mark is committed no start ever makes a token [`no_token_per_restart`], whether the file is
@@ -810,10 +813,14 @@ so an older catalogue has to be upgraded by a start first. Every other state of 
 a start, by the table, the classification and the consistency check, and the recovery writes nothing while
 an upgrade is unfinished.
 
-The file at `--token-file` is judged as `first_admin_file` is: it has to be new, or what a recovery that
-crashed between publishing and committing left, which is adopted. So after an interrupted recovery, run
-the same command again. It is refused `first_admin_file_unsafe` when the earlier run had committed: the
-token in the file is then usable as it is. A new path always makes another token.
+The file at `--token-file` is judged as `first_admin_file` is: it has to be new, or what an interrupted
+recovery left. A token that the catalogue does not know yet is adopted. A [void](#the-ledger) token that a
+recovery made, left by a crash between the journal's mark and the catalogue, is replaced; a void first-admin
+token is not, nor is a recovery's void token a file that a start replaces. So after an interrupted recovery,
+run the same command again. It is refused `first_admin_file_unsafe` when the earlier run had committed: the
+token in the file is then usable as it is. A new path always makes another token. A catalogue that is one
+entry behind the journal gets that entry applied first, and any other refusal of the start leaves the
+recovery writing nothing.
 
 ### The worker listener
 
@@ -1220,7 +1227,20 @@ audit numbers that counted refusals took are gaps in a replay.
 A credential is never journalled. A statement that stores a token's SHA-256, in `api_tokens` or
 `enrolment_tokens`, is journalled in a second form: the same row with no hash and `void`, and a void
 enrolment token is `closed`. The statement that sets the first admin's mark is journalled so that it sets
-none. So a catalogue that gets such an entry applied after a crash holds a void token with its audit row.
+none. So the journal, the mark and their temporary files hold no token, no private key and no hash of
+either [`no_credential_journalled`].
+
+A crash between the mark and the catalogue leaves a token void: the start that applies the entry writes the
+row, with its audit row, but no hash. A void token is closed. It never authenticates, and presented it is an
+unknown token, an enrolment token `enrolment_token_invalid`. It occupies no name: the next creation under
+an API token's name is accepted, and a void enrolment token is not the open one of its node. Its request's
+retry answers as any retry does, without a token, so the caller asks again under a new request id. It stays
+listed like any token and may be revoked. The two files that hold a token are replaced
+([the first admin's](#the-first-admins-token), [the recovery's](#recovering-an-admin-token)).
+
+A key has no second form: a registration, a rotation, a revocation and a key's death count from their
+entry. After a crash that the entry survived, the next start refuses the old key; after one that it did not,
+the keys are as before and the request, asked again, is carried out.
 
 A counted change goes in this order, under the one lock:
 
@@ -3453,6 +3473,7 @@ The guards of the journal and of the fencing of launches are a third inventory:
 | refusal: `mark_behind` | [`crash_never_refuses`] |
 | refusal: `catalogue_old` | [`predecessor_fits`] |
 | refusal: `journal_rolled_back` | [`offline_same_table`] |
+| leak: a credential was written into the journal | [`no_credential_journalled`] |
 
 A guard whose kill is none of those has a category named for what breaks:
 

@@ -323,6 +323,8 @@ NOMINATED_FENCING: dict[tuple[str, str], str] = {
         "drain: after counted refusals between counted changes, the journal does not repeat the catalogue",
     ("mark_before_effect", "two_changes_and_their_frames"):
         "drain: frames were sent of changes that the mark does not count",
+    ("no_credential_journalled", "a_token_made_through_the_ledger"):
+        "leak: the journal holds a token's digest",
     ("tried_before_journal", "a_change_the_catalogue_refuses"):
         "drain: a change that the catalogue refuses reached the journal, and no start takes the stores",
     ("second_change_fatal", "a_second_decision_that_raises"):

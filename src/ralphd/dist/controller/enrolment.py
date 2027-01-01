@@ -195,7 +195,8 @@ def revoke(controller: Controller, ledger: Ledger, request: audit.Request) -> di
 
 
 def _presented(view: View, offer: Offer) -> tuple[str, str, int, str | None] | None:
-    """The token of `offer`'s node name that `offer.token` is, else ``None``."""
+    """The token of `offer`'s node name that `offer.token` is, else ``None``; a void one has no digest and
+    is none (P.2.5)."""
     found = tokens.named(offer.token, PREFIX)
     if found is None:
         return None
@@ -204,7 +205,9 @@ def _presented(view: View, offer: Offer) -> tuple[str, str, int, str | None] | N
         "SELECT token_sha256, node, state, expires_at, key_id FROM enrolment_tokens WHERE token_id = ?",
         (token_id,),
     )
-    if row is None or not hmac.compare_digest(row[0], tokens.sha256(offer.token)) or row[1] != offer.name:
+    if row is None or row[0] is None or row[1] != offer.name:
+        return None
+    if not hmac.compare_digest(row[0], tokens.sha256(offer.token)):
         return None
     return token_id, row[2], row[3], row[4]
 

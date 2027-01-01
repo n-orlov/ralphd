@@ -701,7 +701,7 @@ CALLS: dict[str, str] = {
     "controller.assignments._assign": "!stop_admission !hold_admission !owner_check",
     "controller.ledger.Ledger.transition": "Ledger._locked*2 Ledger._commit*2 !ledger_atomic",
     "controller.ledger.Ledger._commit": ".decide Ledger._commit Ledger._journal*2 store.startup.set_position"
-    " !tried_before_journal !second_change_fatal",
+    " !tried_before_journal !no_credential_journalled !second_change_fatal",
     "controller.ledger.Ledger._journal": "Ledger._move_mark*2 !journal_first",
     "controller.ledger.Ledger._move_mark": "!mark_before_effect",
     "controller.ledger.Ledger.read": "Ledger._locked .look",
@@ -1137,7 +1137,7 @@ ENTRIES: dict[str, str] = {
         "first_binding_needs_empty_manifest first_tuple_final frame_agrees_with_launcher header_before_withdrawal "
         "held_evidence_still_judged hold_admission holds_never_lift id_bound_once impostor_refused "
         "journal_lock judged_in_one_step key_current_at_admission ledger_atomic "
-        "journal_first mark_before_effect second_change_fatal tried_before_journal "
+        "journal_first mark_before_effect no_credential_journalled second_change_fatal tried_before_journal "
         "crash_never_refuses offline_same_table predecessor_fits "
         "link_order live_vs_completion_pending live_vs_never_started lock_read_by_holder manifest_digest_check "
         "manifest_self_consistent missing_check_own_only missing_record_after_tuple missing_record_holds "
@@ -1416,7 +1416,7 @@ ALONE: dict[str, str] = {
     " controller.ledger.Ledger._abandon",
     ".executescript": "",
     ".executemany": "",
-    ".backup": "store.backup.backup",
+    ".backup": "store.backup.backup controller.start._as_started",  # the latter of a private copy, into memory
     ".?": "",
     "store.catalogue.create_catalogue": "store.initialise._make_catalogue"
     " store.reading._made",
@@ -1425,7 +1425,8 @@ ALONE: dict[str, str] = {
     " controller.start.open_for_recovery store.backup.backup store.reading._fits"
     " controller.start._settle store.from_b1._finish store.from_b1._check_repeats",  # the latter on a private copy
     "controller.start.open_catalogue": "_start",
-    "store.startup.apply_entry": "apply_last_entry store.reading._fits",  # the latter on a private copy
+    # the latter two on a private copy
+    "store.startup.apply_entry": "apply_last_entry store.reading._fits controller.start._as_started",
     "store.startup.set_position": "apply_entry store.initialise._make_catalogue store.reading._made"
     " controller.ledger.Ledger._commit store.from_b1._finish",
     "store.startup.apply_last_entry": "controller.start._settle",
