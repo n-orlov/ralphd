@@ -3,12 +3,16 @@
 The journal and the mark lie on a `CrashFilesystem`, the catalogue of this wave beside them. The product
 does not build its ledger with them yet, so `Disk` does, and its `start` is what the start table of P.3
 has a start do. What a test judges by is the journal and the frames sent.
+
+A kill is a process of its own that SIGKILL ends (P.14): it closes nothing, its open catalogue transaction
+included, and the test's process starts on what it left. A failed operation is one of the test's own process.
 """
 
 from __future__ import annotations
 
 import functools
 import os
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -27,12 +31,12 @@ from ralphd.dist.store import initialise, journal, mark, startup
 from ralphd.dist.store import reading as reading_of
 from ralphd.testing.distfake import crashes
 from ralphd.testing.distfake.clock import FakeClock
-from ralphd.testing.distfake.crashes import LOST, CrashFilesystem, Killed, Loss
+from ralphd.testing.distfake.crashes import KILL, LOST, CrashFilesystem, Loss
 from tests.event_wait import wait_bound
 
 pytestmark = pytest.mark.component
 
-KEPT = Loss("kept", names=True)
+ROOT = Path(__file__).parents[3]
 
 
 class Died(Exception):
@@ -100,21 +104,28 @@ def register(name: str = "node-a", *, then=None, effects=None):
     return decide
 
 
+_DOOMED = "from tests.component.distributed.test_crash_points import doomed; doomed()"
+
+
 class Disk:
-    """A controller's stores under `root`, as `--init` makes them, and one process after another on them."""
+    """A controller's stores under `root`, which `--init` makes where there are none, and one process after
+    another on them."""
 
     def __init__(self, root: Path, filesystem: type[CrashFilesystem] = CrashFilesystem) -> None:
         disk = root / "disk"
-        for directory in (disk / "marks", disk / "journal", root / "state"):
-            directory.mkdir(parents=True, mode=0o700)
         self.paths = startup.Paths(
             mark.path_in(str(disk / "marks")), journal.path_in(str(disk / "journal")),
             str(root / "state" / "catalogue.db"),
         )
-        initialise.init(self.paths, migrations=store.JOURNALLED, now=lambda: 1)
-        self.fs = filesystem(disk)
+        if not os.path.exists(self.paths.mark):
+            for directory in (disk / "marks", disk / "journal", root / "state"):
+                directory.mkdir(parents=True, mode=0o700)
+            initialise.init(self.paths, migrations=store.JOURNALLED, now=lambda: 1)
+        self.root = root
+        self.fs = filesystem(disk, root / "state" / "unsynced")
         self.clock = FakeClock()
         self.sent: list[str] = []
+        self.emit = self.sent.append
         self.connections: list[sqlite3.Connection] = []
 
     def ledger(self, **catalogue) -> Ledger:
@@ -132,7 +143,19 @@ class Disk:
         """One transition and then its frames, which a kill after the catalogue's commit keeps back."""
         committed = ledger.transition(decide)
         self.fs.reach("committed")
-        self.sent += committed.effects
+        for frame in committed.effects:
+            self.emit(frame)
+
+    def killed(self, kill: str, change: str) -> None:
+        """A process that runs the `change` of CHANGES is killed at the `kill` of KILLS. Its frames are
+        sent, and what it did not sync is not synced."""
+        done = subprocess.run(
+            [sys.executable, "-c", _DOOMED, str(self.root), kill, change],
+            cwd=ROOT, capture_output=True, text=True, timeout=wait_bound(), check=False,
+        )
+        self.sent += done.stdout.splitlines()
+        assert done.returncode == -signal.SIGKILL, done.stderr
+        self.fs = type(self.fs)(self.fs.root, self.root / "state" / "unsynced")
 
     def gone(self) -> None:
         """The process is over: what its catalogue had not committed goes with it."""
@@ -174,10 +197,14 @@ class Disk:
     def nodes(self) -> int:
         return self.row("SELECT COUNT(*) FROM nodes")[0]
 
+    def files(self) -> tuple[int, int]:
+        """The entries of the journal and those the mark counts. The catalogue is not opened for it."""
+        return len(self.entries()), mark.read(self.paths.mark).entries
+
     def left(self) -> tuple[int, int, int]:
         """The entries of the journal, those the mark counts, and the catalogue's position."""
         position, = self.row("SELECT position FROM catalogue_meta")
-        return len(self.entries()), mark.read(self.paths.mark).entries, position
+        return *self.files(), position
 
     def bytes(self) -> tuple[bytes, bytes, tuple]:
         return (
@@ -212,32 +239,61 @@ def in_normal_service(disk: Disk, survived: bool) -> None:
 
 # --- a kill at each point of P.2.2 --------------------------------------------------------------------
 
-# P.14: (the point, what the power loses, whether the change counts)
+# P.14: (the point, what the power loses, the entries of the journal and of the mark that are left of a
+# change that would be the third entry)
 KILLS = {
-    "decided": (crashes.DECIDED, None, False),
-    "decided-power-loss": (crashes.DECIDED, LOST, False),
-    "appended-whole": (crashes.APPENDED, None, True),
-    "appended-lost": (crashes.APPENDED, LOST, False),
-    "appended-torn": (crashes.APPENDED, Loss("torn"), False),
-    "appended-kept-by-the-power-loss": (crashes.APPENDED, Loss("kept"), True),
-    "journalled": (crashes.JOURNALLED, None, True),
-    "journalled-power-loss": (crashes.JOURNALLED, LOST, True),
-    "marked": (crashes.MARKED, None, True),
-    "marked-power-loss": (crashes.MARKED, LOST, True),
-    "committed": (crashes.COMMITTED, None, True),
-    "committed-power-loss": (crashes.COMMITTED, LOST, True),
+    "decided": (crashes.DECIDED, None, (2, 2)),
+    "decided-power-loss": (crashes.DECIDED, LOST, (2, 2)),
+    "appended-whole": (crashes.APPENDED, None, (3, 2)),
+    "appended-lost": (crashes.APPENDED, LOST, (2, 2)),
+    "appended-torn": (crashes.APPENDED, Loss("torn"), (2, 2)),
+    "appended-kept-by-the-power-loss": (crashes.APPENDED, Loss("kept"), (3, 2)),
+    "journalled": (crashes.JOURNALLED, None, (3, 2)),
+    "journalled-power-loss": (crashes.JOURNALLED, LOST, (3, 2)),
+    "marked": (crashes.MARKED, None, (3, 3)),
+    "marked-power-loss": (crashes.MARKED, LOST, (3, 3)),
+    "committed": (crashes.COMMITTED, None, (3, 3)),
+    "committed-power-loss": (crashes.COMMITTED, LOST, (3, 3)),
 }
 
 
-@pytest.mark.parametrize("point, loss, survives", KILLS.values(), ids=KILLS)
-def test_a_kill_at_each_point_of_the_order_leaves_what_p14_says(disk, point, loss, survives) -> None:
-    disk.send(disk.ledger(), register("node-b"))
-    disk.fs.arm(point, loss)
+def a_change(disk: Disk, arm) -> None:
+    """Killed in the one change, after another that was sent."""
+    ledger = disk.ledger()
+    disk.send(ledger, register("node-b"))
+    arm(nth=1)
+    disk.send(ledger, register())
 
-    with pytest.raises((Died, Killed)):
-        disk.send(disk.ledger(), register())
 
-    assert disk.fs.crashed == [point.name]
+def a_second_change(disk: Disk, arm) -> None:
+    """Killed in the second change that the first asked for (P.2.7)."""
+    # the second time the point is passed; `committed` is reached only once, after both
+    arm(nth=1 if arm.args[0] == crashes.COMMITTED else 2)
+    disk.send(disk.ledger(), register(then=register("node-b")))
+
+
+CHANGES = {change.__name__: change for change in (a_change, a_second_change)}
+
+
+def doomed() -> None:
+    """The process of `Disk.killed`. It prints the frames it sends."""
+    root, kill, change = sys.argv[1:]
+    disk = Disk(Path(root))
+    disk.emit = functools.partial(print, flush=True)
+    point, loss, _ = KILLS[kill]
+    CHANGES[change](disk, functools.partial(disk.fs.arm, point, loss, end=KILL))
+
+
+@pytest.mark.parametrize("kill", KILLS)
+def test_a_kill_at_each_point_of_the_order_leaves_what_p14_says(disk, kill) -> None:
+    point, loss, files = KILLS[kill]
+
+    disk.killed(kill, "a_change")
+
+    assert disk.files() == files
+    torn = journal.read(disk.paths.journal).bad is not None
+    assert torn is (loss == Loss("torn"))
+    survives = files[0] == 3
     behind = survives and point != crashes.COMMITTED
     assert disk.start() == (startup.APPLY_LAST_ENTRY if behind else startup.START)
     in_normal_service(disk, survives)
@@ -514,19 +570,20 @@ def test_a_second_change_cannot_ask_for_a_third(disk) -> None:
     assert disk.sent == []
 
 
-@pytest.mark.parametrize("point", crashes.P22, ids=[point.name for point in crashes.P22])
-def test_a_kill_in_the_second_change_sends_nothing_of_the_first(disk, point) -> None:
-    # the second time the point is passed; the catalogue's commit is reached only once, after both
-    disk.fs.arm(point, nth=1 if point == crashes.COMMITTED else 2)
-    ledger = disk.ledger()
+KILLS_WITHOUT_A_LOSS = {point.name: kill for kill, (point, loss, _) in KILLS.items() if loss is None}
 
-    with pytest.raises((Died, Killed)):
-        disk.send(ledger, register(then=register("node-b")))
+
+@pytest.mark.parametrize("kill", KILLS_WITHOUT_A_LOSS.values(), ids=KILLS_WITHOUT_A_LOSS)
+def test_a_kill_in_the_second_change_sends_nothing_of_the_first(disk, kill) -> None:
+    files = KILLS[kill][2]
+
+    disk.killed(kill, "a_second_change")
 
     assert disk.sent == []
+    assert disk.files() == files
     disk.start()
-    assert disk.facts() == (["node-a"] if point == crashes.DECIDED else ["node-a", "node-b"])
-    assert disk.left() == (len(disk.facts()) + 1,) * 3
+    assert disk.facts() == (["node-a"] if files[0] == 2 else ["node-a", "node-b"])
+    assert disk.left() == (files[0],) * 3
 
 
 @pytest.mark.parametrize("fails", [False, True], ids=["both-commit", "the-second-raises"])
@@ -535,7 +592,19 @@ def test_a_ledger_without_a_journal_ignores_facts_and_runs_the_second_change(dis
     conn = store.open_connection(disk.paths.catalogue)
     disk.connections.append(conn)
     ledger = Ledger(conn, die=die)
-    decide = register(then=raising if fails else register("node-b"))
+    unread = []
+
+    def without_a_reading(decide):
+        def deciding(view):
+            with pytest.raises(RuntimeError, match="takes no clock reading"):
+                _ = view.now
+            unread.append(decide)
+            return decide(view)
+
+        return deciding
+
+    second = raising if fails else register("node-b")
+    decide = without_a_reading(register(then=without_a_reading(second)))
 
     if fails:
         with pytest.raises(Died, match="the second decision refuses"):
@@ -546,6 +615,7 @@ def test_a_ledger_without_a_journal_ignores_facts_and_runs_the_second_change(dis
     assert disk.sent == ([] if fails else [registered("node-a"), registered("node-b")])
     assert disk.nodes() == (1 if fails else 2)
     assert len(disk.entries()) == 1
+    assert len(unread) == 2
 
 
 _CHILD = """
@@ -573,7 +643,7 @@ finally:
 def test_a_second_decision_that_raises_ends_the_process_with_commit_failed(disk) -> None:
     done = subprocess.run(
         [sys.executable, "-c", _CHILD, disk.paths.catalogue, disk.paths.journal, disk.paths.mark],
-        cwd=Path(__file__).parents[3], capture_output=True, text=True, timeout=wait_bound(), check=False,
+        cwd=ROOT, capture_output=True, text=True, timeout=wait_bound(), check=False,
     )
 
     assert (done.returncode, done.stdout) == (EXIT_COMMIT_FAILED, ""), done.stderr

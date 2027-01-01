@@ -93,7 +93,8 @@ class View:
 
     @property
     def now(self) -> int:
-        """The clock reading of this change, which its journal entry keeps."""
+        """The clock reading of this change, which its journal entry keeps. A ledger without a journal has
+        no clock, so there this raises."""
         if self._now is None:
             raise RuntimeError("a ledger without a journal takes no clock reading")
         return self._now

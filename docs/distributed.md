@@ -1150,7 +1150,9 @@ whole entry is on the disk the change never happened; from then on it counts, an
 behind gets it applied.
 
 With or without a journal, a decision may ask for a second one, which starts once the first is committed
-and reads the catalogue and the clock anew. The effects of both are handed back after the second commit.
+and reads the catalogue anew. With a journal it also gets a clock reading of its own; a ledger built without
+one has no clock, and a decision that asks it for a reading fails. The effects of both are handed back after
+the second commit.
 Any failure in the second, a refusal of its own decision included, ends the controller
 [`second_change_fatal`]. A second change asks for no third.
 
