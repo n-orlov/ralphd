@@ -1003,11 +1003,10 @@ def test_the_verbatim_artifact_clauses_are_refused_quoted_with_an_alternative():
         assert repr(clause) in error, (source, error)
         # ... and a satisfiable alternative is named
         assert "names a later/final/last commit or its sha" in error, (source, error)
-        assert 'name "the code sha this task lands" once it exists' in error, (
+        assert "name an observable result, or a past sha that exists now" in error, (
             source,
             error,
         )
-        assert "or a past sha this task can already read" in error, (source, error)
 
 
 def test_the_verbatim_artifact_clauses_are_refused_inside_a_longer_criteria():

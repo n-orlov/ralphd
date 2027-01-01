@@ -212,7 +212,8 @@ offending task.
    `successCriteria`, a smuggled `status`, an invalid `estimatedIterations`,
    an estimate past 3 iterations the proposal does not decompose into stage
    tasks, a `<metric> under <target>` clause whose quoted baseline is more
-   than 2x the target with no linked measurement task,
+   than 2x the target with no linked measurement task, a criterion that
+   breaks one of the two criteria rules below,
    a task gated on this run's own
    terminal state) and only then applies it as the plan — if it rejects your
    proposal, you will be re-prompted with the SPECIFIC error and asked to
@@ -369,23 +370,13 @@ lawyered:
 - Order tasks by dependency.
 - Do not start implementing. Do not mark anything completed.
 - If operator steering is present, it overrides the PRD where they conflict.
-- **Criteria must be bounded.** A quantifier over an open set — "every",
-  "each", "all", "no ... anywhere" — is legal in a `successCriteria` clause
-  ONLY when the clause itself enumerates the members it ranges over, or names
-  the single command whose output defines the set (so a verifier checks a
-  closed list or reruns one command, never scans an unbounded phrase space
-  for absence). An unenumerable aspiration ("reject every rephrasing of X",
-  "documents every shipped piece" with the pieces left unnamed) does not
-  become a criterion at all — it goes into the plan's notes as a residual,
-  named as such, for review to weigh later. An unbounded tail is how a
-  task with a green, delivered core still exhausts its validation attempts.
-- **Criteria budget: at most ~5 checkable clauses per task.** More than that
-  is a signal, not a style problem — either the task is not atomic (split it,
-  per the ATOMIC rule above) or some of the clauses are wave-wide standing
-  obligations copied in per task (see the next rule). A task whose criteria
-  need a sixth clause to stay honest should shed a clause into a sibling task
-  or the Standing Rules block before it is written down, not after it fails
-  verification.
+- **Criteria must be bounded and few** (the two rules below). An
+  unenumerable aspiration ("reject every rephrasing of X", "documents every
+  shipped piece" with the pieces left unnamed) does not become a criterion at
+  all — it goes into the plan's notes as a residual, named as such, for review
+  to weigh later. An unbounded tail is how a task with a green, delivered core
+  still exhausts its validation attempts. A task whose criteria need one thing
+  more than the limit sheds it into a sibling task or the Standing Rules block.
 - **Deliverable, not bookkeeping.** A wave-wide obligation that applies to
   every task alike — a boundary check (`git status --porcelain` empty, `HEAD`
   == `origin/main`), a notification-log entry, an operator-discipline rule —
@@ -396,6 +387,7 @@ lawyered:
   criteria budget above without adding anything a worker could not already
   find in the notes.
 
+{{criteria-rules}}
 ## Operator waivers
 
 If this prompt includes an "Operator waivers" section below, treat every waiver

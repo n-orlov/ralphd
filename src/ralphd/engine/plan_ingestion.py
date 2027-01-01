@@ -173,6 +173,48 @@ PHASE_ID_PATTERN = re.compile(r"[a-z0-9-]+")
 
 
 # ---------------------------------------------------------------------------
+# The two criteria rules, as the planning prompt states them (PRD v0.46 R8.3)
+# ---------------------------------------------------------------------------
+
+CRITERIA_RULES_MARKER = "{{criteria-rules}}"
+GOOD_CRITERION_EXAMPLE = (
+    "`POST /orders` returns HTTP status 409 for each of the three duplicate "
+    "cases."
+)
+BAD_CRITERION_EXAMPLE = "All edge cases are handled."
+
+
+def criteria_rules_text() -> str:
+    """The section `planning.md` carries at `CRITERIA_RULES_MARKER`. Its
+    numbers are the lint's own constants."""
+    return f"""## The two rules every `successCriteria` is checked against
+
+The harness checks your proposal against these before anything runs, in a
+project of any language. It changes nothing for you: a plan that breaks a rule
+comes back with every finding, for you to fix.
+
+1. **At most {MAX_CHECKABLE_CLAUSES} things to check per criterion.** How they
+   are counted: a list with markers (`(1) ... (2) ...`, `1.`, bullets) counts
+   one per item, and other text counts one per sentence. Sentences inside an
+   item are not counted again. With more than {MAX_CHECKABLE_CLAUSES}, split the
+   task.
+2. **A quantifier needs a bound.** "every", "each", "all" and "no ... anywhere"
+   pass when the criterion says over what: a number in digits or words, named
+   items, a list, an identifier, path, glob or command in backticks, or
+   something the same criterion has already bounded.
+
+- Good: "{GOOD_CRITERION_EXAMPLE}"
+- Bad: "{BAD_CRITERION_EXAMPLE}" (which ones? name them, count them, or name
+  the command that lists them)
+"""
+
+
+def render_criteria_rules(template: str) -> str:
+    """`template` with `CRITERIA_RULES_MARKER` replaced by the rules."""
+    return template.replace(CRITERIA_RULES_MARKER, criteria_rules_text())
+
+
+# ---------------------------------------------------------------------------
 # Step 2: structural shape validation (deliberately not schema-shaped)
 # ---------------------------------------------------------------------------
 
@@ -1134,11 +1176,13 @@ _NOTIFICATION_OR_HTTP_STATUS_RE = re.compile(
     r"\bnotification\s+ledger\b"
     r"|\bledger\s+entry\b"
     r"|\bnotification\s+inventory\b"
-    # Any mention of an HTTP status at all, modal or not: the verbatim
-    # v0.17-a4 clause "every task appends endpoint, substance, and
-    # observed HTTP status" carries no modal, and task 013's validation
-    # rounds faulted the modal-only form as materially underinclusive.
-    r"|\bHTTP\s+status\b"
+    # An HTTP status that a TASK or a send is to record ("every task appends
+    # endpoint, substance, and observed HTTP status"). The status code the
+    # product returns is an ordinary thing to require (PRD v0.46 R8.2).
+    r"|(?:\b(?:every|each|this|the)\s+task(?:\s+\d+)?\s+(?:appends?|records?|logs?)"
+    r"|\btask\s+\d+\s+(?:appends?|records?|logs?)"
+    r"|\bsend\b[^.;!?]{0,40}\b(?:append|record|log)s?)\b"
+    r"[^.;!?]{0,80}\bHTTP\s+status\b"
     # ... and a *send* obligation, however worded. Scoped to a sending
     # verb beside the notification, so the bare factual mention "The
     # notification is logged." (a filler clause several existing
@@ -1181,10 +1225,9 @@ _NOTIFICATION_OR_HTTP_STATUS_RE = re.compile(
 _UNSATISFIABLE_SHAPE_CHECKS: tuple[tuple[re.Pattern, str, str, str], ...] = (
     (
         _LATER_FINAL_LAST_COMMIT_RE,
-        "names a later/final/last commit or its sha, which cannot be "
-        'known until that commit lands -- name "the code sha this task '
-        'lands" once it exists, or a past sha this task can already read',
-        "is recorded at the code sha this task lands",
+        "names a later/final/last commit or its sha, which planning cannot "
+        "know -- name an observable result, or a past sha that exists now",
+        "is checked by the observable result it must show",
         "The report",
     ),
     (
@@ -1200,10 +1243,9 @@ _UNSATISFIABLE_SHAPE_CHECKS: tuple[tuple[re.Pattern, str, str, str], ...] = (
         _RECORD_CITES_OWN_WRITING_COMMIT_RE,
         "requires a record to cite the sha of the commit that writes it, "
         "which is impossible by construction (the hash is computed from "
-        "the tree the commit produces) -- cite the record's own "
-        "report-state sha (its commit's parent) instead, the convention "
-        "`docs/sweep-records.md` already documents",
-        "cites its own report-state sha (the parent of its own commit)",
+        "the tree the commit produces) -- cite a known base, a sha that "
+        "exists now",
+        "cites a known base that exists now",
         "The row",
     ),
     (
@@ -1224,9 +1266,10 @@ _UNSATISFIABLE_SHAPE_CHECKS: tuple[tuple[re.Pattern, str, str, str], ...] = (
     ),
     (
         _NOTIFICATION_OR_HTTP_STATUS_RE,
-        "requires a per-task notification ledger entry or HTTP-status "
-        "record -- sends are engine-recorded and best-effort; no "
-        "criterion may mention a send, a ledger entry or an HTTP status",
+        "requires a per-task notification ledger entry or a record of a "
+        "send's HTTP status -- sends are engine-recorded and best-effort; "
+        "no criterion may require one (the status code the product itself "
+        "returns may be stated)",
         "is left to the engine's own best-effort record",
         "The operator contact",
     ),
@@ -1464,166 +1507,252 @@ def _unsatisfiable_shape_clause(criteria: str) -> tuple[str, str, str] | None:
 # `_CLAUSE_SPLIT_RE`, never the whole criteria string, exactly like every
 # lint above):
 #
-#   (f) an unenumerated universal quantifier -- "every/each/all/no ...
-#       anywhere" ranging over a set whose members are never named and no
-#       single defining command/file bounds it. v0.16's real casualties,
-#       both recovered verbatim from tracked files rather than
-#       reconstructed: task 023's "each shipped piece" (the exact phrase
-#       `plan_review.md:31`'s own "over-constrained criteria" rubric line
-#       names by example), and tasks 012/013's "every rephrasing of X"
-#       (`planning.md:165`'s own "an unenumerable aspiration" example,
-#       `plan_review.md:30`'s "quantifies over an open set" example). The
-#       must-pass sibling this
-#       task's own criteria names by example -- "every test in
-#       tests/test_x.py passes" -- is bounded because it names the single
-#       file that DEFINES the set being quantified over; naming the members
-#       explicitly ("each of tasks 001, 002 and 003") bounds it the other
-#       way. Task 006 (PRD requirement B.2, #135) adds a third, narrower
-#       escape: a clause whose quantifier points BACKWARD with an explicit
-#       anaphor ("each of THEM", "all of THOSE", "every one of THESE",
-#       "the above", "the aforementioned", "such") is bounded if some
-#       OTHER clause of the SAME criteria is itself bounded on its own
-#       merits -- see `_is_anaphorically_bound_elsewhere` below. A bare new
-#       noun phrase with no anaphor ("each shipped piece") is unaffected by
-#       this escape and stays refused even when some unrelated clause
-#       elsewhere happens to be bounded.
-#   (g) a clause-count overrun -- more than `_MAX_CHECKABLE_CLAUSES` (~5)
-#       checkable clauses in one task's criteria, the other half of the
-#       same `plan_review.md` rubric line.
+#   (f) an unbounded universal quantifier -- "every/each/all/no ...
+#       anywhere" over a set the criterion never bounds (v0.16's casualties:
+#       "each shipped piece", "every rephrasing of X");
+#   (g) a clause-count overrun -- more than `MAX_CHECKABLE_CLAUSES` things
+#       to check in one task's criteria.
 #
-# `tests/test_criteria_bound_lint.py` is this task's new module.
+# PRD v0.46 R8.2: both rest only on what planning can know, and hold for any
+# language or test tool. In doubt a criterion passes.
+
+# The PRD's own bound: at most this many things to check per criterion
+# (`plan_review.md`, `planning.md`'s rules section below).
+MAX_CHECKABLE_CLAUSES = 5
+
+# A sentence ends at `.`/`!`/`?` before whitespace or the end of the text.
+_SENTENCE_END_RE = re.compile(r"[.!?]+(?=\s|$)")
+# What a sentence or marker split must not look inside.
+_BACKTICKED_RE = re.compile(r"`[^`\n]*`")
+_ABBREVIATION_RE = re.compile(r"\b(?:e\.g|i\.e|vs|cf|etc)\.", re.IGNORECASE)
+# A list item that opens a line: `1.`, `1)`, `(1)`, `(a)`, `-`, `*`, `•`.
+_LINE_MARKER_RE = re.compile(
+    r"^([ \t]*)(?:\d{1,3}[.)]|\((?:\d{1,3}|[a-z])\)|[-*•+])[ \t]+(?=\S)",
+    re.IGNORECASE | re.MULTILINE)
+# Markers inside running text, which count only as a sequence (1, 2, ...).
+# A bare `1.` is one only at the start or after punctuation, so that
+# "see clause 1. Then clause 2." is no list.
+_INLINE_MARKER_RE = re.compile(
+    r"(?:(?<![\w.(])(?:\((\d{1,2}|[a-z])\)|(\d{1,2})\))"
+    r"|(?:^|(?<=[:;,.] )|(?<=\n))(\d{1,2})\.)(?=\s+\S)")
+
+
+def _masked(text: str) -> str:
+    """`text` with backticked spans and common abbreviations blanked to the
+    same length, so a split on the mask never cuts inside them."""
+    for pattern in (_BACKTICKED_RE, _ABBREVIATION_RE):
+        text = pattern.sub(lambda m: "x" * len(m.group(0)), text)
+    return text
+
+
+def _sentences(text: str, *, keep_fragment: bool = True) -> list[str]:
+    """The sentences of `text`, stripped of their end marks. With
+    `keep_fragment=False` a last piece that ends in no mark is dropped."""
+    found: list[str] = []
+    start = 0
+    for end in _SENTENCE_END_RE.finditer(_masked(text)):
+        found.append(text[start:end.start()])
+        start = end.end()
+    if keep_fragment:
+        found.append(text[start:])
+    return [s.strip() for s in found if s.strip()]
+
+
+def _inline_markers(text: str) -> list[tuple[int, int]]:
+    """The spans of the markers of a list written inside running text: a
+    run `(1) (2) ...`, `(a) (b) ...` or `1. 2. ...` of at least two."""
+    spans: list[tuple[int, int]] = []
+    expected: str | None = None
+    for match in _INLINE_MARKER_RE.finditer(_masked(text)):
+        label = (match.group(1) or match.group(2) or match.group(3)).lower()
+        if (expected is None and label in ("1", "a")) or label == expected:
+            spans.append(match.span())
+            expected = (str(int(label) + 1) if label.isdigit()
+                        else chr(ord(label) + 1))
+    return spans if len(spans) >= 2 else []
+
+
+def _list_parts(criteria: str) -> tuple[str, list[str], str] | None:
+    """`(text before, items, text after)` when `criteria` holds a list with
+    markers, else None. A line that is not indented and follows a blank line
+    ends a line list; any other line belongs to the item above it."""
+    markers = list(_LINE_MARKER_RE.finditer(_masked(criteria)))
+    if markers:
+        indent = min(len(m.group(1)) for m in markers)
+        markers = [m for m in markers if len(m.group(1)) == indent]
+    if len(markers) >= 2:
+        spans = [m.span() for m in markers]
+    else:
+        spans = _inline_markers(criteria)
+    if not spans:
+        return None
+    ends = [start for start, _ in spans[1:]] + [len(criteria)]
+    items = [criteria[after:end].strip() for (_, after), end in zip(spans, ends)]
+    trailing = ""
+    if len(markers) >= 2:
+        split = re.split(r"\n[ \t]*\n(?=\S)", items[-1], maxsplit=1)
+        if len(split) == 2:
+            items[-1], trailing = split
+    return criteria[:spans[0][0]].strip(), items, trailing
+
+
+def _checkable_clauses(criteria: str) -> list[str]:
+    """The things to check in `criteria`: one per item of a list with markers
+    (its sentences are not counted again), one per sentence of other text.
+    The words that only lead into a list count as nothing."""
+    parts = _list_parts(criteria)
+    if parts is None:
+        return _sentences(criteria)
+    before, items, after = parts
+    return (_sentences(before, keep_fragment=False)
+            + [item.rstrip(" .;,") for item in items]
+            + _sentences(after))
+
+
+def _clause_count_overrun(criteria: str) -> tuple[int, str] | None:
+    """None unless `criteria` carries more than `MAX_CHECKABLE_CLAUSES`
+    checkable clauses; otherwise the total count and the first clause past
+    the bound (the offending clause named in the refusal text)."""
+    clauses = _checkable_clauses(criteria)
+    if len(clauses) <= MAX_CHECKABLE_CLAUSES:
+        return None
+    return len(clauses), clauses[MAX_CHECKABLE_CLAUSES]
+
 
 # Quantifier words that range over a SET rather than naming one thing --
 # deliberately NOT "any"/"some", which do not claim universality.
-_UNIVERSAL_QUANTIFIER_WORD_RE = re.compile(r"\b(?:every|each|all)\b", re.IGNORECASE)
+_UNIVERSAL_QUANTIFIER_WORD_RE = re.compile(
+    r"(?<![\w-])(?:every|each|all)(?![\w-])", re.IGNORECASE)
 
-# The PRD's fourth quantifier shape is two words apart: "no ... anywhere" --
-# matched only within one clause (never across a `_CLAUSE_SPLIT_RE`
-# boundary, since the split already happens before this pattern runs).
+# The fourth shape is two words apart: "no ... anywhere".
 _NO_QUANTIFIER_ANYWHERE_RE = re.compile(
-    r"\bno\b[^.!?;]*\banywhere\b", re.IGNORECASE,
-)
+    r"\bno\b[^.!?;]*\banywhere\b", re.IGNORECASE)
 
-# What bounds a quantified set well enough to pass: a single defining
-# command/file (a backticked span, or a bare path with a file extension --
-# "tests/test_x.py", "src/foo/bar.py") named IN THE SAME CLAUSE as the
-# quantifier. `pytest` alone also counts -- it is itself a single defining
-# command with no path required.
-_DEFINING_COMMAND_RE = re.compile(
-    r"`[^`\n]{1,80}`"
-    r"|\b[\w.-]+(?:/[\w.-]+)+\.[A-Za-z0-9]{1,8}\b"
-    r"|\bpytest\b",
-    re.IGNORECASE,
-)
+# Idioms that use those words without ranging over anything.
+_QUANTIFIER_IDIOM_RE = re.compile(
+    r"\b(?:at all|after all|first of all|above all|all the same|each other)\b",
+    re.IGNORECASE)
 
-# What bounds a quantified set the OTHER way: the members are enumerated
-# right there in the clause -- an explicit id/number list ("tasks 001, 002
-# and 003"), a parenthetical/braced list, or an enumeration-announcing word.
-_ENUMERATED_SET_RE = re.compile(
-    r"\bnamely\b"
-    r"|\bspecifically\b"
-    r"|\benumerated\b"
-    r"|\bsuch as\b"
-    r"|\bthe following\b"
-    r"|[({][^()]*,[^()]*[)}]"
-    r"|\b\d{1,4}\s*(?:,\s*(?:and\s+)?\d{1,4}\s*)+(?:and\s+\d{1,4})?\b"
-    r"|\b\d{1,4}\s+and\s+\d{1,4}\b",
-    re.IGNORECASE,
-)
+# One item of a list of names: at most three words.
+_ITEM = r"(?:[\w'\"./-]+(?:[ \t]+[\w'\"./-]+){0,2}?)"
+_SERIES = rf"{_ITEM}(?:,[ \t]*{_ITEM})*,?[ \t]+(?:and|or)[ \t]+{_ITEM}"
 
+# What says over what a quantifier ranges. Backticked text is an identifier,
+# path, glob or command; the others are a bare path or glob, a number, named
+# items and a list. None of them names a language or a tool.
+_BOUND_RES: tuple[re.Pattern, ...] = tuple(
+    re.compile(pattern, re.IGNORECASE) for pattern in (
+        r"`[^`\n]+`",
+        # a path, a file name, a directory or a glob
+        r"\b[\w.*-]+(?:/[\w.*-]+)+\.[A-Za-z0-9]{1,8}\b",
+        r"\b[\w-]{2,}\.[A-Za-z][A-Za-z0-9]{0,4}\b",
+        r"\b[\w.-]{2,}/(?=[\s,.;:)]|$)",
+        r"\*\*|\*\.\w",
+        # a number, in digits or words
+        r"\b\d+\b",
+        r"\b(?:two|three|four|five|six|seven|eight|nine|ten|eleven|twelve"
+        r"|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen"
+        r"|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred"
+        r"|dozen|both)\b",
+        r"(?<!every )(?<!each )(?<!no )(?<!any )\bone\b",
+        # a list, or words that announce one
+        r"\b(?:namely|specifically|enumerated|such as|the following"
+        r"|listed (?:below|above|here))\b",
+        r"[({][^()]*(?:,|\band\b|\bor\b)[^()]*[)}]",
+        # named items: "each of A, B and C", "...: a and b", "A and B each"
+        rf"\b(?:every|each|all)(?:[ \t]+one)?[ \t]+of[ \t]+{_SERIES}",
+        rf"(?::|—|--)[ \t]*{_SERIES}",
+        r"\band[ \t]+(?:the[ \t]+)?[\w-]+[ \t]+(?:each|all)\b",
+    ))
 
-def _is_bounded_quantifier_clause(clause: str) -> bool:
-    """True if `clause` names either a single defining command/file that
-    bounds the quantified set, or enumerates the set's members explicitly
-    -- either escape the PRD's rule allows."""
-    return bool(_DEFINING_COMMAND_RE.search(clause) or _ENUMERATED_SET_RE.search(clause))
-
-
-# Task 006 (PRD requirement B.2, #135): the "elsewhere-bounded-quantifier"
-# rule -- v0.20's real casualty was a clause whose own text carries no
-# bound at all because the bound sits in an EARLIER clause of the SAME
-# criteria ("This commit touches `src/a.py` and `src/b.py`. Each of them
-# gets a new docstring."): `_is_bounded_quantifier_clause` above only ever
-# looks inside the one clause it is given, so that second clause was a
-# hard refusal even though the set it quantifies over is plainly bounded
-# one sentence earlier. The rule stays narrow on purpose, so it cannot be
-# read as disabling the lint (B.2's own text): it fires ONLY when the
-# flagged clause's quantifier points BACKWARD with an explicit anaphor --
-# "them"/"those"/"these"/"the above"/"the aforementioned"/"such" -- never
-# for a bare new noun phrase ("each shipped piece" has no anaphor and stays
-# refused no matter what else the criteria bounds elsewhere). The limit:
-# at most this one other-clause lookup, scoped to the SAME task's criteria
-# string only (never another task's, never the PRD) -- reusing the exact
-# same `_is_bounded_quantifier_clause` test every self-bounded clause
-# already passes, so "bounded" means the identical thing in both places.
+# A quantifier that points back at a set named elsewhere in the criterion.
 _ANAPHORIC_QUANTIFIER_RE = re.compile(
     r"\b(?:every|each|all)\b(?:[^.!?;]{0,40}\bof\b)?[^.!?;]{0,40}\b"
     r"(?:them|those|these|the\s+above|the\s+aforementioned|such)\b",
     re.IGNORECASE,
 )
 
+# Words that are not the quantified noun.
+_NOT_A_NOUN = frozenset(
+    "of the a an these those such its their our this that one single".split())
+_NOUN_END = frozenset(
+    "in on at to for from by with within and or but is are was were be must "
+    "shall should will would can could may might has have does do which that "
+    "who when where while after before".split())
 
-def _is_anaphorically_bound_elsewhere(clause: str, other_clauses: list[str]) -> bool:
-    """True only if `clause` quantifies with a backward-pointing anaphor
-    (them/those/these/the above/the aforementioned/such) AND some OTHER
-    clause of the same criteria is itself bounded on its own merits
-    (`_is_bounded_quantifier_clause`) -- the anaphor is what proves the
-    referent is the SAME already-bounded set rather than a coincidental
-    bound somewhere unrelated in the string."""
-    if not _ANAPHORIC_QUANTIFIER_RE.search(clause):
-        return False
-    return any(_is_bounded_quantifier_clause(other) for other in other_clauses)
+
+def _is_bounded(text: str) -> bool:
+    return any(pattern.search(text) for pattern in _BOUND_RES)
+
+
+def _quantified_words(clause: str) -> set[str]:
+    """The words, in the singular, of the noun phrases `clause` quantifies."""
+    words: set[str] = set()
+    for match in _UNIVERSAL_QUANTIFIER_WORD_RE.finditer(clause):
+        taken = 0
+        for word in re.findall(r"[A-Za-z][\w-]*", clause[match.end():]):
+            lowered = word.lower()
+            if lowered in _NOUN_END or taken == 3:
+                break
+            if lowered in _NOT_A_NOUN:
+                continue
+            taken += 1
+            words.add(lowered[:-1] if lowered.endswith("s") else lowered)
+    return words
+
+
+def _bounded_elsewhere(clause: str, earlier: list[str],
+                       others: list[str]) -> bool:
+    """True if the criterion has already bounded what `clause` quantifies: it
+    points back with "them"/"these"/..., or an earlier bounded clause holds
+    the quantified noun."""
+    if (_ANAPHORIC_QUANTIFIER_RE.search(clause)
+            and any(_is_bounded(o) for o in others)):
+        return True
+    words = _quantified_words(clause)
+    return any(
+        re.search(rf"\b{re.escape(word)}(?:e?s)?\b", other, re.IGNORECASE)
+        for other in earlier if _is_bounded(other) for word in words)
+
+
+def _unbounded_quantifier_clauses(criteria: str) -> list[str]:
+    """Every sentence or list item of `criteria` with an every/each/all/"no
+    ... anywhere" over a set the criterion never bounds. In doubt a clause
+    passes."""
+    parts = _list_parts(criteria)
+    if parts is None:
+        clauses, leading = _sentences(criteria), 0
+    else:
+        before, items, after = parts
+        lead = _sentences(before)
+        # Words that lead into a list say over what by the list itself.
+        leading = len(lead)
+        clauses = lead + items + _sentences(after)
+    found: list[str] = []
+    for index, clause in enumerate(clauses):
+        if index < leading:
+            continue
+        read = _QUANTIFIER_IDIOM_RE.sub(" ", _BACKTICKED_RE.sub("`x`", clause))
+        if not (_UNIVERSAL_QUANTIFIER_WORD_RE.search(read)
+                or _NO_QUANTIFIER_ANYWHERE_RE.search(read)):
+            continue
+        if _is_bounded(clause) or _bounded_elsewhere(
+                clause, clauses[:index], clauses[:index] + clauses[index + 1:]):
+            continue
+        found.append(clause.rstrip(" .;,"))
+    return found
 
 
 def _unenumerated_quantifier_clause(criteria: str) -> str | None:
-    """None unless some clause carries a universal quantifier
-    (every/each/all/"no ... anywhere") over a set that is neither
-    enumerated nor bounded by a single named defining command, nor
-    anaphorically bound by an earlier/later clause of the SAME criteria
-    (`_is_anaphorically_bound_elsewhere`, PRD requirement B.2) -- must-catch
-    fixtures: v0.16 task 023's "each shipped piece", tasks 012/013's "every
-    rephrasing of X" (both recovered verbatim in
-    `tests/test_criteria_bound_lint.py`); must-pass siblings: "every test in
-    tests/test_x.py passes", and "Each of them" following an earlier clause
-    that names the members."""
-    clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(criteria) if c.strip()]
-    for index, stripped in enumerate(clauses):
-        if not (
-            _UNIVERSAL_QUANTIFIER_WORD_RE.search(stripped)
-            or _NO_QUANTIFIER_ANYWHERE_RE.search(stripped)
-        ):
-            continue
-        if _is_bounded_quantifier_clause(stripped):
-            continue
-        other_clauses = clauses[:index] + clauses[index + 1 :]
-        if _is_anaphorically_bound_elsewhere(stripped, other_clauses):
-            continue
-        return stripped
-    return None
+    """The first of `_unbounded_quantifier_clauses`, or None."""
+    return next(iter(_unbounded_quantifier_clauses(criteria)), None)
 
 
-# The PRD's own "more than roughly 5 checkable clauses" bound
-# (`plan_review.md:32`, `docs/prds/v0.17-a-slip-is-not-a-verdict.md:274`).
-_MAX_CHECKABLE_CLAUSES = 5
-
-
-def _checkable_clauses(criteria: str) -> list[str]:
-    """Every non-empty clause of `criteria`, split exactly like every other
-    lint's per-clause scan (`_CLAUSE_SPLIT_RE`) -- the same granularity, so
-    a criterion this lint counts at N clauses is the same N clauses the
-    quantifier lint above and the five stranding lints each scan one at a
-    time."""
-    return [c.strip() for c in _CLAUSE_SPLIT_RE.split(criteria) if c.strip()]
-
-
-def _clause_count_overrun(criteria: str) -> tuple[int, str] | None:
-    """None unless `criteria` carries more than `_MAX_CHECKABLE_CLAUSES`
-    checkable clauses; otherwise the total count and the first clause past
-    the bound (the offending clause named in the refusal text)."""
-    clauses = _checkable_clauses(criteria)
-    if len(clauses) <= _MAX_CHECKABLE_CLAUSES:
-        return None
-    return len(clauses), clauses[_MAX_CHECKABLE_CLAUSES]
+def _offending_clauses(check: Callable[[str], Any], criteria: str) -> list[str]:
+    """Every clause of `criteria` that `check` objects to, so one rejection
+    reports all findings at once."""
+    return [c.strip() for c in _CLAUSE_SPLIT_RE.split(criteria)
+            if c.strip() and check(c.strip()) is not None]
 
 
 # Task 031 (PRD requirement E.2, #171): a PUBLIC alias for the checkable-
@@ -1634,9 +1763,6 @@ def _clause_count_overrun(criteria: str) -> tuple[int, str] | None:
 # task's `successCriteria`, `state.cure_task_from_finding`) to the exact
 # same bound, through this same function -- never a second, hand-copied
 # clause-counting rule that could drift from this one.
-MAX_CHECKABLE_CLAUSES = _MAX_CHECKABLE_CLAUSES
-
-
 def clause_count_overrun(criteria: str) -> tuple[int, str] | None:
     """Public wrapper for `_clause_count_overrun` above -- same contract,
     exposed for callers outside this module (task 031, `transitions.
@@ -1646,142 +1772,13 @@ def clause_count_overrun(criteria: str) -> tuple[int, str] | None:
     return _clause_count_overrun(criteria)
 
 
-# Task 002 (requirement B): the two lexical ingestion refusals above --
-# unenumerated-quantifier (f) and clause-count-overrun (g) -- now carry a
-# concrete LEGAL rewrite beside their advice, exactly like the six
-# structurally-unsatisfiable shapes already do (`_unsatisfiable_shape_
-# clause`, `_legal_rewrite`). Both reuse the SAME `_legal_rewrite`/
-# `_clause_lint_refusals` machinery those six shapes proved lint-clean --
-# a candidate this module's own lints would refuse is never emitted, so
-# feeding either suggestion straight back through `lint_proposal` as a
-# whole task's `successCriteria` draws no fresh refusal
-# (`tests/test_legal_rewrite_reprompt.py`).
-
-# Task 002, second attempt (the first attempt's `validationNotes`): the
-# first version built the quantifier rewrite the way the six
-# structurally-unsatisfiable shapes are built -- the clause's own subject
-# plus a canned predicate -- which THREW AWAY the clause's own demand
-# ("Every widget works." became "The widget is the one this task's own
-# criteria bounds ...", with `works` gone) and produced ungrammatical
-# output whenever the subject trim cut into a verb ("The review model must
-# reject is the one ..."). Both defects come from replacing the clause
-# rather than BOUNDING it. This version keeps the offending clause
-# verbatim -- subject, verb and demand all survive -- and adds the one
-# thing the lint is actually missing: a named bounding file or command. A
-# quantifier word is legal beside such a bound (`_is_bounded_quantifier_
-# clause`, and the must-pass fixture "every test in tests/test_x.py
-# passes"), so nothing has to be deleted to reach legality. Only the "no
-# ... anywhere" shape drops one word, `anywhere` itself, which is the
-# unbounded scope the lint objects to and carries no demand of its own.
-#
-# Task cure-01-01 (PRD requirement B.1, #135): the FIRST cure of this same
-# gap left the bound as a backticked fill-in slot --
-# `` `<the one file or command that lists the widget set>` `` -- which is
-# advice, not a rewrite: it still asks the planner to go supply the very
-# file/command the refusal needed, and the shipped
-# `test_the_quantifier_rewrite_keeps_the_clauses_own_demand` passed while
-# asserting that placeholder verbatim. This version names a CONCRETE,
-# already-runnable command instead -- bare `pytest`, which
-# `_DEFINING_COMMAND_RE` accepts as a single defining command with no path
-# required (the PRD's own standing rule: "pytest alone also counts") --
-# so the suggestion is directly usable with nothing left for the planner
-# to fill in.
-
-
-# Words that end a quantified noun phrase: a preposition, relative,
-# determiner, copula or modal after the quantifier means the head noun is
-# already behind us ("every rephrasing OF X" -> "rephrasing").
-_QUANTIFIER_NOUN_STOP_WORDS = frozenset(
-    """of that which who whose whom in on at to for from by with within
-    and or but nor is are was were be been being am
-    must shall should will would can could may might
-    has have had does do did the a an this these those such them there
-    it its their his her our your when while where after before""".split()
-)
-
-
-def _quantified_noun_phrase(text: str) -> str:
-    """The head noun phrase of a quantified set, lifted out of `text` (what
-    follows the quantifier word in the offending clause): up to three
-    leading words, stopping at the first function word or at the first word
-    that cannot be part of a singular noun phrase (`_is_subject_noun`, so
-    the verb in "every widget WORKS" is not mistaken for part of the noun).
-    Empty string when the clause offers nothing usable ("each of them")."""
-    words: list[str] = []
-    for word in _REWRITE_WORD_RE.findall(text):
-        bare = word.strip(_REWRITE_STRIP_CHARS).lower()
-        if bare in _QUANTIFIER_NOUN_STOP_WORDS or not _is_subject_noun(word):
-            break
-        words.append(word.strip(_REWRITE_STRIP_CHARS))
-        if len(words) == 3:
-            break
-    return " ".join(words)
-
-
-def _quantifier_bound_phrase(noun: str) -> str:
-    """The bounding tail added to an offending clause: a concrete,
-    already-runnable check -- bare `pytest`, which `_DEFINING_COMMAND_RE`
-    accepts as a single defining command with no path required (the PRD's
-    own standing rule: "pytest alone also counts") -- never a fill-in slot
-    that only tells the planner to go name a bound itself (cure-01-01,
-    PRD requirement B.1: that was the first cure's own gap). `noun` -- the
-    clause's own quantified noun -- is folded into the bound so the
-    suggestion still says WHICH set is being checked, not just that some
-    check exists."""
-    target = f"every {noun}" if noun else "the full set this clause quantifies over"
-    return f", verified by rerunning pytest against {target}"
-
-
-# Unreachable in practice (asserted lint-clean in
-# `tests/test_legal_rewrite_reprompt.py`, same discipline as
-# `_legal_rewrite`'s own fallback): used only if bounding the clause
-# itself somehow still leaves it refused by another lint in this module.
-# Cure-01-01: no fill-in slot here either -- `pytest` is itself the bound.
-_QUANTIFIER_REWRITE_FALLBACK = (
-    "The members this task checks are the ones verified by rerunning pytest."
-)
-
-
-def _unenumerated_quantifier_rewrite(criteria: str) -> tuple[str, str] | None:
-    """None unless `_unenumerated_quantifier_clause` flags a clause of
-    `criteria`; otherwise `(clause, legal_rewrite)` -- the offending clause
-    kept VERBATIM (its subject, verb and demand intact) with a concrete,
-    already-runnable bound (`pytest`) appended, which is exactly what the
-    lint asks for and all it asks for -- never a backticked fill-in slot
-    the planner would still have to complete. Every candidate is checked
-    by `_clause_lint_refusals` before it is returned, so the suggestion
-    draws no fresh refusal when fed back through `lint_proposal`."""
-    clause = _unenumerated_quantifier_clause(criteria)
-    if clause is None:
-        return None
-    word_match = _UNIVERSAL_QUANTIFIER_WORD_RE.search(clause)
-    if word_match is not None:
-        body = clause
-        noun = _quantified_noun_phrase(clause[word_match.end():])
-    else:
-        anywhere_match = _NO_QUANTIFIER_ANYWHERE_RE.search(clause)
-        if anywhere_match is None:
-            return None
-        # "anywhere" IS the unbounded scope: drop that one adverb (it
-        # carries no demand) and keep the rest of the clause as written.
-        body = re.sub(r"\s*\banywhere\b", "", clause, count=1,
-                      flags=re.IGNORECASE)
-        no_match = re.search(r"\bno\b", clause, re.IGNORECASE)
-        noun = (
-            _quantified_noun_phrase(clause[no_match.end():])
-            if no_match is not None else ""
-        )
-    stem = body.rstrip(" .")
-    for bound_noun in (noun, ""):
-        candidate = _tidy_sentence(stem + _quantifier_bound_phrase(bound_noun))
-        if not _clause_lint_refusals(candidate):
-            return (clause, candidate)
-    return (clause, _QUANTIFIER_REWRITE_FALLBACK)
-
+# Task 002 (requirement B): the clause-count refusal above carries a concrete
+# LEGAL rewrite beside its advice, like the structurally-unsatisfiable shapes
+# do: a candidate this module's own lints would refuse is never emitted.
 
 # Task 002, second attempt (the first attempt's `validationNotes`): the
 # first version's clause-count rewrite kept the criteria's first
-# `_MAX_CHECKABLE_CLAUSES` clauses and DELETED the rest, so a six-clause
+# `MAX_CHECKABLE_CLAUSES` clauses and DELETED the rest, so a six-clause
 # "A exists. ... F exists." criteria came back with `F exists` simply
 # gone -- a deletion dressed as a rewrite, and one that quietly drops a
 # deliverable. This version FOLDS instead: the criteria's own leading
@@ -1826,17 +1823,18 @@ def _folded_clauses(clauses: list[str]) -> str:
 
 
 def _clause_count_overrun_rewrite(criteria: str) -> tuple[int, str, str] | None:
-    """None unless `_clause_count_overrun` flags `criteria`; otherwise
+    """None unless `_clause_count_overrun` flags prose `criteria` (a marked
+    list is never folded); otherwise
     `(clause_count, overflow_clause, legal_rewrite)` -- the rewrite keeps
     the criteria's leading clauses verbatim and folds the remaining ones
     into a single final clause, dropping nothing, so the result is under
-    the `_MAX_CHECKABLE_CLAUSES` bound and lint-clean."""
+    the `MAX_CHECKABLE_CLAUSES` bound and lint-clean."""
     overrun = _clause_count_overrun(criteria)
-    if overrun is None:
+    if overrun is None or _list_parts(criteria) is not None:
         return None
     clause_count, overflow_clause = overrun
     clauses = _checkable_clauses(criteria)
-    for kept in range(min(_MAX_CHECKABLE_CLAUSES, len(clauses)) - 1, -1, -1):
+    for kept in range(min(MAX_CHECKABLE_CLAUSES, len(clauses)) - 1, -1, -1):
         folded = _folded_clauses(clauses[kept:])
         if not folded:
             continue
@@ -1850,130 +1848,47 @@ def _clause_count_overrun_rewrite(criteria: str) -> tuple[int, str, str] | None:
 # ---------------------------------------------------------------------------
 # #209 defect 1: a refusal is not a repair
 # ---------------------------------------------------------------------------
-# Both lexical rewrites above already compute a LEGAL, lint-clean rewrite of
-# the criteria they object to -- and until this change that rewrite was used
-# for exactly one thing: advice text spliced into `lint_proposal`'s error
-# string (`-- suggested rewrite: ...`), after which the whole proposal was
-# REFUSED and the planning hat re-asked. Issue #209 §1 measured what that
-# costs: `selfdev-v022` burnt planning's entire 3-attempt ladder to
-# `contract.agent_fault` on `clause-count-overrun` alone, hit the same lint
-# again after replanning, and spent 10 planning phases producing 3
-# approaches. The harness knew the answer on attempt 1 and asked anyway.
+# The clause-count rewrite above is a LEGAL, lint-clean rewrite of the
+# criteria it objects to, and `repair_criteria` APPLIES it instead of refusing
+# the whole proposal, recording what it did (`CRITERIA_REPAIRED_EVENT`).
 #
-# `repair_criteria` below APPLIES the rewrite instead, on the two lexical
-# lints only, and records what it did (`CRITERIA_REPAIRED_EVENT`). It is a
-# PRE-PASS: `lint_proposal` itself is untouched, because every candidate
-# either rewrite returns is already gated through `_clause_lint_refusals`,
-# so a repaired criteria simply never reaches those two branches while an
-# un-repairable one still does -- the refusal stays alive exactly where no
-# legal rewrite exists, and the ~100 test call sites of `lint_proposal` keep
-# their meaning.
-#
-# THE ONE RULE THAT MUST NOT BE RELAXED (#209 §1, SD-2). Neither rewrite can
-# return `None` once its own lint has fired: each ends its candidate ladder
-# on a fixed fallback constant, and `_OVERRUN_REWRITE_FALLBACK` REPLACES THE
-# WHOLE CRITERIA with a generic sentence. As advice for a human reader that
-# is harmless; APPLIED it is precisely "a deletion dressed as a rewrite ...
-# one that quietly drops a deliverable" -- the verdict recorded in task
-# 002's own comment above `_OVERRUN_REWRITE_FALLBACK`, which exists because
-# the first attempt at that rewrite did exactly this. So `repair_criteria`
-# returns `None` -- i.e. falls back to today's refusal, which is safe and
-# merely wasteful -- whenever the computed rewrite IS either fallback.
+# THE ONE RULE THAT MUST NOT BE RELAXED (#209 §1, SD-2). The rewrite ladder
+# ends on `_OVERRUN_REWRITE_FALLBACK`, which REPLACES THE WHOLE criteria with
+# a generic sentence. As advice that is harmless; applied it silently drops a
+# deliverable. So `repair_criteria` returns `None` -- the plain refusal --
+# whenever the computed rewrite IS that fallback.
 CRITERIA_REPAIRED_EVENT = "task.criteria_repaired"
 
 
 def repair_criteria(
     criteria: str,
     *,
-    lints: tuple[str, ...] = ("unenumerated-quantifier",
-                              "clause-count-overrun"),
+    lints: tuple[str, ...] = ("clause-count-overrun",),
     marked_lists: bool = False,
 ) -> tuple[list[str], str] | None:
-    """`(lints_applied, repaired_criteria)` when the two lexical lints'
-    own already-computed rewrites turn `criteria` into text
-    `_clause_lint_refusals` accepts; `None` when they cannot, which leaves
-    the caller's existing refusal exactly as it was. `lints_applied` names
-    each lint that acted exactly ONCE, in the order they first acted --
-    it is the set of names the `CRITERIA_REPAIRED_EVENT` publishes, not a
-    per-clause operation count (see the dedupe at the return below).
+    """`(lints_applied, repaired_criteria)` when the clause-count rewrite
+    turns `criteria` into text `_clause_lint_refusals` accepts; `None` when it
+    cannot (a marked list, a non-`str` or blank input, no overrun, a result
+    another clause lint still refuses, or the criterion-destroying
+    fallback), which leaves the caller's refusal as it was.
 
-    `lints` names which of the two lexical lints may act -- both by
-    default (plan ingestion, where the text IS a task's own
-    `successCriteria`), and `("clause-count-overrun",)` from
-    `state.insert_cure_tasks`, whose subject is a finding's `cured_when`.
-    See that call site's own comment for why the quantifier lint has no
-    jurisdiction there.
-
-    `marked_lists` (PRD v0.43 A.6, #351) is set by the cure criteria repair
-    for a REMEDY cure only (`state._repair_cure_task_criteria`, a task
-    carrying `remedyFor`): a text that is a marked list is counted one
-    clause per item by `petitions.parse_remedy_clauses` -- the one parser
-    the remedy contract check and insertion gate use -- and has no prose
-    fold to apply, so it is returned as `None` (never rewritten at its
-    internal punctuation). An ordinary finding's `cured_when` is repaired
-    with it unset, under the same prose bound `lint_proposal` applies.
-
-    `None` is returned for a non-`str`/blank input, when nothing changed,
-    when the result is still refused by some OTHER clause lint in this
-    module, and -- mandatory, see the block comment above -- whenever the
-    computed rewrite is one of the two criterion-destroying fallback
-    constants.
-
-    The candidate loop is bounded by the criteria's own clause count plus
-    one (at most one bounding per clause, plus one fold), so there is no
-    new tuning constant; a pathological criteria that never converges
-    leaves the loop mid-repair and is then caught by the trailing
-    `_clause_lint_refusals` guard, so the worst case is today's refusal,
-    never a half-repaired criterion.
-    """
+    `marked_lists` (PRD v0.43 A.6, #351) is set for a REMEDY cure: a text the
+    remedy's own parser reads as a marked list is never rewritten."""
     if not isinstance(criteria, str) or not criteria.strip():
+        return None
+    if "clause-count-overrun" not in lints:
         return None
     if marked_lists:
         from ralphd.engine import petitions
         if petitions.marked_list_clauses(criteria) is not None:
             return None
-    current = criteria
-    applied: list[str] = []
-    for _ in range(len(_checkable_clauses(criteria)) + 1):
-        if "unenumerated-quantifier" in lints:
-            quant = _unenumerated_quantifier_rewrite(current)
-            if quant is not None:
-                clause, rewrite = quant
-                if rewrite == _QUANTIFIER_REWRITE_FALLBACK:
-                    return None
-                clauses = _checkable_clauses(current)
-                if clause not in clauses:
-                    # Defensive: both come from the same `_CLAUSE_SPLIT_RE`
-                    # split, so the offending clause is always one of them.
-                    return None
-                clauses[clauses.index(clause)] = rewrite.rstrip(" .")
-                # The `". ".join` rebuild normalises `;`/`!` clause
-                # delimiters to `.` -- the same normalisation
-                # `_clause_count_overrun_rewrite` already performs on its
-                # own fold, not a new liberty taken here.
-                current = _tidy_sentence(". ".join(clauses))
-                applied.append("unenumerated-quantifier")
-                continue
-        if "clause-count-overrun" in lints:
-            overrun = _clause_count_overrun_rewrite(current)
-            if overrun is not None:
-                _count, _overflow, rewrite = overrun
-                if rewrite == _OVERRUN_REWRITE_FALLBACK:
-                    return None
-                current = rewrite
-                applied.append("clause-count-overrun")
-                continue
-        break
-    if current == criteria or _clause_lint_refusals(current):
+    overrun = _clause_count_overrun_rewrite(criteria)
+    if overrun is None:
         return None
-    # The loop above bounds ONE clause per pass, so a criteria with three
-    # bare quantifier clauses appends that lint's name three times -- but
-    # what this list becomes is the `lints` field of
-    # `CRITERIA_REPAIRED_EVENT`, which `SPEC.md` §5.4 and `docs/api.md`
-    # both publish as "the lint names applied": which lints acted, not how
-    # many clauses each one touched (#209 defect 1, unit-2 review).
-    # `dict.fromkeys` keeps the order they first acted in.
-    return list(dict.fromkeys(applied)), current
+    rewrite = overrun[2]
+    if rewrite == _OVERRUN_REWRITE_FALLBACK or _clause_lint_refusals(rewrite):
+        return None
+    return ["clause-count-overrun"], rewrite
 
 
 def repair_task_criteria(payload: dict) -> list[dict]:
@@ -2798,13 +2713,12 @@ def lint_proposal(
             errors.append(f"task {tid!r}: successCriteria is empty or boilerplate")
             continue
 
-        sha_clause = _relational_sha_clause(criteria)
-        if sha_clause is not None:
+        for sha_clause in _offending_clauses(_relational_sha_clause, criteria):
             errors.append(
                 f"task {tid!r}: successCriteria anchors verification to a "
-                f"relational sha ({sha_clause!r}) -- name the absolute sha "
-                "this task's own commit lands at once it exists (e.g. "
-                '"at commit `<full-sha>`"), never a relational anchor like '
+                f"relational sha ({sha_clause!r}) -- name a known base (a "
+                "sha or branch that exists now) or an observable result (what "
+                "a file holds, what a test or a command reports), never "
                 "`HEAD~1`/`HEAD^`/\"this commit's parent\", which means a "
                 "different commit every time another commit lands"
             )
@@ -2839,12 +2753,12 @@ def lint_proposal(
                 f"write-time occurrence count ({occurrence_clause!r}) -- a "
                 "count of a string the task's own mandated output contains "
                 "changes the moment that output is written, so an unscoped "
-                'figure is stale by construction; write the sha-scoped '
-                'form instead ("at `<sha>`: N")'
+                "figure is stale by construction; name an observable result "
+                "the output must show, or count against a known base"
             )
 
-        scratch_clause = _scratch_state_content_clause(criteria)
-        if scratch_clause is not None:
+        for scratch_clause in _offending_clauses(
+                _scratch_state_content_clause, criteria):
             errors.append(
                 f"task {tid!r}: successCriteria conditions on the content "
                 f"or format of untracked run state ({scratch_clause!r}) -- "
@@ -2855,49 +2769,47 @@ def lint_proposal(
                 "to it stand as sufficient evidence of its content instead"
             )
 
-        quantifier_clause = _unenumerated_quantifier_clause(criteria)
-        if quantifier_clause is not None:
-            quant_rewrite = _unenumerated_quantifier_rewrite(criteria)
+        for quantifier_clause in _unbounded_quantifier_clauses(criteria):
             errors.append(
                 f"task {tid!r}: successCriteria quantifies over an "
                 f"unenumerated set ({quantifier_clause!r}) [unenumerated-"
-                "quantifier] -- an every/each/all/\"no ... anywhere\" "
-                "clause must either name every member explicitly (e.g. "
-                '"each of tasks 001, 002 and 003") or name the single '
-                'defining command/file that bounds the set (e.g. "every '
-                'test in tests/test_x.py passes"), never an open-ended '
-                "quantifier with the members left unnamed -- suggested "
-                f"rewrite: {quant_rewrite[1]!r}"
+                "quantifier] -- a quantifier needs a bound: say in the same "
+                "criterion over what it ranges, with a number (digits or "
+                "words), the named items or a list (\"each of tasks 001, 002 "
+                "and 003\"), or an identifier, path, glob or command in "
+                "backticks"
             )
 
         overrun = _clause_count_overrun(criteria)
         if overrun is not None:
             clause_count, overflow_clause = overrun
-            overrun_rewrite = _clause_count_overrun_rewrite(criteria)
-            errors.append(
+            message = (
                 f"task {tid!r}: successCriteria carries {clause_count} "
-                f"checkable clauses, past the ~{_MAX_CHECKABLE_CLAUSES}-"
+                f"checkable clauses, past the {MAX_CHECKABLE_CLAUSES}-"
                 "clause bound [clause-count-overrun] (first clause past "
-                f"the bound: {overflow_clause!r}) -- split this task into "
+                f"the bound: {overflow_clause!r}) -- a marked list counts one "
+                "per item, other text one per sentence; split this task into "
                 "smaller ones, or move any wave-wide obligation this "
                 "criteria repeats (a boundary check, a notification-log "
                 "entry, an operator discipline) into the Standing Rules "
-                "block once instead of copying it per task -- suggested "
-                f"rewrite: {overrun_rewrite[2]!r}"
+                "block once instead of copying it per task"
             )
+            overrun_rewrite = _clause_count_overrun_rewrite(criteria)
+            if overrun_rewrite is not None:
+                message += f" -- suggested rewrite: {overrun_rewrite[2]!r}"
+            errors.append(message)
 
-        shape_match = _unsatisfiable_shape_clause(criteria)
-        if shape_match is not None:
-            offending_clause, alternative, rewrite = shape_match
+        for clause in _offending_clauses(_unsatisfiable_shape_match, criteria):
+            offending_clause, alternative, rewrite = (
+                _unsatisfiable_shape_clause(clause))
             errors.append(
                 f"task {tid!r}: successCriteria is structurally "
                 f"unsatisfiable ({offending_clause!r}) -- this clause "
                 f"{alternative} -- suggested rewrite: {rewrite!r}"
             )
 
-        command_form_match = _command_form_shape_clause(criteria)
-        if command_form_match is not None:
-            offending_clause, alternative = command_form_match
+        for clause in _offending_clauses(_command_form_shape_clause, criteria):
+            offending_clause, alternative = _command_form_shape_clause(clause)
             errors.append(
                 f"task {tid!r}: successCriteria pins a command form "
                 f"({offending_clause!r}) -- this clause {alternative}"
@@ -3281,8 +3193,9 @@ def lint_worker_split(proposed_tasks: Any, *, assigned_task_id: str | None,
     shape_errors = validate_proposal_shape(payload)
     if shape_errors:
         return shape_errors
-    errors = (lint_proposal(payload, extra_known_ids=existing_ids)
-              + lint_own_terminal_state(payload))
+    errors = _with_criteria_text(
+        lint_proposal(payload, extra_known_ids=existing_ids)
+        + lint_own_terminal_state(payload), payload)
     collisions = sorted({
         t.get("id") for t in payload["tasks"]
         if isinstance(t, dict) and t.get("id") in existing_ids
@@ -3591,6 +3504,21 @@ def normalize_task_estimated_iterations(payload: dict) -> list[str]:
     return warnings
 
 
+def _with_criteria_text(errors: list[str], payload: dict) -> list[str]:
+    """PRD v0.46 R8.4: every finding about a task's criteria also carries that
+    task's whole criterion text, so one rejection says which task, which text,
+    which rule and what would satisfy it."""
+    texts = {f"task {t.get('id')!r}: successCriteria": t.get("successCriteria")
+             for t in payload.get("tasks", []) if isinstance(t, dict)}
+    out = []
+    for error in errors:
+        text = next((v for k, v in texts.items() if error.startswith(k)), None)
+        if isinstance(text, str) and text and repr(text) not in error:
+            error = f"{error} -- the criterion: {text!r}"
+        out.append(error)
+    return out
+
+
 def _parse_proposal(
     text: str | None,
 ) -> tuple[dict | None, list[str], list[str], list[dict]]:
@@ -3623,7 +3551,7 @@ def _parse_proposal(
     lint_errors = (lint_proposal(payload, warnings=lint_warnings)
                    + lint_own_terminal_state(payload))
     if lint_errors:
-        return None, lint_errors, [], repairs
+        return None, _with_criteria_text(lint_errors, payload), [], repairs
     warnings = list(lint_warnings)
     warnings += normalize_task_tiers(payload)
     warnings += normalize_task_estimated_iterations(payload)

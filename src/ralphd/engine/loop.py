@@ -2921,7 +2921,8 @@ class LoopSupervisor:
         # exception) survives only when the PRD has that section.
         parts = [findings.render_non_negotiables_blocks(
             petitions.render_adjudication_only_blocks(
-                self.prompt_text(prompt_name or phase), extra),
+                plan_ingestion.render_criteria_rules(
+                    self.prompt_text(prompt_name or phase)), extra),
             self._contract_text())]
         # v0.40.2: the PRD brief, for the worker, task-verify and steer hats
         # only, just before the job context that names the full PRD's path.

@@ -8034,20 +8034,9 @@ def _repair_cure_task_criteria(run: "RunDir", task: dict) -> None:
     plan-ingestion and cure-insertion writers read identically on
     `events.jsonl`.
 
-    Only `clause-count-overrun` is in scope here, and both halves of that
-    matter (#209 §1, SD-2):
-
-    - `transitions.review_cured_when_errors` holds a `cured_when` to the
-      overrun bound and to NOTHING else, so the quantifier lint has no
-      jurisdiction over this text -- refusing it was never on the table
-      here, and repairing it would be the harness inventing a criterion
-      nobody refused.
-    - the quantifier rewrite's bound is hardcoded (`plan_ingestion.
-      _quantifier_bound_phrase`: ", verified by rerunning pytest against
-      ...") and this path serves whatever workspace the run points at,
-      including Go ones -- "every frame renders" would silently gain a
-      pytest bound nobody asked for, and there is deliberately no
-      insert-time lint on a cure task at all to catch it.
+    Only `clause-count-overrun` is in scope here (#209 §1, SD-2):
+    `transitions.review_cured_when_errors` holds a `cured_when` to the
+    overrun bound and to NOTHING else.
 
     A `cured_when` within the bound, and one whose overrun has no lossless
     fold, both leave `successCriteria` exactly as `cure_task_from_finding`

@@ -39,8 +39,10 @@ judge? Look specifically for:
    (a budget, a compatibility requirement, a security rule).
 5. **Over-constrained criteria.** A `successCriteria` clause that
    quantifies over an open set without enumerating it ("every rephrasing of
-   X", "each shipped piece" with the pieces left unnamed); a task carrying
-   more than roughly 5 checkable clauses; or a clause that is really a
+   X", "each shipped piece" with the pieces left unnamed; a number, named
+   items, a list or a backticked path or command is a bound); a task carrying
+   more than 5 things to check (one per list item, otherwise one per
+   sentence); or a clause that is really a
    wave-wide standing obligation (a boundary check, a notification-log
    entry, an operator discipline) copied into this one task instead of
    living once in the Standing Rules block. This shape exhausts a task's
@@ -67,12 +69,13 @@ judge? Look specifically for:
    - a git range required to be empty (including a protected-path or
      audit range that begins before the plan's own first commit);
    - an "exactly once" commit count;
-   - a notification or HTTP-status clause (sends are engine-recorded and
-     best-effort; no criterion may mention a send — "sends a
-     notification", "a notification is sent", "notifies the operator" — a
-     ledger entry, or an HTTP status, observed or otherwise).
-   A criterion naming a *past* sha, an existing tracked artifact, or "the
-   code sha this task lands" is fine — object only when a clause actually
+   - a notification clause (sends are engine-recorded and best-effort; no
+     criterion may require a send — "sends a notification", "a notification
+     is sent", "notifies the operator" — a ledger entry, or a record of a
+     send's HTTP status; the HTTP status the product itself returns is an
+     ordinary thing to require).
+   A criterion naming a *past* sha, an existing tracked artifact or an
+   observable result is fine — object only when a clause actually
    matches one of the six shapes above, naming the clause and a
    satisfiable alternative.
 7. **Command-form criteria.** `plan_ingestion.lint_proposal()`

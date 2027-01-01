@@ -214,68 +214,42 @@ without retyping it:
 ## Ingestion lints are lexical by design
 
 The quantifier lint and the clause-count lint the v0.18 addendum above
-names (`_unenumerated_quantifier_clause`, `_clause_count_overrun` in
-`src/ralphd/engine/plan_ingestion.py`) are **lexical** — pattern and
-clause-split matches over the criteria text, never a semantic read of what
-the task actually means. That is deliberate, not a shortcut: a lint that
-ran at plan-ingestion time has no source tree, no test run and no worker
-report to check meaning against yet — the proposal is the only thing that
-exists — so a semantic judgment is not available to it at all, only a
-text-shaped one. Staying lexical also keeps the lint auditable and stable
-across runs: the same criteria text always yields the same verdict, with no
-model call and no drift between two runs of the identical proposal.
+names are **lexical** — pattern and sentence/list matches over the criteria
+text, never a semantic read of what the task actually means. That is
+deliberate, not a shortcut: a lint that ran at plan-ingestion time has no
+source tree, no test run and no worker report to check meaning against yet —
+the proposal is the only thing that exists. Staying lexical also keeps the
+lint auditable and stable across runs: the same criteria text always yields
+the same verdict, with no model call.
 
-A lexical lint over-refuses at the margins on purpose — v0.20's real
-casualties (`docs/prds/v0.21-the-budget-belongs-to-the-work.md` requirement
-B.2, #135) are proof it does — and the fix for that is a **named escape
-with a stated limit**, never a semantic read. Task 006 (requirement B.2)
-adds exactly one such escape to the quantifier lint, the
-**elsewhere-bounded-quantifier** rule: a clause whose universal quantifier
-points BACKWARD with an explicit anaphor ("each of
-THEM", "all of THOSE", "every one of THESE", "the above", "the
-aforementioned", "such") is accepted when some OTHER clause of the SAME
-task's criteria is itself bounded on its own merits (a named defining
-command/file, or an explicit enumeration) —
-`_is_anaphorically_bound_elsewhere` in `plan_ingestion.py`. The limit is
-narrow and stays lexical: a
-bare unenumerated noun phrase with no anaphor ("each shipped piece") is
-unaffected by this escape and stays refused even when some unrelated
-clause elsewhere in the same criteria happens to be bounded — the anaphor,
-matched the same way every other cue in this module is matched, is what
-proves the referent is the SAME already-bounded set rather than a
-coincidental match somewhere else in the string. The second half of the
-limit is the lookup's reach: it never leaves the one task's own criteria
-string — the quantifier lint runs per task, so a bound sitting in some
-OTHER task's criteria rescues nothing.
+Since 0.46 both rules rest only on what planning can know, and hold for any
+language or test tool (`src/ralphd/engine/plan_ingestion.py`):
 
-`tests/unit/test_criteria_bound_lint.py` covers one clause the rule now accepts
-beside one clause in the same criteria that is still refused:
-`test_an_anaphoric_quantifier_bound_by_an_earlier_clause_is_accepted` and
-`test_an_anaphoric_bound_elsewhere_does_not_rescue_an_unrelated_bare_quantifier`.
+- **At most five things to check per criterion.** A list with markers counts
+  one per item; other text counts one per sentence.
+- **A quantifier needs a bound.** It passes when the criterion says over what:
+  a number, named items, a list, an identifier, path, glob or command in
+  backticks, or something the same criterion has already bounded (a pointer
+  back such as "each of them", or the quantified noun in an earlier bounded
+  sentence). It fails only when none of these is there. In doubt it passes.
 
-Escape #2, in the same register (#209 defect 1): a lexical lint that has
-already computed a **lossless, lint-clean rewrite** of the text it objects to
-now **applies** that rewrite and records it — `plan_ingestion.repair_criteria`,
-a pre-pass over the proposal, and a `task.criteria_repaired` event carrying the
-old text, the new text, the lint names applied and the writer (`source:
-"plan-ingestion"` at plan ingestion, `"cure-insertion"` when the text is a
-finding's `cured_when` becoming a cure task's criteria) — instead of refusing
-the whole proposal and re-asking the hat for advice the harness could already
-act on. The measured cost of not doing this: one run burnt planning's entire
-three-attempt ladder on the clause-count lint, hit it again after replanning,
-and spent ten planning phases to produce three approaches. The first stated
-limit is the two fallback constants each rewrite ladder ends on: those are
-generic **advice** for a human reader and one of them replaces the whole
-criterion, so neither is ever applied — a rewrite that equals either one is
-not a rewrite, and the plain refusal stands. So the refusal survives
-everywhere no legal rewrite exists, which is exactly where a lexical lint is
-not over-refusing at all. The second is the quantifier half's own bound
-phrase, which names `pytest`: that is why the cure-insertion writer admits
-only `clause-count-overrun` (the only lint with jurisdiction over a
-`cured_when` anyway), while plan ingestion — where the text is a task's own
-`successCriteria` and the alternative is refusing the whole plan — admits
-both, so a planner working a non-Python checkout can be handed a `pytest`
-bound it did not write and would have been re-asked for before. This escape
+The bound never leaves the one task's own criteria string. A finding of the
+quantifier rule has no computed rewrite: it goes back to the planner.
+`tests/unit/test_criteria_bound_lint.py` holds criteria on both sides of each
+rule.
+
+A second rule of the same register (#209 defect 1): where the clause-count
+lint has computed a **lossless, lint-clean rewrite** of prose it objects to,
+the engine **applies** it and records it — `plan_ingestion.repair_criteria`,
+and a `task.criteria_repaired` event carrying the old text, the new text, the
+lint names applied and the writer (`source: "plan-ingestion"` at plan
+ingestion, `"cure-insertion"` when the text is a finding's `cured_when`
+becoming a cure task's criteria) — instead of refusing the whole proposal and
+re-asking the hat. The measured cost of not doing this: one run burnt
+planning's entire three-attempt ladder on the clause-count lint. The stated
+limit is the fallback constant the rewrite ladder ends on: it replaces the
+whole criterion, so it is never applied and the plain refusal stands. A marked
+list is never rewritten. This escape
 is deliberately not extended to a worker's `proposed_tasks`
 batch, whose lint has no event sink in reach: repairing there would be a silent
 harness rewrite, and silence is what the criteria-amendment rule above forbids.

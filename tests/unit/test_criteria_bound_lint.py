@@ -25,6 +25,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from ralphd.engine import plan_ingestion as pi
 
 
@@ -257,13 +259,8 @@ def test_a_quantifier_word_in_one_clause_does_not_taint_an_unrelated_clause():
 
 
 # ---------------------------------------------------------------------------
-# Wired through `enforce_plan_ingestion` end to end -- and for these two
-# LEXICAL lints the repair pre-empts the re-ask ladder entirely, so both
-# nodes below pin ONE attempt and no `prior_errors` at all (#209 defect 1).
-# tests/test_stranding_lints.py's own end-to-end wiring tests
-# (`test_an_unscoped_occurrence_count_reprompts_then_recovers_end_to_end`
-# and its sibling) are where the two-attempt ladder shape is still pinned,
-# for the lints that have no computed rewrite and are still refused.
+# Wired through `enforce_plan_ingestion` end to end: an unbounded quantifier
+# goes back to planning; only the clause count still has a repair (#209).
 # ---------------------------------------------------------------------------
 
 def _pointer(path: str) -> str:
@@ -275,39 +272,23 @@ def _write(tmp_path, name: str, doc) -> None:
     (tmp_path / name).write_text(text)
 
 
-def test_an_unenumerated_quantifier_is_repaired_not_reprompted_end_to_end(tmp_path):
-    """#209 defect 1: this node used to assert `result.attempts == 2` and
-    that attempt 2's `prior_errors` named the "unenumerated set" refusal --
-    i.e. it pinned the re-ask that IS the defect. The lint already computed
-    a legal, lint-clean bound for this exact criteria and used it only as
-    advice text; `plan_ingestion.repair_criteria` now APPLIES it in a
-    pre-pass, so the proposal is accepted on attempt 1 and the bounded
-    criteria is what reaches `tasks_doc`. Nothing about the lint itself is
-    relaxed: the must-catch pin over the raw text
-    (`test_v016_task_023s_each_shipped_piece_wording_is_caught` above) is
-    untouched and still red-flags this same string.
-    """
+def test_an_unbounded_quantifier_is_sent_back_not_repaired_end_to_end(tmp_path):
+    """PRD v0.46 R8.2: no rewrite can bound a quantifier without naming a
+    tool or inventing a set, so the proposal goes back to planning."""
     _write(tmp_path, "plan-proposal.json",
            {"tasks": [_basic_task("023", successCriteria=TASK_023_EACH_SHIPPED_PIECE_CRITERIA)]})
-    attempts = []
+    seen = []
 
     def respond(attempt, prior_errors):
-        attempts.append(prior_errors)
+        seen.append(prior_errors)
         return _pointer("plan-proposal.json")
 
     result = pi.enforce_plan_ingestion(
-        respond, max_retries=2, read_proposal=pi.file_reader(tmp_path)
+        respond, max_retries=1, read_proposal=pi.file_reader(tmp_path)
     )
-    assert result.ok
-    assert result.attempts == 1
-    assert attempts == [None]
-    repaired = result.tasks_doc["tasks"][0]["successCriteria"]
-    assert repaired != TASK_023_EACH_SHIPPED_PIECE_CRITERIA
-    assert pi.lint_proposal({"tasks": [_basic_task("023", successCriteria=repaired)]}) == []
-    assert [(r["taskId"], r["lints"], r["oldCriteria"], r["newCriteria"])
-            for r in result.repairs] == [
-        ("023", ["unenumerated-quantifier"],
-         TASK_023_EACH_SHIPPED_PIECE_CRITERIA, repaired)]
+    assert not result.ok
+    assert result.repairs == []
+    assert "unenumerated set" in seen[1][0]
 
 
 def test_a_clause_count_overrun_is_repaired_not_reprompted_end_to_end(tmp_path):
@@ -339,3 +320,102 @@ def test_a_clause_count_overrun_is_repaired_not_reprompted_end_to_end(tmp_path):
     for clause in (c.strip() for c in SEVEN_CLAUSE_CRITERIA.split(".") if c.strip()):
         assert clause.lower() in repaired.lower(), (clause, repaired)
     assert [r["lints"] for r in result.repairs] == [["clause-count-overrun"]]
+
+
+# ---------------------------------------------------------------------------
+# PRD v0.46 R8.2: the two rules on the criteria of R8's test list.
+# ---------------------------------------------------------------------------
+
+_PASSES = {
+    "a-number": "The page lists each of the 18 centres.",
+    "a-number-word": "The command checks all three.",
+    "named-items": "The flag works for each of A, B and C.",
+    "items-before": "The hub, the CLI and the API each show the waiting list.",
+    "a-list": "Every command below prints its usage:\n- list\n- show",
+    "an-identifier": "Every caller of `park` passes a reason.",
+    "already-bounded": ("The 3 handlers are new. Every handler logs its "
+                        "failure."),
+    "a-status-code": "A second create returns HTTP status 409.",
+    "five-items-of-two-sentences": " ".join(
+        f"({n}) Step {n} runs. Its output is kept." for n in range(1, 6)),
+    "five-sentences-in-backticks": (
+        "The log holds `a. b. c. d. e. f. g.` as one line."),
+    "semicolons-are-no-sentences": "a; b; c; d; e; f; g are written.",
+    "no-python-glob": "Every handler under src/routes/*.ts returns JSON.",
+    "no-python-command": "`go test ./...` exits 0 for all packages.",
+}
+
+_EIGHT_ITEMS = "\n".join(f"{n}. Item {n} holds" for n in range(1, 9))
+
+_FAILS = {
+    "open-quantifier": ("All edge cases are handled.", "unenumerated-quantifier"),
+    "eight-numbered-lines": (_EIGHT_ITEMS, "8 checkable clauses"),
+    "eight-numbered-inline": (
+        " ".join(f"({n}) item {n} holds" for n in range(1, 9)),
+        "8 checkable clauses"),
+    "six-bullets": ("\n".join("- it holds" for _ in range(6)),
+                    "6 checkable clauses"),
+    "no-python-open-quantifier": (
+        "Every goroutine leak in the Go server is fixed.",
+        "unenumerated-quantifier"),
+    "a-test-tool-is-no-bound": (
+        "Every pytest failure is fixed.", "unenumerated-quantifier"),
+}
+
+
+@pytest.mark.parametrize("criteria", _PASSES.values(), ids=_PASSES)
+def test_r8_criteria_on_the_passing_side(criteria):
+    assert pi.lint_proposal(
+        {"tasks": [_basic_task("001", successCriteria=criteria)]}) == []
+
+
+@pytest.mark.parametrize("criteria,rule", _FAILS.values(), ids=_FAILS)
+def test_r8_criteria_on_the_failing_side(criteria, rule):
+    errors = pi.lint_proposal(
+        {"tasks": [_basic_task("001", successCriteria=criteria)]})
+    assert len(errors) == 1 and rule in errors[0], errors
+
+
+def test_the_relational_sha_message_asks_for_what_planning_can_know():
+    errors = pi.lint_proposal({"tasks": [_basic_task(
+        "001", successCriteria="The diff from HEAD~1 adds one file.")]})
+    assert len(errors) == 1, errors
+    assert "a known base" in errors[0] and "an observable result" in errors[0]
+    assert "commit lands at" not in errors[0]
+
+
+def test_the_lint_module_names_no_test_tool():
+    source = _flattened("src/ralphd/engine/plan_ingestion.py").lower()
+    for tool in ("pytest", "unittest", "jest", "vitest", "mocha", "rspec",
+                 "junit", "go test", "cargo test", "npm test"):
+        assert tool not in source, tool
+
+
+def test_one_rejection_reports_the_findings_of_three_faulty_tasks(tmp_path):
+    """PRD v0.46 R8.4: task, criterion text, rule and what would satisfy it,
+    for every faulty task in the one reply."""
+    faulty = {
+        "001": ("All edge cases are handled.", "unenumerated-quantifier",
+                "say in the same criterion over what it ranges"),
+        "002": (_EIGHT_ITEMS, "clause-count-overrun", "split this task"),
+        "003": ("The diff from HEAD~1 adds a file. Every leak is fixed.",
+                "relational sha", "name a known base"),
+    }
+    _write(tmp_path, "plan-proposal.json", {"tasks": [
+        _basic_task(tid, successCriteria=criteria)
+        for tid, (criteria, _, _) in faulty.items()]})
+    seen = []
+
+    def respond(attempt, prior_errors):
+        seen.append(prior_errors)
+        return _pointer("plan-proposal.json")
+
+    pi.enforce_plan_ingestion(
+        respond, max_retries=1, read_proposal=pi.file_reader(tmp_path))
+    reply = seen[1]
+    for tid, (criteria, rule, remedy) in faulty.items():
+        mine = [e for e in reply if e.startswith(f"task {tid!r}:")]
+        assert any(rule in e and remedy in e and repr(criteria) in e
+                   for e in mine), (tid, mine)
+    # both findings of the third task are there, not only the first
+    assert any("'Every leak is fixed'" in e for e in reply), reply

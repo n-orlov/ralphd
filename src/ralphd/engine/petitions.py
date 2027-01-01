@@ -2483,15 +2483,14 @@ def record_refuted_adjudications(run, adjudications) -> list[str]:
 
 
 # #209 defect 4: the clause boundary and the clause bound a REFUTED remedy's
-# own `cured_when` is folded to below -- `plan_ingestion`'s `_CLAUSE_SPLIT_
-# RE`/`_MAX_CHECKABLE_CLAUSES`, character for
-# character. Duplicated rather than imported, for a hard reason:
-# `plan_ingestion` reaches
+# own `cured_when` is folded to below. The split is at least as fine as the
+# plan lint's sentence count (it also splits at `;`), so a folded `cured_when`
+# within this bound is within `plan_ingestion.MAX_CHECKABLE_CLAUSES` too.
+# Duplicated rather than imported, for a hard reason: `plan_ingestion` reaches
 # `contract_enforcement` -> `contracts` -> `transitions`, and `transitions`
 # imports THIS module at module level, so an import here would close a
 # genuine cycle. `tests/test_petitions.py` pins a produced `cured_when`
-# against `plan_ingestion.clause_count_overrun` itself, so neither value can
-# drift from the bound it mirrors without a test saying so.
+# against `plan_ingestion.clause_count_overrun` itself.
 _REMEDY_CLAUSE_SPLIT_RE = re.compile(r"[.!?;]+(?=\s|$)")
 _REMEDY_MAX_CLAUSES = 5
 

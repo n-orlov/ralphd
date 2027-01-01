@@ -30,6 +30,7 @@ from pathlib import Path
 import pytest
 
 from ralphd.engine import contract_enforcement as ce
+from ralphd.engine import plan_ingestion
 from ralphd.engine.config import JobConfig
 from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
@@ -183,3 +184,38 @@ def test_the_planning_step_advances_via_the_empty_plan_guard(tmp_path):
     asyncio.run(sup.run_job())
 
     assert ("planning", "replan", "empty_plan") in seen_edges
+
+
+def test_the_built_planning_prompt_states_the_two_rules_before_the_first_attempt(
+        tmp_path):
+    """PRD v0.46 R8.3: both rules, how things are counted and one good and one
+    bad example, with the lint's own numbers."""
+    sup = _supervisor(tmp_path / "run", [])
+    prompt = sup.build_prompt("planning")
+    assert plan_ingestion.render_criteria_rules(prompt) == prompt  # no marker left
+    limit = plan_ingestion.MAX_CHECKABLE_CLAUSES
+    flat = " ".join(prompt.split())
+    for said in (
+            f"At most {limit} things to check per criterion",
+            "a list with markers (`(1) ... (2) ...`, `1.`, bullets) counts one "
+            "per item, and other text counts one per sentence",
+            "Sentences inside an item are not counted again",
+            "A quantifier needs a bound",
+            f'Good: "{plan_ingestion.GOOD_CRITERION_EXAMPLE}"',
+            f'Bad: "{plan_ingestion.BAD_CRITERION_EXAMPLE}"'):
+        assert said in flat, said
+
+    def errors(criteria):
+        return plan_ingestion.lint_proposal({"tasks": [
+            {"id": "001", "title": "t", "successCriteria": criteria}]})
+
+    assert errors(plan_ingestion.GOOD_CRITERION_EXAMPLE) == []
+    assert errors(plan_ingestion.BAD_CRITERION_EXAMPLE)
+
+
+def test_the_prompts_numbers_come_from_the_lints_constant(tmp_path, monkeypatch):
+    monkeypatch.setattr(plan_ingestion, "MAX_CHECKABLE_CLAUSES", 7)
+    sup = _supervisor(tmp_path / "run", [])
+    assert "At most 7 things to check" in sup.build_prompt("planning")
+    six = " ".join(f"Part {n} holds." for n in range(6))
+    assert plan_ingestion.clause_count_overrun(six) is None

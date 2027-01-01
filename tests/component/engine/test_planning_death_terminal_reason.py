@@ -97,27 +97,9 @@ def _pointer_line(path: str = "plan-proposal.json", summary: str = "planned") ->
 # consecutive planning ATTEMPTS' normalised signatures compare equal and
 # the retained two-strike guard fires on the second one.
 #
-# #209 defect 1: this clause used to be a bare "Each of the shipped features
-# works correctly", which is REPAIRABLE -- the quantifier lint's own rewrite
-# ladder bounds it with a concrete `pytest` check, and the harness now
-# APPLIES that rewrite (`plan_ingestion.repair_criteria`) instead of refusing
-# the proposal and re-asking, so this module's two planning attempts would
-# never have failed at all and the run would simply have succeeded. That is
-# the intended new behaviour, not a regression, and it makes the old fixture
-# unable to reach the subject this module tests. The clause therefore gains
-# the one thing that puts it beyond any legal rewrite: an empty-range demand,
-# which no bounding phrase can rescue (`_unenumerated_quantifier_rewrite`'s
-# candidate ladder ends on its fixed fallback constant, which is never
-# applied because applying it would delete the clause's demand). Nothing
-# about the mechanism under test moved -- the same lexical quantifier
-# refusal is still what this clause draws first and what the assertions
-# below read, repeated identically on both attempts, and it is what ends
-# the run. An empty-range demand is by construction also `unsatisfiable-
-# shape`, so the clause now draws TWO refusals rather than one (unit-2
-# review) -- unavoidable, because a quantifier clause the rewrite ladder
-# CANNOT repair is exactly one whose bounded candidate another clause lint
-# refuses; both attempts draw the same pair, so the normalised signatures
-# still compare equal and the two-strike guard still fires on the second.
+# A clause no rewrite repairs, which draws the same refusals on both planning
+# attempts: an open quantifier that is also an empty-range demand. The two
+# normalised signatures compare equal, so the two-strike guard fires.
 _OFFENDING_CLAUSE = (
     "The audit range must be empty for each of the shipped features")
 
