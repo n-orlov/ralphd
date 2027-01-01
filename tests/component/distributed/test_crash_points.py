@@ -1,17 +1,24 @@
 """The ledger's order (P.2.2, P.2.3, P.2.7) under kills and faults, and what each leaves (P.14).
 
-The journal and the mark lie on a `CrashFilesystem`, the catalogue of this wave beside them. The product
-does not build its ledger with them yet, so `Disk` does, and its `start` is what the start table of P.3
+The journal and the mark lie on a `CrashFilesystem`, the catalogue of this wave beside them. For the
+ledger's order `Disk` builds the ledger over them itself, and its `start` is what the start table of P.3
 has a start do. What a test judges by is the journal and the frames sent.
 
 A kill is a process of its own that SIGKILL ends (P.14): it closes nothing, its open catalogue transaction
 included, and the test's process starts on what it left. A failed operation is one of the test's own process.
+
+The crash cases of each fact are the product's own controller's (`crash_changes`). They are split by
+subject: this module has the changes of both kinds, `test_crash_points_assignments.py` and
+`test_crash_points_commands.py` the facts, `test_crash_points_restart.py` and `test_crash_points_row14.py`
+the second kill in the restart.
 """
 
 from __future__ import annotations
 
 import functools
+import inspect
 import os
+import re
 import signal
 import sqlite3
 import subprocess
@@ -24,7 +31,9 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
+from ralphd.dist.controller import facts as said_facts
 from ralphd.dist.controller.ledger import EXIT_COMMIT_FAILED, Decision, Ledger, Records, Write
+from ralphd.dist.protocol import codec
 from ralphd.dist.protocol.clock import ControllerTime
 from ralphd.dist.store import catalogue as store
 from ralphd.dist.store import initialise, journal, mark, startup
@@ -32,6 +41,18 @@ from ralphd.dist.store import reading as reading_of
 from ralphd.testing.distfake import crashes
 from ralphd.testing.distfake.clock import FakeClock
 from ralphd.testing.distfake.crashes import KILL, LOST, CrashFilesystem, Loss
+from tests.component.distributed.crash_changes import (
+    CHANGES as PRODUCT_CHANGES,
+)
+from tests.component.distributed.crash_changes import (
+    KILLED_IN,
+    KILLS,
+    RESTARTED_IN,
+    RESTARTS,
+    SENT,
+    kill_at_each_point,
+    unheld,
+)
 from tests.event_wait import wait_bound
 
 pytestmark = pytest.mark.component
@@ -238,24 +259,6 @@ def in_normal_service(disk: Disk, survived: bool) -> None:
 
 
 # --- a kill at each point of P.2.2 --------------------------------------------------------------------
-
-# P.14: (the point, what the power loses, the entries of the journal and of the mark that are left of a
-# change that would be the third entry)
-KILLS = {
-    "decided": (crashes.DECIDED, None, (2, 2)),
-    "decided-power-loss": (crashes.DECIDED, LOST, (2, 2)),
-    "appended-whole": (crashes.APPENDED, None, (3, 2)),
-    "appended-lost": (crashes.APPENDED, LOST, (2, 2)),
-    "appended-torn": (crashes.APPENDED, Loss("torn"), (2, 2)),
-    "appended-kept-by-the-power-loss": (crashes.APPENDED, Loss("kept"), (3, 2)),
-    "journalled": (crashes.JOURNALLED, None, (3, 2)),
-    "journalled-power-loss": (crashes.JOURNALLED, LOST, (3, 2)),
-    "marked": (crashes.MARKED, None, (3, 3)),
-    "marked-power-loss": (crashes.MARKED, LOST, (3, 3)),
-    "committed": (crashes.COMMITTED, None, (3, 3)),
-    "committed-power-loss": (crashes.COMMITTED, LOST, (3, 3)),
-}
-
 
 def a_change(disk: Disk, arm) -> None:
     """Killed in the one change, after another that was sent."""
@@ -618,3 +621,60 @@ def test_a_second_decision_that_raises_ends_the_process_with_commit_failed(disk)
     assert done.stderr.startswith("controller: commit_failed: PermissionError: "), done.stderr
     assert disk.start() == startup.START
     assert disk.facts() == ["node-a"]
+
+
+# --- each fact that a transition writes today, and a change without one (A.4, P.14) -------------------
+
+# a fact of `journal.FACTS` that no transition writes yet, and the package that brings its writer and, with
+# it, its cases
+LATER_FACTS = {
+    "abort_intent": 13, "abort_disposition": 13, "orphan": 14, "orphan_stop": 14, "orphan_gone": 14,
+    "outage": 15, "outage_end": 15, "restriction": 17, "restriction_cleared": 18,
+    "hold_end": 19, "hold_resolved": 19, "remove_node": 20, "gone_confirmed": 22, "gone_refuted": 22,
+}
+# and one that no transition of this version writes: `init` is `--init`'s and the upgrade's, which have their
+# own kills, and `schema` is for the first migration of a journalled catalogue
+NO_TRANSITION_FACTS = ("init", "schema")
+
+
+def test_every_fact_of_the_constant_has_its_kills_or_names_what_brings_them() -> None:
+    today = {change.fact for change in PRODUCT_CHANGES.values() if change.fact is not None}
+    assert sorted([*today, *LATER_FACTS, *NO_TRANSITION_FACTS]) == sorted(journal.FACTS)
+
+    # the controller's writers say their facts by these functions (`controller/facts.py`)
+    said = {name for name, _ in inspect.getmembers(said_facts, inspect.isfunction)}
+    sources = Path(said_facts.__file__).parent.glob("*.py")
+    used = {name for source in sources for name in re.findall(r"\bfacts\.(\w+)\(", source.read_text())}
+    # `hold_end` is written only with the guard `holds_never_lift` disabled, until package 19
+    assert said == used == today | {"hold_end"}
+
+
+def test_the_split_of_the_crash_cases_loses_none() -> None:
+    assert sorted(name for names in KILLED_IN.values() for name in names) == sorted(PRODUCT_CHANGES)
+    assert sorted(RESTARTED_IN.values()) == sorted({left for left, _, _ in RESTARTS})
+    for module in {*KILLED_IN, *RESTARTED_IN}:
+        assert (Path(__file__).parent / f"{module}.py").is_file()
+
+
+# a frame that the doomed controller may have sent, of which an empty journal holds nothing
+UNHELD = {
+    "answer": {"id": "r-1"},
+    "assignment": {"assignment": "a-1"},
+    "resend": {"assignment": "a-1"},
+    "command": {"command": "c-1"},
+    "lookup": {"command": "c-1"},
+    "event_ack": {"position": 1},
+}
+
+
+@pytest.mark.parametrize("frame_type", UNHELD)
+def test_the_oracle_reports_what_the_journal_does_not_hold(frame_type) -> None:
+    line = SENT + codec.canonical_dumps({"type": frame_type, **UNHELD[frame_type]}).decode()
+
+    assert unheld([line], ()) == [line]
+
+
+@pytest.mark.parametrize("kill", KILLS)
+@pytest.mark.parametrize("name", KILLED_IN["test_crash_points"])
+def test_a_kill_at_each_point_of_a_change_of_both_kinds(tmp_path, name, kill) -> None:
+    kill_at_each_point(tmp_path, name, kill)
