@@ -316,10 +316,11 @@ async def _again_hold(world: World, assigned: dict[str, Any]) -> None:
     await _act_hold(world, assigned)
 
 
-async def _finished_short(world: World) -> dict[str, Any]:
-    """The tuple is taken and one event of its history is still to come, which makes the verdict."""
+async def finished_short(world: World, final: int = 1) -> dict[str, Any]:
+    """The tuple is taken and the `final` events of its history are still to come; the last makes the
+    verdict."""
     assigned = await accepted(world)
-    await _finish(world, assigned, 1)
+    await _finish(world, assigned, final)
     return assigned
 
 
@@ -365,7 +366,7 @@ CHANGES: dict[str, Change] = {
     "hold": Change("hold", accepted, _act_hold, _again_hold, {"run": RUN, "cause": "execution_mismatch"}),
     "no-fact": Change(None, _ready, _act_unsaid, _again_unsaid),
     "last-event-with-its-verdict": Change(
-        "verdict", _finished_short, _events, _again_last_event, {"run": RUN}, mixed=True
+        "verdict", finished_short, _events, _again_last_event, {"run": RUN}, mixed=True
     ),
     "inventory-with-an-acceptance": Change(
         "accept", _unheard, _act_inventory, _act_inventory, {"run": RUN}, mixed=True
