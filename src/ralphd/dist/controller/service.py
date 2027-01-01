@@ -1,8 +1,9 @@
 """The run service's frames at the controller's end (PRD E.1).
 
 Of P.3 they pass the first two steps alone: the envelope is read, and a text frame of a stale link is
-dropped before anything more of it is read. A data frame has no link id: it belongs to the connection it
-came on, and is dropped unless that connection is the installation's welcomed link. Neither kind is numbered,
+dropped before anything more of it is read. Neither kind is looked at when the connection it came on is not
+the installation's current one (``ralphd.dist.controller.links``). A data frame has no link id: it belongs
+to the connection it came on, and is dropped unless that connection is the installation's welcomed link. Neither kind is numbered,
 acknowledged, evidence or subject to the stop or a hold, takes the ledger lock or changes durable state
 [``service_changes_nothing``].
 
@@ -17,15 +18,16 @@ from __future__ import annotations
 from typing import Any
 
 from ralphd.dist.controller import assignments
-from ralphd.dist.controller.controller import Controller
+from ralphd.dist.controller.controller import Controller, of_current_connection
 from ralphd.dist.controller.ledger import Ledger
 from ralphd.dist.protocol import calls, codec, frames, seam
 
 
 def is_welcomed(controller: Controller, installation: str, connection: Any) -> bool:
-    """Whether `connection` is, at this moment, the welcomed link of `installation`."""
+    """Whether a data frame of `connection` is, at this moment, one of the welcomed link of
+    `installation`: the connection is what says whose it is."""
     link = controller.links.get(installation)
-    return link is not None and link.connection is connection and link.eligible
+    return link is not None and link.eligible and of_current_connection(controller, installation, connection)
 
 
 def take_text(controller: Controller, ledger: Ledger, node: str, installation: str, message: str) -> bool:

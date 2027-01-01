@@ -301,6 +301,12 @@ NOMINATED_WAVE: dict[tuple[str, str], str] = {
 
 # the guards of the journal and of fencing, in the same columns
 NOMINATED_FENCING: dict[tuple[str, str], str] = {
+    ("current_connection_only", "accepted_on_the_old_connection"):
+        "J1: an accepted that came on an earlier connection was journalled",
+    ("current_connection_only", "data_on_the_old_connection"):
+        "service: a data frame of an earlier connection reached a call of the current one",
+    ("current_connection_only", "assignment_of_the_old_link"):
+        "J1: an assignment of an earlier link was taken on the current one",
     ("classify_before_write", "a_torn_tail_beside_a_missing_catalogue"):
         "refusal: a start refused catalogue_missing changed what it found",
     ("unreadable_mark_refuses", "init_beside_a_damaged_mark"):

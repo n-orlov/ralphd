@@ -16,6 +16,7 @@ from ralphd.dist.controller.calling import LinkCalls
 from ralphd.dist.controller.config import CALL_LIMIT_FLOOR, LIMITS
 from ralphd.dist.controller.credit import Account, Clients
 from ralphd.dist.controller.refusals import Refusals
+from ralphd.dist.protocol import seam
 from ralphd.dist.protocol.calls import Calls
 from ralphd.dist.protocol.clock import Clock, Timer
 from ralphd.dist.protocol.ordering import Inbound
@@ -129,3 +130,13 @@ class Controller:
         """The link of `installation`, None for the installation of nothing. A name may have had others,
         and what is one machine's is never asked of another that bears its name (B.3, P.4.1)."""
         return None if installation is None else self.links.get(installation)
+
+
+def of_current_connection(controller: Controller, installation: str, connection: Any) -> bool:
+    """Whether a frame that came on `connection` is one of the current connection of `installation`. Of
+    one that is not, nothing is looked at (P.4.1) [``current_connection_only``]. Data frames carry no
+    link number, so the connection itself is what is compared."""
+    link = controller.links.get(installation)
+    if link is not None and link.connection is connection:
+        return True
+    return not seam.enabled("current_connection_only")

@@ -88,7 +88,7 @@ P_GUARDS: dict[str, tuple[Witness, ...]] = {
     ),
     "command_state_at_send": (_row("commands", "command_state_at_send", "authority_ends_before_send", DRAIN),),
     "dispose_refused_frames": (_row("commands", "dispose_refused_frames", "held_frame", DRAIN),),
-    "drop_superseded_hello": (_row("events", "drop_superseded_hello", "older_link", "J5"),),
+    "hello_newer_only": (_row("events", "hello_newer_only", "older_link", "J5"),),
     "durable_negative_answer": (_row("commands", "durable_negative_answer", "lost_superseded", "J3"),),
     "end_link_on_dead_frame": (
         _row("events", "end_link_on_dead_frame", "invalid_frame", DRAIN),
@@ -427,6 +427,11 @@ FENCING_GUARDS: dict[str, tuple[Witness, ...]] = {
         _row("table", "classify_before_write", "a_torn_tail_beside_a_missing_catalogue", REFUSAL)._replace(
             codes=("catalogue_missing",)
         ),
+    ),
+    "current_connection_only": (
+        _row("connection", "current_connection_only", "accepted_on_the_old_connection", "J1"),
+        _row("connection", "current_connection_only", "data_on_the_old_connection", SERVICE),
+        _row("connection", "current_connection_only", "assignment_of_the_old_link", "J1"),
     ),
     "crash_never_refuses": (
         _row("table", "crash_never_refuses", "a_kill_ahead_of_the_mark", REFUSAL)._replace(codes=("mark_behind",)),

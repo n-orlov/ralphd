@@ -12,6 +12,7 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
+from ralphd.dist.controller import links as controller_links
 from ralphd.dist.controller import stop_holds
 from ralphd.dist.controller.ledger import Decision
 from ralphd.dist.protocol import frames, transport
@@ -147,6 +148,14 @@ async def test_a_data_frame_off_the_welcomed_link_is_dropped(node, controller, m
         ends.link.calls.issue(answered.append)
         link = ends.link
         connection = link.connection
+        judged: list = []  # every frame the server has read and asked whose it is
+        of_current = controller_links.of_current_connection
+
+        def asked_whose(*asked) -> bool:
+            judged.append(asked)
+            return of_current(*asked)
+
+        monkeypatch.setattr(controller_links, "of_current_connection", asked_whose)
         if off == "not_welcomed":
             link.eligible = False
         else:
@@ -156,14 +165,17 @@ async def test_a_data_frame_off_the_welcomed_link_is_dropped(node, controller, m
         for message in (frames.encode_data(1, b"dropped"), b"short", bytes(8 + 16 * 1024 + 1),
                         frames.encode_data(9, b"")):
             await ends.up(message)
-        await ends.up(ends.text("mark", call=1, cursor="c", complete=None))  # a text frame is not dropped
-        await wait_for_event_async(lambda: answered or None, what="the frame behind them")
+        # a text frame of a link not yet welcomed is not dropped, one of another connection is (P.4.1)
+        await ends.up(ends.text("mark", call=1, cursor="c", complete=None))
+        await wait_for_event_async(lambda: len(judged) >= 5 or None, what="the five frames to be read")
         link.eligible, link.connection = True, connection
         largest = bytes(range(256)) * 64
         await ends.up(frames.encode_data(1, largest))
-        await wait_for_event_async(lambda: len(answered) == 2 or None, what="the data")
+        before = ["mark"] if off == "not_welcomed" else []
+        await wait_for_event_async(lambda: len(answered) > len(before) or None, what="the data")
 
-        assert [answered[0].type, answered[1]] == ["mark", largest] and len(largest) == 16 * 1024
+        assert [one.type for one in answered[:-1]] == before
+        assert answered[-1] == largest and len(largest) == 16 * 1024
         assert not ends.disconnects()
 
 

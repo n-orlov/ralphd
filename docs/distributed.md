@@ -498,8 +498,8 @@ refusal of [the run service's limits](#the-run-services-credit), and `worker_sil
 A refusal of a read, and a failure to authenticate on either listener, is counted and not written one by
 one. On the admin socket that is a refused `runs`, `jobs`, `assignments`, `events`, `commands`, `nodes` or
 `catalogue`, a line refused whole that names one of them, and every line with a `token`. On the worker listener it is every websocket connection refused before it is a link: a message
-that cannot be read (`unreadable`), an [opening](#the-opening) or a `hello` refused or dropped (its reason,
-or `dropped`), a connection that had no `welcome` within the heartbeat deadline and said no `hello`
+that cannot be read (`unreadable`), an [opening](#the-opening) or a `hello` refused (its reason; a
+`hello` that is dropped as superseded is not counted), a connection that had no `welcome` within the heartbeat deadline and said no `hello`
 (`handshake_timeout`), and an upgrade with `Origin` (`browser_request_refused`). Any other request that never
 becomes a websocket offers no identity: the transport answers it and it is not counted.
 
@@ -2180,7 +2180,8 @@ handshake timeout" below.
 
 The controller's frames are handled one at a time (`ralphd.dist.worker.session`). A frame that names
 another connection attempt than that of the link's `hello`, or another link than the welcomed one, is
-a superseded link's and is dropped unread, a `welcome` too: it is not the welcome of the link it came
+a superseded link's and is dropped unread, as every frame handed to a closed session is
+([`current_connection_only`]), a `welcome` too: it is not the welcome of the link it came
 over, and does not count as hearing the controller. On the `welcome` the
 worker writes the catalogue id and the generation to its binding, durably, before it applies or
 answers anything (`welcome_binding`). A bound worker refuses a `welcome` naming another catalogue,
@@ -2524,7 +2525,7 @@ result, so where a worker read them does not make two answers differ.
 catalogue as it stood before it, in these steps.
 
 1. **Admission**, in this order. A refusal changes nothing, is counted ("Counted refusals") and keeps
-   the installation's live link.
+   the installation's live link. A dropped `hello` is none: it is not counted.
    - The envelope decodes: a text frame holding a `hello` whose manifest is typed and says each thing
      once. Otherwise the connection ends.
    - A protocol version this build cannot drive, or an unknown type, is refused with the
@@ -2533,9 +2534,14 @@ catalogue as it stood before it, in these steps.
      disconnect history too, within the bounds of "The disconnect history of refused dials".
    - A registered name with another identity is refused `identity_mismatch`, whatever its attempt
      (`impostor_refused`).
+   - An attempt at or below the highest this installation has used is dropped (`hello_newer_only`),
+     whatever else the `hello` says and whether its inventory can be read or not: of two inventories of
+     one installation the one with the higher attempt number is the newer. It touches nothing: no last
+     contact, no size of a manifest, no counted refusal. Its connection is closed with `dropped`.
+   - A hello whose key is no longer what the connection's opening proved is refused
+     `node_key_not_current` ([the opening](#the-opening)).
    - A hello with no bound catalogue and any entry is refused `unbound_manifest`
      (`first_binding_needs_empty_manifest`).
-   - An attempt not above the installation's last accepted one is dropped (`drop_superseded_hello`).
    - While the stop stands it is refused `stopped` (`stop_admission`).
 
    [A notice](#the-manifests-limit) passes these as a `hello` with no entry does, and of the steps below
@@ -2627,9 +2633,22 @@ frame), `error`, `heartbeat_timeout` or `handshake_timeout`. Nothing but the `he
 position or of a refused resumed assignment, `link_ack`, `nack`, `position_query`, `heartbeat` and
 [the run service's](#the-run-services-frames) are handled; any other ends the link.
 
+**Whose frame it is.** Every frame belongs to the installation and the connection it was sent on, whatever
+it says and whichever way it goes, and that is judged before anything else of it
+([`current_connection_only`]). "Current" is kept per installation, never per name. The controller drops a
+frame that came on a connection which is no longer the installation's current one before it reads any of
+it: such a frame is not heard, moves no deadline and changes nothing, however well it names the current
+link and attempt. The binary data frames carry no link number, so for them the connection itself is what is
+compared. A frame that names another link or attempt than the current ones is dropped at its envelope, at
+both ends, and so is any frame handed to a worker's session that is closed. A connection belongs to one
+controller process, so nothing from before a controller's restart counts either. What was dropped is given
+again on the new connection, from the durable state. An `accepted` is therefore journalled only from the
+current connection of the reserved installation, and one from another installation holds the run; a
+repeated `accepted` is a duplicate and changes nothing.
+
 **The last contact.** A contact with a node is any frame of its link, a heartbeat too, and a `hello` that is
-the node's own by its installation and key, also one that gets no link: withdrawn, dropped, refused as
-unbound or under the stop, or stopping the controller. The controller commits the second of a contact in
+the node's own by its installation and key, also one that gets no link: withdrawn, refused as
+unbound or under the stop, or stopping the controller; a `hello` dropped as superseded is none. The controller commits the second of a contact in
 `nodes.contact_at`, once for all of one second: a frame's before the frame is handled, a `hello`'s as it is
 judged. A controller killed during a link so leaves the time to the next one. The frames of
 [the run service](#the-run-services-frames) never change the catalogue, so the time of one is not committed,
@@ -2762,8 +2781,9 @@ no number. A **data frame** is binary: the call id in 8 bytes, most significant 
 
 **The exception to the frame classification**, complete. A text frame of these seven types passes its
 first two steps as any other: its envelope is read, one of a stale link is dropped whatever the rest
-holds, and only then is it decoded. A data frame has no link id: it belongs to the connection it arrives
-on, and is dropped unless that connection is, at that moment, the node's welcomed link. A data frame
+holds, and only then is it decoded. Neither kind is looked at when its connection is not the
+installation's current one ([`current_connection_only`]). A data frame has no link id: it belongs to the
+connection it arrives on, and is dropped unless that connection is, at that moment, the node's welcomed link. A data frame
 shorter than its call id or longer than 16 KiB behind it ends the link, as does a binary frame sent to a
 worker or before the welcome. Neither kind goes further: it is not numbered, acknowledged, evidence or
 subject to the stop or a hold, never takes the ledger lock and changes no durable state at either end
@@ -3457,7 +3477,7 @@ categories stands in both.
 | (J2) one stream | [`ingest_within_mark`], [`link_order`], [`nothing_above_final`], [`prefix_verified_before_send`] |
 | (J3) commands once | [`abort_effect_per_id`], [`answer_from_evidence`], [`command_admission`], [`durable_negative_answer`], [`epoch_check`], [`finished_record_answer`], [`id_bound_once`], [`retry_keeps_command_id`], [`signal_proves_abort`], [`unfinished_is_final`], [`welcome_binding`] |
 | (J4) epochs | [`ledger_atomic`], [`resume_needs_verdict`] |
-| (J5) exact causes | [`ack_range_check`], [`ack_refusal_reported`], [`drop_superseded_hello`], [`entry_agrees_with_launcher`], [`every_entry_cause`], [`failed_scan_counts_attempt`], [`failed_scan_header_only`], [`final_mark_equals_source`], [`final_not_below_buffered`], [`first_binding_needs_empty_manifest`], [`first_tuple_final`], [`frame_agrees_with_launcher`], [`header_before_withdrawal`], [`held_evidence_still_judged`], [`impostor_refused`], [`launcher_probe_serialized`], [`launcher_scoped`], [`live_vs_completion_pending`], [`lock_held_across_decision`], [`lock_read_by_holder`], [`manifest_digest_check`], [`manifest_self_consistent`], [`missing_check_own_only`], [`missing_record_after_tuple`], [`observation_beside_any_record`], [`orphan_command_entries`], [`other_root_is_copy`], [`owned_by_reporter`], [`payload_digest_check`], [`probe_before_never_started`], [`readopt_pending_live`], [`record_equality`], [`scan_until_stable`], [`seq_gap_is_contradiction`], [`settled_orphan_record_missing`], [`source_before_identity`], [`stop_records_every_cause`], [`tuple_validated`], [`unlisted_pair_holds`], [`unmatched_exit_ambiguous`], [`welcome_names_own_only`], [`withdraw_on_failed_scan`], [`worker_refuses_live_predecessor`] |
+| (J5) exact causes | [`ack_range_check`], [`ack_refusal_reported`], [`entry_agrees_with_launcher`], [`every_entry_cause`], [`failed_scan_counts_attempt`], [`failed_scan_header_only`], [`final_mark_equals_source`], [`final_not_below_buffered`], [`first_binding_needs_empty_manifest`], [`first_tuple_final`], [`frame_agrees_with_launcher`], [`header_before_withdrawal`], [`held_evidence_still_judged`], [`hello_newer_only`], [`impostor_refused`], [`launcher_probe_serialized`], [`launcher_scoped`], [`live_vs_completion_pending`], [`lock_held_across_decision`], [`lock_read_by_holder`], [`manifest_digest_check`], [`manifest_self_consistent`], [`missing_check_own_only`], [`missing_record_after_tuple`], [`observation_beside_any_record`], [`orphan_command_entries`], [`other_root_is_copy`], [`owned_by_reporter`], [`payload_digest_check`], [`probe_before_never_started`], [`readopt_pending_live`], [`record_equality`], [`scan_until_stable`], [`seq_gap_is_contradiction`], [`settled_orphan_record_missing`], [`source_before_identity`], [`stop_records_every_cause`], [`tuple_validated`], [`unlisted_pair_holds`], [`unmatched_exit_ambiguous`], [`welcome_names_own_only`], [`withdraw_on_failed_scan`], [`worker_refuses_live_predecessor`] |
 | (J6) verdicts | [`completion_built_from_evidence`], [`launcher_start_reconcile`], [`live_vs_never_started`], [`pidfd_signal`] |
 | (J7) stop and holds | [`causes_before_apply`], [`entry_agrees_with_launcher`], [`hold_admission`], [`holds_never_lift`], [`manifest_self_consistent`], [`no_start_without_frame`], [`stop_admission`], [`stop_terminal`] |
 | (J8) the abort gate | [`abort_bars_launch`] |
@@ -3513,6 +3533,8 @@ The guards of the journal and of the fencing of launches are a third inventory:
 | refusal: `mark_behind` | [`crash_never_refuses`] |
 | refusal: `catalogue_old` | [`predecessor_fits`] |
 | refusal: `journal_rolled_back` | [`offline_same_table`] |
+| (J1) one launch: a frame of a connection that is not the current one was acted on | [`current_connection_only`] |
+| service: a data frame of an earlier connection reached a call of the current one | [`current_connection_only`] |
 | leak: a credential was written into the journal | [`no_credential_journalled`] |
 
 A guard whose kill is none of those has a category named for what breaks:

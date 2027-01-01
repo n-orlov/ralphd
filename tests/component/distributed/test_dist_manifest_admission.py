@@ -217,10 +217,10 @@ ORDER = {
         "refused",
         "identity_mismatch",
     ),
-    "unbound_before_attempt": (
+    "attempt_before_unbound": (
         {"catalogue": None, "generation": None, "entries": [assignment_entry(1)], "attempt": 1},
-        "refused",
-        "unbound_manifest",
+        "dropped",
+        "",
     ),
 }
 
@@ -641,7 +641,7 @@ def records_of_a_changed_binding(world) -> bool:
 
 GUARDED = {
     "impostor_refused": other_identity,
-    "drop_superseded_hello": same_attempt,
+    "hello_newer_only": same_attempt,
     "stop_admission": hello_under_the_stop,
     "manifest_digest_check": bad_digest,
     "withdraw_on_failed_scan": failed_scan,

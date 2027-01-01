@@ -97,7 +97,7 @@ orphan_command_entries orphan_entry J5 evidence
 manifest_self_consistent pending_beside_finished_tuple J5 manifest
 manifest_self_consistent two_final_tuples J7 manifest
 manifest_self_consistent two_results J7 manifest
-drop_superseded_hello older_link J5 events
+hello_newer_only older_link J5 events
 payload_digest_check changed_payload J5 manifest
 impostor_refused impostor_hello J5 assignment
 withdraw_on_failed_scan empty_manifest_misread J5 worker
@@ -247,6 +247,9 @@ FENCING = """
 classify_before_write catalogue_missing table a_torn_tail_beside_a_missing_catalogue
 controller_time drain time a_wall_clock_set_back
 crash_never_refuses mark_behind table a_kill_ahead_of_the_mark
+current_connection_only J1 connection accepted_on_the_old_connection
+current_connection_only service connection data_on_the_old_connection
+current_connection_only J1 connection assignment_of_the_old_link
 format_value_read upgrade_needs_drain refusals b1s_mark_beside_an_unfinished_record
 journal_first drain ledger a_kill_where_the_mark_is_replaced
 journal_repeats_catalogue drain ledger counted_refusals_between_changes

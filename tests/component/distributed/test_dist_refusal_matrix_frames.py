@@ -511,8 +511,8 @@ IMPOSTORS = {
         [("node-z", "closed")],
     ),
     "unbound_with_entries": ({"attempt": 9, "entries": HEALTHY, **UNBOUND}, "unbound_manifest", []),
-    "unbound_with_entries_at_a_low_attempt": (
-        {"attempt": 1, "entries": HEALTHY, **UNBOUND}, "unbound_manifest", []
+    "unbound_with_entries_at_a_low_attempt": (  # its attempt is judged first: dropped, not refused
+        {"attempt": 1, "entries": HEALTHY, **UNBOUND}, "dropped", []
     ),
 }
 
@@ -547,7 +547,8 @@ async def test_refuse_impostor_hello(controller, name: str) -> None:
         if reason in AT_CONNECT:
             announced = codec.decode(sent)
             assert controller.connects[-1] == (announced["name"], announced["identity"], reason)
-        assert (last.outcome, last.reason, last.supersedes) == ("refused", reason, False)
+        outcome = ("dropped", "") if reason == "dropped" else ("refused", reason)
+        assert (last.outcome, last.reason, last.supersedes) == (*outcome, False)
         assert kept() == before
         assert controller.ledger.read(lambda view: view.rows(disconnects)) == added
         assert controller.controller.links == {"inst-a": live_link} and controller.eligible()

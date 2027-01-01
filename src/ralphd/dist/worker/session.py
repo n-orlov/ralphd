@@ -1,7 +1,8 @@
 """One link from the controller, at the worker's end (PRD P.2 line 2, P.4, P.11).
 
 A frame of another dial than the link's own, or of another link than the one welcomed, is a
-superseded link's: it is dropped unread, a `welcome` among them.
+superseded link's: it is dropped unread, a `welcome` among them, and so is every frame handed to a session
+that is closed. That is asked before anything else of the frame is looked at (P.4.1).
 
 The first frame is the `welcome`: the worker writes its catalogue id and generation durably before it
 applies or answers anything [``welcome_binding``], and one bound to another catalogue ends the link
@@ -213,12 +214,12 @@ class Session:
         self._closed = False
 
     async def handle(self, message: str) -> None:
+        if self._superseded(message):
+            return  # of a connection that is not the current one: dropped unread
         try:
             frame = frames.decode_frame(message, sender=frames.CONTROLLER)
             if frame.type in frames.OPENING_TYPES:
                 raise Unacceptable(f"a {frame.type} frame after the opening")
-            if self._stale(frame):
-                return
             if frame.type == "welcome":
                 await self._welcome(frame)
             elif self._link is None:
@@ -664,10 +665,14 @@ class Session:
 
     # ---- the controller's frames ------------------------------------------------------------------
 
-    def _stale(self, frame: frames.Frame) -> bool:
-        if self.attempt is not None and frame.attempt != self.attempt:
+    def _superseded(self, message: str) -> bool:
+        """Whether `message` is of another connection than this session's current one: the session is
+        closed, or the frame names another dial, or another link than the welcomed one
+        [``current_connection_only``]."""
+        if self._closed and seam.enabled("current_connection_only"):
             return True
-        return self._link is not None and (frame.link, frame.attempt) != self._link
+        link, attempt = (None, self.attempt) if self._link is None else self._link
+        return attempt is not None and frames.is_superseded(message, link=link, attempt=attempt)
 
     async def _welcome(self, frame: frames.Frame) -> None:
         if self._link is not None:

@@ -560,13 +560,13 @@ def peek_envelope(data: bytes | bytearray | memoryview | str) -> tuple[int, int]
 
 def is_superseded(message: str, *, link: int | None, attempt: int) -> bool:
     """Whether a frame names another connection attempt than `attempt`, or another link than `link`
-    when that is known: a superseded link's, of which nothing is read or counted. One without a
-    decodable envelope is not known to be."""
+    when that is known: a superseded link's, of which nothing is read or counted
+    [``current_connection_only``]. One without a decodable envelope is not known to be."""
     try:
         named, tried = peek_envelope(message)
     except codec.CodecError:
         return False
-    return tried != attempt or link not in (None, named)
+    return (tried != attempt or link not in (None, named)) and seam.enabled("current_connection_only")
 
 
 # ---------------------------------------------------------------------------------------------

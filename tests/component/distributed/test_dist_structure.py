@@ -625,7 +625,7 @@ CALLS: dict[str, str] = {
         "_judge controller.manifest_entries.welcome_positions controller.delivery.contacted",
     "controller.manifest_transition._judge": "header_stop_causes entry_stop_causes self_conflicts"
     " protocol.manifest.digest_verifies controller.manifest_entries.judge_entries controller.stop_holds.stop_writes"
-    " !impostor_refused _still_proven !key_current_at_admission !first_binding_needs_empty_manifest !drop_superseded_hello !stop_admission"
+    " !impostor_refused _still_proven !key_current_at_admission !first_binding_needs_empty_manifest !hello_newer_only !stop_admission"
     " !failed_scan_counts_attempt !withdraw_on_failed_scan !header_before_withdrawal !stop_records_every_cause"
     " !manifest_self_consistent",
     "controller.manifest_transition.header_stop_causes": "_bound_as",
@@ -883,7 +883,7 @@ CALLS: dict[str, str] = {
     "worker.records.superseded": "!epoch_check",
     # -- the worker: the controller's frames --
     "worker.session.Session.handle": "Session._welcome Session._numbered Session._link_acked Session._event_acked"
-    " protocol.frames.decode_frame",
+    " protocol.frames.decode_frame Session._superseded",
     "worker.session.Session._welcome": "Session._committed !welcome_catalogue_check !welcome_binding",
     "worker.session.Session._numbered": "Session._apply protocol.frames.decode_frame protocol.ordering.Inbound.offer"
     " protocol.ordering.Inbound.next",
@@ -967,18 +967,24 @@ CALLS: dict[str, str] = {
     # -- the opening of a link (PRD C.2), at both ends --
     "controller.links._serve": "controller.opening.hear accept_hello admit receive controller.delivery.end_link"
     " controller.opening.count*3 controller.opening.Openings.welcomed controller.service.take_data _deliver"
-    " controller.delivery.record_contact controller.delivery.commit_contact",
+    " controller.delivery.record_contact controller.delivery.commit_contact"
+    " controller.controller.of_current_connection protocol.frames.is_superseded controller.service.is_welcomed",
+    # -- the connection of a frame (P.4.1), at both ends --
+    "controller.controller.of_current_connection": "!current_connection_only",
+    "protocol.frames.is_superseded": "!current_connection_only",
+    "controller.service.is_welcomed": "controller.controller.of_current_connection",
+    "worker.session.Session._superseded": "!current_connection_only protocol.frames.is_superseded",
     # -- the run service's frames (PRD E.1) --
     "controller.links.receive": "_take controller.service.take_text",
     "controller.service.take_text": "controller.assignments.receive_frame !service_changes_nothing"
-    " controller.credit.Account.ended",
+    " controller.credit.Account.ended protocol.frames.is_superseded",
     # -- the run service's credit (PRD E.2) --
-    "controller.service.take_data": "controller.credit.Account.received",
+    "controller.service.take_data": "controller.service.is_welcomed controller.credit.Account.received",
     "controller.credit.Account.received": "Account._lend !credit_bounds_sender !credit_conserved",
     "controller.credit.Account.ended": "Account._end Account._lend",
     "controller.credit.Account._end": "Account._release !credit_freed_when_consumed",
     "controller.credit.Account._lend": "Account._grant_one !credit_reserved_per_call",
-    "worker.link.SocketLink._read": "SocketLink._serve_call !service_passes_the_backlog",
+    "worker.link.SocketLink._read": "SocketLink._serve_call !service_passes_the_backlog protocol.frames.is_superseded",
     # -- the run service's calls: their deadlines, disposal and one ending (E.1, E.2) --
     "controller.links.accept_hello": "controller.delivery.record_disconnect controller.delivery.drop_link"
     " controller.manifest_transition.apply_hello &_call_overdue",
@@ -1132,7 +1138,7 @@ ENTRIES: dict[str, str] = {
         "abort_bars_launch abort_needs_live_link audit_with_write journal_repeats_catalogue authority_at_commit authorized_is_performed bulk_not_starved control_before_bulk causes_before_apply "
         "call_limit_covers_heartbeat classify_before_write unreadable_mark_refuses codec_before_compare command_refused_offline credit_bounds_sender credit_conserved credit_freed_when_consumed credit_reserved_per_call "
         "dead_key_stays_dead enrol_atomic key_change_closes_tokens key_change_ends_link "
-        "command_state_at_send dispose_refused_frames drop_superseded_hello end_link_on_dead_frame "
+        "command_state_at_send current_connection_only dispose_refused_frames hello_newer_only end_link_on_dead_frame "
         "entry_agrees_with_launcher epoch_check every_entry_cause failed_scan_counts_attempt final_not_below_buffered "
         "first_binding_needs_empty_manifest first_tuple_final frame_agrees_with_launcher header_before_withdrawal "
         "held_evidence_still_judged hold_admission holds_never_lift id_bound_once impostor_refused "
@@ -1151,9 +1157,9 @@ ENTRIES: dict[str, str] = {
         "withdraw_on_failed_scan",
     # a worker's connection
     "controller.links.serve_link":
-        "abort_bars_launch causes_before_apply codec_before_compare command_state_at_send dispose_refused_frames credit_bounds_sender credit_conserved credit_freed_when_consumed credit_reserved_per_call "
+        "abort_bars_launch causes_before_apply codec_before_compare command_state_at_send current_connection_only dispose_refused_frames credit_bounds_sender credit_conserved credit_freed_when_consumed credit_reserved_per_call "
         "dead_key_stays_dead enrol_atomic key_change_closes_tokens key_change_ends_link stop_admission "
-        "drop_superseded_hello end_link_on_dead_frame entry_agrees_with_launcher epoch_check every_entry_cause "
+        "hello_newer_only end_link_on_dead_frame entry_agrees_with_launcher epoch_check every_entry_cause "
         "failed_scan_counts_attempt final_not_below_buffered first_binding_needs_empty_manifest first_tuple_final "
         "frame_agrees_with_launcher header_before_withdrawal held_evidence_still_judged hold_admission "
         "holds_never_lift impostor_refused key_current_at_admission ledger_atomic link_order live_vs_completion_pending live_vs_never_started "
@@ -1268,7 +1274,7 @@ ENTRIES: dict[str, str] = {
     # a controller's frame
     "worker.session.Session.handle":
         "abort_request_retried ack_range_check ack_refusal_reported answer_from_evidence codec_before_compare "
-        "command_admission durable_negative_answer epoch_check event_ack_recovery finished_record_answer link_order "
+        "command_admission current_connection_only durable_negative_answer epoch_check event_ack_recovery finished_record_answer link_order "
         "payload_digest_check record_equality unfinished_is_final welcome_binding welcome_catalogue_check "
         "worker_refuses_live_predecessor",
     # a start with marked aborts

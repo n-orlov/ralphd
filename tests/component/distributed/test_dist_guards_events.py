@@ -110,7 +110,7 @@ def wire(tmp_path):
 
 
 @pytest.mark.parametrize("variant", ["older_link"])
-async def test_guard_drop_superseded_hello(wire, variant: str) -> None:
+async def test_guard_hello_newer_only(wire, variant: str) -> None:
     """J5: the hello of an older connection, scanned before the assignment reached the worker, arrives
     after the newer link's worker accepted it."""
     await wire.submit("run-1")
@@ -124,7 +124,7 @@ async def test_guard_drop_superseded_hello(wire, variant: str) -> None:
     assert wire.rows("SELECT run_id, cause FROM holds") == [], "J5: an older connection's manifest raised a hold"
     assert admission.outcome == "dropped"
     assert wire.controller.links["inst-a"] is newest and not wire.connection.cut
-    assert seam.hits()["drop_superseded_hello"] > 0
+    assert seam.hits()["hello_newer_only"] > 0
 
 
 @pytest.mark.parametrize("variant", ["gap"])

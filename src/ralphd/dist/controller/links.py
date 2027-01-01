@@ -9,6 +9,10 @@ unregistered name. A connection refused before it is a link is counted
 (``ralphd.dist.controller.refusals``). After the welcome, `receive` takes the worker's frames in link
 order (P.11).
 
+Every frame of a link is its installation's and its connection's. One of a connection that is not the
+installation's current one is dropped before anything of it is read, whatever it says; a text frame that
+names another link or dial than the current one is dropped at its envelope (``classification``).
+
 A connection has the heartbeat deadline, from its accept, to pass its opening
 (``ralphd.dist.controller.opening``), say its `hello` and take its welcome and, from then on, the same
 for each next frame; a `heartbeat` is queued on the link each heartbeat interval. A connection that
@@ -39,7 +43,7 @@ from ralphd.dist.controller import (
     service,
 )
 from ralphd.dist.controller.classification import Classified
-from ralphd.dist.controller.controller import Controller, NodeLink
+from ralphd.dist.controller.controller import Controller, NodeLink, of_current_connection
 from ralphd.dist.controller.delivery import end_link, record_disconnect
 from ralphd.dist.controller.events import committed_position
 from ralphd.dist.controller.ledger import Ledger, View
@@ -320,7 +324,8 @@ async def _serve(
     if record_contacts and link is None and admission.contact:  # heard, by a hello that got no link
         delivery.commit_contact(ledger, admission.manifest["identity"], controller.clock.time())
     too_large = (admission.outcome, admission.reason) == ("withdrawn", manifest_transition.MANIFEST_TOO_LARGE)
-    if too_large or admission.outcome in ("unreadable", "refused", "dropped"):
+    # a dropped hello is counted nowhere (P.4.2), a notice of one neither
+    if too_large or admission.outcome in ("unreadable", "refused"):
         name = None if admission.manifest is None else admission.manifest["name"]
         opening.count(controller, ledger, connection, admission.reason or admission.outcome, name)
     if too_large:  # the worker is told why, and dials no more
@@ -352,6 +357,9 @@ async def _serve(
         watch.arm()
         while True:
             message = await transport.recv_text(connection)
+            # first of all whose it is: another connection may be the installation's by now (P.4.1)
+            if not of_current_connection(controller, installation, connection):
+                continue  # dropped unread: not heard, and the deadline stands
             if isinstance(message, str):
                 stale = frames.is_superseded(message, link=link, attempt=admission.manifest["attempt"])
             else:  # a data frame is its connection's

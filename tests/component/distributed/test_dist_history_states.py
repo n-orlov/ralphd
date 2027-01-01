@@ -288,7 +288,8 @@ async def test_a_controller_process_killed_during_a_link_says_the_last_heartbeat
 
 @pytest.mark.parametrize("answer", ["bad_digest", "stopped", "stopped_before", "dropped"])
 async def test_a_hello_that_gets_no_link_is_a_contact(world, node, around, recording, answer: str) -> None:  # noqa: F811
-    """The registered worker said it, whatever it came to; one of another installation is no contact."""
+    """The registered worker said it, whatever it came to; one of another installation is no contact, and
+    nor is one dropped for its attempt number."""
     async with around() as api_:
         await api_.cut()
         last = world.hellos[-1]["attempt"]
@@ -300,6 +301,7 @@ async def test_a_hello_that_gets_no_link_is_a_contact(world, node, around, recor
         }
         if answer == "stopped_before":
             hold_and_stop(world)
+        unchanged = after_a_kill(world)
         said = []
         for changes in ({}, {"identity": "inst-z"}):
             world.controller.clock.advance(7)
@@ -309,7 +311,7 @@ async def test_a_hello_that_gets_no_link_is_a_contact(world, node, around, recor
                 await opening.say_hello(worker, hello)
                 with pytest.raises(ConnectionClosed):
                     await asyncio.wait_for(worker.recv(), wait_bound())
-        assert after_a_kill(world) == (True, said[0])
+        assert after_a_kill(world) == (unchanged if answer == "dropped" else (True, said[0]))
 
 
 async def test_a_node_without_a_welcomed_link_in_a_history_read(world, node, around) -> None:  # noqa: F811

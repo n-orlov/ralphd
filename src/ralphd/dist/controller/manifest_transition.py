@@ -4,12 +4,12 @@
 
 1. **hello admission**, in order, each refusal changing nothing: the envelope decodes (else the
    connection ends); an unregistered name is refused ``node_unknown``; another identity
-   ``identity_mismatch`` [``impostor_refused``];
-   a node whose key is no longer what the connection's opening proved ``node_key_not_current``
-   [``key_current_at_admission``]; an unbound hello with entries ``unbound_manifest``
-   [``first_binding_needs_empty_manifest``]; an attempt not above the last accepted is dropped
-   [``drop_superseded_hello``]; while the stop stands it is refused ``stopped``
-   [``stop_admission``]. Past these the hello supersedes the node's live link and its attempt
+   ``identity_mismatch`` [``impostor_refused``]; an attempt not above the highest the installation has
+   used is dropped, whatever else the hello says: it leaves no contact, no size of a manifest and no
+   counted refusal (P.4.2) [``hello_newer_only``]; a node whose key is no longer what the connection's
+   opening proved ``node_key_not_current`` [``key_current_at_admission``]; an unbound hello with entries
+   ``unbound_manifest`` [``first_binding_needs_empty_manifest``]; while the stop stands it is refused
+   ``stopped`` [``stop_admission``]. Past these the hello supersedes the node's live link and its attempt
    becomes the last accepted, whatever follows [``failed_scan_counts_attempt``]. A digest that does
    not verify then withdraws the node, and no cause is read from the manifest
    [``manifest_digest_check``].
@@ -100,7 +100,7 @@ class Admission:
     @property
     def contact(self) -> bool:
         """Whether the node itself said it, by its installation and key, whatever it came to."""
-        return self.outcome in (*_SUPERSEDING, "dropped") or self.reason in _REFUSED_THE_NODE
+        return self.outcome in _SUPERSEDING or self.reason in _REFUSED_THE_NODE
 
 
 @dataclass(frozen=True)
@@ -213,13 +213,14 @@ def _judge(
         return "refused", NODE_UNKNOWN, []
     if manifest["identity"] != installation and seam.enabled("impostor_refused"):
         return "refused", IDENTITY_MISMATCH, []
+    # of the installation's hellos the one with the higher attempt number is the newer (P.4.2)
+    last = view.one("SELECT attempt FROM connection_attempts WHERE installation = ?", (installation,))
+    if last is not None and manifest["attempt"] <= last[0] and seam.enabled("hello_newer_only"):
+        return "dropped", "", []
     if not _still_proven(view, installation, proven) and seam.enabled("key_current_at_admission"):
         return "refused", NODE_KEY_NOT_CURRENT, []
     if manifest["catalogue"] is None and manifest.get("entries") and seam.enabled("first_binding_needs_empty_manifest"):
         return "refused", UNBOUND_MANIFEST, []
-    last = view.one("SELECT attempt FROM connection_attempts WHERE installation = ?", (installation,))
-    if last is not None and manifest["attempt"] <= last[0] and seam.enabled("drop_superseded_hello"):
-        return "dropped", "", []
     if stop_causes(view) and seam.enabled("stop_admission"):
         return "refused", STOPPED, []
 
