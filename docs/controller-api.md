@@ -222,7 +222,7 @@ exist is an empty page, and reads answer under the stop and a hold. `backup` com
 | `GET /healthz` | none needed | `{}`: the process is alive |
 | `GET /api/v1/meta` | none needed | `controller_id` (the catalogue's id), `api_version` (`1`) and `auth` (`token` or `none`) |
 | `GET /api/v1/whoami` | `viewer` | the principal's `id`, `name` and `role`: a token's, or `local` under `auth` `none` |
-| `GET /api/v1/runs` | `viewer` | a [page](#pages) of the runs: each one's `run_id`, `owner_job`, `node`, `installation`, `created_generation` and `legacy`. `node` narrows it to the runs of one node |
+| `GET /api/v1/runs` | `viewer` | a [page](#pages) of the runs: each one's `run_id`, `owner_job`, `node`, `installation`, `created_generation` and `legacy`. `node` narrows it to the runs of one node, which is the machine registered under that name now |
 | `GET /api/v1/runs/{id}` | `viewer` | [one run](#catalogue-reads), as `runs` lists it |
 | `GET /api/v1/runs/{id}/status` | `viewer` | the run's [`status.json`](#history-reads) |
 | `GET /api/v1/runs/{id}/tasks` | `viewer` | the run's [`tasks.json`](#history-reads) |

@@ -612,7 +612,7 @@ async def test_a_record_unreadable_at_a_start_is_read_again_until_it_reads(state
     assert sorted(again.pending()) == ["a-1", "a-2"]
 
 
-async def test_an_unreadable_pending_record_holds_back_its_own_start_alone(state) -> None:
+async def test_an_unreadable_pending_record_holds_back_its_own_start_alone(state, launch_grants) -> None:
     records = await bound(state)
     await records.accept(assigned())
     await records.accept(assigned(2))
@@ -623,8 +623,7 @@ async def test_an_unreadable_pending_record_holds_back_its_own_start_alone(state
         return {"ok": True}
 
     launches = Launches(store=records, request=takes, clock=FakeClock(), delay=float)
-    launches.grant("a-1")
-    launches.grant("a-2")
+    launch_grants(launches, "a-1", "a-2")
     damage(records)
     assert not await launches.start_pending()
     assert asked == ["a-2"]

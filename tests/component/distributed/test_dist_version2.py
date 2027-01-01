@@ -463,12 +463,11 @@ async def test_an_a1_record_beside_a_new_one_survives_a_restart_of_every_part() 
         # "old": an answered command as a1 recorded it, in the catalogue, migrated, and in the worker's log
         reply = {"answer": "ok", "result": 7, "source": "engine"}
         catalogue = one.directory / "catalogue.db"
-        with closing(sqlite3.connect(catalogue)) as conn, conn:
-            conn.execute(
-                "INSERT INTO command_bindings VALUES ('old', ?, 1, ?, 'note', '{}', 1 + (SELECT issue_generation"
-                " FROM assignments), ?, NULL, NULL, 1)",
-                (RUN, engine["assignment"], equality.answer_record(reply)),
-            )
+        journalled.plant(catalogue, (
+            "INSERT INTO command_bindings VALUES ('old', ?, 1, ?, 'note', '{}', 1 + (SELECT issue_generation"
+            " FROM assignments), ?, NULL, NULL, 1)",
+            (RUN, engine["assignment"], equality.answer_record(reply)),
+        ))
         a1 = {"run": RUN, "epoch": 1, "assignment": engine["assignment"], "kind": "note", "arguments": "{}"}
         log = _logged(one, "old")
         write_record(log.with_suffix(".key"), {"command": "old", "run": RUN, "assignment": engine["assignment"]})

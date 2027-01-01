@@ -159,12 +159,20 @@ class Judging:
             self.found += [f"{problem}: {message!r}" for problem in problems]
 
 
+@pytest.fixture(scope="package", autouse=True)
+def unheard_controllers():
+    """The controllers that ran in a child process with no test's watch over them (`outside_every_test`)."""
+    with pytest.MonkeyPatch.context() as patch:
+        yield from stores_agree.outside_every_test(patch)
+
+
 @pytest.fixture(autouse=True)
-def agreeing_stores(request, monkeypatch):
+def agreeing_stores(request, monkeypatch, unheard_controllers):
     """The end of every test: each journal and catalogue it leaves agree (P.2.4, `distfake.replay`). A
     test of the stores that makes them disagree on purpose says so (`damaged`)."""
     root = request.getfixturevalue("tmp_path") if "tmp_path" in request.fixturenames else None
     yield from stores_agree.to_the_end(root, monkeypatch)
+    assert unheard_controllers() == []
 
 
 @pytest.fixture
@@ -215,6 +223,13 @@ def kept_journals(monkeypatch, agreeing_stores):
         with contextlib.suppress(OSError):  # a test may have closed it itself
             if os.path.samestat(os.fstat(writer._fd), opened_on):
                 os.close(writer._fd)
+
+
+@pytest.fixture
+def launch_grants():
+    """`launch_grants(launches, *assignments)`: the right to launch, for a test that composes a worker's
+    launches without the controller and the link that give it (`journalled.launch_grant`)."""
+    return journalled.launch_grant
 
 
 # the modules that judge the format marks themselves: nothing is marked for them

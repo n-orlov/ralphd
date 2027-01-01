@@ -42,6 +42,7 @@ from ralphd.testing.distfake.engine import (
     read_oracle,
     release_barrier,
 )
+from tests.component.distributed import journalled
 from tests.component.distributed.test_dist_commands_controller import Commanding, pending, refused
 from tests.component.distributed.test_dist_loopback import HELD, NODE, RUN, Loopback, loopback
 from tests.component.distributed.test_dist_version2 import (
@@ -109,20 +110,20 @@ def _after(names: list[str]) -> str:
 
 def _plant_a1_records(one: Loopback, assignment: str) -> None:
     """a1's answered commands of the live assignment, in the catalogue and in the worker's log."""
-    with closing(sqlite3.connect(one.directory / "catalogue.db")) as conn, conn:
-        for command, (reply, state) in A1_BINDINGS.items():
-            conn.execute(
-                "INSERT INTO command_bindings VALUES (?, ?, 1, ?, 'note', '{}', 1 + (SELECT issue_generation"
-                " FROM assignments), ?, NULL, NULL, 1)",
-                (command, RUN, assignment, equality.answer_record(reply)),
-            )
-            a1 = {"run": RUN, "epoch": 1, "assignment": assignment, "kind": "note", "arguments": "{}"}
-            log = _logged(one, command)
-            write_record(log.with_suffix(".key"), {"command": command, "run": RUN, "assignment": assignment})
-            said = {**reply, "result": codec.canonical_dumps(reply["result"]).decode()}
-            write_record(log, {
-                "command": command, "state": state, "binding": a1, "reply": said if state == "done" else None,
-            })
+    journalled.plant(one.directory / "catalogue.db", *(
+        ("INSERT INTO command_bindings VALUES (?, ?, 1, ?, 'note', '{}', 1 + (SELECT issue_generation"
+         " FROM assignments), ?, NULL, NULL, 1)",
+         (command, RUN, assignment, equality.answer_record(reply)))
+        for command, (reply, _) in A1_BINDINGS.items()
+    ))
+    for command, (reply, state) in A1_BINDINGS.items():
+        a1 = {"run": RUN, "epoch": 1, "assignment": assignment, "kind": "note", "arguments": "{}"}
+        log = _logged(one, command)
+        write_record(log.with_suffix(".key"), {"command": command, "run": RUN, "assignment": assignment})
+        said = {**reply, "result": codec.canonical_dumps(reply["result"]).decode()}
+        write_record(log, {
+            "command": command, "state": state, "binding": a1, "reply": said if state == "done" else None,
+        })
 
 
 async def _at_barrier(one: Loopback, command: str) -> None:

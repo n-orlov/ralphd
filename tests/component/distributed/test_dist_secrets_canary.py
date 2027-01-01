@@ -38,7 +38,7 @@ from websockets.sync.client import connect
 from ralphd.dist.protocol import codec
 from ralphd.dist.protocol import line as wire
 from ralphd.dist.worker import keys
-from tests.component.distributed import journalled
+from tests.component.distributed import journalled, stores_agree
 from tests.component.distributed.test_dist_stream_viewers import Processes
 from tests.event_wait import wait_bound, wait_for_event
 
@@ -511,6 +511,7 @@ class Echo(http.server.BaseHTTPRequestHandler):
 
 def planted(world: World, catalogue: str) -> None:
     """A canary of its own in each place G.5 names, then the same reading as before."""
+    stores_agree.CURRENT.damaged(world.directory / "catalogue.db")  # an audit row that no change made
     canaries = {place: forged(catalogue) for place in PLACES}
     seeds = {name: secrets.token_bytes(32) for name in ("key bytes", "key base64")}
     looked_for = [

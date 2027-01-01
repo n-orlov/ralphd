@@ -14,10 +14,10 @@ An engine is never the worker's child. The launcher keeps, under its run root:
 The run dir of a run is ``<run root>/<run id>``. A run root `open` creates is closed to group and
 others, and ``python -m ralphd.dist.launcher`` refuses one that is not (``ralphd.dist.protocol.private``).
 
-The run root holds a format mark (``ralphd.dist.protocol.upgrade``). A run root without one is a1's:
-`open` refuses ``upgrade_needs_drain`` while a recorded state is ``starting``, ``live`` or
-``ambiguous``, changing nothing, and else marks it, before the generation goes up. An effect without
-its end is no cause.
+The run root holds a format mark (``ralphd.dist.protocol.upgrade``). Of b1's `open` refuses
+``upgrade_needs_drain`` while a recorded state is ``starting``, ``live`` or ``ambiguous``, changing
+nothing, and else gives it this format's, before the generation goes up. An effect without its end is no
+cause. A run root without a mark is a1's and refused, as are a newer and an unreadable one.
 
 A launcher starts before it answers anything (`open`): the generation goes up by one, its queue of
 requests and children is empty, and it reconciles what the launchers before it left

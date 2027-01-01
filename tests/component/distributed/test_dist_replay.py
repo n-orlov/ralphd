@@ -1,7 +1,7 @@
 """P.2.4's replay check (`testing/distfake/replay.py`) and P.2.1's exceptions.
 
-The check is shown on real stores made by `--init`, over changes committed as P.2.2 orders them (the
-product's writers do not journal yet, so `Journalled` commits them): a story that agrees, then one
+The check is shown on real stores made by `--init`, over changes that `Journalled` commits as P.2.2
+orders them, for the product's ledger writes none that disagrees: a story that agrees, then one
 disagreement of each kind. `agreeing_stores`, the fixture that ends every test of this directory, is
 the check that judges them here.
 """
@@ -13,6 +13,8 @@ import os
 import re
 import shutil
 import sqlite3
+import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -34,8 +36,8 @@ from ralphd.dist.store import catalogue as store
 from ralphd.dist.store import initialise, journal, mark, startup
 from ralphd.testing.distfake import manifests, replay
 from ralphd.testing.distfake.clock import FakeClock
-from tests.component.distributed import stores_agree
-from tests.component.distributed import journalled
+from tests.component.distributed import journalled, stores_agree
+from tests.event_wait import wait_bound
 
 pytestmark = pytest.mark.component
 
@@ -541,6 +543,18 @@ def test_a_catalogue_declared_damaged_that_agrees_is_a_failure(tmp_path):
 
 # --- the end of an ordinary scenario -----------------------------------------------------------------
 
+def configured(one: Journalled, short: Path) -> Path:
+    """The configuration of a controller on the stores of `one`, whose socket is in `short`."""
+    path = one.root / "controller.json"
+    path.write_bytes(codec.canonical_dumps({
+        "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": one.paths.catalogue,
+        "journal_dir": str(one.root / "journal"), "marks_dir": str(one.root / "marks"),
+        "admin_socket": str(short / "s"), "heartbeat_interval": 5, "heartbeat_deadline": 15,
+        "auth": "none", "node_auth": "none",
+    }))
+    return path
+
+
 def scenario(tmp_path: Path, short: Path) -> Journalled:
     """The stores of `--init`, a node and a job, and a start of the controller on them by its command.
     `short` keeps the catalogue as it was at each position."""
@@ -550,14 +564,7 @@ def scenario(tmp_path: Path, short: Path) -> Journalled:
         shutil.copyfile(one.paths.catalogue, short / f"at-{position}.db")
 
     keep(1)
-    config = {
-        "listen_host": "127.0.0.1", "listen_port": 0, "catalogue": one.paths.catalogue,
-        "journal_dir": str(tmp_path / "journal"), "marks_dir": str(tmp_path / "marks"),
-        "admin_socket": str(short / "s"), "heartbeat_interval": 5, "heartbeat_deadline": 15,
-        "auth": "none", "node_auth": "none",
-    }
-    path = tmp_path / "controller.json"
-    path.write_bytes(codec.canonical_dumps(config))
+    path = configured(one, short)
     served = []
 
     async def serve(controller, config, ledger) -> None:
@@ -605,6 +612,111 @@ def test_the_end_of_a_scenario_reports_a_controller_whose_journal_it_did_not_rea
     with pytest.raises(AssertionError, match="a controller ran on the catalogue .* read no journal of it"):
         next(end)
     conn.close()
+
+
+# a start of the controller by its command, that registers a node while it serves, and then ends
+CONTROLLER = """
+import sys
+from ralphd.dist.controller import start
+from ralphd.dist.controller.ledger import Decision, Write
+
+FACT = {"fact": "node", "installation": "inst-c", "name": "node-c", "public_key": None, "state": "registered"}
+
+async def serve(controller, config, ledger):
+    ledger.transition(lambda view: Decision([Write(
+        "INSERT INTO nodes (name, installation, registered_generation) VALUES ('node-c', 'inst-c', ?)",
+        (view.next_generation,), fact=FACT)]))
+
+def run(config):
+    return start.main([config], serve=serve)
+"""
+
+
+def in_this_process(config: Path) -> None:
+    here: dict = {}
+    exec(CONTROLLER, here)
+    assert here["run"](str(config)) == 0
+
+
+def in_a_child(config: Path) -> None:
+    done = subprocess.run(
+        [sys.executable, "-c", f"{CONTROLLER}\nsys.exit(run(sys.argv[1]))", str(config)],
+        capture_output=True, text=True, timeout=wait_bound(), check=False,
+    )
+    assert done.returncode == 0, done.stderr
+
+
+def no_stores(one: Journalled) -> None:
+    for path in (one.paths.catalogue, one.paths.journal, one.paths.mark):
+        os.unlink(path)
+
+
+# what becomes of a controller's stores, which lie where the scenario's end has no reason to look -> what it says
+ELSEWHERE = {
+    "left-as-they-are": (lambda one: None, None),
+    "gone-before-the-end": (no_stores, "a controller ran on the catalogue .* read no journal of it"),
+    "the-journal-gone": (lambda one: os.unlink(one.paths.journal), "no journal that can be read is about this"),
+    "the-rows-changed": (lambda one: one.run(("DELETE FROM nodes", ())), "nodes .* differs: the journal alone has"),
+    "the-rows-changed-and-their-directory-removed": (
+        lambda one: [one.run(("DELETE FROM nodes", ())), shutil.rmtree(one.root)],
+        "nodes .* differs: the journal alone has"),
+}
+
+
+@pytest.mark.parametrize("what", ELSEWHERE)
+@pytest.mark.parametrize("controller", [in_this_process, in_a_child])
+def test_the_end_of_a_scenario_reads_the_journal_of_a_controller_wherever_it_ran(
+        agreeing_stores, tmp_path_factory, monkeypatch, controller, what):
+    """The product's controller runs by its command on stores that the scenario has told nobody of: its end
+    reads their journal all the same, and where there is none left to read says so."""
+    becomes, words = ELSEWHERE[what]
+    short = tmp_path_factory.mktemp("s")
+    one = Journalled(tmp_path_factory.mktemp("elsewhere"))
+    with monkeypatch.context() as patch:
+        end = stores_agree.to_the_end(tmp_path_factory.mktemp("ordinary"), patch)
+        next(end)
+        controller(configured(one, short))
+        assert len(journal.read(one.paths.journal).entries) == 2
+        becomes(one)
+        if words is None:
+            assert next(end, "passed") == "passed"
+            return
+        with pytest.raises(AssertionError, match=words):
+            next(end)
+    if (controller, what) != (in_a_child, "gone-before-the-end"):  # this test's own end watched them too
+        agreeing_stores.breaks_on_purpose()
+
+
+def test_a_controller_that_ran_with_no_test_to_hear_of_it_is_reported(tmp_path_factory, monkeypatch):
+    """A module's fixture starts one before any test's watch: unless the module has its own, each test says so."""
+    one, short = Journalled(tmp_path_factory.mktemp("elsewhere")), tmp_path_factory.mktemp("s")
+    with monkeypatch.context() as patch:
+        unheard = next(outside := stores_agree.outside_every_test(patch))
+        assert unheard() == []
+        in_a_child(configured(one, short))
+        [found] = unheard()
+        assert one.paths.catalogue in found and "no watch" in found
+        outside.close()
+
+
+def test_a_child_that_was_killed_in_a_change_may_lack_its_commit_and_no_other(tmp_path, agreeing_stores):
+    """A child's controller says when a change begins and ends, so a catalogue one entry behind is excused
+    only where the change that wrote the entry did not end."""
+    one = Journalled(tmp_path)
+    one.change(*node())
+    watch = replay.Watch(stores_agree.PRODUCT)
+    catalogue_id = journal.read(one.paths.journal).entries[0].facts[0]["catalogue"]
+    watch.ran(catalogue_id, one.paths.catalogue, one.paths.journal)
+    watch.changing(one.paths.catalogue, True)
+    watch.changing(one.paths.catalogue, False)
+    watch.changing(one.paths.catalogue, True)
+    lost_commit(one, submission())
+    assert watch.check() == []
+    watch.changing(one.paths.catalogue, False)
+    assert any("it lacks 1" in problem for problem in watch.check())
+    watch.ran(catalogue_id, one.paths.catalogue, one.paths.journal)  # the next start applied the entry, it says
+    assert any("it lacks 1" in problem for problem in watch.check())
+    agreeing_stores.damaged(one.paths.catalogue)
 
 
 def an_older_schema(one: Journalled, kept: Path) -> None:

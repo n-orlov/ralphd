@@ -245,8 +245,9 @@ def enrol(controller: Controller, ledger: Ledger, offer: Offer) -> str | None:
             return refused(NODE_REGISTERED)
         if registered is None and view.one("SELECT 1 FROM nodes WHERE installation = ?", (identity,)):
             return refused(IDENTITY_REGISTERED)
-        owned = view.one("SELECT node, current FROM node_keys WHERE key_id = ?", (key.key_id,))
-        current = owned is not None and tuple(owned) == (name, 1)
+        # a key is its installation's: another bearer of the name has none of this one's (B.3)
+        owned = view.one("SELECT installation, current FROM node_keys WHERE key_id = ?", (key.key_id,))
+        current = owned is not None and tuple(owned) == (identity, 1)
         request = audit.Request(
             audit.Principal(schema2.NODE_PRINCIPAL + name, name, None), "worker", ENROL, token_id, peer=offer.peer
         )
@@ -261,7 +262,7 @@ def enrol(controller: Controller, ledger: Ledger, offer: Offer) -> str | None:
             return refused(TOKEN_REVOKED)
         if now >= expires_at:
             return refused(TOKEN_EXPIRED)
-        if owned is not None and owned[0] != name:
+        if owned is not None and owned[0] != identity:
             return refused(KEY_NOT_ACCEPTABLE)
         if owned is not None and not current and seam.enabled("dead_key_stays_dead"):
             return refused(KEY_NOT_ACCEPTABLE)

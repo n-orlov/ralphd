@@ -231,7 +231,7 @@ takes a new key. It is judged in this order, the first refusal winning:
 | used | any other case | `enrolment_token_used` |
 | closed | any | `enrolment_token_revoked` |
 | open, expired | any | `enrolment_token_expired` |
-| open | dead, or another node's | `key_not_acceptable`; the token stays open |
+| open | dead, or another installation's, which may have had the same node name | `key_not_acceptable`; the token stays open |
 | open | the node's current key | `enrolled`; the token is used |
 | open | new | `enrolled`; the token is used; the name and identity are registered if new; a revoked node is revoked no more; the key becomes current and the one before is dead |
 
@@ -975,8 +975,9 @@ refused `bad_limit`. Each listing is ordered by a unique key that only grows as 
 creation generation and run id, jobs by submission generation and job id, assignments by issue generation
 and assignment id, tokens by creation generation and token id, commands by the generation that bound them
 and command id, the audit log by row number, and the events of one run by epoch and seq. `jobs` and
-`assignments` may be narrowed to one run; the API also narrows `runs` to one node and the audit log by
-principal, action and target, and walks that log newest first. `events` and `commands` are always one run's
+`assignments` may be narrowed to one run; the API also narrows `runs` to one node, which is the machine
+registered under that name now, and the audit log by principal, action and target, and walks that log
+newest first. `events` and `commands` are always one run's
 and are refused `run_required` without one: across runs no key of events only grows, since an earlier run
 gains events after a later one.
 
@@ -3570,7 +3571,7 @@ Each closes the connection before it is a link and changes nothing but the refus
 | an `enrol` with a used token, but the repeat of the one that used it while its key is current | `enrolment_token_used` |
 | an `enrol` with a closed token | `enrolment_token_revoked` |
 | an `enrol` with an open token past its expiry | `enrolment_token_expired` |
-| an `enrol` of a dead key or of another node's | `key_not_acceptable` |
+| an `enrol` of a dead key or of another installation's | `key_not_acceptable` |
 | a frame of stages 1 and 2 above 4,096 bytes | `opening_too_long` |
 | an upgrade that carries `Origin` | `browser_request_refused` |
 | a connection beyond `max_unwelcomed_connections` without a `welcome` | `too_many_unwelcomed` |

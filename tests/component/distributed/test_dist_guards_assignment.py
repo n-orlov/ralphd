@@ -134,6 +134,17 @@ async def test_guard_no_start_without_frame(worker, variant: str) -> None:
     assert seam.hits()["no_start_without_frame"] > 0
 
 
+async def test_a_worker_composed_without_a_controller_starts_what_the_fixture_grants_alone(
+        worker, launch_grants) -> None:
+    await worker.take_assignment()
+    await worker.records.accept(manifests.assignment_frame(2))
+
+    launch_grants(worker.launches, "a-2")
+    await worker.launches.start_pending()
+
+    assert worker.starts() == ["a-2"]
+
+
 @pytest.mark.parametrize("variant", ["restart_starts_pending"])
 async def test_guard_no_start_without_frame_restart(worker, variant: str) -> None:
     """J1: before its first welcome the restarted worker has been given nothing to start."""

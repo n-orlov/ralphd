@@ -246,7 +246,7 @@ class Observer:
                 stop=self._stop(),
                 catalogue_id=catalogue_id,
                 generation=generation,
-                nodes=dict(self._rows("SELECT name, installation FROM nodes")),
+                nodes=dict(self._rows("SELECT name, installation FROM nodes WHERE removed_generation IS NULL")),
                 attempts=dict(self._rows("SELECT installation, attempt FROM connection_attempts")),
                 runs={
                     run: {"owner": owner, "node": node, "installation": installation}

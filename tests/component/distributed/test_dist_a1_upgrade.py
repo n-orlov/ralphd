@@ -26,7 +26,7 @@ from ralphd.dist.protocol.durable import read_record, write_record
 from ralphd.dist.store import catalogue as store
 from ralphd.dist.store import consistency
 from ralphd.testing.distfake.proxy import of_type
-from tests.component.distributed import journalled
+from tests.component.distributed import journalled, stores_agree
 from tests.component.distributed.test_dist_admin import short  # noqa: F401 - fixture
 from tests.component.distributed.test_dist_loopback import NODE, RUN, Loopback, loopback
 from tests.component.distributed.test_dist_upgrade_check import STATES, _catalogue
@@ -161,6 +161,7 @@ async def test_a_drained_a1_installation_is_left_to_b1s_version_to_upgrade_first
     async with loopback() as one:
         await _a1_history(one)
         state = one.directory / "state"
+        stores_agree.CURRENT.leaving(one.directory)  # what follows makes another version's stores of these
         as_a1(one.directory / "catalogue.db", state, one.root)
         stores = journalled.directories(str(one.directory / "catalogue.db"))
         shutil.rmtree(Path(stores["journal_dir"]).parent)  # a1 kept neither a journal nor a mark

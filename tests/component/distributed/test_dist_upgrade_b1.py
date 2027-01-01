@@ -2,8 +2,7 @@
 with nothing changed. A kill everywhere in it is in `test_dist_upgrade_b1_kills.py`, the table of failed
 steps in `test_dist_upgrade_b1_faults.py` and row 0 over it in `test_startup_table.py`.
 
-The upgrade is out of the product's reach: the command takes the directories of the journal and of the mark
-and the migrations as arguments. The catalogue of version 2 is `b1_stores.b1_catalogue`, and once the one
+The command that upgrades is the product's. The catalogue of version 2 is `b1_stores.b1_catalogue`, and once the one
 that this build's own processes write.
 """
 
@@ -164,7 +163,7 @@ def test_the_entry_has_every_counted_table_and_says_a_hold(tmp_path):
     assert any(statement.sql.startswith("INSERT INTO holds ") for statement in statements)
 
 
-def _as_b1s(written: Path) -> None:
+def as_b1s(written: Path) -> None:
     """The catalogue at `written` as b1 keeps it: the same rows of b1's tables, by b1's columns."""
     with contextlib.closing(sqlite3.connect(written)) as conn:
         [(cid,)] = conn.execute("SELECT catalogue_id FROM catalogue_meta").fetchall()
@@ -207,7 +206,7 @@ def test_the_upgrade_takes_the_catalogue_that_b1s_own_processes_write(tmp_path, 
                 conn.backup(copy)
             copy.close()
             conn.close()
-        _as_b1s(tmp_path / "written.db")
+        as_b1s(tmp_path / "written.db")
         return (tmp_path / "written.db").read_bytes()
 
     written = asyncio.run(history())

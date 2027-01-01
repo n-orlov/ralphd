@@ -55,7 +55,7 @@ from tests.component.distributed.test_dist_stream_viewers import (
     cpu_seconds,
 )
 from tests.event_wait import scaled, wait_bound, wait_for_event
-from tests.component.distributed import journalled
+from tests.component.distributed import journalled, stores_agree
 
 pytestmark = pytest.mark.component
 
@@ -122,7 +122,8 @@ def settled(processes: Processes) -> int:
 @pytest.fixture(scope="module")
 def pilot() -> Iterator[Pilot]:
     began = time.perf_counter()
-    with tempfile.TemporaryDirectory(prefix="hp-") as short:  # a socket path is short
+    # a socket path is short; the directory is judged as it is removed
+    with stores_agree.over_a_module(), tempfile.TemporaryDirectory(prefix="hp-") as short:
         directory = Path(short)
         identity = worker_start.init_installation(str(directory / "state"), str(directory / "runs"))
         journalled.init_catalogue(str(directory / "catalogue.db"))

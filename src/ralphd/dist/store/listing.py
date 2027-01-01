@@ -25,7 +25,7 @@ import base64
 import binascii
 import sqlite3
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from ralphd.dist.protocol import codec
@@ -54,20 +54,28 @@ class ListingRefused(Exception):
 @dataclass(frozen=True)
 class Listing:
     """One listing: its table, the columns it shows, its unique ordering key, its run filter and the
-    other columns it can be narrowed by."""
+    others it can be narrowed by, each with the condition it means."""
 
     table: str
     columns: tuple[str, ...]
     key: tuple[tuple[str, codec.Field], ...]  # column and type of each key part, most significant first
     filter_column: str | None
     run_required: bool = False
-    filters: tuple[str, ...] = ()
+    filters: Mapping[str, str] = field(default_factory=dict)
 
+
+def _columns(*names: str) -> dict[str, str]:
+    return {name: f"{name} = ?" for name in names}
+
+
+# a person's filter by a node's name means the current registration, not each machine that had the name (B.3)
+_OF_THE_NODE = "installation = (SELECT installation FROM nodes WHERE name = ? AND removed_generation IS NULL)"
 
 LISTINGS: dict[str, Listing] = {
     "runs": Listing(
         "runs", ("run_id", "owner_job", "node", "installation", "created_generation"),
-        (("created_generation", codec.POS), ("run_id", codec.STR)), None, filters=("node",),
+        (("created_generation", codec.POS), ("run_id", codec.STR)), None,
+        filters={"node": _OF_THE_NODE},
     ),
     "jobs": Listing(
         "jobs", ("job_id", "run_id", "node", "payload_sha256", "submitted_generation"),
@@ -93,7 +101,7 @@ LISTINGS: dict[str, Listing] = {
         "audit_log",
         ("number", "at", "principal", "name", "role", "interface", "peer", "action", "target", "request_id",
          "outcome", "reason", "state", "kind", "arguments_sha256", "arguments_length", "count"),
-        (("number", codec.POS),), None, filters=("principal", "action", "target"),
+        (("number", codec.POS),), None, filters=_columns("principal", "action", "target"),
     ),
     # never a token's digest
     "tokens": Listing(
@@ -160,7 +168,7 @@ def list_page(
     """One page of listing ``kind`` after ``cursor`` (the first page when ``None``).
 
     ``run_id`` narrows ``jobs`` and ``assignments`` to one run and names the run ``events`` and
-    ``commands`` list; ``where`` narrows a listing to the rows that hold each value in its column;
+    ``commands`` list; ``where`` narrows a listing to the rows that each of its filters says of its value;
     ``newest`` walks the key downwards. The cursor is bound to all three. The page is one SELECT, so it
     is one read snapshot.
     """
@@ -184,8 +192,8 @@ def list_page(
     if run_id is not None:
         terms.append(f"{listing.filter_column} = ?")
         params.append(run_id)
-    for column, value in narrowed.items():
-        terms.append(f"{column} = ?")
+    for name, value in narrowed.items():
+        terms.append(listing.filters[name])
         params.append(value)
     if after is not None:
         marks = ", ".join("?" for _ in key)

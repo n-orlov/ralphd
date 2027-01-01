@@ -1,5 +1,6 @@
 """The journal and the mark of the tests' catalogues (PRD B.6): what `--init` would have made beside a
-catalogue that a test made itself, and what a ledger that a test composes keeps.
+catalogue that a test made itself, and what a ledger that a test composes keeps. And the grants: the right to
+launch, for a worker whose launches a test composes with no controller that gives it.
 
 Their directories are `directories(catalogue)`, which a test's configuration names too, so that a
 ledger composed by hand and the product's start over the same catalogue keep one journal.
@@ -100,11 +101,34 @@ def replant(catalogue: str | os.PathLike[str], *statements: tuple[str, tuple]) -
         os.unlink(path)
 
 
+def plant(catalogue: str | os.PathLike[str], *statements: tuple[str, tuple]) -> None:
+    """Change rows of `catalogue`, whose controller is stopped, in one journalled change that says their facts:
+    what an earlier version left, beside what the controller wrote."""
+    from ralphd.dist.controller.ledger import Decision, Ledger, Write
+
+    conn = store.open_connection(os.fspath(catalogue))
+    kept = records(catalogue, conn)
+    try:
+        ledger = Ledger(conn, records=kept)
+        ledger.transition(lambda view: Decision([Write(sql, params) for sql, params in statements]))
+    finally:
+        kept.journal.close()
+        conn.close()
+
+
 def opened(records):
     """`records`, a worker's, as its start leaves them once the format mark is judged: what an earlier
     process left is read and made durable. A failure of that is owed, as ever."""
     records._open()
     return records
+
+
+def launch_grant(launches, *assignments: str) -> None:
+    """The right to launch each of `assignments`, in the form that the product's own launch path takes it:
+    what its worker holds once the frames of a welcomed link gave it. A test of those frames does not use
+    it. Nothing else gives this right to a test, so a change of the launch path is followed here."""
+    for assignment in assignments:
+        launches.grant(assignment)
 
 
 DECIDE = "SELECT 'the change is about to be decided'"
@@ -201,10 +225,8 @@ def says(catalogue: str, decide):
         decision = decide(view)
         if not getattr(decision, "writes", None):
             return decision
-        if True:
-            writes, meant = _meant(catalogue, decision.writes)
-            return dataclasses.replace(decision, writes=writes, facts=(*decision.facts, *meant))
-        return decision
+        writes, meant = _meant(catalogue, decision.writes)
+        return dataclasses.replace(decision, writes=writes, facts=(*decision.facts, *meant))
 
     return planting
 

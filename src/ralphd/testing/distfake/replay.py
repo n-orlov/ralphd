@@ -753,7 +753,8 @@ class Watch:
         self._damaged: set[str] = set()
         self._stands: dict[str, str] = {}  # the catalogues that are not said to hold the journal's last entry
         self._refused: dict[str, set[tuple[Any, ...]]] = {}
-        self._ran: set[str] = set()  # the ids of the catalogues that a ledger of this process wrote
+        self._ran: set[str] = set()  # the ids of the catalogues that a controller ran on, in any process
+        self._changing: dict[str, int] = {}  # a child's catalogue -> its transitions that have not ended
         self._left: set[str] = set()  # of the catalogues judged as their directory was removed
         self._connections: dict[Any, str | None] = {}  # a connection of a ledger -> its catalogue's id
         self._on_purpose = False  # a disabled guard's breakage is what the test leaves disagreeing
@@ -769,6 +770,23 @@ class Watch:
     def refused(self, catalogue_id: str, rows: Collection[tuple[Any, ...]]) -> None:
         """The counted-refusal writer makes these rows of this catalogue's audit log, which no entry has."""
         self._refused.setdefault(catalogue_id, set()).update(rows)
+
+    def began(self, view: Any) -> None:
+        """A ledger of this process is composed on the catalogue of `view`: the end of the test has to read
+        its journal."""
+        if (catalogue := self._written(view)) is not None:
+            self._ran.add(catalogue)
+
+    def ran(self, catalogue_id: str, catalogue: str, journal_path: str) -> None:
+        """A controller in a child process runs on these stores, wherever they are."""
+        self._ran.add(catalogue_id)
+        self.note(journal_path, catalogue)
+        self._changing[os.path.realpath(catalogue)] = 0
+
+    def changing(self, catalogue: str, begins: bool) -> None:
+        """A transition of the child's controller on this catalogue begins or has ended. One that was killed
+        in between may have come after the mark's commit and before the catalogue's."""
+        self._changing[os.path.realpath(catalogue)] += 1 if begins else -1
 
     def decided(self, decide: Callable[[Any], Any]) -> Callable[[Any], Any]:
         """The decision function of a transition that is about to run, which notes the catalogue it writes,
@@ -829,7 +847,7 @@ class Watch:
     def _judged(self, path: str, journals: Mapping[str, Sequence[Entry]]) -> list[str]:
         """What is wrong with the database at `path`: with the journal that was read with it, or with one of
         all there are, where no start of this process read it."""
-        stands = self._stands.get(path, CURRENT)
+        stands = self._stands.get(path, CRASHED if self._changing.get(path) else CURRENT)
         if path not in self._pairs:
             theirs = list(journals.values())
         elif stands == OLDER:
@@ -870,8 +888,9 @@ class Watch:
         return self._judged(os.path.realpath(catalogue), self._stores()[0])
 
     def breaks_on_purpose(self) -> None:
-        """A guard of the product is disabled and what that breaks is a journal and its catalogue that
-        disagree: nothing of it is reported, and it is a failure when nothing disagrees."""
+        """What the test breaks is the agreement of a journal and its catalogue, by a disabled guard of the
+        product or around another watch: nothing of it is reported, and it is a failure when nothing
+        disagrees."""
         self._on_purpose = True
 
     def check(self) -> list[str]:
@@ -884,7 +903,9 @@ class Watch:
                 problems += [f"{path}: {problem}" for problem in found]
             elif not found:
                 problems.append(f"{path}: the test says that it and its journal disagree, and they agree")
-        unread = self._ran - self._left - {_catalogue_of(entries) for entries in journals.values()}
+        # of a catalogue that is there, what is wrong is told above
+        unread = self._ran - {_catalogue_of(entries) for entries in journals.values()}
+        unread = unread and unread - self._about(databases)
         problems += [
             f"a controller ran on the catalogue {catalogue}, and the check read no journal of it"
             for catalogue in sorted(unread)
@@ -892,17 +913,22 @@ class Watch:
         problems += [] if self.journals_alone else self._bereft(journals, databases)
         if not self._on_purpose:
             return problems
-        return [] if problems else ["the test says that a disabled guard leaves the stores disagreeing, and it does not"]
+        return [] if problems else ["the test says that it leaves the stores disagreeing, and it does not"]
+
+    def _about(self, databases: Collection[str]) -> set[str]:
+        """The ids of the catalogues that are judged: those there are, and those whose directory was removed."""
+        about = set(self._left)
+        for path in databases:
+            with _opened(path) as live:
+                if live is not None:
+                    about.update(live.execute("SELECT catalogue_id FROM catalogue_meta WHERE id = 1").fetchone())
+        return about
 
     def _bereft(self, journals: Mapping[str, Sequence[Entry]], databases: Collection[str]) -> list[str]:
         """The journals that no start of this process read and that no catalogue there is belongs to: their
         controller ran in another process, and its catalogue is gone. Of the others `_judged` tells."""
-        about = set(self._left)
         unread = {path: entries for path, entries in journals.items() if path not in self._pairs.values()}
-        for path in databases if unread else ():
-            with _opened(path) as live:
-                if live is not None:
-                    about.update(live.execute("SELECT catalogue_id FROM catalogue_meta WHERE id = 1").fetchone())
+        about = self._about(databases) if unread else set()
         return [
             f"{path}: no catalogue that can be compared with the {len(entries)} entries of this journal"
             for path, entries in unread.items() if _catalogue_of(entries) not in about

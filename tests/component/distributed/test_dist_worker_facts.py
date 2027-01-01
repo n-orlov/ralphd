@@ -151,7 +151,7 @@ async def launch_retry(setup, root, started) -> Operation:
         return {"ok": False, "reason": "busy"}
 
     launches = Launches(store=started(), request=refuses, clock=FakeClock(), delay=float)
-    launches.grant("a-n")
+    journalled.launch_grant(launches, "a-n")
     assert not await launches.start_pending()
 
     async def operation() -> None:

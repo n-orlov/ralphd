@@ -109,7 +109,8 @@ async def test_requests_of_another_wire_start_nothing_at_a_new_launcher(line, sh
 
 
 @pytest.mark.parametrize("lenient", [False, True], ids=["as-b1", "one-that-would-start"])
-async def test_the_start_of_a_new_worker_reaches_no_launcher_of_b1(lenient: bool, short_dir) -> None:
+async def test_the_start_of_a_new_worker_reaches_no_launcher_of_b1(
+        lenient: bool, short_dir, launch_grants) -> None:
     """The worker's own start request (`Launches`), over its own client: a fitting launcher takes the
     first, b1's is sent none, and the fitting one takes the same again."""
     (short_dir / "w").mkdir()
@@ -133,13 +134,13 @@ async def test_the_start_of_a_new_worker_reaches_no_launcher_of_b1(lenient: bool
 
     try:
         async with served(await serve(launcher, str(node.socket))):
-            launches.grant(first)
+            launch_grants(launches, first)
             assert await launches.start_pending()
         assert len(spawns.argvs) == 1
 
         theirs = b1s_launcher(launcher, heard, lenient=lenient)
         async with served(await asyncio.start_unix_server(theirs, str(node.socket))):
-            launches.grant(second)
+            launch_grants(launches, second)
             assert not await launches.start_pending()
             with pytest.raises(codec.CodecError):
                 await client.bind()

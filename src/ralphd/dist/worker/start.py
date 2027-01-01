@@ -21,9 +21,8 @@ refuses before it has created or sent anything.
 
 The state directory and the run root each hold a format mark (``ralphd.dist.protocol.upgrade``). A
 start, ``identity`` and ``join`` judge the state directory's before anything is reconciled or dialled:
-one without a mark, which is a1's, is refused ``upgrade_needs_drain`` while a record is neither
-``finished`` nor ``never_started``, and else marked. A process of the format whose value is read
-refuses and marks b1's so instead, and refuses a1's, a newer and an unreadable one.
+b1's is refused ``upgrade_needs_drain`` while a record is neither ``finished`` nor ``never_started``,
+and else gets this format's. One without a mark, which is a1's, a newer and an unreadable one are refused.
 
 ``identity`` passes an ordinary start's checks, holding the same lock, and prints what ``register``
 takes: the node name, the identity and a public key (``ralphd.dist.worker.keys.registrable``).
