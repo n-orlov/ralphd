@@ -166,7 +166,7 @@ class Cluster:
         self.session.close()
         self.session = None
         delivery.end_link(
-            self.controller, self.ledger, "node-a", self.controller.links["node-a"].link, "closed"
+            self.controller, self.ledger, "inst-a", self.controller.links["inst-a"].link, "closed"
         )
         self.to_worker.clear()
         self.to_controller.clear()
@@ -210,7 +210,7 @@ class Cluster:
         handle = self.tap.receiver(WORKER, self.session.handle)
         for _ in range(500):
             await turns()
-            outbox = self.controller.links["node-a"].outbox
+            outbox = self.controller.links["inst-a"].outbox
             while not outbox.empty():
                 self.to_worker.append(outbox.get_nowait())
             if self.to_worker:
@@ -293,7 +293,7 @@ async def run_to_its_verdict(cluster: Cluster) -> str:
 async def test_every_seam_writes_and_the_oracles_pass_the_real_run(cluster) -> None:
     assignment = await run_to_its_verdict(cluster)
     await cluster.records.log_evidence("history_unavailable", {"run": "run-1"})
-    delivery.end_link(cluster.controller, cluster.ledger, "node-a", 1, "closed")
+    delivery.end_link(cluster.controller, cluster.ledger, "inst-a", 1, "closed")
     cluster.tap.died(tapped.CONTROLLER)
 
     records = cluster.tap.records

@@ -138,11 +138,11 @@ class Plane:
         self.taken()
 
     def disconnect(self) -> None:
-        links.end_link(self.controller, self.ledger, "node-a", self.controller.links["node-a"].link, "closed")
+        links.end_link(self.controller, self.ledger, "inst-a", self.controller.links["inst-a"].link, "closed")
 
     def taken(self) -> list[frames.Frame]:
         """The frames queued for node-a since the last look."""
-        link, found = self.controller.links.get("node-a"), []
+        link, found = self.controller.links.get("inst-a"), []
         while link is not None and not link.outbox.empty():
             found.append(frames.decode_frame(link.outbox.get_nowait(), sender=frames.CONTROLLER))
         return found
@@ -152,7 +152,7 @@ class Plane:
 
     def deliver(self, frame_type: str, **fields) -> list[frames.Frame]:
         """One frame of node-a's link, a numbered one as its next: what the controller queues for it."""
-        link = self.controller.links["node-a"]
+        link = self.controller.links["inst-a"]
         if frame_type != "position_query":
             self.numbered += 1
             fields["number"] = self.numbered
@@ -434,7 +434,7 @@ async def test_a_retransmitted_or_resent_assignment_reads_bindings_through_for_a
     else:
         assert plane.sent() == ["assignment"]
     with plane.traced():
-        assignments.hand_out(plane.controller, plane.ledger, "node-a", assignment, kind)  # again
+        assignments.hand_out(plane.controller, plane.ledger, "inst-a", assignment, kind)  # again
     assert plane.sent() == [kind]
     if kind == assignments.RESEND:
         assert plane.scanned() == {"command_bindings"}
@@ -465,7 +465,7 @@ async def test_an_assignment_that_is_not_sent_again_reads_bindings_through_for_a
         assert reply.get("state") == "pending", reply
         assert plane.sent() == ["command"]
     with plane.traced():
-        assignments.hand_out(plane.controller, plane.ledger, "node-a", assignment, assignments.RESEND)
+        assignments.hand_out(plane.controller, plane.ledger, "inst-a", assignment, assignments.RESEND)
     assert plane.sent() == []
     assert plane.scans(ABORT_OF_A_RESENT_ASSIGNMENT) == []
     with plane.traced():

@@ -56,7 +56,7 @@ async def _asked(controller, admin) -> dict:
 def test_an_offline_command_binds_nothing_and_contacts_no_worker(served, link) -> None:
     controller, ledger, admin = served
     if link is not None:
-        controller.links["node-a"] = link
+        controller.links["inst-a"] = link
     before = ledger.read(lambda view: view.generation)
     seam.reset_hits()
 
@@ -78,7 +78,7 @@ def test_the_refused_id_binds_once_its_node_is_welcomed(served) -> None:
 
     async def refused_then_asked_again() -> dict:
         assert not (await _asked(controller, admin))["ok"]
-        controller.links["node-a"] = NodeLink(1, eligible=True, attempt=1, installation="inst-a")
+        controller.links["inst-a"] = NodeLink(1, eligible=True, attempt=1, installation="inst-a", node="node-a")
         return await _asked(controller, admin)
 
     reply = asyncio.run(refused_then_asked_again())

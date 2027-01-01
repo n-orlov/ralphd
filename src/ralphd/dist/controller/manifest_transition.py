@@ -89,6 +89,9 @@ class Admission:
     # an admitted hello's size, when the node still stands refused ``manifest_too_large``: `welcomed`
     # writes it. None when the admission did
     unshown: int | None = None
+    # of one that supersedes: the installation it was admitted as, the one registered under its name,
+    # whose link this one is (P.4.1)
+    installation: str | None = None
 
     @property
     def supersedes(self) -> bool:
@@ -143,7 +146,8 @@ def apply_hello(
                 unshown = size
             # nothing this transition writes moves a committed position
             welcome = {"catalogue": view.catalogue_id, "positions": welcome_positions(view, manifest)}
-        found.append(Admission(outcome, reason, manifest, welcome, unshown))
+        admitted_as = view.installation_of(manifest["name"]) if outcome in _SUPERSEDING else None
+        found.append(Admission(outcome, reason, manifest, welcome, unshown, admitted_as))
         return Decision(writes)
 
     committed = ledger.transition(decide)

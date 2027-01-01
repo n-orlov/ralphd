@@ -116,7 +116,7 @@ def live_link(world) -> tuple[Connection, object]:
     """node-a's welcomed link, opened by attempt 5."""
     connection = Connection()
     assert world.send(hello(attempt=5), connection).outcome == "admitted"
-    return connection, world.controller.links["node-a"]
+    return connection, world.controller.links["inst-a"]
 
 
 # --- step 1: each refusal keeps the live link -----------------------------------------------------------
@@ -206,7 +206,7 @@ def test_a_refused_hello_changes_nothing_and_keeps_the_live_link(world, case):
     else:
         assert world.disconnects() == []
     assert world.snapshot() == before
-    assert world.controller.links == {"node-a": link} and not connection.aborted
+    assert world.controller.links == {"inst-a": link} and not connection.aborted
 
 
 # the earlier check of P.7 step 1 wins: (hello arguments, outcome, reason)
@@ -245,7 +245,7 @@ def test_an_accepted_hello_supersedes_the_live_link_and_its_attempt_counts(world
 
     assert world.send(hello([assignment_entry(1)], attempt=8), second).outcome == "admitted"
 
-    new = world.controller.links["node-a"]
+    new = world.controller.links["inst-a"]
     assert connection.aborted and not second.aborted
     assert new.link > old.link and (new.attempt, new.eligible) == (8, False)
     assert world.attempt == 8
@@ -700,7 +700,7 @@ async def test_a_connection_that_is_not_admitted_is_closed(world, message, reaso
 
 async def test_the_next_admitted_connection_takes_the_link_and_its_end_is_recorded(world):
     def current(attempt):
-        link = world.controller.links.get("node-a")
+        link = world.controller.links.get("inst-a")
         return link if link is not None and link.attempt == attempt else None
 
     async with listening(world) as url, transport.dial(url) as first, transport.dial(url) as second:
@@ -723,7 +723,7 @@ async def test_an_admitted_hello_is_welcomed_and_its_node_becomes_eligible(world
         await opening.say_hello(worker, message)
         welcome = frames.decode_frame(await asyncio.wait_for(worker.recv(), wait_bound()), sender=frames.CONTROLLER)
         link = await wait_for_event_async(
-            lambda: (found := world.controller.links.get("node-a")) is not None and found.eligible and found,
+            lambda: (found := world.controller.links.get("inst-a")) is not None and found.eligible and found,
             what="an eligible link",
         )
         [(generation,)] = world.rows("SELECT generation FROM catalogue_meta")
@@ -759,4 +759,4 @@ async def test_a_welcome_of_a_superseded_link_makes_no_node_eligible(world):
     await links.welcome(world.controller, admission, link, connection)
 
     assert len(connection.sent) == 1
-    assert world.controller.links["node-a"].eligible is False
+    assert world.controller.links["inst-a"].eligible is False

@@ -194,14 +194,14 @@ async def old_hello_overtaken(node: Node, controller: Admitting, proxy: FramePro
     assert await node.backoff() == 1
     node.clock.advance(1)
     await delivery(controller, "accepted")
-    current = controller.controller.links["node-a"].link
+    current = controller.controller.links["inst-a"].link
 
     proxy.release(held)
 
     await wait_for_event_async(lambda: len(controller.admissions) == 2 or None, what="the old hello")
     assert [admission.outcome for admission in controller.admissions] == ["admitted", "dropped"]
     assert [header(hello) for hello in controller.hellos] == [(2, None, []), (1, None, [])]
-    assert controller.controller.links["node-a"].link == current
+    assert controller.controller.links["inst-a"].link == current
 
 
 RACES = {
@@ -385,7 +385,7 @@ async def test_an_impostor_is_refused_and_the_live_link_kept(seeded, tmp_path, a
     async with seeded.listening() as url, transport.dial(url) as genuine:
         await opening.say_hello(genuine, genuine_hello())
         await seeded.welcomed()
-        live = seeded.controller.links["node-a"].link
+        live = seeded.controller.links["inst-a"].link
         before = everything(tmp_path)
 
         async with transport.dial(url) as impostor:
@@ -394,7 +394,7 @@ async def test_an_impostor_is_refused_and_the_live_link_kept(seeded, tmp_path, a
                 await asyncio.wait_for(impostor.recv(), wait_bound())
 
         assert ended.value.rcvd.reason == "identity_mismatch"
-        assert seeded.controller.links["node-a"].link == live and seeded.eligible()
+        assert seeded.controller.links["inst-a"].link == live and seeded.eligible()
         assert_counted(before, everything(tmp_path))
     assert seam.hits()["impostor_refused"] > 0
 
@@ -415,7 +415,7 @@ async def test_reregistered_name_inherits_nothing(seeded, tmp_path) -> None:
                 async with transport.dial(url) as old:
                     await opening.say_hello(old, genuine_hello())
                     await seeded.welcomed()
-                    live = seeded.controller.links["node-a"].link
+                    live = seeded.controller.links["inst-a"].link
                     before = everything(tmp_path)
 
                     reply = await admin(seeded, tmp_path, "register", node="node-a", identity=new.identity)
@@ -430,7 +430,7 @@ async def test_reregistered_name_inherits_nothing(seeded, tmp_path) -> None:
 
                     async with new.running(url):
                         await wait_for_event_async(lambda: refusals() == 1 or None, what="the refusal")
-                        assert seeded.controller.links["node-a"].link == live
+                        assert seeded.controller.links["inst-a"].link == live
                         # counted once: the dials that follow are the rest of its minute, which the
                         # fake clock never ends
                         counted = everything(tmp_path)
@@ -439,7 +439,7 @@ async def test_reregistered_name_inherits_nothing(seeded, tmp_path) -> None:
 
                         await old.close()
                         await wait_for_event_async(
-                            lambda: "node-a" not in seeded.controller.links or None, what="the old link to end"
+                            lambda: "inst-a" not in seeded.controller.links or None, what="the old link to end"
                         )
                         gone = everything(tmp_path)  # with the disconnect in its history
                         assert await new.backoff() == 1

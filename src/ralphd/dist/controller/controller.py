@@ -42,7 +42,7 @@ class Sent:
 
 @dataclass
 class NodeLink:
-    """A node's current link: its id and whether work may be given to the node over it."""
+    """An installation's current link: its id and whether work may be given to it over it."""
 
     link: int
     eligible: bool
@@ -63,6 +63,7 @@ class NodeLink:
     # the run service's credit on this link: its frames and places
     credit: Account = field(default_factory=lambda: Account(LIMITS["link_max_calls"], LIMITS["link_credit_frames"]))
     service: LinkCalls | None = None  # the run service's calls, their deadlines and disposal
+    node: str | None = None  # the name of the hello that opened it, for the disconnect history and the log
 
 
 class Controller:
@@ -116,14 +117,15 @@ class Controller:
         self.proven: dict[Any, str] = {}
         # the requests waiting for a command's answer, by command id
         self.awaited: dict[str, list[asyncio.Future[None]]] = {}
-        self.links: dict[str, NodeLink] = {}  # by node name: what is connected now, never durable
+        # by installation, never by name: what is connected now, never durable. A link not yet welcomed
+        # is kept by its connection (`unwelcomed`, `proven`)
+        self.links: dict[str, NodeLink] = {}
         # installation -> the time of day of the last frame of a link of its, of any kind; never durable
         self.heard: dict[str, float] = {}
         self.link_ids = itertools.count(1)
         self.refusals = Refusals(clock)  # what is counted of this minute's refusals, never durable
 
-    def link_to(self, node: str, installation: str) -> NodeLink | None:
-        """The link of `node` if it is that installation's. A name may have had others, and what is one
-        machine's is never asked of another that bears its name (B.3)."""
-        link = self.links.get(node)
-        return link if link is not None and link.installation == installation else None
+    def link_to(self, installation: str | None) -> NodeLink | None:
+        """The link of `installation`, None for the installation of nothing. A name may have had others,
+        and what is one machine's is never asked of another that bears its name (B.3, P.4.1)."""
+        return None if installation is None else self.links.get(installation)

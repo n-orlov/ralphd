@@ -250,7 +250,7 @@ async def test_a_resumed_assignment_lost_before_the_worker_receives_it_is_resent
             assert [record["epoch"] for record in node.records.assignments()] == [1]
             assert [row[4] for row in assignments_of(controller)] == ["accepted", "sent"]
 
-            transport.abort(controller.controller.links["node-a"].connection)
+            transport.abort(controller.controller.links["inst-a"].connection)
             assignment = await live_at_epoch(node, controller, 2)
 
     spy.assert_resent_the_same(node, controller, assignment)

@@ -266,7 +266,7 @@ def pair(tmp_path):
 
 def from_node_b(b: Answering, message: str) -> None:
     """node-a's worker's frame `message`, as the next one of node-b's link."""
-    link = b.controller.links["node-b"]
+    link = b.controller.links["inst-b"]
     b.give_up(changed(message, link=link.link, attempt=link.attempt, number=link.inbound.applied + 1))
 
 

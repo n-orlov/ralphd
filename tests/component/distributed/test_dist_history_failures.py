@@ -232,7 +232,7 @@ class Stack:
 
     @property
     def link(self) -> Any:
-        return self.controller.links.get(NODE)
+        return next((link for link in self.controller.links.values() if link.node == NODE), None)
 
     async def welcomed(self, after: Any = None) -> None:
         """Wait for a welcomed link of node-a other than `after`."""

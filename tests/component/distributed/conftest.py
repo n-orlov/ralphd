@@ -58,13 +58,13 @@ class _Followed:
         if controller is not self.controller:
             self.write("process_death")
             self.controller, self.links = controller, {}
-        standing = {node: (one.link, one.attempt) for node, one in controller.links.items()}
-        for node, (link, attempt) in self.links.items():
-            if standing.get(node) != (link, attempt):
-                self.write("link_end", node=node, link=link, attempt=attempt)
-        for node, (link, attempt) in standing.items():
-            if self.links.get(node) != (link, attempt):
-                self.write("link_acceptance", node=node, link=link, attempt=attempt)
+        standing = {one.installation: (one.node, one.link, one.attempt) for one in controller.links.values()}
+        for installation, (node, link, attempt) in self.links.items():
+            if standing.get(installation) != (node, link, attempt):
+                self.write("link_end", node=node, installation=installation, link=link, attempt=attempt)
+        for installation, (node, link, attempt) in standing.items():
+            if self.links.get(installation) != (node, link, attempt):
+                self.write("link_acceptance", node=node, installation=installation, link=link, attempt=attempt)
         self.links = standing
 
 

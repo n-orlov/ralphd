@@ -580,7 +580,7 @@ class Round:
         self.link.service = calling.LinkCalls(
             self.link, clock=self.clock, limit=LIMIT, overdue=self.overdue.append
         )
-        self.controller = types.SimpleNamespace(links={"node-a": self.link})
+        self.controller = types.SimpleNamespace(links={"inst-a": self.link})
         self.table = calls.Calls()
         self.served = serving.ServedCalls(self.table, lambda: {"link": 1, "attempt": 1})
         self.opened: list[serving.ServedCall] = []
@@ -619,7 +619,7 @@ class Round:
             async def send(self, frame: str | bytes) -> None:
                 if isinstance(frame, bytes):
                     round_.clock.advance(FRAME_SECONDS)
-                    kept = service.take_data(round_.controller, "node-a", round_.connection, frame)
+                    kept = service.take_data(round_.controller, "inst-a", round_.connection, frame)
                     for call in mine if round_.reads else ():
                         while call.take() is not None:
                             pass

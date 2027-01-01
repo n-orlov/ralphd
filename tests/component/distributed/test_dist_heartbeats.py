@@ -155,7 +155,7 @@ class Cluster:
     @property
     def link(self):
         """The controller's link of node-a."""
-        return self.controller.controller.links.get("node-a")
+        return self.controller.controller.links.get("inst-a")
 
     def disconnects(self) -> list:
         return self.rows("SELECT node, link, cause FROM node_disconnects ORDER BY id")

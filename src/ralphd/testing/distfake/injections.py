@@ -395,7 +395,7 @@ def _frame(driver: Any, kind: str, run: str) -> str | None:
         return None
     assignment, row = current
     wire = driver.wire(row["node"])
-    link = driver.control.controller.links.get(row["node"])
+    link = driver.control.controller.links.get(row["installation"])
     if wire is None or link is None or not link.eligible or wire.attempt != link.attempt:
         return None  # the last: the node's new link has not got its hello through
     epoch = row["epoch"]

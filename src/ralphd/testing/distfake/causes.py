@@ -742,9 +742,9 @@ class Causes:
     def __init__(self, catalogue: Catalogue, tap: Records = ()) -> None:
         self.before = catalogue
         self.read = 0
-        self.links: dict[str, _Link] = {}  # node -> its link
+        self.links: dict[str, _Link] = {}  # installation -> its link
         self.held: set[tuple[str, str]] = set()  # (run lock dir, actor) of each lock held
-        self.beaten: dict[str, int] = {}  # node -> the highest attempt accepted or failed
+        self.beaten: dict[str, int] = {}  # installation -> the highest attempt accepted or failed
         self.died: set[str] = set()  # every launcher and engine actor that ever died
         self.owed: set[Cause] = set()  # due at the drain's end
         self.stopping: set[str] = set()  # the stop causes of the evidence delivered
@@ -772,15 +772,18 @@ class Causes:
         elif event == "evidence_write" and record.get("kind") == "ack_refusal":
             self.unlogged.pop(actor, None)
         elif event == "link_acceptance":
-            node, attempt = record["node"], record["attempt"]
-            if attempt <= self.beaten.get(node, 0):
-                found.append(f"J5: a hello of {node} was accepted at attempt {attempt}, not above {self.beaten[node]}")
-            self.beaten[node] = max(attempt, self.beaten.get(node, 0))
-            self.links[node] = _Link(record["link"], attempt)
+            installation, attempt = record["installation"], record["attempt"]
+            if attempt <= self.beaten.get(installation, 0):
+                found.append(
+                    f"J5: a hello of {record['node']} was accepted at attempt {attempt},"
+                    f" not above {self.beaten[installation]}"
+                )
+            self.beaten[installation] = max(attempt, self.beaten.get(installation, 0))
+            self.links[installation] = _Link(record["link"], attempt)
         elif event == "link_end":
-            link = self.links.get(record["node"])
+            link = self.links.get(record["installation"])
             if link is not None and link.link == record["link"]:
-                del self.links[record["node"]]
+                del self.links[record["installation"]]
         elif event == "launcher_disposition" and record.get("verb") == "write" and record["state"] in NEVER_STARTED:
             run_dir = os.path.normpath(record["run_dir"])
             others = sorted(who for where, who in self.held if where == run_dir and who != actor)
@@ -901,11 +904,11 @@ class Causes:
                     continue  # refused or dropped: nothing changes, the live link kept
                 self.owed, self.beaten = set(self.owed), dict(self.beaten)  # the step before keeps its own
                 prediction = predict_hello(state, frame, self.died)
-                node = frame["name"]
-                self.links.pop(node, None)  # superseded, whether or not a link follows
-                self.beaten.setdefault(node, 0)
+                installation = frame["identity"]
+                self.links.pop(installation, None)  # superseded, whether or not a link follows
+                self.beaten.setdefault(installation, 0)
                 if frame["scan"] != "ok" or not hello_verified(frame):
-                    self.beaten[node] = max(self.beaten[node], frame["attempt"])
+                    self.beaten[installation] = max(self.beaten[installation], frame["attempt"])
                 state = replace(state, attempts={**state.attempts, frame["identity"]: frame["attempt"]})
                 must |= prediction.must
                 also |= prediction.also
@@ -915,8 +918,7 @@ class Causes:
                 )
                 steps.append(_Step(state, frozenset(must), frozenset(also), self.owed, self.beaten))
                 continue
-            for node, one in self._applied_now(frame):
-                installation = state.nodes[node]
+            for installation, one in self._applied_now(frame):
                 prediction = predict_frame(state, installation, one)
                 must |= prediction.must
                 state = _applied(state, one, prediction.must)
@@ -936,17 +938,17 @@ class Causes:
         return found
 
     def _applied_now(self, frame: Mapping[str, Any]) -> Iterable[tuple[str, Mapping[str, Any]]]:
-        """The frames the controller judges on this delivery, in order, each with its node. None of a
-        link that is not its node's now, and none of what the codec refuses, which takes no place in its
+        """The frames the controller judges on this delivery, in order, each with its installation. None of a
+        link that is not its installation's now, and none of what the codec refuses, which takes no place in its
         link's order. Of a numbered one, all its link has now reached: a repeat brings nothing."""
         if not _reads(frame):
             return
-        for node, link in self.links.items():
+        for installation, link in self.links.items():
             if (link.link, link.attempt) != (frame["link"], frame["attempt"]):
                 continue
             number = frame.get("number")
             if number is None:
-                yield node, frame
+                yield installation, frame
                 return
             if number > link.applied:
                 link.kept.setdefault(number, frame)
@@ -955,7 +957,7 @@ class Causes:
                     return  # it ends the link: nothing behind it is reached
                 del link.kept[link.applied + 1]
                 link.applied += 1
-                yield node, ready
+                yield installation, ready
             return
 
     def drain_end(self, durable: Durable) -> list[str]:

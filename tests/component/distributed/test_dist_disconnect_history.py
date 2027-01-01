@@ -145,7 +145,7 @@ def test_a_registered_node_s_disconnects_are_written_beside_them_and_count_for_n
             served.controller, served.ledger, _hello("node-a", "inst-a", attempt=next(attempts)), Connection()
         )
         assert admission.outcome == "admitted"
-        delivery.end_link(served.controller, served.ledger, "node-a", link, "error")
+        delivery.end_link(served.controller, served.ledger, "inst-a", link, "error")
 
     attempts = iter(range(1, 10))
     connect_and_drop()

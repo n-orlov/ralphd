@@ -207,7 +207,7 @@ class Slow:
     @property
     def link(self) -> Any:
         """The controller's."""
-        return self.controller.controller.links.get("node-a")
+        return self.controller.controller.links.get("inst-a")
 
     def account(self) -> tuple[int, int, int, int]:
         account = self.link.credit

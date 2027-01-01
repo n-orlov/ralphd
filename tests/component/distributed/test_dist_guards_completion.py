@@ -158,7 +158,7 @@ async def test_guard_never_started_tuple(refusing, tmp_path, variant: str) -> No
     ).decode())
     payload = {"pad": "x" * MAX_ARGUMENT_BYTES}
     await ask(controlling.admin, "submit", run="run-1", payload=payload)
-    await session.handle(controlling.controller.links["node-a"].outbox.get_nowait())
+    await session.handle(controlling.controller.links["inst-a"].outbox.get_nowait())
     assignment = controlling.assignment("run-1")
     assert await launches.start_pending()
 

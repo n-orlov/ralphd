@@ -55,7 +55,7 @@ def one_violation(found: list[str], *words: str) -> None:
 
 # ---- J5 ------------------------------------------------------------------------------------------------
 
-LINK = record("link_acceptance", CONTROLLER, node="node-a", link=1, attempt=1)
+LINK = record("link_acceptance", CONTROLLER, node="node-a", installation="inst-a", link=1, attempt=1)
 # a second tuple, with another final, and a launcher that says the engine failed
 SECOND = {
     "type": "finished", "link": 1, "attempt": 1, "number": 1, "run": "run-1",
@@ -190,7 +190,7 @@ def test_j5_reads_no_evidence_in_a_frame_of_an_earlier_class(case: str, stopped:
 def test_j5_reads_nothing_of_a_repeat_or_of_a_link_that_ended() -> None:
     clean = record("delivery", CONTROLLER, frame=events_frame(epoch=1))
     after = replace(CATALOGUE, events={("run-1", 1): ((1, "1"),)}, cursors={("run-1", 1): 1})
-    ended = record("link_end", CONTROLLER, node="node-a", link=1, attempt=1)
+    ended = record("link_end", CONTROLLER, node="node-a", installation="inst-a", link=1, attempt=1)
     unequal = record("delivery", CONTROLLER, frame=events_frame())
     for tap in ((LINK, clean, unequal), (LINK, ended, unequal)):
         assert Causes(CATALOGUE, (LINK,)).observe(Durable(after), tap) == []
@@ -322,9 +322,9 @@ def test_j5_refuses_a_resumed_grant_while_the_run_lock_is_held(holder: str) -> N
 
 
 def test_j5_refuses_an_accepted_attempt_no_higher_than_an_earlier_one() -> None:
-    again = record("link_acceptance", CONTROLLER, node="node-a", link=2, attempt=2)
+    again = record("link_acceptance", CONTROLLER, node="node-a", installation="inst-a", link=2, attempt=2)
     assert judge(held(), tap=(again,)) == []
-    stale = record("link_acceptance", CONTROLLER, node="node-a", link=2, attempt=1)
+    stale = record("link_acceptance", CONTROLLER, node="node-a", installation="inst-a", link=2, attempt=1)
     one_violation(judge(held(), tap=(stale,)), "accepted at attempt 1")
 
 

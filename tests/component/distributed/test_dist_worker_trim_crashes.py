@@ -230,7 +230,7 @@ class Linked:
         while self.waiting:
             message = self.waiting.popleft()
             assert links.receive(self.plane.controller, self.plane.ledger, "node-a", "inst-a", message)
-            outbox = self.plane.controller.links["node-a"].outbox
+            outbox = self.plane.controller.links["inst-a"].outbox
             while not outbox.empty():
                 answer = outbox.get_nowait()
                 for one in codec.decode(answer).get("dispositions", ()):

@@ -1,8 +1,9 @@
-"""The controller's links (PRD P.7 step 1, P.11): which connection is each node's now.
+"""The controller's links (PRD P.7 step 1, P.11): which connection is each installation's now.
 
 A link gets its id from the controller. A `hello` that passes admission
-(``ralphd.dist.controller.manifest_transition``) supersedes the node's live link, whose transport is
-ended; a refused or dropped one supersedes nothing. A link that ends is written to the node's
+(``ralphd.dist.controller.manifest_transition``) supersedes the installation's live link, whose transport
+is ended, and no other's, though another bears its name (P.4.1); a refused or dropped one supersedes
+nothing. A link that ends is written to the node's
 disconnect history (``ralphd.dist.controller.delivery``), and so, bounded, is the refusal of an
 unregistered name. A connection refused before it is a link is counted
 (``ralphd.dist.controller.refusals``). After the welcome, `receive` takes the worker's frames in link
@@ -50,9 +51,9 @@ from ralphd.dist.protocol.ordering import LinkOrderBroken
 def accept_hello(
     controller: Controller, ledger: Ledger, message: str | bytes, connection: Any
 ) -> tuple[Admission, int | None]:
-    """Admit the first message of a connection and move the node's link as it calls for.
+    """Admit the first message of a connection and move the installation's link as it calls for.
 
-    Returns the admission and the new link's id when this connection is the node's link now. It is
+    Returns the admission and the new link's id when this connection is the installation's link now. It is
     not eligible: that is the welcome's to grant.
     """
     proven = manifest_transition.Proven(controller.proven.get(connection), controller.node_auth)
@@ -65,45 +66,45 @@ def accept_hello(
         record_disconnect(controller, ledger, name, next(controller.link_ids), "closed", refused_dial=True)
     if not admission.supersedes:
         return admission, None
-    node = admission.manifest["name"]
+    node, installation = admission.manifest["name"], admission.installation
     link = next(controller.link_ids)
-    delivery.drop_link(controller, ledger, node)
+    delivery.drop_link(controller, ledger, installation)
     if admission.outcome != "admitted":
-        record_disconnect(controller, ledger, node, link, "closed", installation=admission.manifest["identity"])
+        record_disconnect(controller, ledger, node, link, "closed", installation=installation)
         return admission, None
-    current = controller.links[node] = NodeLink(
+    current = controller.links[installation] = NodeLink(
         link, eligible=False, attempt=admission.manifest["attempt"], connection=connection,
-        installation=admission.manifest["identity"], contact=int(at),
+        node=node, installation=installation, contact=int(at),
         credit=credit.Account(controller.link_max_calls, controller.link_credit_frames),
     )
     current.service = calling.LinkCalls(
         current, clock=controller.clock, limit=controller.call_limit,
-        overdue=partial(_call_overdue, controller, ledger, node, current),
+        overdue=partial(_call_overdue, controller, ledger, current),
     )
     return admission, link
 
 
-def _call_overdue(controller: Controller, ledger: Ledger, node: str, link: NodeLink, reason: str) -> None:
+def _call_overdue(controller: Controller, ledger: Ledger, link: NodeLink, reason: str) -> None:
     """An ending or a cancel's answer did not come in the call limit: the link ends (E.2), the reason
     logged. The disconnect history records it as ``error``."""
-    if controller.links.get(node) is not link:
+    if controller.links.get(link.installation) is not link:
         return
-    print(f"controller: link {link.link} of {node} ended: {reason}", file=sys.stderr, flush=True)
+    print(f"controller: link {link.link} of {link.node} ended: {reason}", file=sys.stderr, flush=True)
     connection = link.connection
-    end_link(controller, ledger, node, link.link, "error")
+    end_link(controller, ledger, link.installation, link.link, "error")
     if connection is not None:
         transport.abort(connection)
 
 
 async def welcome(controller: Controller, admission: Admission, link: int, connection: Any) -> None:
-    """Send the welcome of an admitted hello. The node is eligible for work once it is sent, if this
+    """Send the welcome of an admitted hello. The installation is eligible for work once it is sent, if this
     link is still its own."""
     manifest = admission.manifest
     message = frames.encode_frame(
         "welcome", link=link, attempt=manifest["attempt"], version=frames.PROTOCOL_VERSION, **admission.welcome
     )
     await transport.send_text(connection, message.decode())
-    current = controller.links.get(manifest["name"])
+    current = controller.links.get(admission.installation)
     if current is not None and current.link == link:
         current.eligible = True
 
@@ -114,19 +115,19 @@ async def admit(
     """Welcome an admitted hello, whose sending ends the refusal of an earlier manifest over the limit,
     then queue the ack of each evidence entry its manifest carried, the launch resends it calls for, the
     command or lookup of each unanswered binding of its installation and whatever queued work the node
-    can take. The link whose writer is to start, None when it is no longer the node's."""
+    can take. The link whose writer is to start, None when it is no longer the installation's."""
     manifest = admission.manifest
     # chosen with the welcome, and checked again as each is queued after it
     resends = ledger.read(lambda view: assignments.resends_for(view, manifest))
     await welcome(controller, admission, link, connection)
     manifest_transition.welcomed(ledger, admission)
-    current = controller.links.get(manifest["name"])
+    current = controller.links.get(admission.installation)
     if current is None or current.link != link:
         return None
     for logged in manifest["evidence"]:  # the welcome's commit recorded what each proves
-        delivery.ack_evidence(controller, ledger, manifest["name"], current, logged["id"], admission.welcome["generation"])
+        delivery.ack_evidence(controller, ledger, current, logged["id"], admission.welcome["generation"])
     for assignment in resends:
-        assignments.hand_out(controller, ledger, manifest["name"], assignment, assignments.RESEND)
+        assignments.hand_out(controller, ledger, admission.installation, assignment, assignments.RESEND)
     # after the resends: in link order a command follows the assignment it is bound to
     for command in ledger.read(lambda view: commands.deliveries(view, manifest["identity"])):
         commands.hand_out(controller, ledger, command)
@@ -142,9 +143,9 @@ def _decoded(message: str) -> frames.Frame | None:
 
 
 def receive(controller: Controller, ledger: Ledger, node: str, installation: str, message: str) -> bool:
-    """One frame of `node`'s link; false when the link has to end.
+    """One frame of the link of `installation`, named `node`; false when the link has to end.
 
-    A numbered frame of the node's current link waits for its turn (``ralphd.dist.protocol.ordering``),
+    A numbered frame of the installation's current link waits for its turn (``ralphd.dist.protocol.ordering``),
     is then classified, and is acknowledged with its disposition; a refused one advances the order too
     [``dispose_refused_frames``]. Every other frame is classified as it arrives, but for the run
     service's, which leave P.3 (``ralphd.dist.controller.service``).
@@ -157,7 +158,7 @@ def receive(controller: Controller, ledger: Ledger, node: str, installation: str
 
 
 def _take(controller: Controller, ledger: Ledger, node: str, installation: str, message: str) -> bool:
-    link = controller.links.get(node)
+    link = controller.links.get(installation)
     frame = _decoded(message)
     if link is None or frame is None or not frame.numbered or (frame.link, frame.attempt) != (link.link, link.attempt):
         classified = assignments.receive_frame(controller, ledger, node, installation, message)
@@ -168,7 +169,7 @@ def _take(controller: Controller, ledger: Ledger, node: str, installation: str, 
         if not assignments.handles(classified.frame):
             return False
         if not classified.frame.numbered:
-            _control(controller, ledger, node, installation, classified)
+            _control(controller, ledger, installation, classified)
         return True
     try:
         again = link.inbound.offer(frame.number, message)
@@ -188,7 +189,7 @@ def _take(controller: Controller, ledger: Ledger, node: str, installation: str, 
         acks.append({"number": number, "disposition": disposition})
         if classified.frame.type == "evidence":
             # judged and recorded by that commit, whatever it was classed as
-            delivery.ack_evidence(controller, ledger, node, link, classified.frame["id"], classified.generation)
+            delivery.ack_evidence(controller, ledger, link, classified.frame["id"], classified.generation)
         if disposition == "applied" and classified.frame.type == "events":
             positions[classified.frame["run"], classified.frame["epoch"]] = None
     if link.inbound.missing is not None:
@@ -215,18 +216,16 @@ def _event_ack(ledger: Ledger, link: NodeLink, installation: str, run: str, epoc
     ledger.read(look)
 
 
-def _control(
-    controller: Controller, ledger: Ledger, node: str, installation: str, classified: Classified
-) -> None:
+def _control(controller: Controller, ledger: Ledger, installation: str, classified: Classified) -> None:
     """An unnumbered frame of the current link. A position query changes nothing, so it is answered
     with what is committed, under a hold and under the stop too."""
-    link, frame = controller.links[node], classified.frame
+    link, frame = controller.links[installation], classified.frame
     if frame.type == "link_ack":
         for one in frame["dispositions"]:
             link.unacked.pop(one["number"], None)
-        delivery.arm(controller, ledger, node, link)
+        delivery.arm(controller, ledger, link)
     elif frame.type == "nack":
-        delivery.retransmit(controller, ledger, node, link, [frame["missing"]])
+        delivery.retransmit(controller, ledger, link, [frame["missing"]])
     elif frame.type == "position_query":
         _event_ack(ledger, link, installation, frame["run"], frame["epoch"])
 
@@ -239,17 +238,17 @@ async def _deliver(connection: Any, link: NodeLink) -> None:
         await writing.run()
 
 
-async def _beat(controller: Controller, node: str, link: int, interval: float) -> None:
-    """Queue a heartbeat on the link each interval, for as long as it is the node's."""
+async def _beat(controller: Controller, installation: str, link: int, interval: float) -> None:
+    """Queue a heartbeat on the link each interval, for as long as it is the installation's."""
     while True:
         await controller.clock.sleep(interval)
-        current = controller.links.get(node)
+        current = controller.links.get(installation)
         if current is None or current.link != link:
             return
         delivery.send(current, "heartbeat")
 
 
-def _heard(controller: Controller, node: str, link: NodeLink, message: str | bytes) -> bool:
+def _heard(controller: Controller, link: NodeLink, message: str | bytes) -> bool:
     """The link was heard, by `message`. Whether that may be recorded: a frame of the run service never
     changes what is durable (E.1), so only the running controller knows of it."""
     link.heard = controller.clock.monotonic()
@@ -338,7 +337,7 @@ async def _serve(
     if link is None:
         transport.abort(connection)
         return
-    node, installation = admission.manifest["name"], admission.manifest["identity"]
+    node, installation = admission.manifest["name"], admission.installation
     cause = "error"
     heard = False
     tasks: list[asyncio.Task[None]] = []
@@ -349,26 +348,26 @@ async def _serve(
         if linked is not None:
             tasks.append(asyncio.ensure_future(_deliver(connection, linked)))
             if interval is not None:
-                tasks.append(asyncio.ensure_future(_beat(controller, node, link, interval)))
+                tasks.append(asyncio.ensure_future(_beat(controller, installation, link, interval)))
         watch.arm()
         while True:
             message = await transport.recv_text(connection)
             if isinstance(message, str):
                 stale = frames.is_superseded(message, link=link, attempt=admission.manifest["attempt"])
             else:  # a data frame is its connection's
-                stale = not service.is_welcomed(controller, node, connection)
+                stale = not service.is_welcomed(controller, installation, connection)
             if not stale:
                 watch.cancel()
                 heard = True
-                current = controller.links.get(node)
+                current = controller.links.get(installation)
                 if current is not None and current.link == link:
-                    may_record = _heard(controller, node, current, message)
+                    may_record = _heard(controller, current, message)
                     if may_record and record_contacts:
-                        delivery.record_contact(ledger, node, current)
+                        delivery.record_contact(ledger, current)
             if isinstance(message, str):
                 kept = receive(controller, ledger, node, installation, message)
             else:
-                kept = service.take_data(controller, node, connection, message)
+                kept = service.take_data(controller, installation, connection, message)
             if not kept:
                 break
             if not stale:
@@ -385,4 +384,4 @@ async def _serve(
     if watch.passed:
         cause = transport.HEARTBEAT_TIMEOUT if heard else transport.HANDSHAKE_TIMEOUT
         print(f"controller: link {link} of {node} ended: {cause}", file=sys.stderr, flush=True)
-    end_link(controller, ledger, node, link, cause)
+    end_link(controller, ledger, installation, link, cause)

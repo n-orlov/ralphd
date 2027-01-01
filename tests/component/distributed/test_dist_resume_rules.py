@@ -148,9 +148,9 @@ async def test_resume_succeeded(wire) -> None:
 @pytest.mark.parametrize("link", ["none", "not_welcomed"])
 async def test_resume_node_absent(wire, link: str) -> None:
     await settled(wire)
-    held = wire.controller.links["node-a"]
+    held = wire.controller.links["inst-a"]
     if link == "none":
-        delivery.end_link(wire.controller, wire.ledger, "node-a", held.link, "closed")
+        delivery.end_link(wire.controller, wire.ledger, "inst-a", held.link, "closed")
     else:
         held.eligible = False
 

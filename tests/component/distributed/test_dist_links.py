@@ -188,11 +188,11 @@ class Wire:
 
     @property
     def linked(self) -> bool:
-        return self.node in self.controller.links
+        return self.identity in self.controller.links
 
     def collect(self) -> None:
         """Move what the controller queued onto the wire."""
-        link = self.controller.links.get(self.node)
+        link = self.controller.links.get(self.identity)
         while link is not None and not link.outbox.empty():
             self.down.append(link.outbox.get_nowait())
 
@@ -200,7 +200,7 @@ class Wire:
         """Deliver one frame to the controller; false when that ended the link."""
         if links.receive(self.controller, self.ledger, self.node, self.identity, message):
             return True
-        delivery.end_link(self.controller, self.ledger, self.node, decoded(message)["link"], "error")
+        delivery.end_link(self.controller, self.ledger, self.identity, decoded(message)["link"], "error")
         self.connection.abort()
         return False
 
@@ -501,7 +501,7 @@ async def test_a_frame_that_would_now_be_refused_ends_the_link_and_is_not_sent_a
 async def test_a_superseded_link_retransmits_nothing(wire) -> None:
     await wire.submit("run-1")
     await wire.connect()
-    old = wire.controller.links["node-a"]
+    old = wire.controller.links["inst-a"]
 
     await wire.connect()
 
@@ -730,7 +730,7 @@ async def test_a_frame_of_a_superseded_link_reaches_neither_order(wire) -> None:
 
     assert wire.give_up(accepted)
 
-    assert wire.take_down() == [] and wire.controller.links["node-a"].inbound.applied == 0
+    assert wire.take_down() == [] and wire.controller.links["inst-a"].inbound.applied == 0
 
 
 # ---- (4) positions the worker refuses -------------------------------------------------------------
@@ -748,7 +748,7 @@ def position_frame(wire: Wire, via: str, run: str, epoch: int, position: int) ->
     if via == "welcome":
         positions = [{"run": run, "epoch": epoch, "position": position}]
         return changed(wire.down.popleft(), positions=positions)
-    link = wire.controller.links["node-a"]
+    link = wire.controller.links["inst-a"]
     return frames.encode_frame(
         "event_ack", link=link.link, attempt=link.attempt, run=run, epoch=epoch, position=position, generation=2
     ).decode()

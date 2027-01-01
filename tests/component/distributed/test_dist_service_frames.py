@@ -35,7 +35,7 @@ class Ends:
     @property
     def link(self):
         """The controller's."""
-        return self.controller.controller.links.get("node-a")
+        return self.controller.controller.links.get("inst-a")
 
     @property
     def worker(self):

@@ -227,7 +227,7 @@ async def older_attempts_hello(wire: Resumable) -> None:
     await assigned(wire, "run-1")
     old = decoded(await wire.hello())
     await wire.connect()
-    live_link, before = wire.controller.links["node-a"], catalogue(wire)
+    live_link, before = wire.controller.links["inst-a"], catalogue(wire)
     attempts = wire.rows("SELECT * FROM connection_attempts")
 
     def late(**changes) -> str:
@@ -241,7 +241,7 @@ async def older_attempts_hello(wire: Resumable) -> None:
 
     assert_delivered(old_dial)
     assert (admission.outcome, link) == ("dropped", None)
-    assert wire.controller.links["node-a"] is live_link and catalogue(wire) == before
+    assert wire.controller.links["inst-a"] is live_link and catalogue(wire) == before
     assert wire.rows("SELECT * FROM connection_attempts") == attempts
     # the attempt alone made the difference
     next_dial = late(attempt=wire.attempt + 1)
@@ -529,7 +529,7 @@ async def test_refuse_impostor_hello(controller, name: str) -> None:
 
     async with controller.listening() as url, asyncio.timeout(wait_bound()), transport.dial(url) as link:
         welcome = await welcomed(link, controller, attempt=5)
-        live_link = controller.controller.links["node-a"]
+        live_link = controller.controller.links["inst-a"]
         before = kept()
 
         async with transport.dial(url) as other:
@@ -550,7 +550,7 @@ async def test_refuse_impostor_hello(controller, name: str) -> None:
         assert (last.outcome, last.reason, last.supersedes) == ("refused", reason, False)
         assert kept() == before
         assert controller.ledger.read(lambda view: view.rows(disconnects)) == added
-        assert controller.controller.links == {"node-a": live_link} and controller.eligible()
+        assert controller.controller.links == {"inst-a": live_link} and controller.eligible()
         # and the live link still carries its frames
         of_run_1 = {"run": "run-1", "epoch": 1, "assignment": "a-1", "number": 1}
         accepted = frames.encode_frame("accepted", link=welcome.link, attempt=welcome.attempt, **of_run_1)
@@ -580,7 +580,7 @@ async def test_long_outage_never_authorizes_replacement(wire) -> None:
     await wire.ingest()
     await wire.pump()
     delivery.end_link(
-        wire.controller, wire.ledger, "node-a", wire.controller.links["node-a"].link, "heartbeat_timeout"
+        wire.controller, wire.ledger, "inst-a", wire.controller.links["inst-a"].link, "heartbeat_timeout"
     )
     wire.controller.clock.advance(LONG_OUTAGE)
     restart_controller(wire)

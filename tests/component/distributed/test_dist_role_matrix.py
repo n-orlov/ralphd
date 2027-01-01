@@ -188,7 +188,7 @@ class World(Served):
             "INSERT INTO verdicts (run_id, epoch, assignment_id, outcome, tuple_json, final_position, committed_generation) VALUES ('run-2', 1, ?, 'failed', ?, 0, (SELECT generation + 1 FROM catalogue_meta))",
             (assignment, codec.canonical_dumps(ended).decode()),
         ))
-        self.controller.links["node-a"] = self.link = NodeLink(1, True, attempt=1, installation="inst-a")
+        self.controller.links["inst-a"] = self.link = NodeLink(1, True, attempt=1, installation="inst-a", node="node-a")
         self.link.service = self.watched = Watched()
         self.controller.auth = "token"
         self.presented = self._credentials(action)

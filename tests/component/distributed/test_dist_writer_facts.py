@@ -144,12 +144,15 @@ class Made:
         return await self.admin.perform(action, self.asked(action, target, request, **given))
 
     def link(self, node: str) -> None:
-        self.controller.links[node] = NodeLink(len(self.controller.links) + 1, eligible=True, attempt=1, installation=manifests.NODES[node])
+        identity = manifests.NODES[node]
+        self.controller.links[identity] = NodeLink(
+            len(self.controller.links) + 1, eligible=True, attempt=1, installation=identity, node=node
+        )
 
     def frame(self, node: str, installation: str, kind: str, **fields) -> str:
         """Deliver one numbered frame of `node`'s link; its class."""
         self.number += 1
-        link = self.controller.links[node]
+        link = self.controller.links[installation]
         message = frames.encode_frame(kind, link=link.link, attempt=link.attempt, number=self.number, **fields)
         return assignments.receive_frame(self.controller, self.ledger, node, installation, message.decode()).kind
 

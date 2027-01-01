@@ -72,7 +72,7 @@ def never_linked(aborts: Aborts) -> None:
 
 
 def not_eligible(aborts: Aborts) -> None:
-    aborts.controller.links["node-a"].eligible = False
+    aborts.controller.links["inst-a"].eligible = False
 
 
 def not_accepted(aborts: Aborts) -> None:
@@ -109,7 +109,7 @@ async def test_a_refused_abort_binds_and_sends_nothing(aborts, case: str) -> Non
     # the refusal's own audit row is all it commits
     assert aborts.rows() == [] and aborts.generation() == before + 1
     assert aborts.audited()[-1] == ("abort", "refused", reply["reason"])
-    if "node-a" in aborts.controller.links:
+    if "inst-a" in aborts.controller.links:
         assert aborts.sent() == []
 
 

@@ -495,7 +495,7 @@ async def final_below_advertised(wire: Wire) -> str:
     wire.take_up()  # the three events are lost with their link
     await wire.connect()
     assert wire.buffered() == [1, 2, 3]
-    link = wire.controller.links["node-a"]
+    link = wire.controller.links["inst-a"]
     [record] = wire.records.assignments()
     short = {"assignment": record["assignment"], "epoch": 1, "outcome": "succeeded", "evidence": "record", "final": 2}
     frame = frames.encode_frame(
@@ -858,7 +858,7 @@ async def node_b_link(wire: Wire):
     admission, link = links.accept_hello(wire.controller, wire.ledger, hello, connection)
     assert admission.outcome == "admitted", admission
     await links.admit(wire.controller, wire.ledger, admission, link, connection)
-    return wire.controller.links["node-b"]
+    return wire.controller.links["inst-b"]
 
 
 async def test_hold_unknown_run(wire, locks) -> None:
@@ -1933,7 +1933,7 @@ async def giving_a_verdict(wire: Wire) -> None:
 
     await wire.pump()  # the events
 
-    link = wire.controller.links["node-a"].link
+    link = wire.controller.links["inst-a"].link
     # each run's one event, then its `finished`, the runs in either order
     named = [assert_delivered(link=link, number=number, type="events") for number in (1, 3)]
     assert sorted(one["run"] for one in named) == list(BOTH)

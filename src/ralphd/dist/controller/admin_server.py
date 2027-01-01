@@ -262,7 +262,7 @@ class Admin:
 
         done = self._commit(request, effect=register)
         if key is not None and not done.replayed:
-            delivery.key_changed(self.controller, self.ledger, node)  # nothing awaited since the commit
+            delivery.key_changed(self.controller, self.ledger, identity)  # nothing awaited since the commit
         return done.answer
 
     async def _submit(self, request: audit.Request) -> Arguments:
@@ -303,13 +303,13 @@ class Admin:
         run = request.target
         assert run is not None
         data = codec.canonical_dumps(request.given["payload"]) if "payload" in request.given else None
-        eligible = frozenset(name for name, link in self.controller.links.items() if link.eligible)
-        given: list[str] = []  # the node of the assignment made
+        eligible = frozenset(installation for installation, link in self.controller.links.items() if link.eligible)
+        given: list[str] = []  # the installation of the assignment made
 
         def resume(view: View, at: str) -> tuple[list[Write], Arguments]:
             made = assignments.resume_decision(view, eligible, run, data, request)
-            [(node, assignment, epoch)] = made.effects
-            given.append(node)
+            [(installation, assignment, epoch)] = made.effects
+            given.append(installation)
             return list(made.writes), {"run": run, "assignment": assignment, "epoch": epoch}
 
         made = self._commit(request, effect=resume)

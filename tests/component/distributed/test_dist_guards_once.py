@@ -70,7 +70,7 @@ async def test_guard_resend_only_if_assignable(controlling, variant: str) -> Non
 
     with nominated.transition():
         for chosen in controlling.ledger.read(lambda view: assignments.resends_for(view, manifest)):
-            assignments.hand_out(controlling.controller, controlling.ledger, "node-a", chosen, assignments.RESEND)
+            assignments.hand_out(controlling.controller, controlling.ledger, "inst-a", chosen, assignments.RESEND)
 
     assert controlling.sent() == [], "J1: launch authority was sent for the assignment of a held run"
 
@@ -85,7 +85,7 @@ async def test_guard_send_revalidates(controlling, variant: str) -> None:
     controlling.hold("run-1")
 
     with nominated.transition():
-        assignments.hand_out(controlling.controller, controlling.ledger, "node-a", assignment, assignments.ASSIGNMENT)
+        assignments.hand_out(controlling.controller, controlling.ledger, "inst-a", assignment, assignments.ASSIGNMENT)
 
     assert controlling.sent() == [], "J1: launch authority was sent after its run was held"
 

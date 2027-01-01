@@ -115,15 +115,19 @@ def refused(catalogue: observed.Catalogue, hello: dict[str, Any]) -> bool:
 
 
 def refused_nodes(driver: Driver) -> set[str]:
-    """The nodes whose last delivered `connect` or `hello` the rules refuse."""
+    """The nodes whose installation's last delivered `connect` or `hello` the rules refuse."""
     catalogue = driver.observer.catalogue()
     last = {
-        record["frame"].get("name"): record["frame"]
+        record["frame"].get("identity"): record["frame"]
         for record in driver.tap.records
         if record["event"] == "delivery" and record["actor"] == CONTROLLER and record["type"] == "hello"
     }
-    said = [*driver.announced.values(), *last.values()]
-    return {one.get("name") for one in said if one.get("name") in driver.nodes and refused(catalogue, one)}
+    return {
+        name
+        for name, node in driver.nodes.items()
+        for said in (driver.announced.get(node.identity), last.get(node.identity))
+        if said is not None and said.get("name") == name and refused(catalogue, said)
+    }
 
 
 def settled(driver: Driver) -> list[str]:
@@ -136,7 +140,7 @@ def settled(driver: Driver) -> list[str]:
     if driver.causes.stopping:
         found.append(f"evidence of the stop ({', '.join(sorted(driver.causes.stopping))}) was delivered: no stop")
     for name in sorted(set(driver.nodes) - turned_away):
-        link = driver.control.controller.links.get(name)
+        link = driver.control.controller.links.get(driver.nodes[name].identity)
         if driver.wire(name) is None or link is None or not link.eligible:
             found.append(f"{name} has no welcomed link")
     for run, node in sorted((job["run"], job["node"]) for job in catalogue.jobs.values()):
@@ -302,7 +306,7 @@ class _Drain:
         """The controller sends the assignments of the jobs queued."""
         driver = self.driver
         controller = driver.control.controller
-        eligible = {(name, link.link) for name, link in controller.links.items() if link.eligible}
+        eligible = {(installation, link.link) for installation, link in controller.links.items() if link.eligible}
         stands = (driver.observer.admission()["generation"], eligible)
         if stands == self._dispatched:
             return None

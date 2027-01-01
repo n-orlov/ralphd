@@ -39,7 +39,7 @@ class Wire:
         self.link.service = calling.LinkCalls(
             self.link, clock=self.clock, limit=LIMIT, overdue=self.overdue.append
         )
-        self.controller.links["node-a"] = self.link
+        self.controller.links["inst-a"] = self.link
         self.table = calls.Calls()  # the worker's
         self.served: dict[int, serving.ServedCall] = {}
         self.sent: list[tuple[str, int]] = []  # what the controller handed over: each type and call
@@ -97,7 +97,7 @@ class Wire:
             sent.append(kind)
             if kind == "data":
                 assert service.take_data(
-                    self.controller, "node-a", self.connection, frames.encode_data(call.id, what)
+                    self.controller, "inst-a", self.connection, frames.encode_data(call.id, what)
                 )
             else:
                 self.text(kind, call=call.id, **what)
@@ -324,7 +324,7 @@ def test_a_live_call_given_up_gets_one_cancel_and_keeps_its_place_until_the_endi
     assert call.charge.unsent == call.charge.held == 0 and call.charge.sent > 0
     assert wire.hand(call) == "cancel" and not call.ready
     outstanding = call.charge.sent
-    assert service.take_data(wire.controller, "node-a", wire.connection, on_its_way)
+    assert service.take_data(wire.controller, "inst-a", wire.connection, on_its_way)
     assert not call.data and call.charge.sent == outstanding - 1
     wire.balanced(call)
 

@@ -80,7 +80,7 @@ class Reading:
 
     @property
     def link(self):
-        return self.world.controller.links.get("node-a")
+        return self.world.controller.links.get("inst-a")
 
     async def get(self, path: str, *, run: str = "run-1", bearer: str | None = None):
         """The status, the headers and the body of one read, the body as long as it came."""

@@ -93,14 +93,15 @@ class Commanding:
         self.numbered[node] = 0
 
     def disconnect(self, node: str = "node-a") -> None:
-        links.end_link(self.controller, self.ledger, node, self.controller.links[node].link, "closed")
+        installation = manifests.NODES[node]
+        links.end_link(self.controller, self.ledger, installation, self.controller.links[installation].link, "closed")
 
     def sent(self, node: str = "node-a") -> list[tuple]:
         """(type, command id or assignment) of the frames queued on the node's link since the last look."""
         return [(frame.type, frame.fields.get("command", frame.fields.get("assignment"))) for frame in self.taken(node)]
 
     def taken(self, node: str = "node-a") -> list[frames.Frame]:
-        outbox, found = self.controller.links[node].outbox, []
+        outbox, found = self.controller.links[manifests.NODES[node]].outbox, []
         while not outbox.empty():
             frame = frames.decode_frame(outbox.get_nowait(), sender=frames.CONTROLLER)
             if frame.numbered:
@@ -112,7 +113,7 @@ class Commanding:
         epoch: int = 1, assignment: str = "a-1",
     ) -> bool:
         """The worker's next numbered frame: its `result`. False when the controller ends the link."""
-        link = self.controller.links[node]
+        link = self.controller.links[manifests.NODES[node]]
         self.numbered[node] += 1
         message = frames.encode_frame(
             "result", link=link.link, attempt=link.attempt, number=self.numbered[node], command=command, run=run,
@@ -325,7 +326,7 @@ async def test_a_retry_is_checked_before_anything_a_new_id_would_meet(commanding
 async def test_a_command_for_a_node_not_welcomed_is_refused_before_any_binding(commanding, linked) -> None:
     if linked:
         await commanding.connect()
-        commanding.controller.links["node-a"].eligible = False
+        commanding.controller.links["inst-a"].eligible = False
     before = commanding.generation()
 
     assert await commanding.ask() == refused("node_unreachable", 503)
@@ -446,7 +447,7 @@ async def test_a_command_follows_the_resend_of_its_assignment(commanding) -> Non
 async def test_an_unacknowledged_command_is_sent_again_byte_for_byte(commanding) -> None:
     await commanding.connect()
     await commanding.asking()
-    outbox = commanding.controller.links["node-a"].outbox
+    outbox = commanding.controller.links["inst-a"].outbox
     first = outbox.get_nowait()
 
     commanding.controller.clock.advance(commanding.controller.retransmit_interval)
@@ -457,14 +458,14 @@ async def test_an_unacknowledged_command_is_sent_again_byte_for_byte(commanding)
 async def test_a_command_whose_authority_ended_unacknowledged_is_not_sent_again(commanding) -> None:
     await commanding.connect()
     await commanding.asking()
-    link = commanding.controller.links["node-a"]
+    link = commanding.controller.links["inst-a"]
     commanding.sent()
     commanding.settle()
 
     commanding.controller.clock.advance(commanding.controller.retransmit_interval)
 
     # the link ends, and the welcome of the next one chooses again
-    assert link.connection.cut and "node-a" not in commanding.controller.links
+    assert link.connection.cut and "inst-a" not in commanding.controller.links
     assert link.outbox.empty()
 
 

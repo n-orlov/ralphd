@@ -155,6 +155,7 @@ def revoke(controller: Controller, ledger: Ledger, request: audit.Request) -> di
     """
     node = request.target
     assert node is not None
+    held: list[str] = []  # the installation registered as `node`, whose link the new key ends
 
     def judge(view: View, at: str) -> Decision:
         found = writes.earlier(view, request)
@@ -168,6 +169,8 @@ def revoke(controller: Controller, ledger: Ledger, request: audit.Request) -> di
             "SELECT 1 FROM enrolment_tokens WHERE node = ? AND state = 'open'", (node,)
         ):
             raise admin.Refused(NODE_NOT_FOUND)
+        if registered is not None:
+            held[:] = [registered[1]]
         made = [close_open(node)] if seam.enabled("key_change_closes_tokens") else []
         if registered is not None and registered[0] is None:
             key = view.one(
@@ -189,8 +192,8 @@ def revoke(controller: Controller, ledger: Ledger, request: audit.Request) -> di
         return Decision(made, [writes.Done(outcome)])
 
     done = writes.commit(controller, ledger, request, judge=judge)
-    if not done.replayed:
-        delivery.key_changed(controller, ledger, node)  # nothing awaited since the commit
+    if not done.replayed and held:
+        delivery.key_changed(controller, ledger, held[0])  # nothing awaited since the commit
     return done.answer
 
 
@@ -310,5 +313,5 @@ def enrol(controller: Controller, ledger: Ledger, offer: Offer) -> str | None:
         ledger.transition(lambda view: judged.append(decide(view)) or Decision())
         [(reason, changed)] = ledger.transition(lambda view: view.renumbered(judged[0])).effects
     if changed:
-        delivery.key_changed(controller, ledger, name)  # nothing awaited since the commit
+        delivery.key_changed(controller, ledger, identity)  # nothing awaited since the commit
     return reason

@@ -2490,7 +2490,7 @@ bytes of the `hello` it replaces, the `limit`, and `missing`, which is `watermar
 `entries`: no position, no evidence and no entry is in it, not even in part, and it has no digest.
 
 The controller judges it by [the manifest transition](#the-manifest-transition)'s admission in its order,
-so one from an older link changes nothing and a genuine one supersedes the node's link, and then by the
+so one from an older link changes nothing and a genuine one supersedes its installation's link, and then by the
 catalogue id and the generation alone, which can still commit the stop. Else it refuses it
 `manifest_too_large`: no run is settled, held or moved, no evidence is acknowledged and the node is not
 eligible. The refusal is counted, and the catalogue keeps it: `nodes` shows the node `refused`
@@ -2524,7 +2524,7 @@ result, so where a worker read them does not make two answers differ.
 catalogue as it stood before it, in these steps.
 
 1. **Admission**, in this order. A refusal changes nothing, is counted ("Counted refusals") and keeps
-   the node's live link.
+   the installation's live link.
    - The envelope decodes: a text frame holding a `hello` whose manifest is typed and says each thing
      once. Otherwise the connection ends.
    - A protocol version this build cannot drive, or an unknown type, is refused with the
@@ -2541,7 +2541,7 @@ catalogue as it stood before it, in these steps.
    [A notice](#the-manifests-limit) passes these as a `hello` with no entry does, and of the steps below
    only the catalogue id and the generation of step 2 are asked of it, before its link ends.
 
-   Past these the hello supersedes the node's live link and its attempt becomes the last accepted,
+   Past these the hello supersedes the installation's live link and its attempt becomes the last accepted,
    whatever follows (`failed_scan_counts_attempt`). A digest that does not verify then withdraws the node:
    the link ends and no cause is read from the manifest (`manifest_digest_check`).
 2. **Header stop evidence**: another catalogue id is `catalogue_mismatch`; a generation above the
@@ -2636,6 +2636,15 @@ judged. A controller killed during a link so leaves the time to the next one. Th
 then or later: the running controller keeps it in memory and tells it when it is the latest. A controller
 started since tells the last contact of any other kind, the heartbeat that the worker sends each interval
 beside its answers included.
+
+**"Current" is kept per installation, never per name.** The controller keeps its links by installation,
+and an opening that waits by its connection, with its deadline and what it has proven, until its
+`hello` establishes the installation. A call of the run service and a follower are made on the link of the
+installation that holds the run. So where two installations stand under one name, the registered one and
+one removed from it, a `hello`, a frame, a data frame, a retransmission, a key change or a link's end of
+one is never taken for the other's. Work queued for a name, and a `resume`, go to the installation
+registered under it, once that one has a welcomed link: another's link makes the name eligible for
+nothing.
 
 **Heartbeats and the handshake timeout.** Each end queues a `heartbeat` on the link every
 `heartbeat_interval` seconds from the welcome on. It is not numbered or answered. Each end gives the other

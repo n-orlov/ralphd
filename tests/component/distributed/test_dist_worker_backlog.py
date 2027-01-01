@@ -125,7 +125,7 @@ class Backed(Wired):
             if message is not None:  # None: the controller queued a frame of its own
                 assert links.receive(self.plane.controller, self.plane.ledger, "node-a", "inst-a", message), message
                 self.observe()
-            outbox = self.plane.controller.links["node-a"].outbox
+            outbox = self.plane.controller.links["inst-a"].outbox
             while not outbox.empty():
                 answer = outbox.get_nowait()
                 frame = codec.decode(answer)
@@ -267,7 +267,7 @@ async def test_five_short_runs_have_their_verdicts_beside_a_backlog(
                     backed.ran(n, SHORT)
                     since[f"run-{n}"] = backed.events_sent.get(f"run-{long}", 0)
                     assignments.hand_out(
-                        backed.plane.controller, backed.plane.ledger, "node-a", f"a-{n}", assignments.ASSIGNMENT
+                        backed.plane.controller, backed.plane.ledger, "inst-a", f"a-{n}", assignments.ASSIGNMENT
                     )
                 backed.up.put_nowait(None)
             return found

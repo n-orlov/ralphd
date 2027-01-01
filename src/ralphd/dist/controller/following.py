@@ -215,7 +215,7 @@ class Follower:
         seen = self._look()
         if seen is None or not seen.accepted:
             return await self._say(WAITING)
-        link = self.controller.link_to(seen.node, seen.installation)
+        link = self.controller.link_to(seen.installation)
         if link is None or not link.eligible or link.service is None:
             return await self._say(OFFLINE)
         arguments = {"run": self.run, "assignments": seen.named, "epoch": seen.epoch}

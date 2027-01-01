@@ -117,7 +117,7 @@ def catalogue(wire: Resumable) -> tuple:
 
 def of_this_link(wire: Resumable, message: str, **fields) -> str:
     """A worker's frame, as the next numbered one of the current link."""
-    link = wire.controller.links["node-a"]
+    link = wire.controller.links["inst-a"]
     return changed(message, link=link.link, attempt=link.attempt, number=link.inbound.applied + 1, **fields)
 
 

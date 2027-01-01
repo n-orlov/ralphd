@@ -264,7 +264,7 @@ def arguments_of(world, verb: str, table: dict) -> dict:
 @pytest.mark.parametrize("verb", list(WRITES))
 def test_a_new_write_whose_token_ended_commits_its_refusal_alone(served, monkeypatch, verb: str, how: str) -> None:
     register_as_local(served)
-    served.controller.links["node-a"] = link = NodeLink(1, True, installation="inst-a")
+    served.controller.links["inst-a"] = link = NodeLink(1, True, installation="inst-a", node="node-a")
     made = token(served)
     stood = between(served, monkeypatch, made, how)
 
@@ -294,7 +294,7 @@ def test_a_read_whose_token_ended_before_its_snapshot_contacts_no_worker(
     served, monkeypatch, verb: str, how: str
 ) -> None:
     register_as_local(served)
-    served.controller.links["node-a"] = link = NodeLink(1, True, installation="inst-a")
+    served.controller.links["inst-a"] = link = NodeLink(1, True, installation="inst-a", node="node-a")
     made = token(served, "viewer")
     assert ask(served, made, verb, **READS[verb])["ok"]
     stood = between(served, monkeypatch, made, how)

@@ -121,7 +121,7 @@ async def test_each_event_is_sent_with_the_cursor_of_its_own_position(world, mon
     commit(world, 7, size=100)
     settled(world)
     async with served(world) as (port, bearer):
-        assert world.controller.links.get("node-a") is None
+        assert world.controller.links.get("inst-a") is None
         found = await rest(await opened(port, bearer), stepping(world))
         status, listed = await ask(port, "/api/v1/events?run=run-1", bearer=bearer)
         _, first_page = await ask(port, "/api/v1/events?run=run-1&limit=3", bearer=bearer)

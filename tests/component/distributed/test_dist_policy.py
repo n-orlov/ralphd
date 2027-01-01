@@ -108,7 +108,7 @@ def test_an_action_no_live_table_offers_is_reported(served):
 def test_a_kind_outside_the_list_is_refused_and_binds_nothing(served, kind, reason):
     served.register()
     served.assign()
-    served.controller.links["node-a"] = NodeLink(1, True, attempt=1, installation="inst-a")
+    served.controller.links["inst-a"] = NodeLink(1, True, attempt=1, installation="inst-a", node="node-a")
     bound = served.rows("SELECT COUNT(*) FROM request_bindings")
 
     assert served.ask("command", id="c-1", run="run-1", kind=kind, arguments={}) == refused(reason, 400)
@@ -270,7 +270,7 @@ ONE_RUN = {"resume": RESUME, "abort": ABORT, "note": NOTE, "release": {**NOTE, "
 @pytest.mark.parametrize("action", ONE_RUN)
 def test_an_action_on_a_run_nothing_names_is_run_not_found(served, action):
     served.register()
-    served.controller.links["node-a"] = NodeLink(1, True, attempt=1, installation="inst-a")
+    served.controller.links["inst-a"] = NodeLink(1, True, attempt=1, installation="inst-a", node="node-a")
     assert ask(served, {**ONE_RUN[action], **UNKNOWN}) == refused("run_not_found", 404)
     assert served.audited()[-1] == (action, "refused", "run_not_found")
     assert served.rows("SELECT COUNT(*) FROM command_bindings") == [(0,)]
@@ -302,7 +302,7 @@ def test_the_common_request_is_what_the_transition_commits(served):
     """The binding and the row name the action, target and arguments' digest of the one request."""
     served.register()
     served.assign()
-    served.controller.links["node-a"] = NodeLink(1, True, attempt=1, installation="inst-a")
+    served.controller.links["inst-a"] = NodeLink(1, True, attempt=1, installation="inst-a", node="node-a")
     served.controller.request_timeout = 0
     served.ask("submit", id="s-1", run="run-2", payload={"n": 1}, node="node-a")
 

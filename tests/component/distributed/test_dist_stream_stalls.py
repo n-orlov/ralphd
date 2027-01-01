@@ -354,7 +354,7 @@ async def test_an_ending_that_waits_is_the_only_one_and_its_connection_is_closed
 
         await wait_for_event_async(blocked, what="the ending")
         if ending != "events_end":  # the worker's call is given up while the ending still waits
-            account = world.controller.links.get("node-a").service.credit
+            account = world.controller.links.get("inst-a").service.credit
             await wait_for_event_async(lambda: not account.taken_places or None, what="the call to be over")
         assert not run.done() and not client.aborted
         began = clock.monotonic()
@@ -392,7 +392,7 @@ async def test_a_viewer_that_takes_nothing_is_lent_no_more_credit(
 
     monkeypatch.setattr(streaming._Told, "_room", watched)
     async with contextlib.AsyncExitStack() as stack, logging(world, node, stack) as api_:
-        account = world.controller.links.get("node-a").service.credit
+        account = world.controller.links.get("inst-a").service.credit
         other = account.open()  # another call's client that takes: it holds its share of the pool
         reader = await quiet_client(stack, api_.port, api_.bearer, "logs")
         [follower] = clocks.followers

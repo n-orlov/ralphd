@@ -535,7 +535,7 @@ def test_nodes_shows_identity_link_eligibility_and_the_last_64_disconnects(serve
         for node, links in (("node-a", range(1, 71)), ("node-x", range(71, 72)))
         for link in links
     ]))
-    served.controller.links["node-a"] = NodeLink(link=72, eligible=True, installation="inst-a")
+    served.controller.links["inst-a"] = NodeLink(link=72, eligible=True, installation="inst-a", node="node-a")
     a, b, x = served.ask("nodes")["items"]
     assert (a["node"], a["identity"], a["eligible"], a["link"]) == ("node-a", "inst-a", True, 72)
     assert [d["link"] for d in a["disconnects"]] == list(range(7, 71))
@@ -546,7 +546,7 @@ def test_nodes_shows_identity_link_eligibility_and_the_last_64_disconnects(serve
     }
     # an unregistered name is known by its history alone
     assert (x["node"], x["identity"], [d["link"] for d in x["disconnects"]]) == ("node-x", None, [71])
-    served.controller.links["node-b"] = NodeLink(link=73, eligible=False, installation="inst-b")
+    served.controller.links["inst-b"] = NodeLink(link=73, eligible=False, installation="inst-b", node="node-b")
     assert served.ask("nodes")["items"][1]["eligible"] is False
 
 

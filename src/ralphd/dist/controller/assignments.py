@@ -75,10 +75,26 @@ def assignment_row(view: View, assignment: str) -> dict[str, Any] | None:
 # ---- dispatch -----------------------------------------------------------------------------------
 
 
+def _registered(view: View, eligible: frozenset[str]) -> dict[str, str]:
+    """The installation by the name it is registered under, of those of `eligible` that still are: a
+    removed one's link makes no name eligible, though another bears it now."""
+    found = {}
+    for installation in eligible:
+        row = view.one(
+            "SELECT name FROM nodes WHERE installation = ? AND removed_generation IS NULL", (installation,)
+        )
+        if row is not None:
+            found[row[0]] = installation
+    return found
+
+
 def _assign(view: View, eligible: frozenset[str]) -> Decision:
-    """The first assignment of every queued job that can have one now; `eligible` names the nodes
-    with a welcomed link."""
+    """The first assignment of every queued job that can have one now; `eligible` holds the
+    installations with a welcomed link."""
     if not eligible or (stop_causes(view) and seam.enabled("stop_admission")):
+        return Decision()
+    linked = _registered(view, eligible)
+    if not linked:
         return Decision()
     writes: list[Write] = []
     made: list[tuple[str, str]] = []
@@ -89,9 +105,9 @@ def _assign(view: View, eligible: frozenset[str]) -> Decision:
         " JOIN jobs j ON j.job_id = q.job_id ORDER BY q.position"
     )
     for job, wanted, run, payload, digest in queued:
-        node = min(eligible) if wanted is None else wanted
-        installation = view.installation_of(node)
-        if node not in eligible or installation is None or run in taken:
+        node = min(linked) if wanted is None else wanted
+        installation = linked.get(node)
+        if installation is None or run in taken:
             continue
         if held_causes(view, run) and seam.enabled("hold_admission"):
             continue
@@ -102,7 +118,7 @@ def _assign(view: View, eligible: frozenset[str]) -> Decision:
             continue  # a later assignment is a resume, which only the `resume` verb makes
         assignment = uuid.uuid4().hex
         taken.add(run)
-        made.append((node, assignment))
+        made.append((installation, assignment))
         # 1, since no assignment was found above
         epoch = view.number("assignments", "epoch", run_id=run)
         # the submit that queued the job, which the journal says of its reservation
@@ -140,11 +156,11 @@ def _assign(view: View, eligible: frozenset[str]) -> Decision:
 
 def dispatch(controller: Controller, ledger: Ledger) -> None:
     """Assign every queued job that an eligible node can take, and send each assignment made."""
-    eligible = frozenset(name for name, link in controller.links.items() if link.eligible)
+    eligible = frozenset(installation for installation, link in controller.links.items() if link.eligible)
     if not eligible:
         return
-    for node, assignment in ledger.transition(lambda view: _assign(view, eligible)).effects:
-        hand_out(controller, ledger, node, assignment, ASSIGNMENT)
+    for installation, assignment in ledger.transition(lambda view: _assign(view, eligible)).effects:
+        hand_out(controller, ledger, installation, assignment, ASSIGNMENT)
 
 
 # ---- resume -------------------------------------------------------------------------------------
@@ -186,7 +202,7 @@ def resume_decision(
     verdict = view.one("SELECT outcome FROM verdicts WHERE run_id = ? AND epoch = ?", (run, epoch))
     if (verdict is None or verdict[0] not in RESUMABLE) and seam.enabled("resume_needs_verdict"):
         raise admin.Refused("not_settled" if verdict is None else "succeeded")
-    if node not in eligible or view.installation_of(node) != installation:
+    if installation not in eligible or view.installation_of(node) != installation:
         raise admin.Refused("node_absent")
     if payload is not None:
         given, digest = payload, hashlib.sha256(payload).hexdigest()
@@ -210,7 +226,7 @@ def resume_decision(
                 ),
             )
         ],
-        [(node, made, epoch + 1)],
+        [(installation, made, epoch + 1)],
     )
 
 
@@ -274,46 +290,44 @@ def resends_for(view: View, manifest: Mapping[str, Any]) -> list[str]:
 # ---- sends --------------------------------------------------------------------------------------
 
 
-def of_node(view: View, node: str, assigned: Mapping[str, Any]) -> bool:
-    """Whether the assignment is of the installation registered as `node`."""
-    registered = view.installation_of(node)
-    return registered is not None and (assigned["node"], assigned["installation"]) == (node, registered)
+def of_installation(view: View, installation: str, assigned: Mapping[str, Any]) -> bool:
+    """Whether the assignment is of `installation`, which is still registered under the assignment's name."""
+    return assigned["installation"] == installation and view.installation_of(assigned["node"]) == installation
 
 
-def sendable(view: View, node: str, assigned: Mapping[str, Any], kind: str) -> bool:
-    """A frame's final check: the assignment is this node's installation's, and still to be given."""
-    if not of_node(view, node, assigned):
+def sendable(view: View, installation: str, assigned: Mapping[str, Any], kind: str) -> bool:
+    """A frame's final check: the assignment is this installation's, and still to be given."""
+    if not of_installation(view, installation, assigned):
         return False
     if kind == RESEND:
         return _may_resend(view, assigned)
     return not (superseded(view, assigned) or _barred(view, assigned))
 
 
-def _still(view: View, node: str, assignment: str, kind: str) -> bool:
+def _still(view: View, installation: str, assignment: str, kind: str) -> bool:
     """A retransmission's check: the frame's own, and it sends launch authority again."""
     assigned = assignment_row(view, assignment)
-    return assigned is not None and sendable(view, node, assigned, kind) and not _abort_bars(view, assigned)
+    return assigned is not None and sendable(view, installation, assigned, kind) and not _abort_bars(view, assigned)
 
 
-def hand_out(controller: Controller, ledger: Ledger, node: str, assignment: str, kind: str) -> None:
-    """Queue the `kind` frame of an assignment on the node's link, if it has a welcomed one."""
+def hand_out(controller: Controller, ledger: Ledger, installation: str, assignment: str, kind: str) -> None:
+    """Queue the `kind` frame of an assignment on the installation's link, if it has a welcomed one."""
 
     def queue(view: View) -> None:
-        link = controller.links.get(node)
+        link = controller.links.get(installation)
         assigned = assignment_row(view, assignment)
         if link is None or not link.eligible or assigned is None:
             return
-        if seam.enabled("send_revalidates") and not sendable(view, node, assigned, kind):
+        if seam.enabled("send_revalidates") and not sendable(view, installation, assigned, kind):
             return
         fields = {name: assigned[name] for name in _FIELDS}
         fields["payload"] = bytes(fields["payload"]).decode("utf-8")
         delivery.send_numbered(
             controller,
             ledger,
-            node,
             link,
             kind,
-            partial(_still, node=node, assignment=assignment, kind=kind),
+            partial(_still, installation=installation, assignment=assignment, kind=kind),
             fields,
         )
 
@@ -455,12 +469,12 @@ def _result_writes(view: View, frame: frames.Frame) -> list[Write]:
 def receive_frame(
     controller: Controller, ledger: Ledger, node: str, installation: str, message: str
 ) -> classification.Classified:
-    """Classify one frame of `node`'s link. Every type is judged for stop evidence; ``accepted``,
+    """Classify one frame of the link of `installation`, named `node`. Every type is judged for stop evidence; ``accepted``,
     ``events``, ``finished`` and ``result`` write when ordinary, ``live`` writing nothing, and a report
     in an ``evidence`` frame holds."""
 
     def current(view: View, link: int, attempt: int) -> bool:
-        found = controller.links.get(node)
+        found = controller.links.get(installation)
         return found is not None and (found.link, found.attempt) == (link, attempt)
 
     def stops(view: View, frame: frames.Frame) -> list[StopCause]:

@@ -151,7 +151,7 @@ def running(world) -> NodeLink:
     world.register()
     world.assign()
     world.controller.auth = "token"
-    world.controller.links["node-a"] = link = NodeLink(1, True, attempt=1, installation="inst-a")
+    world.controller.links["inst-a"] = link = NodeLink(1, True, attempt=1, installation="inst-a", node="node-a")
     return link
 
 

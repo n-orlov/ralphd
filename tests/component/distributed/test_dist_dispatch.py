@@ -161,11 +161,12 @@ class Controlling:
 
     def welcome(self, *nodes: str) -> None:
         for number, name in enumerate(nodes, 1):
-            self.controller.links[name] = NodeLink(number, eligible=True, attempt=1, installation=manifests.NODES[name])
+            identity = manifests.NODES[name]
+            self.controller.links[identity] = NodeLink(number, eligible=True, attempt=1, installation=identity, node=name)
 
     def sent(self, node: str = "node-a") -> list[tuple]:
         """The frames queued on the node's link since the last look."""
-        outbox, found = self.controller.links[node].outbox, []
+        outbox, found = self.controller.links[manifests.NODES[node]].outbox, []
         while not outbox.empty():
             frame = frames.decode_frame(outbox.get_nowait(), sender=frames.CONTROLLER)
             found.append((frame.type, frame["number"], frame["run"]))
@@ -234,7 +235,7 @@ async def test_what_is_not_dispatched_stays_queued(controlling, barred: str) -> 
     elif barred == "stopped":
         controlling.stop()
     elif barred == "not_eligible":
-        controlling.controller.links["node-a"].eligible = False
+        controlling.controller.links["inst-a"].eligible = False
     else:  # a planted row naming another owner
         controlling.write("INSERT INTO jobs VALUES ('job-x', x'7b7d', 'sha', NULL, 'run-1', 1)")
         controlling.write("INSERT INTO runs (run_id, owner_job, node, installation, created_generation) VALUES ('run-1', 'job-x', 'node-a', 'inst-a', 1)")
@@ -325,12 +326,12 @@ async def test_a_send_is_checked_again_as_it_is_queued(controlling, kind: str) -
     assignment = controlling.assignment("run-1")
     controlling.hold("run-1")
 
-    assignments.hand_out(controlling.controller, controlling.ledger, "node-a", assignment, kind)
+    assignments.hand_out(controlling.controller, controlling.ledger, "inst-a", assignment, kind)
 
-    assert controlling.sent() == [] and controlling.controller.links["node-a"].numbered == 1
+    assert controlling.sent() == [] and controlling.controller.links["inst-a"].numbered == 1
     assert seam.hits()["send_revalidates"] > 0
     with seam.disabled("send_revalidates"):
-        assignments.hand_out(controlling.controller, controlling.ledger, "node-a", assignment, kind)
+        assignments.hand_out(controlling.controller, controlling.ledger, "inst-a", assignment, kind)
     assert controlling.sent() == [(kind, 2, "run-1")]
 
 

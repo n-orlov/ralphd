@@ -156,7 +156,7 @@ class Driver:
         self.nodes: dict[str, _Node] = {name: _Node(name, self.directory / name) for name in scheduling.NODES}
         self.retired: list[Path] = []  # the run roots of installations replaced
         self.engines: list[_Engine] = []
-        self.announced: dict[str, dict[str, Any]] = {}  # each node's last `connect` the controller got
+        self.announced: dict[str, dict[str, Any]] = {}  # each installation's last `connect` the controller got
         self.wires: list[_Wire] = []
         self.foreign: dict[tuple[str, str], RunLock] = {}  # (run, node) -> an unrelated holder's lock
         self.requests: list[dict[str, Any]] = []  # the commands and aborts asked
@@ -908,13 +908,13 @@ class Driver:
     def _retransmitting(self, retransmit: Callable[..., bool]) -> Callable[..., bool]:
         """The controller's retransmissions, for a nack or at an interval: sends, each at its turn."""
 
-        def sending(controller: Any, ledger: Any, node: str, link: Any, numbers: Iterable[int]) -> bool:
+        def sending(controller: Any, ledger: Any, link: Any, numbers: Iterable[int]) -> bool:
             if not self.paced:
-                return retransmit(controller, ledger, node, link, numbers)
+                return retransmit(controller, ledger, link, numbers)
 
             async def later() -> None:
-                await self._turn("send", node, "a retransmission")
-                retransmit(controller, ledger, node, link, numbers)
+                await self._turn("send", link.node, "a retransmission")
+                retransmit(controller, ledger, link, numbers)
 
             self.control.tasks.append(asyncio.ensure_future(later()))
             return True
@@ -1511,7 +1511,8 @@ class _End:
     def frame(self, data: Any) -> None:
         if of_opening(data) and not self.wire.queued[self.side] and not self.dead:
             if self.side == "controller" and of_type("connect")(data):
-                self.driver.announced[self.wire.node] = codec.decode(data)
+                said = codec.decode(data)
+                self.driver.announced[said["identity"]] = said
             self.inbox.put_nowait(data)  # the opening passes: no schedule has a move for it
         else:
             self.wire.queued[self.side].append(data)

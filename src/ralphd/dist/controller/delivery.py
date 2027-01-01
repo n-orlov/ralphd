@@ -1,4 +1,4 @@
-"""What the controller sends on a node's link, and how a link ends (PRD P.11).
+"""What the controller sends on an installation's link, and how a link ends (PRD P.11).
 
 A numbered frame is kept until the worker's link ack names it, and until then queued again, byte for
 byte the same, each retransmit interval. Before it is, its send-time check runs again under the ledger
@@ -73,7 +73,7 @@ def contacted(installation: str, at: float) -> Write:
     )
 
 
-def record_contact(ledger: Ledger, node: str, link: NodeLink) -> None:
+def record_contact(ledger: Ledger, link: NodeLink) -> None:
     """Commit the `heard_at` of `link`, if that is a later second than the catalogue holds, so that a
     controller killed before the link's end leaves the time (E.5)."""
     if link.heard_at is None or int(link.heard_at) <= link.contact:
@@ -108,7 +108,7 @@ def _dial_is_due(view: View, node: str, at: str) -> bool:
 
 
 def forget(link: NodeLink) -> None:
-    """Time nothing more of a link that is no longer the node's, and count its run service's calls
+    """Time nothing more of a link that is no longer its installation's, and count its run service's calls
     as lost with it."""
     if link.timer is not None:
         link.timer.cancel()
@@ -119,37 +119,37 @@ def forget(link: NodeLink) -> None:
     link.credit.lose()
 
 
-def end_link(controller: Controller, ledger: Ledger, node: str, link: int, cause: str) -> None:
-    """The node's link ended. A superseded one is already recorded and nothing changes."""
-    current = controller.links.get(node)
+def end_link(controller: Controller, ledger: Ledger, installation: str, link: int, cause: str) -> None:
+    """The link of `installation` ended. A superseded one is already recorded and nothing changes."""
+    current = controller.links.get(installation)
     if current is None or current.link != link:
         return
-    del controller.links[node]
+    del controller.links[installation]
     forget(current)
     record_disconnect(
-        controller, ledger, node, link, cause, heard=current.heard_at, installation=current.installation
+        controller, ledger, current.node, link, cause, heard=current.heard_at, installation=installation
     )
 
 
-def drop_link(controller: Controller, ledger: Ledger, node: str) -> None:
-    """The node's link is its link no more: every frame of it not yet applied is stale, nothing more
-    is sent on it and its connection is cut."""
-    old = controller.links.pop(node, None)
+def drop_link(controller: Controller, ledger: Ledger, installation: str) -> None:
+    """The link of `installation` is its link no more: every frame of it not yet applied is stale, nothing
+    more is sent on it and its connection is cut."""
+    old = controller.links.pop(installation, None)
     if old is None:
         return
     forget(old)
     if old.connection is not None:
         transport.abort(old.connection)
     record_disconnect(
-        controller, ledger, node, old.link, "closed", heard=old.heard_at, installation=old.installation
+        controller, ledger, old.node, old.link, "closed", heard=old.heard_at, installation=installation
     )
 
 
-def key_changed(controller: Controller, ledger: Ledger, node: str) -> None:
-    """`node`'s key has just changed, by whichever path (C.5): its link ends before anything else is
-    read on it [``key_change_ends_link``]. Call it right after the commit, nothing awaited between."""
+def key_changed(controller: Controller, ledger: Ledger, installation: str) -> None:
+    """The key of `installation` has just changed, by whichever path (C.5): its link ends before anything
+    else is read on it [``key_change_ends_link``]. Call it right after the commit, nothing awaited between."""
     if seam.enabled("key_change_ends_link"):
-        drop_link(controller, ledger, node)
+        drop_link(controller, ledger, installation)
 
 
 def send(link: NodeLink, frame_type: str, **fields: Any) -> None:
@@ -161,7 +161,6 @@ def send(link: NodeLink, frame_type: str, **fields: Any) -> None:
 def send_numbered(
     controller: Controller,
     ledger: Ledger,
-    node: str,
     link: NodeLink,
     frame_type: str,
     still: Callable[[View], bool],
@@ -175,22 +174,20 @@ def send_numbered(
     text = message.decode("utf-8")
     link.unacked[number] = Sent(text, still)
     link.outbox.put_nowait(text)
-    arm(controller, ledger, node, link)
+    arm(controller, ledger, link)
 
 
-def ack_evidence(
-    controller: Controller, ledger: Ledger, node: str, link: NodeLink, identity: int, generation: int
-) -> None:
+def ack_evidence(controller: Controller, ledger: Ledger, link: NodeLink, identity: int, generation: int) -> None:
     """Acknowledge one logged evidence entry, after the commit of `generation` that recorded it. It
     stays true whatever follows, so it is retransmitted until its link ack."""
     ledger.read(
         lambda view: send_numbered(
-            controller, ledger, node, link, "evidence_ack", lambda _: True, {"id": identity, "generation": generation}
+            controller, ledger, link, "evidence_ack", lambda _: True, {"id": identity, "generation": generation}
         )
     )
 
 
-def arm(controller: Controller, ledger: Ledger, node: str, link: NodeLink) -> None:
+def arm(controller: Controller, ledger: Ledger, link: NodeLink) -> None:
     """Have the link's retransmit timer running exactly while a frame of its is unacknowledged."""
     if not link.unacked:
         if link.timer is not None:
@@ -198,22 +195,20 @@ def arm(controller: Controller, ledger: Ledger, node: str, link: NodeLink) -> No
             link.timer = None
     elif link.timer is None:
         link.timer = controller.clock.call_later(
-            controller.retransmit_interval, partial(_interval, controller, ledger, node, link.link)
+            controller.retransmit_interval, partial(_interval, controller, ledger, link.installation, link.link)
         )
 
 
-def _interval(controller: Controller, ledger: Ledger, node: str, number: int) -> None:
-    link = controller.links.get(node)
+def _interval(controller: Controller, ledger: Ledger, installation: str, number: int) -> None:
+    link = controller.links.get(installation)
     if link is None or link.link != number:
         return
     link.timer = None
-    if retransmit(controller, ledger, node, link, sorted(link.unacked)):
-        arm(controller, ledger, node, link)
+    if retransmit(controller, ledger, link, sorted(link.unacked)):
+        arm(controller, ledger, link)
 
 
-def retransmit(
-    controller: Controller, ledger: Ledger, node: str, link: NodeLink, numbers: Iterable[int]
-) -> bool:
+def retransmit(controller: Controller, ledger: Ledger, link: NodeLink, numbers: Iterable[int]) -> bool:
     """Queue again the unacknowledged frames among `numbers`; false when one of them is dead and the
     link was ended for it."""
     wanted = [number for number in numbers if number in link.unacked]
@@ -229,7 +224,7 @@ def retransmit(
     if ledger.read(look):
         return True
     connection = link.connection
-    end_link(controller, ledger, node, link.link, "closed")
+    end_link(controller, ledger, link.installation, link.link, "closed")
     if connection is not None:
         transport.abort(connection)
     return False

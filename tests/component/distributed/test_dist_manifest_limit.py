@@ -333,12 +333,12 @@ def test_a_notice_of_other_fields_is_no_frame(world, fields: dict) -> None:
 def test_a_notice_from_an_older_link_changes_nothing(world) -> None:
     live = Connection()
     assert world.send(hello(attempt=5), live).outcome == "admitted"
-    kept, link = world.snapshot(), world.controller.links["node-a"]
+    kept, link = world.snapshot(), world.controller.links["inst-a"]
 
     assert world.send(notice(attempt=4)).outcome == "dropped"
 
     assert world.snapshot() == kept
-    assert world.controller.links["node-a"] is link and not live.aborted
+    assert world.controller.links["inst-a"] is link and not live.aborted
 
 
 def test_a_genuine_notice_supersedes_the_live_link_and_settles_nothing(world) -> None:
@@ -349,7 +349,7 @@ def test_a_genuine_notice_supersedes_the_live_link_and_settles_nothing(world) ->
     admission = world.send(notice(attempt=6))
 
     assert (admission.outcome, admission.reason) == ("withdrawn", "manifest_too_large")
-    assert live.aborted and "node-a" not in world.controller.links
+    assert live.aborted and "inst-a" not in world.controller.links
     assert world.attempt == 6 and rows(world) == kept
 
 

@@ -421,7 +421,7 @@ def handed_evidence(driver, buffered: bool) -> tuple[Callable[[], None], list[st
     commit of its delivery calls for. Alone, or `buffered`: kept with a gap in history behind it until a
     frame that writes no row arrives before them, each then a commit of its own."""
     control, node = driver.control, driver.nodes["node-a"]
-    link = control.controller.links[node.name]
+    link = control.controller.links[node.identity]
     catalogue = driver.observer.catalogue()
     [assignment] = catalogue.assignments
     binding = {"run": "run-1", "epoch": 1, "assignment": assignment}
@@ -522,7 +522,7 @@ async def test_a_forged_frame_goes_over_the_link_the_controller_serves_or_not_at
     """A frame of the served link on a new one whose hello was lost would be refused unread."""
     await driver.run([SUBMIT, step("blackhole", "node-a", "worker"), step("detach_engine", "run-1"),
                       step("advance", 6), step("reconnect", ("node-a",))])
-    link = driver.control.controller.links["node-a"]
+    link = driver.control.controller.links[driver.nodes["node-a"].identity]
     assert link.eligible and driver.wire("node-a").attempt > link.attempt
     assert not await driver.apply(step("inject", "history_conflict", "run-1")) and holds(driver) == {}
     await driver.run([RESTORE, PAST_DEADLINE, BOTH, step("inject", "history_conflict", "run-1")])

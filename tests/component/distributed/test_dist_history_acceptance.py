@@ -193,11 +193,11 @@ def first_assignment(world, node) -> tuple[str, str]:
 def resumed(world, latest: int = 2) -> tuple[str, str]:
     """Run-1's epoch `latest` committed and handed to node-a: the run and the new assignment."""
     decided = world.ledger.transition(
-        lambda view: assignments.resume_decision(view, frozenset({"node-a"}), "run-1", None)
+        lambda view: assignments.resume_decision(view, frozenset({"inst-a"}), "run-1", None)
     )
-    [(node_name, made, epoch)] = decided.effects
+    [(installation, made, epoch)] = decided.effects
     assert epoch == latest
-    assignments.hand_out(world.controller, world.ledger, node_name, made, assignments.ASSIGNMENT)
+    assignments.hand_out(world.controller, world.ledger, installation, made, assignments.ASSIGNMENT)
     return "run-1", made
 
 

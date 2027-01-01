@@ -337,21 +337,21 @@ def test_a_lost_answer_is_repeated_and_changes_nothing(served) -> None:
     token = _used(served)
     before = (tokens_of(served), nodes_of(served), served.rows("SELECT * FROM node_keys ORDER BY key_id"))
     mark = last_number(served)
-    served.controller.links["node-a"] = NodeLink(100, eligible=True, attempt=1, connection=Cut(), installation="inst-a")
+    served.controller.links["inst-a"] = NodeLink(100, eligible=True, attempt=1, connection=Cut(), installation="inst-a", node="node-a")
     assert enrol(served, SECOND, token) == "enrolled"
     assert (tokens_of(served), nodes_of(served), served.rows("SELECT * FROM node_keys ORDER BY key_id")) == before
     assert audit_after(served, mark) == [("node:node-a", "worker", "enrol", token_id(token), "replayed", None)]
-    assert list(served.controller.links) == ["node-a"]
+    assert list(served.controller.links) == ["inst-a"]
 
 
 def test_the_current_key_uses_the_token_and_keeps_the_link(served) -> None:
     token = _keyed(served)
     mark, link = last_number(served), Cut()
-    served.controller.links["node-a"] = NodeLink(100, eligible=True, attempt=1, connection=link, installation="inst-a")
+    served.controller.links["inst-a"] = NodeLink(100, eligible=True, attempt=1, connection=link, installation="inst-a", node="node-a")
     assert enrol(served, FIRST, token) == "enrolled"
     assert (tokens_of(served), keys_of(served)) == ([("node-a", "used", FIRST.key_id)], [(FIRST.key_id, 1)])
     assert audit_after(served, mark) == [("node:node-a", "worker", "enrol", token_id(token), "accepted", None)]
-    assert (list(served.controller.links), link.aborted) == (["node-a"], 0)
+    assert (list(served.controller.links), link.aborted) == (["inst-a"], 0)
 
 
 def _unknown(served) -> None:
@@ -523,7 +523,7 @@ async def test_a_replacement_cuts_the_node_s_live_link(served) -> None:
         await _proceeded(old, FIRST)
         await said(old, _hello())
         assert (await heard(old)).type == "welcome"
-        await wait_for_event_async(lambda: "node-a" in served.controller.links or None, what="the link")
+        await wait_for_event_async(lambda: "inst-a" in served.controller.links or None, what="the link")
         assert await enrolled(url, "node-a", "inst-a", SECOND, token) == "enrolled"
         assert served.controller.links == {}
         while not isinstance(ended := await heard(old), tuple):
@@ -552,7 +552,7 @@ def stale_frame_after_a_replacement(served) -> tuple[str, int]:
     register(served, key=FIRST)
     assignment = served.assign(delivery="sent")
     connection = Cut()
-    served.controller.links["node-a"] = NodeLink(100, eligible=True, attempt=1, connection=connection, installation="inst-a")
+    served.controller.links["inst-a"] = NodeLink(100, eligible=True, attempt=1, connection=connection, installation="inst-a", node="node-a")
     assert enrol(served, SECOND, issue(served)["token"]) == "enrolled"
     frame = frames.encode_frame(
         "accepted", link=100, attempt=1, number=1, run="run-1", epoch=1, assignment=assignment

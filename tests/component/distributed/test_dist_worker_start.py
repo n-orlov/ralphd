@@ -233,8 +233,7 @@ class Admitting:
             yield f"ws://{own_host()}:{server.sockets[0].getsockname()[1]}"
 
     def eligible(self) -> bool:
-        link = self.controller.links.get("node-a")
-        return link is not None and link.eligible
+        return any(link.eligible for link in self.controller.links.values() if link.node == "node-a")
 
     async def welcomed(self) -> None:
         await wait_for_event_async(lambda: self.eligible() or None, what="the node to be eligible")
@@ -502,7 +501,7 @@ async def test_a_failed_dial_and_a_link_that_ends_are_redialled_after_a_growing_
                 await controller.welcomed()
                 assert controller.hellos[-1]["attempt"] == 5
 
-                transport.abort(controller.controller.links["node-a"].connection)
+                transport.abort(controller.controller.links["inst-a"].connection)
                 assert await node.backoff() == 1  # a link that carried the welcome starts over
                 node.clock.advance(1)
                 await wait_for_event_async(

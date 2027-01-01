@@ -2,7 +2,7 @@
 
 Of P.3 they pass the first two steps alone: the envelope is read, and a text frame of a stale link is
 dropped before anything more of it is read. A data frame has no link id: it belongs to the connection it
-came on, and is dropped unless that connection is the node's welcomed link. Neither kind is numbered,
+came on, and is dropped unless that connection is the installation's welcomed link. Neither kind is numbered,
 acknowledged, evidence or subject to the stop or a hold, takes the ledger lock or changes durable state
 [``service_changes_nothing``].
 
@@ -22,17 +22,17 @@ from ralphd.dist.controller.ledger import Ledger
 from ralphd.dist.protocol import calls, codec, frames, seam
 
 
-def is_welcomed(controller: Controller, node: str, connection: Any) -> bool:
-    """Whether `connection` is, at this moment, `node`'s welcomed link."""
-    link = controller.links.get(node)
+def is_welcomed(controller: Controller, installation: str, connection: Any) -> bool:
+    """Whether `connection` is, at this moment, the welcomed link of `installation`."""
+    link = controller.links.get(installation)
     return link is not None and link.connection is connection and link.eligible
 
 
 def take_text(controller: Controller, ledger: Ledger, node: str, installation: str, message: str) -> bool:
-    """One text frame of the run service from `node`; false when the link has to end."""
+    """One text frame of the run service from `installation`, named `node`; false when the link has to end."""
     if not seam.enabled("service_changes_nothing"):
         assignments.receive_frame(controller, ledger, node, installation, message)  # as P.3 judges a frame
-    link = controller.links.get(node)
+    link = controller.links.get(installation)
     if link is None or frames.is_superseded(message, link=link.link, attempt=link.attempt):
         return True
     try:
@@ -45,11 +45,11 @@ def take_text(controller: Controller, ledger: Ledger, node: str, installation: s
     return True
 
 
-def take_data(controller: Controller, node: str, connection: Any, message: bytes) -> bool:
+def take_data(controller: Controller, installation: str, connection: Any, message: bytes) -> bool:
     """One data frame that came on `connection`; false when the link has to end."""
-    if not is_welcomed(controller, node, connection):
+    if not is_welcomed(controller, installation, connection):
         return True
-    link = controller.links[node]
+    link = controller.links[installation]
     try:
         call, body = frames.decode_data(message)
         if link.credit.received(call):

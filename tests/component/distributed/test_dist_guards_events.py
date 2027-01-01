@@ -117,13 +117,13 @@ async def test_guard_drop_superseded_hello(wire, variant: str) -> None:
     older = await wire.hello()
     await wire.connect()
     await wire.pump()
-    newest = wire.controller.links["node-a"]
+    newest = wire.controller.links["inst-a"]
 
     admission, _ = links.accept_hello(wire.controller, wire.ledger, older, Connection())
 
     assert wire.rows("SELECT run_id, cause FROM holds") == [], "J5: an older connection's manifest raised a hold"
     assert admission.outcome == "dropped"
-    assert wire.controller.links["node-a"] is newest and not wire.connection.cut
+    assert wire.controller.links["inst-a"] is newest and not wire.connection.cut
     assert seam.hits()["drop_superseded_hello"] > 0
 
 

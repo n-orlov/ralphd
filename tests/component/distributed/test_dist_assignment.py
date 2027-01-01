@@ -135,7 +135,7 @@ async def test_the_controller_sends_no_assignment_of_an_older_epoch(controlling,
     def send_both() -> list[str]:
         sent = []
         for assignment in (older, newer):
-            assignments.hand_out(controlling.controller, controlling.ledger, "node-a", assignment, kind)
+            assignments.hand_out(controlling.controller, controlling.ledger, "inst-a", assignment, kind)
             sent += [assignment for _ in controlling.sent()]
         return sent
 
@@ -553,7 +553,7 @@ async def test_assignment_identity_is_immutable(controlling, working) -> None:
     worker is never taken back."""
     controlling.welcome("node-a")
     await controlling.submit("run-1")
-    message = controlling.controller.links["node-a"].outbox.get_nowait()
+    message = controlling.controller.links["inst-a"].outbox.get_nowait()
     assignment = controlling.assignment("run-1")
     working.replies = [OSError("the launcher is restarting")]
     await working.welcomed()
@@ -573,12 +573,12 @@ async def test_assignment_identity_is_immutable(controlling, working) -> None:
     assert await refused("register", node="node-c", identity="inst-a") == "identity_registered"
 
     controlling.welcome("node-b")  # another node, and node-a gone
-    del controlling.controller.links["node-a"]
+    del controlling.controller.links["inst-a"]
     assignments.dispatch(controlling.controller, controlling.ledger)
     assert identity_of(controlling.ledger) == before and controlling.sent("node-b") == []
 
     # the other node answers for the assignment: the run is held, and moves nowhere
-    link = controlling.controller.links["node-b"].link
+    link = controlling.controller.links["inst-b"].link
     assert received(controlling, accepted_message(assignment, link=link), "node-b") == "contradiction"
     controlling.stop()
     controlling.welcome("node-a", "node-b")
@@ -762,7 +762,7 @@ async def test_a_sent_assignment_lost_before_the_worker_receives_it_is_resent(wo
         async with node.running(relay.url):
             await wait_for_event_async(lambda: proxy.lost or None, what="the assignment to be lost")
             assert node.records.assignments() == []
-            transport.abort(controller.controller.links["node-a"].connection)
+            transport.abort(controller.controller.links["inst-a"].connection)
             assert await node.backoff() == 1
             node.clock.advance(1)
             assignment = await running_engine(node, controller)

@@ -145,7 +145,7 @@ async def test_a_connect_is_answered_by_the_node_s_state(tmp_path, mode: str, st
                 assert answer.type == "proceed"
                 await said(worker, manifests.hello(name=name, identity=identity))
                 assert (await heard(worker)).type == "welcome"
-                assert list(world.controller.links) == [name] and counted(world) == []
+                assert list(world.controller.links) == [identity] and counted(world) == []
             else:
                 assert answer == ("closed", answers[mode])
                 assert counted(world) == [("connect", name, answers[mode])]
@@ -426,8 +426,8 @@ async def test_a_refused_opening_changes_nothing_of_the_catalogue_or_the_links(w
         assert await played.open_link(live, "node-b", "inst-b")
         await said(live, manifests.hello(name="node-b", identity="inst-b"))
         assert (await heard(live)).type == "welcome"
-        await wait_for_event_async(lambda: world.controller.links["node-b"].eligible or None, what="the welcome")
-        link, before = world.controller.links["node-b"], tables()
+        await wait_for_event_async(lambda: world.controller.links["inst-b"].eligible or None, what="the welcome")
+        link, before = world.controller.links["inst-b"], tables()
 
         for message in (
             stage1("node-z", "inst-z"),
@@ -455,7 +455,7 @@ async def test_a_refused_opening_changes_nothing_of_the_catalogue_or_the_links(w
         after = tables()
         assert {table for table in after if after[table] != before[table]} == set()
         assert world.disconnects() == [("node-z", world.disconnects()[0][1], "closed")]
-        assert world.controller.links == {"node-b": link} and link.eligible
+        assert world.controller.links == {"inst-b": link} and link.eligible
 
 
 async def test_an_upgrade_with_an_origin_is_refused(world) -> None:

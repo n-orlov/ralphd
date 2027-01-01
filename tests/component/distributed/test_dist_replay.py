@@ -891,9 +891,9 @@ def test_a_live_epoch_without_a_link_is_looked_for_after_each_transition(tmp_pat
         return uncovered(watch.found)
 
     assert commit() == sorted(every)
-    controller.links["node-a"] = NodeLink(1, True, installation="inst-a")
+    controller.links["inst-a"] = NodeLink(1, True, installation="inst-a", node="node-a")
     assert commit() == []
-    del controller.links["node-a"]
+    del controller.links["inst-a"]
 
     def cover(view) -> Decision:
         return Decision([

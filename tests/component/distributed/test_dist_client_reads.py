@@ -193,7 +193,7 @@ async def test_what_is_stale_is_marked_plain_and_as_json(world, node, tmp_path, 
         away.set()
         await worker
         await wait_for_event_async(
-            lambda: "node-a" not in world.controller.links or None, what="the link to be gone"
+            lambda: "inst-a" not in world.controller.links or None, what="the link to be gone"
         )
 
         [row] = [one for one in (await asking.document("runs"))["items"] if one["run_id"] == "run-1"]

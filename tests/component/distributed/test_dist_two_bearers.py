@@ -39,8 +39,9 @@ async def test_the_run_of_the_first_bearer_is_read_as_its_own_and_not_the_second
     controlling.write(
         "INSERT INTO nodes (name, installation, registered_generation, contact_at)"
         " VALUES ('node-a', 'inst-c', 2, ?)", (NEW,))
-    second = NodeLink(9, True, attempt=1, installation="inst-c")
-    controlling.controller.links["node-a"] = second
+    second = NodeLink(9, True, attempt=1, installation="inst-c", node="node-a")
+    del controlling.controller.links["inst-a"]  # the machine that holds the run is away
+    controlling.controller.links["inst-c"] = second
 
     told = controlling.ledger.read(lambda view: reads.run(view, "run-1", controlling.controller))
     listed = controlling.ledger.read(lambda view: reads.nodes(view, controlling.controller.links))["items"]

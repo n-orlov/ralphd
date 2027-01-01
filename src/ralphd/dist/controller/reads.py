@@ -71,7 +71,7 @@ def stale(view: View, node: str | None, installation: str | None, controller: Co
     """What is said of a run of `node`, on that `installation`, while the machine is not there (E.5): `stale` when the node has no
     welcomed link, with the time of the last contact with it, ``null`` when none is known. That is the
     catalogue's, or a later one of which only this controller knows. A run that no node has yet is not stale."""
-    link = None if node is None else controller.link_to(node, installation)
+    link = None if node is None else controller.link_to(installation)
     if node is None or link is not None and link.eligible:
         return {"stale": False, "last_contact": None}
     found = view.one("SELECT contact_at FROM nodes WHERE installation = ?", (installation,))
@@ -145,7 +145,7 @@ def _told_waiting(view: View, items: list[dict[str, Any]], key: str) -> list[dic
 
 
 def nodes(view: View, links: Mapping[str, NodeLink]) -> dict[str, Any]:
-    """Each registered node, by name, with what `links` says of it now."""
+    """Each registered node, by name, with what `links`, which is by installation, says of it now."""
     # a name means the current registration here: what a removed installation left is not its (B.3)
     registered = dict(view.rows("SELECT name, installation FROM nodes WHERE removed_generation IS NULL"))
     sizes = {
@@ -166,7 +166,7 @@ def nodes(view: View, links: Mapping[str, NodeLink]) -> dict[str, Any]:
             " ORDER BY id DESC LIMIT ?",
             (name, registered.get(name), MAX_DISCONNECTS),
         )
-        current = links.get(name)
+        current = None if name not in registered else links.get(registered[name])
         size, limit, refused = sizes.get(name, (None, None, None))
         limit = transport.MAX_FRAME_BYTES if limit is None else limit
         found.append({

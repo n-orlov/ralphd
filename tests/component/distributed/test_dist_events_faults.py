@@ -115,7 +115,7 @@ class ControllerEnd:
 
     def closed(self) -> None:
         if self.id is not None:
-            delivery.end_link(self.rig.controller, self.rig.ledger, "node-a", self.id, "error")
+            delivery.end_link(self.rig.controller, self.rig.ledger, "inst-a", self.id, "error")
 
     async def send(self, message: str, text=None) -> None:
         self.rig.sent.append((self.link.number, frames.CONTROLLER, message))  # the welcome
@@ -245,7 +245,7 @@ class Rig:
     @property
     def link(self):
         """The controller's current link of node-a, None without one."""
-        return self.controller.links.get("node-a")
+        return self.controller.links.get("inst-a")
 
     def collect(self) -> None:
         """Give the proxy what the controller queued."""
@@ -261,7 +261,7 @@ class Rig:
             return
         self.broken.append(message)
         if end.id is not None:
-            delivery.end_link(self.controller, self.ledger, "node-a", end.id, "error")
+            delivery.end_link(self.controller, self.ledger, "inst-a", end.id, "error")
         end.abort()
 
     async def give_worker(self, message: str) -> None:

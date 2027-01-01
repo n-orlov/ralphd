@@ -146,12 +146,12 @@ async def test_a_node_enrolled_over_the_api_runs_what_is_submitted_and_resumed_t
             await verdict_of_epoch(node, controller, 2)
             assert settled_as() == [("failed",), ("succeeded",)]
 
-            linked = controller.controller.links["node-a"]
+            linked = controller.controller.links["inst-a"]
             assert await post(port, key_of("node-a"), b"", method="DELETE", bearer=admin_token) == (
                 200, {"node": "node-a"}
             )
             await wait_for_event_async(
-                lambda: controller.controller.links.get("node-a") is not linked or None, what="the link to end"
+                lambda: controller.controller.links.get("inst-a") is not linked or None, what="the link to end"
             )
             # the worker dials again, and is told why it is not let in
             await driven(
@@ -457,7 +457,7 @@ async def test_under_auth_none_an_abort_and_a_command_answer_as_the_socket_does(
         assert (await socket_says(world, "submit", "s-1", queued))["ok"]
         args = args | {"run": "run-2"}
     elif case == "offline":
-        del world.controller.links["node-a"]
+        del world.controller.links["inst-a"]
 
     path, body = of_the_line(verb, args)
     async with listening(world) as port:
@@ -497,9 +497,9 @@ async def test_a_node_of_any_name_is_revoked_over_the_api(world, name: str) -> N
     world.controller.auth = "none"
     assert (await socket_says(world, "register", "r-1", {"node": name, "identity": "inst-r"}))["ok"]
     world.controller.auth = "token"
-    world.controller.links[name] = NodeLink(1, True, attempt=1, installation="inst-r")
+    world.controller.links["inst-r"] = NodeLink(1, True, attempt=1, installation="inst-r", node=name)
     async with listening(world) as port:
         answer = await post(port, key_of(quote(name, safe="")), b"", method="DELETE", bearer=admin_token)
     assert answer == (200, {"node": name})
     assert world.rows("SELECT name, revoked_generation IS NOT NULL FROM nodes") == [(name, 1)]
-    assert name not in world.controller.links
+    assert "inst-r" not in world.controller.links

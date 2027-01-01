@@ -330,7 +330,7 @@ def test_a_send_checked_against_a_blocked_commit_is_serialized(
     monkeypatch.setattr(delivery, "send_numbered", checked_then_queued)
 
     def send() -> None:
-        assignments.hand_out(controlling.controller, controlling.ledger, "node-a", assignment, assignments.ASSIGNMENT)
+        assignments.hand_out(controlling.controller, controlling.ledger, "inst-a", assignment, assignments.ASSIGNMENT)
 
     def commit() -> None:
         controlling.hold("run-1") if barred == "hold" else controlling.stop()
@@ -360,7 +360,7 @@ def test_a_send_checked_against_a_blocked_commit_is_serialized(
         threads.append(run(other))
         assert contended.wait(wait_bound())  # it waits for the one at the barrier
         assert committed() == [] and order == []
-        assert controlling.controller.links["node-a"].outbox.empty()
+        assert controlling.controller.links["inst-a"].outbox.empty()
     finally:
         barrier.released.set()
         for thread in threads:
@@ -369,7 +369,7 @@ def test_a_send_checked_against_a_blocked_commit_is_serialized(
 
     assert failed == [] and not any(thread.is_alive() for thread in threads)
     assert len(committed()) == 1
-    link = controlling.controller.links["node-a"]
+    link = controlling.controller.links["inst-a"]
     if first == "commit":  # the check saw the commit: not sent at all
         assert order == ["committed"]
         assert controlling.sent() == [] and link.numbered == 1

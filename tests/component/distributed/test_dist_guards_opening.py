@@ -118,8 +118,10 @@ async def test_guard_key_current_at_admission(variant: str, tmp_path) -> None:
             # a link of the other node, and one of this node unless `register` is what ends it
             other = "node-b" if name == "node-a" else "node-a"
             kept = [other] if make is _registered else [other, name]
+            ids = {"node-a": "inst-a", "node-b": "inst-b"}
             world.controller.links.update({
-                one: NodeLink(n, eligible=True, attempt=1, connection=None) for n, one in enumerate(kept, 100)
+                ids[one]: NodeLink(n, eligible=True, attempt=1, connection=None, installation=ids[one], node=one)
+                for n, one in enumerate(kept, 100)
             })
             links_before = dict(world.controller.links)
             async with listening(world) as url, transport.dial(url) as worker:

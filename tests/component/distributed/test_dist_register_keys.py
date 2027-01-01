@@ -46,7 +46,10 @@ class Cut:
 
 def linked(served, node: str, number: int = 100) -> Cut:
     connection = Cut()
-    served.controller.links[node] = NodeLink(number, eligible=True, attempt=1, connection=connection, installation=manifests.NODES[node])
+    identity = manifests.NODES[node]
+    served.controller.links[identity] = NodeLink(
+        number, eligible=True, attempt=1, connection=connection, installation=identity, node=node
+    )
     return connection
 
 
@@ -89,7 +92,7 @@ def test_a_keyless_node_s_first_key_ends_its_link(served) -> None:
 
     newer = linked(served, "node-a", 101)
     assert register(served, key=KEY, id="r-1") == done()  # a retry changes nothing, a link included
-    assert (list(served.controller.links), newer.aborted) == (["node-a"], 0)
+    assert (list(served.controller.links), newer.aborted) == (["inst-a"], 0)
 
 
 def _keyed(served) -> None:
@@ -124,7 +127,7 @@ def test_a_registration_is_never_replaced(served, state, identity: str, key) -> 
     link = linked(served, "node-a")
     before = stored(served)
     assert register(served, identity=identity, key=key) == refused("node_registered", 409)
-    assert (stored(served), link.aborted, list(served.controller.links)) == (before, 0, ["node-a"])
+    assert (stored(served), link.aborted, list(served.controller.links)) == (before, 0, ["inst-a"])
 
 
 def test_a_new_name_without_a_key_is_registered_only_under_node_auth_none(served) -> None:
@@ -182,7 +185,7 @@ async def test_a_first_key_cuts_the_keyless_worker_s_link_and_only_the_key_opens
                 assert (await heard(worker)).type == "welcome"
                 asked = {"verb": "register", "node": "node-b", "identity": "inst-b", "public_key": KEY.public_key}
                 assert await admin.handle(socket_line.line(asked)) == done("node-b")
-                assert "node-b" not in world.controller.links
+                assert "inst-b" not in world.controller.links
                 while not isinstance(ended := await heard(worker), tuple):
                     pass  # what was queued on the link before it was cut
                 assert ended == ("closed", "")

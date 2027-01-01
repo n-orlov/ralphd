@@ -152,7 +152,7 @@ async def let_in(node, served, url: str) -> None:  # noqa: F811
         if theirs != (current or candidate):
             node.clock.advance(await node.backoff())
         await wait_for_event_async(lambda: proven or None, what="the welcome")
-        assert served.controller.links["node-a"].eligible
+        assert served.controller.links["inst-a"].eligible
     assert proven == [theirs]
     assert held(node.state)[0] == theirs == current_key(served)
 
@@ -419,10 +419,10 @@ def test_a_late_enrol_after_the_worker_restarted_and_joined_changes_nothing(
             assert await join(node, url, again) == 0
             async with running(node, url) as proven:
                 await wait_for_event_async(lambda: proven or None, what="the welcome")
-                link, before = served.controller.links["node-a"], everything(served)
+                link, before = served.controller.links["inst-a"], everything(served)
                 answer = "enrolled" if since == "joined_again" else "enrolment_token_revoked"
                 assert await late.arrives() == answer
-                assert everything(served) == before and served.controller.links == {"node-a": link}
+                assert everything(served) == before and served.controller.links == {"inst-a": link}
             assert proven == [LEFT.key_id] and held(node.state) == (LEFT.key_id, None)
 
     asyncio.run(over())
@@ -569,7 +569,7 @@ def test_identity_join_and_the_worker_started_together_leave_one_running(
                 running = processes[winner]
                 if winner == "worker":
                     await wait_for_event_async(
-                        lambda: served.controller.links.get("node-a") or running.returncode is not None or None,
+                        lambda: served.controller.links.get("inst-a") or running.returncode is not None or None,
                         what="the worker's welcome",
                     )
                     assert running.returncode is None

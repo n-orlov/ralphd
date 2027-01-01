@@ -132,7 +132,7 @@ def waiting(one: Driver) -> set[str]:
             if wire.queued[side] and not wire.ends[side].dead:
                 found.add(head_of(wire, side))
     catalogue = one.observer.catalogue()
-    eligible = {name for name, link in one.control.controller.links.items() if link.eligible}
+    eligible = {link.node for link in one.control.controller.links.values() if link.eligible}
     assigned = {row["run"] for row in catalogue.assignments.values()}
     if not catalogue.stop:
         if any(

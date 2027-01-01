@@ -185,8 +185,8 @@ class Tap:
         taken out, its transport over or superseded, has ended, and each frame queued on one is sent."""
         links = _Links(self)
         controller.links, standing = links, controller.links
-        for node, link in standing.items():
-            links[node] = link
+        for installation, link in standing.items():
+            links[installation] = link
 
     # ---- the worker ----------------------------------------------------------------------------
 
@@ -296,23 +296,28 @@ class _Links(dict):
         super().__init__()
         self.tap = tap
 
-    def __setitem__(self, node: str, link: Any) -> None:
-        self.tap.write("link_acceptance", CONTROLLER, node=node, link=link.link, attempt=link.attempt)
+    def __setitem__(self, installation: str, link: Any) -> None:
+        self.tap.write(
+            "link_acceptance", CONTROLLER, node=link.node, installation=installation, link=link.link,
+            attempt=link.attempt,
+        )
         queue = _Queue(self.tap)
         while not link.outbox.empty():
             queue.put_nowait(link.outbox.get_nowait())
         link.outbox = queue
-        super().__setitem__(node, link)
+        super().__setitem__(installation, link)
 
-    def __delitem__(self, node: str) -> None:
-        link = self[node]
-        super().__delitem__(node)
-        self.tap.write("link_end", CONTROLLER, node=node, link=link.link, attempt=link.attempt)
+    def __delitem__(self, installation: str) -> None:
+        link = self[installation]
+        super().__delitem__(installation)
+        self.tap.write(
+            "link_end", CONTROLLER, node=link.node, installation=installation, link=link.link, attempt=link.attempt,
+        )
 
-    def pop(self, node: str, default: Any = None) -> Any:
-        link = self.get(node, default)
-        if node in self:
-            del self[node]
+    def pop(self, installation: str, default: Any = None) -> Any:
+        link = self.get(installation, default)
+        if installation in self:
+            del self[installation]
         return link
 
 

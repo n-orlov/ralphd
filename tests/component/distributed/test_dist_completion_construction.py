@@ -535,7 +535,7 @@ async def test_a_started_worker_reports_its_engines_exit(world, monkeypatch) -> 
 
     async with node.launching(), controller.listening() as url, node.running(url):
         await controller.welcomed()
-        link = controller.controller.links["node-a"].link
+        link = controller.controller.links["inst-a"].link
         await ask(admin, "submit", run="run-1", payload={"events": 1})
 
         def looked_again() -> list | None:
@@ -546,7 +546,7 @@ async def test_a_started_worker_reports_its_engines_exit(world, monkeypatch) -> 
             return received or None
 
         await wait_for_event_async(looked_again, what="the finished frame")
-        assert controller.controller.links["node-a"].link == link and controller.eligible()
+        assert controller.controller.links["inst-a"].link == link and controller.eligible()
 
     [(frame, kind)] = received
     [held] = node.records.assignments()

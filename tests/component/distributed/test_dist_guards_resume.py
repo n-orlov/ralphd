@@ -81,7 +81,7 @@ async def test_guard_held_evidence_still_judged(wire, launching, locks, variant:
     await wire.pump()
     assert wire.rows(HOLDS) == [("run-1", "stale_epoch_live")]
     [first] = [one["assignment"] for one in wire.records.assignments() if one["epoch"] == 1]
-    link = wire.controller.links["node-a"]
+    link = wire.controller.links["inst-a"]
     seam.reset_hits()
 
     # an event of the first epoch, whose engine settled with none

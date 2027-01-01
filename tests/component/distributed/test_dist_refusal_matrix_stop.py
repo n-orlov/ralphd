@@ -411,7 +411,7 @@ async def stands(wire: Answering, other: Wire, cause: str, backup: Path) -> None
         return wire.ledger.read(lambda view: view.generation), catalogue(wire), wire.rows("SELECT * FROM queue")
 
     def links_held() -> dict:
-        return {name: link.link for name, link in wire.controller.links.items()}
+        return {installation: link.link for installation, link in wire.controller.links.items()}
 
     before, linked = everything(), links_held()
     for node in (wire, other):

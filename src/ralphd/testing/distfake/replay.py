@@ -723,8 +723,8 @@ def live_without_link(controller: Any, ledger: Any) -> list[str]:
         outages = view.one("SELECT 1 FROM sqlite_master WHERE name = 'outage_epochs'") is not None
         current = " WHERE removed_generation IS NULL" if outages else ""  # schema 3 keeps the removed ones
         linked = {
-            installation for name, installation in view.rows(f"SELECT name, installation FROM nodes{current}")
-            if name in controller.links
+            installation for (installation,) in view.rows(f"SELECT installation FROM nodes{current}")
+            if installation in controller.links
         }
         covered = set(view.rows(
             "SELECT e.run_id, e.epoch FROM outage_epochs e JOIN outages o USING (outage_id) WHERE o.ended IS NULL"

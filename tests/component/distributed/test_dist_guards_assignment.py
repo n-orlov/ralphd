@@ -79,10 +79,10 @@ class Restarted:
         )
         assert admission.outcome == "admitted"
         resends = self.ledger.read(lambda view: assignments.resends_for(view, admission.manifest))
-        await links.welcome(self.controller, admission, link, self.controller.links["node-a"].connection)
+        await links.welcome(self.controller, admission, link, self.controller.links["inst-a"].connection)
         for one in resends:
-            assignments.hand_out(self.controller, self.ledger, "node-a", one, assignments.RESEND)
-        outbox = self.controller.links["node-a"].outbox
+            assignments.hand_out(self.controller, self.ledger, "inst-a", one, assignments.RESEND)
+        outbox = self.controller.links["inst-a"].outbox
         while not outbox.empty():
             sent.append(outbox.get_nowait())
 
@@ -188,7 +188,7 @@ def test_guard_impostor_refused(worker, variant: str) -> None:
     holds = worker.ledger.read(lambda view: view.rows("SELECT run_id, cause FROM holds"))
     assert holds == [], "J5: an impostor's manifest raised holds its delivery permits no cause for"
     assert (admission.outcome, admission.reason, taken) == ("refused", "identity_mismatch", None)
-    assert worker.controller.links["node-a"].link == link and not genuine.cut
+    assert worker.controller.links["inst-a"].link == link and not genuine.cut
     assert seam.hits()["impostor_refused"] > 0
 
 
@@ -206,7 +206,7 @@ def test_guard_ledger_atomic(seeded, monkeypatch, variant: str) -> None:
             Write("INSERT INTO queue (job_id, node) VALUES ('job-4', 'node-a')"),
         ])
     )
-    controller.links["node-a"] = NodeLink(1, eligible=True, attempt=1, installation="inst-a")
+    controller.links["inst-a"] = NodeLink(1, eligible=True, attempt=1, installation="inst-a", node="node-a")
 
     checked, release = threading.Event(), threading.Event()
     moved = threading.Event()  # the second one waits for the lock, or has committed
@@ -247,6 +247,6 @@ def test_guard_ledger_atomic(seeded, monkeypatch, variant: str) -> None:
     assert failed == [] and order == ["submit", "welcome"]
     epochs = ledger.read(lambda view: view.rows("SELECT epoch FROM assignments WHERE run_id = ? ORDER BY epoch", (run,)))
     assert epochs == [(1,)], "J4: a later epoch was issued with no verdict of its predecessor"
-    assert controller.links["node-a"].outbox.qsize() == 1
+    assert controller.links["inst-a"].outbox.qsize() == 1
     assert consistency.classify_with_consistency(path).ok
     assert seam.hits()["ledger_atomic"] > 0

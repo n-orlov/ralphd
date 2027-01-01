@@ -230,14 +230,14 @@ class Link:
         self.account = credit.Account(places, pool)
         self.connection = object()
         self.node = NodeLink(1, True, attempt=1, connection=self.connection, credit=self.account)
-        self.controller = SimpleNamespace(links={"node-a": self.node})
+        self.controller = SimpleNamespace(links={"inst-a": self.node})
         self.calls: list[Call] = []
         self.lost = False
         self.unsent: dict[Call, int] = {}  # each call's waiting grant after the step before
 
     def data(self, call: int) -> bool:
         """One data frame of `call` comes; false when it ends the link."""
-        return service.take_data(self.controller, "node-a", self.connection, frames.encode_data(call, b"body"))
+        return service.take_data(self.controller, "inst-a", self.connection, frames.encode_data(call, b"body"))
 
     def ending(self, call: int, kind: str) -> bool:
         fields = {"reason": "busy"} if kind == "error" else {}

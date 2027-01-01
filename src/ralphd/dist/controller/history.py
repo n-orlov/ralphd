@@ -133,7 +133,7 @@ class Read:
 
         node, installation, named = self.ledger.read(look)
         self.node, self.installation = node, installation
-        link = self.controller.link_to(node, installation)
+        link = self.controller.link_to(installation)
         if link is None or not link.eligible or link.service is None:
             raise admin.Refused("node_unreachable")
         if not named:

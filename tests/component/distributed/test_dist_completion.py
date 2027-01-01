@@ -207,7 +207,7 @@ def standing(wire: Wire) -> tuple[list, list, list[int]]:
 
 def cut(wire: Wire) -> None:
     """The link ends at both ends."""
-    delivery.end_link(wire.controller, wire.ledger, "node-a", wire.controller.links["node-a"].link, "closed")
+    delivery.end_link(wire.controller, wire.ledger, "inst-a", wire.controller.links["inst-a"].link, "closed")
     wire.session.close()
 
 
@@ -343,7 +343,7 @@ async def test_a_completion_reaches_one_verdict_at_its_final(wire: Wire, name: s
 
 def next_frame(wire: Wire, frame_type: str, **fields) -> str:
     """A frame under the next number of the current link, as the worker would number it."""
-    link = wire.controller.links["node-a"]
+    link = wire.controller.links["inst-a"]
     return frames.encode_frame(
         frame_type, link=link.link, attempt=link.attempt, number=link.inbound.applied + 1, **fields
     ).decode()
@@ -690,7 +690,7 @@ async def test_invalid_ack_after_queued_tuple(wire: Wire, link_then: str) -> Non
     is queued behind them, so the verdict commits first and stands, and the run is held all the same.
     With the link lost the next `hello` carries tuple and refusal together: the hold comes first."""
     events, finished = await completed(wire)
-    link = wire.controller.links["node-a"]
+    link = wire.controller.links["inst-a"]
     ack = frames.encode_frame(
         "event_ack", link=link.link, attempt=link.attempt, run=RUN, epoch=1, position=9, generation=1
     )

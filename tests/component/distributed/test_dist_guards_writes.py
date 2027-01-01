@@ -217,7 +217,7 @@ def test_guard_authorized_is_performed(plant, served, monkeypatch):
         " VALUES ('run-1', 1, ?, 'failed', '{}', 0, 1)",
         (assignment,),
     ))
-    served.controller.links["node-a"] = NodeLink(1, True, attempt=1, installation="inst-a")
+    served.controller.links["inst-a"] = NodeLink(1, True, attempt=1, installation="inst-a", node="node-a")
     # the policy now judges a `resume` line as a `submit`
     monkeypatch.setitem(policy.VERB_ACTIONS, "resume", "submit")
     with nominated.transition():

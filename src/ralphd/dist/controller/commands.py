@@ -40,7 +40,15 @@ from functools import partial
 from typing import Any
 
 from ralphd.dist import admin
-from ralphd.dist.controller import assignments, audit, authority, completion, delivery, facts, writes
+from ralphd.dist.controller import (
+    assignments,
+    audit,
+    authority,
+    completion,
+    delivery,
+    facts,
+    writes,
+)
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Decision, Ledger, View, Write
 from ralphd.dist.controller.stop_holds import held_causes, stop_causes
@@ -108,8 +116,8 @@ def _bind(view: View, controller: Controller, request: audit.Request, at: str) -
     )
     if current is None:
         raise admin.Refused("abort_not_accepted" if kind == ABORT else "not_assigned")
-    assignment, epoch, node, delivered, installation = current
-    link = controller.link_to(node, installation)
+    assignment, epoch, _, delivered, installation = current
+    link = controller.link_to(installation)
     offline = link is None or not link.eligible
     if kind == ABORT:
         refusal = _abort_refusal(view, assignment, delivered, offline)
@@ -181,18 +189,18 @@ def _chosen(view: View, command: str) -> tuple[str, dict[str, Any], dict[str, An
     return frame_type, bound, assigned
 
 
-def _passes(view: View, node: str, assigned: Mapping[str, Any], frame_type: str) -> bool:
-    """A frame's final check: the node is still the assignment's installation, and a `command` still
+def _passes(view: View, installation: str, assigned: Mapping[str, Any], frame_type: str) -> bool:
+    """A frame's final check: the installation is still the assignment's, and a `command` still
     has its authority, which a `lookup` asks nothing of."""
     if frame_type == LOOKUP:
-        return assignments.of_node(view, node, assigned)
-    return assignments.sendable(view, node, assigned, frame_type)
+        return assignments.of_installation(view, installation, assigned)
+    return assignments.sendable(view, installation, assigned, frame_type)
 
 
-def _still(view: View, node: str, command: str, frame_type: str) -> bool:
+def _still(view: View, installation: str, command: str, frame_type: str) -> bool:
     """A retransmission's check: the frame is still the one to send, and passes its own."""
     found = _chosen(view, command)
-    return found is not None and found[0] == frame_type and _passes(view, node, found[2], frame_type)
+    return found is not None and found[0] == frame_type and _passes(view, installation, found[2], frame_type)
 
 
 def hand_out(controller: Controller, ledger: Ledger, command: str) -> None:
@@ -203,23 +211,22 @@ def hand_out(controller: Controller, ledger: Ledger, command: str) -> None:
         if found is None:
             return
         frame_type, bound, assigned = found
-        node = assigned["node"]
-        link = controller.link_to(node, assigned["installation"])
+        installation = assigned["installation"]
+        link = controller.link_to(installation)
         if link is None or not link.eligible:
             return
-        if seam.enabled("send_revalidates") and not _passes(view, node, assigned, frame_type):
+        if seam.enabled("send_revalidates") and not _passes(view, installation, assigned, frame_type):
             return
         fields = {name: bound[name] for name in equality.BINDING_FIELDS}
         delivery.send_numbered(
             controller,
             ledger,
-            node,
             link,
             frame_type,
-            partial(_still, node=node, command=command, frame_type=frame_type),
+            partial(_still, installation=installation, command=command, frame_type=frame_type),
             {"command": command, **fields, "generation": bound["generation"]},
         )
-        print(f"controller: command {command!r} is sent as {frame_type} on link {link.link} of {node}",
+        print(f"controller: command {command!r} is sent as {frame_type} on link {link.link} of {link.node}",
               file=sys.stderr, flush=True)
 
     ledger.read(queue)

@@ -59,12 +59,15 @@ class Judged:
         self.delivered(message)
         admission = manifest_transition.apply_hello(self.world.ledger, message)
         if admission.outcome == "admitted":
-            self.write("link_acceptance", node=admission.manifest["name"], link=1, attempt=admission.manifest["attempt"])
+            self.write(
+                "link_acceptance", node=admission.manifest["name"], installation=admission.manifest["identity"], link=1,
+                attempt=admission.manifest["attempt"],
+            )
         return self.look()
 
     def link(self, attempt: int = 1) -> None:
-        self.controller.links["node-a"] = NodeLink(attempt, eligible=True, attempt=attempt, installation="inst-a")
-        self.write("link_acceptance", node="node-a", link=attempt, attempt=attempt)
+        self.controller.links["inst-a"] = NodeLink(attempt, eligible=True, attempt=attempt, installation="inst-a", node="node-a")
+        self.write("link_acceptance", node="node-a", installation="inst-a", link=attempt, attempt=attempt)
 
     def frame(self, frame_type: str, number: int | None = None, *, link: int = 1, attempt: int = 1, **fields: Any) -> list[str]:
         if number is not None:
