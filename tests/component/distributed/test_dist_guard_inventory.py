@@ -247,6 +247,7 @@ FENCING = """
 classify_before_write catalogue_missing table a_torn_tail_beside_a_missing_catalogue
 controller_time drain time a_wall_clock_set_back
 journal_first drain ledger a_kill_where_the_mark_is_replaced
+journal_repeats_catalogue drain ledger counted_refusals_between_changes
 journal_lock controller_locked closed a_second_controller_on_the_journal
 mark_before_effect drain ledger two_changes_and_their_frames
 second_change_fatal drain ledger a_second_decision_that_raises

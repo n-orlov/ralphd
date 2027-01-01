@@ -11,7 +11,12 @@ awaits inside a transition but the store.
 A ledger built with :class:`Records` keeps the journal and the mark too (P.2.2): a counted change is
 tried in the catalogue's transaction [``tried_before_journal``], appended to the journal
 [``journal_first``], committed by replacing the mark [``mark_before_effect``], and only then committed
-in the catalogue with the entry's place. A change that writes only what P.2.1 excepts makes no entry.
+in the catalogue with the entry's place. A change that writes only what P.2.1 excepts makes no entry:
+the audit rows of the counted-refusal writer's transitions are among that.
+
+The journal repeats the catalogue (P.2.4). A row's number that SQLite would choose by itself is chosen
+in the decision (`View.number`), and a statement that stores a credential is journalled in its second
+form (`Write.void`), which holds none (P.2.5).
 
 A decision may ask for a second one (P.2.7), which starts once the first is committed; the effects of
 both are handed back after the second. A failure in it ends the process [``second_change_fatal``].
@@ -25,6 +30,7 @@ on it but a read, so a `View`, a listing or any other holder of the connection c
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import sqlite3
 import sys
@@ -48,16 +54,25 @@ COMMIT_FAILED = "commit_failed"  # the word the diagnostic of that exit leads wi
 
 _READS = frozenset({sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_RECURSIVE})
 _CHANGES = frozenset({sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE})
+# the ``AUTOINCREMENT`` tables that rows are deleted from: there the highest number that a row has had is
+# SQLite's to say, not the rows'
+_DELETED_FROM = frozenset({"queue"})
 
 T = TypeVar("T")
 
 
 @dataclass(frozen=True)
 class Write:
-    """One statement of a transition, run in its transaction."""
+    """One statement of a transition, run in its transaction. The journal holds it as it is, unless it
+    stores a credential: then it holds `void` in its place, which writes the same row without it."""
 
     sql: str
     params: Sequence[Any] = ()
+    void: Write | None = None
+
+    @property
+    def journalled(self) -> Write:
+        return self if self.void is None else self.void
 
 
 @dataclass(frozen=True)
@@ -84,12 +99,24 @@ class LedgerFailed(Exception):
     """A commit failed: this ledger takes no further transition and no read."""
 
 
+class _Number(int):
+    """A number that `View.number` chose, with what it numbers."""
+
+    of: tuple[str, str, Mapping[str, str]]
+
+    def __new__(cls, value: int, of: tuple[str, str, Mapping[str, str]]) -> _Number:
+        made = super().__new__(cls, value)
+        made.of = of
+        return made
+
+
 class View:
     """The live catalogue as a transition sees it, before any of its writes."""
 
     def __init__(self, conn: sqlite3.Connection, now: int | None = None) -> None:
         self._conn = conn
         self._now = now
+        self._numbers: dict[tuple[str, ...], int] = {}  # what `number` gave last
 
     @property
     def now(self) -> int:
@@ -107,6 +134,34 @@ class View:
 
     def one(self, sql: str, params: Sequence[Any] = ()) -> tuple[Any, ...] | None:
         return self.execute(sql, params).fetchone()
+
+    def number(self, table: str, column: str, **of: str) -> int:
+        """The number of the next new row of `table` in `column`, among the rows that hold `of`: the
+        decision chooses it and writes it out (P.2.4). Each call of one view gives the next one. A number
+        that `table` has had is not given again where SQLite would not either (``AUTOINCREMENT``)."""
+        key = (table, column, *of.values())
+        if key not in self._numbers:
+            where = " AND ".join(f"{name} = ?" for name in of) or "1"
+            [highest] = self.one(f"SELECT COALESCE(MAX({column}), 0) FROM {table} WHERE {where}", tuple(of.values()))
+            if table in _DELETED_FROM:
+                had = self.one("SELECT seq FROM sqlite_sequence WHERE name = ?", (table,))
+                highest = highest if had is None else max(highest, had[0])
+            self._numbers[key] = highest
+        self._numbers[key] += 1
+        return _Number(self._numbers[key], (table, column, of))
+
+    def renumbered(self, decision: Decision) -> Decision:
+        """`decision`, made on another view, with its numbers chosen again on this one. Only a disabled
+        guard writes a decision in another transaction than the one that made it."""
+
+        def again(write: Write) -> Write:
+            params = tuple(
+                self.number(one.of[0], one.of[1], **one.of[2]) if isinstance(one, _Number) else one
+                for one in write.params
+            )
+            return dataclasses.replace(write, params=params)
+
+        return dataclasses.replace(decision, writes=[again(write) for write in decision.writes])
 
     @property
     def catalogue_id(self) -> str:
@@ -142,8 +197,11 @@ class _Writes:
 
     counted = False
 
+    def __init__(self, uncounted: frozenset[str]) -> None:
+        self._uncounted = uncounted  # the tables that the transition's writer is excepted for
+
     def note(self, action: int, table: str, column: str, *_: object) -> int:
-        if action in _CHANGES and table not in EXCEPTIONS.tables:
+        if action in _CHANGES and table not in EXCEPTIONS.tables and table not in self._uncounted:
             excepted = EXCEPTIONS.columns.get(table, frozenset())
             self.counted = self.counted or action != sqlite3.SQLITE_UPDATE or column not in excepted
         return sqlite3.SQLITE_OK
@@ -200,7 +258,7 @@ class Ledger:
         # disabled, the preconditions are checked outside the lock and the transaction that writes
         decision = decide(View(self._conn, self._reading()))
         with self._locked():
-            return self._commit(lambda view: decision)
+            return self._commit(lambda view: view.renumbered(decision))
 
     def _reading(self) -> int | None:
         return None if self._records is None else self._records.time.now()
@@ -249,15 +307,21 @@ class Ledger:
                 records, entry = self._records, None
                 if records is not None and not seam.enabled("tried_before_journal"):
                     # disabled, the entry is appended before the catalogue has said whether it takes the change
-                    untried = [journal_mod.Statement(write.sql, tuple(write.params)) for write in writes]
+                    untried = [
+                        journal_mod.Statement(write.journalled.sql, tuple(write.journalled.params)) for write in writes
+                    ]
                     entry = self._journal(view.now, untried, facts)
                 statements = []
+                # P.2.1: known by their writer, not by their form
+                refusals = getattr(decide, "__module__", None) == EXCEPTIONS.writer
+                uncounted = frozenset({"audit_log"}) if refusals else frozenset()
                 for write in writes:
-                    noted = _Writes()
+                    noted = _Writes(uncounted)
                     if records is not None:
                         conn.set_authorizer(noted.note)  # expires a prepared statement, so it is asked again
                     conn.execute(write.sql, write.params)
-                    statements.append(journal_mod.Statement(write.sql, tuple(write.params), noted.counted))
+                    held = write.journalled
+                    statements.append(journal_mod.Statement(held.sql, tuple(held.params), noted.counted))
                 conn.set_authorizer(_anything)
                 counted = bool(facts) or any(one.counted for one in statements)
                 if writes:

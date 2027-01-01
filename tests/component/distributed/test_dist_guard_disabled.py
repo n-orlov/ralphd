@@ -310,6 +310,8 @@ NOMINATED_FENCING: dict[tuple[str, str], str] = {
         "refusal: a second controller on the journal was not refused controller_locked",
     ("journal_first", "a_kill_where_the_mark_is_replaced"):
         "drain: a kill at the commit point left stores that no start takes",
+    ("journal_repeats_catalogue", "counted_refusals_between_changes"):
+        "drain: after counted refusals between counted changes, the journal does not repeat the catalogue",
     ("mark_before_effect", "two_changes_and_their_frames"):
         "drain: frames were sent of changes that the mark does not count",
     ("tried_before_journal", "a_change_the_catalogue_refuses"):

@@ -1,5 +1,6 @@
-"""The witnesses of the ledger's guards, ``journal_first``, ``mark_before_effect``, ``tried_before_journal``
-and ``second_change_fatal``: a ledger with journal and mark over the stores of `test_crash_points.py`."""
+"""The witnesses of the ledger's guards, ``journal_first``, ``mark_before_effect``, ``tried_before_journal``,
+``second_change_fatal`` and ``journal_repeats_catalogue``: a ledger with journal and mark over the stores of
+`test_crash_points.py`."""
 
 from __future__ import annotations
 
@@ -12,10 +13,14 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
+from ralphd.dist.controller import audit, writes
+from ralphd.dist.controller.controller import Controller
+from ralphd.dist.controller.refusals import Refusals
 from ralphd.dist.store import catalogue as store
 from ralphd.dist.store import mark, startup
 from ralphd.dist.store import reading as reading_of
 from ralphd.testing.distfake import crashes, nominated
+from ralphd.testing.distfake.clock import FakeClock
 from ralphd.testing.distfake.crashes import Killed
 from tests.component.distributed.test_crash_points import (
     Died,
@@ -93,3 +98,19 @@ def test_guard_second_change_fatal(stores, variant: str) -> None:
             pass
 
     assert died, "drain: a second change failed and the controller ran on, the frames of the first never sent"
+
+
+@pytest.mark.parametrize("variant", ["counted_refusals_between_changes"])
+def test_guard_journal_repeats_catalogue(stores, agreeing_stores, variant: str) -> None:
+    ledger = stores.ledger()
+    controller = Controller(clock=FakeClock())
+    request = audit.Request(audit.LOCAL, "socket", "submit")
+
+    with nominated.transition():
+        writes.refused(controller, ledger, request, "invalid")  # a counted change
+        Refusals(controller.clock).tally(ledger, request, "invalid")  # the counted-refusal writer's, no entry
+        writes.refused(controller, ledger, request, "invalid")
+
+    assert agreeing_stores.disagreements(stores.paths.catalogue) == [], (
+        "drain: after counted refusals between counted changes, the journal does not repeat the catalogue"
+    )

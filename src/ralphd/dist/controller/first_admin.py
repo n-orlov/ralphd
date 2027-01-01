@@ -193,9 +193,14 @@ def _commit(
             view, minted, name=name, role="admin", actions=None, creator=by.id,
             created_at=created, expires_at=created + DAYS * _DAY,
         )
+        # the journal, whose token is void, sets no mark (P.2.5)
+        none = Write(
+            "UPDATE catalogue_meta SET first_admin_generation = NULL WHERE id = 1 AND first_admin_generation IS NULL"
+        )
         mark = Write(
             "UPDATE catalogue_meta SET first_admin_generation = ? WHERE id = 1 AND first_admin_generation IS NULL",
             (view.next_generation,),
+            void=none,
         )
         return Decision([row, mark, *audit.acceptance_rows(view, request, at=at)])
 

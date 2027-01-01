@@ -100,7 +100,7 @@ class Refusals:
             return Decision([
                 row
                 for one in counted
-                for row in audit.refusal_rows(one.request, at=at, reason=one.reason, count=one.count)
+                for row in audit.refusal_rows(view, one.request, at=at, reason=one.reason, count=one.count)
             ])
 
         ledger.transition(decide)

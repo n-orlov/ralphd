@@ -93,7 +93,7 @@ def _bind(view: View, controller: Controller, request: audit.Request, at: str) -
     if bound is not None:
         if equality.same_binding(bound, {**bound, "run": run, "kind": kind, "arguments": arguments}):
             state = "pending" if bound["answer"] is None else "final"
-            return Decision(audit.replay_rows(request, at=at, state=state), [writes.Done(replayed=True)])
+            return Decision(audit.replay_rows(view, request, at=at, state=state), [writes.Done(replayed=True)])
         if seam.enabled("id_bound_once"):
             raise admin.Refused("command_id_reused")
     assignments.require_run(view, run)
@@ -124,8 +124,11 @@ def _bind(view: View, controller: Controller, request: audit.Request, at: str) -
             Write(
                 "INSERT OR REPLACE INTO command_bindings"
                 " (command_id, run_id, epoch, assignment_id, kind, arguments, bound_generation, answer,"
-                " principal, principal_name, legacy) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 0)",
-                (command, run, epoch, assignment, kind, arguments, view.next_generation, who.id, who.name),
+                " principal, principal_name, legacy, rowid) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 0, ?)",
+                (
+                    command, run, epoch, assignment, kind, arguments, view.next_generation, who.id, who.name,
+                    view.number("command_bindings", "rowid"),
+                ),
             ),
             *audit.acceptance_rows(view, request, at=at),
         ],

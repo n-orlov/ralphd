@@ -74,14 +74,14 @@ def commit(controller: Controller, ledger: Ledger, request: audit.Request, *, ju
             authority.still_holds(view, request.principal, now=controller.clock.time())
             return judge(view, at)
         except admin.Refused as refusal:
-            return Decision(audit.refusal_rows(request, at=at, reason=refusal.reason), [refusal])
+            return Decision(audit.refusal_rows(view, request, at=at, reason=refusal.reason), [refusal])
 
     if seam.enabled("judged_in_one_step"):
         [made] = ledger.transition(decide).effects
     else:  # judged in a step of its own, and written by a transition that asks nothing more
         judged: list[Decision] = []
         ledger.transition(lambda view: judged.append(decide(view)) or Decision())
-        [made] = ledger.transition(lambda view: judged[0]).effects
+        [made] = ledger.transition(lambda view: view.renumbered(judged[0])).effects
     if isinstance(made, admin.Refused):
         raise made
     return made
@@ -93,7 +93,7 @@ def refused(controller: Controller, ledger: Ledger, request: audit.Request, reas
     at = now(controller)
 
     def row(view: View) -> Decision:
-        return Decision(audit.refusal_rows(request, at=at, reason=reason))
+        return Decision(audit.refusal_rows(view, request, at=at, reason=reason))
 
     ledger.transition(row)
 

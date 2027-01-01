@@ -1131,7 +1131,22 @@ A change is counted when it writes anything but what is excepted: the history ta
 `contact_at`, `manifest_bytes`, `manifest_limit` and `manifest_refused` of `nodes`. Every counted change
 is one journal entry that holds all its statements, the new generation's among them, each marked as
 counted or excepted, the facts that the transition names, and the clock reading that the transition saw
-([controller time](#controller-time)). A change of excepted things alone makes no entry.
+([controller time](#controller-time)). A change of excepted things alone makes no entry. The audit rows
+of [counted refusals](#counted-refusals) are excepted too, and only those: they are known by the writer
+that makes them, since an ordinary refused write makes rows of the same form.
+
+The journal repeats the catalogue: running the counted statements of all entries, from the first, into an
+empty catalogue of the same schema gives the counted tables as they are, except that tokens are void and
+the first admin's mark, which a void token doesn't set, is unset. The tests replay every journal they
+leave; the controller replays none. So no statement leaves a number to SQLite. The controller chooses
+`queue.position`, the rowid of `command_bindings` and of `request_bindings`, `node_disconnects.id`, the
+epoch of an assignment and `audit_log.number` before it writes the row [`journal_repeats_catalogue`]. The
+audit numbers that counted refusals took are gaps in a replay.
+
+A credential is never journalled. A statement that stores a token's SHA-256, in `api_tokens` or
+`enrolment_tokens`, is journalled in a second form: the same row with no hash and `void`, and a void
+enrolment token is `closed`. The statement that sets the first admin's mark is journalled so that it sets
+none. So a catalogue that gets such an entry applied after a crash holds a void token with its audit row.
 
 A counted change goes in this order, under the one lock:
 
@@ -3352,7 +3367,7 @@ The guards of the journal and of the fencing of launches are a third inventory:
 | refusal: `catalogue_missing` | [`classify_before_write`] |
 | the drain contract | [`controller_time`] |
 | refusal: `controller_locked` | [`journal_lock`] |
-| the drain contract | [`journal_first`], [`mark_before_effect`], [`second_change_fatal`], [`tried_before_journal`] |
+| the drain contract | [`journal_first`], [`journal_repeats_catalogue`], [`mark_before_effect`], [`second_change_fatal`], [`tried_before_journal`] |
 | refusal: `mark_unreadable` | [`unreadable_mark_refuses`] |
 
 A guard whose kill is none of those has a category named for what breaks:

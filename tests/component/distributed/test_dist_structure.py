@@ -777,6 +777,7 @@ CALLS: dict[str, str] = {
     "controller.admin_server.Admin._backup.begin": "controller.writes.earlier controller.audit.replay_rows"
     " controller.audit.backup_started",
     "controller.audit._row": "audit_row !audit_with_write",
+    "controller.audit.audit_row": "!journal_repeats_catalogue",
     "controller.admin_server.Admin._submit": "&Admin._submit.submit Admin._commit"
     " controller.assignments.dispatch",
     "controller.admin_server.Admin._submit.submit": "_refuse_under_stop !hold_admission !owner_check",
@@ -1114,7 +1115,7 @@ ENTRIES: dict[str, str] = {
         "no_plaintext_off_loopback token_stays_with_context",
     # the controller process
     "controller.start.main":
-        "abort_bars_launch abort_needs_live_link audit_with_write authority_at_commit authorized_is_performed bulk_not_starved control_before_bulk causes_before_apply "
+        "abort_bars_launch abort_needs_live_link audit_with_write journal_repeats_catalogue authority_at_commit authorized_is_performed bulk_not_starved control_before_bulk causes_before_apply "
         "call_limit_covers_heartbeat classify_before_write unreadable_mark_refuses codec_before_compare command_refused_offline credit_bounds_sender credit_conserved credit_freed_when_consumed credit_reserved_per_call "
         "dead_key_stays_dead enrol_atomic key_change_closes_tokens key_change_ends_link "
         "command_state_at_send dispose_refused_frames drop_superseded_hello end_link_on_dead_frame "
@@ -1150,7 +1151,7 @@ ENTRIES: dict[str, str] = {
         "welcome_names_own_only withdraw_on_failed_scan",
     # an operator's request
     "controller.admin_server.Admin.handle":
-        "abort_bars_launch abort_needs_live_link audit_with_write authority_at_commit authorized_is_performed "
+        "abort_bars_launch abort_needs_live_link audit_with_write journal_repeats_catalogue authority_at_commit authorized_is_performed "
         "command_refused_offline command_state_at_send judged_in_one_step one_credential socket_needs_principal "
         "end_link_on_dead_frame key_change_closes_tokens key_change_ends_link "
         "epoch_check hold_admission id_bound_once ledger_atomic node_names_are_bounded owner_check record_equality "
@@ -1162,39 +1163,39 @@ ENTRIES: dict[str, str] = {
     "controller.admin_server.Admin._catalogue": "authority_at_commit",
     # an operator's line that is refused before it is a request; `handle` declares what a request comes to
     "controller.admin_server.Admin._read":
-        "audit_with_write ledger_atomic",
+        "audit_with_write journal_repeats_catalogue ledger_atomic",
     # the token writes, which the API alone offers
     "controller.api._create_token":
-        "audit_with_write authority_at_commit judged_in_one_step ledger_atomic no_wider_delegation request_bound_once"
+        "audit_with_write journal_repeats_catalogue authority_at_commit judged_in_one_step ledger_atomic no_wider_delegation request_bound_once"
         " retry_same_principal",
     "controller.api._revoke_token":
-        "audit_with_write authority_at_commit judged_in_one_step ledger_atomic request_bound_once retry_same_principal",
+        "audit_with_write journal_repeats_catalogue authority_at_commit judged_in_one_step ledger_atomic request_bound_once retry_same_principal",
     # the writes the API shares with the socket: its shapes, and what performs them
     "controller.api._submit_asked": "node_names_are_bounded",
     "controller.api._resume_asked": "node_names_are_bounded",
     "controller.api._abort_asked": "node_names_are_bounded",
     "controller.api._command_asked": "node_names_are_bounded",
     "controller.api._perform":
-        "abort_bars_launch abort_needs_live_link audit_with_write authority_at_commit command_refused_offline "
+        "abort_bars_launch abort_needs_live_link audit_with_write journal_repeats_catalogue authority_at_commit command_refused_offline "
         "command_state_at_send end_link_on_dead_frame epoch_check hold_admission id_bound_once judged_in_one_step "
         "ledger_atomic owner_check record_equality request_bound_once resend_only_if_assignable "
         "resume_needs_verdict retry_same_principal send_revalidates stop_admission",
     # the issue of an enrolment token, which the API alone offers, and its shape
     "controller.api._issue_enrolment":
-        "audit_with_write authority_at_commit judged_in_one_step ledger_atomic one_open_token request_bound_once retry_same_principal"
+        "audit_with_write journal_repeats_catalogue authority_at_commit judged_in_one_step ledger_atomic one_open_token request_bound_once retry_same_principal"
         " stop_admission",
     "controller.api._enrolment_asked":
         "node_names_are_bounded",
     # a node's revocation, which the API alone offers
     "controller.api._revoke_node":
-        "audit_with_write authority_at_commit judged_in_one_step key_change_closes_tokens key_change_ends_link ledger_atomic"
+        "audit_with_write journal_repeats_catalogue authority_at_commit judged_in_one_step key_change_closes_tokens key_change_ends_link ledger_atomic"
         " request_bound_once retry_same_principal",
     # the offline recovery of an admin token
     "controller.first_admin.recover":
-        "audit_with_write ledger_atomic",
+        "audit_with_write journal_repeats_catalogue ledger_atomic",
     # a refusal that is counted: of a read, or of a line by a caller who presents a credential
     "controller.admin_server.Admin._tally":
-        "audit_with_write ledger_atomic",
+        "audit_with_write journal_repeats_catalogue ledger_atomic",
     # the retransmission timer
     "controller.delivery._interval":
         "end_link_on_dead_frame",
@@ -1858,7 +1859,9 @@ def test_a_verb_looked_up_and_not_run_is_reported(package: Package) -> None:
         copy = package.changed("controller.admin_server", source.replace(ran, left))
         assert call_problems(copy) == [f"{entry} no longer calls controller.admin_server.Admin._verbs"]
         # the judgement of the credential, and the count of its refusal, come before any verb is looked up
-        before = {"audit_with_write", "ledger_atomic", "one_credential", "socket_needs_principal"}
+        before = {
+            "audit_with_write", "journal_repeats_catalogue", "ledger_atomic", "one_credential", "socket_needs_principal",
+        }
         lost = {f"{entry} no longer reaches {guard}" for guard in set(ENTRIES[entry].split()) - before}
         assert lost <= set(reach_problems(copy))
 

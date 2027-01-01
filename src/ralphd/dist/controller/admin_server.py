@@ -207,7 +207,7 @@ class Admin:
         def decide(view: View, at: str) -> Decision:
             found = writes.earlier(view, request)
             if found is not None:
-                replay = audit.replay_rows(request, at=at, state=found.state)
+                replay = audit.replay_rows(view, request, at=at, state=found.state)
                 return Decision(replay, [writes.Done(found.outcome, replayed=True)])
             made, answer = effect(view, at)
             made += audit.acceptance_rows(view, request, at=at, outcome=answer)
@@ -280,7 +280,10 @@ class Admin:
                     " VALUES (?, ?, ?, ?, ?, ?)",
                     (job, data, hashlib.sha256(data).hexdigest(), node, run, view.next_generation),
                 ),
-                Write("INSERT INTO queue (job_id, node) VALUES (?, ?)", (job, node)),
+                Write(
+                    "INSERT INTO queue (job_id, node, position) VALUES (?, ?, ?)",
+                    (job, node, view.number("queue", "position")),
+                ),
             ], {"job": job, "run": run}
 
         made = self._commit(request, effect=submit)
@@ -342,7 +345,7 @@ class Admin:
         def begin(view: View, at: str) -> Decision:
             found = writes.earlier(view, request)
             if found is not None:
-                replay = audit.replay_rows(request, at=at, state=found.state)
+                replay = audit.replay_rows(view, request, at=at, state=found.state)
                 return Decision(replay, [writes.Done(found.outcome, replayed=True)])
             try:  # what the path alone is refused for binds nothing
                 backup.check_path(self.catalogue, path)

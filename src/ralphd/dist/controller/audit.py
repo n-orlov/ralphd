@@ -80,9 +80,12 @@ def is_node_name(name: str | None) -> bool:
 
 
 def audit_row(
-    request: Request, *, at: str, outcome: str, reason: str | None = None, state: str | None = None, count: int = 1
+    view: View, request: Request, *, at: str, outcome: str, reason: str | None = None, state: str | None = None,
+    count: int = 1,
 ) -> Write:
-    """One audit row of `request`."""
+    """One audit row of `request`, with the next number of the log. The decision chooses it, so the rows of
+    one transition follow one another [``journal_repeats_catalogue``]: disabled, SQLite chooses it as the row
+    is written, and the journal, which lacks the rows of counted refusals, gives the row another one."""
     who = request.principal
     command = who is not None and request.action in schema2.COMMAND_ACTIONS
     arguments = request.arguments if command else b""
@@ -90,13 +93,13 @@ def audit_row(
     # of such a caller's claims only a node name is kept, which the worker listener alone takes
     if who is None and not (request.interface == "worker" and is_node_name(target)):
         target = None
-    # the number is taken as the row is written, so the rows of one transition follow one another
+    number = view.number("audit_log", "number") if seam.enabled("journal_repeats_catalogue") else None
     return Write(
         "INSERT INTO audit_log (number, at, principal, name, role, interface, peer, action, target, request_id,"
         " outcome, reason, state, kind, arguments_sha256, arguments_length, count)"
-        " VALUES ((SELECT COALESCE(MAX(number), 0) + 1 FROM audit_log),"
-        " ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
+            number,
             at,
             None if who is None else who.id,
             None if who is None else schema2.capped(who.name),
@@ -117,13 +120,13 @@ def audit_row(
     )
 
 
-def _row(request: Request, **fields: Any) -> list[Write]:
+def _row(view: View, request: Request, **fields: Any) -> list[Write]:
     """`audit_row`, as what a transition writes with everything else of its write
     [``audit_with_write``]: disabled, the write takes effect without it."""
-    return [audit_row(request, **fields)] if seam.enabled("audit_with_write") else []
+    return [audit_row(view, request, **fields)] if seam.enabled("audit_with_write") else []
 
 
-def binding_row(request: Request, *, state: str, outcome: object, generation: int) -> Write:
+def binding_row(view: View, request: Request, *, state: str, outcome: object) -> Write:
     """The request binding of an accepted write; `outcome` is what its retry is answered with, ``None``
     while pending and for a command, whose answer its command binding holds."""
     if request.principal is None or request.request_id is None or request.action is None:
@@ -131,8 +134,8 @@ def binding_row(request: Request, *, state: str, outcome: object, generation: in
     # a bound id is written again only with a guard of its reuse off, which then binds it anew
     return Write(
         "INSERT OR REPLACE INTO request_bindings"
-        " (request_id, principal, action, target, digest, state, outcome, bound_generation)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        " (request_id, principal, action, target, digest, state, outcome, bound_generation, rowid)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             request.request_id,
             request.principal.id,
@@ -141,7 +144,8 @@ def binding_row(request: Request, *, state: str, outcome: object, generation: in
             digest(request.arguments),
             state,
             None if outcome is None else codec.canonical_dumps(outcome).decode("utf-8"),
-            generation,
+            view.next_generation,
+            view.number("request_bindings", "rowid"),
         ),
     )
 
@@ -156,22 +160,22 @@ def acceptance_rows(view: View, request: Request, *, at: str, outcome: object = 
         raise ValueError("backup is journalled")
     command = request.action in schema2.COMMAND_ACTIONS
     state = "pending" if command else "final"
-    writes = _row(request, at=at, outcome="accepted", state=state)
+    writes = _row(view, request, at=at, outcome="accepted", state=state)
     if request.action not in schema2.NO_REQUEST_ID_ACTIONS:
         if command != (outcome is None):
             raise ValueError("a command's binding holds no outcome, and every other write's does")
-        writes.append(binding_row(request, state=state, outcome=outcome, generation=view.next_generation))
+        writes.append(binding_row(view, request, state=state, outcome=outcome))
     return writes
 
 
-def replay_rows(request: Request, *, at: str, state: str) -> list[Write]:
+def replay_rows(view: View, request: Request, *, at: str, state: str) -> list[Write]:
     """The row of a retry that collects the recorded outcome, with the state it found (D.3, D.4)."""
-    return _row(request, at=at, outcome="replayed", state=state)
+    return _row(view, request, at=at, outcome="replayed", state=state)
 
 
-def refusal_rows(request: Request, *, at: str, reason: str, count: int = 1) -> list[Write]:
+def refusal_rows(view: View, request: Request, *, at: str, reason: str, count: int = 1) -> list[Write]:
     """The row of a refused write, which binds nothing; `count` of them for counted refusals."""
-    return _row(request, at=at, outcome="refused", reason=reason, count=count)
+    return _row(view, request, at=at, outcome="refused", reason=reason, count=count)
 
 
 def answer_writes(command: str, record: str) -> list[Write]:
@@ -191,8 +195,8 @@ def backup_started(view: View, request: Request, *, at: str) -> list[Write]:
     if request.action != schema2.BACKUP_ACTION or request.target is not None:
         raise ValueError("a backup's path is the caller's text: it is in its arguments, and has no target")
     return [
-        *_row(request, at=at, outcome="started", state="pending"),
-        binding_row(request, state="pending", outcome=None, generation=view.next_generation),
+        *_row(view, request, at=at, outcome="started", state="pending"),
+        binding_row(view, request, state="pending", outcome=None),
     ]
 
 
@@ -229,7 +233,7 @@ def backup_finished(view: View, request_id: str, *, at: str, outcome: str, reaso
     )
     record = codec.canonical_dumps({"outcome": outcome, "reason": reason}).decode("utf-8")
     return [
-        *_row(request, at=at, outcome=outcome, reason=reason, state="final"),
+        *_row(view, request, at=at, outcome=outcome, reason=reason, state="final"),
         Write(
             "UPDATE request_bindings SET state = 'final', outcome = ? WHERE request_id = ? AND state = 'pending'",
             (record, request_id),

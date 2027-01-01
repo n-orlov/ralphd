@@ -118,7 +118,7 @@ def issue(controller: Controller, ledger: Ledger, request: audit.Request) -> dic
     def judge(view: View, at: str) -> Decision:
         found = writes.earlier(view, request)
         if found is not None:
-            replay = audit.replay_rows(request, at=at, state=found.state)
+            replay = audit.replay_rows(view, request, at=at, state=found.state)
             return Decision(replay, [writes.Done(found.outcome, replayed=True)])
         if stop_causes(view) and seam.enabled("stop_admission"):
             raise admin.Refused(STOPPED)
@@ -128,13 +128,18 @@ def issue(controller: Controller, ledger: Ledger, request: audit.Request) -> dic
         now = int(controller.clock.time())
         outcome = {"id": minted.token_id, "node": node, "expires_at": _iso(now + hours * _HOUR)}
         made = [close_open(node)] if seam.enabled("one_open_token") else []
+        after = (creator.id, now, now + hours * _HOUR, view.next_generation)
+        # a void token is closed and has no digest (P.2.5)
+        void = Write(
+            "INSERT INTO enrolment_tokens (token_id, node, token_sha256, creator, created_at, expires_at,"
+            " state, created_generation, void) VALUES (?, ?, NULL, ?, ?, ?, 'closed', ?, 1)",
+            (minted.token_id, node, *after),
+        )
         made.append(Write(
             "INSERT INTO enrolment_tokens (token_id, node, token_sha256, creator, created_at, expires_at,"
             " state, created_generation) VALUES (?, ?, ?, ?, ?, ?, 'open', ?)",
-            (
-                minted.token_id, node, tokens.sha256(minted.token), creator.id, now, now + hours * _HOUR,
-                view.next_generation,
-            ),
+            (minted.token_id, node, tokens.sha256(minted.token), *after),
+            void=void,
         ))
         made += audit.acceptance_rows(view, request, at=at, outcome=outcome)
         return Decision(made, [writes.Done({**outcome, "token": minted.token})])
@@ -154,7 +159,7 @@ def revoke(controller: Controller, ledger: Ledger, request: audit.Request) -> di
     def judge(view: View, at: str) -> Decision:
         found = writes.earlier(view, request)
         if found is not None:
-            replay = audit.replay_rows(request, at=at, state=found.state)
+            replay = audit.replay_rows(view, request, at=at, state=found.state)
             return Decision(replay, [writes.Done(found.outcome, replayed=True)])
         registered = view.one("SELECT revoked_generation FROM nodes WHERE name = ?", (node,))
         if registered is None and not view.one(
@@ -239,7 +244,7 @@ def enrol(controller: Controller, ledger: Ledger, offer: Offer) -> str | None:
         if state == "used":
             if used_by != key.key_id or not current:
                 return refused(TOKEN_USED)
-            return Decision(audit.replay_rows(request, at=at, state="final"), [(None, False)])
+            return Decision(audit.replay_rows(view, request, at=at, state="final"), [(None, False)])
         if state == "closed":
             return refused(TOKEN_REVOKED)
         if now >= expires_at:
@@ -278,7 +283,7 @@ def enrol(controller: Controller, ledger: Ledger, offer: Offer) -> str | None:
     else:  # judged in a step of its own, and written by a transition that asks nothing more
         judged: list[Decision] = []
         ledger.transition(lambda view: judged.append(decide(view)) or Decision())
-        [(reason, changed)] = ledger.transition(lambda view: judged[0]).effects
+        [(reason, changed)] = ledger.transition(lambda view: view.renumbered(judged[0])).effects
     if changed:
         delivery.key_changed(controller, ledger, name)  # nothing awaited since the commit
     return reason

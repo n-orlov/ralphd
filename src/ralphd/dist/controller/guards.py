@@ -430,6 +430,9 @@ FENCING_GUARDS: dict[str, tuple[Witness, ...]] = {
     ),
     "controller_time": (_row("time", "controller_time", "a_wall_clock_set_back", DRAIN),),
     "journal_first": (_row("ledger", "journal_first", "a_kill_where_the_mark_is_replaced", DRAIN),),
+    "journal_repeats_catalogue": (
+        _row("ledger", "journal_repeats_catalogue", "counted_refusals_between_changes", DRAIN),
+    ),
     "journal_lock": (
         _row("closed", "journal_lock", "a_second_controller_on_the_journal", REFUSAL)._replace(
             codes=("controller_locked",)

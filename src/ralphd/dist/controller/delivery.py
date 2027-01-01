@@ -43,9 +43,10 @@ def record_disconnect(
     def decide(view: View) -> Decision:
         if refused_dial and seam.enabled("refused_dials_are_bounded") and not _dial_is_due(view, node, at):
             return Decision()
-        writes = [
-            Write("INSERT INTO node_disconnects (node, link, cause, at) VALUES (?, ?, ?, ?)", (node, link, cause, at))
-        ]
+        writes = [Write(
+            "INSERT INTO node_disconnects (node, link, cause, at, id) VALUES (?, ?, ?, ?, ?)",
+            (node, link, cause, at, view.number("node_disconnects", "id")),
+        )]
         if heard is not None:
             writes.append(contacted(node, heard))
         return Decision(writes)

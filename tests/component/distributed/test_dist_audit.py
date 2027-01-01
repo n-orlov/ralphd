@@ -120,8 +120,8 @@ def test_a_binding_that_would_not_fit_is_refused_before_a_row(made, request_, ou
 
 def test_replays_and_refusals_are_rows_that_bind_nothing(made):
     made.commit(lambda view: audit.acceptance_rows(view, _submit(), at=AT, outcome={}))
-    made.commit(lambda view: audit.replay_rows(_submit(), at=AT, state="final"))
-    made.commit(lambda view: audit.refusal_rows(_submit("r-2"), at=AT, reason="stopped"))
+    made.commit(lambda view: audit.replay_rows(view, _submit(), at=AT, state="final"))
+    made.commit(lambda view: audit.refusal_rows(view, _submit("r-2"), at=AT, reason="stopped"))
     assert len(made.rows("request_bindings", "*")) == 1
     assert made.rows("audit_log", "number", "outcome", "reason", "state", "request_id") == [
         (1, "accepted", None, "final", "r-1"),
@@ -136,10 +136,10 @@ def test_a_caller_who_was_not_authenticated_leaves_nothing_it_claimed(made):
     named = audit.Request(None, "worker", "connect", target="node-a", peer="127.0.0.1")
     a_run = audit.Request(None, "api", "resume", target="run-1", peer="127.0.0.1")
     too_long = audit.Request(None, "worker", "connect", target="n" * 256, peer="127.0.0.1")
-    made.commit(lambda view: [*audit.refusal_rows(claimed, at=AT, reason="invalid", count=7),
-                              *audit.refusal_rows(named, at=AT, reason="node_unknown"),
-                              *audit.refusal_rows(a_run, at=AT, reason="invalid"),
-                              *audit.refusal_rows(too_long, at=AT, reason="node_unknown")])
+    made.commit(lambda view: [*audit.refusal_rows(view, claimed, at=AT, reason="invalid", count=7),
+                              *audit.refusal_rows(view, named, at=AT, reason="node_unknown"),
+                              *audit.refusal_rows(view, a_run, at=AT, reason="invalid"),
+                              *audit.refusal_rows(view, too_long, at=AT, reason="node_unknown")])
     assert made.rows("audit_log", "principal", "name", "role", "target", "request_id", "kind", "arguments_sha256",
                      "count") == [
         (None, None, None, None, None, None, None, 7),
@@ -231,7 +231,7 @@ def test_a_backup_asks_for_no_target_and_no_other_outcome(made):
     "INSERT INTO audit_log (number, at, interface, outcome, count) VALUES (1, 'x', 'api', 'refused', 1)",
 ])
 def test_an_audit_row_is_never_changed(made, statement):
-    made.commit(lambda view: audit.refusal_rows(_submit(), at=AT, reason="stopped"))
+    made.commit(lambda view: audit.refusal_rows(view, _submit(), at=AT, reason="stopped"))
     before = made.rows("audit_log", "*")
     made.conn.close()
     conn = sqlite3.connect(made.path, isolation_level=None)

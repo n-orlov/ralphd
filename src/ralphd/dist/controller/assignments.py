@@ -113,10 +113,12 @@ def _assign(view: View, eligible: frozenset[str]) -> Decision:
             Write(
                 "INSERT INTO assignments (assignment_id, run_id, job_id, epoch, node, installation,"
                 " catalogue_id, issue_generation, payload, payload_sha256, delivery)"
-                # the epoch is numbered as it is written: 1, since no assignment was found above
-                " VALUES (?, ?, ?, (SELECT COALESCE(MAX(epoch), 0) + 1 FROM assignments WHERE run_id = ?),"
-                " ?, ?, ?, ?, ?, ?, 'sent')",
-                (assignment, run, job, run, node, row[0], view.catalogue_id, generation, payload, digest),
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'sent')",
+                (
+                    # 1, since no assignment was found above
+                    assignment, run, job, view.number("assignments", "epoch", run_id=run), node, row[0],
+                    view.catalogue_id, generation, payload, digest,
+                ),
             ),
             Write("DELETE FROM queue WHERE job_id = ?", (job,)),
         ]
@@ -179,9 +181,11 @@ def resume_decision(view: View, eligible: frozenset[str], run: str, payload: byt
             Write(
                 "INSERT INTO assignments (assignment_id, run_id, job_id, epoch, node, installation,"
                 " catalogue_id, issue_generation, payload, payload_sha256, delivery)"
-                " VALUES (?, ?, ?, (SELECT MAX(epoch) + 1 FROM assignments WHERE run_id = ?),"
-                " ?, ?, ?, ?, ?, ?, 'sent')",
-                (made, run, owner, run, node, installation, view.catalogue_id, view.next_generation, given, digest),
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'sent')",
+                (
+                    made, run, owner, view.number("assignments", "epoch", run_id=run), node, installation,
+                    view.catalogue_id, view.next_generation, given, digest,
+                ),
             )
         ],
         [(node, made, epoch + 1)],

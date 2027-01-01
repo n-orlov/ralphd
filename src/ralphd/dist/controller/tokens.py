@@ -104,15 +104,20 @@ def row_of(
     created_at: int,
     expires_at: int,
 ) -> Write:
-    """The row of a new token, which holds its digest alone."""
+    """The row of a new token, which holds its digest alone; the journal holds it as a void one (P.2.5)."""
     narrowed = None if actions is None else codec.canonical_dumps(sorted(set(actions))).decode("utf-8")
+    before = (minted.token_id, name, role, narrowed)
+    after = (creator, created_at, expires_at, view.next_generation)
+    void = Write(
+        "INSERT INTO api_tokens (token_id, name, role, actions, token_sha256, creator, created_at, expires_at,"
+        " created_generation, void) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, 1)",
+        (*before, *after),
+    )
     return Write(
         "INSERT INTO api_tokens (token_id, name, role, actions, token_sha256, creator, created_at, expires_at,"
         " created_generation) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (
-            minted.token_id, name, role, narrowed, sha256(minted.token), creator, created_at, expires_at,
-            view.next_generation,
-        ),
+        (*before, sha256(minted.token), *after),
+        void=void,
     )
 
 
@@ -182,7 +187,7 @@ def create(controller: Controller, ledger: Ledger, request: audit.Request) -> di
     def judge(view: View, at: str) -> Decision:
         found = writes.earlier(view, request)
         if found is not None:
-            replay = audit.replay_rows(request, at=at, state=found.state)
+            replay = audit.replay_rows(view, request, at=at, state=found.state)
             return Decision(replay, [writes.Done(found.outcome, replayed=True)])
         if view.one("SELECT 1 FROM api_tokens WHERE name = ? AND revoked_at IS NULL", (name,)):
             raise admin.Refused("token_name_taken")
@@ -214,7 +219,7 @@ def revoke(controller: Controller, ledger: Ledger, request: audit.Request) -> di
     def judge(view: View, at: str) -> Decision:
         found = writes.earlier(view, request)
         if found is not None:
-            replay = audit.replay_rows(request, at=at, state=found.state)
+            replay = audit.replay_rows(view, request, at=at, state=found.state)
             return Decision(replay, [writes.Done(found.outcome, replayed=True)])
         row = view.one("SELECT revoked_at FROM api_tokens WHERE token_id = ?", (token_id,))
         if row is None:

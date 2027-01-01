@@ -515,8 +515,11 @@ def _compare(
 
 
 def _first_admin_mark(replayed: sqlite3.Connection, ours: list[dict], theirs: list[dict]) -> None:
-    """The first admin's token is void in the replay, and a void one sets no mark (P.2.5)."""
-    void = replayed.execute("SELECT 1 FROM api_tokens WHERE creator = 'bootstrap' AND void = 1").fetchone()
+    """The first admin's token, and one of the offline recovery, is void in the replay, and a void one sets
+    no mark (P.2.5)."""
+    void = replayed.execute(
+        "SELECT 1 FROM api_tokens WHERE creator IN ('bootstrap', 'offline') AND void = 1"
+    ).fetchone()
     if void and ours and theirs and ours[0]["first_admin_generation"] is None:
         theirs[0]["first_admin_generation"] = None
 
