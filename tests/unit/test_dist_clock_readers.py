@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.component.distributed.item_cpu import cpu_time  # noqa: F401
+
 DIST = Path(__file__).resolve().parents[2] / "src" / "ralphd" / "dist"
 
 CLOCK = "protocol/clock.py"

@@ -9,6 +9,7 @@ import pytest
 from ralphd.dist.protocol import clock as real_clock
 from ralphd.dist.protocol.clock import WAKE_CHECK, ControllerTime
 from ralphd.testing.distfake.clock import FakeClock
+from tests.component.distributed.item_cpu import cpu_time  # noqa: F401
 
 SECOND = 1_000_000  # controller time is in whole microseconds
 GRACE = 1800 * SECOND

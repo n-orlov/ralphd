@@ -12,6 +12,7 @@ import pytest
 
 from ralphd.dist.store import journal
 from ralphd.dist.store.journal import Statement
+from tests.component.distributed.item_cpu import cpu_time  # noqa: F401
 
 CATALOGUE = "0" * 32
 JOURNAL = "1" * 32
