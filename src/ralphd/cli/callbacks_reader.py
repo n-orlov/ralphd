@@ -44,6 +44,7 @@ from .callbacks_store import Run
 MAX_BYTES = 1024 * 1024
 _CHUNK = 64 * 1024
 _TASK_ID = re.compile(r"(cure-|retake-)?[0-9]{1,6}(-[0-9]{1,6}){0,3}[a-z]?")
+_QUESTION_ID = re.compile(r"[0-9a-f]{12}")
 # the values of a `state` event that end a launch
 _RECORD_ENDINGS = ("succeeded", "failed", "aborted", "exhausted")
 # and the two that only a resume or docker can tell
@@ -90,6 +91,8 @@ def _wakeup_of(event: dict) -> tuple[str, str | None, str | None] | None:
     match event["type"]:
         case "input.parked" if event.get("timeoutAtPark") is not True:
             return "input_needed", _park_reason(event), None
+        case "input.reminder":
+            return "input_needed", "reminder", None
         case "deferred_wait.operator_needed":
             return ("input_needed",
                     _listed(_OPERATOR_WAITS, event.get("reason")), None)
@@ -113,6 +116,15 @@ def _wakeup_of(event: dict) -> tuple[str, str | None, str | None] | None:
         case "spend.warning":
             return "budget_near", "spend", None
     return None
+
+
+def _waiting_items(event: dict) -> tuple[str, ...]:
+    """The ids of what a reminder names; anything else in its list is left out."""
+    items = event.get("items") if event["type"] == "input.reminder" else None
+    if not isinstance(items, list):
+        return ()
+    return tuple(item for item in items
+                 if isinstance(item, str) and _QUESTION_ID.fullmatch(item))
 
 
 # -- what is handed out -------------------------------------------------------
@@ -140,6 +152,7 @@ class Wakeup:
     type: str
     reason: str | None = None
     task: str | None = None
+    items: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -162,6 +175,8 @@ def event_object(run: Run, wakeup: Wakeup) -> dict[str, str]:
         event["reason"] = wakeup.reason
     if wakeup.task is not None:
         event["task"] = wakeup.task
+    if wakeup.items:
+        event["items"] = list(wakeup.items)
     state_dir = state_dir_field(run)
     if state_dir is not None:
         event["stateDir"] = state_dir
@@ -547,7 +562,7 @@ def _read(run: Run, handle: BinaryIO | None, size: int, first: str | None,
                 event_id = _event_id(run, b"line", content)
                 kind, reason, task = row
                 events.append(Wakeup(event_id, timed(event_id, event.get("ts")),
-                                     kind, reason, task))
+                                     kind, reason, task, _waiting_items(event)))
     add_stored(None)
     after = Position(offset, last, first or position.first, endings.count)
     return Reading(events, after, endings.latest_ended, size=size, skipped=skipped)

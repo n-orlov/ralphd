@@ -1639,6 +1639,15 @@ def input_expiry_epoch(question: dict | None) -> float | None:
         return None
 
 
+def waiting_item_id(question: dict) -> str:
+    """The id a parked `inputQuestion` is named by in a reminder: its
+    `questionId`, and for a park an older engine wrote without one, an id of
+    the same form made from what does not change while it waits."""
+    return question.get("questionId") or hashlib.sha256(
+        f"{question.get('kind')} {question.get('parkedAt')}".encode()
+    ).hexdigest()[:12]
+
+
 def build_input_question(
     *, judge: str, trigger: str, blocking: list[dict],
     cure_rounds_used: int, cure_rounds_allowed: int,

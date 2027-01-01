@@ -2500,7 +2500,8 @@ class LoopSupervisor:
         reason = status.get("pauseReason")
         self.run.update_status(state="running", pauseReason=None,
                                pauseDetail=None, inputQuestion=None,
-                               pausedBy=None, pauseNote=None)
+                               pausedBy=None, pauseNote=None,
+                               reminderSeries=REMOVE_STATUS_KEY)
         self.run.emit("log", message=(
             f"recorded pause cleared (pauseReason was: {reason}); resuming "
             f"approach {status.get('approach')} in the "
@@ -5330,9 +5331,17 @@ class LoopSupervisor:
         parking wait itself and drive `_account_paused_wait`'s crediting
         with a controlled elapsed value, without a real multi-hundred-
         second sleep; production code always calls the real version below.
+        A park waited out here reminds as one in `_step_paused` does (R4.4);
+        an operator pause asks nothing and has no reminder.
         """
         started = time.monotonic()
-        await self._pause.wait()
+        while not self._pause.is_set():
+            remind_at = self._remind_if_due()
+            if remind_at is None:
+                await self._pause.wait()
+            else:
+                await self._wait_pause_event(min(
+                    self._INPUT_WAIT_SLICE_S, remind_at - self._now_epoch()))
         return time.monotonic() - started
 
     # -- main loop ------------------------------------------------------------
@@ -7384,7 +7393,8 @@ class LoopSupervisor:
             # still routes this episode back into review over the same
             # approach.)
             self.run.update_status(state="running", pauseReason=None,
-                                   inputQuestion=None, **opening)
+                                   inputQuestion=None,
+                                   reminderSeries=REMOVE_STATUS_KEY, **opening)
         # Task 032 (#13): the move to `running` is a *state* event, not just a
         # status.json field. events.jsonl is append-only across resumes and
         # followers replay it from id 0, so without this a resumed run's log
@@ -20947,28 +20957,23 @@ class LoopSupervisor:
         passes (returns True). `expiresAt` is read from status.json on every
         turn, so it is the persisted instant a restarted engine keeps, and a
         live `--input-timeout` change moves it. A question with no expiry
-        (timeout 0, a `secret` park) waits for an answer for ever. The time
+        (timeout 0, a `secret` park) waits for an answer for ever. The wait
+        reminds (R4.4); a reminder due at the expiry goes first. The time
         spent parked is credited back onto the run deadline, exactly as an
         operator pause is, measured on the same clock `expiresAt` is."""
         started = self._now_epoch()
         expired = False
         while not self._pause.is_set() and self._abort_reason is None:
+            remind_at = self._remind_if_due()
             expiry = state.input_expiry_epoch(
                 self.run.read_status().get("inputQuestion"))
             now = self._now_epoch()
             if expiry is not None and now >= expiry:
                 expired = True
                 break
-            question = self.run.read_status().get("inputQuestion")
-            remind_at = self._input_reminder_epoch(question)
-            if remind_at is not None and now >= remind_at:
-                self._send_input_reminder(question)
-                continue
-            slice_s = (self._INPUT_WAIT_SLICE_S if expiry is None
-                       else min(self._INPUT_WAIT_SLICE_S, expiry - now))
-            if remind_at is not None:
-                slice_s = min(slice_s, remind_at - now)
-            await self._wait_pause_event(slice_s)
+            await self._wait_pause_event(min(
+                [self._INPUT_WAIT_SLICE_S]
+                + [at - now for at in (expiry, remind_at) if at is not None]))
         self._account_paused_wait(self._now_epoch() - started)
         return expired
 
@@ -21046,10 +21051,14 @@ class LoopSupervisor:
         """v0.36 E.1: change the input timeout of a LIVE run
         (`ralphctl budget <run> --input-timeout N|+N`). A run already parked
         gets its `expiresAt` moved to `parkedAt` plus the new timeout (`null`
-        for 0); the waiting loop reads it again within one wait slice. The
-        caller (api.py) owns validation and the audit event."""
+        for 0); the waiting loop reads it again within one wait slice. It is
+        also the first reminder's delay, so a series that has sent none starts
+        over. The caller (api.py) owns validation and the audit event."""
         self.cfg.input_timeout_min = value
         status = self.run.read_status()
+        series = status.get("reminderSeries")
+        if isinstance(series, dict) and not series.get("sent"):
+            self.run.update_status(reminderSeries=REMOVE_STATUS_KEY)
         question = status.get("inputQuestion")
         if (status.get("state") == AWAITING_INPUT_STATE
                 and isinstance(question, dict)):
@@ -21325,7 +21334,6 @@ class LoopSupervisor:
         if allowed - used >= 1:
             return None
         replacement = dict(question)
-        replacement.pop("reminderSentAt", None)
         replacement.update(
             questionId=secrets.token_hex(6),
             trigger="cure_rounds_spent", cureRoundsUsed=used,
@@ -21832,8 +21840,8 @@ class LoopSupervisor:
         lines.append("")
         return lines
 
-    # -- the three notifications of an `awaiting_input` park (v0.36 E.4) ----
-    _INPUT_REMINDER_LEAD_S = 600.0
+    # -- the notifications of an `awaiting_input` park (v0.36 E.4, R4.4) ----
+    _REMINDER_MAX_GAP_MIN = 24 * 60
 
     def _parked_input_question(self) -> dict | None:
         """The `inputQuestion` the run is parked on, or None."""
@@ -21915,39 +21923,73 @@ class LoopSupervisor:
         if self.notifier is not None:
             send(text)
 
-    def _input_reminder_epoch(self, question: dict | None) -> float | None:
-        """When the park's one reminder is due: 10 minutes before `expiresAt`,
-        at half the timeout when the timeout is under 20 minutes. None when
-        it was sent, or the park never expires."""
-        if not isinstance(question, dict) or question.get("reminderSentAt"):
+    def _remind_if_due(self) -> float | None:
+        """R4.4: while the run is parked, send the reminder that is due and
+        return when the next one is; None when nothing waits. The first comes
+        `input_timeout_min` after the park began and each further gap is twice
+        the one before it, up to 24 hours (every 24 hours with 0).
+        `status.json`'s `reminderSeries` holds the next one, so a restarted
+        engine goes on from it: whatever fell due while it was down is one
+        reminder, and the gap runs from then. `resume()` removes the series."""
+        status = self.run.read_status()
+        question = status.get("inputQuestion")
+        if (status.get("state") != AWAITING_INPUT_STATE
+                or not isinstance(question, dict)):
             return None
-        expiry = state.input_expiry_epoch(question)
-        if expiry is None:
-            return None
+        now = self._now_epoch()
+        first = float(self.cfg.input_timeout_min)
+        series = status.get("reminderSeries")
         try:
-            parked = state.parse_utc(str(question.get("parkedAt")))
-        except ValueError:
-            return None
-        lead = min(self._INPUT_REMINDER_LEAD_S, max(expiry - parked, 0.0) / 2)
-        return expiry - lead
+            due = state.parse_utc(series["nextAt"])
+            gap, sent = float(series["gapMin"]), int(series["sent"])
+        except (TypeError, KeyError, ValueError):
+            gap, sent = first or self._REMINDER_MAX_GAP_MIN, 0
+            try:
+                since = state.parse_utc(str(question.get("parkedAt")))
+            except ValueError:
+                since = now
+            due = self._save_reminder_series(since + gap * 60, gap, sent)
+        if now < due:
+            return due
+        gap = (min(2 * gap, self._REMINDER_MAX_GAP_MIN) if first
+               else self._REMINDER_MAX_GAP_MIN)
+        # saved before it is sent, so that a restart never sends it twice
+        due = self._save_reminder_series(now + gap * 60, gap, sent + 1)
+        self._send_input_reminder(question)
+        return due
+
+    def _save_reminder_series(self, due: float, gap_min: float,
+                              sent: int) -> float:
+        # rounded up: a stamp in the past would be due again at once
+        due = math.ceil(due)
+        self.run.update_status(reminderSeries={
+            "nextAt": state.utc_from_epoch(due), "gapMin": gap_min,
+            "sent": sent})
+        return due
 
     def _send_input_reminder(self, question: dict) -> None:
-        """The reminder: marked sent on status.json first so a restarted
-        engine process over the same park never sends it twice."""
-        status = self.run.read_status()
-        current = status.get("inputQuestion")
-        if isinstance(current, dict):
-            self.run.update_status(inputQuestion={
-                **current, "reminderSentAt": state.utc_from_epoch(
-                    self._now_epoch())})
+        """One reminder: the `input.reminder` event, which wakes the
+        supervisor and names what waits by its id, and its message."""
+        item = state.waiting_item_id(question)
+        self.run.emit("input.reminder", items=[item])
+        run_id = self.cfg.run_id
         lines = [
-            f"run {self.cfg.run_id} is still parked in awaiting_input and "
-            f"the input timeout fires at {question.get('expiresAt')}",
+            f"run {run_id} is still parked in awaiting_input since "
+            f"{question.get('parkedAt')}",
+            f"waiting: {item}",
             f"judge: {question.get('judge')}",
             f"trigger: {question.get('trigger')}",
-            f"if unanswered: {self._timeout_outcome_sentence(question)}",
-            f"answer: ralphctl answer {self.cfg.run_id}",
         ]
+        if question.get("expiresAt"):
+            lines += [
+                f"expiresAt: {question['expiresAt']}",
+                f"if unanswered: {self._timeout_outcome_sentence(question)}"]
+        commands = [c["command"] for c in question.get("commands") or []]
+        if not commands:
+            secret = (" --secret-handled" if question.get("kind") == "secret"
+                      else "")
+            commands = [f"ralphctl answer {run_id}{secret}"]
+        lines += [f"answer: {command}" for command in commands]
         self._escalation_message(
             "\n".join(lines), stage="reminder",
             reason=question.get("trigger"), question=question,

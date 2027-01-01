@@ -7,8 +7,8 @@ escalation tests drive it) and a fake clock (`_now_epoch` and the
 1. the park sends exactly one message: run id, judge, trigger, each finding's
    clause with a one-line summary, `expiresAt`, the timeout outcome and the
    exact `ralphctl answer` command lines;
-2. one reminder 10 minutes before `expiresAt` (at half the timeout when the
-   timeout is under 20 minutes), and one message when the timeout fires that
+2. the reminder that falls due with the expiry (the series is held in
+   `test_reminder_series.py`), and one message when the timeout fires that
    names the outcome taken;
 3. a notifier that errors, or none at all, never holds or fails the run.
 """
@@ -120,7 +120,7 @@ def _wait_out(sup, clock) -> tuple:
 
 
 @pytest.mark.parametrize("judge", JUDGE_NAMES)
-def test_one_reminder_ten_minutes_before_expiry_then_one_timeout_message(
+def test_the_reminder_due_at_the_expiry_then_one_timeout_message(
         tmp_path, judge):
     sup, clock, notifier = _park(tmp_path, judge)
     assert len(notifier.sent) == 1                       # the park message
@@ -131,7 +131,7 @@ def test_one_reminder_ten_minutes_before_expiry_then_one_timeout_message(
     assert len(notifier.sent) == 3, notifier.texts
     (_, reminder), (fired_at, fired) = notifier.sent[1], notifier.sent[2]
     remind_at = notifier.sent[1][0]
-    assert remind_at == T0 + 50 * MIN, "10 minutes before expiresAt"
+    assert remind_at == T0 + 60 * MIN, "one input timeout after the park"
     run_id = sup.cfg.run_id
     assert run_id in reminder and "reminder" not in fired
     assert state.utc_from_epoch(T0 + 60 * MIN) in reminder
@@ -142,45 +142,6 @@ def test_one_reminder_ten_minutes_before_expiry_then_one_timeout_message(
     assert event["outcome"] == "next_approach"
     assert f"outcome taken: {event['outcome']}" in fired
     assert run_id in fired and f"judge: {judge}" in fired
-
-
-def test_a_timeout_under_twenty_minutes_reminds_at_half_of_it(tmp_path):
-    sup, clock, notifier = _park(tmp_path, input_timeout_min=10)
-
-    _wait_out(sup, clock)
-
-    assert [t for t, _ in notifier.sent[1:]] == [T0 + 5 * MIN, T0 + 10 * MIN]
-
-
-def test_the_reminder_is_recorded_on_the_question_so_it_is_sent_once(tmp_path):
-    sup, clock, notifier = _park(tmp_path)
-
-    async def answer_after_reminder(timeout_s: float) -> bool:
-        clock.t += timeout_s
-        if len(notifier.sent) >= 2:
-            sup.answer(cure_rounds=1)
-        return sup._pause.is_set()
-    sup._wait_pause_event = answer_after_reminder   # type: ignore[method-assign]
-    _run_paused(sup)
-    assert len(notifier.sent) == 2, "the park message and the one reminder"
-    assert notifier.sent[1][0] == T0 + 50 * MIN
-
-    # a restarted engine reads the persisted question: a reminder already
-    # recorded as sent is never due again
-    again, clock2, notifier2 = _park(tmp_path / "again")
-    question = _status(again)["inputQuestion"]
-    assert again._input_reminder_epoch(question) == T0 + 50 * MIN
-    again.run.update_status(inputQuestion={
-        **question, "reminderSentAt": state.utc_from_epoch(T0 + 50 * MIN)})
-    _wait_out(again, clock2)
-    assert len(notifier2.sent) == 2, "park + timeout, no second reminder"
-
-
-def test_no_reminder_when_the_park_never_expires(tmp_path):
-    sup, clock, notifier = _park(tmp_path, input_timeout_min=0)
-    assert _status(sup)["inputQuestion"]["expiresAt"] is None
-    assert sup._input_reminder_epoch(_status(sup)["inputQuestion"]) is None
-    assert len(notifier.sent) == 1
 
 
 def test_a_reviewer_escalation_timeout_message_names_cure_now(tmp_path):

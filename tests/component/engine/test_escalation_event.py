@@ -503,11 +503,14 @@ def test_a_working_notifier_is_sent_todays_reminder(tmp_path, monkeypatch):
     question = event["question"]
     outcome = sup._timeout_outcome_sentence(
         sup.run.read_status()["inputQuestion"])
+    parked = sup.run.read_status()["inputQuestion"]
     assert posted == ["\n".join([
-        f"run {RUN_ID} is still parked in awaiting_input and the input "
-        f"timeout fires at {question['expiresAt']}",
+        f"run {RUN_ID} is still parked in awaiting_input since "
+        f"{parked['parkedAt']}",
+        f"waiting: {parked['questionId']}",
         "judge: review",
         "trigger: cure_rounds_spent",
+        f"expiresAt: {question['expiresAt']}",
         f"if unanswered: {outcome}",
         f"answer: ralphctl answer {RUN_ID}",
     ])]

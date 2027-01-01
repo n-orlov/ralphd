@@ -2609,11 +2609,25 @@ the park will take:
 **Notifications of a parked run (v0.36 requirement E.4).** With a `notifier_url`
 configured, a park sends one message (run id, judge, trigger, each finding's
 clause with a one-line summary, `expiresAt`, the timeout outcome and the exact
-`ralphctl answer` command lines), one reminder 10 minutes before `expiresAt`
-(at half the timeout when it is under 20 minutes), and one message when the
-timeout fires naming the outcome taken (SPEC.md §12; a run with `operator_input_needed_pause: false` never parks and sends none). A notifier that errors,
-or none at all, never holds the run: the park still parks and the timeout still
-fires.
+`ralphctl answer` command lines), the [reminders](#reminders-of-a-parked-run),
+and one message when the timeout fires naming the outcome taken (SPEC.md §12; a
+run with `operator_input_needed_pause: false` never parks and sends none). A
+notifier that errors, or none at all, never holds the run: the park still parks
+and the timeout still fires.
+
+<a id="reminders-of-a-parked-run"></a>**Reminders.** A parked run reminds for as
+long as it is parked. The first reminder comes `input_timeout_min` after the
+park began and each further gap is twice the one before it, up to 24 hours (60,
+120, 240, 480, 960 minutes, then every 24 hours); with `input_timeout_min: 0`
+there is one every 24 hours. Each is an `input.reminder` event, whose `items`
+name the parked question by its id, one
+[wake-up](#run-callbacks-what-wakes-one-and-what-it-receives) of reason
+`reminder`, and one message to `notifier_url`. A restarted engine goes on with
+the series: whatever fell due while it was down is one reminder, and the gap runs
+from then. An answer ends the series and a later park starts a new one. A changed
+input timeout moves the first reminder while none has been sent. A park that
+still has a timeout gets the reminder that falls due with it just before the
+timeout's outcome is taken.
 
 A park a plan phase's gate raised (the phase review or its peer gate, SPEC.md
 §4.2) carries `inputQuestion.planPhase` and is answered the same way, inside
@@ -6374,6 +6388,7 @@ nothing.
 | `type` | `reason` | source | when |
 |---|---|---|---|
 | `input_needed` | from the park, below | `input.parked` | the run waits for an answer. Not when `timeoutAtPark` is true |
+| `input_needed` | `reminder` | `input.reminder` | each such event: the run is [still parked](#reminders-of-a-parked-run). `items` names what waits |
 | `input_needed` | `declared`, `operator_files`, `long_wait` | `deferred_wait.operator_needed`, by `reason` (`declared`, `operator_files`, `long_wait`) | each such event. The run is not parked, see [below](#a-wait-that-is-not-a-park) |
 | `task_failed` | none; `task` names it | `task` with `newStatus: "failed"` | each such event |
 | `plan_rejected` | `peer_plan_review` | `plan_review.rejected` | each such event |
@@ -6442,6 +6457,7 @@ A callback reads one line of UTF-8 JSON on stdin, then end of file:
 | `events[].type` | from the table |
 | `events[].reason` | from the table, where it gives one |
 | `events[].task` | the failed task's id, only when it matches `(cure-\|retake-)?[0-9]{1,6}(-[0-9]{1,6}){0,3}[a-z]?`; else find it with `ralphctl tasks` |
+| `events[].items` | only in a `reminder`: the ids of the parked questions that wait, 12 hexadecimal characters each |
 | `events[].stateDir` | the run's state directory, only when it is not `~/.ralphd` |
 
 The record is written inside the job, so nothing in it is copied unchecked.

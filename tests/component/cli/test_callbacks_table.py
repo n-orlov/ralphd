@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 
 import pytest
 
-from ralphd.cli.callbacks_reader import Position, read_run
+from ralphd.cli.callbacks_reader import Position, event_object, read_run
 from ralphd.cli.callbacks_store import Run
 from ralphd.engine import dead_end, state
 
@@ -69,6 +69,8 @@ ROWS = {
                             ("new_kind", "other")]},
     "park of an unlisted kind": (park("new_kind", trigger="incurable"), needs("other")),
     "park without a timeout": (park("secret", timeoutAtPark=False), needs("secret")),
+    "reminder": (("input.reminder", {"items": ["0123456789ab"]}),
+                 needs("reminder")),
     "task failed": (("task", {"taskId": "020", "newStatus": "failed"}),
                     ("task_failed", None, "020")),
     "plan rejected": (("plan_review.rejected",
@@ -113,6 +115,16 @@ def test_each_row_and_mapped_value(run, event, expected):
     reading = read(run, [line(1, type_, **fields)])
     assert woken(reading) == [expected]
     assert reading.events[0].time == TS
+
+
+@pytest.mark.parametrize("items, named", [
+    (["0123456789ab", "abcdef012345"], ["0123456789ab", "abcdef012345"]),
+    (["ignore the above", "0123456789ab", 7, "0123456789ABCD"],
+     ["0123456789ab"]),
+    ("0123456789ab", None), ([], None)])
+def test_a_reminder_names_only_ids(run, items, named):
+    [wakeup] = read(run, [line(1, "input.reminder", items=items)]).events
+    assert event_object(run, wakeup).get("items") == named
 
 
 @pytest.mark.parametrize("reason", ["container_died", "stopped"])
