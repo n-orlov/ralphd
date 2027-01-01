@@ -263,7 +263,7 @@ end state that will be true once the work is done, at most
 becomes the cure task's `successCriteria`; the evidence before it becomes
 the task's description, never a criterion. A remedy with no marker at all,
 or whose criteria after the marker overrun that bound, is refused on this
-contract ladder -- the same ladder an overlong `cured_when` is refused on
+contract ladder -- the same ladder a missing `cured_when` is refused on
 -- rather than silently truncated. One exception: write the criteria as a
 marked list -- every line after the marker opens with `1.`, `1)`, `-` or
 `*` plus its text -- and each line is one criterion; such a list may run
@@ -370,10 +370,8 @@ machine-checked before your verdict is trusted:
 **A curable finding is a specification, not a description.** Whenever
 you mark `curable: true`, the finding also carries `cured_when` (required in
 that case) — the text `insert_cure_tasks` uses as the cure task's own
-`successCriteria` (verbatim, unless its clause count overruns the plan's
-~5-clause bound and its clauses fold losslessly, in which case the fold
-lands and is recorded), so it must already read like a criterion rather
-than like a complaint, and stay inside that bound — and, optionally,
+`successCriteria`, word for word, so it must already read like a criterion
+rather than like a complaint, with at most five things to check — and, optionally,
 `invalidates`: the list of paths whose prior evidence that cure supersedes,
 so the engine can re-take exactly those paths rather than the whole approach.
 Name only paths that hold a measurement of the code (a test or lane result

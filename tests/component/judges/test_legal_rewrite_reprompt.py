@@ -33,18 +33,6 @@ the fourth is the loop-level reach of the suggestion.
    OWN prompt.md (the file `_run_iteration_once` writes for every
    iteration) is read straight off disk and asserted to contain the
    suggested rewrite text.
-
-Task 002 (PRD requirement B): the SAME four proofs, extended to the
-clause-count refusal -- `_clause_count_overrun_rewrite`, wired into
-`lint_proposal` the identical way (`-- suggested rewrite: <text>`), reusing the exact SAME legality gate
-(`_legal_rewrite`/`_clause_lint_refusals`) the six shapes above already
-proved lint-clean, and `test_the_clause_count_overrun_suggestion_is_itself_
-accepted` covers proof 2 for it (fixtures shared with
-`tests/unit/test_criteria_bound_lint.py`'s own must-catch pins). That
-rewrite is APPLIED rather than quoted back at the hat (#209 defect 1,
-`plan_ingestion.repair_criteria`), so
-`test_the_clause_count_overrun_repair_reaches_tasks_json_not_a_reask` proves
-its delivery to `tasks.json`, with no `contract.violation` and no re-ask.
 """
 
 from __future__ import annotations
@@ -60,10 +48,6 @@ from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import atomic_write_json
 from tests.conftest import supervisor_with_runner
 from tests.event_wait import scaled
-from tests.unit.test_criteria_bound_lint import (
-    FIVE_CLAUSE_CRITERIA,
-    SEVEN_CLAUSE_CRITERIA,
-)
 
 
 def _task(task_id: str, criteria: str) -> dict:
@@ -179,108 +163,7 @@ def test_every_shapes_own_default_rewrite_is_legal():
 
 
 # ---------------------------------------------------------------------------
-# 2b. task 002 (requirement B): the SAME legality proof, for the clause-count
-# refusal rather than the six structurally-unsatisfiable shapes above --
-# `_clause_count_overrun_rewrite`, wired into `lint_proposal`'s own error
-# string the identical way (`-- suggested rewrite: <text>`) and fed straight
-# back through `lint_proposal` with no fresh refusal.
-# ---------------------------------------------------------------------------
-
-def test_the_clause_count_overrun_suggestion_is_itself_accepted():
-    errors = pi.lint_proposal({"tasks": [_task("050", SEVEN_CLAUSE_CRITERIA)]})
-    matches = [e for e in errors if "clause-count-overrun" in e]
-    assert matches, errors
-    message = matches[0]
-    assert "The petition file is untouched" in message  # the offending clause
-    assert "suggested rewrite:" in message
-    suggestion = _suggestion_for(SEVEN_CLAUSE_CRITERIA, task_id="050")
-    assert suggestion != SEVEN_CLAUSE_CRITERIA
-    # The rewrite FOLDS rather than deletes (task 002's second attempt, the
-    # first attempt's `validationNotes`): every clause of the original
-    # criteria still appears, the last ones joined into one clause, and the
-    # result is under the bound. The criteria's own first four clauses stay
-    # verbatim -- `FIVE_CLAUSE_CRITERIA`'s first four sentences.
-    assert pi._clause_count_overrun(suggestion) is None
-    for clause in pi._checkable_clauses(SEVEN_CLAUSE_CRITERIA):
-        head, _, rest = clause.partition(" ")
-        assert f"{head.lower()} {rest}" in suggestion.lower(), (clause, suggestion)
-    assert suggestion.startswith(
-        ". ".join(pi._checkable_clauses(FIVE_CLAUSE_CRITERIA)[:4]) + "."
-    ), suggestion
-    payload = {"tasks": [_task("050", suggestion)]}
-    assert pi.lint_proposal(payload) == []
-    assert pi.lint_own_terminal_state(payload) == []
-    assert pi.validate_proposal_shape({"version": 1, "tasks": [
-        {"id": "050", "title": "t", "successCriteria": suggestion}]}) == []
-
-
-# ---------------------------------------------------------------------------
-# 2c. task 002, SECOND attempt: the rewrite is a usable rewrite, not merely
-# a lint-clean string. Its first attempt's `validationNotes` faulted three
-# concrete defects, and there is one test per defect below:
-#   - the quantifier rewrite DROPPED the clause's own demand ("Every widget
-#     works." lost `works`) and named no bounding command at all;
-#   - it produced ungrammatical output when the subject trim cut into a
-#     verb ("The review model must reject is the one ...");
-#   - the clause-count rewrite DELETED the overflow clause of a six-clause
-#     "A exists. ... F exists." criteria instead of rewriting it.
-# ---------------------------------------------------------------------------
-
-_A_TO_F_SIX_CLAUSE_CRITERIA = (
-    "A exists. B exists. C exists. D exists. E exists. F exists."
-)
-
-
-def test_the_clause_count_rewrite_folds_rather_than_deleting_a_clause():
-    """The exact shape the first attempt got wrong: a six-clause
-    "A exists. ... F exists." criteria comes back with `F exists` still in
-    it, folded into the final clause rather than deleted."""
-    overrun = pi._clause_count_overrun_rewrite(_A_TO_F_SIX_CLAUSE_CRITERIA)
-    assert overrun is not None
-    clause_count, overflow_clause, rewrite = overrun
-    assert clause_count == 6
-    assert overflow_clause == "F exists"
-    assert "F exists" in rewrite, rewrite
-    for letter in "ABCDE":
-        assert f"{letter} exists" in rewrite, (letter, rewrite)
-    assert pi._clause_count_overrun(rewrite) is None
-    assert pi.lint_proposal({"tasks": [_task("060", rewrite)]}) == []
-
-
-def test_the_clause_count_rewrite_fallback_is_itself_legal():
-    """The far end of the ladder (used only if folding the criteria still
-    leaves it refused) is lint-clean, same discipline as
-    `test_every_shapes_own_default_rewrite_is_legal` above.
-
-    #209 defect 1: `_OVERRUN_REWRITE_FALLBACK` replaces the WHOLE criteria,
-    so applied it would drop deliverables. `repair_criteria` must return
-    `None` -- the plain refusal -- whenever the computed rewrite IS that
-    constant."""
-    fallback = pi._OVERRUN_REWRITE_FALLBACK
-    assert pi._clause_lint_refusals(fallback) == []
-    assert pi.lint_proposal({"tasks": [_task("070", fallback)]}) == []
-
-    # The overrun ladder's own fallback: seven clauses, one of which is
-    # itself unsatisfiable, so no fold is lint-clean.
-    overrun_dead_end = (
-        "clause 1. clause 2. clause 3. clause 4. clause 5. "
-        "the audit range must be empty. clause 7")
-    _count, _overflow, rewrite = pi._clause_count_overrun_rewrite(overrun_dead_end)
-    assert rewrite == pi._OVERRUN_REWRITE_FALLBACK
-    assert pi.repair_criteria(overrun_dead_end) is None
-    assert pi.repair_criteria(
-        overrun_dead_end, lints=("clause-count-overrun",)) is None
-    # ... so today's refusal survives verbatim for it, which is the whole
-    # point of returning `None` rather than applying the constant.
-    assert any("clause bound" in e for e in pi.lint_proposal(
-        {"tasks": [_task("071", overrun_dead_end)]}))
-
-
-# ---------------------------------------------------------------------------
-# 3. loop level: the suggestion is DELIVERED -- as the next prompt's advice
-# for the lint that is still refused (the unsatisfiable shape), and as the
-# task's own criteria in `tasks.json` for the two lexical lints, whose
-# rewrite is applied instead of re-asked (#209 defect 1)
+# 3. loop level: the suggestion is DELIVERED, as the next prompt's advice
 # ---------------------------------------------------------------------------
 
 class _ScriptedRunner:
@@ -332,24 +215,6 @@ def _events(root) -> list[dict]:
             if line.strip()]
 
 
-def _planning_violations(root) -> list[dict]:
-    """Every planning contract violation this run recorded. #209 defect 1:
-    `enforce_plan_ingestion` emits one of these per refused attempt, so an
-    empty list is the positive statement that the proposal was accepted
-    first time -- the property the nodes below used to prove by looking for
-    the re-ask preamble in the next iteration's `prompt.md`."""
-    return [e for e in _events(root)
-            if e["type"] == "contract.violation" and e.get("hat") == "planning"]
-
-
-def _iteration_phase(root, number: int) -> str:
-    """The phase the engine recorded for iteration `number`, from the
-    `meta.json` it writes for every iteration."""
-    meta = json.loads(
-        (root / "iterations" / f"{number:04d}" / "meta.json").read_text())
-    return meta["phase"]
-
-
 def _bad_final_commit_plan(sup: LoopSupervisor) -> IterationResult:
     atomic_write_json(sup.run.root / "plan-proposal.json", {"version": 1, "tasks": [
         {"id": "001", "title": "t1",
@@ -361,13 +226,6 @@ def _bad_final_commit_plan(sup: LoopSupervisor) -> IterationResult:
 def _good_plan(sup: LoopSupervisor) -> IterationResult:
     atomic_write_json(sup.run.root / "plan-proposal.json", {"version": 1, "tasks": [
         {"id": "001", "title": "t1", "successCriteria": "thing 001 is verifiably done"},
-    ]})
-    return _ok("planned\n" + _pointer_line())
-
-
-def _bad_overrun_plan(sup: LoopSupervisor) -> IterationResult:
-    atomic_write_json(sup.run.root / "plan-proposal.json", {"version": 1, "tasks": [
-        {"id": "050", "title": "t1", "successCriteria": SEVEN_CLAUSE_CRITERIA},
     ]})
     return _ok("planned\n" + _pointer_line())
 
@@ -434,52 +292,3 @@ def test_the_suggested_rewrite_reaches_the_planners_next_prompt(tmp_path):
     suggestion = _suggestion_for("This is the final commit of the wave.")
     assert suggestion == "The wave is checked by the observable result it must show."
     assert suggestion in second_prompt
-
-
-# Task 002 (requirement B): the SAME loop-level reach, for the two lexical
-# ingestion refusals -- an unenumerated-universal criterion and a
-# clause-count overrun.
-#
-# #209 defect 1: both nodes below used to assert that reach as PROMPT TEXT
-# -- "Your previous plan-proposal.json was rejected" plus the suggestion in
-# `iterations/0002/prompt.md`, i.e. the refusal and the re-ask that are the
-# defect. `selfdev-v022` burnt planning's whole 3-attempt ladder to
-# `contract.agent_fault` on the overrun lint and hit it again after
-# replanning: 10 planning phases for 3 approaches. The rewrite is now
-# APPLIED (`plan_ingestion.repair_criteria`, a pre-pass over the proposal),
-# so the reach these nodes prove is to `tasks.json` on the FIRST planning
-# iteration, with `task.criteria_repaired` on `events.jsonl` naming both
-# texts as the audit trail the prompt used to be. Every assertion about
-# WHAT the rewrite says is kept -- it moved to the suggestion computed
-# directly, which `test_the_*_suggestion_is_itself_accepted` above already
-# pins is the same string the lint would have quoted. "No re-ask" is
-# asserted positively rather than as the absence of the preamble in the next
-# prompt: no `contract.violation` at all, and iteration 0002 is the worker's.
-# That is both the stronger proof and the one the tree's own absence-assertion
-# audit (`tests/test_prompt_sentinel_audit.py`) does not have to enumerate.
-
-def test_the_clause_count_overrun_repair_reaches_tasks_json_not_a_reask(tmp_path):
-    root = tmp_path / "run"
-    sup = _supervisor(
-        root,
-        [_bad_overrun_plan, _finish_task, _review_ok])
-
-    _bounded(sup.run_job())
-
-    suggestion = _suggestion_for(SEVEN_CLAUSE_CRITERIA, task_id="050")
-    # The folded rewrite (task 002's second attempt) keeps the overflow
-    # clause the refusal names instead of deleting it, and the WHOLE fold
-    # is what lands as the task's criteria.
-    assert "the petition file is untouched" in suggestion
-    assert "the status is checked" in suggestion
-    assert suggestion.startswith(FIVE_CLAUSE_CRITERIA.rstrip(".").rstrip())
-    assert sup.run.read_tasks()["tasks"][0]["successCriteria"] == suggestion
-    assert _planning_violations(root) == []
-    assert _iteration_phase(root, 2) == "worker"
-    repaired = [e for e in _events(root)
-                if e["type"] == pi.CRITERIA_REPAIRED_EVENT]
-    assert len(repaired) == 1, repaired
-    assert repaired[0]["source"] == "plan-ingestion"
-    assert repaired[0]["lints"] == ["clause-count-overrun"]
-    assert repaired[0]["oldCriteria"] == SEVEN_CLAUSE_CRITERIA
-    assert repaired[0]["newCriteria"] == suggestion

@@ -7347,15 +7347,8 @@ def cure_task_from_finding(approach: int, index: int, finding: dict) -> dict:
     non-empty string) -- `cured_when` is the specification a curable
     blocking finding is now REQUIRED to carry (`transitions.review_cured_
     when_errors`, enforced on review's own contract ladder before a cure
-    pass is ever granted), held to the identical bounded-checkable-clause
-    lint a planner's own `successCriteria` is (`plan_ingestion.clause_
-    count_overrun`). #209 defect 1 moved WHERE that bound is enforced for
-    the common case without changing the bound: an overrun `cured_when`
-    whose clauses fold losslessly is repaired at insertion instead
-    (`insert_cure_tasks` -> `_repair_cure_task_criteria`), so review's
-    ladder above sees only the residue -- an overrun no legal rewrite can
-    fix. This function itself is unaffected and still copies `cured_when`
-    VERBATIM. A finding with no `cured_when` -- a hand-built
+    pass is ever granted). Its length and form are the judge's: nothing
+    here or on the ladder rewrites or refuses it for them. A finding with no `cured_when` -- a hand-built
     fixture, or a finding from before this task existed -- gets the fixed
     `CURE_CRITERIA_WITHOUT_CURED_WHEN` sentence: the clause-and-evidence
     derivation (cut at five clauses, which could stop mid-sentence) is gone
@@ -7921,44 +7914,6 @@ def _repoint_dependents_onto_cure_task(run: "RunDir", tasks: list, failed_id: st
         t["dependsOn"] = accepted
 
 
-def _repair_cure_task_criteria(run: "RunDir", task: dict) -> None:
-    """#209 defect 1: apply `plan_ingestion.repair_criteria` to a
-    freshly-built cure task's `successCriteria` -- the point at which a
-    finding's own `cured_when` BECOMES a criterion -- and emit
-    `plan_ingestion.CRITERIA_REPAIRED_EVENT` naming both texts when it
-    does. Same shared-constant-plus-`source` shape
-    `_emit_rejected_dependency_edges` above already uses, so the
-    plan-ingestion and cure-insertion writers read identically on
-    `events.jsonl`.
-
-    Only `clause-count-overrun` is in scope here (#209 §1, SD-2):
-    `transitions.review_cured_when_errors` holds a `cured_when` to the
-    overrun bound and to NOTHING else.
-
-    A `cured_when` within the bound, and one whose overrun has no lossless
-    fold, both leave `successCriteria` exactly as `cure_task_from_finding`
-    built it -- `repair_criteria` returns `None` and this is a no-op.
-
-    PRD v0.43 A.6 (#351): a REMEDY cure (`remedyFor` set) has its criteria
-    counted by the remedy's own shared parser, `petitions.parse_remedy_
-    clauses` (`marked_lists=True`), so a marked list -- one clause per item
-    -- is never re-split at an item's internal punctuation. An ordinary
-    finding's cure keeps the prose bound `lint_proposal` applies.
-    """
-    old = task.get("successCriteria")
-    remedy_for = task.get("remedyFor")
-    repaired = plan_ingestion.repair_criteria(
-        old, lints=("clause-count-overrun",),
-        marked_lists=isinstance(remedy_for, str) and bool(remedy_for.strip()))
-    if repaired is None:
-        return
-    lints, new = repaired
-    task["successCriteria"] = new
-    run.emit(plan_ingestion.CRITERIA_REPAIRED_EVENT, taskId=task.get("id"),
-             oldCriteria=old, newCriteria=new, lints=list(lints),
-             source="cure-insertion")
-
-
 # Task 006 (PRD requirement B.2, #221): the accepted-write sibling of
 # `DEPENDENCY_REPOINTED_EVENT` for a re-opened record -- `insert_cure_
 # tasks` below emits one of these per record task the `invalidates` walk
@@ -8291,27 +8246,13 @@ def insert_cure_tasks(run: "RunDir", approach: int, blocking: list,
     returns `None`), both kinds fall back to `tasks.append`, unchanged
     from every approach before this task.
 
-    #209 defect 1: `cure_task_from_finding` still copies a finding's own
-    `cured_when` VERBATIM into `successCriteria`, but this function then
-    runs `_repair_cure_task_criteria` over the result, so the criteria that
-    reaches `tasks.json` is that text UNLESS its clause count overruns the
-    plan's bounded-checkable-clause lint and a lossless fold exists -- in
-    which case the fold lands instead and `task.criteria_repaired`
-    (`source="cure-insertion"`) names both texts. Until this change an
-    overrun `cured_when` was refused three times on review's contract
-    ladder (`transitions.review_cured_when_errors`) and then used verbatim
-    anyway, because `LoopSupervisor._step_review` discards those contract
-    errors before granting the cure pass.
-
     #209 defect 4: this function has a THIRD caller beside review's own
     cure pass and the peer verdict gate's -- `LoopSupervisor._insert_
     refuted_remedy_tasks`, which turns a REFUTED petition's `substance`
     remedy into one cure task on exactly this path (`petitions.refuted_
     remedy_cure_findings` synthesises the finding). Almost nothing here is
-    special-cased for it: those findings carry a `cured_when` their own
-    author already folded to the clause bound (so `_repair_cure_task_
-    criteria` above is a no-op on them), no `invalidates` (so the loop above
-    is a no-op for them), and a `remedy_for` string that
+    special-cased for it: those findings carry no `invalidates` (so the loop
+    above is a no-op for them), and a `remedy_for` string that
     `cure_task_from_finding` stamps onto the task as `remedyFor`. They do
     get the freeze splice and the failed-dependent repoint above, which is
     the whole point: the petitioned task the refutation just failed is
@@ -8425,10 +8366,8 @@ def insert_cure_tasks(run: "RunDir", approach: int, blocking: list,
     # Task 004 (v0.27, B.5 foundation, #274): this pass's own findings,
     # keyed by the cure task id built for each -- the map `record_cure_
     # pass_lineage` below persists once the whole pass is inserted. Built
-    # from the finding's RAW `clause`/`cured_when`, before `_repair_cure_
-    # task_criteria` may fold an overrun `cured_when` -- a confirmation
-    # review reading this record back wants the same text review itself
-    # wrote, not a later engine-side repair of it.
+    # from the finding's `clause`/`cured_when`, for a confirmation review
+    # to read back.
     pass_findings: dict = {}
     lineage_phase: str | None = None
     # PRD v0.43 A.6 requirement 3: a remedy's marked list longer than the
@@ -8472,13 +8411,6 @@ def insert_cure_tasks(run: "RunDir", approach: int, blocking: list,
                          if isinstance(finding.get("cured_when"), str)
                          else None),
         }
-        # #209 defect 1: repair an over-long `cured_when` here, after the
-        # id is final (so the event names the collision-resolved id) and
-        # before the task is spliced in. This placement -- rather than
-        # inside `cure_task_from_finding`, which stays a pure function --
-        # covers BOTH cure writers in one line: review's own cure pass and
-        # the peer verdict gate's, which had no bound check of any kind.
-        _repair_cure_task_criteria(run, new_task)
         cure_phase = None
         if phase_ids:
             cure_phase = (_task_phase(tasks, finding.get("petitioned_task_id"))

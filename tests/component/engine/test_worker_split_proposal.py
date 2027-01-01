@@ -396,6 +396,28 @@ def test_apply_proposed_tasks_refuses_an_unlintable_batch(tmp_path):
     assert "workerSplitProposals" not in sup.run.read_status()
 
 
+def test_a_split_with_a_six_item_criterion_is_refused_and_changes_nothing(
+        tmp_path):
+    """PRD v0.46 R8.6: the engine folds no clauses; the split is refused as
+    an invalid split is."""
+    parent = _task()
+    six = "\n".join(f"{n}. check {n} passes" for n in range(1, 7))
+    sup = _sup(tmp_path / "run", tasks=[parent])
+
+    sup._apply_worker_proposed_tasks(
+        [{"id": "021a", "title": "part a", "successCriteria": "part a works"},
+         {"id": "021b", "title": "part b", "successCriteria": six}],
+        TASK_1, 1)
+
+    assert sup.run.read_tasks()["tasks"] == [parent]
+    assert "workerSplitProposals" not in sup.run.read_status()
+    (refused,) = [e for e in (json.loads(x) for x in
+                              (tmp_path / "run" / "events.jsonl")
+                              .read_text().splitlines())
+                  if e.get("type") == "contract.violation"]
+    assert any("[clause-count-overrun]" in e for e in refused["errors"])
+
+
 # ---------------------------------------------------------------------------
 # the whole run: proposing alone is not a stagnation escape hatch
 # ---------------------------------------------------------------------------

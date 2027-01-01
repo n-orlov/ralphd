@@ -652,36 +652,6 @@ def curable_findings_missing_cured_when(findings: list[dict]) -> list[dict]:
     return out
 
 
-def curable_findings_with_overrun_cured_when(
-        findings: list[dict]) -> list[tuple[dict, tuple[int, str]]]:
-    """Task 031 (PRD requirement E.2, #171): every BLOCKING, curable
-    finding in `findings` whose OWN `cured_when` text overruns the plan's
-    bounded-checkable-clause lint (`plan_ingestion.clause_count_overrun`,
-    the exact same ~5-clause bound `lint_proposal` holds a task's own
-    `successCriteria` to), paired with that overrun's own `(clause_count,
-    overflow_clause)` result -- `cured_when` BECOMES a cure task's
-    `successCriteria` (`state.cure_task_from_finding`), so it is held to
-    the identical bound, never a second, looser one. A finding missing
-    `cured_when` entirely is not reported here -- that is `curable_
-    findings_missing_cured_when`'s own question; this function only scans
-    findings that DO carry one.
-    """
-    from ralphd.engine import plan_ingestion
-    out = []
-    for f in findings:
-        if not isinstance(f, dict):
-            continue
-        if f.get("severity") != "blocking" or f.get("curable") is not True:
-            continue
-        cured_when = f.get("cured_when")
-        if not isinstance(cured_when, str) or not cured_when.strip():
-            continue
-        overrun = plan_ingestion.clause_count_overrun(cured_when)
-        if overrun is not None:
-            out.append((f, overrun))
-    return out
-
-
 # ---------------------------------------------------------------------------
 # Task 006 (PRD requirement B.3, v0.27, #274): what may block a
 # CONFIRMATION review (see `LoopSupervisor._confirmation_review_context`,

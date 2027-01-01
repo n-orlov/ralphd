@@ -78,7 +78,7 @@ def _only(errors: list[str], key: str) -> None:
 
 def test_a_valid_phased_proposal_is_accepted():
     assert _errors(_valid()) == []
-    parsed, errors, _warnings, _repairs = pi._parse_proposal(json.dumps(_valid()))
+    parsed, errors, _warnings = pi._parse_proposal(json.dumps(_valid()))
     assert errors == []
     assert parsed is not None
 

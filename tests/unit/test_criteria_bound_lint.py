@@ -287,39 +287,28 @@ def test_an_unbounded_quantifier_is_sent_back_not_repaired_end_to_end(tmp_path):
         respond, max_retries=1, read_proposal=pi.file_reader(tmp_path)
     )
     assert not result.ok
-    assert result.repairs == []
     assert "unenumerated set" in seen[1][0]
 
 
-def test_a_clause_count_overrun_is_repaired_not_reprompted_end_to_end(tmp_path):
-    """#209 defect 1, the overrun half of the node above, and the same
-    inversion for the same reason: `result.attempts == 2` and a
-    "clause bound" refusal in attempt 2's `prior_errors` pinned the re-ask.
-    `selfdev-v022` spent planning's whole 3-attempt ladder on precisely
-    this lint. Additionally pins the property that makes applying the
-    rewrite safe at all -- the fold is LOSSLESS: every clause of
-    `SEVEN_CLAUSE_CRITERIA` survives into the repaired text, and the result
-    is under the bound.
-    """
+def test_a_clause_count_overrun_is_sent_back_not_rewritten_end_to_end(tmp_path):
+    """PRD v0.46 R8.1: the engine folds no clauses; the proposal goes back to
+    planning with the clause past the bound named."""
     _write(tmp_path, "plan-proposal.json",
            {"tasks": [_basic_task("050", successCriteria=SEVEN_CLAUSE_CRITERIA)]})
-    attempts = []
+    seen = []
 
     def respond(attempt, prior_errors):
-        attempts.append(prior_errors)
+        seen.append(prior_errors)
         return _pointer("plan-proposal.json")
 
     result = pi.enforce_plan_ingestion(
-        respond, max_retries=2, read_proposal=pi.file_reader(tmp_path)
+        respond, max_retries=1, read_proposal=pi.file_reader(tmp_path)
     )
-    assert result.ok
-    assert result.attempts == 1
-    assert attempts == [None]
-    repaired = result.tasks_doc["tasks"][0]["successCriteria"]
-    assert pi.clause_count_overrun(repaired) is None
-    for clause in (c.strip() for c in SEVEN_CLAUSE_CRITERIA.split(".") if c.strip()):
-        assert clause.lower() in repaired.lower(), (clause, repaired)
-    assert [r["lints"] for r in result.repairs] == [["clause-count-overrun"]]
+    assert not result.ok
+    assert result.tasks_doc is None
+    assert "[clause-count-overrun]" in seen[1][0]
+    assert "The petition file is untouched" in seen[1][0]
+    assert "suggested rewrite" not in seen[1][0]
 
 
 # ---------------------------------------------------------------------------
@@ -492,7 +481,7 @@ def test_a_shape_fault_is_reported_once_and_invents_no_second_finding(tmp_path):
         _basic_task("003", dependsOn="002", orderingOnly=["002"]),
         _basic_task("004", dependsOn=["002"]),
     ]})
-    _, errors, _, _ = pi._parse_proposal((tmp_path / "plan-proposal.json").read_text())
+    _, errors, _ = pi._parse_proposal((tmp_path / "plan-proposal.json").read_text())
     assert len(errors) == 3, errors
     assert "$.tasks[0]: expected an object" in errors[0]
     assert "missing or blank 'successCriteria'" in errors[1]
@@ -503,7 +492,7 @@ def test_two_tasks_of_one_id_each_keep_their_own_criterion():
     payload = {"tasks": [
         _basic_task("001", successCriteria="Every leak is fixed."),
         _basic_task("001", successCriteria="Each page is checked.")]}
-    _, errors, _, _ = pi._parse_proposal(json.dumps(payload))
+    _, errors, _ = pi._parse_proposal(json.dumps(payload))
     assert any("'Every leak is fixed.'" in e and "Each page" not in e
                for e in errors), errors
     assert any("duplicate id" in e and "'Each page is checked.'" in e
@@ -514,7 +503,7 @@ def test_a_faulty_phase_list_hides_no_untagged_task():
     payload = {
         "phases": [{"id": "one", "title": " "}, {"id": "Two", "title": "b"}],
         "tasks": [_basic_task("001", phase="one"), _basic_task("002")]}
-    _, errors, _, _ = pi._parse_proposal(json.dumps(payload))
+    _, errors, _ = pi._parse_proposal(json.dumps(payload))
     for said in ("missing or blank 'title'", "phase id must match",
                  "'phases' but this task has no 'phase'"):
         assert any(said in e for e in errors), (said, errors)
@@ -527,7 +516,7 @@ def test_a_clause_that_breaks_two_rules_of_one_kind_reports_both():
     kinds = {
         "unsatisfiable": len(pi._unsatisfiable_shape_matches(criteria)),
         "command form": len(pi._command_form_shape_clauses(criteria))}
-    _, errors, _, _ = pi._parse_proposal(
+    _, errors, _ = pi._parse_proposal(
         json.dumps({"tasks": [_basic_task("001", successCriteria=criteria)]}))
     assert kinds["command form"] > 1
     assert sum("pins a command form" in e for e in errors) == kinds["command form"]

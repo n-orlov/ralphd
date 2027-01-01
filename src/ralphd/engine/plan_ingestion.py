@@ -1797,181 +1797,6 @@ def _offending_clauses(check: Callable[[str], Any], criteria: str) -> list[str]:
             if c.strip() and check(c.strip()) is not None]
 
 
-# Task 031 (PRD requirement E.2, #171): a PUBLIC alias for the checkable-
-# clause bound above and the function that checks it -- a plan-authored
-# task's `successCriteria` is not the only text this bound now applies to.
-# `engine.transitions.review_cured_when_errors` holds a curable finding's
-# own `cured_when` (a review-authored specification that BECOMES a cure
-# task's `successCriteria`, `state.cure_task_from_finding`) to the exact
-# same bound, through this same function -- never a second, hand-copied
-# clause-counting rule that could drift from this one.
-def clause_count_overrun(criteria: str) -> tuple[int, str] | None:
-    """Public wrapper for `_clause_count_overrun` above -- same contract,
-    exposed for callers outside this module (task 031, `transitions.
-    review_cured_when_errors`) that hold some OTHER piece of text to the
-    identical ~`MAX_CHECKABLE_CLAUSES`-clause bound `lint_proposal` already
-    enforces on a task's own `successCriteria`."""
-    return _clause_count_overrun(criteria)
-
-
-# Task 002 (requirement B): the clause-count refusal above carries a concrete
-# LEGAL rewrite beside its advice, like the structurally-unsatisfiable shapes
-# do: a candidate this module's own lints would refuse is never emitted.
-
-# Task 002, second attempt (the first attempt's `validationNotes`): the
-# first version's clause-count rewrite kept the criteria's first
-# `MAX_CHECKABLE_CLAUSES` clauses and DELETED the rest, so a six-clause
-# "A exists. ... F exists." criteria came back with `F exists` simply
-# gone -- a deletion dressed as a rewrite, and one that quietly drops a
-# deliverable. This version FOLDS instead: the criteria's own leading
-# clauses stay verbatim and every remaining clause is joined into ONE
-# comma-separated final clause, so the count comes under the bound with
-# nothing dropped at all. `_clause_lint_refusals` (already generic over a
-# multi-clause string -- every check it runs does its own `_CLAUSE_SPLIT_
-# RE` split) is the same legality gate the quantifier rewrite above uses,
-# so a fold this module's own lints would refuse is never emitted; the
-# ladder folds progressively more clauses together before giving up on
-# the fixed fallback below (never observed for any fixture in
-# `tests/test_legal_rewrite_reprompt.py`).
-_OVERRUN_REWRITE_FALLBACK = (
-    "The remaining work lands, committed and verified by its own evidence."
-)
-
-# First words that get lowercased when their clause is folded into the
-# middle of a longer sentence -- determiners and pronouns only, so an id,
-# an acronym or a proper noun ("GitHub", "F") keeps its own case.
-_OVERRUN_FOLD_LOWERCASE_WORDS = frozenset(
-    """the a an this that these those it its they he she there""".split()
-)
-
-
-def _folded_clauses(clauses: list[str]) -> str:
-    """`clauses` joined into ONE clause: "A, B, and C" -- no sentence
-    punctuation between them, so the whole fold counts as a single
-    checkable clause under `_CLAUSE_SPLIT_RE`, and no clause's content is
-    lost."""
-    parts: list[str] = []
-    for index, clause in enumerate(clauses):
-        text = clause.strip().strip(",;: ")
-        if index and text:
-            head, _, rest = text.partition(" ")
-            if head.lower() in _OVERRUN_FOLD_LOWERCASE_WORDS:
-                text = (head.lower() + " " + rest).strip()
-        if text:
-            parts.append(text)
-    if len(parts) <= 1:
-        return parts[0] if parts else ""
-    return ", ".join(parts[:-1]) + ", and " + parts[-1]
-
-
-def _clause_count_overrun_rewrite(criteria: str) -> tuple[int, str, str] | None:
-    """None unless `_clause_count_overrun` flags prose `criteria` (a marked
-    list is never folded); otherwise
-    `(clause_count, overflow_clause, legal_rewrite)` -- the rewrite keeps
-    the criteria's leading clauses verbatim and folds the remaining ones
-    into a single final clause, dropping nothing, so the result is under
-    the `MAX_CHECKABLE_CLAUSES` bound and lint-clean."""
-    overrun = _clause_count_overrun(criteria)
-    if overrun is None or _list_parts(criteria) is not None:
-        return None
-    clause_count, overflow_clause = overrun
-    clauses = _checkable_clauses(criteria)
-    for kept in range(min(MAX_CHECKABLE_CLAUSES, len(clauses)) - 1, -1, -1):
-        folded = _folded_clauses(clauses[kept:])
-        if not folded:
-            continue
-        candidate = _tidy_sentence(". ".join([*clauses[:kept], folded]))
-        if (_clause_count_overrun(candidate) is None
-                and not _clause_lint_refusals(candidate)):
-            return clause_count, overflow_clause, candidate
-    return clause_count, overflow_clause, _OVERRUN_REWRITE_FALLBACK
-
-
-# ---------------------------------------------------------------------------
-# #209 defect 1: a refusal is not a repair
-# ---------------------------------------------------------------------------
-# The clause-count rewrite above is a LEGAL, lint-clean rewrite of the
-# criteria it objects to, and `repair_criteria` APPLIES it instead of refusing
-# the whole proposal, recording what it did (`CRITERIA_REPAIRED_EVENT`).
-#
-# THE ONE RULE THAT MUST NOT BE RELAXED (#209 §1, SD-2). The rewrite ladder
-# ends on `_OVERRUN_REWRITE_FALLBACK`, which REPLACES THE WHOLE criteria with
-# a generic sentence. As advice that is harmless; applied it silently drops a
-# deliverable. So `repair_criteria` returns `None` -- the plain refusal --
-# whenever the computed rewrite IS that fallback.
-CRITERIA_REPAIRED_EVENT = "task.criteria_repaired"
-
-
-def repair_criteria(
-    criteria: str,
-    *,
-    lints: tuple[str, ...] = ("clause-count-overrun",),
-    marked_lists: bool = False,
-) -> tuple[list[str], str] | None:
-    """`(lints_applied, repaired_criteria)` when the clause-count rewrite
-    turns `criteria` into text `_clause_lint_refusals` accepts; `None` when it
-    cannot (a marked list, a non-`str` or blank input, no overrun, a result
-    another clause lint still refuses, or the criterion-destroying
-    fallback), which leaves the caller's refusal as it was.
-
-    `marked_lists` (PRD v0.43 A.6, #351) is set for a REMEDY cure: a text the
-    remedy's own parser reads as a marked list is never rewritten."""
-    if not isinstance(criteria, str) or not criteria.strip():
-        return None
-    if "clause-count-overrun" not in lints:
-        return None
-    if marked_lists:
-        from ralphd.engine import petitions
-        if petitions.marked_list_clauses(criteria) is not None:
-            return None
-    overrun = _clause_count_overrun_rewrite(criteria)
-    if overrun is None:
-        return None
-    rewrite = overrun[2]
-    if rewrite == _OVERRUN_REWRITE_FALLBACK or _clause_lint_refusals(rewrite):
-        return None
-    return ["clause-count-overrun"], rewrite
-
-
-def repair_task_criteria(payload: dict) -> list[dict]:
-    """#209 defect 1: apply `repair_criteria` to every task's
-    `successCriteria` IN PLACE and return one record per repair --
-    `{"taskId", "oldCriteria", "newCriteria", "lints"}`, the payload of the
-    `CRITERIA_REPAIRED_EVENT` its caller emits. Non-dict entries and
-    non-`str` criteria are skipped exactly the way `normalize_task_tiers`
-    skips them.
-
-    One thing separates this from its two sibling in-place normalisers
-    (`normalize_task_tiers`, `normalize_task_estimated_iterations`): those
-    run AFTER the lints, over an already-accepted proposal; this runs
-    BEFORE them, because the whole point is to pre-empt a refusal this
-    module can already repair.
-
-    Deliberately NOT wired into `lint_worker_split` (a worker's
-    `proposed_tasks` batch). Its callers write those tasks straight to
-    `tasks.json`, and the lint function has no event sink in reach there --
-    repairing would be a SILENT harness rewrite of a criterion, the one
-    thing `LoopSupervisor._apply_criteria_amendments`' own discipline ("the
-    engine emits, never silently mutates") forbids. #209 §1 records no cost
-    on that path; it stays refusing.
-    """
-    repairs: list[dict] = []
-    for t in payload.get("tasks", []):
-        if not isinstance(t, dict):
-            continue
-        criteria = t.get("successCriteria")
-        if not isinstance(criteria, str):
-            continue
-        repaired = repair_criteria(criteria)
-        if repaired is None:
-            continue
-        lints_applied, new_criteria = repaired
-        t["successCriteria"] = new_criteria
-        repairs.append({"taskId": t.get("id"), "oldCriteria": criteria,
-                        "newCriteria": new_criteria, "lints": lints_applied})
-    return repairs
-
-
 # ---------------------------------------------------------------------------
 # Task 009 (requirement A.5, #154): the plan's EIGHTH lint -- issue #154's
 # own account of `deck-phase3k` (0.18.0) approach 2's task 205 ("Run the
@@ -2863,9 +2688,6 @@ def _lint_findings(payload: dict, extra_known_ids: set | None,
                 "entry, an operator discipline) into the Standing Rules "
                 "block once instead of copying it per task"
             )
-            overrun_rewrite = _clause_count_overrun_rewrite(criteria)
-            if overrun_rewrite is not None:
-                message += f" -- suggested rewrite: {overrun_rewrite[2]!r}"
             found.append(message)
 
         for shape_match in _unsatisfiable_shape_matches(criteria):
@@ -3620,38 +3442,28 @@ def normalize_task_estimated_iterations(payload: dict) -> list[str]:
 
 def _parse_proposal(
     text: str | None,
-) -> tuple[dict | None, list[str], list[str], list[dict]]:
+) -> tuple[dict | None, list[str], list[str]]:
     """Turn the raw text of `plan-proposal.json` into
-    `(payload, errors, warnings, repairs)`, running steps 2 and 3 in order,
+    `(payload, errors, warnings)`, running steps 2 and 3 in order,
     then tier normalisation (task 013) and estimatedIterations
     normalisation (task 025). Mirrors `contract_enforcement.parse_response`'s
     three-shapes shape, for the file channel instead of the inline one.
     `warnings` is always `[]` whenever `errors` is non-empty -- warnings are
-    only ever produced for an already-accepted proposal.
-
-    #209 defect 1: `repairs` (`repair_task_criteria`'s records, run BEFORE
-    the lints and mutating `payload` in place) deliberately does NOT share
-    that guarantee. A repair is a fact about what the harness did to the
-    text, and it happened whether or not some OTHER lint then refused the
-    proposal -- so the fourth element is populated on the lint-error path
-    too, and only the paths where no task was ever read (absent text,
-    malformed JSON, no `tasks` array) return `[]`."""
+    only ever produced for an already-accepted proposal."""
     if text is None or not text.strip():
-        return None, ["proposal: no plan-proposal.json produced (absent)"], [], []
+        return None, ["proposal: no plan-proposal.json produced (absent)"], []
     try:
         payload = json.loads(text)
     except json.JSONDecodeError as exc:
-        return None, [f"proposal: malformed JSON ({exc.msg} at line {exc.lineno} column {exc.colno})"], [], []
-    repairs = (repair_task_criteria(payload) if isinstance(payload, dict)
-               and isinstance(payload.get("tasks"), list) else [])
+        return None, [f"proposal: malformed JSON ({exc.msg} at line {exc.lineno} column {exc.colno})"], []
     lint_warnings: list[str] = []
     errors = _proposal_findings(payload, warnings=lint_warnings)
     if errors:
-        return None, errors, [], repairs
+        return None, errors, []
     warnings = list(lint_warnings)
     warnings += normalize_task_tiers(payload)
     warnings += normalize_task_estimated_iterations(payload)
-    return payload, [], warnings, repairs
+    return payload, [], warnings
 
 
 # ---------------------------------------------------------------------------
@@ -3720,18 +3532,6 @@ class PlanIngestionResult:
     # already-accepted proposal; see `_parse_proposal`'s own docstring).
     # Never causes a re-prompt.
     warnings: list[str] = field(default_factory=list)
-    # #209 defect 1: one record per criteria the two lexical lints' own
-    # rewrites REPAIRED on the ACCEPTED attempt (`repair_task_criteria`'s
-    # `{"taskId", "oldCriteria", "newCriteria", "lints"}` shape), so a
-    # caller holding `tasks_doc` can say which of its criteria the harness
-    # authored rather than the hat. Never causes a re-prompt. The repairs a
-    # REFUSED attempt made are not carried here -- there is no `tasks_doc`
-    # for them to describe -- but they are not lost either: every one is
-    # emitted as `CRITERIA_REPAIRED_EVENT` the moment it is discovered, on
-    # the failed attempt as much as the accepted one (see
-    # `_parse_proposal`'s own docstring on why that channel differs from
-    # `warnings` directly above).
-    repairs: list[dict] = field(default_factory=list)
 
 
 def file_reader(base_dir: Path | str) -> Callable[[str], str | None]:
@@ -3778,28 +3578,13 @@ def enforce_plan_ingestion(
             errors = pointer_errors
         else:
             proposal_text = read_proposal(pointer["proposal_path"])
-            proposal, errors, warnings, repairs = _parse_proposal(proposal_text)
-            # #209 defect 1: emit the moment it is discovered, the same
-            # discipline the `EVENT_VIOLATION` emit below uses, and BEFORE
-            # the accept/refuse branch -- a criteria the harness rewrote is
-            # recorded even when some other lint then refused the same
-            # proposal, so `events.jsonl` never shows a task whose criteria
-            # silently changed between the hat's file and `tasks.json`.
-            # `hat`/`attempt` are copied from that same emit.
-            if state is not None:
-                for repair in repairs:
-                    state.emit(CRITERIA_REPAIRED_EVENT, hat="planning",
-                               attempt=attempt + 1, source="plan-ingestion",
-                               taskId=repair["taskId"],
-                               oldCriteria=repair["oldCriteria"],
-                               newCriteria=repair["newCriteria"],
-                               lints=list(repair["lints"]))
+            proposal, errors, warnings = _parse_proposal(proposal_text)
             if not errors:
                 return PlanIngestionResult(
                     ok=True, tasks_doc=ingest_proposal(proposal),
                     attempts=attempt + 1, agent_fault=False, errors=[],
                     standing_rules=pointer.get("standing_rules") or "",
-                    warnings=warnings, repairs=repairs,
+                    warnings=warnings,
                 )
         if state is not None:
             state.emit(EVENT_VIOLATION, hat="planning", attempt=attempt + 1,

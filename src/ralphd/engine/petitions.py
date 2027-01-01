@@ -2490,7 +2490,7 @@ def record_refuted_adjudications(run, adjudications) -> list[str]:
 # `contract_enforcement` -> `contracts` -> `transitions`, and `transitions`
 # imports THIS module at module level, so an import here would close a
 # genuine cycle. `tests/test_petitions.py` pins a produced `cured_when`
-# against `plan_ingestion.clause_count_overrun` itself.
+# against `plan_ingestion._clause_count_overrun` itself.
 _REMEDY_CLAUSE_SPLIT_RE = re.compile(r"[.!?;]+(?=\s|$)")
 _REMEDY_MAX_CLAUSES = 5
 
@@ -2562,8 +2562,7 @@ def parse_remedy_clauses(text: str) -> ParsedClauses:
     question.
 
     `criteria` is what a cure built from this text stores, chosen so that
-    this parser reads it back the same way (the cure criteria repair asks
-    it again): a marked list keeps its own lines, markers as written, blank
+    this parser reads it back the same way: a marked list keeps its own lines, markers as written, blank
     lines dropped; prose clauses are joined with `; ` as before, unless
     that join would itself read as a marked item (a first clause opening
     on `- `, `1. `...), in which case the prose text is kept as written.
@@ -2585,14 +2584,6 @@ def parse_remedy_clauses(text: str) -> ParsedClauses:
     joined = "; ".join(clauses)
     criteria = joined if _prose_reading(joined) == clauses else text.strip()
     return ParsedClauses(clauses, False, False, criteria)
-
-
-def marked_list_clauses(text: str) -> "list[str] | None":
-    """The clauses of `text` when it is a well-formed marked list, else
-    `None` (prose, blank, or text with an empty marked item): the question
-    the cure criteria repair asks of a remedy cure's criterion."""
-    parsed = parse_remedy_clauses(text)
-    return parsed.clauses if parsed.marked and not parsed.empty_item else None
 
 
 def remedy_cured_when(parsed: ParsedClauses) -> str:
@@ -2758,7 +2749,7 @@ def refuted_remedy_cure_findings(adjudications, open_petitions,
        `chain_part`/`chain_parts` so `state.insert_cure_tasks` chains
        them. Both failure shapes -- no marker at all, or more prose
        clauses than the bound -- are `transitions.review_remedy_errors`'
-       own contract-ladder refusal (the same ladder an overlong `cured_
+       own contract-ladder refusal (the same ladder a missing `cured_
        when` is refused on today, #171): review.md tells a judge to write
        a `substance` remedy as evidence, then the marker, then the
        bounded criteria, so a reply missing either half is a malformed

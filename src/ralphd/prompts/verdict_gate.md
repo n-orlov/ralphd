@@ -31,10 +31,8 @@ run, never a second incompatible one.
 **A curable finding is a specification, not a description.** Whenever
 you mark `curable: true`, the finding also carries `cured_when` (required in
 that case) — the text `insert_cure_tasks` uses as the cure task's own
-`successCriteria` (verbatim, unless its clause count overruns the plan's
-~5-clause bound and its clauses fold losslessly, in which case the fold
-lands and is recorded), so it must already read like a criterion rather
-than like a complaint, and stay inside that bound — and, optionally,
+`successCriteria`, word for word, so it must already read like a criterion
+rather than like a complaint, with at most five things to check — and, optionally,
 `invalidates`: the list of paths whose prior evidence that cure supersedes,
 so the engine can re-take exactly those paths rather than the whole approach.
 Name only paths that hold a measurement of the code (a test or lane result

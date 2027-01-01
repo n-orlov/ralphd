@@ -128,8 +128,7 @@ marker, for one) settles nothing: the petition stays outstanding:
   only the task's `description`, never a criterion. A remedy with no
   marker at all, or whose PROSE criteria after the marker overrun the
   bound, is refused on review's own contract ladder — `transitions.review_remedy_
-  errors`, naming the rule, the exact sibling of the ladder refusal an
-  overlong `cured_when` already gets — and re-asked rather than silently
+  errors`, naming the rule — and re-asked rather than silently
   truncated. The exception is a MARKED list (PRD v0.43 A.6, #351): when
   every line after the marker opens with `1.`, `1)`, `-` or `*` plus its
   text, each line is one criterion and the list may run past the bound.

@@ -136,9 +136,7 @@ adjudicating judge and by no one else: not the worker who filed the
 petition, not the planner who wrote the original text, not the run acting
 on its own initiative. Applying it is recorded, never silent: a
 `task.criteria_amended` event captures the old text, the new text and the
-adjudication that authorized it (its sibling `task.criteria_repaired`, the
-other engine-authored criteria rewrite, is the lexical-lint repair described
-under *Ingestion lints are lexical by design* below); the task's
+adjudication that authorized it; the task's
 `criteriaFingerprint` is recomputed over the new text; and the amendment
 plus its authorizing adjudication are disclosed in the closing report.
 Everything else about the task — its status, its other fields — is untouched
@@ -238,21 +236,10 @@ quantifier rule has no computed rewrite: it goes back to the planner.
 `tests/unit/test_criteria_bound_lint.py` holds criteria on both sides of each
 rule.
 
-A second rule of the same register (#209 defect 1): where the clause-count
-lint has computed a **lossless, lint-clean rewrite** of prose it objects to,
-the engine **applies** it and records it — `plan_ingestion.repair_criteria`,
-and a `task.criteria_repaired` event carrying the old text, the new text, the
-lint names applied and the writer (`source: "plan-ingestion"` at plan
-ingestion, `"cure-insertion"` when the text is a finding's `cured_when`
-becoming a cure task's criteria) — instead of refusing the whole proposal and
-re-asking the hat. The measured cost of not doing this: one run burnt
-planning's entire three-attempt ladder on the clause-count lint. The stated
-limit is the fallback constant the rewrite ladder ends on: it replaces the
-whole criterion, so it is never applied and the plain refusal stands. A marked
-list is never rewritten. This escape
-is deliberately not extended to a worker's `proposed_tasks`
-batch, whose lint has no event sink in reach: repairing there would be a silent
-harness rewrite, and silence is what the criteria-amendment rule above forbids.
+The engine rewrites no criterion to satisfy a lint (PRD v0.46 R8.1): a plan
+that breaks a rule goes back to planning, a worker's `proposed_tasks` batch
+that breaks one is refused, and a cure task is inserted with its judge's
+`cured_when` word for word, whatever its length or form.
 
 ## Why inspection is not evidence
 

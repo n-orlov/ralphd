@@ -6,20 +6,17 @@ when_errors`, wired into both `_review_verdict` and `_review_contract_
 ladder` exactly like `review_verdict_findings_errors` already is);
 `state.insert_cure_tasks`/`cure_task_from_finding` use `cured_when`
 verbatim as the cure task's `successCriteria` and `clause` + `evidence`
-as its new `description`; `cured_when` itself is held to the plan's own
-bounded-checkable-clause lint (`plan_ingestion.clause_count_overrun`,
-exposed publicly by this task for exactly this cross-module reuse).
+as its new `description`. Only a MISSING `cured_when` is asked for (PRD
+v0.46 R8.6): its length or form never delays or drops a finding.
 
 Four groups of nodes:
 
 * the schema/business-rule layer (`findings.py`) -- `cured_when`/
   `invalidates` round-trip through the schema; a curable blocking
   finding missing `cured_when` is reported, one carrying a valid one is
-  not; an overrun `cured_when` is reported with the same `(count,
-  overflow_clause)` shape `plan_ingestion` itself returns;
-* `transitions.review_cured_when_errors` -- the two refusal shapes
-  (missing, overrun) and the two silent shapes (no channel, a
-  compliant `cured_when`);
+  not;
+* `transitions.review_cured_when_errors` -- the refusal (missing) and the
+  silent shapes (no channel, a present `cured_when` of any length);
 * the ladder itself -- a curable blocking finding missing `cured_when`
   is RE-ASKED over exactly like a `verified`/findings contradiction is,
   and recovers once the hat's re-ask answer repairs the finding
@@ -32,15 +29,6 @@ Four groups of nodes:
   (v0.42) it gets the fixed `state.CURE_CRITERIA_WITHOUT_CURED_WHEN`
   sentence instead, for every finding source, and the evidence reaches
   the task's `description` only.
-
-#209 defect 1 narrows two of those nodes, in place. The bound itself is
-unchanged, but an overrun `cured_when` with a lossless, lint-clean fold is
-now REPAIRED at `state.insert_cure_tasks` (`plan_ingestion.repair_criteria`,
-event `task.criteria_repaired`, `source="cure-insertion"`) rather than
-refused and re-asked -- so the two nodes that pinned the refusal moved to an
-un-repairable fixture and each also pins the repairable side, and the
-`insert_cure_tasks` node pins the fold landing on the task. "Verbatim" above
-therefore reads "verbatim unless the clause-count fold applies".
 """
 
 from __future__ import annotations
@@ -50,10 +38,14 @@ import json
 
 import pytest
 
-from ralphd.engine import findings, plan_ingestion, state, transitions
-from ralphd.engine.state import cure_task_from_finding, insert_cure_tasks
+from ralphd.engine import findings, state, transitions
+from ralphd.engine.state import (RunDir, atomic_write_json,
+                                  cure_task_from_finding, insert_cure_tasks)
+from tests.component.cli.test_cli_watch_resumed_run import StubEventApi
 
 from tests.conftest import supervisor_factory
+from tests.endpoint_seed import seed_endpoint
+from tests.parklib import ParkedRun, completing_worker, ok, task as plan_task
 
 _supervisor = supervisor_factory(run_id="task031-cured-when",
                                  status={"state": "starting"})
@@ -129,22 +121,11 @@ def test_an_incurable_or_residual_finding_is_never_flagged_for_cured_when():
         [incurable, residual]) == []
 
 
-def test_a_cured_when_overrunning_the_bounded_clause_lint_is_reported():
-    over_bound = ". ".join(f"clause {n}" for n in range(1, 8))  # 8 clauses
-    finding = _curable_blocking("requirement E.2 (#171)", "evidence",
-                                cured_when=over_bound)
-    out = findings.curable_findings_with_overrun_cured_when([finding])
-    assert len(out) == 1
-    reported_finding, overrun = out[0]
-    assert reported_finding is finding
-    assert overrun == plan_ingestion.clause_count_overrun(over_bound)
-    assert overrun[0] == 7
-
-
-def test_a_cured_when_within_the_bound_is_not_reported():
-    finding = _curable_blocking("requirement E.2 (#171)", "evidence",
-                                cured_when="ship the fix. pin the regression")
-    assert findings.curable_findings_with_overrun_cured_when([finding]) == []
+# Eight items and a quantifier with no bound: both break a rule of the plan's
+# lint, which a judge's `cured_when` is not held to (R8.6).
+LONG_CURED_WHEN = "\n".join(
+    [f"{n}. Check  {n} passes ;  its output is kept." for n in range(1, 8)]
+    + ["8. Every edge case is handled."])
 
 
 # ---------------------------------------------------------------------------
@@ -170,35 +151,42 @@ def test_review_cured_when_errors_flags_a_missing_cured_when():
     assert "cured_when" in errors[0]
 
 
-def test_review_cured_when_errors_flags_an_unrepairable_overrun_cured_when():
-    """#209 defect 1: this node's fixture used to be
-    `". ".join(f"clause {n}" for n in range(1, 8))`, which is REPAIRABLE --
-    it folds cleanly to five clauses with nothing dropped -- so the node
-    pinned exactly the refusal being removed. `state.insert_cure_tasks` now
-    applies that fold when the text becomes the cure task's criteria, so
-    re-asking the review hat over it buys nothing. Re-pointed at an
-    UN-repairable overrun (one clause is itself unsatisfiable, so no fold
-    is lint-clean and the rewrite ladder ends on the criterion-destroying
-    `_OVERRUN_REWRITE_FALLBACK`, which is never applied), where the
-    original refusal still fires with its original wording -- both
-    assertions below are kept verbatim. Both sides of the boundary are now
-    pinned in one node: the repairable fixture yields no error at all.
-    """
-    unrepairable = (
-        "clause 1. clause 2. clause 3. clause 4. clause 5. "
-        "the audit range must be empty. clause 7")
-    overrun = [_curable_blocking("requirement E.2 (#171)", "evidence",
-                                 cured_when=unrepairable)]
-    errors = transitions.review_cured_when_errors(overrun)
-    assert len(errors) == 1
-    assert "checkable clauses" in errors[0]
-    assert "5-clause bound" in errors[0]
+def test_review_cured_when_errors_says_nothing_about_length_or_form():
+    finding = _curable_blocking("requirement E.2 (#171)", "evidence",
+                                cured_when=LONG_CURED_WHEN)
+    assert transitions.review_cured_when_errors([finding]) == []
 
-    repairable = ". ".join(f"clause {n}" for n in range(1, 8))
-    assert plan_ingestion.clause_count_overrun(repairable) is not None
-    assert transitions.review_cured_when_errors(
-        [_curable_blocking("requirement E.2 (#171)", "evidence",
-                           cured_when=repairable)]) == []
+
+def test_a_long_cured_when_is_cured_in_the_same_round_word_for_word(
+        tmp_path, monkeypatch, capsys):
+    reviews: list[str] = []
+    cure_criteria: list[str] = []
+
+    def review(sup, prompt=""):
+        reviews.append(prompt)
+        if len(reviews) > 1:
+            return ok({"verdict": "verified"})
+        _write_findings(sup, [_curable_blocking(
+            "requirement A", "the checks are missing",
+            cured_when=LONG_CURED_WHEN)])
+        return ok({"verdict": "rejected", "reason": "curable defect",
+                   "findings_path": "review-findings.md"})
+
+    def worker(sup, prompt=""):
+        cure_criteria.extend(
+            t["successCriteria"] for t in sup.run.read_tasks()["tasks"]
+            if t.get("origin") == "review-cure")
+        return completing_worker(sup, prompt)
+
+    run = ParkedRun(tmp_path, monkeypatch, capsys, [plan_task("001")],
+                    {"review": [review], "worker": [worker]})
+
+    assert run.drive() == "succeeded"
+    assert cure_criteria == [LONG_CURED_WHEN]
+    # the rejection and the review of the cure: the judge was not asked again
+    assert len(reviews) == 2
+    assert [e for e in _events(run.root)
+            if e["type"] == "contract.violation"] == []
 
 
 # ---------------------------------------------------------------------------
@@ -334,16 +322,6 @@ def test_a_gate_cure_inserted_from_a_cured_when_has_exactly_that_text_as_criteri
 
 
 def test_insert_cure_tasks_persists_cured_when_as_success_criteria(tmp_path):
-    """#209 defect 1 folds in the cure-insertion half of the repair. A
-    within-bound `cured_when` is unaffected -- `repair_criteria` returns
-    `None`, so the verbatim path every assertion above pins is untouched --
-    and an overrun one lands FOLDED, with `task.criteria_repaired`
-    (`source="cure-insertion"`) naming both texts. This is the point at
-    which `cured_when` becomes a criterion, and until this change an
-    overrun one was refused three times on review's contract ladder and
-    then written here verbatim anyway."""
-    from ralphd.engine.state import RunDir, atomic_write_json
-
     root = tmp_path / "run"
     root.mkdir()
     run = RunDir(root=root)
@@ -361,57 +339,39 @@ def test_insert_cure_tasks_persists_cured_when_as_success_criteria(tmp_path):
         "the notify tool exists and is called on completion")
     assert task["description"] == (
         "requirement E.2 (#171) -- the notify tool is missing")
-    assert [e for e in _events(root)
-            if e["type"] == plan_ingestion.CRITERIA_REPAIRED_EVENT] == []
 
-    over_bound = ". ".join(f"clause {n}" for n in range(1, 8))
-    overrun_finding = _curable_blocking(
+    long_finding = _curable_blocking(
         "requirement E.2 (#171) again", "the notify tool is still missing",
-        cured_when=over_bound)
-    assert insert_cure_tasks(run, 1, [overrun_finding]) == ["cure-01-01-2"]
-    folded = next(t for t in run.read_tasks()["tasks"]
+        cured_when=LONG_CURED_WHEN)
+    assert insert_cure_tasks(run, 1, [long_finding]) == ["cure-01-01-2"]
+    stored = next(t for t in run.read_tasks()["tasks"]
                   if t["id"] == "cure-01-01-2")["successCriteria"]
-    assert folded != over_bound
-    assert plan_ingestion.clause_count_overrun(folded) is None
-    for n in range(1, 8):
-        assert f"clause {n}" in folded, (n, folded)
-    repaired = [e for e in _events(root)
-                if e["type"] == plan_ingestion.CRITERIA_REPAIRED_EVENT]
-    assert len(repaired) == 1, repaired
-    assert repaired[0]["source"] == "cure-insertion"
-    assert repaired[0]["taskId"] == "cure-01-01-2"
-    assert repaired[0]["oldCriteria"] == over_bound
-    assert repaired[0]["newCriteria"] == folded
-    assert repaired[0]["lints"] == ["clause-count-overrun"]
+    assert stored == LONG_CURED_WHEN
 
 
-def test_a_cured_when_refused_by_the_bounded_lint_stays_a_criterion_bound_violation():
-    """`cured_when` is checked by the SAME bounded-checkable-clause lint a
-    planner's own `successCriteria` is (`plan_ingestion.lint_proposal`) --
-    an oversized `cured_when` is refused by `review_cured_when_errors`
-    with the identical message shape `lint_proposal` itself uses for an
-    oversized task criterion (the '~N-clause bound' phrase), not a
-    second, differently-worded rule.
+def test_an_old_log_with_task_criteria_repaired_still_reads(
+        tmp_path, monkeypatch, capsys):
+    """R10: engines before v0.46 wrote the event; no reader may trip on it."""
+    run = ParkedRun(tmp_path, monkeypatch, capsys, [plan_task("001")])
+    old = {"taskId": "001", "oldCriteria": "a. b.", "newCriteria": "a, and b.",
+           "lints": ["clause-count-overrun"], "source": "plan-ingestion"}
+    (run.root / "events.jsonl").write_text("".join(
+        json.dumps({"id": n, "ts": "2026-12-01T00:00:00Z", **event}) + "\n"
+        for n, event in enumerate([
+            {"type": "task.criteria_repaired", **old},
+            {"type": "state", "state": "aborted"}], 1)))
 
-    #209 defect 1: the IDENTICAL bound still applies, and this node still
-    proves it is the same rule with the same wording -- what changed is
-    which overruns reach the refusal. An overrun with a lossless,
-    lint-clean fold is REPAIRED at `state.insert_cure_tasks`
-    (`plan_ingestion.repair_criteria`) instead of refused, because the
-    refusal spent a review contract attempt re-asking a hat for advice the
-    harness had already computed and then, since `_step_review` discards
-    those contract errors, used the refused text verbatim anyway. Only an
-    UN-repairable overrun is still a criterion-bound violation, so this
-    node's fixture moved from the repairable seven-clause string to one
-    whose sixth clause is itself unsatisfiable; the assertion it makes is
-    unchanged.
-    """
-    over_bound = ("clause 1. clause 2. clause 3. clause 4. clause 5. "
-                  "the audit range must be empty. clause 7")
-    assert plan_ingestion.repair_criteria(
-        over_bound, lints=("clause-count-overrun",)) is None
-    finding = _curable_blocking("requirement E.2 (#171)", "evidence",
-                                cured_when=over_bound)
-    errors = transitions.review_cured_when_errors([finding])
-    assert errors
-    assert f"~{plan_ingestion.MAX_CHECKABLE_CLAUSES}-clause bound" in errors[0]
+    assert run.wakes() == [("run_ended", "aborted")]
+    api = StubEventApi(run.root / "events.jsonl", "aborted")
+    try:
+        seed_endpoint(run.ctl.registry, run.id, api.port)
+        plain = run.cli("watch", run.id)
+        seen = [json.loads(line) for line in
+                run.cli("--json", "watch", run.id).splitlines()]
+    finally:
+        api.close()
+    assert "task.criteria_repaired" in plain
+    assert seen[0]["type"] == "task.criteria_repaired"
+    assert seen[0]["oldCriteria"] == old["oldCriteria"]
+    for words in (("status", run.id), ("tasks", run.id)):
+        assert run.cli(*words).strip(), words

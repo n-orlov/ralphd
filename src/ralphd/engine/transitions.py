@@ -2712,14 +2712,12 @@ def review_cured_when_errors(findings: "list[dict] | None") -> list[str]:
     """Task 031 (PRD requirement E.2, #171): errors when `findings` (the
     same already-schema-validated structured findings list `review_
     verdict_findings_errors` above reads) carries a curable blocking
-    finding with no `cured_when`, or one whose `cured_when` text itself
-    overruns the plan's own bounded-checkable-clause lint. `cured_when`
-    BECOMES a cure task's `successCriteria` once a cure pass is granted
-    (`state.cure_task_from_finding`), so it is held to review's contract
-    ladder at the point it is asserted, exactly the way `review_verdict_
-    findings_errors` holds a contradicted `verified` claim to it -- never
-    left for the worker to discover only once the malformed cure task is
-    already in `tasks.json`.
+    finding with no `cured_when`. `cured_when` BECOMES a cure task's
+    `successCriteria` once a cure pass is granted (`state.cure_task_from_
+    finding`), so its presence is held to review's contract ladder at the
+    point it is asserted, exactly the way `review_verdict_findings_errors`
+    holds a contradicted `verified` claim to it -- never left for the worker
+    to discover only once the malformed cure task is already in `tasks.json`.
 
     Returns `[]` whenever `findings` is `None` (no structured findings
     channel at all -- nothing to check) -- the same "nothing to check"
@@ -2733,24 +2731,12 @@ def review_cured_when_errors(findings: "list[dict] | None") -> list[str]:
     remaining case, a `rejected` claim whose curable blocking findings
     are individually incomplete).
 
-    #209 defect 1: the overrun half of this refusal now fires only where no
-    legal rewrite exists. The identical bound still applies, but a
-    `cured_when` whose overrun folds losslessly and lint-clean under
-    `plan_ingestion.repair_criteria` is REPAIRED at the one point the text
-    becomes a criterion (`state.insert_cure_tasks`) instead of being
-    refused here and the review hat re-asked over advice the harness could
-    already act on. The scope handed to `repair_criteria` --
-    `lints=("clause-count-overrun",)` -- is deliberately the SAME scope
-    that call site uses: a guard that forgave more than the repair applies
-    would let an oversized `cured_when` land verbatim with no refusal
-    anywhere, which is strictly worse than the waste it was meant to
-    remove. The missing-`cured_when` refusal above is untouched -- there is
-    no text there to rewrite.
+    Only a MISSING `cured_when` is an error (PRD v0.46 R8.6): its length or
+    form never delays or drops a finding.
     """
     if not findings:
         return []
     from ralphd.engine import findings as findings_mod
-    from ralphd.engine import plan_ingestion
     errors: list[str] = []
     for finding in findings_mod.curable_findings_missing_cured_when(findings):
         errors.append(
@@ -2758,35 +2744,6 @@ def review_cured_when_errors(findings: "list[dict] | None") -> list[str]:
             "finding requires a non-empty 'cured_when' -- the "
             "specification a fresh cure task's successCriteria is built "
             "from (PRD requirement E.2, #171)")
-    for finding, overrun in findings_mod.curable_findings_with_overrun_cured_when(
-            findings):
-        # #209 defect 1: an overrun `cured_when` for which `plan_ingestion`
-        # can compute a LOSSLESS, lint-clean fold -- with its own
-        # clause-count rewrite, the one that computes the `suggested
-        # rewrite` the plan lint has always quoted as advice -- is no
-        # longer refused. `state.insert_cure_tasks` applies that
-        # same fold when it turns the text into the cure task's
-        # `successCriteria` (`plan_ingestion.repair_criteria`, event
-        # `task.criteria_repaired`, `source="cure-insertion"`), so there is
-        # nothing left for review to fix and re-asking a review hat that
-        # already said everything correct wastes a whole contract attempt.
-        # `selfdev-v022` (#209 §1) spent its planning ladder on the twin of
-        # this refusal. The bound itself is UNCHANGED and the refusal below
-        # survives verbatim for the residue: a `cured_when` whose every
-        # fold is still refused by another clause lint, i.e. one where no
-        # legal rewrite exists at all -- including the case where the fold
-        # would be `_OVERRUN_REWRITE_FALLBACK`, which deletes the criterion
-        # and is never applied.
-        if plan_ingestion.repair_criteria(
-                finding.get("cured_when"),
-                lints=("clause-count-overrun",)) is not None:
-            continue
-        clause_count, overflow_clause = overrun
-        errors.append(
-            f"finding {finding.get('clause')!r}: cured_when carries "
-            f"{clause_count} checkable clauses, past the "
-            f"~{plan_ingestion.MAX_CHECKABLE_CLAUSES}-clause bound (first "
-            f"clause past the bound: {overflow_clause!r})")
     return errors
 
 
@@ -2809,12 +2766,10 @@ def review_remedy_errors(payload: Any) -> list[str]:
     (`petitions.remedy_marker_parse`; PRD v0.43 A.6: a MARKED list may
     run longer and is inserted as chained cure tasks) -- refused on review's own contract
     ladder with a message naming the rule, the SAME ladder (and the same
-    shape of message) `review_cured_when_errors` above refuses an
-    overlong `cured_when` on, and -- unlike that sibling's #209 defect 1
-    lossless-rewrite exception -- never silently folded or truncated
-    instead: a remedy is a judge's OWN prose, not a planner's criteria
-    text `plan_ingestion.repair_criteria` has any licence to rewrite, so
-    the only two outcomes here are a well-formed remedy or a re-ask.
+    shape of message) `review_cured_when_errors` above refuses a missing
+    `cured_when` on, and never silently folded or truncated instead: a
+    remedy is a judge's OWN prose, so the only two outcomes here are a
+    well-formed remedy or a re-ask.
 
     A CONFIRMED entry, a blank/missing `remedy`, or a `remedy_type`
     resolving to `"form"` (advice, never a criterion -- `petitions.

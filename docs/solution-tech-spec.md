@@ -570,19 +570,17 @@ statuses. Ingestion (`enforce_plan_ingestion`) runs in this order:
 
 1. Validate the pointer payload.
 2. Validate the proposal file's shape.
-3. Repair criteria where it can. `repair_task_criteria` applies the rewrite the
-   clause-count lint already computed, and emits `task.criteria_repaired`.
-4. Lint the proposal. The lint covers IDs, dependency resolution and cycles,
+3. Lint the proposal. The lint covers IDs, dependency resolution and cycles,
    duplicate IDs, boilerplate criteria, and a smuggled `status`. It also covers
    the domain-specific shapes of `successCriteria`. Examples include relational
    sha anchors, structurally unsatisfiable clauses, command-form clauses, more
    than five things to check (one per list item, otherwise one per sentence),
    a quantifier the criterion never bounds, a large `estimatedIterations` with no staged
    decomposition, and an unstaged baseline-to-target descent.
-5. Normalize `tier` and `estimatedIterations`, which defaults to 1. A defaulted
+4. Normalize `tier` and `estimatedIterations`, which defaults to 1. A defaulted
    value or a degenerate distribution emits a `planning.warning` and never
    refuses the proposal.
-6. Create every task record with `status: pending`.
+5. Create every task record with `status: pending`, its criteria unchanged.
 
 Any failure re-prompts the planner with the specific errors, up to
 `contract_retry_max`.
@@ -956,7 +954,7 @@ recovery route.
 The review reply's last line is a `review` contract payload. A reply that is
 unparseable, fails the schema, contradicts a blocking finding with `verified`, sits
 beside a present-but-invalid sidecar, or carries a curable finding with a missing
-or overlong `cured_when` enters the bounded review contract ladder (§8). A
+`cured_when` enters the bounded review contract ladder (§8). A
 `fail`/`failed` verdict word is normalized to `rejected` before the ladder. Two
 ladder exhaustions do not score as a rejection. Each is an infra fault under
 the outage budget with the approach unarchived: review is asked again over the

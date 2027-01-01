@@ -1455,8 +1455,8 @@ that text holds is decided by one parser, `petitions.parse_remedy_clauses`
 and is stored as its own lines, markers as written, blank lines dropped;
 other text is split by the prose parser and stored with its clauses joined
 by `; `, or as written when that join would itself read as a marked item,
-so the stored criterion parses back to the same clauses at the cure
-criteria repair. A marked list longer than that bound is not refused: it
+so the stored criterion parses back to the same clauses. A marked
+list longer than that bound is not refused: it
 is cut into parts of at most five items (`refuted_remedy_cure_findings`
 yields one finding per part, carrying `chain_part`/`chain_parts`) and
 `state.insert_cure_tasks` inserts them in one write as consecutive cure
@@ -1472,8 +1472,7 @@ engine-built remedy insertion: on a reviewer's or a peer gate's finding
 they are ignored keys and chain nothing. A
 remedy with no marker, or whose PROSE criteria past the marker overrun that
 bound, is refused on the review contract ladder by name
-(`transitions.review_remedy_errors`, the exact sibling of `review_cured_
-when_errors` for an overlong `cured_when`) rather than silently truncated,
+(`transitions.review_remedy_errors`) rather than silently truncated,
 whether the REFUTED entry reaches this mid-run episode or an ordinary
 run-ending review pass. The review hat is told this shape only when it is
 adjudicating: both prompts built for a petition adjudication (the mid-run
@@ -3477,28 +3476,19 @@ logic itself lives entirely engine-side and needs no CLI/API cooperation.
   in-checkout paths holding a measurement of the code -- a test or lane
   result -- that the cure makes stale; review is told never to name a
   report, record or other prose file there). A curable blocking finding
-  missing `cured_when` -- or carrying one whose own text overruns the
-  plan's bounded-checkable-clause lint, `plan_ingestion.clause_count_
-  overrun` (the same public function `lint_proposal` itself now calls,
-  exposed for exactly this cross-module reuse) **and whose overrun has no
-  lossless, lint-clean fold** (#209 defect 1) -- is a review contract
-  violation on the SAME ladder a `verified` claim contradicting its own
-  findings already rides (`transitions.review_cured_when_errors`, wired
-  into `_review_verdict` and `_review_contract_ladder` beside `review_
-  verdict_findings_errors`); this reaches every engine-authored curable
-  finding too (`findings.flagged_criteria_findings`'s criteria-tamper
-  finding, `petitions.duplicate_petition_findings`'s duplicate-filing
-  finding), each of which now carries its own `cured_when`. The bound
-  itself is unchanged: an overrun `cured_when` whose clauses fold
-  losslessly and lint-clean is REPAIRED at `state.insert_cure_tasks`
-  (`plan_ingestion.repair_criteria`, event `task.criteria_repaired` with
-  `source: "cure-insertion"`) rather than refused, because the refusal
-  spent a review contract attempt re-asking a hat for advice the harness
-  had already computed and then used the refused text verbatim anyway
-  (`_step_review` discards those contract errors before granting the cure
-  pass). `state.cure_task_from_finding`/`insert_cure_tasks` use
-  `cured_when` as the cure task's `successCriteria` whenever a finding
-  carries one -- VERBATIM unless that lexical repair applies -- and always
+  missing `cured_when` is a review contract violation on the SAME ladder a
+  `verified` claim contradicting its own findings already rides
+  (`transitions.review_cured_when_errors`, wired into `_review_verdict`
+  and `_review_contract_ladder` beside `review_verdict_findings_errors`);
+  this reaches every engine-authored curable finding too
+  (`findings.flagged_criteria_findings`'s criteria-tamper finding,
+  `petitions.duplicate_petition_findings`'s duplicate-filing finding),
+  each of which now carries its own `cured_when`. Only its absence is a
+  violation: its length and form never delay or drop a finding, and the
+  engine rewrites no criterion (PRD v0.46 R8.1, R8.6).
+  `state.cure_task_from_finding`/`insert_cure_tasks` use `cured_when` as
+  the cure task's `successCriteria` whenever a finding
+  carries one -- VERBATIM -- and always
   set a new `description` field from `clause` + `evidence`
   (the specification and its human-readable context, kept separate); a
   finding with no `cured_when` (a fixture predating this task, or a direct

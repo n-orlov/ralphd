@@ -219,7 +219,7 @@ def test_the_prompts_numbers_come_from_the_lints_constant(tmp_path, monkeypatch)
     sup = _supervisor(tmp_path / "run", [])
     assert "At most 7 things to check" in sup.build_prompt("planning")
     six = " ".join(f"Part {n} holds." for n in range(6))
-    assert plan_ingestion.clause_count_overrun(six) is None
+    assert plan_ingestion._clause_count_overrun(six) is None
 
 
 def _three_faulty_tasks(sup: LoopSupervisor) -> IterationResult:
@@ -258,3 +258,35 @@ def test_the_planners_next_prompt_names_the_faults_of_all_three_tasks(tmp_path):
              "name a task of this plan, or drop the edge")):
         assert any(repr(tid) in line and repr(criterion) in line
                    and rule in line and remedy in line for line in lines), (tid, rule)
+
+
+# PRD v0.46 R8.1: odd white space and punctuation, within every rule.
+_ODD_CRITERIA = [
+    "  The page  says \u201chello\u201d\u00a0\u2014 twice ;\tthen stops !!\n\n"
+    "\tThe log ,too , names `a;b`...  ",
+    "Holds when:\r\n  -   `x --y` prints  3 ;\r\n"
+    "  -\tthe exit code is 0 .. \r\n\r\n",
+]
+
+
+def _odd_plan(sup: LoopSupervisor) -> IterationResult:
+    atomic_write_json(sup.run.root / "plan-proposal.json", {"version": 1, "tasks": [
+        {"id": f"00{n}", "title": "t", "successCriteria": criteria}
+        for n, criteria in enumerate(_ODD_CRITERIA, 1)]})
+    return _ok("planned\n" + _pointer_line())
+
+
+def _nothing(sup: LoopSupervisor) -> IterationResult:
+    return _ok(json.dumps({"verdict": "no_verdict"}))
+
+
+def test_an_accepted_plans_criteria_reach_tasks_json_byte_for_byte(tmp_path):
+    root = tmp_path / "run"
+    sup = _supervisor(root, [_odd_plan, _nothing], iterations=2)
+
+    asyncio.run(asyncio.wait_for(sup.run_job(), scaled(30)))
+
+    assert _events(root, ce.EVENT_VIOLATION) == []
+    assert [t["successCriteria"].encode()
+            for t in sup.run.read_tasks()["tasks"]] == [
+        c.encode() for c in _ODD_CRITERIA]

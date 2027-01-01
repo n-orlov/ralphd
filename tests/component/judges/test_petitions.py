@@ -114,7 +114,6 @@ from ralphd.engine.state import (
     RunDir,
     atomic_write_json,
     insert_cure_tasks,
-    read_events,
     read_json,
 )
 from ralphd.engine.state import DEPENDENCY_REPOINTED_EVENT
@@ -1857,7 +1856,7 @@ def test_a_substance_remedy_becomes_one_finding_that_folds_into_a_bounded_cure_t
     exact text the worker petitioned as unmeetable. The third half below is
     that regression, and everything the original pin was protecting -- the
     same bound, no refusal, the full text in `description` -- is still
-    asserted, now against `plan_ingestion.clause_count_overrun` itself so
+    asserted, now against `plan_ingestion._clause_count_overrun` itself so
     `petitions`' own duplicated bound cannot drift from it.
     """
     out = petitions.refuted_remedy_cure_findings(
@@ -1872,7 +1871,7 @@ def test_a_substance_remedy_becomes_one_finding_that_folds_into_a_bounded_cure_t
     assert finding["cured_when"] == REMEDY_DONE_CLAUSES  # the done-list, not
     assert REMEDY_PREAMBLE not in finding["cured_when"]  # the preamble
     assert REMEDY_OBLIGATION not in finding["cured_when"]
-    assert plan_ingestion.clause_count_overrun(finding["cured_when"]) is None
+    assert plan_ingestion._clause_count_overrun(finding["cured_when"]) is None
     assert "invalidates" not in finding
 
     # a nine-sentence PREAMBLE: bounded criteria, unbounded description --
@@ -1892,7 +1891,7 @@ def test_a_substance_remedy_becomes_one_finding_that_folds_into_a_bounded_cure_t
     assert task["remedyFor"] == REMEDY_OBLIGATION
     assert len(task["successCriteria"].split("; ")) <= \
         plan_ingestion.MAX_CHECKABLE_CLAUSES
-    assert plan_ingestion.clause_count_overrun(task["successCriteria"]) is None
+    assert plan_ingestion._clause_count_overrun(task["successCriteria"]) is None
     assert "Step 9 lands" in task["description"]
 
     # the regression: an obligation that is ITSELF a full five-clause
@@ -1914,7 +1913,7 @@ def test_a_substance_remedy_becomes_one_finding_that_folds_into_a_bounded_cure_t
     wide_task = next(t for t in run2.read_tasks()["tasks"]
                      if t["id"] == inserted2[0])
     assert "renderStackedFrame" in wide_task["successCriteria"]
-    assert plan_ingestion.clause_count_overrun(
+    assert plan_ingestion._clause_count_overrun(
         wide_task["successCriteria"]) is None
     assert wide_task["title"] == five_clause_obligation
     assert five_clause_obligation in wide_task["description"]
@@ -2000,7 +1999,7 @@ def test_the_selfdev_v027_shape_folds_only_the_done_list_into_criteria(tmp_path)
     assert "Measured at sha" not in finding["cured_when"]
     for n, item in enumerate(done_items, 1):
         assert f"({n}) {item}" in finding["cured_when"]
-    assert plan_ingestion.clause_count_overrun(finding["cured_when"]) is None
+    assert plan_ingestion._clause_count_overrun(finding["cured_when"]) is None
 
 
 # ---------------------------------------------------------------------------
@@ -2367,7 +2366,7 @@ def test_five_one_sentence_numbered_items_count_as_five_not_ten_351():
         out[0]["cured_when"]).clauses == _FIVE_SENTENCES
 
 
-def test_an_item_keeps_its_internal_punctuation_and_the_cure_repair_leaves_it():
+def test_an_item_keeps_its_internal_punctuation():
     items = ["Run `a.b` first; then `c`. Check the exit code!",
              "The docs say why (see 2.5) and when.",
              "Third, fourth. Fifth!"]
@@ -2376,11 +2375,7 @@ def test_an_item_keeps_its_internal_punctuation_and_the_cure_repair_leaves_it():
     finding = petitions.refuted_remedy_cure_findings(
         [_remedy_entry(remedy=_marked_remedy(items))], _filed(),
         [_remedy_task()])[0]
-    # the prose split would count 8 clauses here; the shared parser counts 3,
-    # so the cure criteria repair leaves the criterion alone
-    assert plan_ingestion.repair_criteria(
-        finding["cured_when"], lints=("clause-count-overrun",),
-        marked_lists=True) is None
+    # the prose split would count 8 clauses here; the shared parser counts 3
     assert petitions.parse_remedy_clauses(finding["cured_when"]).clauses == items
 
 
@@ -2398,13 +2393,12 @@ def test_mixed_prose_and_list_lines_use_the_prose_parser():
     "\nFirst the fix lands.\n1. Then the test passes.\n2. Then the docs.",
     "\n- First passes.\n. - Second passes.",
 ])
-def test_mixed_prose_and_list_stays_prose_through_insertion_and_repair(
-        tmp_path, monkeypatch, after_marker):
+def test_mixed_prose_and_list_stays_prose_through_insertion(
+        tmp_path, after_marker):
     """Verify's probe of the second attempt: a mixed text counted 3 prose
     clauses at the contract check and the insertion gate, but its `; `-join
-    opened on `- ` and the cure criteria repair then read ONE marked item.
-    The stored criterion must parse back to the same prose clauses, and the
-    repair's own call to the shared parser must say prose."""
+    opened on `- ` and then read as ONE marked item. The stored criterion
+    must parse back to the same prose clauses."""
     remedy = f"The evidence is in the log. Cured when:{after_marker}"
     original = petitions.parse_remedy_clauses(after_marker)
     assert not original.marked and not original.empty_item
@@ -2415,25 +2409,12 @@ def test_mixed_prose_and_list_stays_prose_through_insertion_and_repair(
     run = RunDir(root=tmp_path / "run-a6-mixed")
     run.root.mkdir(parents=True, exist_ok=True)
     atomic_write_json(run.tasks_file, {"version": 1, "tasks": []})
-    seen = []
-    real = petitions.parse_remedy_clauses
-
-    def spy(text):
-        parsed = real(text)
-        seen.append(parsed)
-        return parsed
-
-    monkeypatch.setattr(petitions, "parse_remedy_clauses", spy)
     (cure_id,) = insert_cure_tasks(run, 1, out)
-    monkeypatch.setattr(petitions, "parse_remedy_clauses", real)
     stored = {t["id"]: t for t in run.read_tasks()["tasks"]}[cure_id][
         "successCriteria"]
-    assert seen, "the cure criteria repair never asked the shared parser"
-    assert all(not p.marked and p.clauses == original.clauses for p in seen)
+    assert stored == out[0]["cured_when"]
     back = petitions.parse_remedy_clauses(stored)
     assert not back.marked and back.clauses == original.clauses
-    assert read_events(
-        run.root, types=[plan_ingestion.CRITERIA_REPAIRED_EVENT]) == []
 
 
 @pytest.mark.parametrize("fmt", ["{n}. {c}", "{n}) {c}", "- {c}", "* {c}"])
@@ -2477,22 +2458,19 @@ def _ordinary_finding(cured_when):
 def test_an_ordinary_findings_dashed_cured_when_keeps_the_lint_proposal_bound():
     """The marked-list count is the REMEDY's alone: an ordinary review
     finding's `cured_when` becomes a cure task's `successCriteria`, so it is
-    held to the prose bound `lint_proposal` applies, dash or no dash."""
+    counted by the prose bound `lint_proposal` applies, dash or no dash."""
     seven = "- " + " ".join(
         f"Check {c} passes on every run of the suite." for c in "ABCDEFG")
     lint = plan_ingestion.lint_proposal({"tasks": [
         {"id": "001", "title": "t", "successCriteria": seven}]})
     assert any("[clause-count-overrun]" in e for e in lint)
-    errors = transitions.review_cured_when_errors([_ordinary_finding(seven)])
-    assert len(errors) == 1 and "7 checkable clauses" in errors[0]
-    assert plan_ingestion.clause_count_overrun(seven) == (
+    assert plan_ingestion._clause_count_overrun(seven) == (
         7, "Check F passes on every run of the suite")
 
 
-def test_the_cure_repair_reads_marked_lists_for_a_remedy_cure_only(tmp_path):
-    """At insertion a remedy cure's marked criterion is stored as built
-    (no prose fold at an item's internal punctuation), while an ordinary
-    finding's repairable dashed `cured_when` is folded as before."""
+def test_a_remedys_and_a_findings_criteria_are_both_stored_as_written(tmp_path):
+    """PRD v0.46 R8.1: a remedy cure's marked criterion and an ordinary
+    finding's six-clause `cured_when` reach `tasks.json` unchanged."""
     items = ["Run `a.b` first; then `c`. Check the exit code!",
              "The docs say why (see 2.5) and when.",
              "Third, fourth. Fifth! Sixth."]
@@ -2509,12 +2487,7 @@ def test_the_cure_repair_reads_marked_lists_for_a_remedy_cure_only(tmp_path):
     assert by_id[remedy_id]["successCriteria"] == remedy_out[0]["cured_when"]
     assert petitions.parse_remedy_clauses(
         by_id[remedy_id]["successCriteria"]).clauses == items
-    assert by_id[ordinary_id]["successCriteria"] == (
-        "- Check A passes. Check B passes. Check C passes. Check D passes. "
-        "Check E passes, and Check F passes.")
-    repaired = read_events(
-        run.root, types=[plan_ingestion.CRITERIA_REPAIRED_EVENT])
-    assert [e.get("taskId") for e in repaired] == [ordinary_id]
+    assert by_id[ordinary_id]["successCriteria"] == six
 
 
 def test_numbers_that_are_not_markers_stay_prose():
