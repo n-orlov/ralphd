@@ -672,8 +672,9 @@ def _opened(path: str) -> Iterator[sqlite3.Connection | None]:
             return
         live = sqlite3.connect(copy)
         try:
-            live.execute("PRAGMA synchronous=OFF")  # a copy that is removed again waits for no disk
             try:
+                # a copy that is removed again waits for no disk; of a corrupt file this is refused too
+                live.execute("PRAGMA synchronous=OFF")
                 version, position = live.execute(
                     "SELECT schema_version, position FROM catalogue_meta WHERE id = 1"
                 ).fetchone()
