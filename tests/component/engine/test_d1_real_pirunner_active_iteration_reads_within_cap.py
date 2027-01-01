@@ -59,6 +59,7 @@ from ralphd.engine.runner import PiRunner
 from ralphd.log_merge import merged_lines
 
 from tests.component.hub.test_tail_whole_call_read_bound import _FROZEN_CAP, _measured_call
+from tests.event_wait import scaled
 
 # Same event shapes `_write_iteration_with_recognized_nonrendering_gap`
 # builds, kept as a local copy here (not imported) because that helper
@@ -150,7 +151,7 @@ def _run_pirunner_in_background(runner, prompt, transcript, extra_env, timeout_s
 
 
 def _wait_until_exact_size(path, expected_size: int, timeout: float = 30.0) -> bool:
-    deadline = time.monotonic() + timeout
+    deadline = time.monotonic() + scaled(timeout)
     while time.monotonic() < deadline:
         if path.exists() and path.stat().st_size >= expected_size:
             break
@@ -194,7 +195,7 @@ def test_d1_real_pirunner_active_iteration_reads_within_cap(
     thread, box = _run_pirunner_in_background(
         runner, "probe prompt", transcript,
         {"FAKE_PI_LINES": str(lines_path), "FAKE_PI_SENTINEL": str(sentinel)},
-        timeout_s=60)
+        timeout_s=scaled(60))
 
     try:
         assert _wait_until_exact_size(transcript, expected_size), (
@@ -218,7 +219,7 @@ def test_d1_real_pirunner_active_iteration_reads_within_cap(
             assert read <= _FROZEN_CAP, (prelude_count, surface, attempt, read)
     finally:
         sentinel.write_text("go")
-        thread.join(timeout=30)
+        thread.join(timeout=scaled(30))
 
     assert "exc" not in box, box.get("exc")
     assert "result" in box, "PiRunner.run never finished"
