@@ -24,6 +24,7 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
+from ralphd.dist.protocol.clock import SystemClock
 from ralphd.dist.store import backup, journal, mark
 from ralphd.testing.distfake import crashes
 from ralphd.testing.distfake import line as socket_line
@@ -58,6 +59,21 @@ def _generation(catalogue: Path) -> int:
     return _number(catalogue, "generation FROM catalogue_meta")
 
 
+def _content(catalogue: Path) -> tuple[int, dict[str, list[tuple[Any, ...]]]]:
+    """The generation, and every row of every table without it."""
+    with closing(sqlite3.connect(f"file:{catalogue}?mode=ro", uri=True)) as conn:
+        conn.execute("BEGIN")  # one state of the catalogue
+        rows = {}
+        for (table,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall():
+            columns = [one[1] for one in conn.execute(f'PRAGMA table_info("{table}")')]
+            if table == "catalogue_meta":
+                columns.remove("generation")
+            listed = ", ".join(f'"{column}"' for column in columns)
+            rows[table] = sorted(conn.execute(f'SELECT {listed} FROM "{table}"').fetchall(), key=repr)
+        [(generation,)] = conn.execute("SELECT generation FROM catalogue_meta").fetchall()
+        return generation, rows
+
+
 def _entries(stores: Stores) -> int:
     return len(journal.read(str(stores.journal)).entries)
 
@@ -82,13 +98,38 @@ async def _refusal(made: World, _: None) -> None:
     assert after == (before[0], before[1] + 1)
 
 
-async def _contact(made: World, _: None) -> None:
-    """A link of the registered node with an empty inventory: what it writes is excepted, all of it."""
-    before = _entries(made.stores), _number(made.stores.catalogue, "COUNT(*) FROM audit_log")
-    generation = _generation(made.stores.catalogue)
+class _Behind(SystemClock):
+    """The system's clock with its time of day `behind` by some seconds."""
+
+    def __init__(self, behind: float) -> None:
+        self.behind = behind
+
+    def time(self) -> float:
+        return super().time() - self.behind
+
+
+async def _linked_and_set_back(made: World) -> None:
+    """The node had its last contact, the controller's time of day went back by an hour, and the node has
+    a link since then."""
+    await register(made)
     await made.machine.link()
-    assert (_entries(made.stores), _number(made.stores.catalogue, "COUNT(*) FROM audit_log")) == before
-    assert _generation(made.stores.catalogue) > generation
+    made.controller.clock = _Behind(3600)
+    await made.machine.link()
+
+
+async def _earlier_contact(made: World, _: None) -> None:
+    """A heartbeat half an hour later. This contact is committed, but the one that the catalogue holds is
+    still later and stays: all that moves is the generation."""
+    entries, before = _entries(made.stores), _content(made.stores.root / COPY)
+    assert _content(made.stores.catalogue) == before
+    made.controller.clock.behind = 1800
+    await made.machine.beat()
+    generation, rest = before
+    await wait_for_event_async(
+        lambda: _generation(made.stores.catalogue) != generation or None, what="the commit of the contact"
+    )
+    assert _content(made.stores.catalogue) == (generation + 1, rest)
+    assert _entries(made.stores) == entries
 
 
 async def _two_to_come(made: World) -> dict[str, Any]:
@@ -114,6 +155,7 @@ class Case(NamedTuple):
     between: Callable[[World, Any], Awaitable[None]]
     finishes: bool = True  # whether the backup finishes: its finishing transition is then the last entry
     refused: bool = False  # whether the copy, put back, is refused
+    contacts: bool = False  # whether the contacts with a linked node are committed, as they are in service
     moved: int = 1  # the generations from the copy to what the last entry leaves
 
 
@@ -123,7 +165,9 @@ CASES = {
     "an-uncounted-event-and-the-verdict": Case(
         _two_to_come, _events_to_the_verdict, finishes=False, refused=True, moved=2
     ),
-    "an-uncounted-change-of-the-generation": Case(_registered, _contact, moved=2),
+    "an-uncounted-change-of-the-generation": Case(
+        _linked_and_set_back, _earlier_contact, contacts=True, moved=2
+    ),
 }
 
 
@@ -152,21 +196,24 @@ def backing_up(root: str, name: str, ending: str) -> None:
     patched(backup, "backup", held)
 
     async def serve(controller, ledger) -> None:
-        async with world(controller, ledger, stores, record=lambda line: None) as made:
+        async with world(controller, ledger, stores, record_contacts=case.contacts, record=lambda line: None) as made:
             kept = await case.setup(made)
             copy = str(stores.root / COPY)
             asked = asyncio.ensure_future(made.ask("backup", BACKUP, path=copy))
-            await wait_for_event_async(lambda: copied.is_set() or None, what="the backup held after its copy")
-            if not case.finishes:  # the case's own last change is the last entry
-                arm()
-            await case.between(made, kept)
-            if case.finishes:
-                arm()
-                release.set()
-                await asked
-            if ending == OLDER:
-                die_here()
-            await asyncio.sleep(wait_bound())  # the armed kill ends this process
+            try:
+                await wait_for_event_async(lambda: copied.is_set() or None, what="the backup held after its copy")
+                if not case.finishes:  # the case's own last change is the last entry
+                    arm()
+                await case.between(made, kept)
+                if case.finishes:
+                    arm()
+                    release.set()
+                    await asked
+                if ending == OLDER:
+                    die_here()
+                await asyncio.sleep(wait_bound())  # the armed kill ends this process
+            finally:
+                release.set()  # a history that fails is then said at once
 
     stores.start(serve, fs=fs)
 

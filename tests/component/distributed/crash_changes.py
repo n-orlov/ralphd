@@ -95,6 +95,12 @@ class Machine:
         await self.connection.send(text, text=True)
         return self.number
 
+    async def beat(self) -> None:
+        """A heartbeat, which has no number."""
+        text = frames.encode_frame("heartbeat", link=self.link_id, attempt=self.attempt).decode()
+        self.record(SAID + text)
+        await self.connection.send(text, text=True)
+
     async def hear(self, *types: str) -> dict[str, Any]:
         """The next frame of one of `types`; what comes before it is kept in `heard` too."""
         while True:
@@ -130,10 +136,11 @@ class World:
 
 
 @contextlib.asynccontextmanager
-async def world(controller: Any, ledger: Any, stores: Any, **machine: Any):
-    """A `World` over the worker listener, as `serve_forever` opens it."""
+async def world(controller: Any, ledger: Any, stores: Any, *, record_contacts: bool = False, **machine: Any):
+    """A `World` over the worker listener, as `serve_forever` opens it. That commits each second's contact
+    with a linked node too; here only with `record_contacts`, so that a case makes its own changes alone."""
     deadline = wait_bound()
-    handler = functools.partial(links.serve_link, controller, ledger, deadline)
+    handler = functools.partial(links.serve_link, controller, ledger, deadline, record_contacts=record_contacts)
     watcher = opening.Openings(controller, ledger, deadline)
     async with transport.listen(handler, "127.0.0.1", 0, watcher=watcher) as server:
         made = World(controller, ledger, stores, f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}", **machine)
