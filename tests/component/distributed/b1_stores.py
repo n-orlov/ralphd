@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -277,6 +278,22 @@ def killed(one: Installation, where: str, loss: str = "killed") -> None:
         [sys.executable, "-m", "tests.component.distributed.b1_stores", str(one.root), where, loss],
         cwd=ROOT, timeout=scaled(10), capture_output=True, text=True, check=False)
     assert child.returncode == -signal.SIGKILL, (child.returncode, child.stderr)
+
+
+def copy_of(root: Path, to: Path) -> Installation:
+    """A test's own copy, at `to`, of the installation that a process left under `root`. Nothing stored
+    names the place, and what was there counts as durable for a test that loses power later on."""
+    shutil.copytree(root, to)
+    return Installation.over(to)
+
+
+@pytest.fixture(scope="module")
+def ahead_of_the_position(tmp_path_factory):
+    """The root of an installation whose upgrade was killed ahead of the catalogue's position: one process
+    for a module, and `copy_of` it for each test."""
+    one = Installation(tmp_path_factory.mktemp("killed") / "one")
+    killed(one, "ahead-of-the-position")
+    return one.root
 
 
 def _made(directory: str) -> list[tuple[str, str]]:

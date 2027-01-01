@@ -27,8 +27,9 @@ from tests.component.distributed.b1_stores import (
     STEPS,
     Installation,
     _steps,
+    ahead_of_the_position,  # noqa: F401 - fixture
+    copy_of,
     ends_as_without,
-    killed,
     without_a_kill,  # noqa: F401 - fixture
 )
 from tests.component.distributed.test_dist_init import MIGRATIONS, Stepper
@@ -65,10 +66,9 @@ def test_a_step_that_fails_ends_the_upgrade_and_the_next_start_finishes(
 @pytest.mark.parametrize("loss", ["killed", "power-lost"])
 @pytest.mark.parametrize("k", range(1, len(REST) + 1), ids=[f"{k}-{s[0]}" for k, s in enumerate(REST, 1)])
 def test_a_step_of_the_rest_that_fails_ends_it_and_the_next_start_finishes(
-    tmp_path, capsys, without_a_kill, k, loss  # noqa: F811
+    tmp_path, capsys, without_a_kill, ahead_of_the_position, k, loss  # noqa: F811
 ):
-    one = Installation(tmp_path / "one")
-    killed(one, "ahead-of-the-position")
+    one = copy_of(ahead_of_the_position, tmp_path / "one")
     fs = Stepper(one.disk)
     found = reading.read(one.paths, init=False, migrations=MIGRATIONS, fs=fs)
     fs.begin()
@@ -210,9 +210,10 @@ def test_a_migrated_catalogue_that_fails_its_check_is_not_committed(tmp_path, ca
 
 
 @pytest.mark.parametrize("code", [errno.EIO, errno.EACCES])
-def test_a_catalogue_that_cannot_be_copied_to_compare_refuses_the_rest(tmp_path, capsys, code):
-    one = Installation(tmp_path / "one")
-    killed(one, "ahead-of-the-position")
+def test_a_catalogue_that_cannot_be_copied_to_compare_refuses_the_rest(
+    tmp_path, capsys, ahead_of_the_position, code  # noqa: F811
+):
+    one = copy_of(ahead_of_the_position, tmp_path / "one")
     fs = Stepper(one.disk)
     found = reading.read(one.paths, init=False, migrations=MIGRATIONS, fs=fs)
     held = one.files()
