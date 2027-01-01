@@ -7153,12 +7153,16 @@ def carry_cure_criteria(run_root: Path, tasks: list, task: dict, *,
             applied_reopens=applied_reopens, current_pass_ids=current_pass_ids)
         if eff is None or not eff["rule"]:
             continue
-        clause = eff["rule"].strip()
-        if clause in criteria:
+        clause = eff["rule"]
+        if clause.strip() in criteria:
             continue
-        base = criteria.rstrip()
-        sep = " " if base[-1:] in (".", "!", "?", ";") else "; "
-        criteria = f"{base}{sep}{clause}" if base else clause
+        # White space at the joint can be Markdown (an indented block, a
+        # list's last line): it is kept, and the rule starts a paragraph.
+        if criteria[-1:].isspace() or clause[:1].isspace():
+            sep = "\n\n"
+        else:
+            sep = " " if criteria[-1:] in (".", "!", "?", ";") else "; "
+        criteria = f"{criteria}{sep}{clause}" if criteria.strip() else clause
         record = {"taskId": task.get("id"), "supersedes": sid,
                   "rootId": eff["rootId"], "clause": clause}
         # `ruling` names the operator ruling file the clause came from, and
@@ -7343,8 +7347,8 @@ def cure_task_from_finding(approach: int, index: int, finding: dict) -> dict:
     finding, in finding order).
 
     Task 031 (PRD requirement E.2, #171): `successCriteria` now comes from
-    the finding's own `cured_when` VERBATIM whenever it carries one (a
-    non-empty string) -- `cured_when` is the specification a curable
+    the finding's own `cured_when` VERBATIM, white space at its ends
+    included, whenever it carries one (a non-blank string) -- `cured_when` is the specification a curable
     blocking finding is now REQUIRED to carry (`transitions.review_cured_
     when_errors`, enforced on review's own contract ladder before a cure
     pass is ever granted). Its length and form are the judge's: nothing
@@ -7378,7 +7382,7 @@ def cure_task_from_finding(approach: int, index: int, finding: dict) -> dict:
     clause = str(finding.get("clause") or "finding").strip() or "finding"
     cured_when = finding.get("cured_when")
     if isinstance(cured_when, str) and cured_when.strip():
-        success_criteria = cured_when.strip()
+        success_criteria = cured_when
     else:
         success_criteria = CURE_CRITERIA_WITHOUT_CURED_WHEN
     task = {

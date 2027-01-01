@@ -250,14 +250,14 @@ def _cure_plan(*, two_hops: bool = False) -> list[dict]:
 
 def _cure_supervisor(tmp_path: Path, *, two_hops: bool = False,
                      ruling: str | None = None, waive: bool = False,
-                     ruling_on: str = "cure-01-01"):
+                     ruling_on: str = "cure-01-01", cured: str = CURED):
     """A run whose approach 1 granted the cure pass for `cure-01-01`, with
     `ruling` (or a waiver) the operator recorded on `ruling_on`."""
     sup = _supervisor(tmp_path, tasks=_cure_plan(two_hops=two_hops))
     state.record_cure_pass_lineage(
         sup.run.root, approach=1, pre_cure_head="abc",
         findings_by_cure_task_id={"cure-01-01": {
-            "clause": "leading zero", "curedWhen": CURED}})
+            "clause": "leading zero", "curedWhen": cured}})
     if ruling is not None or waive:
         state.write_amendment(
             loop_mod.CONFIG_DIR, ruling_on, ruling or "waived by the operator",
@@ -376,6 +376,15 @@ def test_a_steer_insert_with_no_criteria_carries_the_cured_when_as_its_criteria(
     assert _tasks(sup)["004"]["successCriteria"] == CURED
     assert [(e["taskId"], e["clause"]) for e in _events(sup, CARRIED)] == [
         ("003", CURED), ("004", CURED)]
+
+    # PRD v0.46 R8.1: word for word, and white space is part of the text (the
+    # first line is a Markdown code block)
+    indented = "    lex --all\n\nexits 0 ;  its log is kept.\n"
+    sup = _cure_supervisor(tmp_path / "indented", cured=indented)
+    assert _replace_cure(sup, "cure-01-01", "003", "")["ok"] is True
+    assert _replace_cure(sup, "cure-01-01", "004", "lex 0o17")["ok"] is True
+    assert _tasks(sup)["003"]["successCriteria"] == indented
+    assert _tasks(sup)["004"]["successCriteria"] == f"lex 0o17\n\n{indented}"
 
 
 def test_an_unamended_carry_event_has_no_ruling_field(tmp_path, config_dir):

@@ -3488,7 +3488,7 @@ logic itself lives entirely engine-side and needs no CLI/API cooperation.
   engine rewrites no criterion (PRD v0.46 R8.1, R8.6).
   `state.cure_task_from_finding`/`insert_cure_tasks` use `cured_when` as
   the cure task's `successCriteria` whenever a finding
-  carries one -- VERBATIM -- and always
+  carries one -- VERBATIM, white space at its ends included -- and always
   set a new `description` field from `clause` + `evidence`
   (the specification and its human-readable context, kept separate); a
   finding with no `cured_when` (a fixture predating this task, or a direct

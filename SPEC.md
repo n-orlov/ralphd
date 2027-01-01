@@ -4035,7 +4035,8 @@ or `validated`. *The cure carry*: an inserted task that `supersedes` a review cu
 (`state.is_review_cure`) has that cure's effective `cured_when` appended to its
 `successCriteria` (`state.carry_cure_criteria`, through the broker's `carry_cure_criteria`
 hook) unless the text is already in it verbatim; an insert naming no `successCriteria` at all
-gets the clause as its whole criteria. The clause is the `cured_when` of the nearest
+gets the clause as its whole criteria. The text is carried word for word, white space at its
+ends included. The clause is the `cured_when` of the nearest
 review-cure task its `supersedes` chain reaches (`state.cure_replacement_chain_ids`: a cure
 that reopened an earlier pass's finding carries its own `cured_when`, so a substitute for it
 carries that, never the historical root's), or, when an operator `amend` ruling replaced the

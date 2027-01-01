@@ -122,10 +122,12 @@ def test_an_incurable_or_residual_finding_is_never_flagged_for_cured_when():
 
 
 # Eight items and a quantifier with no bound: both break a rule of the plan's
-# lint, which a judge's `cured_when` is not held to (R8.6).
+# lint, which a judge's `cured_when` is not held to (R8.6). The indented first
+# line is a Markdown code block, so the white space at the ends is text too.
 LONG_CURED_WHEN = "\n".join(
-    [f"{n}. Check  {n} passes ;  its output is kept." for n in range(1, 8)]
-    + ["8. Every edge case is handled."])
+    ["    check --configuration", ""]
+    + [f"{n}. Check  {n} passes ;  its output is kept." for n in range(1, 8)]
+    + ["8. Every edge case is handled.", ""])
 
 
 # ---------------------------------------------------------------------------
