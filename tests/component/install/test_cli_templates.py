@@ -130,7 +130,7 @@ def test_template_without_job_yaml_uses_hardcoded_defaults(ctl):
     assert res.returncode == 0, res.stderr
     job = _job_yaml(ctl, "tpl-bare")
     assert job["iterations"] == 25
-    assert job["max_approaches"] == 3
+    assert job["max_approaches"] == 1
 
 
 def test_template_model_and_llm_defaults(ctl):
