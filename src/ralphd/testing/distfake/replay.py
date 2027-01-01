@@ -544,23 +544,40 @@ def _rest(entries: Sequence[Entry], live: sqlite3.Connection, position: int) -> 
     return []
 
 
+@functools.cache
+def empty(product: Product) -> sqlite3.Connection:
+    """The product's empty catalogue in memory, made once: a test may leave many catalogues, and making each
+    replay's on the disk would wait for it time and again."""
+    made = connect(":memory:", isolation_level=None, check_same_thread=False)
+    with _scratch() as scratch:
+        path = Path(scratch) / "empty.db"
+        path.touch()
+        conn = product.empty(path, "none", connect)
+        try:
+            conn.execute("PRAGMA journal_mode=DELETE")  # in memory there is no write-ahead log
+            conn.backup(made)
+        finally:
+            conn.close()
+    return made
+
+
 def _replayed(
-    product: Product, path: Path, catalogue_id: str, entries: Sequence[Entry]
+    product: Product, catalogue_id: str, entries: Sequence[Entry]
 ) -> tuple[sqlite3.Connection, list[str]]:
-    path.touch()
-    conn = product.empty(path, catalogue_id, connect)
-    conn.execute("PRAGMA synchronous=OFF")
+    conn = connect(":memory:", isolation_level=None)
+    empty(product).backup(conn)
+    conn.execute("UPDATE catalogue_meta SET catalogue_id = ?", (catalogue_id,))
+    conn.execute("PRAGMA foreign_keys=ON")  # as the product's connections have it
     return conn, _replay(conn, entries)
 
 
 def judge(
-    product: Product, entries: Sequence[Entry], live: sqlite3.Connection, scratch: str | os.PathLike[str],
+    product: Product, entries: Sequence[Entry], live: sqlite3.Connection,
     refused: Collection[tuple[Any, ...]] = (), stands: str = CURRENT,
 ) -> list[str]:
     """What is wrong between the whole journal `entries` and `live`, a private copy of the catalogue. It holds
     the last entry, unless it is said to stand otherwise (`OLDER`, `CRASHED`); the entries past it are judged
-    in every case. `scratch` is an empty directory for the replay's catalogue, and `refused` are the rows of
-    `audit_log` that the counted-refusal writer made."""
+    in every case. `refused` are the rows of `audit_log` that the counted-refusal writer made."""
     position, digest, catalogue_id = live.execute(
         "SELECT position, digest, catalogue_id FROM catalogue_meta WHERE id = 1"
     ).fetchone()
@@ -569,13 +586,13 @@ def judge(
     if position < 1 or entries[position - 1].digest != digest:
         return [f"the catalogue has another digest than the journal at entry {position}"]
     behind = len(entries) - position
-    replayed, problems = _replayed(product, Path(scratch) / "replay.db", catalogue_id, entries)
+    replayed, problems = _replayed(product, catalogue_id, entries)
     try:
         if any("cannot run in the replay" in problem for problem in problems):
             return problems
         if stands == OLDER and behind:
             replayed.close()
-            replayed, _ = _replayed(product, Path(scratch) / "older.db", catalogue_id, entries[:position])
+            replayed, _ = _replayed(product, catalogue_id, entries[:position])
         elif stands == CRASHED and behind == 1:
             problems += _rest(entries, live, position)
         elif behind:
@@ -590,6 +607,18 @@ def judge(
 # --- the stores a test leaves ---------------------------------------------------------------------------
 
 Refused = Mapping[str, Collection[tuple[Any, ...]]]  # catalogue id -> the counted-refusal writer's audit rows
+
+
+_SCRATCH: set[str] = set()  # the check's own directories, of every watch of this process
+
+
+@contextlib.contextmanager
+def _scratch() -> Iterator[str]:
+    """A directory for the check's private copies, which no watch takes for a test's stores."""
+    with tempfile.TemporaryDirectory() as directory:
+        _SCRATCH.add(directory)
+        yield directory
+    _SCRATCH.discard(directory)
 
 
 def _is_database(path: str) -> bool:
@@ -632,7 +661,7 @@ def _opened(path: str) -> Iterator[sqlite3.Connection | None]:
     if not _is_database(path):
         yield None
         return
-    with tempfile.TemporaryDirectory() as scratch:
+    with _scratch() as scratch:
         copy = os.path.join(scratch, "live.db")
         try:
             shutil.copyfile(path, copy)
@@ -643,6 +672,7 @@ def _opened(path: str) -> Iterator[sqlite3.Connection | None]:
             return
         live = sqlite3.connect(copy)
         try:
+            live.execute("PRAGMA synchronous=OFF")  # a copy that is removed again waits for no disk
             try:
                 version, position = live.execute(
                     "SELECT schema_version, position FROM catalogue_meta WHERE id = 1"
@@ -662,8 +692,7 @@ def _judge_file(
     [catalogue_id] = live.execute("SELECT catalogue_id FROM catalogue_meta WHERE id = 1").fetchone()
     found: list[str] = []
     for entries in _heads([one for one in journals if _catalogue_of(one) == catalogue_id]):
-        with tempfile.TemporaryDirectory() as scratch:
-            problems = judge(product, entries, live, scratch, refused.get(catalogue_id, ()), stands)
+        problems = judge(product, entries, live, refused.get(catalogue_id, ()), stands)
         if not problems:
             return []
         found = found or problems
@@ -818,6 +847,8 @@ class Watch:
     def leaving(self, directory: str | os.PathLike[str]) -> None:
         """`directory` is about to be removed, which a test may do before it ends: the catalogues in it are
         judged now, with their journals."""
+        if directory in _SCRATCH:
+            return
         below = os.path.join(os.path.realpath(directory), "")
         journals, databases = self._stores()
         for path in sorted(databases | set(self._pairs) | self._damaged):
