@@ -7154,7 +7154,7 @@ def carry_cure_criteria(run_root: Path, tasks: list, task: dict, *,
         if eff is None or not eff["rule"]:
             continue
         clause = eff["rule"]
-        if clause.strip() in criteria:
+        if clause in criteria:
             continue
         # White space at the joint can be Markdown (an indented block, a
         # list's last line): it is kept, and the rule starts a paragraph.

@@ -385,6 +385,15 @@ def test_a_steer_insert_with_no_criteria_carries_the_cured_when_as_its_criteria(
     assert _replace_cure(sup, "cure-01-01", "004", "lex 0o17")["ok"] is True
     assert _tasks(sup)["003"]["successCriteria"] == indented
     assert _tasks(sup)["004"]["successCriteria"] == f"lex 0o17\n\n{indented}"
+    # a copy without the white space at its ends is not the rule, the whole
+    # text is
+    trimmed, whole = indented.strip(), f"lex 0o17\n\n{indented}"
+    assert _replace_cure(sup, "cure-01-01", "005", trimmed)["ok"] is True
+    assert _replace_cure(sup, "cure-01-01", "006", whole)["ok"] is True
+    assert _tasks(sup)["005"]["successCriteria"] == f"{trimmed}\n\n{indented}"
+    assert _tasks(sup)["006"]["successCriteria"] == whole
+    assert [(e["taskId"], e["clause"]) for e in _events(sup, CARRIED)] == [
+        (tid, indented) for tid in ("003", "004", "005")]
 
 
 def test_an_unamended_carry_event_has_no_ruling_field(tmp_path, config_dir):
