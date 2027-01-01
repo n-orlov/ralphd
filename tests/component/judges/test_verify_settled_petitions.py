@@ -232,6 +232,19 @@ def test_both_kinds_of_ruling_of_the_task_are_listed(tmp_path, config):
             f"  - **remedy**: {REMEDY}\n") in section
 
 
+def test_a_petition_an_older_engine_filed_for_spent_attempts_is_its_tasks(
+        tmp_path, config):
+    """Engines before 0.46 filed one for the task as a whole."""
+    sup = _sup(tmp_path, config)
+    task = sup.run.read_tasks()["tasks"][0]
+    obligation = petitions.task_petition_obligation(task)
+    sup.run.petitions_file.write_text(petitions.format_petition_section(
+        obligation, "self-referential", "not met", task_id=task["id"]))
+    _rule(sup, obligation, "CONFIRMED")
+
+    assert [e["task"] for e in _entries(sup)] == ["1"]
+
+
 def test_a_ruling_stays_with_its_task_when_the_criteria_change(
         tmp_path, config):
     sup = _sup(tmp_path, config)

@@ -4,7 +4,8 @@ row 3, R2.1).
 
 - the third rejection writes `failed` with `failureKind: validation-exhausted` and
   keeps the verifier's reason in `validationNotes`;
-- the spent task is never verified again;
+- the spent task is never verified again, and neither is one that an engine before
+  0.46 left `petitioned` with the petition it had filed for it;
 - `tierLadderExhausted` bookkeeping (task 014/#61) is the same as ever.
 
 `tests/component/engine/test_dead_end_parks.py` tests the park that follows.
@@ -24,6 +25,7 @@ from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import (
     TASK_EFFECTIVE_TIER_FIELD,
     TASK_FAILURE_VALIDATION_EXHAUSTED,
+    TASK_TERMINAL_STATUSES,
     VALIDATION_ATTEMPT_LIMIT,
     atomic_write_json,
     read_events,
@@ -145,6 +147,31 @@ def test_an_exhausted_task_is_never_reverified(tmp_path):
     assert sup.runner.calls == spent, \
         "an exhausted task must not consume another verify iteration"
     assert sup.run.read_tasks()["tasks"][0] == failed
+
+
+def test_an_exhausted_task_already_petitioned_is_never_reverified(tmp_path):
+    """The record an engine before 0.46 left for spent attempts: the task is
+    `petitioned` at the limit, and its petition is open in the run's file."""
+    sup = _supervisor(tmp_path / "run")
+    sup.run.prd_file.write_text(CONTRACTS["declares a protocol"])
+    _write_plan(sup, [_task(status="petitioned",
+                            validationAttempts=VALIDATION_ATTEMPT_LIMIT,
+                            validationNotes=HANDOFF_TEXT)])
+    petitioned = sup.run.read_tasks()["tasks"][0]
+    sup.run.petitions_file.write_text(petitions.format_petition_section(
+        petitions.task_petition_obligation(petitioned), "self-referential",
+        HANDOFF_TEXT, task_id=TASK_ID))
+    filed = sup.run.petitions_file.read_text()
+
+    assert asyncio.run(sup._verify_task(petitioned)) is False
+
+    assert sup.runner.calls == 0, (  # type: ignore[attr-defined]
+        "an exhausted task must not consume another verify iteration")
+    assert sup.run.read_tasks()["tasks"][0] == petitioned
+    assert "petitioned" in TASK_TERMINAL_STATUSES
+    assert sup.run.petitions_file.read_text() == filed
+    [still_open] = petitions.open_petitions(filed)
+    assert still_open["evidence"] == HANDOFF_TEXT
 
 
 def test_tier_ladder_exhausted_bookkeeping_is_unchanged_when_failed(tmp_path):

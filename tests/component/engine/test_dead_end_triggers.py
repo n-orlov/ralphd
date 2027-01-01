@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 
+from ralphd.engine import petitions
 from ralphd.engine.runner import IterationResult
 from tests.conftest import ScriptedRunner, attach_runner, make_supervisor
 from tests.covers import covers
@@ -468,7 +469,8 @@ def test_the_resolver_flow_runs_the_same_with_and_without_a_repository(
 
 # ---------------------------------------------------------------------------
 # v0.42 B.2: a refuted petition's failed task does not park the run while its
-# remedy cure is worked.
+# remedy cure is worked, and a remedy cure that is itself petitioned, refuted
+# with another substance remedy, gets the next remedy cure.
 # ---------------------------------------------------------------------------
 
 REMEDY_TITLE = "make the impossible thing work"
@@ -561,6 +563,50 @@ def test_a_failed_donor_covered_by_its_remedy_cure_does_not_park_the_run(
     assert not _events(sup, "input.parked"), snapshot.get("inputQuestion")
     assert "resolver" not in runner.phases_seen
     assert not _events(sup, "dead_end.detected")
+
+
+def test_a_refuted_remedy_cure_that_is_itself_petitioned_gets_the_next_remedy_cure(
+        tmp_path):
+    """Reproducer for the B.2 defect, from the record a run of an engine before
+    0.46 resumes with: the first petition is refuted, and its remedy cure used
+    up its attempts and was petitioned in its turn. ONE prompt adjudication
+    refutes that petition with another substance remedy. The engine inserts the
+    next remedy cure through the one existing path and the run does not park.
+    The cure's own petition names the original obligation inside its text, so
+    gate 6 of `refuted_remedy_cure_findings` must not read the first cure's
+    `remedyFor` as the next cure already existing."""
+    sup = _remedy_chain_supervisor(tmp_path)
+    cure_obligation = f"Task cure-01-01: {FIRST_OBLIGATION}"
+    attach_runner(sup, ScriptedRunner({"review": [_refute(
+        FIRST_OBLIGATION,
+        "Write the migration. Done when: the migration runs.")]}))
+    asyncio.run(asyncio.wait_for(
+        sup._maybe_run_midrun_adjudication_episode(), scaled(30.0)))
+    doc = sup.run.read_tasks()
+    [cure] = [t for t in doc["tasks"] if t.get("remedyFor")]
+    assert petitions.task_petition_obligation(cure) == cure_obligation
+    cure.update(status="petitioned", validationAttempts=3,
+                validationNotes="criterion 2 still does not hold")
+    sup.run.write_tasks(doc)
+    sup.run.petitions_file.write_text(petitions.format_petition_section(
+        cure_obligation, "self-referential",
+        "criterion 2 still does not hold", task_id="cure-01-01"))
+
+    runner, snapshot = _run_chain_to_the_end(sup, _refute(
+        cure_obligation,
+        "Run it against fixtures. Done when: the fixture run is green."))
+
+    tasks = _tasks(sup)
+    cures = {tid: t for tid, t in tasks.items() if t.get("remedyFor")}
+    assert sorted(cures) == ["cure-01-01", "cure-01-01-2"], (
+        sorted(tasks), snapshot.get("inputQuestion"))
+    assert cures["cure-01-01-2"]["remedyFor"] == cure_obligation
+    assert cures["cure-01-01-2"]["successCriteria"] == (
+        "the fixture run is green")
+    assert len(_events(sup, "petition.remedy_task_inserted")) == 2
+    assert not _events(sup, "input.parked"), snapshot.get("inputQuestion")
+    assert len([p for phase, p in zip(runner.phases_seen, runner.prompts)
+                if phase == "review" and cure_obligation in p]) == 1
 
 
 @pytest.mark.parametrize("how, adjudication, parked_as", [
