@@ -8227,7 +8227,8 @@ def insert_cure_tasks(run: "RunDir", approach: int, blocking: list,
                       phase: str | None = None,
                       pre_cure_repo_heads: dict | None = None,
                       probe_attempt: str | None = None,
-                      probe_positions: list | None = None) -> list:
+                      probe_positions: list | None = None,
+                      mark: dict | None = None) -> list:
     """Task 009 (PRD requirement C.1, #141; cured under task 006, C.1
     finding 4): append exactly one cure task per entry of `blocking` (in
     finding order) to `tasks.json` and return exactly one id per entry.
@@ -8498,7 +8499,21 @@ def insert_cure_tasks(run: "RunDir", approach: int, blocking: list,
     edge apply only when the freeze task sits in the cure task's own phase
     or a later one: an edge from an earlier phase onto a later phase's task
     would wait on a gate the cure itself keeps closed.
+
+    `mark` (v0.46) says which accepted answer this pass carries out. It goes
+    into `carriedOutAnswer` with the tasks, in one write, with their ids. One
+    that has ids already is the mark of a pass whose tasks are on disk: the
+    engine died there, so only the lineage entry is made up for.
     """
+    if mark is not None and "taskIds" in mark:
+        ours = mark["findings"]
+        if ours and not any(entry.get("findings") == ours for entry in
+                            read_cure_lineage(run.root)["passes"]):
+            record_cure_pass_lineage(
+                run.root, approach=approach, pre_cure_head=pre_cure_head,
+                findings_by_cure_task_id=ours, kind=pass_kind,
+                plan_phase=phase, pre_cure_repo_heads=pre_cure_repo_heads)
+        return list(mark["taskIds"])
     data = run.read_tasks()
     tasks = data.setdefault("tasks", [])
     phase_ids = plan_phase_ids(data)
@@ -8896,6 +8911,9 @@ def insert_cure_tasks(run: "RunDir", approach: int, blocking: list,
                      cureTaskIds=list(cure_task_ids_this_pass))
             if tid not in inserted:
                 inserted.append(tid)
+    if mark is not None:
+        data["carriedOutAnswer"] = {**mark, "taskIds": inserted,
+                                    "findings": pass_findings}
     if inserted:
         run.write_tasks(data)
     if pass_findings:
@@ -13959,6 +13977,12 @@ class RunDir:
             record = {**self.read_answers(), **patch}
             privsep.write_protected_json(self.answers_file, {
                 k: v for k, v in record.items() if v is not None})
+
+    def forget_answer(self, seal: str) -> None:
+        """Drop the accepted answer `seal`, if it is still the one on record."""
+        with self._answers_lock:
+            if (self.read_answers().get("answered") or {}).get("seal") == seal:
+                self.update_answers(answered=None)
 
     def _forget_answered_tasks(self, data: dict) -> None:
         """A task that leaves `failed` starts over: an answer to its park for

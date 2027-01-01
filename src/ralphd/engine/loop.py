@@ -902,6 +902,10 @@ class LoopSupervisor:
         # out (`_answer_to_carry_out`), and whether this episode found a park.
         self._opening_answer: dict | None = None
         self._restored_park = False
+        # The seal of the findings answer that is being carried out, and
+        # whether a prior process had started on it (`_spend_answer`).
+        self._carrying_out: str | None = None
+        self._carried_out_again = False
         # v0.42 B.3: the kind of the opening park an `amend --reopen` ruling
         # released before `_resume_point` ran (`_release_park_for_reopened`).
         self._opening_park_released_by_reopen: str | None = None
@@ -2220,31 +2224,13 @@ class LoopSupervisor:
                     "<reason>`, `--status validated|skipped` or `--reopen` "
                     "settle the petitioned task -- or answer without "
                     "waiving every finding (the park stays held)")
-        note_text = (note or "").strip()
-        waiver_files = []
-        for finding in plan.waived:
-            waiver_files.append(self.run.add_waiver(
-                clause=str(finding.get("clause") or "").strip()
-                or "(no clause)",
-                finding=str(finding.get("text") or "").strip()
-                or str(finding.get("clause") or "(no finding text)"),
-                judge=judge, note=note_text, principal=principal))
-        ruling_file = (self.run.add_ruling(note_text, note_name,
-                                           principal=principal)
-                       if note_text else None)
-        if plan.outcome == answering.OUTCOME_CURE:
-            self.set_cure_pass_ceiling(
-                self._cure_rounds_allowed(approach) + plan.cure_rounds)
-        if plan.approaches_granted:
-            self.set_max_approaches(
-                int(self.cfg.max_approaches) + plan.approaches_granted)
         record = {
             "outcome": plan.outcome, "judge": judge, "approach": approach,
             "waived": [f.get("id") for f in plan.waived],
             "accepted": [f.get("id") for f in plan.accepted],
             "cureRounds": plan.cure_rounds,
             "approachesGranted": plan.approaches_granted,
-            "waiverFiles": waiver_files, "rulingFile": ruling_file,
+            "waiverFiles": [], "rulingFile": None,
         }
         if isinstance(question, dict) and question.get("planPhase"):
             record["planPhase"] = question["planPhase"]
@@ -2256,7 +2242,20 @@ class LoopSupervisor:
         if principal is not None:
             record["principal"] = principal
         record.update(self._question_ref(question))
-        self._accept_answer(question, record)
+        writes = {
+            "note": (note or "").strip(), "noteName": note_name,
+            "waive": [{
+                "clause": str(f.get("clause") or "").strip() or "(no clause)",
+                "finding": str(f.get("text") or "").strip()
+                or str(f.get("clause") or "(no finding text)")}
+                for f in plan.waived]}
+        if plan.outcome == answering.OUTCOME_CURE:
+            writes["cureRoundsAllowed"] = (
+                self._cure_rounds_allowed(approach) + plan.cure_rounds)
+        if plan.approaches_granted:
+            writes["maxApproaches"] = (
+                int(self.cfg.max_approaches) + plan.approaches_granted)
+        self._accept_answer(question, record, writes)
         self.run.update_status(inputAnswer=record)
         self.run.emit("input.answered", **record)
         self.resume()
@@ -2283,21 +2282,6 @@ class LoopSupervisor:
                 "record; send a non-empty `--note-file` or answer without "
                 "one (the park stays held)")
         return note.strip()
-
-    def _record_park_answer(self, record: dict, note_text: str | None,
-                                 note_name: str | None,
-                                 principal: str | None) -> None:
-        """Put on the answer record of a special-kind park who sent the
-        answer, when the request named one, then record the validated note as
-        a ruling under `rulings/` and carry its file name as `rulingFile`
-        (only when a note was sent: an answer with neither keeps its exact
-        payload)."""
-        if principal is not None:
-            record["principal"] = principal
-        if note_text is None:
-            return
-        record["rulingFile"] = self.run.add_ruling(note_text, note_name,
-                                                   principal=principal)
 
     def _answer_petition_hold(self, question: dict, secret_handled: bool,
                               note: str | None = None,
@@ -2326,8 +2310,8 @@ class LoopSupervisor:
                   "heldTaskIds": [e.get("taskId") for e in
                                   question.get("heldTasks") or []],
                   **self._question_ref(question)}
-        self._record_park_answer(record, note_text, note_name, principal)
-        self._accept_answer(question, record)
+        self._accept_park_answer(question, record, note_text, note_name,
+                                 principal)
         self.run.emit("input.answered", **record)
         self.resume()
         return record
@@ -2359,11 +2343,11 @@ class LoopSupervisor:
                   "approach": question.get("approach"),
                   "tasks": list(question.get("tasks") or []),
                   **self._question_ref(question)}
-        self._record_park_answer(record, note_text, note_name, principal)
         # a release by `amend --reopen` is a ruling, not an answer: it decides
         # nothing further, and the worker re-reads the plan
-        self._accept_answer(question, record, **(
-            {} if by_reopen else self._dead_end_decision(question)))
+        self._accept_park_answer(
+            question, record, note_text, note_name, principal,
+            **({} if by_reopen else self._dead_end_decision(question)))
         self.run.emit("input.answered", **record)
         self._clear_dead_end()
         self.resume()
@@ -2394,8 +2378,8 @@ class LoopSupervisor:
                   "kind": state.VERIFIED_UNCHANGED_KIND,
                   "approach": question.get("approach"),
                   **self._question_ref(question)}
-        self._record_park_answer(record, note_text, note_name, principal)
-        self._accept_answer(question, record)
+        self._accept_park_answer(question, record, note_text, note_name,
+                                 principal)
         self.run.emit("input.answered", **record)
         self.resume()
         return record
@@ -2431,26 +2415,74 @@ class LoopSupervisor:
                   "approach": question.get("approach"),
                   "baseSha": question.get("baseSha"),
                   **self._question_ref(question)}
-        self._record_park_answer(record, note_text, note_name, principal)
-        self._accept_answer(question, record)
+        self._accept_park_answer(question, record, note_text, note_name,
+                                 principal)
         self.run.update_status(**{self.COMMIT_SECRET_SCAN_STATUS_KEY: None})
         self.run.emit("input.answered", **record)
         self.resume()
         return record
 
-    def _accept_answer(self, question: dict, record: dict,
+    def _accept_park_answer(self, question: dict, record: dict,
+                            note_text: str | None, note_name: str | None,
+                            principal: str | None, **decided) -> None:
+        """Accept the answer to a park of a special kind: with who sent it,
+        and with its validated note, when there is one."""
+        if principal is not None:
+            record["principal"] = principal
+        self._accept_answer(question, record, {
+            "note": note_text, "noteName": note_name}, **decided)
+
+    def _accept_answer(self, question: dict, record: dict, writes: dict,
                        **decided) -> None:
         """The ONE write that accepts an answer: `record`, bound to this run,
         its approach and the question, together with what it decides, in the
         engine's protected record. `status.json` and the event log only report
         it: after a restart nothing else releases the park. The entry is
-        sealed, so one that lost or changed any part never counts."""
-        self.run.update_answers(answered=answering.sealed({
+        sealed, so one that lost or changed any part never counts. `writes`,
+        what the answer puts in the run's own files, is made after it, so an
+        answer that was not accepted leaves nothing behind."""
+        entry = answering.sealed({
             "runId": self.cfg.run_id,
             "approach": record.get("approach"),
             "questionId": question.get("questionId"),
             "judge": question.get("judge"),
-            "answer": record}), **decided)
+            "answer": record, "writes": writes})
+        self.run.update_answers(answered=entry, **decided)
+        self._write_answer(entry)
+
+    def _write_answer(self, entry: dict, again: bool = False) -> None:
+        """Make the writes of an accepted answer (its waivers, its note as a
+        ruling, the allowances it sets) and name the files in its record.
+        `again`: a prior process may have made some of them; those stand."""
+        record, writes = entry["answer"], entry.get("writes") or {}
+        principal = record.get("principal")
+
+        def stored(entries: list[dict], **wanted) -> str | None:
+            return next((e["file"] for e in entries if again and all(
+                e.get(k) == v for k, v in wanted.items())), None)
+
+        note = writes.get("note") or ""
+        waive = [{**w, "judge": str(record.get("judge")), "note": note}
+                 for w in writes.get("waive") or []]
+        if waive:
+            record["waiverFiles"] = [
+                stored(self.run.waiver_entries(), **w)
+                or self.run.add_waiver(**w, principal=principal)
+                for w in waive]
+        if note:
+            record["rulingFile"] = (
+                stored(self.run.ruling_entries(), text=note)
+                or self.run.add_ruling(note, writes.get("noteName"),
+                                       principal=principal))
+        rounds = writes.get("cureRoundsAllowed")
+        if rounds is not None:
+            # a top-up that came after the answer stands too
+            self.set_cure_pass_ceiling(max(rounds, self._cure_rounds_allowed(
+                int(record["approach"])) if again else rounds))
+        approaches = writes.get("maxApproaches")
+        if approaches is not None:
+            self.set_max_approaches(
+                max(approaches, int(self.cfg.max_approaches)))
 
     def _dead_end_decision(self, question: dict) -> dict:
         """What a bare answer to a `dead_end` park decides beyond the release:
@@ -2482,35 +2514,88 @@ class LoopSupervisor:
             return entry
         return None
 
+    # In `tasks.json`: what carried out the accepted answer whose seal is
+    # `answer`, in the same write as the work itself.
+    CARRIED_OUT_KEY = "carriedOutAnswer"
+
     def _answer_to_carry_out(self, parked: dict | None,
-                             approach) -> dict | None:
+                             opening: dict) -> dict | None:
         """The accepted answer a starting episode has to carry out: the one
         to the question it finds parked, or a findings answer whose park was
-        already released when the engine died. Any other entry is spent."""
+        already released when the engine died and whose outcome is not on
+        disk yet. Any other entry is spent."""
         entry = self._accepted_answer()
-        if entry is not None:
-            if parked is None:
-                # only a findings answer (no `kind`) has work after release
-                if ("kind" not in entry["answer"]
-                        and entry.get("approach") == approach):
-                    return entry
-            elif (entry.get("questionId")
-                    and entry.get("questionId") == parked.get("questionId")
-                    and entry.get("approach") == parked.get("approach")):
-                return entry
-            self._answer_carried_out()
+        if entry is None:
+            return None
+        approach = opening.get("approach") or 1
+        outcome = entry["answer"].get("outcome")
+        mark = self._answer_mark(entry["seal"])
+        if mark is not None and not (
+                outcome == answering.OUTCOME_CURE and "taskIds" in mark):
+            due = False
+        elif parked is not None:
+            due = bool(entry.get("questionId")
+                       and entry.get("questionId") == parked.get("questionId")
+                       and entry.get("approach") == parked.get("approach"))
+        else:
+            # only a findings answer (no `kind`) has work after the release
+            due = ("kind" not in entry["answer"]
+                   and (outcome, opening.get("state")) != (
+                       answering.OUTCOME_VERIFIED, "succeeded")
+                   and (entry.get("approach") == approach
+                        or self._replan_answered(entry, approach)))
+        if due:
+            self._write_answer(entry, again=True)
+            return entry
+        self._answer_carried_out()
         return None
 
+    def _replan_answered(self, entry: dict, approach) -> bool:
+        """Whether the replan this answer chose had reached planning on the
+        next approach."""
+        before = entry.get("approach")
+        return (entry["answer"].get("outcome")
+                == answering.OUTCOME_NEXT_APPROACH
+                and isinstance(before, int) and approach == before + 1
+                and self._archived_approach_awaiting_replan(before))
+
+    def _answer_mark(self, seal: str | None, **facts) -> dict | None:
+        """What the task record says the answer `seal` led to. With `facts`:
+        the mark to write with that work, or the one already there."""
+        if seal is None:
+            return None
+        mark = self.run.read_tasks().get(self.CARRIED_OUT_KEY)
+        if (isinstance(mark, dict) and mark.get("answer") == seal
+                and ("taskIds" in mark or not facts)):
+            return mark
+        return {"answer": seal, **facts} if facts else None
+
+    def _mark_answer(self, data: dict) -> None:
+        """Say in `data`, about to be written, that the answer being carried
+        out led to it."""
+        if self._carrying_out is not None:
+            data[self.CARRIED_OUT_KEY] = {"answer": self._carrying_out}
+
     def _take_input_answer(self) -> dict | None:
-        """The accepted findings answer, now spent (None when the park was
-        released some other way, e.g. an abort; a park of a special kind
-        decides everything as it is accepted)."""
+        """The accepted findings answer to carry out now (None when the park
+        was released some other way, e.g. an abort; a park of a special kind
+        decides everything as it is accepted). Its entry stays until what it
+        chose is on disk (`_spend_answer`): an engine that dies before that
+        carries it out after the restart."""
         entry = self._accepted_answer()
         if entry is None or "kind" in entry["answer"]:
             return None
         self.run.update_status(inputAnswer=None)
-        self._answer_carried_out()
+        self._carrying_out = entry["seal"]
         return entry["answer"]
+
+    def _spend_answer(self) -> None:
+        """What the answer being carried out chose is on disk: it never counts
+        again. An answer accepted since then, to a later question, stays."""
+        seal, self._carrying_out = self._carrying_out, None
+        self._carried_out_again = False
+        if seal is not None:
+            self.run.forget_answer(seal)
 
     def _carry_out_input_answer(self, record: dict) -> tuple:
         """Take the outcome an answer chose, from the judge's own state: the
@@ -5791,6 +5876,17 @@ class LoopSupervisor:
                     "re-reading the plan at the worker"))
             return approach, True, "worker"
         if self._opening_answer is not None:
+            if self._replan_answered(self._opening_answer, approach):
+                answered, self._opening_answer = self._opening_answer, None
+                self._carrying_out = answered["seal"]
+                approach = answered["approach"]
+                self.run.emit(
+                    "log",
+                    message=(
+                        f"resuming existing run-dir state: the accepted answer "
+                        f"that ended approach {approach} has no new plan yet; "
+                        "replanning"))
+                return approach, False, "replan"
             self.run.emit(
                 "log",
                 message=(
@@ -7479,7 +7575,7 @@ class LoopSupervisor:
                       state=AWAITING_INPUT_STATE if parked else "running",
                       resumed=self._resuming_existing_run_dir())
         self._opening_answer = self._answer_to_carry_out(
-            parked, opening_status.get("approach") or 1)
+            parked, opening_status)
         self._restored_park = bool(parked)
         if parked and not self._told_of_park(
                 parked, (self._opening_answer or {}).get("answer")):
@@ -7517,6 +7613,10 @@ class LoopSupervisor:
                 if step == "planning":
                     skip_planning = False
                 kind = outcome[0]
+                if kind == "done" or outcome[1:2] in (("worker",), ("paused",)):
+                    # the run ended, went on to work, or has a new question:
+                    # the answer that led here is carried out
+                    self._spend_answer()
                 if kind == "done":
                     return outcome[1]
                 if kind == "tail":
@@ -12703,8 +12803,10 @@ class LoopSupervisor:
             replan = self.run.read_answers().get(self.GRAPH_REPLAN_KEY)
             if isinstance(replan, dict):
                 ingestion.tasks_doc[self.GRAPH_REPLAN_KEY] = replan.get("id")
+            self._mark_answer(ingestion.tasks_doc)
             self.run.write_tasks(ingestion.tasks_doc)
             self._forget_graph_replan()
+            self._spend_answer()
             # Task 022 (requirement F.1, #222): `PlanIngestionResult.
             # warnings` was accumulated (`normalize_task_tiers`'s
             # degenerate-all-`hard` warning, `normalize_task_
@@ -13063,8 +13165,10 @@ class LoopSupervisor:
         # lowered to what is already used nor a passed deadline turns an
         # equal key into an `exhausted` tail. An operator abort is not a
         # budget change: it still ends the run through the tail below.
+        # A gate that an answer led to, and whose verdict was lost with the
+        # engine, judges again.
         gate_key = self._review_state_key()
-        if (self._abort_reason is None
+        if (self._abort_reason is None and not self._carried_out_again
                 and self._verdict_gate_key_unchanged(approach, gate_key)):
             self.run.emit("phase", phase="verdict_gate", approach=approach)
             return self._park_for_verified_unchanged(
@@ -13470,6 +13574,16 @@ class LoopSupervisor:
             return state.GATE_REJECTION_ENDING_CURE_UNAVAILABLE
         return state.GATE_REJECTION_ENDING_MERITS
 
+    def _emit_cure(self, event: str, **fields) -> None:
+        """Report a cure pass; one that is finished after a restart is
+        reported only if the log does not have it yet."""
+        if self._carried_out_again and any(
+                all(ev.get(k) == fields.get(k)
+                    for k in ("approach", "planPhase", "taskIds"))
+                for ev in state.read_events(self.run.root, types=(event,))):
+            return
+        self.run.emit(event, **fields)
+
     def _take_gate_cure_pass(self, approach: int) -> None:
         """Task 001 (PRD requirement A.1, #192): the consequence of taking
         the peer verdict gate's cure-pass edge -- append one cure task per
@@ -13491,18 +13605,20 @@ class LoopSupervisor:
         """
         findings_list = self._gate_findings() or []
         blocking = [f for f in findings_list if f.get("severity") == "blocking"]
+        new_count = self._gate_cure_passes_for_approach(approach) + 1
+        mark = self._answer_mark(self._carrying_out, count=new_count)
+        new_count = mark["count"] if mark else new_count
         inserted = state.insert_cure_tasks(
             self.run, approach, self._unwaived(blocking),
             pre_cure_head=self._workspace_head_sha(),
-            pre_cure_repo_heads=self._pre_cure_repo_heads())
+            pre_cure_repo_heads=self._pre_cure_repo_heads(), mark=mark)
         status = self.run.read_status()
         cure_passes = dict(status.get("gateCurePasses") or {})
-        new_count = self._gate_cure_passes_for_approach(approach) + 1
         cure_passes[str(approach)] = new_count
         self.run.update_status(gateCurePasses=cure_passes)
-        self.run.emit("approach.gate_cure_pass", approach=approach,
-                      curePasses=new_count, taskIds=inserted,
-                      findings=blocking)
+        self._emit_cure("approach.gate_cure_pass", approach=approach,
+                        curePasses=new_count, taskIds=inserted,
+                        findings=blocking)
         self._register_pre_review_gate(approach, "verdict_gate", inserted)
 
     def _gate_operator_input_needed_escalation_text(
@@ -19786,6 +19902,8 @@ class LoopSupervisor:
         data = self.run.read_tasks()
         for path in paths:
             state.append_phase_record(data, pid, path)
+        if after is not None:
+            self._mark_answer(data)
         if passed and held:
             # PRD v0.37 requirement C.4: a passing verdict is not honoured
             # while an unsettled steer, a steering-origin or review-cure-
@@ -19908,39 +20026,45 @@ class LoopSupervisor:
         probe_attempt, probe_positions = (
             self._phase_record_probe_info(pid, cured) if judge == "review"
             else (None, None))
+        new_count = (self._cure_passes_for_approach(approach)
+                     if judge == "review"
+                     else self._gate_cure_passes_for_approach(approach)) + 1
+        entry = state.phase_entry(self.run.read_tasks(), pid) or {}
+        try:
+            rounds = int(entry.get("rounds") or 0) + 1
+        except (TypeError, ValueError):
+            rounds = 1
+        mark = self._answer_mark(
+            self._carrying_out, count=new_count, rounds=rounds)
+        if mark:
+            new_count, rounds = mark["count"], mark["rounds"]
         inserted = state.insert_cure_tasks(
             self.run, approach, cured,
             pre_cure_head=self._workspace_head_sha(), phase=pid,
             pre_cure_repo_heads=self._pre_cure_repo_heads(),
-            probe_attempt=probe_attempt, probe_positions=probe_positions)
+            probe_attempt=probe_attempt, probe_positions=probe_positions,
+            mark=mark)
         key = "curePasses" if judge == "review" else "gateCurePasses"
         status = self.run.read_status()
         counter = dict(status.get(key) or {})
-        new_count = (self._cure_passes_for_approach(approach)
-                     if judge == "review"
-                     else self._gate_cure_passes_for_approach(approach)) + 1
         counter[str(approach)] = new_count
         self.run.update_status(**{key: counter})
         data = self.run.read_tasks()
         entry = state.phase_entry(data, pid)
         if entry is not None:
-            try:
-                rounds = int(entry.get("rounds") or 0)
-            except (TypeError, ValueError):
-                rounds = 0
-            entry["rounds"] = rounds + 1
+            entry["rounds"] = rounds
         state.set_phase_gate(data, pid, state.PHASE_GATE_CLOSED)
         self.run.write_tasks(data)
-        self.run.emit(
+        self._emit_cure(
             "approach.cure_pass" if judge == "review"
             else "approach.gate_cure_pass",
             approach=approach, curePasses=new_count, taskIds=inserted,
             findings=blocking, planPhase=pid)
         extra = {"edge": edge} if edge else {}
-        self.run.emit("phase_gate.rejected", planPhase=pid,
-                      approach=approach, round=round_, judge=judge,
-                      blockingFindings=len(blocking), taskIds=inserted,
-                      **extra)
+        self._emit_cure("phase_gate.rejected", planPhase=pid,
+                        approach=approach, round=round_, judge=judge,
+                        blockingFindings=len(blocking), taskIds=inserted,
+                        **extra)
         self._register_pre_review_gate(
             approach, judge, inserted, plan_phase=pid)
         return inserted
@@ -20913,11 +21037,12 @@ class LoopSupervisor:
             kind = entry["answer"].get("kind")
             if kind == state.DEAD_END_KIND:
                 self._clear_dead_end()
+            elif kind == "secret":
+                self.run.update_status(
+                    **{self.COMMIT_SECRET_SCAN_STATUS_KEY: None})
             self.resume()
+            self._carried_out_again = kind is None
             if kind is not None:
-                if kind == "secret":
-                    self.run.update_status(
-                        **{self.COMMIT_SECRET_SCAN_STATUS_KEY: None})
                 return self._leave_released_park(kind, entry.get("judge"))
         elif not self.budget_left() and not (
                 self._abort_reason is None
@@ -21092,6 +21217,7 @@ class LoopSupervisor:
             "verdict_gate" if record.get("judge") == "verdict_gate"
             else "review", str(record.get("outcome")))
         if outcome[:2] == ("advance", "paused"):
+            self._spend_answer()
             return await self._step_paused()
         return outcome
 
@@ -21670,25 +21796,28 @@ class LoopSupervisor:
             mid_run=mid_run, accepted=True) or []
         blocking = [f for f in findings_list if f.get("severity") == "blocking"]
         cured = self._unwaived(blocking)
+        new_count = self._cure_passes_for_approach(approach) + 1
+        mark = self._answer_mark(self._carrying_out, count=new_count)
+        new_count = mark["count"] if mark else new_count
         inserted = state.insert_cure_tasks(
             self.run, approach, cured,
             pre_cure_head=self._workspace_head_sha(),
             pre_cure_repo_heads=self._pre_cure_repo_heads(),
             probe_attempt=self._accepted_review_probe_attempt(),
-            probe_positions=state.finding_positions(findings_list, cured))
+            probe_positions=state.finding_positions(findings_list, cured),
+            mark=mark)
         status = self.run.read_status()
         cure_passes = dict(status.get("curePasses") or {})
-        new_count = self._cure_passes_for_approach(approach) + 1
         cure_passes[str(approach)] = new_count
         blocking_before = sorted(self._cure_pass_blocking_clauses(approach))
         blocking_after = sorted(findings.blocking_finding_clauses(findings_list))
         cure_blocking = dict(status.get("cureBlocking") or {})
         cure_blocking[str(approach)] = blocking_after
         self.run.update_status(curePasses=cure_passes, cureBlocking=cure_blocking)
-        self.run.emit("approach.cure_pass", approach=approach,
-                      curePasses=new_count, taskIds=inserted,
-                      findings=blocking, blockingBefore=blocking_before,
-                      blockingAfter=blocking_after, passNumber=new_count)
+        self._emit_cure("approach.cure_pass", approach=approach,
+                        curePasses=new_count, taskIds=inserted,
+                        findings=blocking, blockingBefore=blocking_before,
+                        blockingAfter=blocking_after, passNumber=new_count)
         if not mid_run:
             # PRD v0.43 A.3: a mid-plan review's pass never runs the gate.
             self._register_pre_review_gate(approach, "review", inserted)
@@ -24671,10 +24800,13 @@ class LoopSupervisor:
         cures = pre_review_gate.pass_cure_task_ids(
             inserted, state.read_cure_lineage(self.run.root)["passes"],
             approach=approach)
-        if not cures:
+        recorded = self.run.read_status().get(pre_review_gate.STATUS_KEY)
+        if not cures or (self._carried_out_again and any(
+                e.get("cureTaskIds") == cures
+                for e in (recorded or {}).values())):
             return
         gates, _ = pre_review_gate.register(
-            self.run.read_status().get(pre_review_gate.STATUS_KEY),
+            recorded,
             approach=approach, judge=judge, plan_phase=plan_phase,
             cure_task_ids=cures, held_task_ids=inserted)
         self.run.update_status(**{pre_review_gate.STATUS_KEY: gates})
