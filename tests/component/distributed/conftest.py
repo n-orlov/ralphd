@@ -251,7 +251,7 @@ def launch_grants():
 
 
 # the modules that judge the format marks themselves: nothing is marked for them
-_JUDGE_MARKS = frozenset({"test_dist_format_marks", "test_dist_format_value"})
+_JUDGE_MARKS = frozenset({"test_dist_format_marks", "test_dist_format_value", "test_dist_format_value_kills"})
 
 
 @pytest.fixture(autouse=True)

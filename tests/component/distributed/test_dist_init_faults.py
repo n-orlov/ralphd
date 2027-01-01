@@ -1,6 +1,7 @@
 """`--init` (A.3) over stores that are there, with one operation that fails: while it reads them, which is
 never taken for a store that is missing, and in each later step of a retry. An error on a file that is
-open counts whatever it says, "not found" and that of closing it too.
+open counts whatever it says, "not found" and that of closing it too. The retries of the other half of what
+is left: `test_dist_init_retry_faults.py`.
 """
 
 from __future__ import annotations
@@ -27,7 +28,7 @@ from tests.component.distributed.test_dist_init import (
     only_in_the_wal,
 )
 from tests.component.distributed.test_dist_init_retry import LEFT as UNFINISHED
-from tests.component.distributed.test_dist_init_retry import SLICES, left_by_the_first
+from tests.component.distributed.test_dist_init_retry import left_by_the_first
 from tests.component.distributed.test_dist_init_retry_named import LEFT as NAMED
 
 # what is there -> how it comes about, and why an `--init` without a fault refuses it, if it does
@@ -101,11 +102,12 @@ def test_a_catalogue_that_cannot_be_copied_is_unreadable(tmp_path, agreeing_stor
 
 # a second failure: each step of the retry that comes after the reading
 LEFT = {**UNFINISHED, "both-stores-named": NAMED["both-stores-named"]}
+SLICES = 8  # the points of one of them are dealt into this many items
+# those of this module; the others are in `test_dist_init_retry_faults.py`
+HERE = ("a-mark-alone", "the-journals-temporary-file")
 
 
-@pytest.mark.parametrize("part", range(SLICES))
-@pytest.mark.parametrize("which", LEFT)
-def test_a_retry_with_a_step_that_fails_is_finished_by_the_next(tmp_path, agreeing_stores, which, part):
+def a_step_that_fails(tmp_path, agreeing_stores, which: str, part: int) -> None:
     left = left_by_the_first(tmp_path / "left", LEFT[which])
     agreeing_stores.crashed(left.paths.catalogue)  # copied as it is, and never finished itself
     ids = left.ids()
@@ -130,3 +132,15 @@ def test_a_retry_with_a_step_that_fails_is_finished_by_the_next(tmp_path, agreei
         assert world.fs.steps[k - 1] == steps[k - 1]
         assert world.ids() == ids, f"{errno.errorcode[code]} at step {k} {steps[k - 1]}"
         world.finished(world.again(), ids)
+
+
+@pytest.mark.parametrize("part", range(SLICES))
+@pytest.mark.parametrize("which", HERE)
+def test_a_retry_with_a_step_that_fails_is_finished_by_the_next(tmp_path, agreeing_stores, which, part):
+    a_step_that_fails(tmp_path, agreeing_stores, which, part)
+
+
+def test_every_retry_with_faults_has_its_module():
+    from tests.component.distributed import test_dist_init_retry_faults as others
+
+    assert [*HERE, *others.HERE] == list(LEFT)

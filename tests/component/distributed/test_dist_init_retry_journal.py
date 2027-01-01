@@ -7,18 +7,16 @@ import pytest
 
 from tests.component.distributed.test_dist_init_retry import (
     LEFT,
-    LOSSES,
-    SLICES,
     interrupted_at_each_step,
+    retries,
 )
 
 pytestmark = pytest.mark.component
 
-WHICH = "the-journals-temporary-file"
+# what this module runs
+WHICHES, LOSSES_HERE = ("the-journals-temporary-file",), ("killed", "power-lost")
 
 
-@pytest.mark.parametrize("part", range(SLICES))
-@pytest.mark.parametrize("loss", LOSSES.values(), ids=LOSSES)
-@pytest.mark.parametrize("which", [WHICH])
+@retries(WHICHES, LOSSES_HERE)
 def test_a_retry_that_is_interrupted_at_each_step_is_finished_by_the_next(tmp_path, which, loss, part):
     interrupted_at_each_step(tmp_path, LEFT[which], loss, part)

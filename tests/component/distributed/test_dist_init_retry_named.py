@@ -1,20 +1,19 @@
 """A retry of `--init` (A.3) over stores that have their names: it removes them in order and makes them
 anew, and interrupted a second time at each of its steps it is finished by the next, with the same two
-ids. Over an unfinished store: `test_dist_init_retry.py`.
+ids. Here the retry is killed over two stores that have their names; with a power loss:
+`test_dist_init_retry_named_power_lost.py`; over a renamed ready mark: `test_dist_init_retry_renamed.py`;
+over an unfinished store: `test_dist_init_retry.py`.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
 
-import pytest
-
 from tests.component.distributed.test_dist_init import NAMING
 from tests.component.distributed.test_dist_init_retry import (
-    LOSSES,
-    SLICES,
     interrupted_at_each_step,
     left_by_the_first,
+    retries,
 )
 
 # the step at which the first `--init` was killed: after the catalogue's name, and after the ready
@@ -25,9 +24,11 @@ LEFT = {
 }
 
 
-@pytest.mark.parametrize("part", range(SLICES))
-@pytest.mark.parametrize("loss", LOSSES.values(), ids=LOSSES)
-@pytest.mark.parametrize("which", LEFT)
+# what this module runs
+WHICHES, LOSSES_HERE = ("both-stores-named",), ("killed",)
+
+
+@retries(WHICHES, LOSSES_HERE)
 def test_a_retry_that_is_interrupted_at_each_step_is_finished_by_the_next(tmp_path, which, loss, part):
     interrupted_at_each_step(tmp_path, LEFT[which], loss, part)
 

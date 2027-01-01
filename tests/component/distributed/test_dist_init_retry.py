@@ -1,11 +1,13 @@
 """A retry of `--init` (A.3) over an unfinished store, interrupted a second time at each of its steps: the
-`--init` after it ends as one without a kill, with the same two ids. Here over a mark alone; over
-an unfinished journal or catalogue: `test_dist_init_retry_journal.py` and `test_dist_init_retry_catalogue.py`;
-over stores that have their names: `test_dist_init_retry_named.py`.
+`--init` after it ends as one without a kill, with the same two ids. Here over a mark alone, the retry
+killed. Each store and each loss has its module, `test_dist_init_retry_*.py`, and
+`test_every_retry_has_its_module` holds the list.
 """
 
 from __future__ import annotations
 
+import itertools
+import sys
 from pathlib import Path
 
 import pytest
@@ -40,7 +42,9 @@ LEFT = {
 }
 # the second interruption: a kill, or a power loss
 LOSSES = {"killed": None, "power-lost": LOST}
-SLICES = 8  # the points of a retry are dealt into this many items
+SLICES = 16  # the points of a retry are dealt into this many items
+# what this module runs
+WHICHES, LOSSES_HERE = ("a-mark-alone",), ("killed",)
 
 
 def left_by_the_first(root: Path, left: tuple) -> World:
@@ -72,15 +76,33 @@ def interrupted_at_each_step(root: Path, left: tuple, loss, part: int) -> None:
         world.finished(world.again(), ids)
 
 
-@pytest.mark.parametrize("part", range(SLICES))
-@pytest.mark.parametrize("loss", LOSSES.values(), ids=LOSSES)
-@pytest.mark.parametrize("which", ["a-mark-alone"])
+def retries(whiches: tuple[str, ...], losses: tuple[str, ...]):
+    """The marks of the test of one module: `whiches` of what is left, under `losses`, in every slice."""
+
+    def mark_the(test):
+        test = pytest.mark.parametrize("which", whiches)(test)
+        test = pytest.mark.parametrize("loss", [LOSSES[name] for name in losses], ids=losses)(test)
+        return pytest.mark.parametrize("part", range(SLICES))(test)
+
+    return mark_the
+
+
+@retries(WHICHES, LOSSES_HERE)
 def test_a_retry_that_is_interrupted_at_each_step_is_finished_by_the_next(tmp_path, which, loss, part):
     interrupted_at_each_step(tmp_path, LEFT[which], loss, part)
 
 
-def test_every_unfinished_store_has_its_module():
+def test_every_retry_has_its_module():
     from tests.component.distributed import test_dist_init_retry_catalogue as catalogue
+    from tests.component.distributed import (
+        test_dist_init_retry_catalogue_power_lost as catalogue_lost,
+    )
     from tests.component.distributed import test_dist_init_retry_journal as journal
+    from tests.component.distributed import test_dist_init_retry_mark_power_lost as mark_lost
+    from tests.component.distributed import test_dist_init_retry_named as named
+    from tests.component.distributed import test_dist_init_retry_named_power_lost as named_lost
+    from tests.component.distributed import test_dist_init_retry_renamed as renamed
 
-    assert ["a-mark-alone", journal.WHICH, catalogue.WHICH] == list(LEFT)
+    modules = (sys.modules[__name__], mark_lost, journal, catalogue, catalogue_lost, named, named_lost, renamed)
+    run = [pair for one in modules for pair in itertools.product(one.WHICHES, one.LOSSES_HERE)]
+    assert sorted(run) == sorted(itertools.product([*LEFT, *named.LEFT], LOSSES))
