@@ -13375,6 +13375,26 @@ def correlated(correlation_id: str | None):
         _CORRELATION.reset(token)
 
 
+def _is_approach(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+# What each decision beside the accepted answer in `answers.json` looks like
+# (`RunDir.read_answers`); the answer itself is sealed (`answer.whole`).
+_DECISION_SHAPES: dict[str, Callable[[object], bool]] = {
+    "graphFaultApproaches": lambda value: isinstance(value, list) and all(
+        map(_is_approach, value)),
+    "graphReplan": lambda value: (
+        isinstance(value, dict) and _is_approach(value.get("approach"))
+        and isinstance(value.get("owed"), bool)
+        and isinstance(value.get("note"), str)
+        and isinstance(value.get("id"), str) and bool(value["id"])),
+    "exhausted": lambda value: isinstance(value, list) and all(
+        isinstance(pair, list) and len(pair) == 2 and _is_approach(pair[0])
+        and isinstance(pair[1], str) for pair in value),
+}
+
+
 @dataclass
 class RunDir:
     """Layout of /run and helpers over it. Engine-owned."""
@@ -13918,14 +13938,19 @@ class RunDir:
 
     def read_answers(self) -> dict:
         """The record of decisions; `{}` when it is missing or damaged, so
-        that a park then stands and is answered again."""
+        that a park then stands and is answered again. A decision beside the
+        answer that lost its shape is missing too."""
         try:
             with (privsep.root_for_write() if privsep.separated()
                   else contextlib.nullcontext()):
                 doc = read_json(self.answers_file)
         except (OSError, ValueError, RecursionError):
             return {}
-        return doc if isinstance(doc, dict) else {}
+        if not isinstance(doc, dict):
+            return {}
+        return {key: value for key, value in doc.items()
+                if key not in _DECISION_SHAPES
+                or _DECISION_SHAPES[key](value)}
 
     def update_answers(self, **patch) -> None:
         """Change the record in ONE write (a `None` value drops its key), so

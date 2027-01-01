@@ -13,6 +13,7 @@ import json
 
 import pytest
 
+from ralphd.engine import answer as answering
 from ralphd.engine import findings
 from ralphd.engine.state import atomic_write_json
 from tests.component.engine.test_dead_end_parks import GraphHats, faulty_plan
@@ -199,6 +200,102 @@ def test_a_record_of_another_answer_or_a_damaged_one_releases_nothing(
         "succeeded")
 
 
+def damaged_entries(entry: dict):
+    """`entry` with each of its parts missing, and with each one changed."""
+    for where in ((), ("answer",)):
+        for key in (entry["answer"] if where else entry):
+            for change in ("missing", "changed"):
+                broken = json.loads(json.dumps(entry))
+                part = broken["answer"] if where else broken
+                if change == "missing":
+                    del part[key]
+                else:
+                    part[key] = "damaged"
+                yield (*where, key, change), broken
+
+
+@pytest.mark.parametrize("argv,outcome", [
+    (("--waive", "F1"), "verified"),
+    (("--cure-rounds", "0", "--approaches", "+1"), "next_approach"),
+    ((), "dead_end_released")])
+def test_an_accepted_answer_that_lost_any_part_releases_nothing(
+        parked_run, argv, outcome):
+    """The engine died before the release and the record lost or changed one
+    part of the answer, its outcome among them: nothing is guessed."""
+    park = "findings" if argv else "dead-end"
+    run, calls = PARKS[park](parked_run)
+    run.restart()
+
+    def supervisor(status):
+        run.sup.resume = lambda: None
+        run.cli("answer", run.id, *argv)
+        raise LeftParked
+
+    assert run.drive(supervisor) is None
+    question = run.sup.run.read_status()["inputQuestion"]
+    before = calls()
+    entry = run.sup.run.read_answers()["answered"]
+    assert entry["answer"]["outcome"] == outcome
+
+    broken = dict(damaged_entries(entry))
+    assert answering.whole(entry)
+    assert [what for what, record in broken.items()
+            if answering.whole(record)] == []
+    for what in (("answer", "outcome", "missing"),
+                 ("answer", "outcome", "changed"), ("answer", "missing"),
+                 ("approach", "missing"), ("judge", "changed")):
+        run.sup.run.update_answers(answered=broken[what])
+        stands(run, question, calls, before)
+
+    run.restart()
+    assert run.drive(
+        lambda status: run.cli("answer", run.id, *ANSWERS[park])) == (
+        "succeeded")
+    assert not (run.root / "approaches" / "01").exists()
+
+
+def test_a_findings_answer_damaged_after_the_release_is_asked_again(
+        parked_run):
+    """The engine died between the release and the outcome, and the record lost
+    the outcome: the judge is asked again, no approach is archived."""
+    run, calls = findings_park(parked_run)
+    run.restart()
+
+    def supervisor(status):
+        def dies():
+            raise LeftParked
+
+        run.sup._take_input_answer = dies
+        run.cli("answer", run.id, "--cure-rounds", "0", "--approaches", "+1")
+
+    assert run.drive(supervisor) is None
+    entry = run.sup.run.read_answers()["answered"]
+    del entry["answer"]["outcome"]
+    run.sup.run.update_answers(answered=entry)
+
+    run.restart()
+    assert run.drive() == "succeeded"
+
+    assert calls() == 2
+    assert run.sup.run.read_status()["approach"] == 1
+    assert not (run.root / "approaches" / "01").exists()
+
+
+@pytest.mark.parametrize("key,damage", [
+    ("graphReplan", {"approach": 1, "owed": True}), ("graphReplan", ["owed"]),
+    ("graphFaultApproaches", 1), ("graphFaultApproaches", ["one"]),
+    ("exhausted", 1), ("exhausted", ["001"]), ("exhausted", [[1]])])
+def test_a_damaged_decision_beside_the_answer_counts_as_missing(
+        parked_run, key, damage):
+    run = parked_run([task("001", "failed"), task("002")])
+    run.sup.run.update_answers(answered={"kept": 1}, **{key: damage})
+
+    assert run.sup.run.read_answers() == {"answered": {"kept": 1}}
+    assert run.sup._answered_exhausted() == set()
+    assert run.sup._take_owed_graph_replan() is None
+    run.sup.run.write_tasks(run.sup.run.read_tasks())
+
+
 def test_a_forged_answer_does_not_cover_spent_validation_attempts(parked_run):
     """Row 3: the run parks on a task whose attempts ran out until the record
     says the park was answered; a line in the event log says nothing."""
@@ -245,8 +342,9 @@ def test_a_task_that_leaves_failed_is_no_longer_covered_by_the_answer(
     ("verified_unchanged", "verdict_gate", "verdict_gate")])
 def test_the_record_serves_the_parks_of_every_other_kind(
         parked_run, kind, judge, step):
-    """A forged `input.answered` leaves such a park standing; an accepted
-    answer whose release the engine did not live to make is carried out."""
+    """A forged `input.answered` leaves such a park standing, and so does a
+    damaged record; an accepted answer whose release the engine did not live
+    to make is carried out."""
     run = parked_run([task("001")], peer_verdict_gate=judge == "verdict_gate")
     question = {"kind": kind, "questionId": "the-question", "approach": 1,
                 "judge": judge}
@@ -263,6 +361,15 @@ def test_the_record_serves_the_parks_of_every_other_kind(
 
     run.sup.resume = lambda: None       # the engine dies before the release
     run.sup.answer(secret_handled=kind == "secret")
+    entry = run.sup.run.read_answers()["answered"]
+    for what in ("outcome", "kind"):
+        part = {k: v for k, v in entry["answer"].items() if k != what}
+        run.sup.run.update_answers(answered={**entry, "answer": part})
+        run.restart()
+        assert run.drive() is None
+        assert run.sup.run.read_status()["inputQuestion"] == question
+
+    run.sup.run.update_answers(answered=entry)
     run.restart()
     left: list[tuple] = []
     paused = run.sup._step_paused

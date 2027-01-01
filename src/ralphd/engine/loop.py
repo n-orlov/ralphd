@@ -2443,13 +2443,14 @@ class LoopSupervisor:
         """The ONE write that accepts an answer: `record`, bound to this run,
         its approach and the question, together with what it decides, in the
         engine's protected record. `status.json` and the event log only report
-        it: after a restart nothing else releases the park."""
-        self.run.update_answers(answered={
+        it: after a restart nothing else releases the park. The entry is
+        sealed, so one that lost or changed any part never counts."""
+        self.run.update_answers(answered=answering.sealed({
             "runId": self.cfg.run_id,
             "approach": record.get("approach"),
             "questionId": question.get("questionId"),
             "judge": question.get("judge"),
-            "answer": record}, **decided)
+            "answer": record}), **decided)
 
     def _dead_end_decision(self, question: dict) -> dict:
         """What a bare answer to a `dead_end` park decides beyond the release:
@@ -2474,10 +2475,10 @@ class LoopSupervisor:
         self.run.update_answers(answered=None)
 
     def _accepted_answer(self) -> dict | None:
-        """The entry of the accepted answer that is not carried out yet."""
+        """The entry of the accepted answer that is not carried out yet. A
+        damaged one is none: nothing is released or carried out by it."""
         entry = self.run.read_answers().get("answered")
-        if (isinstance(entry, dict) and entry.get("runId") == self.cfg.run_id
-                and isinstance(entry.get("answer"), dict)):
+        if answering.whole(entry) and entry.get("runId") == self.cfg.run_id:
             return entry
         return None
 

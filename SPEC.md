@@ -1603,7 +1603,11 @@ it releases the park and carries the answer out, without asking or waking anyone
 again. A findings answer whose park was already released is carried out too. A
 missing or damaged record, or an entry bound to anything else, means that the
 park stands and is answered again, as is a question an engine before 0.46 asked
-(it has no id). A park that a restart finds never lapses: its `expiresAt` comes
+(it has no id). An entry that lost or changed any part is damaged: it carries a
+digest of all its parts (`seal`), and nothing is assumed for a part that is gone.
+When a findings park was already released and its entry is damaged, the judge is
+asked again. `exhausted`, `graphReplan` or `graphFaultApproaches` in a wrong
+shape counts as missing. A park that a restart finds never lapses: its `expiresAt` comes
 from `status.json`, so only an answer (or an applied `amend --reopen`, or
 `abort`) ends it. Four `awaiting_input` parks carry no findings and
 never expire: the commit-secret park (`kind: secret`, §4.6), the petition hold

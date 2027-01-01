@@ -27,6 +27,8 @@ keeps the meanings above.
 
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass, field
 
 from . import ladder
@@ -36,6 +38,31 @@ DEFAULT_CURE_ROUNDS = 1
 OUTCOME_VERIFIED = "verified"
 OUTCOME_CURE = "cure"
 OUTCOME_NEXT_APPROACH = "next_approach"
+OUTCOMES = (OUTCOME_VERIFIED, OUTCOME_CURE, OUTCOME_NEXT_APPROACH)
+
+
+def _seal(entry: dict) -> str:
+    body = {k: v for k, v in entry.items() if k != "seal"}
+    return hashlib.sha256(
+        json.dumps(body, sort_keys=True).encode()).hexdigest()
+
+
+def sealed(entry: dict) -> dict:
+    """The record entry of an accepted answer with the digest of all its
+    parts. It shows damage; what keeps the job from forging an entry is where
+    the record lies (`RunDir.answers_file`)."""
+    return {**entry, "seal": _seal(entry)}
+
+
+def whole(entry: object) -> bool:
+    """Whether `entry` is an accepted answer exactly as it was recorded. One
+    with any part missing or changed is no answer, nor is a findings answer
+    (no `kind`) whose outcome this engine does not know: the park stands."""
+    if not isinstance(entry, dict) or entry.get("seal") != _seal(entry):
+        return False
+    answer = entry.get("answer")
+    return isinstance(answer, dict) and (
+        "kind" in answer or answer.get("outcome") in OUTCOMES)
 
 
 class AnswerRefused(Exception):
