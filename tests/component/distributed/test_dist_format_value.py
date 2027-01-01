@@ -25,13 +25,14 @@ from ralphd.testing.distfake import needs
 needs.require_websockets()
 
 from ralphd.dist.launcher import server
-from ralphd.dist.launcher.launcher import Launcher, LauncherRefused
+from ralphd.dist.launcher.launcher import LOCK_FILE, Launcher, LauncherRefused
+from ralphd.dist.lock import try_lock_file
 from ralphd.dist.protocol import codec, engine_records, transport, upgrade
 from ralphd.dist.worker import start as worker_start
-from ralphd.dist.worker.records import WorkerRecords
+from ralphd.dist.worker.records import ENTRY_DIRS, WorkerRecords
 from ralphd.testing.distfake.crashes import KILL, CrashFilesystem, Loss, Point
 from ralphd.testing.distfake.faults import FaultingFilesystem
-from tests.component.distributed.test_dist_format_marks import Installed, Reached, _leave, tree
+from tests.component.distributed.test_dist_format_marks import FRAME, Installed, Reached, _leave, tree
 from tests.component.distributed.test_dist_launcher_reconcile import Node
 from tests.event_wait import scaled
 
@@ -492,7 +493,10 @@ _STEPS = (
     ("b1", "close", 2, errno.EIO, None),
     ("b1", "fsync_dir", 1, errno.EIO, None),
 )
-WHO = ("worker", "launcher")
+# a launcher over a run root that has no lock's file yet, and over one that has
+WHO = ("worker", "launcher", "launcher-again")
+SYNCS = ("open_append", "fsync", "fsync_dir")
+CHANGES = ("make_dir", "create", "create_temp", "write", "rename", "rename_new", "unlink")
 
 
 def _mark_of(who: str, root: Path) -> Path:
@@ -533,8 +537,10 @@ def _stopped(who: str, root: Path, fs: FaultingFilesystem, arm=lambda: None) -> 
 def _root(who: str, tmp_path: Path, content: bytes | None) -> Path:
     root = tmp_path / "directory"
     root.mkdir(mode=0o700)
-    if who == "launcher":
+    if who != "worker":
         (root / ".launcher").mkdir()
+    if who == "launcher-again":
+        (root / LOCK_FILE).write_bytes(b"")
     put(_mark_of(who, root), content)
     return root
 
@@ -548,8 +554,7 @@ def test_a_step_of_the_judgement_that_fails_stops_the_process(
 ) -> None:
     root = _root(who, tmp_path, MARKS[found])
     mark = _mark_of(who, root)
-    if (who, step, nth) == ("launcher", "close", 2):
-        nth += 1  # a launcher reads the mark once more, before it makes its lock's file
+    before = tree(root)
     fs = FaultingFilesystem()
     turns: list[str] = []
 
@@ -568,22 +573,178 @@ def test_a_step_of_the_judgement_that_fails_stops_the_process(
     assert len(turns) >= nth, "the step was not reached"
     # before the rename the old mark stays; after it the new one is there and is not relied on
     assert held(mark) == (MARKS["own"] if (found, step) == ("b1", "fsync_dir") else MARKS[found])
+    if reason is not None:
+        assert tree(root) == before, "a refusal made something"
     if found != "a1":
         _judge(who, root, FaultingFilesystem())
         assert mark.read_bytes() == MARKS["own"]
 
 
+def _judged_first(tried: list[tuple[str, str]], mark: Path, found: str) -> None:
+    """Of the operations `tried`, the mark is read whole before anything is synced or changed; one that
+    is this format's is then synced, and its directory, before any other thing."""
+    first = next(n for n, (step, _) in enumerate(tried) if step in SYNCS + CHANGES)
+    read = [step for step, path in tried[:first] if path == str(mark) and step != "lstat"]
+    assert read == ["open_read", "read_open", "close"], f"{tried[first]} came before the mark was judged"
+    if found == "own":
+        assert tried[first : first + 4] == [
+            ("open_append", str(mark)), ("fsync", str(mark)), ("close", str(mark)), ("fsync_dir", str(mark.parent)),
+        ]
+
+
 @pytest.mark.parametrize("found", ["own", "b1"])
-@pytest.mark.parametrize("step", ["open_read", "read_open", "close"])
-def test_a_launchers_second_reading_that_fails_stops_it_too(step: str, found: str, tmp_path) -> None:
-    root = _root("launcher", tmp_path, MARKS[found])
+@pytest.mark.parametrize("form", FORMS)
+def test_a_workers_command_judges_the_mark_before_it_syncs_anything(
+    form: str, found: str, installed, past_the_check, capsys, monkeypatch
+) -> None:
+    installed.as_a1(*WORKER_RECORDS["drained"])
+    for name in ENTRY_DIRS:
+        (installed.state / name).mkdir(exist_ok=True)
+    put(installed.state_mark, MARKS[found])
     fs = FaultingFilesystem()
+    monkeypatch.setattr(worker_start, "WorkerRecords", functools.partial(WorkerRecords, fs=fs))
 
-    def arm() -> None:
-        fs.fail_once(step, str(root / upgrade.RUN_ROOT_MARK), 2, errno.EIO)
+    goes_on(form, installed, past_the_check, capsys)
 
-    assert _stopped("launcher", root, fs, arm) == upgrade.MARK_UNREADABLE
-    assert fs.failed is not None and held(root / upgrade.RUN_ROOT_MARK) == MARKS[found]
+    _judged_first(fs.tried, installed.state_mark, found)
+    # what the process before left is made durable all the same, once the mark is judged
+    assert {str(installed.state / name) for name in ENTRY_DIRS} <= {p for s, p in fs.tried if s == "fsync_dir"}
+
+
+@pytest.mark.parametrize("found", ["own", "b1"])
+@pytest.mark.parametrize("who", WHO)
+def test_the_use_after_a_failed_sync_judges_the_mark_before_it_syncs_anything(
+    who: str, found: str, tmp_path
+) -> None:
+    root = _root(who, tmp_path, MARKS[found])
+    mark = _mark_of(who, root)
+    fs = FaultingFilesystem()
+    fs.fail_once("fsync_dir", str(root), 1, errno.EIO)
+    assert _stopped(who, root, fs) == (upgrade.MARK_UNREADABLE if found == "own" else None)
+    assert mark.read_bytes() == MARKS["own"]
+
+    retried = FaultingFilesystem()
+    _judge(who, root, retried)
+
+    _judged_first(retried.tried, mark, "own")
+
+
+def test_what_a_worker_finds_is_owed_until_its_mark_is_judged(tmp_path) -> None:
+    """A sync that fails after the judgement leaves all of it owed, and so does no judgement at all."""
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    old = WorkerRecords(state)
+    asyncio.run(old.accept({**FRAME, "assignment": "a-1", "run": "run-1"}))
+    put(state / upgrade.STATE_MARK, MARKS["own"])
+    record = next((state / "assignments").iterdir())
+    made_durable = [("fsync", str(record)), ("fsync_dir", str(record.parent))]
+
+    fs = FaultingFilesystem()
+    records = WorkerRecords(state, fs=fs, format_mark=OWN)
+    assert fs.tried == [], "the constructor touched the directory"
+    assert [one["assignment"] for one in records.assignments()] == ["a-1"]
+    assert [one for one in fs.tried if one in made_durable] == made_durable
+
+    records = WorkerRecords(state, fs=fs, format_mark=OWN)
+    fs.fail_once("fsync_dir", str(record.parent), 1, errno.EIO)
+    with pytest.raises(OSError):
+        asyncio.run(records.require_format())
+    fs.tried.clear()
+    assert [one["assignment"] for one in records.assignments()] == ["a-1"]
+    assert [one for one in fs.tried if one in made_durable] == made_durable
+
+
+@pytest.mark.parametrize("who", ["worker", "launcher"])
+def test_a_directory_of_b1_whose_records_cannot_be_synced_is_not_shown_drained(
+    who: str, installed, node, past_the_check, capsys
+) -> None:
+    """A settled record that a power loss may take back shows nothing drained."""
+    fs = FaultingFilesystem()
+    if who == "worker":
+        installed.as_a1(*WORKER_RECORDS["drained"])
+        root, records = installed.state, installed.state / "assignments"
+    else:
+        _leave(node, LAUNCHER_RECORDS["drained"])
+        node.launcher.close()
+        node.launcher = None
+        root, records = node.root, node.root / ".launcher" / "state"
+    mark = _mark_of(who, root)
+    put(mark, MARKS["b1"])
+    before = tree(root)
+    fs.failing = lambda step, path: step == "fsync_dir" and path == str(records)
+
+    assert _stopped(who, root, fs) == upgrade.UNDRAINED
+    assert tree(root) == before
+
+    fs.failing = lambda step, path: False
+    fs.tried.clear()
+    _judge(who, root, fs)
+    assert mark.read_bytes() == MARKS["own"]
+    assert fs.tried.index(("fsync_dir", str(records))) < fs.tried.index(("create_temp", str(mark)))
+
+
+# ---- the launcher's lock in a run root that has none ---------------------------------------------
+
+
+@pytest.mark.parametrize("meanwhile", ["runs", "ended-drained", "ended-undrained"])
+def test_a_launcher_that_comes_meanwhile_has_the_run_root_or_is_judged(meanwhile: str, node) -> None:
+    """Another launcher makes the lock's file after this one's judgement and before its own file has its
+    name: one that runs on refuses this one, and what one that ended has left is judged anew."""
+    _leave(node, LAUNCHER_RECORDS["undrained" if meanwhile == "ended-undrained" else "drained"])
+    node.launcher.close()
+    node.launcher = None
+    mark, lock = root_mark(node), node.root / LOCK_FILE
+    states = node.root / ".launcher" / "state"
+    aside = node.root.parent / "aside"
+    put(mark, MARKS["b1"])
+    lock.unlink()
+    states.rename(aside)  # no launcher has come yet
+    other = []
+
+    class Meanwhile(FaultingFilesystem):
+        def rename_new(self, source: str, target: str) -> None:
+            if target == str(lock) and not other:
+                aside.rename(states)
+                other.append(try_lock_file(str(lock)))
+                if meanwhile != "runs":
+                    other[0].release()
+            super().rename_new(source, target)
+
+    launcher = launcher_of(node.root, fs=Meanwhile())
+    if meanwhile == "ended-drained":
+        launcher.open()
+        launcher.close()
+        assert mark.read_bytes() == MARKS["own"]
+    else:
+        with pytest.raises(LauncherRefused) as caught:
+            launcher.open()
+        assert caught.value.reason == ("launcher_locked" if meanwhile == "runs" else upgrade.UNDRAINED)
+        assert mark.read_bytes() == MARKS["b1"]
+    other[0].release()
+    assert not [path for path in node.root.iterdir() if path.name.endswith(".tmp")]
+
+
+@pytest.mark.parametrize("found", ["own", "b1"])
+@pytest.mark.parametrize("step", ["create_temp", "rename_new"])
+def test_a_launcher_that_cannot_make_its_lock_changes_nothing(step: str, found: str, tmp_path) -> None:
+    root = _root("launcher", tmp_path, MARKS[found])
+    before = tree(root)
+    fs = FaultingFilesystem()
+    fs.fail_once(step, str(root / LOCK_FILE), 1, errno.EIO)
+
+    assert _stopped("launcher", root, fs) is None
+    assert fs.failed is not None
+    after = tree(root)
+    after.pop(str(root)), before.pop(str(root))  # whose own time a temporary file moves
+    assert after == before
+
+    launcher, second = launcher_of(root), launcher_of(root)
+    launcher.open()
+    with pytest.raises(LauncherRefused, match="launcher_locked"):
+        second.open()
+    launcher.close()
+    second.open()
+    second.close()
 
 
 @pytest.mark.parametrize(
@@ -615,8 +776,8 @@ def test_nothing_rests_on_the_new_mark_while_its_directory_is_not_synced(who: st
 
     assert _stopped(who, root, fs, arm) is None
     assert mark.read_bytes() == MARKS["own"]
-    # the second use does not go on either: a worker syncs its directory before it judges the mark
-    assert _stopped(who, root, fs, arm) == (upgrade.MARK_UNREADABLE if who == "launcher" else None)
+    # the second use does not go on either
+    assert _stopped(who, root, fs, arm) == upgrade.MARK_UNREADABLE
 
     fs.failing = lambda step, path: False
     fs.power_loss(Loss(names=names == "kept"))
@@ -644,7 +805,7 @@ def _point(form: str, where: str) -> tuple[Point, int]:
     return {
         "before": (Point("before", "rename", mark, before=True), 1),
         "renamed": (Point("renamed", "rename", mark), 1),
-        # a worker's records sync their directory once before they judge its mark
+        # the drain check of a worker syncs the state directory once, for the records it read
         "synced": (Point("synced", "fsync_dir", mark), 1 if form == "launcher" else 2),
     }[where]
 
@@ -706,13 +867,16 @@ def test_a_worker_killed_at_the_new_mark_ends_as_one_that_was_not(
     assert installed.state_mark.read_bytes() == MARKS["own"]
 
 
+@pytest.mark.parametrize("lock", ["lock-there", "no-lock"])
 @pytest.mark.parametrize("kill", KILLS)
 def test_a_launcher_killed_at_the_new_mark_ends_as_one_that_was_not(
-    kill: str, node, tmp_path, monkeypatch
+    kill: str, lock: str, node, tmp_path, monkeypatch
 ) -> None:
     _leave(node, "cancelled")
     node.launcher.close()
     node.launcher = None
+    if lock == "no-lock":
+        (node.root / LOCK_FILE).unlink()
     put(root_mark(node), MARKS["b1"])
     (node.root / "launcher.json").write_bytes(codec.canonical_dumps({
         "socket": str(tmp_path / "launcher.sock"), "run_root": str(node.root), "engine_command": ["engine"],

@@ -2,7 +2,8 @@
 
 The state directory and the run root each hold a mark of their own, the record ``{"format": n}``. A
 fresh ``--init`` makes both with the directories. The process that keeps a directory, the worker or
-the launcher, judges its mark before anything else [``admit``], by the format that process is of:
+the launcher, judges its mark before it syncs, writes or dials anything [``judge``], by the format that
+process is of:
 
 * `FORMAT`, what the processes are of: a mark is judged by its existence alone. A directory without
   one is a1's and is refused until it is drained, then marked;
@@ -99,20 +100,26 @@ def _confirm(path: str, fs: Filesystem) -> None:
         ) from None
 
 
-def admit(path: str, own: int, undrained: Callable[[], list[str]], fs: Filesystem = REAL) -> None:
-    """Let a process of format `own` keep the directory whose mark is at `path`, or raise `Refused`
-    with nothing changed. `undrained` is the drain check of that directory: each cause that keeps it
-    from being upgraded. One that passes is marked with `own` before this returns. `OSError` where
-    writing that mark fails."""
+def judge(path: str, own: int, undrained: Callable[[], list[str]], fs: Filesystem = REAL) -> bool:
+    """Whether the directory whose mark is at `path` still needs the mark of `own`, for a process of that
+    format that may keep it; `Refused` where it may not. Nothing is changed either way: the mark is read
+    first, and only one that is `own` is made durable. `undrained` is the drain check of that directory:
+    each cause that keeps it from being upgraded."""
     found = look(path, own, fs)
     if found == own:
         _confirm(path, fs)
-        return
+        return False
     if found is None and not is_absent(path, fs):
-        return
+        return False
     if causes := undrained():
         raise Refused(UNDRAINED, b1_refusal(causes) if own >= READ_FORMAT else refusal(causes))
-    write_mark(path, fs, value=own)
+    return True
+
+
+def admit(path: str, own: int, undrained: Callable[[], list[str]], fs: Filesystem = REAL) -> None:
+    """`judge`, and the mark of `own` where the directory needs it. `OSError` where writing that fails."""
+    if judge(path, own, undrained, fs):
+        write_mark(path, fs, value=own)
 
 
 def make_marked(run_root: str, own: int, fs: Filesystem = REAL) -> None:

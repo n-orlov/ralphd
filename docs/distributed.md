@@ -1766,9 +1766,9 @@ nothing recorded passes.
 #### The value of a format mark
 
 A worker or a launcher made for format 3, which no command line or configuration makes one yet, reads
-the value of its directory's mark before anything else (`format_value_read`): the worker at its start and
-in `identity`, `join` and `join --rotate`, each before it dials; the launcher before it raises its
-generation. b1 judged a mark by its existence alone.
+the value of its directory's mark (`format_value_read`) and judges it before it syncs or writes anything in
+that directory: the worker at its start and in `identity`, `join` and `join --rotate`, each before it dials;
+the launcher before it raises its generation. b1 judged a mark by its existence alone.
 
 | The mark | What the process does |
 |---|---|
@@ -1778,12 +1778,16 @@ generation. b1 judged a mark by its existence alone.
 | a greater `format` | refuses `format_mark_newer` |
 | anything else, and one that can't be looked at, opened, read, synced or closed | refuses `format_mark_unreadable` |
 
-A refusal changes nothing in the directory, and a launcher judges the mark before it makes its lock's file
-there. A new mark replaces the old one atomically; where a step fails
-before the rename the old one stays, and where the sync of the directory fails after it the process does
-not go on: the next one syncs the mark before it goes by it, and a power loss in between leaves b1's mark,
-which is upgraded again. A drain check that can't list or read the records cannot show the directory
-drained, and is refused the same way.
+A refusal changes nothing in the directory. A launcher judges the mark under its lock. Where the lock's
+file is not there yet it judges first, the sync of the mark and the drain check included, and makes the
+file only then: under a temporary name, with the lock already held, and only where no other launcher has
+made it meanwhile. Otherwise it judges anew under that file's lock. A new mark replaces the old one
+atomically; where a step fails before the rename the old one stays, and where the sync of the directory
+fails after it the process does not go on: the next one syncs the mark before it goes by it, and a power
+loss in between leaves b1's mark, which is upgraded again. A drain check that can't list or read the
+records cannot show the directory drained, and is refused the same way, and so is one whose sync of the
+settled records fails: a power loss could take them back. What the worker finds in its state directory
+beside the mark it makes durable once the mark is judged.
 
 The refusal of b1's undrained directory gives the order of the upgrade: submit nothing more and drain with
 b1 running, since only its processes can finish their work; stop all of b1's processes, controller,
@@ -1985,7 +1989,8 @@ worker's child. `python -m ralphd.dist.launcher <config>` reads one JSON object:
 `run_root` (absolute paths), `engine_command` (the argument list an engine is started with) and
 `launch_timeout` (whole seconds).
 
-The launcher holds a `flock` on `<run root>/.launcher.lock` for its life; a second launcher of the
+The launcher holds a `flock` on `<run root>/.launcher.lock` for its life, and makes that file with its
+lock held, once the run root's [format mark](#the-value-of-a-format-mark) lets it; a second launcher of the
 run root exits `launcher_locked`. It keeps one durable record per assignment id under
 `<run root>/.launcher/state/` (assignment, run, epoch, state, reason, confirmed and, once `exited`,
 outcome, evidence and mark), and the run dir of a run is `<run root>/<run id>`. It reads the installation's identity from the run-root marker,

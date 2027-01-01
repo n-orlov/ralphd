@@ -420,7 +420,9 @@ class WorkerRecords:
         format_mark: int = upgrade.FORMAT,
     ) -> None:
         """Make durable what a process before this one left, creating nothing. `format_mark` is the
-        format of the state directory's mark that this process is of."""
+        format of the state directory's mark that this process is of. At the format whose value is read
+        nothing is touched here: that waits until `require_format` has judged the mark, and until then
+        everything is owed, as it is after a failure."""
         self.state_dir = os.path.abspath(state_dir)
         self.serializer = serializer or Serializer()
         self.fs = fs
@@ -474,11 +476,26 @@ class WorkerRecords:
         # the record and evidence entry paths found unreadable and not read well since; the buffer paths
         # found so, or whose recovery a failed step left owed, and not recovered since
         self._found_unreadable: set[str] = set()
-        with contextlib.suppress(ScanFailed):  # listed again at the first use
-            self._load(start=True)
-        with contextlib.suppress(ScanFailed):  # as above
-            self._load_evidence(start=True)
-        self._settle()  # after the reading, so that what was read is durable
+        self._opened = False  # whether `_open` was done
+        if format_mark < upgrade.READ_FORMAT:
+            self._open()
+        else:
+            self._unconfirmed.update(ENTRY_DIRS)
+
+    def _open(self) -> None:
+        """Read the facts of what a process before this one left, and make it durable. Where a sync
+        fails, all of it is owed."""
+        self._unconfirmed.clear()  # `_settle` says what stays owed
+        try:
+            with contextlib.suppress(ScanFailed):  # listed again at the first use
+                self._load(start=True)
+            with contextlib.suppress(ScanFailed):  # as above
+                self._load_evidence(start=True)
+            self._settle()  # after the reading, so that what was read is durable
+        except BaseException:
+            self._unconfirmed.update(ENTRY_DIRS)
+            raise
+        self._opened = True
 
     def _settle(self) -> None:
         # a record renamed or a line appended but not yet synced when its writer died
@@ -841,10 +858,13 @@ class WorkerRecords:
 
     def _require_format(self) -> None:
         upgrade.admit(self._path(upgrade.STATE_MARK), self.format_mark, self._undrained, self.fs)
+        if not self._opened:
+            self._open()
 
     async def require_format(self) -> None:
         """Before anything else is made of the directory (C.8, B.5): mark one that may be upgraded, and
-        raise `upgrade.Refused` for any other that this process may not keep, changing nothing."""
+        raise `upgrade.Refused` for any other that this process may not keep, changing nothing. The mark
+        is read and judged before anything in the directory is synced."""
         await self.serializer.write(self._require_format)
 
     # ---- what a process before this one left ----------------------------------------------------

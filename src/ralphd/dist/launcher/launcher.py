@@ -92,6 +92,7 @@ serialization of a run's requests, and ``query`` reads the run's lock inside it
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import hashlib
 import os
 import signal
@@ -107,6 +108,7 @@ from ralphd.dist.protocol.durable import (
     REAL,
     Filesystem,
     UnreadableRecord,
+    is_absent,
     is_temporary,
     read_record,
     write_record,
@@ -301,11 +303,10 @@ class Launcher:
         launcher closed.
         """
         self._find_run_root()
-        lock = try_lock_file(os.path.join(self.run_root, LOCK_FILE))
-        if lock is None:
-            raise LauncherRefused("launcher_locked", self.run_root)
+        lock, unmarked = self._taken()
         try:
-            self._require_format()
+            if unmarked:
+                upgrade.write_mark(self._mark_path(), self.fs, value=self.format_mark)
             states = os.path.join(self.run_root, STATE_DIR)
             effects = os.path.join(self.run_root, EFFECTS_DIR)
             self.fs.make_dir(states)
@@ -445,28 +446,65 @@ class Launcher:
 
     def _find_run_root(self) -> None:
         """Make the run root where there is none. At the format whose value is read it is made with its
-        mark, and one that is there is judged by its mark before the lock's file is made in it."""
+        mark."""
         if self.format_mark < upgrade.READ_FORMAT:
             with private.creating_closed():
                 self.fs.make_dir(self.run_root)
             return
         with _refusing():
             upgrade.make_marked(self.run_root, self.format_mark, self.fs)
-            upgrade.look(self._mark_path(), self.format_mark, self.fs)
+
+    def _taken(self) -> tuple[RunLock, bool]:
+        """The run root's lock, and whether the run root still needs its mark. It is judged under the
+        lock. One without the lock's file is judged first, so that a refusal makes nothing there; then
+        the file gets its name with its lock already held, and only where no launcher has made one since:
+        else all of it is judged anew."""
+        path = os.path.join(self.run_root, LOCK_FILE)
+        while is_absent(path, self.fs):
+            unmarked = self._require_format()
+            lock = self._new_lock(path)
+            if lock is not None:
+                return lock, unmarked
+        lock = try_lock_file(path)
+        if lock is None:
+            raise LauncherRefused("launcher_locked", self.run_root)
+        try:
+            return lock, self._require_format()
+        except BaseException:
+            lock.release()
+            raise
+
+    def _new_lock(self, path: str) -> RunLock | None:
+        """The held lock of the new file at `path`; ``None``, with nothing left of this try, where
+        another launcher made that file first."""
+        fd, temporary = self.fs.create_temp(self.run_root, LOCK_FILE)
+        lock = RunLock(path, fd)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # nobody else has it open
+            self.fs.rename_new(temporary, path)
+        except BaseException as exc:
+            lock.release()
+            with contextlib.suppress(OSError):
+                self.fs.unlink(temporary)
+            if isinstance(exc, FileExistsError):
+                return None
+            raise
+        return lock
 
     def _mark_path(self) -> str:
         return os.path.join(self.run_root, upgrade.RUN_ROOT_MARK)
 
-    def _require_format(self) -> None:
-        """Let this launcher keep the run root by its format mark, or refuse with nothing changed (C.8,
-        B.5)."""
+    def _require_format(self) -> bool:
+        """Whether the run root still needs its format mark, for a launcher that may keep it; else its
+        refusal. Nothing is changed (C.8, B.5)."""
         with _refusing():
-            upgrade.admit(self._mark_path(), self.format_mark, self._undrained, self.fs)
+            return upgrade.judge(self._mark_path(), self.format_mark, self._undrained, self.fs)
 
     def _undrained(self) -> list[str]:
         """What keeps an unmarked or b1's run root from being upgraded: each state that is ``starting``,
-        ``live`` or ``ambiguous``, or cannot be read. An `OSError` of the listing itself is a cause too
-        where the mark's value is read: nothing shows that the run root is drained."""
+        ``live`` or ``ambiguous``, or cannot be read. Where the mark's value is read, a listing that fails
+        is a cause too, and so is a failed sync of the states that read as settled: nothing shows that the
+        run root is drained, or that it stays so."""
         states = os.path.join(self.run_root, STATE_DIR)
         try:
             try:
@@ -488,6 +526,11 @@ class Launcher:
                 continue
             if row is not None and row["state"] in _UNDRAINED:
                 causes.append(upgrade.cause(row["assignment"], row["run"], row["state"]))
+        if found and not causes and self.format_mark >= upgrade.READ_FORMAT:
+            try:
+                self.fs.fsync_dir(states)  # a state renamed but not yet synced when its writer died
+            except OSError as exc:
+                causes.append(f"the state records cannot be made durable: {exc}")
         return causes
 
     def _bump_generation(self) -> None:
