@@ -29,6 +29,10 @@ input, in three ordered steps:
      `lint_proposal` — kept as a separate, separately-tested function rather
      than folded into `lint_proposal` itself.
 
+Steps 2 and 3 answer together (`_proposal_findings`): a shape finding on one
+task never hides what the lint finds in the rest of the plan, and each finding
+about a task carries that task's criterion text.
+
 Only after all three steps pass does `ingest_proposal` build the harness's
 own `tasks.json` document, initialising every task to `pending` regardless
 of anything the proposal said (belt-and-suspenders: step 3 already refuses
@@ -218,6 +222,25 @@ def render_criteria_rules(template: str) -> str:
 # Step 2: structural shape validation (deliberately not schema-shaped)
 # ---------------------------------------------------------------------------
 
+def _with_criterion(errors: list[str], task: Any) -> list[str]:
+    """PRD v0.46 R8.4: `errors`, all about `task`, each carrying the task's
+    whole criterion text unless it quotes it already."""
+    text = task.get("successCriteria") if isinstance(task, dict) else None
+    if not isinstance(text, str) or not text.strip():
+        return errors
+    return [e if repr(text) in e else f"{e} -- the criterion: {text!r}"
+            for e in errors]
+
+
+def _nonblank(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _is_iteration_count(value: Any) -> bool:
+    return (isinstance(value, int) and not isinstance(value, bool)
+            and value >= 1)
+
+
 def validate_proposal_shape(payload: Any) -> list[str]:
     """Ad hoc structural check on the parsed `plan-proposal.json` document:
     an object with a `tasks` array of objects, each carrying non-blank
@@ -226,7 +249,8 @@ def validate_proposal_shape(payload: Any) -> list[str]:
     a list. Nothing here treats a schema as data -- see the module docstring
     for why that distinction matters to the test suite."""
     if not isinstance(payload, dict):
-        return [f"$: expected an object, got {type(payload).__name__}"]
+        return [f"$: expected an object, got {type(payload).__name__} -- "
+                "a plan proposal is an object with a 'tasks' array"]
     errors: list[str] = []
     tasks = payload.get("tasks")
     if tasks is None:
@@ -235,25 +259,37 @@ def validate_proposal_shape(payload: Any) -> list[str]:
         return [f"$.tasks: expected an array, got {type(tasks).__name__}"]
     for i, t in enumerate(tasks):
         if not isinstance(t, dict):
-            errors.append(f"$.tasks[{i}]: expected an object, got {type(t).__name__}")
+            errors.append(
+                f"$.tasks[{i}]: expected an object, got {type(t).__name__} "
+                f"({t!r}) -- write the task as an object with 'id', 'title' "
+                "and 'successCriteria'")
             continue
         tid = t.get("id")
+        found: list[str] = []
         for field_name in ("id", "title", "successCriteria"):
-            value = t.get(field_name)
-            if not isinstance(value, str) or not value.strip():
-                errors.append(
-                    f"$.tasks[{i}] (id={tid!r}): missing or blank {field_name!r}"
+            if not _nonblank(t.get(field_name)):
+                found.append(
+                    f"$.tasks[{i}] (id={tid!r}): missing or blank "
+                    f"{field_name!r} -- write a non-empty string"
                 )
         if "dependsOn" in t and not isinstance(t["dependsOn"], list):
-            errors.append(f"$.tasks[{i}] (id={tid!r}): 'dependsOn' must be an array")
+            found.append(
+                f"$.tasks[{i}] (id={tid!r}): 'dependsOn' must be an array "
+                "of task ids")
+        for dep in t["dependsOn"] if isinstance(t.get("dependsOn"), list) else ():
+            if isinstance(dep, (dict, list)):
+                found.append(
+                    f"$.tasks[{i}] (id={tid!r}): 'dependsOn' names {dep!r}, "
+                    "which is no task id -- write the id as a string")
         # GH #209 defect 3's residual: the ordering-only declaration is an
         # array of ids like `dependsOn` itself, and is refused at shape time
         # for the same reason that one is -- a bare string here would read as
         # a set of one-character ids, which `ordering_only_dependencies`
         # would then quietly intersect down to nothing.
         if ORDERING_ONLY_FIELD in t and not isinstance(t[ORDERING_ONLY_FIELD], list):
-            errors.append(
-                f"$.tasks[{i}] (id={tid!r}): {ORDERING_ONLY_FIELD!r} must be an array")
+            found.append(
+                f"$.tasks[{i}] (id={tid!r}): {ORDERING_ONLY_FIELD!r} must be an "
+                "array of ids from its 'dependsOn'")
         # Requirement D.1 (#157): `estimatedIterations`, when the planner
         # supplies one at all, must be an integer >= 1 -- a missing field
         # is fine here (that is `normalize_task_estimated_iterations`'s job,
@@ -263,8 +299,8 @@ def validate_proposal_shape(payload: Any) -> list[str]:
         # subclass in Python -- `True`/`False` are not iteration counts.
         if "estimatedIterations" in t:
             value = t["estimatedIterations"]
-            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-                errors.append(
+            if not _is_iteration_count(value):
+                found.append(
                     f"$.tasks[{i}] (id={tid!r}): 'estimatedIterations' must "
                     f"be an integer >= 1, got {value!r}"
                 )
@@ -276,10 +312,11 @@ def validate_proposal_shape(payload: Any) -> list[str]:
         # present-but-wrong case is refused just above, with a message
         # naming the field.
         if "sweep" in t and not isinstance(t["sweep"], bool):
-            errors.append(
+            found.append(
                 f"$.tasks[{i}] (id={tid!r}): 'sweep' must be a boolean, "
                 f"got {t['sweep']!r}"
             )
+        errors.extend(_with_criterion(found, t))
     if "phases" in payload or any(
             isinstance(t, dict) and "phase" in t for t in tasks):
         errors.extend(validate_phases(payload))
@@ -296,28 +333,32 @@ def validate_phases(payload: dict) -> list[str]:
     if "phases" not in payload:
         # No `phases`: the plan is unphased, so no task may name a phase.
         return [
-            f"$.tasks (id={t.get('id')!r}): 'phase' names {t['phase']!r} but "
-            f"the proposal has no 'phases' list -- add the phases or drop the "
-            f"task's 'phase' (an unphased plan carries neither)"
-            for t in tasks if "phase" in t
+            finding for t in tasks if "phase" in t
+            for finding in _with_criterion([
+                f"$.tasks (id={t.get('id')!r}): 'phase' names {t['phase']!r} but "
+                f"the proposal has no 'phases' list -- add the phases or drop the "
+                f"task's 'phase' (an unphased plan carries neither)"], t)
         ]
     phases = payload["phases"]
     # (a) the list and its entries.
     if not isinstance(phases, list):
-        return [f"$.phases: expected an array, got {type(phases).__name__}"]
+        return [f"$.phases: expected an array, got {type(phases).__name__} -- "
+                "list the phases, each with an 'id' and a 'title'"]
     errors: list[str] = []
     ids: list[str] = []
     for i, entry in enumerate(phases):
         if not isinstance(entry, dict):
             errors.append(
-                f"$.phases[{i}]: expected an object, got {type(entry).__name__}")
+                f"$.phases[{i}]: expected an object, got {type(entry).__name__} "
+                "-- write the phase as an object with 'id' and 'title'")
             continue
         pid = entry.get("id")
         for field_name in ("id", "title"):
             value = entry.get(field_name)
-            if not isinstance(value, str) or not value.strip():
+            if not _nonblank(value):
                 errors.append(
-                    f"$.phases[{i}] (id={pid!r}): missing or blank {field_name!r}")
+                    f"$.phases[{i}] (id={pid!r}): missing or blank "
+                    f"{field_name!r} -- write a non-empty string")
         if isinstance(pid, str) and pid.strip() \
                 and not PHASE_ID_PATTERN.fullmatch(pid):
             errors.append(
@@ -328,56 +369,63 @@ def validate_phases(payload: dict) -> list[str]:
                 f"$.phases[{i}] (id={pid!r}): 'reviewFocus' must be a string")
         if isinstance(pid, str) and pid.strip():
             ids.append(pid)
-    if errors:
-        return errors
     # (b) duplicate ids.
     seen: set[str] = set()
     for pid in ids:
         if pid in seen:
-            errors.append(f"$.phases: duplicate phase id {pid!r}")
+            errors.append(f"$.phases: duplicate phase id {pid!r} -- give each "
+                          "phase an id of its own")
         seen.add(pid)
-    if errors:
-        return errors
     # (g) one phase is the no-phase plan.
     if len(phases) < 2:
-        return [
+        return errors + [
             f"$.phases: {len(phases)} phase(s) listed -- a single phase is the "
             f"no-phase plan, so omit 'phases' (and every task's 'phase') "
             f"instead; a phased plan needs at least two phases"
         ]
+    # While an entry lacks a usable id of its own, a tag that names no phase,
+    # and which phase is the last, are not decidable: that entry's finding
+    # stands for them.
+    ids_known = len(set(ids)) == len(phases)
+    ids = list(dict.fromkeys(ids))
     order = {pid: n for n, pid in enumerate(ids)}
     last = len(ids) - 1
     tagged: dict[str, int] = {}
     used: set[str] = set()
-    for i, t in enumerate(tasks):
+    unplaced = False
+    for t in tasks:
         tid = t.get("id")
         phase = t.get("phase")
         if "phase" not in t or phase is None:
             # (d) a phased plan tags every task.
-            errors.append(
+            unplaced = True
+            errors += _with_criterion([
                 f"$.tasks (id={tid!r}): the plan has 'phases' but this task "
-                f"has no 'phase' -- every task of a phased plan names its phase")
+                f"has no 'phase' -- every task of a phased plan names its phase"], t)
             continue
         if not isinstance(phase, str) or phase not in order:
             # (c) a tag naming no phase.
-            errors.append(
-                f"$.tasks (id={tid!r}): 'phase' {phase!r} names no phase in "
-                f"'phases' (known: {', '.join(ids)})")
+            unplaced = True
+            if ids_known:
+                errors += _with_criterion([
+                    f"$.tasks (id={tid!r}): 'phase' {phase!r} names no phase in "
+                    f"'phases' (known: {', '.join(ids)}) -- name one of these"], t)
             continue
         used.add(phase)
         if isinstance(tid, str):
             tagged[tid] = order[phase]
         # (h) a sweep belongs to the last phase.
-        if t.get("sweep") is True and order[phase] != last:
-            errors.append(
+        if ids_known and t.get("sweep") is True and order[phase] != last:
+            errors += _with_criterion([
                 f"$.tasks (id={tid!r}): a 'sweep: true' task must be in the "
-                f"last phase ({ids[last]!r}), not {phase!r}")
+                f"last phase ({ids[last]!r}), not {phase!r}"], t)
     # (e) a phase with no task -- judged only once every tag resolved, so an
     # untagged or mis-tagged task is not also reported as an empty phase.
-    if not any(("has no 'phase'" in e or "names no phase" in e) for e in errors):
+    if not unplaced:
         for pid in ids:
             if pid not in used:
-                errors.append(f"$.phases: phase {pid!r} has no task")
+                errors.append(f"$.phases: phase {pid!r} has no task -- give it "
+                              "one, or drop the phase")
     # (f) an edge may not run forward into a later phase.
     for t in tasks:
         tid = t.get("id")
@@ -388,10 +436,10 @@ def validate_phases(payload: dict) -> list[str]:
             continue
         for dep in deps:
             if isinstance(dep, str) and dep in tagged and tagged[dep] > tagged[tid]:
-                errors.append(
+                errors += _with_criterion([
                     f"$.tasks (id={tid!r}): 'dependsOn' names {dep!r}, a task "
                     f"of the later phase {ids[tagged[dep]]!r}; a task may "
-                    f"depend only on tasks of its own or an earlier phase")
+                    f"depend only on tasks of its own or an earlier phase"], t)
     return errors
 
 
@@ -454,10 +502,11 @@ def _find_cycles(graph: dict[Any, list[Any]]) -> list[list[Any]]:
     return cycles
 
 
-def _detect_cycles(tasks: list[dict]) -> list[str]:
+def _detect_cycles(tasks: list[dict]) -> list[tuple[list, str]]:
     graph: dict[Any, list[Any]] = {t.get("id"): list(t.get("dependsOn") or []) for t in tasks}
     return [
-        f"task {cycle[0]!r}: dependsOn cycle: " + " -> ".join(repr(c) for c in cycle)
+        (cycle, f"task {cycle[0]!r}: dependsOn cycle: "
+         + " -> ".join(repr(c) for c in cycle) + " -- drop one of these edges")
         for cycle in _find_cycles(graph)
     ]
 
@@ -681,17 +730,14 @@ def _relational_sha_clause(criteria: str) -> str | None:
     return _first_clause_matching(criteria, _RELATIONAL_SHA_RE)
 
 
-def _single_commit_conflict_clause(criteria: str) -> str | None:
-    """None unless BOTH a single-commit demand clause is present AND some
-    clause of the same criteria separately mandates a disclosure/
-    notification/record commit of its own -- the contradiction, not either
-    half alone."""
-    demand_clause = _first_clause_matching(criteria, _SINGLE_COMMIT_DEMAND_RE)
-    if demand_clause is None:
-        return None
-    if _SEPARATE_RECORD_COMMIT_RE.search(criteria):
-        return demand_clause
-    return None
+def _single_commit_conflict_clauses(criteria: str) -> list[str]:
+    """Every single-commit demand clause. Empty unless some clause of the
+    same criteria ALSO mandates a separate disclosure/notification/record
+    commit of its own -- the contradiction, not either half alone."""
+    if not _SEPARATE_RECORD_COMMIT_RE.search(criteria):
+        return []
+    return [c.strip() for c in _CLAUSE_SPLIT_RE.split(criteria)
+            if _SINGLE_COMMIT_DEMAND_RE.search(c.strip())]
 
 
 def _resolve_task_index(id_to_index: dict, ref_id: str) -> int | None:
@@ -947,8 +993,8 @@ def _counted_token_is_in_own_output(criteria: str, count_clause: str) -> bool:
     return False
 
 
-def _unscoped_occurrence_count_clause(criteria: str) -> str | None:
-    """None unless some clause demands an unscoped write-time occurrence
+def _unscoped_occurrence_count_clauses(criteria: str) -> list[str]:
+    """Every clause that demands an unscoped write-time occurrence
     count of a string the task's own mandated output grows or contains. A
     clause already carrying the sha-scoped ``at `<sha>`: N`` form is
     legitimate, and so is a STATIC count of something the task does not
@@ -961,14 +1007,10 @@ def _unscoped_occurrence_count_clause(criteria: str) -> str | None:
         and _OCCURRENCE_COUNT_RE.search(stripped)
         and not _SHA_SCOPED_FIGURE_RE.search(stripped)
     ]
-    if not count_clauses:
-        return None
     if _declares_self_growing_output(criteria):
-        return count_clauses[0]
-    for clause in count_clauses:
-        if _counted_token_is_in_own_output(criteria, clause):
-            return clause
-    return None
+        return count_clauses
+    return [clause for clause in count_clauses
+            if _counted_token_is_in_own_output(criteria, clause)]
 
 
 # Untracked run state this contract's scratch-state rule names by example
@@ -1348,10 +1390,10 @@ def _clause_lint_refusals(clause: str) -> list[str]:
     list = legal)."""
     refusals: list[str] = []
     checks: tuple[tuple[str, Callable[[str], Any]], ...] = (
-        ("unsatisfiable-shape", _unsatisfiable_shape_match),
+        ("unsatisfiable-shape", _unsatisfiable_shape_matches),
         ("relational-sha", _relational_sha_clause),
-        ("single-commit-conflict", _single_commit_conflict_clause),
-        ("unscoped-occurrence-count", _unscoped_occurrence_count_clause),
+        ("single-commit-conflict", _single_commit_conflict_clauses),
+        ("unscoped-occurrence-count", _unscoped_occurrence_count_clauses),
         ("scratch-state-content", _scratch_state_content_clause),
         ("unenumerated-quantifier", _unenumerated_quantifier_clause),
         ("clause-count-overrun", _clause_count_overrun),
@@ -1359,7 +1401,7 @@ def _clause_lint_refusals(clause: str) -> list[str]:
         ("launch-form-with-status", _launch_form_with_captured_status_clause),
     )
     for name, check in checks:
-        if check(clause) is not None:
+        if check(clause):
             refusals.append(name)
     if _declares_self_growing_output(clause):
         refusals.append("self-growing-output")
@@ -1457,25 +1499,21 @@ def _legal_rewrite(clause: str, match: re.Match, predicate: str,
     return _tidy_sentence(f"The evidence this task names {predicate}")
 
 
-def _unsatisfiable_shape_match(criteria: str) -> tuple[str, int, re.Match] | None:
-    """The raw match behind `_unsatisfiable_shape_clause`: `(clause,
-    shape_index, match)` for the FIRST shape (in `_UNSATISFIABLE_SHAPE_
-    CHECKS` order) that matches the FIRST clause it matches, else None.
+def _unsatisfiable_shape_matches(criteria: str) -> list[tuple[str, int, re.Match]]:
+    """The raw matches behind `_unsatisfiable_shape_clause`: `(clause,
+    shape_index, match)` for each shape (in `_UNSATISFIABLE_SHAPE_CHECKS`
+    order) that matches each clause, in clause order.
     Split out from `_unsatisfiable_shape_clause` so `_clause_lint_refusals`
     can ask "is this text legal?" without building a rewrite for it --
     which would recurse forever, since building a rewrite asks exactly
     that question about its own candidates."""
-    for clause in _CLAUSE_SPLIT_RE.split(criteria):
-        stripped = clause.strip()
-        if not stripped:
-            continue
+    return [
+        (clause.strip(), index, match)
+        for clause in _CLAUSE_SPLIT_RE.split(criteria)
         for index, (pattern, _alt, _pred, _subj) in enumerate(
-            _UNSATISFIABLE_SHAPE_CHECKS
-        ):
-            match = pattern.search(stripped)
-            if match:
-                return (stripped, index, match)
-    return None
+            _UNSATISFIABLE_SHAPE_CHECKS)
+        if (match := pattern.search(clause.strip()))
+    ]
 
 
 def _unsatisfiable_shape_clause(criteria: str) -> tuple[str, str, str] | None:
@@ -1485,9 +1523,13 @@ def _unsatisfiable_shape_clause(criteria: str) -> tuple[str, str, str] | None:
     matches the FIRST clause it matches -- the offending clause is quoted,
     a satisfiable alternative is described, and a concrete rewrite of that
     is named, exactly like every other lint in this module."""
-    found = _unsatisfiable_shape_match(criteria)
-    if found is None:
-        return None
+    found = _unsatisfiable_shape_matches(criteria)
+    return _unsatisfiable_shape_finding(found[0]) if found else None
+
+
+def _unsatisfiable_shape_finding(
+        found: tuple[str, int, re.Match]) -> tuple[str, str, str]:
+    """What `_unsatisfiable_shape_clause` says, for one match."""
     stripped, index, match = found
     _pattern, alternative, predicate, default_subject = (
         _UNSATISFIABLE_SHAPE_CHECKS[index]
@@ -2065,22 +2107,25 @@ _COMMAND_FORM_SHAPE_CHECKS: tuple[tuple[re.Pattern, str], ...] = (
 )
 
 
-def _command_form_shape_clause(criteria: str) -> tuple[str, str] | None:
-    """None unless some clause of `criteria` pins the literal text of a
+def _command_form_shape_clauses(criteria: str) -> list[tuple[str, str]]:
+    """Empty unless some clause of `criteria` pins the literal text of a
     shell command, a wrapper, a polling cadence or a "nothing else"
-    clause; otherwise `(clause, satisfiable_alternative_text)` for the
-    FIRST shape (in the order above) that matches the FIRST clause it
-    matches -- must-catch fixture: `TASK_205_SUCCESS_CRITERIA` below;
+    clause; otherwise `(clause, satisfiable_alternative_text)` for each
+    shape (in the order above) that matches each clause -- must-catch
+    fixture: `TASK_205_SUCCESS_CRITERIA` below;
     must-pass sibling: "`summary.log.exitstatus` holds the script's exit
     status" (an observable, no launch form, no cadence, no exclusivity)."""
-    for clause in _CLAUSE_SPLIT_RE.split(criteria):
-        stripped = clause.strip()
-        if not stripped:
-            continue
-        for pattern, alternative in _COMMAND_FORM_SHAPE_CHECKS:
-            if pattern.search(stripped):
-                return stripped, alternative
-    return None
+    return [
+        (clause.strip(), alternative)
+        for clause in _CLAUSE_SPLIT_RE.split(criteria)
+        for pattern, alternative in _COMMAND_FORM_SHAPE_CHECKS
+        if pattern.search(clause.strip())
+    ]
+
+
+def _command_form_shape_clause(criteria: str) -> tuple[str, str] | None:
+    """The first of `_command_form_shape_clauses`, or None."""
+    return next(iter(_command_form_shape_clauses(criteria)), None)
 
 
 # The combo rule (#154's "self-contradictory" diagnosis): a clause naming a
@@ -2544,7 +2589,30 @@ def _metric_words(text: str) -> set:
     return words
 
 
+def _quoted_baseline_target_gaps(task: dict, tasks: list) -> list[str]:
+    """One gap per target and its quoted baseline, paired in the order they
+    stand, up to the first pair that has none (so what passes is decided by
+    the first pair, as `_baseline_target_gap` describes)."""
+    criteria = task.get("successCriteria")
+    criteria = criteria if isinstance(criteria, str) else ""
+    gaps: list[str] = []
+    for target, baseline in zip(_UNDER_TARGET_RE.finditer(criteria),
+                                _BASELINE_CUE_RE.finditer(criteria)):
+        gap = _baseline_target_gap(task, tasks, criteria, target, baseline)
+        if gap is None:
+            break
+        gaps.append(gap)
+    return gaps
+
+
 def _quoted_baseline_target_gap(task: dict, tasks: list) -> str | None:
+    """The first of `_quoted_baseline_target_gaps`, or None."""
+    return next(iter(_quoted_baseline_target_gaps(task, tasks)), None)
+
+
+def _baseline_target_gap(task: dict, tasks: list, criteria: str,
+                         target_match: re.Match,
+                         baseline_match: re.Match) -> str | None:
     """`None` if this `task`'s `successCriteria` states no `<metric> under
     <target>` clause with a plan-quoted baseline at all, or if that
     baseline is within 2x the target, or if the plan names a linked
@@ -2569,14 +2637,6 @@ def _quoted_baseline_target_gap(task: dict, tasks: list) -> str | None:
     re-measures some OTHER metric and defines no descent was accepted
     (validation's own counter-example, quoted in the block comment above).
     """
-    criteria = task.get("successCriteria")
-    criteria = criteria if isinstance(criteria, str) else ""
-    target_match = _UNDER_TARGET_RE.search(criteria)
-    if target_match is None:
-        return None
-    baseline_match = _BASELINE_CUE_RE.search(criteria)
-    if baseline_match is None:
-        return None
     target = int(target_match.group(1).replace(",", ""))
     baseline = int(baseline_match.group(1).replace(",", ""))
     if target <= 0 or baseline <= 2 * target:
@@ -2690,31 +2750,42 @@ def lint_proposal(
     passes a real list, to carry the `orderingOnly`-over-declaration
     warning below onto `PlanIngestionResult.warnings` -- the channel task
     022 (requirement F.1) made a runtime consumer surface at all."""
-    if warnings is None:
-        warnings = []
-    errors: list[str] = []
+    return [finding for _task, finding in _lint_findings(
+        payload, extra_known_ids, [] if warnings is None else warnings)]
+
+
+def _lint_findings(payload: dict, extra_known_ids: set | None,
+                   warnings: list[str]) -> list[tuple[dict, str]]:
+    """What `lint_proposal` returns, each finding with the task it is about:
+    an id cannot say that, since two tasks may share one."""
+    findings: list[tuple[dict, str]] = []
     tasks = payload.get("tasks", [])
     seen: dict[Any, int] = {}
     id_to_index: dict[Any, int] = {t.get("id"): i for i, t in enumerate(tasks)}
     for i, t in enumerate(tasks):
         tid = t.get("id")
+        found: list[str] = []
         if tid in seen:
-            errors.append(f"task {tid!r}: duplicate id (also at position {seen[tid]})")
+            found.append(
+                f"task {tid!r}: duplicate id (also at position {seen[tid]}) "
+                "-- give each task an id of its own")
         else:
             seen[tid] = i
         if "status" in t:
-            errors.append(
+            found.append(
                 f"task {tid!r}: carries a 'status' field -- the harness "
                 "initialises every ingested task to pending; a proposal "
-                "must not smuggle one in"
+                "must not smuggle one in, so leave the field out"
             )
         criteria = t.get("successCriteria", "")
-        if not isinstance(criteria, str) or not criteria.strip() or _is_boilerplate(criteria):
-            errors.append(f"task {tid!r}: successCriteria is empty or boilerplate")
-            continue
+        if not _nonblank(criteria) or _is_boilerplate(criteria):
+            found.append(
+                f"task {tid!r}: successCriteria is empty or boilerplate -- "
+                "say what someone who did not do the work can check")
+            criteria = ""  # nothing to check in it, but the rest still is
 
         for sha_clause in _offending_clauses(_relational_sha_clause, criteria):
-            errors.append(
+            found.append(
                 f"task {tid!r}: successCriteria anchors verification to a "
                 f"relational sha ({sha_clause!r}) -- name a known base (a "
                 "sha or branch that exists now) or an observable result (what "
@@ -2723,9 +2794,8 @@ def lint_proposal(
                 "different commit every time another commit lands"
             )
 
-        commit_clause = _single_commit_conflict_clause(criteria)
-        if commit_clause is not None:
-            errors.append(
+        for commit_clause in _single_commit_conflict_clauses(criteria):
+            found.append(
                 f"task {tid!r}: successCriteria demands a single commit "
                 f"({commit_clause!r}) while also mandating a separate "
                 "disclosure/notification/record commit elsewhere in the "
@@ -2737,7 +2807,7 @@ def lint_proposal(
         for ref_clause, ref_id in _forward_task_commit_refs(criteria):
             ref_index = _resolve_task_index(id_to_index, ref_id)
             if ref_index is not None and ref_index > i:
-                errors.append(
+                found.append(
                     f"task {tid!r}: successCriteria requires the commit sha "
                     f"of task {ref_id!r} ({ref_clause!r}), which is ordered "
                     "LATER in this same plan -- cite only a task ordered "
@@ -2746,9 +2816,8 @@ def lint_proposal(
                     "own criteria instead"
                 )
 
-        occurrence_clause = _unscoped_occurrence_count_clause(criteria)
-        if occurrence_clause is not None:
-            errors.append(
+        for occurrence_clause in _unscoped_occurrence_count_clauses(criteria):
+            found.append(
                 f"task {tid!r}: successCriteria requires an unscoped "
                 f"write-time occurrence count ({occurrence_clause!r}) -- a "
                 "count of a string the task's own mandated output contains "
@@ -2759,7 +2828,7 @@ def lint_proposal(
 
         for scratch_clause in _offending_clauses(
                 _scratch_state_content_clause, criteria):
-            errors.append(
+            found.append(
                 f"task {tid!r}: successCriteria conditions on the content "
                 f"or format of untracked run state ({scratch_clause!r}) -- "
                 "no criterion may condition on the content or format of "
@@ -2770,7 +2839,7 @@ def lint_proposal(
             )
 
         for quantifier_clause in _unbounded_quantifier_clauses(criteria):
-            errors.append(
+            found.append(
                 f"task {tid!r}: successCriteria quantifies over an "
                 f"unenumerated set ({quantifier_clause!r}) [unenumerated-"
                 "quantifier] -- a quantifier needs a bound: say in the same "
@@ -2797,20 +2866,19 @@ def lint_proposal(
             overrun_rewrite = _clause_count_overrun_rewrite(criteria)
             if overrun_rewrite is not None:
                 message += f" -- suggested rewrite: {overrun_rewrite[2]!r}"
-            errors.append(message)
+            found.append(message)
 
-        for clause in _offending_clauses(_unsatisfiable_shape_match, criteria):
+        for shape_match in _unsatisfiable_shape_matches(criteria):
             offending_clause, alternative, rewrite = (
-                _unsatisfiable_shape_clause(clause))
-            errors.append(
+                _unsatisfiable_shape_finding(shape_match))
+            found.append(
                 f"task {tid!r}: successCriteria is structurally "
                 f"unsatisfiable ({offending_clause!r}) -- this clause "
                 f"{alternative} -- suggested rewrite: {rewrite!r}"
             )
 
-        for clause in _offending_clauses(_command_form_shape_clause, criteria):
-            offending_clause, alternative = _command_form_shape_clause(clause)
-            errors.append(
+        for offending_clause, alternative in _command_form_shape_clauses(criteria):
+            found.append(
                 f"task {tid!r}: successCriteria pins a command form "
                 f"({offending_clause!r}) -- this clause {alternative}"
             )
@@ -2823,7 +2891,7 @@ def lint_proposal(
                 if launch_clause == status_clause
                 else f"{launch_clause!r} + {status_clause!r}"
             )
-            errors.append(
+            found.append(
                 f"task {tid!r}: successCriteria both pins a launch form "
                 f"and demands the same process's captured status "
                 f"({cited}) -- a bare backgrounded launch "
@@ -2841,7 +2909,7 @@ def lint_proposal(
         ):
             gap = _staged_decomposition_gap(t, tasks)
             if gap is not None:
-                errors.append(
+                found.append(
                     f"task {tid!r}: estimatedIterations is "
                     f"{estimated_iterations}, past the "
                     f"{_MAX_ESTIMATED_ITERATIONS_WITHOUT_STAGES}-iteration "
@@ -2861,9 +2929,8 @@ def lint_proposal(
                     "tasks repeating the same criteria"
                 )
 
-        baseline_gap = _quoted_baseline_target_gap(t, tasks)
-        if baseline_gap is not None:
-            errors.append(
+        for baseline_gap in _quoted_baseline_target_gaps(t, tasks):
+            found.append(
                 f"task {tid!r}: successCriteria states a numeric target "
                 f"with a plan-quoted baseline that is a smell ({baseline_gap}) "
                 "-- either lower the plan-quoted baseline claim, drop the "
@@ -2876,20 +2943,26 @@ def lint_proposal(
                 "marker and the target number"
             )
 
+        findings.extend((t, f) for f in found)
+
     known_ids = set(seen) | (extra_known_ids or set())
     for t in tasks:
         tid = t.get("id")
+        found = []
         for dep in (t.get("dependsOn") or []):
             if dep not in known_ids:
                 if extra_known_ids is not None:
-                    errors.append(
+                    found.append(
                         f"task {tid!r}: dependsOn references unknown task "
                         f"{dep!r} -- not in the proposed batch "
                         f"{sorted(str(i) for i in seen)!r} and not in the "
-                        f"current plan {sorted(str(i) for i in extra_known_ids)!r}"
+                        f"current plan {sorted(str(i) for i in extra_known_ids)!r}; "
+                        "name a task of either, or drop the edge"
                     )
                 else:
-                    errors.append(f"task {tid!r}: dependsOn references unknown task {dep!r}")
+                    found.append(
+                        f"task {tid!r}: dependsOn references unknown task "
+                        f"{dep!r} -- name a task of this plan, or drop the edge")
         # GH #209 defect 3's residual: an ordering-only entry that is not one
         # of THIS task's own `dependsOn` ids declares nothing at all -- the
         # field marks a SUBSET of the edges the task actually has. Refused
@@ -2918,7 +2991,7 @@ def lint_proposal(
             for entry in declared:
                 if str(entry) not in own:
                     all_entries_valid = False
-                    errors.append(
+                    found.append(
                         f"task {tid!r}: {ORDERING_ONLY_FIELD} names {entry!r}, "
                         f"which is not one of its own dependsOn ids "
                         f"{sorted(own)!r} -- the field marks a SUBSET of this "
@@ -2946,9 +3019,11 @@ def lint_proposal(
                     "declared pure ordering, so a cure pass over this task "
                     "will re-take no upstream evidence at all; confirm that "
                     "is intended")
+        findings.extend((t, f) for f in found)
 
-    errors.extend(_detect_cycles(tasks))
-    return errors
+    by_id = {t.get("id"): t for t in tasks}
+    findings.extend((by_id[cycle[0]], text) for cycle, text in _detect_cycles(tasks))
+    return findings
 
 
 # ---------------------------------------------------------------------------
@@ -3081,7 +3156,8 @@ def lint_own_terminal_state(payload: dict) -> list[str]:
                 f"task {t.get('id')!r}: successCriteria depends on this run's "
                 f"own terminal state, which no iteration executing inside the "
                 f"run can ever observe (#63's incident, v0.8 task 042): "
-                f"{criteria!r}"
+                f"{criteria!r} -- ask for a result that the task itself can "
+                "show while the run is still going"
             )
     return errors
 
@@ -3144,6 +3220,47 @@ def lint_until_tasks(until_tasks: Any, *, assigned_task_id: str | None,
             if r["edge"] in ids]
 
 
+def _lintable(payload: dict) -> dict:
+    """A copy of a misshapen `payload` that the semantic lint can read. A
+    field of the wrong shape is left out, since its shape finding stands for
+    it, and a task without a usable id goes by its position."""
+    rows = []
+    for i, task in enumerate(payload["tasks"]):
+        row = dict(task) if isinstance(task, dict) else {}
+        if not _nonblank(row.get("id")):
+            raw = row.get("id")
+            row["id"] = (str(raw) if isinstance(raw, int)
+                         and not isinstance(raw, bool) else f"$.tasks[{i}]")
+        if not isinstance(row.get("dependsOn", []), list):
+            del row["dependsOn"]
+            row.pop(ORDERING_ONLY_FIELD, None)
+        elif "dependsOn" in row:
+            row["dependsOn"] = [d for d in row["dependsOn"]
+                                if not isinstance(d, (dict, list))]
+        if not _is_iteration_count(row.get("estimatedIterations", 1)):
+            del row["estimatedIterations"]
+        rows.append(row)
+    return {**payload, "tasks": rows}
+
+
+def _proposal_findings(payload: Any, *, extra_known_ids: set | None = None,
+                       warnings: list[str] | None = None) -> list[str]:
+    """PRD v0.46 R8.4: every finding of every task in one list. A shape
+    finding on one task hides nothing about the rest of the plan."""
+    findings = validate_proposal_shape(payload)
+    if not isinstance(payload, dict) or not isinstance(payload.get("tasks"), list):
+        return findings
+    if findings:
+        payload = _lintable(payload)
+    for task, finding in _lint_findings(
+            payload, extra_known_ids, [] if warnings is None else warnings):
+        # a criterion the shape check called missing is not also empty
+        if _nonblank(task.get("successCriteria")) \
+                or ": successCriteria is empty" not in finding:
+            findings += _with_criterion([finding], task)
+    return findings + lint_own_terminal_state(payload)
+
+
 def lint_worker_split(proposed_tasks: Any, *, assigned_task_id: str | None,
                        existing_ids: set) -> list[str]:
     """Requirement N (#102): the semantic + shape lint for a worker's
@@ -3190,19 +3307,16 @@ def lint_worker_split(proposed_tasks: Any, *, assigned_task_id: str | None,
         return ["proposed_tasks: no task was assigned this iteration -- a "
                 "split proposal requires a real task to split"]
     payload = {"tasks": proposed_tasks}
-    shape_errors = validate_proposal_shape(payload)
-    if shape_errors:
-        return shape_errors
-    errors = _with_criteria_text(
-        lint_proposal(payload, extra_known_ids=existing_ids)
-        + lint_own_terminal_state(payload), payload)
+    errors = _proposal_findings(payload, extra_known_ids=existing_ids)
     collisions = sorted({
-        t.get("id") for t in payload["tasks"]
-        if isinstance(t, dict) and t.get("id") in existing_ids
+        t["id"] for t in (proposed_tasks if isinstance(proposed_tasks, list) else ())
+        if isinstance(t, dict) and _nonblank(t.get("id"))
+        and t["id"] in existing_ids
     })
     if collisions:
         errors.append(
-            f"proposed_tasks: id(s) already exist in the plan: {collisions}"
+            f"proposed_tasks: id(s) already exist in the plan: {collisions} "
+            "-- give each new task an id of its own"
         )
     return errors
 
@@ -3504,21 +3618,6 @@ def normalize_task_estimated_iterations(payload: dict) -> list[str]:
     return warnings
 
 
-def _with_criteria_text(errors: list[str], payload: dict) -> list[str]:
-    """PRD v0.46 R8.4: every finding about a task's criteria also carries that
-    task's whole criterion text, so one rejection says which task, which text,
-    which rule and what would satisfy it."""
-    texts = {f"task {t.get('id')!r}: successCriteria": t.get("successCriteria")
-             for t in payload.get("tasks", []) if isinstance(t, dict)}
-    out = []
-    for error in errors:
-        text = next((v for k, v in texts.items() if error.startswith(k)), None)
-        if isinstance(text, str) and text and repr(text) not in error:
-            error = f"{error} -- the criterion: {text!r}"
-        out.append(error)
-    return out
-
-
 def _parse_proposal(
     text: str | None,
 ) -> tuple[dict | None, list[str], list[str], list[dict]]:
@@ -3536,22 +3635,19 @@ def _parse_proposal(
     text, and it happened whether or not some OTHER lint then refused the
     proposal -- so the fourth element is populated on the lint-error path
     too, and only the paths where no task was ever read (absent text,
-    malformed JSON, a shape refusal) return `[]`."""
+    malformed JSON, no `tasks` array) return `[]`."""
     if text is None or not text.strip():
         return None, ["proposal: no plan-proposal.json produced (absent)"], [], []
     try:
         payload = json.loads(text)
     except json.JSONDecodeError as exc:
         return None, [f"proposal: malformed JSON ({exc.msg} at line {exc.lineno} column {exc.colno})"], [], []
-    shape_errors = validate_proposal_shape(payload)
-    if shape_errors:
-        return None, shape_errors, [], []
-    repairs = repair_task_criteria(payload)
+    repairs = (repair_task_criteria(payload) if isinstance(payload, dict)
+               and isinstance(payload.get("tasks"), list) else [])
     lint_warnings: list[str] = []
-    lint_errors = (lint_proposal(payload, warnings=lint_warnings)
-                   + lint_own_terminal_state(payload))
-    if lint_errors:
-        return None, _with_criteria_text(lint_errors, payload), [], repairs
+    errors = _proposal_findings(payload, warnings=lint_warnings)
+    if errors:
+        return None, errors, [], repairs
     warnings = list(lint_warnings)
     warnings += normalize_task_tiers(payload)
     warnings += normalize_task_estimated_iterations(payload)

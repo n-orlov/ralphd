@@ -419,3 +419,130 @@ def test_one_rejection_reports_the_findings_of_three_faulty_tasks(tmp_path):
                    for e in mine), (tid, mine)
     # both findings of the third task are there, not only the first
     assert any("'Every leak is fixed'" in e for e in reply), reply
+
+
+_SOUND = "`out.txt` holds the three totals."
+_CUE = "say in the same criterion over what it ranges"
+
+# PRD v0.46 R8.4: a fault of any kind in the middle task, the rule its finding
+# names and what it says would satisfy it.
+_FAULTS = {
+    "blank title": ({"title": " "}, "missing or blank 'title'", "non-empty"),
+    "id no string": ({"id": 2}, "missing or blank 'id'", "non-empty"),
+    "estimate": ({"estimatedIterations": 0}, "'estimatedIterations'",
+                 "an integer >= 1"),
+    "sweep": ({"sweep": "yes"}, "'sweep'", "must be a boolean"),
+    "dependsOn no array": ({"dependsOn": "001"}, "'dependsOn'",
+                           "must be an array of task ids"),
+    "dependsOn no id": ({"dependsOn": [{"id": "001"}]}, "which is no task id",
+                        "write the id as a string"),
+    "orderingOnly no array": ({"orderingOnly": "001"}, "'orderingOnly'",
+                              "must be an array of ids"),
+    "phase without phases": ({"phase": "one"}, "has no 'phases' list",
+                             "drop the task's 'phase'"),
+    "unknown dependency": ({"dependsOn": ["999"]}, "unknown task '999'",
+                           "name a task of this plan, or drop the edge"),
+    "orderingOnly no edge": ({"orderingOnly": ["001"]}, "orderingOnly names",
+                             "must name an edge the task actually has"),
+    "cycle": ({"dependsOn": ["002"]}, "dependsOn cycle", "drop one of these"),
+    "duplicate id": ({"id": "001"}, "duplicate id", "an id of its own"),
+    "status": ({"status": "completed"}, "'status' field", "leave the field out"),
+    "boilerplate": ({"successCriteria": "<what holds>"}, "boilerplate",
+                    "can check"),
+    "quantifier": ({"successCriteria": "Every leak is fixed."},
+                   "unenumerated-quantifier", _CUE),
+    "own end": ({"successCriteria": "The report waits until the run has left "
+                 "its own terminal state."},
+                "own terminal state", "ask for a result"),
+}
+
+
+@pytest.mark.parametrize("fault", _FAULTS)
+def test_a_fault_of_any_kind_hides_no_other_tasks_findings(tmp_path, fault):
+    """A shape fault beside two others of another kind: one reply names all
+    three, each with the criterion, the rule and what would satisfy it."""
+    patch, rule, remedy = _FAULTS[fault]
+    first = _basic_task("001", estimatedIterations=0, successCriteria=_SOUND)
+    middle = {**_basic_task("002", successCriteria="`b.txt` is empty."), **patch}
+    last = _basic_task("003", successCriteria="The diff from HEAD~1 adds a file.")
+    _write(tmp_path, "plan-proposal.json", {"tasks": [first, middle, last]})
+    seen = []
+
+    def respond(attempt, prior_errors):
+        seen.append(prior_errors)
+        return _pointer("plan-proposal.json")
+
+    pi.enforce_plan_ingestion(
+        respond, max_retries=1, read_proposal=pi.file_reader(tmp_path))
+    reply = seen[1]
+    for task, its_rule, its_remedy in (
+            (first, "'estimatedIterations'", "an integer >= 1"),
+            (middle, rule, remedy),
+            (last, "relational sha", "name a known base")):
+        assert any(its_rule in e and its_remedy in e and repr(task["id"]) in e
+                   and repr(task["successCriteria"]) in e for e in reply), (
+            task["id"], reply)
+
+
+def test_a_shape_fault_is_reported_once_and_invents_no_second_finding(tmp_path):
+    """What a missing field leaves undecided is not reported as a fault."""
+    _write(tmp_path, "plan-proposal.json", {"tasks": [
+        "not a task",
+        {"id": "002", "title": "t"},
+        _basic_task("003", dependsOn="002", orderingOnly=["002"]),
+        _basic_task("004", dependsOn=["002"]),
+    ]})
+    _, errors, _, _ = pi._parse_proposal((tmp_path / "plan-proposal.json").read_text())
+    assert len(errors) == 3, errors
+    assert "$.tasks[0]: expected an object" in errors[0]
+    assert "missing or blank 'successCriteria'" in errors[1]
+    assert "'dependsOn' must be an array" in errors[2]
+
+
+def test_two_tasks_of_one_id_each_keep_their_own_criterion():
+    payload = {"tasks": [
+        _basic_task("001", successCriteria="Every leak is fixed."),
+        _basic_task("001", successCriteria="Each page is checked.")]}
+    _, errors, _, _ = pi._parse_proposal(json.dumps(payload))
+    assert any("'Every leak is fixed.'" in e and "Each page" not in e
+               for e in errors), errors
+    assert any("duplicate id" in e and "'Each page is checked.'" in e
+               for e in errors), errors
+
+
+def test_a_faulty_phase_list_hides_no_untagged_task():
+    payload = {
+        "phases": [{"id": "one", "title": " "}, {"id": "Two", "title": "b"}],
+        "tasks": [_basic_task("001", phase="one"), _basic_task("002")]}
+    _, errors, _, _ = pi._parse_proposal(json.dumps(payload))
+    for said in ("missing or blank 'title'", "phase id must match",
+                 "'phases' but this task has no 'phase'"):
+        assert any(said in e for e in errors), (said, errors)
+
+
+def test_a_clause_that_breaks_two_rules_of_one_kind_reports_both():
+    """The second used to come back only after the first was cured."""
+    criteria = ("The last commit holds the file, and the log shows exactly one "
+                "commit. The build is polled with `sleep 5` and nothing else.")
+    kinds = {
+        "unsatisfiable": len(pi._unsatisfiable_shape_matches(criteria)),
+        "command form": len(pi._command_form_shape_clauses(criteria))}
+    _, errors, _, _ = pi._parse_proposal(
+        json.dumps({"tasks": [_basic_task("001", successCriteria=criteria)]}))
+    assert kinds["command form"] > 1
+    assert sum("pins a command form" in e for e in errors) == kinds["command form"]
+    assert sum("structurally unsatisfiable" in e for e in errors) \
+        == kinds["unsatisfiable"] >= 1
+
+
+def test_a_refused_split_also_reports_every_finding():
+    errors = pi.lint_worker_split(
+        [_basic_task("001", estimatedIterations=0),
+         _basic_task("002", successCriteria="Every leak is fixed."),
+         _basic_task("003", dependsOn=["999"]),
+         {"id": {"no": "id"}, "title": "t", "successCriteria": _SOUND}],
+        assigned_task_id="000", existing_ids={"000", "001"})
+    for said in ("an integer >= 1", "unenumerated-quantifier",
+                 "unknown task '999'", "missing or blank 'id'",
+                 "already exist in the plan: ['001']"):
+        assert any(said in e for e in errors), (said, errors)

@@ -36,6 +36,7 @@ from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json
 from tests.conftest import supervisor_with_runner
+from tests.event_wait import scaled
 
 
 # -- scaffolding -- mirrors tests/test_engine_finishing_state.py -----------
@@ -219,3 +220,41 @@ def test_the_prompts_numbers_come_from_the_lints_constant(tmp_path, monkeypatch)
     assert "At most 7 things to check" in sup.build_prompt("planning")
     six = " ".join(f"Part {n} holds." for n in range(6))
     assert plan_ingestion.clause_count_overrun(six) is None
+
+
+def _three_faulty_tasks(sup: LoopSupervisor) -> IterationResult:
+    atomic_write_json(sup.run.root / "plan-proposal.json", {"version": 1, "tasks": [
+        {"id": "001", "title": "t1", "successCriteria": "`a.txt` is empty.",
+         "estimatedIterations": 0},
+        {"id": "002", "title": "t2", "successCriteria": "Every leak is fixed."},
+        {"id": "003", "title": "t3", "dependsOn": ["999"],
+         "successCriteria": "The diff from HEAD~1 adds a file."},
+    ]})
+    return _ok("planned\n" + _pointer_line())
+
+
+def test_the_planners_next_prompt_names_the_faults_of_all_three_tasks(tmp_path):
+    """PRD v0.46 R8.4, through the real planning step: a shape fault, a lint
+    fault and a graph fault come back in one prompt."""
+    sup = _supervisor(tmp_path / "run", [_three_faulty_tasks], contract_retry_max=1)
+    prompts: list[str] = []
+    run = sup.runner.run
+
+    async def spy(prompt, transcript, **kw):
+        prompts.append(prompt)
+        return await run(prompt, transcript, **kw)
+
+    sup.runner.run = spy  # type: ignore[method-assign]
+    asyncio.run(asyncio.wait_for(sup.run_job(), scaled(30)))
+
+    lines = prompts[1].splitlines()
+    for tid, criterion, rule, remedy in (
+            ("001", "`a.txt` is empty.", "'estimatedIterations'", "an integer >= 1"),
+            ("002", "Every leak is fixed.", "unenumerated-quantifier",
+             "a quantifier needs a bound"),
+            ("003", "The diff from HEAD~1 adds a file.", "relational sha",
+             "name a known base"),
+            ("003", "The diff from HEAD~1 adds a file.", "unknown task '999'",
+             "name a task of this plan, or drop the edge")):
+        assert any(repr(tid) in line and repr(criterion) in line
+                   and rule in line and remedy in line for line in lines), (tid, rule)
