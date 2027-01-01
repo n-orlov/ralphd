@@ -659,6 +659,68 @@ def test_a_replan_that_a_restart_cut_off_is_still_made(parked_run, answered):
     assert "graphReplan" not in run.sup.run.read_status()
 
 
+@pytest.mark.parametrize("answered", [False, True])
+def test_a_replan_whose_plan_is_on_disk_is_not_made_again(parked_run, answered):
+    """The engine dies right after the write that delivers the plan: that plan
+    is worked, and no fault or answer is replanned a second time."""
+    hats = GraphHats("cycle", breaks=1 if answered else 0)
+    run = parked_run(faulty_plan("cycle"), hats.script())
+    replans = 2 if answered else 1
+    write = run.sup.run.write_tasks
+
+    def dies_after_the_plan(doc):
+        write(doc)
+        if len(hats.prompts) == replans:
+            raise LeftParked
+
+    run.sup.run.write_tasks = dies_after_the_plan
+    answers = [lambda status: run.cli("answer", run.id)] if answered else []
+    assert run.drive(*answers) is None
+    parks = len(run.parks)
+    assert (parks, len(hats.prompts)) == (len(answers), replans)
+    assert [t["dependsOn"] for t in run.sup.run.read_tasks()["tasks"]] == [
+        [], ["001"]]
+
+    run.restart()
+    assert run.drive() == "succeeded"
+
+    assert (len(run.parks), len(hats.prompts)) == (parks, replans)
+    assert "graphReplan" not in run.sup.run.read_status()
+
+
+@pytest.mark.parametrize("dies", ["as it parks", "as it is resumed"])
+def test_a_park_wakes_once_whenever_the_engine_dies(parked_run, dies):
+    """The engine dies right after the first write of the park, or of the
+    episode that resumes it: the park is there, and is told once."""
+    hats = GraphHats("cycle", breaks=0)
+    run = parked_run(faulty_plan("cycle"), hats.script())
+    run.sup.run.update_status(approach=1, graphFaultApproaches=[1])
+    if dies == "as it is resumed":
+        assert run.drive() is None
+        run.restart()
+    update = run.sup.run.update_status
+
+    def dies_after_the_write(**patch):
+        update(**patch)
+        if "inputQuestion" in patch and (dies == "as it is resumed"
+                                         or patch["inputQuestion"]):
+            raise LeftParked
+
+    run.sup.run.update_status = dies_after_the_write
+    assert run.drive() is None
+    status = run.sup.run.read_status()
+    assert status["state"] == "awaiting_input"
+    assert status["inputQuestion"]["deadEndKind"] == "no_selectable"
+
+    run.restart()
+    assert run.drive(lambda status: run.cli("answer", run.id)) == "succeeded"
+
+    assert run.parks[-1]["inputQuestion"] == status["inputQuestion"]
+    assert run.parks[-1]["pauseReason"] == status["pauseReason"]
+    assert len(hats.prompts) == 1
+    assert run.wakes().count(("input_needed", "no_selectable_tasks")) == 1
+
+
 def test_a_run_that_0_45_ended_on_its_task_graph_still_loads(parked_run):
     run = parked_run(faulty_plan("cycle"))
     run.sup.run.update_status(

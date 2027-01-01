@@ -683,7 +683,7 @@ tasks, what the engine saw and the commands that answer it, which `ralphctl stat
 prints; it never expires); `ralphctl answer <run>` releases it and the worker loop
 re-reads the plan, parking again if it is still stuck (to a `no_selectable` question the answer
 means: replan the approach once more; `graphReplan` on status.json keeps that replan owed across a
-restart). Under `pause`, the no-progress dead end keeps its 0.40 behaviour. With `resolve`, it goes to the
+restart, until `tasks.json` holds a plan that names its `id`). Under `pause`, the no-progress dead end keeps its 0.40 behaviour. With `resolve`, it goes to the
 resolver first, at the point it is detected (v0.41 C): the no-progress guard once per
 episode of it, before the archive and replan. A `plan_edit` resumes the worker loop on the
 same approach, in a new episode; an `escalate` reply parks the run on the dead-end

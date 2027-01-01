@@ -7214,6 +7214,20 @@ class LoopSupervisor:
             endings.append(entry)
         return endings[-PREVIOUS_ENDINGS_MAX:]
 
+    def _park_event_is_open(self) -> bool:
+        """Whether the log says that the run waits at a park: the same reading
+        as `callbacks_reader.open_park`."""
+        is_open = False
+        for ev in state.read_events(
+                self.run.root, types=("input.parked", "input.answered",
+                                      "input.timed_out", "state")):
+            if ev["type"] == "input.parked":
+                is_open = is_open or ev.get("timeoutAtPark") is not True
+            elif (ev["type"] != "state"
+                    or ev.get("state") != AWAITING_INPUT_STATE):
+                is_open = False
+        return is_open
+
     async def _run_job_core(self) -> str:
         """Returns the settled final state: succeeded | failed | aborted.
 
@@ -7270,64 +7284,75 @@ class LoopSupervisor:
                 first_started_at = episode_started_at
         first_start_patch = ({"firstStartedAt": first_started_at}
                              if first_started_at else {})
-        self.run.update_status(state="running", startedAt=episode_started_at,
-                               **first_start_patch,
-                               deadlineAt=utc_from_epoch(self._deadline_epoch),
-                               infraWaitTotalS=round(self._infra_wait_total_s, 3),
-                               pausedTotalS=round(self._paused_wait_total_s, 3),
-                               health="ok", infraWait=None,
-                               rateLimitWait=None,
-                               # Task 036 (requirement D.1/D.2, #142): a fresh
-                               # episode is not parked on anything -- an
-                               # engine-recorded pause belongs to the process
-                               # that was holding `self._pause`, and leaving
-                               # its reason behind beside `state: "running"`
-                               # would strand a stale ruling-wanted marker on
-                               # a run that is working again. (The pause is
-                               # not lost: `_resume_point`'s
-                               # `_paused_awaiting_last_approach_ruling` case
-                               # still routes this episode back into review
-                               # over the same approach.)
-                               pauseReason=None, inputQuestion=None,
-                               # The hold's budget goes with the hold.
-                               exhaustedBudget=REMOVE_STATUS_KEY,
-                               ending=REMOVE_STATUS_KEY,
-                               # v0.30 G.2: the pause's sub-reason goes with
-                               # it; the refused work re-runs from here.
-                               pauseDetail=None,
-                               iterationsBudget=self.cfg.iterations,
-                               maxApproaches=self.cfg.max_approaches,
-                               onComplete=self.cfg.on_complete, verdict=None,
-                               # Task 022 (#30): the ending fields are
-                               # episode-scoped -- see _previous_endings.
-                               endedAt=None, reason=None,
-                               # H.3: the `record_write` fault belongs to the
-                               # episode it ended; a resumed one starts clean.
-                               faultClass=REMOVE_STATUS_KEY,
-                               # Task 005 (#173): folded into the matching
-                               # previousEndings entry by _previous_endings
-                               # (called above, before this write), and the
-                               # on-disk marker archived alongside it -- the
-                               # top-level field describes the CURRENT
-                               # episode only, so a fresh/resumed episode
-                               # that has not been told to stop yet carries
-                               # NO `termination` key at all (removed, not
-                               # set to null: `"termination": null` on a run
-                               # that later ends clean still reads as "this
-                               # key is here" to a `--json` consumer, the hub
-                               # or a classifier that only tests presence).
-                               termination=REMOVE_STATUS_KEY,
-                               previousEndings=previous_endings,
-                               # #164: rebuilt from `steering/`'s actual
-                               # contents at the top of every episode --
-                               # never trusted forward from whatever an
-                               # earlier episode's status.json happened to
-                               # say, the same distrust `_previous_endings`
-                               # above applies to `endedAt`/`reason`. A
-                               # resume that skipped this could carry a
-                               # stale name forward (already consumed on
-                               # disk, still listed here) indefinitely.
-                               **self._unconsumed_steering_patch())
+        opening = dict(
+            startedAt=episode_started_at,
+            **first_start_patch,
+            deadlineAt=utc_from_epoch(self._deadline_epoch),
+            infraWaitTotalS=round(self._infra_wait_total_s, 3),
+            pausedTotalS=round(self._paused_wait_total_s, 3),
+            health="ok", infraWait=None,
+            rateLimitWait=None,
+            # The hold's budget goes with the hold.
+            exhaustedBudget=REMOVE_STATUS_KEY,
+            ending=REMOVE_STATUS_KEY,
+            # v0.30 G.2: the pause's sub-reason goes with
+            # it; the refused work re-runs from here.
+            pauseDetail=None,
+            iterationsBudget=self.cfg.iterations,
+            maxApproaches=self.cfg.max_approaches,
+            onComplete=self.cfg.on_complete, verdict=None,
+            # Task 022 (#30): the ending fields are
+            # episode-scoped -- see _previous_endings.
+            endedAt=None, reason=None,
+            # H.3: the `record_write` fault belongs to the
+            # episode it ended; a resumed one starts clean.
+            faultClass=REMOVE_STATUS_KEY,
+            # Task 005 (#173): folded into the matching
+            # previousEndings entry by _previous_endings
+            # (called above, before this write), and the
+            # on-disk marker archived alongside it -- the
+            # top-level field describes the CURRENT
+            # episode only, so a fresh/resumed episode
+            # that has not been told to stop yet carries
+            # NO `termination` key at all (removed, not
+            # set to null: `"termination": null` on a run
+            # that later ends clean still reads as "this
+            # key is here" to a `--json` consumer, the hub
+            # or a classifier that only tests presence).
+            termination=REMOVE_STATUS_KEY,
+            previousEndings=previous_endings,
+            # #164: rebuilt from `steering/`'s actual
+            # contents at the top of every episode --
+            # never trusted forward from whatever an
+            # earlier episode's status.json happened to
+            # say, the same distrust `_previous_endings`
+            # above applies to `endedAt`/`reason`. A
+            # resume that skipped this could carry a
+            # stale name forward (already consumed on
+            # disk, still listed here) indefinitely.
+            **self._unconsumed_steering_patch())
+        parked = self._opening_parked_question
+        if parked:
+            # v0.36 E.2: a run parked on a question stays parked. The question
+            # and the reason it was parked on belong to the run, not to the
+            # process that wrote them, so the opening write keeps them (an
+            # engine that dies right after it loses no park) and this episode
+            # waits the park out (`_resume_point` -> `paused`).
+            self.run.update_status(
+                state=AWAITING_INPUT_STATE,
+                pauseReason=opening_status.get("pauseReason"),
+                inputQuestion=parked, **opening)
+        else:
+            # Task 036 (requirement D.1/D.2, #142): a fresh episode is not
+            # parked on anything. An engine-recorded pause belongs to the
+            # process that was holding `self._pause`; its reason beside
+            # `state: "running"` would strand a stale ruling-wanted marker on
+            # a run that is working again. (The pause is not lost:
+            # `_resume_point`'s `_paused_awaiting_last_approach_ruling` case
+            # still routes this episode back into review over the same
+            # approach.)
+            self.run.update_status(state="running", pauseReason=None,
+                                   inputQuestion=None, **opening)
         # Task 032 (#13): the move to `running` is a *state* event, not just a
         # status.json field. events.jsonl is append-only across resumes and
         # followers replay it from id 0, so without this a resumed run's log
@@ -7338,20 +7363,14 @@ class LoopSupervisor:
         # one code path is easier to trust than two, a non-terminal state
         # event never ends anyone's stream, and a fresh run's log now opens
         # with its own lifecycle transition. `resumed` says which case it is.
-        parked = self._opening_parked_question
-        if parked is not None:
-            # v0.36 E.2: a run parked on a question stays parked. The question
-            # (with its absolute `expiresAt`) and the reason it was parked on
-            # belong to the run, not to the process that wrote them, so the
-            # episode's opening write above is undone for exactly these keys
-            # and this episode waits the park out (`_resume_point` -> `paused`).
-            self.run.update_status(
-                state=AWAITING_INPUT_STATE,
-                pauseReason=opening_status.get("pauseReason"),
-                inputQuestion=parked)
         self.run.emit("state",
                       state=AWAITING_INPUT_STATE if parked else "running",
                       resumed=self._resuming_existing_run_dir())
+        if parked and not self._park_event_is_open():
+            # the engine died between the park's status and its event, the one
+            # thing that wakes the supervisor
+            self.run.emit("input.parked", **{k: v for k, v in parked.items()
+                                             if k != "parkedAt"})
         # Task 005 (requirement E, #99): apply any operator status ruling
         # recorded on the read-only amendments mount BEFORE this episode
         # decides anything -- ahead of `_resume_point()` and therefore ahead
@@ -12562,10 +12581,14 @@ class LoopSupervisor:
                 self._workspace_head_sha(),
                 self._pre_cure_repo_heads())
             self._start_phase_records_afresh()
+            # The plan names the graph fault it answers, so this one write
+            # also settles the replan: an engine that dies before the record
+            # is removed does not make it again.
+            replan = self.run.read_status().get(self.GRAPH_REPLAN_KEY)
+            if isinstance(replan, dict):
+                ingestion.tasks_doc[self.GRAPH_REPLAN_KEY] = replan.get("id")
             self.run.write_tasks(ingestion.tasks_doc)
-            if self.GRAPH_REPLAN_KEY in self.run.read_status():
-                self.run.update_status(
-                    **{self.GRAPH_REPLAN_KEY: state.REMOVE_STATUS_KEY})
+            self._forget_graph_replan()
             # Task 022 (requirement F.1, #222): `PlanIngestionResult.
             # warnings` was accumulated (`normalize_task_tiers`'s
             # degenerate-all-`hard` warning, `normalize_task_
@@ -23254,9 +23277,11 @@ class LoopSupervisor:
         return dependents
 
     GRAPH_FAULT_STATUS_KEY = "graphFaultApproaches"
-    # `{"approach", "note", "owed"}`: the last graph fault's planning note,
-    # and whether a replan of that approach is still to be made. Persisted,
-    # so a restarted engine makes it; gone once planning delivers a plan.
+    # On status.json `{"id", "approach", "note", "owed"}`: the last graph
+    # fault, its planning note, and whether a replan of that approach is still
+    # to be made. Persisted, so a restarted engine makes it. The plan that
+    # planning delivers for it carries the `id` under the same key in
+    # tasks.json: that settles the replan, and the record goes.
     GRAPH_REPLAN_KEY = "graphReplan"
 
     @staticmethod
@@ -24053,7 +24078,8 @@ class LoopSupervisor:
         note = self._graph_fault_planning_note(kind, fault)
         self.run.update_status(health="degraded", **{
             self.GRAPH_FAULT_STATUS_KEY: sorted(set(seen + [approach])),
-            self.GRAPH_REPLAN_KEY: {"approach": approach, "note": note,
+            self.GRAPH_REPLAN_KEY: {"id": secrets.token_hex(6),
+                                    "approach": approach, "note": note,
                                     "owed": not repeated}})
         self.run.emit("graph_fault", approach=approach, kind=kind,
                       repeated=repeated, **fault)
@@ -24092,7 +24118,17 @@ class LoopSupervisor:
         if (not isinstance(record, dict) or not record.get("owed")
                 or record.get("approach") != self._approach):
             return None
+        if record.get("id") and record["id"] == self.run.read_tasks().get(
+                self.GRAPH_REPLAN_KEY):
+            # its plan is on disk: the engine died before it forgot the record
+            self._forget_graph_replan()
+            return None
         return self._replan_graph_fault(str(record.get("note") or ""))
+
+    def _forget_graph_replan(self) -> None:
+        if self.GRAPH_REPLAN_KEY in self.run.read_status():
+            self.run.update_status(
+                **{self.GRAPH_REPLAN_KEY: state.REMOVE_STATUS_KEY})
 
     def _unresolved_failures(self, tasks_doc: dict) -> list[dict]:
         """The `failed` tasks of a plan that has nothing actionable left in it.
