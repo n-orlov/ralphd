@@ -602,10 +602,6 @@ class LoopSupervisor:
         # stays blocked across several worker iterations in a row does not
         # grow notes.md by one duplicate line per iteration.
         self._blocked_notes_written: set[str] = set()
-        # v0.41 C: the stagnation episode of this process (see
-        # `_dispatch_dead_end_resolver`).
-        self._stagnation_episode = 0
-        self._stagnation_resolved_episodes: set[tuple] = set()
         # PRD v0.43 A.4: `cure.criteria_carried` records a resolver edit's
         # normalisation produced, with the task dict they were appended to, until accepted.
         self._resolver_carried: list[tuple[dict, list[dict]]] = []
@@ -2355,8 +2351,9 @@ class LoopSupervisor:
         """v0.41 A: `ralphctl answer <run>` with no option releases a
         `dead_end` park after the operator repaired the plan. The worker
         loop re-reads it from the top: a plan that is still stuck parks
-        again. A park on a second graph fault needs no repair: its answer
-        replans the approach once more (v0.46). `--replan` archives the
+        again. Two kinds need no repair (v0.46): the answer to a second graph
+        fault replans the approach once more, and the one to a stagnation
+        goes on with a fresh count. `--replan` archives the
         approach and plans the next one; the entry of that answer stays until
         the new plan is on disk."""
         waive, accept, cure_rounds, approaches = (
@@ -2367,12 +2364,15 @@ class LoopSupervisor:
         if (secret_handled or waive is not None or accept is not None
                 or not replanned and (cure_rounds is not None
                                       or approaches is not None)):
-            first = ("this run is parked on a task graph that cannot be "
-                     "scheduled; run "
-                     if question.get("deadEndKind")
-                     == dead_end_mod.KIND_NO_SELECTABLE else
-                     "this run is parked on a dead end; repair the plan "
-                     f"(`ralphctl steer {self.cfg.run_id} ...`), then run ")
+            first = {
+                dead_end_mod.KIND_NO_SELECTABLE:
+                    "this run is parked on a task graph that cannot be "
+                    "scheduled; run ",
+                dead_end_mod.KIND_STAGNATION:
+                    "this run is parked because it made no progress; run ",
+            }.get(str(question.get("deadEndKind")),
+                  "this run is parked on a dead end; repair the plan "
+                  f"(`ralphctl steer {self.cfg.run_id} ...`), then run ")
             raise answering.AnswerRefused(
                 f"{first}`ralphctl answer {self.cfg.run_id}` with no options, "
                 f"or `ralphctl answer {self.cfg.run_id} --replan` to archive "
@@ -2397,9 +2397,12 @@ class LoopSupervisor:
         else:
             # a release by `amend --reopen` is a ruling, not an answer: it
             # decides nothing further, and the worker re-reads the plan
-            self._accept_park_answer(
-                question, record, note_text, note_name, principal,
-                **({} if by_reopen else self._dead_end_decision(question)))
+            decided = {} if by_reopen else self._dead_end_decision(question)
+            if self.PROGRESS_GRANTS_KEY in decided:
+                record["progressGranted"] = decided[
+                    self.PROGRESS_GRANTS_KEY][-1][1]
+            self._accept_park_answer(question, record, note_text, note_name,
+                                     principal, **decided)
         self.run.emit("input.answered", **record)
         self._clear_dead_end()
         self.resume()
@@ -2542,8 +2545,9 @@ class LoopSupervisor:
 
     def _dead_end_decision(self, question: dict) -> dict:
         """What a bare answer to a `dead_end` park decides beyond the release:
-        a second graph fault is replanned once more, and a task with spent
-        validation attempts is not parked on again."""
+        a second graph fault is replanned once more, a task with spent
+        validation attempts is not parked on again, and a split child that
+        spent its own progress budget gets one more of the same size."""
         answers = self.run.read_answers()
         kind = question.get("deadEndKind")
         approach = question.get("approach")
@@ -2556,6 +2560,11 @@ class LoopSupervisor:
         if kind == dead_end_mod.KIND_VALIDATION_EXHAUSTED:
             return {"exhausted": list(answers.get("exhausted") or []) + [
                 [approach, str(tid)] for tid in question.get("tasks") or []]}
+        child = question.get("splitChild")
+        if kind == dead_end_mod.KIND_STAGNATION and isinstance(child, dict):
+            return {self.PROGRESS_GRANTS_KEY: list(
+                answers.get(self.PROGRESS_GRANTS_KEY) or []) + [
+                [approach, str(child.get("id"))]]}
         return {}
 
     def _answer_carried_out(self) -> None:
@@ -6307,7 +6316,7 @@ class LoopSupervisor:
         never a second implementation of the freeze. `max_approaches`
         exhaustion (`_step_replan`'s `budget_or_approach_exhausted`,
         `_step_review`'s/`_step_verdict_gate`'s `..._no_approach_left`) and
-        the genuinely structural tails (`repeated_blocker_signature`, the contract-violation-once-
+        the genuinely structural tails (the contract-violation-once-
         budget-is-also-gone branch in `_step_generic_hat`) never set this
         flag -- they end regardless of `budget_left()`, so requirement
         C.2's "still fails, unchanged" holds by construction, not by an
@@ -12261,6 +12270,38 @@ class LoopSupervisor:
         against."""
         return state.task_progress_budget_estimate(task)
 
+    # In `answers.json`: `[approach, task id]` for each progress budget that
+    # an answer granted a split child beyond its first (v0.46 R1 row 8).
+    PROGRESS_GRANTS_KEY = "progressGrants"
+
+    def _progress_budget_record(self, task_id: str | None) -> dict | None:
+        """What `task_id` has used of its progress budget; None when nothing
+        is recorded for it. The record names how many budgets had been granted
+        when it was written (`grants`): one granted since starts a new count,
+        which is put on disk here."""
+        record = self.run.read_status().get(self.PROGRESS_BUDGET_STATUS_KEY)
+        if not isinstance(record, dict) or record.get("taskId") != task_id:
+            return None
+        grants = self._progress_grants(task_id)
+        if record.get("grants", 0) != grants:
+            record = {"taskId": task_id, "used": 0,
+                      "budget": record.get("budget"), "grants": grants}
+            self.run.update_status(
+                **{self.PROGRESS_BUDGET_STATUS_KEY: record})
+        return record
+
+    @staticmethod
+    def _progress_budget_spent(record: dict | None) -> bool:
+        try:
+            return record is not None and (
+                int(record.get("used", 0)) >= int(record.get("budget", 0)))
+        except (TypeError, ValueError):
+            return False
+
+    def _progress_grants(self, task_id) -> int:
+        return (self.run.read_answers().get(self.PROGRESS_GRANTS_KEY)
+                or []).count([self._approach, task_id])
+
     def _record_progress_budget_usage(self, assigned_id: str | None,
                                       task: dict | None) -> tuple[int, int]:
         """Called EXACTLY when this iteration's own progress claim was
@@ -12278,12 +12319,12 @@ class LoopSupervisor:
         by that caller, not this method, so a raised-past-budget usage
         is still recorded honestly rather than clamped."""
         budget = self._progress_budget_for(task)
-        record = dict(
-            self.run.read_status().get(self.PROGRESS_BUDGET_STATUS_KEY) or {})
-        used = (int(record.get("used", 0)) + 1
-                if record.get("taskId") == assigned_id else 1)
+        record = self._progress_budget_record(assigned_id) or {}
+        used = int(record.get("used", 0)) + 1
+        grants = self._progress_grants(assigned_id)
         self.run.update_status(**{self.PROGRESS_BUDGET_STATUS_KEY: {
-            "taskId": assigned_id, "used": used, "budget": budget}})
+            "taskId": assigned_id, "used": used, "budget": budget,
+            **({"grants": grants} if grants else {})}})
         return used, budget
 
     def _apply_worker_debt_resolution(self, debt_resolved) -> list[str]:
@@ -12863,12 +12904,9 @@ class LoopSupervisor:
                 # outright when TWO CONSECUTIVE planning attempts hit the
                 # identical lexical lint -- tracked here on a dedicated,
                 # non-approach-keyed pair of status.json fields
-                # (`planningDeathSignature`/`planningDeathDetail`) rather
-                # than the `blockerSignatures` map worker stagnation owns
-                # (task 026, #61): that map is keyed by product-approach
-                # number, and a zero-deliverable retry deliberately never
-                # advances one, so "approach N vs approach N-1" is not a
-                # question that still makes sense here. A planning SUCCESS
+                # (`planningDeathSignature`/`planningDeathDetail`): a
+                # zero-deliverable retry never advances the approach number.
+                # A planning SUCCESS
                 # anywhere clears this pair (just below, once `ingestion.ok`
                 # is True), so a later, unrelated planning death never
                 # compares against a stale streak.
@@ -13033,9 +13071,8 @@ class LoopSupervisor:
         NUMBER, checked against status.json's persisted
         `planReviewRevisions[str(approach)]` count -- disk, not an
         in-memory-only counter, so it survives a resumed process exactly
-        the way `_record_stagnation_signature`'s `blockerSignatures` map
-        already does) -> `planning` (`plan_review_objected_revision_
-        available`), stashing the objection's reason on
+        the way `curePasses` already does) -> `planning`
+        (`plan_review_objected_revision_available`), stashing the objection's reason on
         `self._pending_plan_review_objection` for the very next planning
         attempt to fold into its prompt. Once the bound is spent, the SAME
         objected verdict instead falls through to `worker` anyway
@@ -14455,36 +14492,6 @@ class LoopSupervisor:
                           "graph_fault_excluded_from_charge")
             return ("advance", "planning", "graph_fault_excluded_from_charge")
 
-        # Task 026 (#61): a repeated STRUCTURAL blocker -- this approach's
-        # own stagnation signature equalling its predecessor's -- ends the
-        # run right here instead of consuming (and losing) another approach
-        # to the identical wall. Guarded on an actual signature existing for
-        # BOTH `self._approach` and `self._approach - 1`: a replan entered
-        # for any other reason (review rejection, verdict-gate rejection,
-        # ...) never wrote one for `self._approach`, so this guard is
-        # silently absent there by construction, not by a special case for
-        # those paths. (Task 003: a plan-ingestion failure no longer writes
-        # this map at all -- see `_step_planning`'s own dedicated,
-        # non-approach-keyed two-strike tracking -- so this remains an
-        # ordinary WORKER-stagnation-only guard now.)
-        status = self.run.read_status()
-        signatures = status.get("blockerSignatures") or {}
-        this_sig = signatures.get(str(self._approach))
-        prev_sig = signatures.get(str(self._approach - 1))
-        # v0.36 requirement F.1: with NO approach left a stalled approach
-        # holds `exhausted` (`approaches`) -- an operator can top the budget
-        # up -- so the same-wall `failed` ending below applies only while a
-        # successor approach would still have been spent on the same wall.
-        # An answered replan is the supervisor's decision: nothing overrules it.
-        if (self._carrying_out is None
-                and this_sig is not None and this_sig == prev_sig
-                and self._approach < self.cfg.max_approaches):
-            self._terminal_reason_note = (
-                f"approach {self._approach} stagnated on the same "
-                f"structural blocker as approach {self._approach - 1} "
-                f"(#61): {this_sig}")
-            self._advance("replan", "finishing", "repeated_blocker_signature")
-            return ("tail",)
         if self._approach < self.cfg.max_approaches:
             self._approach += 1
             self._advance("replan", "planning", "budget_and_approach_left")
@@ -14542,8 +14549,7 @@ class LoopSupervisor:
 
         Persisted on status.json's `approachStartHeads` map -- disk, not a
         `_step_worker`-local variable -- keyed by approach number exactly
-        like `_record_stagnation_signature`'s `blockerSignatures` map a few
-        hundred lines below. The FIRST call for a given `approach` (this
+        like `curePasses`. The FIRST call for a given `approach` (this
         approach's very first `_step_worker` entry) computes the head via
         `_workspace_head_sha()` and persists it; every later call for that
         SAME approach -- another iteration of the same process, an
@@ -14581,11 +14587,9 @@ class LoopSupervisor:
         worker <-> verify round trip, validated through `self._advance()`
         but -- like the self-loop -- never surfaced to the dispatch loop,
         because the table declares verify's only successor as `worker`);
-        `verdict_ready`, `blocked_with_failures` (-> review); and
-        `stagnation_exhausted` (-> replan -- ledger guard 10 fails the
-        approach directly, it does NOT get a review verdict; task 008's
-        first draft of the table had this row wrong, corrected by this
-        cutover against the runtime behaviour it now executes). Task 007
+        `verdict_ready`, `blocked_with_failures` (-> review). Three
+        iterations without progress park the run (`_park_stagnation`) and
+        their bare answer re-enters this step. Task 007
         (requirement D, #99) adds `doomed_plan_unverifiable` (-> review,
         same target as `blocked_with_failures` but a DIFFERENT guard and a
         different cause: the doomed set covers the entire actionable
@@ -14638,10 +14642,11 @@ class LoopSupervisor:
         # makes the same deduped call; a non-vigilant run never reaches it.
         if state.plan_phase_ids(self.run.read_tasks()):
             self._emit_mid_plan_review_suppressed_phased(approach)
-        # v0.41 A: set when the no-progress guard fires, so the `stagnation`
-        # dead end is detected after the loop even when the guard fired on
-        # the last iteration the budget allows.
+        # Set when the no-progress guard fires, or when a split child has
+        # spent its own progress budget: both are the `stagnation` dead end,
+        # parked on after the loop, on the budget's last iteration too.
         stagnation_fired = False
+        spent_child: dict | None = None
         while self.budget_left():
             await self._gate()
             if self._abort_reason is not None:
@@ -15241,58 +15246,19 @@ class LoopSupervisor:
             # `forced_split_required` (read again, unchanged, after the
             # iteration returns) is what both the prompt notice below and
             # the post-report enforcement gate further down key off.
-            budget_before_dispatch = self.run.read_status().get(
-                self.PROGRESS_BUDGET_STATUS_KEY)
-            try:
-                forced_split_required = bool(
-                    isinstance(selected, dict)
-                    and isinstance(budget_before_dispatch, dict)
-                    and budget_before_dispatch.get("taskId") == assigned_id
-                    and int(budget_before_dispatch.get("used", 0))
-                    >= int(budget_before_dispatch.get("budget", 0)))
-            except (TypeError, ValueError):
-                forced_split_required = False
-            # Task 018 (PRD requirement B.3, #156): THE SECOND EXHAUSTION.
-            # A task that is itself a split child of a now-`superseded`
-            # parent (task 016's forced split already happened on this
-            # plan) and has now spent its OWN progress budget is the PRD's
-            # "if a superseded task's children exhaust their budgets too"
-            # case verbatim. Forcing a SECOND split here only recurses --
-            # child becomes `superseded`, a grandchild is created, and the
-            # same wall arrives one generation smaller -- so the engine
-            # takes the v0.19 B.3 pause instead, BEFORE dispatching the
-            # doomed forced-split iteration: `reason: "stagnation"`, the
-            # same string `_step_paused` already routes straight back into
-            # `worker`, so `resume` re-enters THIS approach rather than
-            # replanning over the work the parent and child already did.
-            # Escalated at most once per child: `_second_exhaustion_already_
-            # escalated` reads the operator_escalation events back (a fresh
-            # process resuming mid-approach sees them too, unlike an
-            # in-memory set), so an operator who resumes anyway gets the
-            # forced split they implicitly asked for rather than an
-            # unbreakable pause/resume ping-pong.
-            exhausted_split_child = (
-                self._exhausted_split_child_of_superseded_parent(
+            budget_before_dispatch = self._progress_budget_record(assigned_id)
+            forced_split_required = (
+                isinstance(selected, dict)
+                and self._progress_budget_spent(budget_before_dispatch))
+            # v0.46 R1 row 8: a split child that spent its OWN progress
+            # budget. A second forced split only recurses (the child becomes
+            # `superseded` and the same wall arrives one generation smaller),
+            # so nothing is dispatched: the run parks below the loop.
+            if forced_split_required:
+                spent_child = self._exhausted_split_child_of_superseded_parent(
                     tasks_before, selected, budget_before_dispatch)
-                if forced_split_required else None)
-            if exhausted_split_child is not None:
-                # v0.36 requirement F.1: the second exhaustion is
-                # stagnation like any other, on any approach -- it
-                # self-heals. The approach is archived and the run replans
-                # on the next approach number over the same workspace tree
-                # (`replan` holds `exhausted` with `exhaustedBudget:
-                # approaches` when none is left). The 0.35 park is gone.
-                self.run.emit(
-                    "log", level="error",
-                    message=(
-                        f"split child {exhausted_split_child['id']} of a "
-                        "superseded parent spent its own progress budget; "
-                        "a second forced split only recurses -- archiving "
-                        "the approach and replanning (v0.36 requirement "
-                        "F.1)"),
-                    exhaustedSplitChild=exhausted_split_child["id"])
-                self._archive_approach(approach)
-                return ("advance", "replan", "stagnation_exhausted")
+                if spent_child is not None:
+                    break
             # Task 008 (PRD requirement B.4, #135): read-and-clear any
             # VOLUNTARY split refusal an EARLIER iteration recorded
             # (`_record_refused_worker_split`) so it reaches exactly this
@@ -16761,11 +16727,10 @@ class LoopSupervisor:
                 # gained commits since `approach_start_head` (persisted, so
                 # a fresh process re-entering the approach compares against
                 # the head it really started at), or a `superseded` task
-                # (a forced split, task 016) is in the plan. Since v0.36
-                # requirement F.1 it no longer changes what happens next --
-                # every stalled approach is archived and replanned -- but
-                # it is recorded on the event so a reader can tell a stall
-                # after real work from a silent one.
+                # (a forced split, task 016) is in the plan. It changes
+                # nothing about what happens next; it is recorded on the
+                # event so a reader can tell a stall after real work from a
+                # silent one.
                 approach_head_now = self._workspace_head_sha()
                 commits_this_approach = (
                     (approach_start_head is not None
@@ -16779,21 +16744,12 @@ class LoopSupervisor:
                                        or superseded_present)
                 self.run.emit(
                     "log", level="error",
-                    message=("3 iterations with no task progress; failing "
-                              "approach"
+                    message=("3 iterations with no task progress; the run "
+                              "parks"
                               + (f" (outstanding: {names})" if names else "")),
                     outstandingTasks=outstanding_tasks,
                     approachProgressed=approach_progressed,
                     awaitingValidation=self._tasks_stuck_awaiting_validation())
-                # Task 026 (#61): persist THIS approach's blocker signature
-                # before the approach boundary -- `_step_replan` (the guard
-                # predicate the PRD asks for) reads it back, keyed by
-                # approach number, to tell a repeated structural wall from
-                # a distinct one on the next approach. Written here rather
-                # than in `_step_replan` because only this call site has
-                # the failing iteration's own `result` in hand.
-                self._record_stagnation_signature(
-                    approach, self._blocker_signature(result))
                 stagnation_fired = True
                 break
 
@@ -16809,17 +16765,17 @@ class LoopSupervisor:
             replan = self._take_answered_replan()
         if replan is not None:
             return replan
-        if stagnation_fired:
-            # v0.41 C: the resolver is dispatched (once per episode) before
-            # the archive-and-replan. A productive plan edit, or an operator
-            # answering the resolver's question, resumes this same approach
-            # in a new episode; any other outcome follows the 0.40 path.
-            stagnation_outcome = await self._handle_dead_end(
-                dead_end_mod.KIND_STAGNATION,
-                self._open_task_ids(self.run.read_tasks()))
-            if stagnation_outcome in ("edited", "parked"):
-                await self._hold_dead_end_park()
-                return ("advance", "worker", "no_verdict_yet")
+        if (spent_child is None and self._abort_reason is None
+                and not self.budget_left()):
+            # the last iteration the budget allows can be the one that spent
+            # the child's budget
+            spent_child = self._spent_split_child_in_progress()
+        if stagnation_fired or spent_child is not None:
+            self._park_stagnation(spent_child)
+            await self._hold_dead_end_park()
+            # re-entering the worker step starts a fresh count
+            return self._take_answered_replan() or (
+                "advance", "worker", "no_verdict_yet")
         if self._abort_reason is None and not self.budget_left():
             # v0.46: the last iteration can also leave behind nothing but
             # tasks that wait behind a dead one. The run parks on that before
@@ -16847,19 +16803,9 @@ class LoopSupervisor:
             self._budget_exhausted_tail = True
             return ("tail",)
         if not verdict_ready:
-            # v0.36 requirement F.1: stagnation self-heals on EVERY
-            # approach, progressed or silent. 0.35 parked a progressing
-            # approach (and the last one) and waited for an operator; the approach is now archived and
-            # the run replans on approach + 1, keeping the workspace tree
-            # (the planning prompt folds in the archived handoff). With no
-            # approach left `_step_replan` holds `exhausted` with
-            # `exhaustedBudget: approaches`.
-            # v0.41 A: the guard firing is the `stagnation` dead end,
-            # detected just above. The archive-and-replan below is its
-            # handling under `pause`, and what follows a resolver that did
-            # nothing.
-            self._archive_approach(approach)
-            return ("advance", "replan", "stagnation_exhausted")
+            # the budget was spent at the end of the loop and topped up (or the
+            # deadline credited) while a park was waited out
+            return ("advance", "worker", "no_verdict_yet")
         # PRD v0.37 requirement B.7: no worker exit reaches the final review
         # past a closed gate. The edge's own reason rides on the phase
         # review's dispatch, and the loop stays in `worker` afterwards.
@@ -16901,95 +16847,26 @@ class LoopSupervisor:
             return None
         return pid
 
-    def _blocker_signature(self, result: IterationResult) -> str | None:
-        """A stable signature for a stagnating worker's blocker (#61),
-        borrowing `_instant_failure_signature`'s normalisation shape (case-
-        folded, digits stripped, whitespace collapsed, truncated) so the
-        SAME structural wall reported in slightly different wording across
-        attempts still compares equal, while a genuinely different blocker
-        does not. Derived from the final stagnant worker iteration's own
-        text (`final_text`, falling back to `error_message`) because that
-        is the only evidence at the stagnation boundary that has a chance
-        of surviving a replan -- tasks.json's own ids and titles do not (a
-        fresh plan invents new ones).
-
-        None when there is no usable text at all -- an absent signature
-        never matches anything (including another absent one), so a
-        content-free stagnation never triggers the `repeated_blocker_
-        signature` guard by coincidence.
-        """
-        text = (result.final_text or result.error_message or "").strip()
-        if not text:
-            return None
-        return self._normalize_blocker_signature_text(text)
-
     @staticmethod
     def _normalize_blocker_signature_text(text: str) -> str:
-        """The normalisation shared by every blocker-signature site --
-        case-folded, digits stripped, whitespace collapsed, truncated --
-        factored out of `_blocker_signature` (task 026, #61) so the ingestion
-        signature (task 012, requirement C.2, #124) compares on the exact
-        same rule instead of a hand-copied second implementation drifting
-        from it later.
-        """
+        """The normalisation shared by every signature of a repeated failure
+        (a plan's ingestion errors, a judge's findings): case-folded, digits
+        stripped, whitespace collapsed, truncated."""
         return re.sub(r"\s+", " ", re.sub(r"[0-9]+", "N", text.lower()))[:500]
 
     def _ingestion_blocker_signature(self, errors: list[str]) -> str | None:
         """A stable signature for a plan-ingestion exhaustion (task 012,
-        requirement C.2, #124), mirroring `_blocker_signature`'s shape for
-        worker stagnation: `ingestion.errors` is already a stable
+        requirement C.2, #124): `ingestion.errors` is already a stable
         deduplicated list (plan_ingestion's own contract), so joining and
-        normalising it the same way makes the SAME lint failure across two
-        approaches compare equal while genuinely distinct errors do not.
-        None when there is no usable text at all, for the same reason
-        `_blocker_signature` returns None on empty text: an absent signature
-        never matches anything, including another absent one.
+        normalising it makes the SAME lint failure across two planning
+        attempts compare equal while genuinely distinct errors do not. None
+        when there is no usable text at all: an absent signature never
+        matches anything, including another absent one.
         """
         text = "; ".join(errors).strip()
         if not text:
             return None
         return self._normalize_blocker_signature_text(text)
-
-    def _record_stagnation_signature(self, approach: int,
-                                     signature: str | None,
-                                     origin: str = "stagnation",
-                                     detail: str | None = None) -> None:
-        """Persist `signature` for `approach` on status.json's
-        `blockerSignatures` map -- disk, not memory, so the signature
-        survives both the approach boundary and a process restart (#61:
-        "today nothing does"). `_step_replan`'s guard reads this same map
-        back to compare `self._approach` against `self._approach - 1`.
-
-        A None signature is simply not recorded: absence at `self._approach`
-        already reads as "never stagnated with usable text", which is
-        exactly the fact a missing entry should carry -- no separate null
-        marker needed.
-
-        Task 003 (requirement C): a plan-ingestion exhaustion no longer
-        calls this method at all -- `_step_planning` tracks its own
-        (non-approach-keyed) two-strike signature directly on
-        `planningDeathSignature`/`planningDeathDetail`, since a
-        zero-deliverable planning death deliberately never advances
-        `self._approach`, so "approach N vs approach N-1" is not a
-        question the `blockerSignatures` map can answer for it any more.
-        `origin`/`detail` are kept for shape-compatibility with any future
-        caller, but only the worker-stagnation call site
-        (`origin="stagnation"`, the default) uses this method today.
-        """
-        if signature is None:
-            return
-        status = self.run.read_status()
-        signatures = dict(status.get("blockerSignatures") or {})
-        signatures[str(approach)] = signature
-        origins = dict(status.get("blockerSignatureOrigins") or {})
-        origins[str(approach)] = origin
-        update = dict(blockerSignatures=signatures,
-                      blockerSignatureOrigins=origins)
-        if detail:
-            details = dict(status.get("blockerDetails") or {})
-            details[str(approach)] = detail
-            update["blockerDetails"] = details
-        self.run.update_status(**update)
 
     def _review_findings_channel(
         self, mid_run: bool = False, accepted: bool = False
@@ -21169,11 +21046,9 @@ class LoopSupervisor:
 
     def _cure_passes_for_approach(self, approach: int) -> int:
         """Task 009 (requirement C.1, #141): `curePasses[approach]` as
-        recorded on status.json right now -- disk, not memory, the same
-        `_record_stagnation_signature` shape, so a resumed process sees
-        exactly the count a crashed one already persisted. Absence (never
-        cured, or a run from before this task) reads as `0`, same as
-        `_blocker_signature`'s own missing-entry default.
+        recorded on status.json right now -- disk, not memory, so a resumed
+        process sees exactly the count a crashed one already persisted.
+        Absence (never cured, or a run from before this task) reads as `0`.
         """
         cure_passes = self.run.read_status().get("curePasses") or {}
         try:
@@ -21638,8 +21513,7 @@ class LoopSupervisor:
         cure-pass edge -- append one cure task per blocking finding to
         THIS approach's `tasks.json` (`state.insert_cure_tasks`),
         increment and persist `curePasses[approach]` on status.json (so
-        it survives resume, the same disk-not-memory shape `_record_
-        stagnation_signature` already uses), and emit `approach.cure_
+        it survives resume), and emit `approach.cure_
         pass` naming the approach, the new count and the inserted task
         ids. The caller (`_step_review`) is what actually routes to
         `worker` -- this method only performs the append/counter/event
@@ -21702,12 +21576,9 @@ class LoopSupervisor:
         channel_errors: list[str] | None = None,
     ) -> str | None:
         """Task 016 (PRD requirement E.5, #190): a stable signature for a
-        review REJECTION's own blocking-clause set, mirroring `_blocker_
-        signature`'s shape for a worker's stagnation and `_ingestion_
-        blocker_signature`'s for a plan-ingestion exhaustion (task 026/012,
-        #61/#124) -- the third first-class kind of "the same wall,
-        unmoved" this run can hit, this time on review's own findings
-        channel rather than a free-text blocker.
+        review REJECTION's own blocking-clause set, mirroring `_ingestion_
+        blocker_signature`'s shape for a plan-ingestion exhaustion (#124):
+        "the same wall, unmoved", read from review's own findings channel.
 
         `findings_list` is the caller's own `_review_findings()`/
         `_review_findings_channel()` result -- the SAME post-downgrade
@@ -21760,17 +21631,11 @@ class LoopSupervisor:
         self, approach: int, signature: str | None
     ) -> None:
         """Persist `signature` for `approach` on status.json's OWN
-        `rejectionSignatures` map -- disk, not memory, the same reasoning
-        `_record_stagnation_signature` already documents for
-        `blockerSignatures`, but deliberately a SEPARATE map: a repeated
-        rejection signature must PAUSE the run (existing pause machinery,
-        the approach left unarchived so `resume` re-reviews it), never end
-        the run outright the way `_step_replan`'s `repeated_blocker_
-        signature` guard does for a stagnation/ingestion repeat -- so this
-        cannot share that map's own equality check, only its on-disk shape.
+        `rejectionSignatures` map -- disk, not memory, so it survives a
+        restart. A repeated rejection signature PAUSES the run (the approach
+        left unarchived so `resume` re-reviews it), it never ends it.
 
-        A `None` signature is simply not recorded, same as `_record_
-        stagnation_signature`'s own no-op on `None`.
+        A `None` signature is simply not recorded.
         """
         if signature is None:
             return
@@ -23525,6 +23390,32 @@ class LoopSupervisor:
         self._park_for_dead_end(kind, ids, gate_tasks=self._gate_waits_for(ids))
         return True
 
+    def _park_stagnation(self, spent_child: dict | None) -> None:
+        """Park the run on three iterations in a row without progress, or on
+        `spent_child`, a split child that used up its own progress budget. A
+        run that is ending on an abort is not parked."""
+        if self._abort_reason is not None:
+            return
+        kind = dead_end_mod.KIND_STAGNATION
+        ids = ([spent_child["id"]] if spent_child is not None
+               else self._open_task_ids(self.run.read_tasks()))
+        self.run.emit(dead_end_mod.DETECTED_EVENT, kind=kind, taskIds=ids,
+                      approach=self._approach)
+        self._set_dead_end_state(kind, ids, dead_end_mod.STATE_ESCALATED)
+        self._park_for_dead_end(kind, ids, split_child=spent_child)
+
+    def _spent_split_child_in_progress(self) -> dict | None:
+        """The split child in progress that has spent its own progress budget,
+        as `_exhausted_split_child_of_superseded_parent` describes it."""
+        tasks_doc = self.run.read_tasks()
+        for t in tasks_doc.get("tasks") or []:
+            if isinstance(t, dict) and t.get("status") == "in-progress":
+                record = self._progress_budget_record(t.get("id"))
+                if self._progress_budget_spent(record):
+                    return self._exhausted_split_child_of_superseded_parent(
+                        tasks_doc, t, record)
+        return None
+
     async def _hold_dead_end_park(self) -> None:
         """Wait out a dead-end park the worker loop can no longer reach its
         own boundary gate for (its budget is spent): the park holds until
@@ -23789,29 +23680,6 @@ class LoopSupervisor:
                     else "dead_end_contract"),
             task_ids=task_ids,
             send=self._notify_input_event)
-
-    async def _dispatch_dead_end_resolver(
-            self, kind: str, task_ids: list[str]) -> str | None:
-        """The seam every detected dead end reaches. Dispatches the resolver
-        (`_run_resolver`) for the kinds in `RESOLVER_DISPATCH_KINDS`. A
-        `stagnation` dead end dispatches it once per stagnation episode: the
-        guard firing again inside the episode that already had its resolver
-        follows the 0.40 archive-and-replan. An episode ends when the
-        resolver (or the operator it escalated to) resumed the approach."""
-        if kind not in self.RESOLVER_DISPATCH_KINDS:
-            return None
-        episode = None
-        if kind == dead_end_mod.KIND_STAGNATION:
-            episode = (self._approach, self._stagnation_episode)
-            if episode in self._stagnation_resolved_episodes:
-                return None
-            self._stagnation_resolved_episodes.add(episode)
-        outcome = await self._run_resolver(kind, task_ids)
-        if episode is not None and outcome in ("edited", "parked"):
-            # the approach resumes: the next time the guard fires is a new
-            # episode and may dispatch the resolver again
-            self._stagnation_episode += 1
-        return outcome
 
     async def _run_resolver(
             self, kind: str, task_ids: list[str]) -> str | None:
@@ -24078,38 +23946,11 @@ class LoopSupervisor:
         moved = json.dumps(self.run.read_tasks(), sort_keys=True) != before
         return "edited" if moved else None
 
-    # The kinds whose detection point dispatches the resolver, each reached
-    # from its own trigger (v0.41 C) before the fallback it had on 0.40 (the
-    # archive-and-replan). The others never reach it: `unreachable`,
-    # `validation_exhausted` and a second graph fault park.
-    RESOLVER_DISPATCH_KINDS = (dead_end_mod.KIND_STAGNATION,)
-
-    async def _handle_dead_end(self, kind: str, task_ids,
-                               extra: dict | None = None) -> str:
-        """Record a detected dead end of a kind in `RESOLVER_DISPATCH_KINDS`
-        and route it. Returns `"parked"` (the resolver escalated and the run
-        waits in `awaiting_input`), `"edited"` (it changed the plan; the
-        caller re-reads it) or `"fallback"` (the caller follows the behaviour
-        the kind had on 0.40; always under `dead_end: pause`)."""
-        ids = sorted(str(t) for t in task_ids)
-        mode = getattr(self.cfg, "dead_end", dead_end_mod.DEFAULT_DEAD_END)
-        self.run.emit(dead_end_mod.DETECTED_EVENT, kind=kind, taskIds=ids,
-                      approach=self._approach, **(extra or {}))
-        if mode == dead_end_mod.SETTING_PAUSE:
-            self._set_dead_end_state(kind, ids, dead_end_mod.STATE_ESCALATED)
-            return "fallback"
-        self._set_dead_end_state(kind, ids, dead_end_mod.STATE_RESOLVING)
-        outcome = await self._dispatch_dead_end_resolver(kind, ids)
-        if outcome == "edited":
-            self._clear_dead_end()
-            return "edited"
-        self._set_dead_end_state(kind, ids, dead_end_mod.STATE_ESCALATED)
-        return "parked" if outcome == "parked" else "fallback"
-
     def _park_for_dead_end(self, kind: str, task_ids: list[str],
                            asked: str | None = None,
                            gate_tasks: list[str] | None = None,
-                           edges: list[dict] | None = None) -> None:
+                           edges: list[dict] | None = None,
+                           split_child: dict | None = None) -> None:
         """Park the run in `awaiting_input` (`pauseReason:
         operator_input_needed`, `inputQuestion.kind: dead_end`): the one park
         function of every dead end. The question says what the plan holds now
@@ -24142,7 +23983,8 @@ class LoopSupervisor:
         question.update(dead_end_mod.question(
             kind, task_ids, self.cfg.run_id, tasks_doc.get("tasks") or [],
             self._waiting_behind_dead(tasks_doc), gate_tasks, edges,
-            approach=approach, open_findings=self._open_findings(question)))
+            split_child=split_child, approach=approach,
+            open_findings=self._open_findings(question)))
         if asked:
             # the resolver escalated: its question leads, the way out follows
             question["text"] = f"{asked}\n\n{question['text']}"
@@ -28430,6 +28272,9 @@ class LoopSupervisor:
         # into `approaches/NN/phase-reviews/`.
         self._archive_phase_records(approach)
         self._phase_review_unresolved.clear()
+        # the next plan can use a task's id again, for other work
+        self.run.update_status(
+            **{self.PROGRESS_BUDGET_STATUS_KEY: REMOVE_STATUS_KEY})
 
     def _archive_phase_records(self, approach: int) -> None:
         """Copy `artifacts/phase-reviews/` into `approaches/NN/` (a no-op

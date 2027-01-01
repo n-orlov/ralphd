@@ -62,6 +62,7 @@ from ralphd.engine.state import (
     read_events,
 )
 from tests.conftest import supervisor_factory
+from tests.replan_at_parks import install_at_stalls
 
 TEST_STATE = "task012_contract_hat_state"
 TEST_HAT = "task012_contract_hat"
@@ -475,6 +476,7 @@ def _deck_phase3g_shaped_supervisor(tmp_path):
                     infra_outage_budget_s=1000.0, dead_end="pause")
     sup = LoopSupervisor(cfg, run, root)
     sup._approach = 2
+    install_at_stalls(sup)
     sup.iterations_used = 134  # this pass is iteration 135
     agent = _RepeatedlyBrokenAgent()
     sup.runner = agent  # type: ignore[assignment]
@@ -659,12 +661,9 @@ def test_two_consecutive_planning_attempts_with_the_same_ingestion_errors_end_on
     # is ever entered a second time for this pair: the FIRST attempt's
     # own advance into `replan` (`empty_plan`) still shows up, but the
     # run's actual termination edge is `planning`->`replan`
-    # (`planning_death_repeated`), never the #61 worker-stagnation-only
-    # `repeated_blocker_signature` guard (task 003 moved ingestion's own
-    # two-strike off that shared, approach-keyed map entirely).
+    # (`planning_death_repeated`).
     assert ("planning", "replan", "empty_plan") in seen_edges
     assert ("planning", "replan", "planning_death_repeated") in seen_edges
-    assert ("replan", "finishing", "repeated_blocker_signature") not in seen_edges
     # Only two planning iterations ever ran.
     iters = sorted((root / "iterations").iterdir())
     metas = [json.loads((d / "meta.json").read_text()) for d in iters]

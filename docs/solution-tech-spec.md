@@ -301,7 +301,7 @@ non-terminal states, each with one owner:
 | `state` | Entered by | Left by |
 |---|---|---|
 | `paused` | the operator only (`ralphctl pause`, the hub, `POST /pause`); `status.json` records `pausedBy: "operator"` and the optional `pauseNote` | `ralphctl unpause`; `ralphctl abort` (`POST /abort`) ends the run `aborted` and dispatches nothing more (v0.42 B.4) |
-| `awaiting_input` | the engine, only to ask the operator about findings (`inputQuestion`), about a secret found in a commit, or about a held petitioned task the prompt adjudication did not settle (`kind: petition_hold`, below), or because the final review would judge a state a deferred VERIFIED already judged, or the final peer verdict gate a state its own earlier verdict judged (`kind: verified_unchanged`, below), or at a dead end: an unreachable plan, a task that used up its validation attempts or one escalated by the resolver (`kind: dead_end`, below) | an answer (`ralphctl answer`, `POST /answer`, the hub panel); `ralphctl amend <run> <task> --reopen --file <ruling>` (`POST /reopen`) releases a `dead_end` or `petition_hold` park that names the reopened `failed` or `petitioned` task (v0.42 B.3); `ralphctl abort` (`POST /abort`) ends the run `aborted` and dispatches nothing more (v0.42 B.4) |
+| `awaiting_input` | the engine, only to ask the operator about findings (`inputQuestion`), about a secret found in a commit, or about a held petitioned task the prompt adjudication did not settle (`kind: petition_hold`, below), or because the final review would judge a state a deferred VERIFIED already judged, or the final peer verdict gate a state its own earlier verdict judged (`kind: verified_unchanged`, below), or at a dead end: an unreachable plan, a task that used up its validation attempts, a second graph fault or an approach without progress (`kind: dead_end`, below) | an answer (`ralphctl answer`, `POST /answer`, the hub panel); `ralphctl amend <run> <task> --reopen --file <ruling>` (`POST /reopen`) releases a `dead_end` or `petition_hold` park that names the reopened `failed` or `petitioned` task (v0.42 B.3); `ralphctl abort` (`POST /abort`) ends the run `aborted` and dispatches nothing more (v0.42 B.4) |
 | `exhausted` | the engine, when the iteration, time or approach budget is spent, or a spend cap is spent (`exhaustedBudget`, `spend:<hat>`, `spend:<provider>`, `spend:total`, `spend:<hat>:approach` or `spend:<provider>:approach`) | `ralphctl resume` with a top-up of that budget; a spend hold is refused naming each spent cap until `budget --spend`/`--spend-approach` lifts it |
 | `running` with `health: degraded` | the engine, during an infrastructure outage | recovery, or `failed` once the outage budget is spent |
 
@@ -453,15 +453,13 @@ flowchart TD
     Work -->|completion claim in vigilant mode| Verify["Task verification"]
     Verify --> Work
     Work -->|"plan complete, failed tasks with nothing actionable left, or petition-held, and no task waiting behind a failed or skipped one; the no-progress guard on a plan finished but for unsettled petitions routes here on its first pass (v0.42 B.1)"| Review["Whole-result review"]
-    Work -->|"unreachable: a task blocked behind a dead one, or a graph fault beside it (never reviewed, no cure pass); a validation-exhausted task; a second graph fault in an approach; under resolve also the no-progress guard firing"| DeadEnd["Dead-end handling: park an unreachable plan, a spent task or a second graph fault; else resolver"]
+    Work -->|"unreachable: a task blocked behind a dead one, or a graph fault beside it (never reviewed, no cure pass); a validation-exhausted task; a second graph fault in an approach; the no-progress guard firing, or a split child spending its budget again"| DeadEnd["Dead-end handling: park"]
     Review -->|"entered with a task blocked behind a dead one, e.g. after a status ruling applied while parked (never reviewed)"| DeadEnd
-    DeadEnd -->|"productive plan edit, or an answered park"| Work
-    DeadEnd -->|"an unreachable plan, a validation-exhausted task, a second graph fault, or the resolver escalates (no progress)"| DeadPark["awaiting_input: dead-end question"]
-    DeadEnd -->|"no progress and the resolver neither edited nor escalated: archive, approach + 1; none left: exhausted"| Replan
-    DeadPark -->|"answer: the worker loop re-reads the plan"| Work
+    DeadEnd --> DeadPark["awaiting_input: dead-end question"]
+    DeadPark -->|"answer: the worker loop re-reads the plan, with a fresh no-progress count"| Work
+    DeadPark -->|"answer --replan: archive, approach + 1"| Replan
     DeadPark -->|"answer to a second graph fault: same-approach replan, uncharged"| Plan
     DeadPark -->|"amend --reopen of a failed or petitioned task it names (v0.42 B.3)"| Work
-    Work -->|"no progress under pause, or a split child spending its budget again: archive, approach + 1; none left: exhausted"| Replan
     Work -->|"first dependency cycle or dangling edge on this approach: same-approach replan, uncharged"| Plan
     Review -->|curable and cure pass available| Cure["Insert cure and retake tasks"]
     Cure --> Work
@@ -530,8 +528,7 @@ the non-terminal `exhausted` state with a `null` verdict. Reflection is skipped,
 and `ralphctl resume` continues it into `worker`. An operator abort still ends
 the run `aborted`. Exhausting `max_approaches` holds the run `exhausted` (`approaches`) as
 well, resumable with `--approaches +N`. The structural endings still
-end the run `failed`. These endings are `repeated_blocker_signature` and a repeated
-planning death. `finishing` is persisted as a
+end the run `failed`: a repeated planning death. `finishing` is persisted as a
 lifecycle state when a reflection tail remains. Without reflection, the terminal
 state can be written directly.
 
@@ -652,7 +649,7 @@ replan of the same approach, whose planning prompt names the offending edges
 
 **Dead ends (v0.41 A).** The engine detects exactly four kinds, each at its own
 loop point (`engine/dead_end.py` holds the vocabulary, `LoopSupervisor._park_unreachable`,
-`_park_validation_exhausted` and `_handle_dead_end` the effects): `unreachable` (the worker loop is about to leave for review while a task
+`_park_validation_exhausted`, `_self_heal_graph_fault` and `_park_stagnation` the effects): `unreachable` (the worker loop is about to leave for review while a task
 is blocked, a task being blocked when it is non-terminal, a task waiting on its
 verifier included, with a `failed` or `skipped` task in its transitive `dependsOn`;
 a graph fault beside a blocked task is `unreachable` too, and every exit towards
@@ -662,20 +659,22 @@ and before the review state key is compared, because a ruling applied while the 
 was parked can leave a blocked task behind: the judge is not dispatched, no
 `verified_unchanged` park is taken, and the run returns to the worker loop over the
 `unreachable_not_reviewed` edge), `no_selectable` (a second graph fault as above, with nothing
-blocked), `stagnation` (the no-progress guard fired) and `validation_exhausted` (a task's validation attempts ran out and
+blocked), `stagnation` (no progress) and `validation_exhausted` (a task's validation attempts ran out and
 it became `failed`, detected right after the verify that used up the last attempt,
 before the scheduler picks the next task); `stagnation` and
 `validation_exhausted`, and a plan whose every open task is blocked, are detected before
 the worker loop's budget check, so the budget's last iteration still records them, and a
 park taken there comes before the `exhausted` hold. Each emits
 `dead_end.detected` (`kind`, `taskIds`, `approach`) and sets `status.json` `deadEnd`
-(`kind`, `tasks`, `approach`, `state`: `resolving` | `escalated`); the key is absent when
+(`kind`, `tasks`, `approach`, `state`: `escalated`); the key is absent when
 there is no dead end. An unreachable plan never enters review, asks no hat and
 spends no cure pass: it parks. So does a task that used up its validation attempts, once: a bare
 `answer` goes on without it and is remembered for the task and the approach, also by a
 restarted engine; what does not depend on it runs, then the plan is `unreachable` or is
-reviewed. An open pre-review gate that waits for the task stays closed. For the other two, `job.yaml` `dead_end` is `resolve` (default) or `pause` (`ralphctl
-start --dead-end`, `resume --dead-end`, recorded with `dead_end_source`). Every dead end parks through one function
+reviewed. An open pre-review gate that waits for the task stays closed. An approach without
+progress parks too, with approaches left or not: after three iterations in a row that made none, or when a
+split child has used up its own progress budget. `job.yaml` `dead_end` (`resolve`, the default, or `pause`; `ralphctl
+start --dead-end`, `resume --dead-end`, recorded with `dead_end_source`) is accepted and decides nothing. Every dead end parks through one function
 (`_park_for_dead_end`) in `awaiting_input` (`pauseReason` is the findings park's key,
 `inputQuestion.kind: dead_end`, a question naming the kind, the waiting and the dead
 tasks, what the engine saw and the commands that answer it, which `ralphctl status`
@@ -683,15 +682,13 @@ prints; it never expires); `ralphctl answer <run>` releases it and the worker lo
 re-reads the plan, parking again if it is still stuck (to a `no_selectable` question the answer
 means: replan the approach once more; `graphReplan` in the engine's record of decisions keeps that
 replan owed across a
-restart, until `tasks.json` holds a plan that names its `id`). `ralphctl answer <run> --replan`
-archives the approach at any of them and plans the next one. Under `pause`, the no-progress dead end keeps its 0.40 behaviour. With `resolve`, it goes to the
-resolver first, at the point it is detected (v0.41 C): the no-progress guard once per
-episode of it, before the archive and replan. A `plan_edit` resumes the worker loop on the
-same approach, in a new episode; an `escalate` reply parks the run on the dead-end
-park (`inputQuestion.deadEndKind` names the kind); whatever else comes back, a spent budget included, follows the
-0.40 fallback.
+restart, until `tasks.json` holds a plan that names its `id`; to a no-progress question it means:
+go on in the approach with a fresh count, and give the split child it names one more progress
+budget, which `progressGrants` in that record keeps). `ralphctl answer <run> --replan`
+archives the approach at any of them and plans the next one.
 
-The resolver (v0.41 B) is the `resolver` hat (`engine/resolver.py`,
+No dead end is handed to the resolver since v0.46; what follows is the hat as it is still
+built. The resolver (v0.41 B) is the `resolver` hat (`engine/resolver.py`,
 `prompts/resolver.md`), a `MODEL_HATS` entry that runs where `review` runs unless
 the lineup names it, with its own spend cap key and provisioning row. It is shown the
 dead end: the kind, each task involved with its `successCriteria`, `dependsOn`,

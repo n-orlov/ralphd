@@ -94,7 +94,7 @@ def test_three_signal_iterations_do_not_fail_the_approach(tmp_path):
     }, iterations=5)
     msgs = _log_messages(root)
     assert "3 iterations with no task progress" not in msgs, msgs
-    assert "failing approach" not in msgs, msgs
+    assert "no task progress" not in msgs, msgs
     faults = [ev.get("faultClass") for ev in _events(root)
              if ev.get("type") == "iteration.end" and ev.get("phase") == "worker"]
     assert faults and set(faults) == {"signal"}, faults

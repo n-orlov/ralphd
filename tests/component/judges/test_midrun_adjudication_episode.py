@@ -36,6 +36,7 @@ from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json
 from tests.event_wait import EXPIRED_DEADLINE, EXPIRED_DEADLINE_EPOCH
+from tests.replan_at_parks import install_at_stalls
 
 OBLIGATION = ("Task 1: an obligation this test invents for coverage"
               # Task 018 (requirement E.1, #150): a petition whose
@@ -121,6 +122,7 @@ def _worker_supervisor(tmp_path: Path, **cfg_kw) -> tuple[LoopSupervisor, RunDir
           **cfg_kw}
     cfg = JobConfig(run_id="task005-part2-episode", **kw)
     sup = LoopSupervisor(cfg, run, root)
+    install_at_stalls(sup)
     sup._approach = 1
     return sup, run, root
 

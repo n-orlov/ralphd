@@ -101,6 +101,7 @@ from ralphd.engine.state import (
     task_is_actionable,
 )
 from tests.conftest import answer_dead_end_parks, supervisor_with_runner
+from tests.replan_at_parks import install_at_stalls
 
 REPO = Path(__file__).resolve().parents[3]
 
@@ -1370,6 +1371,7 @@ def test_schema_site_ladder_exhaustion_still_falls_through_to_stagnation(
                     infra_retry_backoff_max_s=0.0, infra_outage_budget_s=1000.0)
     sup = LoopSupervisor(cfg, run, root)
     sup._approach = 1
+    install_at_stalls(sup)
     agent = _AlwaysBogusVerdictAgent()
     sup.runner = agent  # type: ignore[assignment]
 
@@ -2105,7 +2107,7 @@ def test_7_stagnation_counter_excludes_an_operator_interrupted_work_classified_i
 
     msgs = _inso004_log_messages(sup)
     assert "3 iterations with no task progress" not in msgs, msgs
-    assert "failing approach" not in msgs, msgs
+    assert "no task progress" not in msgs, msgs
     faults = [ev.get("faultClass") for ev in read_events(sup.run.root)
              if ev.get("type") == "iteration.end" and ev.get("phase") == "worker"]
     assert faults and set(faults) == {"work"}, faults
@@ -3638,7 +3640,7 @@ def test_a_plan_with_only_a_leftover_petition_reaches_review_and_needs_a_ruling(
     assert not [ev for ev in events if ev.get("type") == "contract.violation"
                 and ev.get("hat") == "worker"], \
         "the claim is accepted, not carried through the refusal ladder"
-    assert "failing approach" not in _fv_log_messages(root)
+    assert "no task progress" not in _fv_log_messages(root)
     task = {t["id"]: t for t in sup.run.read_tasks()["tasks"]}[_PETITION_TASK]
     if adjudications is _REFUTED:
         assert task["status"] == "failed"
@@ -3668,7 +3670,7 @@ def test_the_stagnation_guard_hands_a_plan_with_only_a_leftover_petition_to_revi
     msgs = _fv_log_messages(root)
     assert "routing to review for a ruling rather than stagnating" in msgs, msgs
     assert "3 iterations with no task progress" not in msgs
-    assert "failing approach" not in msgs
+    assert "no task progress" not in msgs
     assert seen and _PETITION_OBLIGATION in seen[0]
     status = sup.run.read_status()
     assert (state, status["verdict"]) == ("succeeded", "verified"), status

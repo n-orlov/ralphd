@@ -3,7 +3,7 @@ not `passed`, a worker's `plan_complete` verdict is refused (the refusal names
 the phase), and each of the five `worker -> review` edges in
 `transitions.TABLE["worker"]` dispatches the open phase's review (scope
 "phase") instead of the final review, carrying the same edge reason.
-`stagnation_exhausted` still archives and replans the approach.
+A stalled approach parks and is not reviewed.
 
 `LoopSupervisor._step_worker` is driven with fake hats over a hand-seeded
 `tasks.json`; nothing sleeps."""
@@ -84,6 +84,21 @@ def _build(tmp_path, tasks, worker, *, phases=None, **cfg):
         "version": 1, "tasks": [dict(t) for t in tasks],
         "phases": phases if phases is not None else _phases()})
     return sup, review
+
+
+class _Parked(BaseException):
+    """No `Exception`: the engine would turn one into a failed run."""
+
+
+def _parked_question(sup) -> dict:
+    """Run the worker step until it parks; the question it asks."""
+    async def parked():
+        raise _Parked
+
+    sup._park_until_resumed = parked
+    with pytest.raises(_Parked):
+        asyncio.run(sup._step_worker())
+    return sup.run.read_status()["inputQuestion"]
 
 
 def _events(sup, kind):
@@ -247,29 +262,23 @@ def test_plan_complete_is_refused_while_a_gate_before_the_last_phase_is_not_pass
 
 
 def test_a_plan_complete_reply_reaches_the_ladder_with_the_phase_named(tmp_path):
-    # `pause` keeps the 0.40 stagnation handling this pin describes (covering
-    # node for `resolve`: tests/component/engine/test_dead_end_triggers.py)
     sup, review = _build(tmp_path, _all_done_plan(),
-                         [_reply(verdict="plan_complete")],
-                         dead_end="pause")
+                         [_reply(verdict="plan_complete")])
     sup._phase_review_unresolved.add("one")
     asked = stub_contract_reask(sup)
-    outcome = asyncio.run(sup._step_worker())
+    assert _parked_question(sup)["deadEndKind"] == "stagnation"
     assert asked, "the refused claim is carried back to the same worker"
     assert any("'one'" in e for errors in asked for e in errors)
     assert review.seen == [], "the refusal never runs the final review"
-    assert outcome[:2] != ("advance", "review")
 
 
-def test_stagnation_exhausted_on_a_phased_plan_still_archives_and_replans(tmp_path):
+def test_a_stall_on_a_phased_plan_parks_and_is_not_reviewed(tmp_path):
     tasks = [{"id": "001", "title": "t1", "status": "pending", "phase": "one",
               "successCriteria": "c1"},
              {"id": "002", "title": "t2", "status": "pending", "phase": "two",
               "successCriteria": "c2"}]
-    sup, review = _build(tmp_path, tasks, [_reply(verdict="no_verdict")],
-                         dead_end="pause")
-    outcome = asyncio.run(sup._step_worker())
-    assert outcome == ("advance", "replan", "stagnation_exhausted")
+    sup, review = _build(tmp_path, tasks, [_reply(verdict="no_verdict")])
+    question = _parked_question(sup)
+    assert question["deadEndKind"] == "stagnation"
     assert review.seen == [], "a stagnant approach is not sent to review"
-    assert (sup.run.root / "approaches" / "01").is_dir(), "archived"
-    assert transitions.is_legal("worker", "replan", vigilant=False)
+    assert not (sup.run.root / "approaches" / "01").exists()

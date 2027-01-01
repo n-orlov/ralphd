@@ -20,10 +20,11 @@ import pytest
 from ralphd.engine import findings
 from ralphd.engine.state import atomic_write_json
 from tests.component.engine.test_dead_end_parks import faulty_plan, spent
+from tests.component.engine.test_stagnation_parks import Claims, split_plan
 from tests.covers import covers
 from tests.event_wait import scaled
 from tests.parklib import (LeftParked, ParkedRun, commands_of,
-                           completing_worker, ok, task)
+                           completing_worker, ok, reply, task)
 
 pytestmark = covers("SPEC §4.6", reference=True)
 
@@ -114,6 +115,17 @@ def at_row_6(replanned, **cfg):
     return job, ["001", "002"], None
 
 
+def at_row_7(replanned, **cfg):
+    return replanned([task("001"), task("002", "pending", "001")], {
+        "worker": [*[reply(verdict="no_verdict")] * 3, completing_worker]},
+        **cfg), ["001", "002"], None
+
+
+def at_row_8(replanned, **cfg):
+    return replanned(split_plan(), {"worker": [Claims(3)]}, **cfg), [
+        "002", "002-a", "003"], None
+
+
 def judged_by(judge: str = "review", finding: dict = FINDING, reply=None,
               **setting):
     def park(replanned, **cfg):
@@ -126,7 +138,8 @@ def judged_by(judge: str = "review", finding: dict = FINDING, reply=None,
 
 # row of the PRD's table, and the question's trigger there
 PARKS = {
-    "3": at_row_3, "4": at_row_4, "6": at_row_6,
+    "3": at_row_3, "4": at_row_4, "6": at_row_6, "7": at_row_7,
+    "8": at_row_8,
     "11 cure_rounds_spent": judged_by(),
     "11 cure_rounds_spent of the peer gate": judged_by(
         "verdict_gate", peer_verdict_gate=True),

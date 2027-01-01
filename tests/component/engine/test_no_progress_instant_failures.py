@@ -158,21 +158,16 @@ def test_claim_rollback_is_two_directional_by_fault_class(tmp_path_factory):
     assert [t["status"] for t in infra_tasks] == ["pending", "pending"]
 
     # Direction 2: work fault (reached the model, failed doing the task) ->
-    # left `in-progress`, never silently reverted to `pending`. Because
-    # this is the run's last (and only) approach, the worker never seeing
-    # a verdict across 3 iterations trips the SAME last-approach
-    # stagnation guard as `test_genuine_stagnation_guard_still_holds_
-    # exhausted` below -- v0.36 requirement F.1 means it archives the
-    # approach and holds `exhausted` on `approaches` rather than exiting
-    # `failed` or parking.
+    # left `in-progress`, never silently reverted to `pending`. The worker
+    # never reporting a verdict across 3 iterations trips the SAME guard as
+    # `test_genuine_stagnation_guard_still_parks` below.
     e_work = LiveRun(
         tmp_path_factory.mktemp("work_fault"),
         {"run_id": "e2e", "iterations": 12, "max_approaches": 1, "on_complete": "exit"},
         stub_env={"STUB_TASKS": "1", "STUB_WORKER_WORK_FAULT": "1"})
     try:
-        status = e_work.wait_state(("exhausted",), timeout=60)
-        assert status["exhaustedBudget"] == "approaches"
-        assert status["state"] != "failed"
+        status = e_work.wait_state(("awaiting_input",), timeout=60)
+        assert status["inputQuestion"]["deadEndKind"] == "stagnation"
         assert status.get("verdict") is None, status
         work_tasks = json.loads((e_work.run_dir / "tasks.json").read_text())["tasks"]
         assert len(work_tasks) == 1
@@ -181,24 +176,18 @@ def test_claim_rollback_is_two_directional_by_fault_class(tmp_path_factory):
         e_work.stop()
 
 
-def test_genuine_stagnation_guard_still_holds_exhausted(engine_factory):
+def test_genuine_stagnation_guard_still_parks(engine_factory):
     """Regression check: genuine no-progress (a worker that runs to
     completion every time but never changes tasks.json -- no crash, no
     instant exit) must still trip the ordinary 3-iterations-no-progress
-    guard exactly as before task 059 -- but v0.36 requirement F.1 changed
-    what tripping it means on the LAST approach (`max_approaches=1` here,
-    so every approach is the last one): the approach is archived and the
-    run holds `exhausted` on `approaches` instead of exiting `failed`
-    silently or parking. The old `verdict: "unverified"` was written BY the
-    `failed` ending, so its current-behaviour counterpart is asserted
-    instead: a held run carries no settled verdict."""
+    guard exactly as before task 059. It parks the run, with no verdict
+    settled and nothing archived."""
     e = engine_factory(job={"on_complete": "exit", "max_approaches": 1},
                        stub_env={"STUB_WORKER_STALLS": "1"})
-    status = e.wait_state(("exhausted",), timeout=60)
-    assert status["exhaustedBudget"] == "approaches"
-    assert status.get("pauseReason") is None
-    assert status["state"] != "failed"
+    status = e.wait_state(("awaiting_input",), timeout=60)
+    assert status["inputQuestion"]["deadEndKind"] == "stagnation"
     assert status.get("verdict") is None, status
+    assert not (e.run_dir / "approaches" / "01").exists()
 
 
 class _BoundRecorded(Exception):

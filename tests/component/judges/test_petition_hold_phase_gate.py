@@ -11,10 +11,12 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
+
 from ralphd.engine import state
 from tests.conftest import ScriptedRunner, attach_runner
 from tests.component.judges.test_petition_hold_prompt_adjudication import (
-    HELD, OBLIGATION, TITLE, _completing_worker, _judge, _no_task_worker,
+    HELD, OBLIGATION, TITLE, _completing_worker, _judge, _no_task_worker, _Parked,
     _park_recorder, _run_to_park, _supervisor)
 from tests.event_wait import scaled
 
@@ -182,15 +184,14 @@ def test_a_gate_held_only_by_a_dead_task_is_not_a_petition_hold(tmp_path):
             _task("311", "build", deps=["301"]),
             _task("410", "ship"),
         ]})
-    # v0.41 C: `pause` keeps the 0.40 graph-fault handling this pin describes
-    # (covering node for `resolve`: tests/component/engine/test_dead_end_triggers.py)
-    sup.cfg.dead_end = "pause"
     runner = attach_runner(sup, ScriptedRunner({
         "review": [_judge([])], "worker": [_no_task_worker] * 5}))
     snapshot = _park_recorder(sup)
 
-    asyncio.run(asyncio.wait_for(sup._step_worker(), scaled(30.0)))
+    with pytest.raises(_Parked):
+        asyncio.run(asyncio.wait_for(sup._step_worker(), scaled(30.0)))
 
-    assert snapshot == {}, snapshot
-    assert not state.read_events(sup.run.root, types=("input.parked",))
+    assert snapshot["inputQuestion"]["kind"] == "dead_end"
+    assert [e["kind"] for e in state.read_events(
+        sup.run.root, types=("input.parked",))] == ["dead_end"]
     assert "review" not in runner.phases_seen, runner.phases_seen

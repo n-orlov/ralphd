@@ -87,6 +87,7 @@ from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json
 from tests.event_wait import scaled
+from tests.replan_at_parks import install_at_stalls
 
 CRITERIA = (
     "The task's own success criteria this test invents for coverage; "
@@ -184,6 +185,7 @@ def _worker_supervisor(
         model_overrides={"worker": "prov/worker-model-x",
                          "review": "prov/review-model-y"})
     sup = LoopSupervisor(cfg, run, root)
+    install_at_stalls(sup)
     sup._approach = 1
     return sup, run, root
 

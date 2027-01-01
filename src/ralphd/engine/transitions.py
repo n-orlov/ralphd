@@ -201,15 +201,8 @@ TABLE: dict[str, tuple[Transition, ...]] = {
         # ledger guard 9: nothing actionable left and something `failed`
         # routes to review for a verdict instead of stagnating.
         T("review", "blocked_with_failures"),
-        # ledger guard 10 (task 014 correction, verified against
-        # loop.py's actual runtime shape at the cutover: `stagnant >= 3`
-        # leaves `verdict_ready` False, so the run goes straight to the
-        # approach boundary -- `_archive_approach` then the next approach
-        # -- WITHOUT a review verdict ever being requested. The ledger's
-        # own guard-10 citation says "fail the approach", not "route to
-        # review"; task 008's first draft of this row said `review`, which
-        # this task's cutover proved wrong against the code it now
-        # executes rather than merely declares.
+        # v0.39: a per-approach spend cap spent before the last approach
+        # archives it and replans (`LoopSupervisor._on_spend_cap_spent`).
         T("replan", "stagnation_exhausted"),
         # PRD v0.37 D.3: a phase's gate (the phase review or its peer verdict
         # gate, run from the worker's own pass) parks the run in
@@ -219,12 +212,12 @@ TABLE: dict[str, tuple[Transition, ...]] = {
         # Task 007 (requirement D, #99): `state.task_blocked_by`'s doomed
         # set covers the ENTIRE actionable remainder -- no worker iteration
         # could EVER move this plan again, not just "not yet" the way an
-        # ordinary `blocked_with_failures`/`stagnation_exhausted` pass would
-        # read it. Routed to `review` for a verdict, reusing the #33
+        # ordinary `blocked_with_failures` pass would read it. Routed to
+        # `review` for a verdict, reusing the #33
         # `blocked_with_failures` mechanism (guard 9) rather than starving
-        # through three no-progress iterations into `stagnation_exhausted`
-        # (guard 10), which would misattribute an UNREACHABLE plan as a
-        # merely-stuck approach -- exactly the PRD's complaint. See
+        # through three no-progress iterations into the `stagnation` park,
+        # which would misattribute an UNREACHABLE plan as a merely-stuck
+        # approach -- exactly the PRD's complaint. See
         # `LoopSupervisor._doomed_plan_fault`'s own docstring in `loop.py`
         # for the fault payload shape and why this consequence (review, not
         # a dependency-graph replan or a terminal degraded state) was
@@ -267,14 +260,9 @@ TABLE: dict[str, tuple[Transition, ...]] = {
         # above: the SAME approach continues, the scheduler picks whatever
         # independent task is next in line.
         T("worker", "worker_deferred_reordered"),
-        # v0.36 requirement F.1: a stagnant approach, on ANY approach and
-        # whether or not it progressed (a workspace commit, a `superseded`
-        # task left by a forced split), is archived and replanned on
-        # approach + 1 by the `stagnation_exhausted` edge above; the same
-        # edge carries a `superseded` parent's own split child spending
-        # its progress budget a second time. With no approach left
-        # `replan` holds `exhausted` (`exhaustedBudget: approaches`). The
-        # 0.35 stagnation park is gone.
+        # v0.46: three iterations without progress, and a `superseded`
+        # parent's split child spending its own progress budget, park the run
+        # inside the worker step; no edge leaves the state for them.
         #
         # v0.36 requirement F.2: a `dependsOn` cycle, or an edge naming an
         # id that is not in the plan, makes the touched tasks permanently
@@ -453,14 +441,6 @@ TABLE: dict[str, tuple[Transition, ...]] = {
         T("finishing", "review_unjudged_at_budget_end"),
     ),
     "replan": (
-        # ledger guard NEW (requirement I, #61): a repeated STRUCTURAL
-        # blocker -- this approach's stagnation signature equals its
-        # predecessor's -- ends the run right here instead of consuming
-        # (and losing) another approach on the same wall
-        # (loop.py:_step_replan / _blocker_signature / _record_
-        # stagnation_signature). A DIFFERENT blocker signature never
-        # matches, so a distinct wall still gets its retry.
-        T("finishing", "repeated_blocker_signature"),
         # requirement B: "the approach boundary as a transition with a
         # guard". Two outcomes only: another approach, or the run is out of
         # budget/approaches and must finish.
@@ -1039,8 +1019,7 @@ HATS: tuple[str, ...] = ("planning", "worker", "verify", "review", "reflect",
 # guard's own condition -- so proceeding with the plan (never silently
 # discarding it, never blocking the run indefinitely on a hat that will
 # not answer) is the one fallback consistent with every other exhaustion
-# guard already in this table (`stagnation_exhausted`,
-# `repeated_blocker_signature`): spend the budget, then move on, rather
+# guard already in this table: spend the budget, then move on, rather
 # than hang.
 #
 # Empty otherwise: no other *shipped* state is router-ambiguous today
@@ -1065,9 +1044,9 @@ def fallback_guard(state: str) -> str | None:
 # on (v0.20 requirement B.3, #156, task 019)
 # ---------------------------------------------------------------------------
 # A guard name is an identifier, not a specification, and some of them
-# fire on more than the name says (`stagnation_exhausted` fires on a
-# progressed approach and on a spent split child too, not only a silent
-# approach), or on a shape worth stating (`unschedulable_task_graph`). The
+# fire on something else than the name says (`stagnation_exhausted` fires on
+# a spent spend cap only, since v0.46), or on a shape worth stating
+# (`unschedulable_task_graph`). The
 # condition is declared HERE, as data, and rendered into the generated
 # table block by `scripts/render_transition_table.py` -- the same discipline
 # the table itself follows: one source, no hand-kept copy in the docs.
@@ -1077,20 +1056,12 @@ def fallback_guard(state: str) -> str | None:
 # renderer emits nothing for it.
 GUARD_CONDITION_NOTES: dict[str, str] = {
     "stagnation_exhausted": (
-        "fires on EVERY approach that stalls three iterations running, "
-        "progressed or silent, once the dead-end resolver (v0.41 C, "
-        "`dead_end: resolve`, once per episode) neither repaired the plan "
-        "nor escalated it to the dead-end park, or at once under `pause`; "
-        "never on a plan finished but for unsettled petitions, whose first "
-        "no-progress pass goes to final review instead (v0.42 B.1); and on a `superseded` parent's split child "
-        "spending its own `progressBudget` a second time (v0.36 "
-        "requirement F.1), and -- from any hat-bearing step, through "
-        "`ENGINE_EDGES` where the step declares no edge of its own -- on a "
-        "per-approach spend cap spent on an approach that is not the last "
-        "(v0.39 requirement B.2): the approach is archived and the run "
-        "replans on approach + 1 over the same workspace tree; with no "
-        "approach left `replan` holds `exhausted` (`exhaustedBudget: "
-        "approaches`)."),
+        "a per-approach spend cap spent on an approach that is not the last, "
+        "from any hat-bearing step, through `ENGINE_EDGES` where the step "
+        "declares no edge of its own (v0.39 requirement B.2): the approach is "
+        "archived and the run replans on approach + 1 over the same workspace "
+        "tree. Three iterations without progress take no edge: the run parks "
+        "(v0.46)."),
     "unschedulable_task_graph": (
         "a `dependsOn` cycle or an edge to an id that is not in the plan "
         "(v0.36 requirement F.2): the first one on an approach replans the "
@@ -3112,7 +3083,7 @@ def verdict_gate_report_errors(payload: Any) -> list[str]:
 # ---------------------------------------------------------------------------
 # v0.41 B: the dead-end resolver's own contract. The resolver is not a state
 # of the step table above (a dead end is handled where the engine detects
-# it, `LoopSupervisor._handle_dead_end`), so it has no `HATS`/`HAT_SCHEMAS`
+# it), so it has no `HATS`/`HAT_SCHEMAS`
 # entry: its schema is passed to `contract_enforcement.enforce_contract` as
 # the `schema=` override (the `MIDRUN_REVIEW_SCHEMA` precedent), through the
 # same one validator `contracts.py` holds, and `resolver_report_errors` is

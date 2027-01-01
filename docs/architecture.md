@@ -205,7 +205,6 @@ Generated from `src/ralphd/engine/transitions.py` by `scripts/render_transition_
 | `review` | review | both | `review` | `review_interrupted` |
 | `review` | review | both | `finishing` | `review_unjudged_at_budget_end` |
 | `review` | review | peer verdict gate only | `verdict_gate` | `verified_peer_verdict_gate_enabled` |
-| `replan` | — | both | `finishing` | `repeated_blocker_signature` |
 | `replan` | — | both | `planning` | `budget_and_approach_left` |
 | `replan` | — | both | `finishing` | `budget_or_approach_exhausted` |
 | `replan` | — | both | `planning` | `graph_fault_excluded_from_charge` |
@@ -249,7 +248,7 @@ Generated from `src/ralphd/engine/transitions.py` by `scripts/render_transition_
 
 Guards whose declared condition is wider than their name (`transitions.GUARD_CONDITION_NOTES`, rendered here so the table states it instead of a reader inferring it):
 
-- `stagnation_exhausted` — fires on EVERY approach that stalls three iterations running, progressed or silent, once the dead-end resolver (v0.41 C, `dead_end: resolve`, once per episode) neither repaired the plan nor escalated it to the dead-end park, or at once under `pause`; never on a plan finished but for unsettled petitions, whose first no-progress pass goes to final review instead (v0.42 B.1); and on a `superseded` parent's split child spending its own `progressBudget` a second time (v0.36 requirement F.1), and -- from any hat-bearing step, through `ENGINE_EDGES` where the step declares no edge of its own -- on a per-approach spend cap spent on an approach that is not the last (v0.39 requirement B.2): the approach is archived and the run replans on approach + 1 over the same workspace tree; with no approach left `replan` holds `exhausted` (`exhaustedBudget: approaches`).
+- `stagnation_exhausted` — a per-approach spend cap spent on an approach that is not the last, from any hat-bearing step, through `ENGINE_EDGES` where the step declares no edge of its own (v0.39 requirement B.2): the approach is archived and the run replans on approach + 1 over the same workspace tree. Three iterations without progress take no edge: the run parks (v0.46).
 - `unschedulable_task_graph` — a `dependsOn` cycle or an edge to an id that is not in the plan (v0.36 requirement F.2): the first one on an approach replans the SAME approach, uncharged, with the offending edges named in the planning prompt; a second one parks the run, and the edge is taken again when the supervisor answers that park (v0.46).
 
 <!-- END GENERATED TRANSITION TABLE -->
@@ -319,7 +318,6 @@ stateDiagram-v2
     review --> finishing : rejected_no_approach_left
     review --> review : review_interrupted
     review --> finishing : review_unjudged_at_budget_end
-    replan --> finishing : repeated_blocker_signature
     replan --> planning : budget_and_approach_left
     replan --> finishing : budget_or_approach_exhausted
     replan --> planning : graph_fault_excluded_from_charge
@@ -361,7 +359,7 @@ unreachable_not_reviewed` is the way out when the plan became unreachable while
 it was parked: review is entered, the blocked task is found, and the hat is not
 dispatched.
 
-### `superseded`, and the every-approach stagnation edge (v0.20 requirement B, #156, tasks 013/016/018/019; v0.36 requirement F)
+### `superseded`, and what a stalled approach does (v0.20 requirement B, #156, tasks 013/016/018/019; v0.46 R1)
 
 **`superseded` is a task status, not a step in the diagram above.** It is a
 declared status of the *task-status* mini-FSM -- a second, separate table
@@ -522,28 +520,23 @@ stateDiagram-v2
 
 <!-- END GENERATED TASK-STATUS DIAGRAM -->
 
-**Stagnation replans on every approach through one declared edge (v0.36
-requirement F.1).** `worker --> replan : stagnation_exhausted` in the
-step-state table and diagram above is the only stagnation edge: a stalled
-approach whose no-progress guard the resolver did not resume (no productive
-plan edit under `dead_end: resolve`, once per episode) and did not escalate to
-the dead-end park (`inputQuestion.kind: "dead_end"`, nothing archived), or any
-stalled approach under `pause`, is archived and replanned on approach + 1. A plan finished but for unsettled petitions
-never takes it: its first no-progress pass routes to final review for a ruling
-on the same approach (v0.42 B.1). The edge is taken whether or not the approach
-progressed (a workspace commit somewhere in the approach, or a `superseded`
-task left behind by a forced split), and a `superseded` parent's own split
-child spending its `progressBudget` a second time takes the same edge instead
-of forcing yet another split. With no approach left `replan` holds `exhausted`
-(`exhaustedBudget: approaches`). The stagnation `log` event carries
-`approachProgressed` (and `exhaustedSplitChild` for the second exhaustion).
-The 0.35 `worker --> paused : stagnation_last_approach` edge is gone;
-`paused --> worker : paused_resumed_stagnation` stays only so a 0.35 run
-directory parked on it still resumes. Because a guard name is an identifier
-and not a specification, the condition is declared as data
-(`transitions.GUARD_CONDITION_NOTES`) and rendered into the generated
+**No progress parks the run (v0.46 R1).** No edge in the table above is a
+stagnation edge: the worker step itself parks the run on the `stagnation` dead end
+(`inputQuestion.kind: "dead_end"`, SPEC §4.6) and waits the park out, with approaches
+left or not. It does so after three iterations in a row without progress, whether or
+not the approach progressed before (the stagnation `log` event carries
+`approachProgressed`), and when a `superseded` parent's own split child has spent its
+`progressBudget` too, instead of forcing yet another split. A bare `ralphctl answer`
+re-enters the step with a fresh count, and gives such a child one more budget;
+`--replan` takes `worker --> replan : dead_end_answered_next_approach`. A plan finished
+but for unsettled petitions never parks on it: its first no-progress pass routes to
+final review for a ruling on the same approach (v0.42 B.1).
+`worker --> replan : stagnation_exhausted` is the replan after a spent per-approach
+spend cap. Because a guard name is an identifier and not a specification, its condition
+is declared as data (`transitions.GUARD_CONDITION_NOTES`) and rendered into the generated
 step-state table block above, under "Guards whose declared condition is wider
-than their name".
+than their name". `paused --> worker : paused_resumed_stagnation` stays only so a 0.35 run
+directory parked on it still resumes.
 
 **Graph faults replan the same approach (v0.36 requirement F.2).** A
 `dependsOn` cycle, or an edge naming an id that is not in the plan, takes
@@ -831,9 +824,9 @@ write. The engine's own reopens give the new obligation a fresh budget instead:
 every task a cure pass's `invalidates` walk puts back to `pending` (a
 lane-evidence record, its verification steps, a reused re-take row) has
 `validationAttempts` reset to 0 in the same write, with the spent count kept as
-`priorValidationAttempts` (`state.reset_validation_attempts_for_reopen`). A
-stagnation escalation lists every task still `awaiting-validation`, with its
-attempt count, in its text and on the event's `awaitingValidation` field.
+`priorValidationAttempts` (`state.reset_validation_attempts_for_reopen`). The
+stagnation `log` event lists every task still `awaiting-validation`, with its
+attempt count, on its `awaitingValidation` field.
 
 The vocabulary matters because of what a `failed` task used to do to a run:
 `worker.md`'s completion signal recognises only `completed` and `skipped`, so no
@@ -1088,7 +1081,7 @@ off.
 ### No-progress escalation guard vs. instant startup/infra failures (task 059)
 
 The worker loop's stagnation guard (3 consecutive worker iterations with
-none of the four progress witnesses above ⇒ fail the approach) and
+none of the four progress witnesses above ⇒ park the run) and
 planning's "produced no `tasks.json`" check exist to detect a stuck
 *approach* — an agent that keeps genuinely attempting the task and failing
 or spinning. They must not fire on a completely different failure class:

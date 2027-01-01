@@ -513,7 +513,7 @@ ruling, because only review can adjudicate a petition (`CONFIRMED` or
 `REFUTED`), and review cannot say VERIFIED without ruling on every one. The
 stagnation guard does the same for you: a plan whose only blockers are
 leftover petitions is handed to final review when an iteration changes
-nothing, it is never failed as a stalled approach and replanned. Do not edit
+nothing, it is never parked as a stalled approach. Do not edit
 a petitioned task's status yourself to make the plan look finished.
 
 A petition that a `validated` task supersedes (the task names it in its
@@ -531,10 +531,9 @@ claim `plan_complete` again next iteration, rather than re-sending the same
 refused claim unchanged.
 
 **A task left `failed` blocks that signal forever, and "blocked forever" is not
-a safe resting state.** The loop's only escape from a worker that stops making
-progress is to fail the approach and replan the whole job from scratch — against
-a workspace where the work is already finished, and with no review pass at the
-end. That is a worse outcome than an imprecise label. So when a task is `failed`
+a safe resting state.** When a worker stops making progress the loop
+parks the whole run and waits for its supervisor — with the work already finished
+and no review pass yet. That is a worse outcome than an imprecise label. So when a task is `failed`
 (its validation attempts are exhausted) and it stands between this plan and
 completion, resolve it deliberately in one iteration instead of grinding on it:
 

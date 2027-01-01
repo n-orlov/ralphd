@@ -127,6 +127,7 @@ from tests.component.judges.test_midrun_adjudication_episode import (
     _worker_supervisor as _episode_worker_supervisor,
 )
 from tests.event_wait import scaled
+from tests.replan_at_parks import install_at_stalls
 
 HISTORY_OBLIGATION = "Task 1: awaiting an adjudication episode"
 
@@ -348,6 +349,7 @@ def _worker_supervisor(tmp_path: Path) -> tuple[LoopSupervisor, RunDir, Path]:
                     # tests/component/engine/test_dead_end_triggers.py)
                     dead_end="pause")
     sup = LoopSupervisor(cfg, run, root)
+    install_at_stalls(sup)
     sup._approach = 1
     return sup, run, root
 

@@ -11,7 +11,9 @@ detected by the engine (never by a hat):
   tasks remain (the dependency-graph fault: a cycle, an edge to nothing), for
   the second time in one approach -- the first replans it, uncharged, and is
   no dead end;
-- `stagnation`: the no-progress stagnation guard fires;
+- `stagnation`: three iterations in a row made no progress, or a task split
+  off another one used up its own progress budget. A bare `answer` goes on in
+  the same approach with a fresh count, and gives that task one more budget;
 - `validation_exhausted`: a task's validation attempts ran out and it became
   `failed`, whether or not anything depends on it. It parks once: a bare
   `answer` goes on without the task.
@@ -43,10 +45,8 @@ DEFAULT_DEAD_END = SETTING_RESOLVE
 # Where the recorded value came from (`job.yaml`'s `dead_end_source`).
 DEAD_END_SOURCES = ("default", "template", "flag", "resume")
 
-# `unreachable`, `no_selectable` and `validation_exhausted` park in
-# `awaiting_input` under either setting (v0.46). The setting decides about
-# `stagnation`: under `pause` it keeps its 0.40 behaviour (the
-# archive-and-replan of a stalled approach).
+# Every kind parks in `awaiting_input` under either setting (v0.46): the
+# setting is still read and recorded, and decides nothing.
 
 STATE_RESOLVING = "resolving"
 STATE_ESCALATED = "escalated"
@@ -82,7 +82,7 @@ _WHAT = {
     KIND_NO_SELECTABLE: (
         "no task can be selected: the task graph cannot be scheduled, for "
         "the second time in this approach"),
-    KIND_STAGNATION: "the approach made no progress",
+    KIND_STAGNATION: "three iterations in a row made no progress",
 }
 
 
@@ -125,7 +125,8 @@ def _steer_message(task_ids: list[str], waiting: dict[str, list[str]],
 def question(kind: str, task_ids, run_id: str, tasks: list,
              waiting: dict[str, list[str]],
              gate_tasks: list[str] | None = None,
-             edges: list[dict] | None = None, *, approach: int = 1,
+             edges: list[dict] | None = None, *,
+             split_child: dict | None = None, approach: int = 1,
              open_findings: list[dict] | None = None) -> dict:
     """What `inputQuestion` says about a dead end, beside the fields every
     park has: the kind, the tasks (`waitingTasks`: what waits, and behind
@@ -137,6 +138,8 @@ def question(kind: str, task_ids, run_id: str, tasks: list,
     behind none of `task_ids` are left out. `gate_tasks` are the tasks a
     closed pre-review gate waits for, which no answer opens. `edges` are
     the faulty `dependsOn` edges of a graph fault (`from`, `to`).
+    `split_child` is the part of a split task that used up its own progress
+    budget (`id`, `splitFrom`, `used`, `budget`), when that is the stagnation.
     `open_findings` are the findings a replan would close."""
     ids = sorted(str(t) for t in task_ids)
     by_id = {str(t["id"]): t for t in tasks
@@ -150,7 +153,11 @@ def question(kind: str, task_ids, run_id: str, tasks: list,
     behind = {tid: kept for tid, roots in sorted(waiting.items())
               if (kept := [r for r in roots if r in dead_ids])}
 
-    saw = [_WHAT.get(kind, "the run cannot move")]
+    saw = [_WHAT.get(kind, "the run cannot move") if split_child is None else
+           f"task {split_child['id']}, split from task "
+           f"{split_child['splitFrom']}, used up its progress budget "
+           f"({split_child['used']} of {split_child['budget']} iterations) and "
+           "is not done; a part of a split task is not split again"]
     saw += [f"task {d['taskId']} is {d['status']}"
             + (f" ({d['failureKind']})" if d.get("failureKind") else "")
             for d in dead]
@@ -163,7 +170,12 @@ def question(kind: str, task_ids, run_id: str, tasks: list,
     saw += [f"task {e['from']} depends on {e['to']}"
             + ("" if e["to"] in by_id else " (not a task in the plan)")
             for e in edges]
-    if not dead and not behind and not edges:
+    if kind == KIND_STAGNATION:
+        if split_child is None:
+            saw.append("tasks still open: " + (_ids(
+                f"{tid} ({by_id.get(tid, {}).get('status', 'pending')})"
+                for tid in ids) or "none"))
+    elif not dead and not behind and not edges:
         saw.append(f"tasks involved: {_ids(ids) or '(none named)'}")
     if gate_tasks:
         saw.append(f"the pre-review gate stays closed until {_ids(gate_tasks)}"
@@ -182,6 +194,12 @@ def question(kind: str, task_ids, run_id: str, tasks: list,
     elif kind == KIND_NO_SELECTABLE:
         on = ("replan this approach once more, under the same approach "
               "number; planning is told the faulty edges")
+    elif kind == KIND_STAGNATION:
+        on = ("go on in this approach, with a fresh count of iterations "
+              "without progress")
+        if split_child is not None:
+            on = (f"give task {split_child['id']} one more progress budget of "
+                  f"{split_child['budget']} iterations and {on}")
     else:
         message = _steer_message(ids, behind, dead_ids, {
             tid: [str(d) for d in by_id.get(tid, {}).get("dependsOn") or []]
@@ -205,4 +223,5 @@ def question(kind: str, task_ids, run_id: str, tasks: list,
             "waitingTasks": [{"taskId": tid, "behind": roots}
                              for tid, roots in behind.items()],
             "deadTasks": dead, "saw": "; ".join(saw), "commands": commands,
-            "text": text, **({"edges": edges} if edges else {})}
+            "text": text, **({"edges": edges} if edges else {}),
+            **({"splitChild": split_child} if split_child else {})}

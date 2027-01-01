@@ -21,9 +21,8 @@ representative subsets of the e2e/live suite --
    `monkeypatch.setenv`) -- the class module #83's task 002 fix
    (`place_skills()`'s explicit-`home=` contract) protects directly.
 2. `PREVIOUSLY_AMBIENT_SUBSET`: two modules (`test_iteration_env_strip.py`,
-   `test_stagnation_signature.py`) drawn from the exact 46-module
-   ambient-HOME-inheriting set task 001's own rootcause report named --
-   modules that construct `LiveRun`/`LiveRun` and name no `"HOME"` of
+   `test_resume.py`) of the ambient-HOME-inheriting class task 001's own
+   rootcause report named -- modules that construct `LiveRun`/`LiveRun` and name no `"HOME"` of
    their own, so before task 001 they inherited whatever `$HOME` the outer
    pytest process had and their child engine's ordinary startup wiped it.
    Task 001 (`tests/conftest.py`'s `_resolved_home_env`) now defaults every
@@ -79,11 +78,10 @@ SAFE_SUITE_SUBSET = [
     "tests/component/install/test_cli_skills_crud.py",
 ]
 
-# Two modules drawn from the exact 46-module ambient-HOME-inheriting set
-# named in `artifacts/reports/task-001-home-isolation.md` (the command
+# Two modules of the ambient-HOME-inheriting class that
+# `artifacts/reports/task-001-home-isolation.md` names (the command
 # there -- `grep -rln "LiveRun\|LiveRun\|engine_factory\|live_run"
-# tests/*.py` minus any file already naming `"HOME"` -- lists exactly 46
-# files, both of these among them): they construct `LiveRun`/`LiveRun`
+# tests/*.py` minus any file already naming `"HOME"`): they construct `LiveRun`/`LiveRun`
 # and name no `"HOME"` of their own, so before task 001 they inherited
 # whatever `$HOME` the outer pytest process had. Task 001's
 # `_resolved_home_env` now defaults their child engine's `HOME` to an
@@ -92,7 +90,7 @@ SAFE_SUITE_SUBSET = [
 # their child engine's startup touch `ambient_home` at all.
 PREVIOUSLY_AMBIENT_SUBSET = [
     "tests/component/engine/test_iteration_env_strip.py",
-    "tests/component/engine/test_stagnation_signature.py",
+    "tests/component/engine/test_resume.py",
 ]
 
 

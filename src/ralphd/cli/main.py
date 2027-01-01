@@ -9053,6 +9053,14 @@ def cmd_answer(args):
             "answered: the dead-end park is released (the run replans this "
             "approach once more)", res))
         return
+    if res.get("deadEndKind") == "stagnation":
+        more = res.get("progressGranted")
+        out(args, res, _ruling_note(
+            "answered: the dead-end park is released (the run goes on in "
+            "this approach, with a fresh count of iterations without progress"
+            + (f"; task {more} gets one more progress budget" if more else "")
+            + ")", res))
+        return
     if res.get("kind") == "dead_end":
         out(args, res, _ruling_note(
             "answered: the dead-end park is released (the run "
@@ -12892,9 +12900,7 @@ def build_parser() -> argparse.ArgumentParser:
                         "~/.ralphd/config.yaml, else 60")
     s.add_argument("--dead-end", dest="dead_end", default=None,
                    metavar="resolve|pause",
-                   help="what the run does at a stagnation "
-                        "(v0.41 A): `resolve` (default) hands it to the "
-                        "resolver, `pause` replans as on 0.40. Every "
+                   help="accepted and without effect since v0.46: every "
                         "dead end parks in awaiting_input for you. "
                         "Written to job.yaml as `dead_end` with its "
                         "source; `resume --dead-end` changes it")

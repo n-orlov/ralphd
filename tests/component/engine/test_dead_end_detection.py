@@ -1,12 +1,10 @@
 """v0.41 A.1 / A.2 / A.4: the four dead-end kinds are detected by the engine at
-their own loop points; an unreachable plan is never reviewed and parks under
-either setting, and so does `validation_exhausted`.
+their own loop points; an unreachable plan is never reviewed, and every kind
+parks under either setting.
 
 Every node drives the real `_step_worker` with fake hats (a per-phase script) and
-a recording stand-in for the park's wait; none sleeps. The resolver is a later
-task's seam (`_dispatch_dead_end_resolver`): the nodes that need to see the
-`resolving` state install a spy there, which reads status.json while the
-resolver would be working and then does nothing.
+a recording stand-in for the park's wait; none sleeps. No node asks
+the resolver: a spy stands in its place.
 """
 
 from __future__ import annotations
@@ -88,7 +86,7 @@ def _park_recorder(sup, answer_first: bool = False) -> dict:
 
 
 def _resolver_spy(sup) -> list[dict]:
-    """Record the `deadEnd` status while the resolver would be working."""
+    """Record the `deadEnd` status if the resolver is ever run."""
     seen: list[dict] = []
 
     async def spy(kind, task_ids):
@@ -98,7 +96,7 @@ def _resolver_spy(sup) -> list[dict]:
             seen[-1]["phasesSeen"] = list(phases)
         return None
 
-    sup._dispatch_dead_end_resolver = spy
+    sup._run_resolver = spy
     return seen
 
 
@@ -311,17 +309,17 @@ def test_stagnation_is_detected_when_the_guard_fires(tmp_path):
     sup = _supervisor(tmp_path, plan)
     attach_runner(sup, ScriptedRunner({"worker": [_no_task_worker]}))
     resolving = _resolver_spy(sup)
+    snapshot = _park_recorder(sup)
 
-    outcome = asyncio.run(sup._step_worker())
+    with pytest.raises(_Parked):
+        asyncio.run(sup._step_worker())
 
-    assert outcome == ("advance", "replan", "stagnation_exhausted")
     [ev] = _detected(sup)
     assert ev["kind"] == "stagnation"
     assert ev["taskIds"] == ["001", "002"]
     assert ev["approach"] == 1
-    assert [r["state"] for r in resolving] == ["resolving"]
-    assert resolving[0]["tasks"] == ["001", "002"]
-    assert _status(sup)["deadEnd"] == {
+    assert resolving == []
+    assert snapshot["deadEnd"] == {
         "kind": "stagnation", "tasks": ["001", "002"], "approach": 1,
         "state": "escalated"}
 
@@ -329,23 +327,24 @@ def test_stagnation_is_detected_when_the_guard_fires(tmp_path):
 def test_stagnation_on_the_last_iteration_the_budget_allows_is_detected(
         tmp_path):
     """The guard firing on the budget's last iteration is still the
-    `stagnation` dead end: detected and recorded before the budget tail."""
+    `stagnation` dead end: recorded and parked on before the budget tail."""
     plan = [_task("001"), _task("002", dependsOn=["001"])]
     # the guard fires on the fourth no-task iteration of this plan (the first
     # pass claims 001, which is progress)
     sup = _supervisor(tmp_path, plan, iterations=4)
     runner = attach_runner(sup, ScriptedRunner({"worker": [_no_task_worker]}))
     resolving = _resolver_spy(sup)
+    snapshot = _park_recorder(sup)
 
-    outcome = asyncio.run(sup._step_worker())
+    with pytest.raises(_Parked):
+        asyncio.run(sup._step_worker())
 
-    assert outcome == ("tail",)
     assert runner.calls.get("worker", 0) == 4 and not sup.budget_left()
     [ev] = _detected(sup)
     assert ev["kind"] == "stagnation"
     assert ev["taskIds"] == ["001", "002"]
-    assert [r["tasks"] for r in resolving] == [["001", "002"]]
-    assert _status(sup)["deadEnd"] == {
+    assert resolving == []
+    assert snapshot["deadEnd"] == {
         "kind": "stagnation", "tasks": ["001", "002"], "approach": 1,
         "state": "escalated"}
 

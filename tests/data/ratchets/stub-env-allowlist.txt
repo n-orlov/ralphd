@@ -79,7 +79,6 @@ tests/component/engine/test_resume_state_event.py
 tests/component/engine/test_scheduler.py
 tests/component/engine/test_secret_redaction.py
 tests/component/engine/test_self_inflicted_abort.py
-tests/component/engine/test_stagnation_signature.py
 tests/component/engine/test_status_health_infra_wait.py
 tests/component/engine/test_status_max_approaches.py
 tests/component/engine/test_steer.py

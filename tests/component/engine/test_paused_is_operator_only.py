@@ -161,13 +161,12 @@ def _stagnation(tmp_path):
     root = tmp_path / "run"
     sup = heal._supervisor(
         root, {"planning": [lambda s, p: heal._propose(s, [heal._task()])],
-               "worker": [heal._QuietWorker()]},
-        max_approaches=2, workspace="ws")
+               "worker": [lambda s, p: heal._ok("I cannot get past it")]},
+        max_approaches=2, workspace="ws", replan_at_parks=False)
     RunDir(root=root).update_status(state="starting")
-    asyncio.run(asyncio.wait_for(sup._run_job_core(), scaled(120)))
-    status = sup.run.read_status()
-    assert status["exhaustedBudget"] == "approaches"
-    assert sorted(d.name for d in (root / "approaches").iterdir()) == ["01", "02"]
+    status = heal._run_to_the_park(sup)
+    assert status["inputQuestion"]["deadEndKind"] == "stagnation"
+    assert not (root / "approaches" / "01").exists()
     return status["state"]
 
 
@@ -218,7 +217,7 @@ DRIVERS = {
     "rejected_last_approach": (_rejected_last_approach, "awaiting_input"),
     "rejected_incurable": (_rejected_incurable, "awaiting_input"),
     "rejected_repeated_signature": (_rejected_repeated_signature, "running"),
-    "stagnation": (_stagnation, "exhausted"),
+    "stagnation": (_stagnation, "awaiting_input"),
     "unschedulable_dependency_cycle": (_graph("cycle"), "awaiting_input"),
     "unresolvable_dependency_edge": (_graph("edge"), "awaiting_input"),
     "review_contract_unrepaired": (

@@ -13288,6 +13288,13 @@ def _is_approach(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def _is_task_list(value: object) -> bool:
+    """`[[approach, task id], ...]`"""
+    return isinstance(value, list) and all(
+        isinstance(pair, list) and len(pair) == 2 and _is_approach(pair[0])
+        and isinstance(pair[1], str) for pair in value)
+
+
 # What each decision beside the accepted answer in `answers.json` looks like
 # (`RunDir.read_answers`); the answer itself is sealed (`answer.whole`).
 _DECISION_SHAPES: dict[str, Callable[[object], bool]] = {
@@ -13298,9 +13305,8 @@ _DECISION_SHAPES: dict[str, Callable[[object], bool]] = {
         and isinstance(value.get("owed"), bool)
         and isinstance(value.get("note"), str)
         and isinstance(value.get("id"), str) and bool(value["id"])),
-    "exhausted": lambda value: isinstance(value, list) and all(
-        isinstance(pair, list) and len(pair) == 2 and _is_approach(pair[0])
-        and isinstance(pair[1], str) for pair in value),
+    "exhausted": _is_task_list,
+    "progressGrants": _is_task_list,
 }
 
 

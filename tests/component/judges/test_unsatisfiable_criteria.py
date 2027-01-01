@@ -447,7 +447,7 @@ def test_the_approach_failure_event_names_the_outstanding_tasks_on_its_payload(
     failure_events = [
         ev for ev in _events(root)
         if ev.get("type") == "log" and ev.get("level") == "error"
-        and "failing approach" in (ev.get("message") or "")
+        and "no task progress" in (ev.get("message") or "")
     ]
     assert len(failure_events) == 1
     outstanding = failure_events[0]["outstandingTasks"]

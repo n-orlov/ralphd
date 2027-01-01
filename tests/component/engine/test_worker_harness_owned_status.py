@@ -31,6 +31,7 @@ from ralphd.engine.config import JobConfig
 from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json
+from tests.replan_at_parks import install_at_stalls
 
 
 def _make_sup(tmp_path, tasks, vigilant=False):
@@ -56,6 +57,7 @@ def _make_sup(tmp_path, tasks, vigilant=False):
                     # tests/component/engine/test_dead_end_triggers.py)
                     dead_end_resolutions=0)
     sup = LoopSupervisor(cfg, run, root)
+    install_at_stalls(sup)
     return sup, run
 
 

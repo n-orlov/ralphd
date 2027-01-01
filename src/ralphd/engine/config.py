@@ -611,7 +611,7 @@ class JobConfig:
     # re-points silently forbid a needed split and make a shipped status
     # field's documented meaning wrong.
     #
-    # The bound is also the stagnation answer, and that is not incidental.
+    # The bound also keeps the no-progress guard whole, and that is not incidental.
     # A re-point mutates an EXISTING row, so unlike an inserted split task
     # it is NOT filtered out of the pass's progress diff by
     # `state.tasks_doc_excluding_new_entries` (which drops whole brand-new
@@ -626,16 +626,13 @@ class JobConfig:
     # back on ordinary progress accounting. Counted per task on its own
     # record (`deferralRounds`), so it survives a resumed process.
     defer_behind_tasks_cap: int = 3
-    # v0.41 A: what the engine does at a stagnation (`engine/dead_end.py`;
-    # every other dead end parks whatever this says). `resolve` (the default)
-    # hands it to the resolver; `pause` does not (it then behaves as on
-    # 0.40). `dead_end_source` records which layer set it (`default`,
+    # v0.41 A: read, recorded and shown, and without effect since v0.46: every
+    # dead end parks (`engine/dead_end.py`). `dead_end_source` records which layer set it (`default`,
     # `template`, `flag`, `resume`).
     dead_end: str = DEFAULT_DEAD_END
     dead_end_source: str = "default"
-    # v0.41 B: how many times the resolver is dispatched, per run and per
-    # task. When either is spent the next dead end escalates to the operator
-    # without dispatching the resolver. Counted and persisted in status.json.
+    # v0.41 B: the resolver's dispatch budgets, per run and per task. No dead
+    # end is handed to it since v0.46.
     dead_end_resolutions: int = 6
     dead_end_resolutions_per_task: int = 2
     # Task 020 (PRD requirement L, #101): the opt-in peer VERDICT gate.

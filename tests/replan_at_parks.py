@@ -5,7 +5,8 @@ through to its next approach for the sake of what happens around it, with nobody
 in the test to answer. This releases their park as soon as it is raised: a
 reviewer's escalation or a last-round question that still has a round cures, every other park
 archives the approach and replans (`--cure-rounds 0`), or holds `exhausted` with
-no approach left. A module whose subject is the park does not use it
+no approach left. A stalled approach (`stagnation`) does not park at all: it is
+archived and replanned the same way. A module whose subject is the park does not use it
 (`make_supervisor(..., replan_at_parks=False)`).
 """
 
@@ -25,6 +26,30 @@ def _release(sup, judge: str, guard: str) -> dict:
     sup.resume()
     sup._advance("paused", judge, guard)
     return question
+
+
+def install_at_stalls(sup) -> None:
+    """Only for a stalled approach: a module whose worker never finishes, and
+    whose subject is something else, ends its worker step this way."""
+    step_worker, park = sup._step_worker, sup._park_for_dead_end
+    stalled: list[bool] = []
+
+    def park_unless_stalled(kind, *args, **kw):
+        if kind == "stagnation":
+            stalled.append(True)
+        else:
+            park(kind, *args, **kw)
+
+    async def step_worker_then_replan():
+        outcome = await step_worker()
+        if not stalled:
+            return outcome
+        stalled.clear()
+        sup._archive_approach(sup._approach)
+        return ("advance", "replan", "stagnation_exhausted")
+
+    sup._park_for_dead_end = park_unless_stalled
+    sup._step_worker = step_worker_then_replan
 
 
 def install(sup) -> None:
@@ -49,5 +74,6 @@ def install(sup) -> None:
             pid, judge, "cure" if _cures(sup, question) else "next_approach")
         return None if taken[:2] == ("advance", "worker") else taken
 
+    install_at_stalls(sup)
     sup._run_rejection_ladder = answering_ladder
     sup._park_phase_gate = answering_phase_park

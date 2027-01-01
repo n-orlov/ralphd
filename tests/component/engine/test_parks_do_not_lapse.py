@@ -1,6 +1,6 @@
 """PRD v0.46 R5.4, R5.5: a park has no outcome of its own.
 
-Rows 3, 4, 6, 11 and 12 of R1 are each run up to their park and then left for 7
+Rows 3, 4, 6 to 8, 11 and 12 of R1 are each run up to their park and then left for 7
 days of a fake clock with a one minute input timeout: the question stays, the
 supervisor was woken once for it and then by the reminders, and nothing was
 cured, replanned or archived. The same holds with
@@ -27,6 +27,7 @@ from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.state import RunDir, read_events
 from tests.component.engine.test_dead_end_parks import GraphHats, faulty_plan
 from tests.component.engine.test_input_timeout import MIN, T0, FakeClock
+from tests.component.engine.test_stagnation_parks import Claims, split_plan
 from tests.conftest import ScriptedRunner, attach_runner
 from tests.covers import covers
 from tests.event_wait import scaled
@@ -77,7 +78,7 @@ def leave_for_a_week(sup, start: float = T0) -> dict:
     return seen
 
 
-# -- the five rows ----------------------------------------------------------------
+# -- the rows ----------------------------------------------------------------
 
 def _rejecting_review(sup, prompt=""):
     findings.write_findings_json(sup.run.findings_json_file, [
@@ -102,6 +103,11 @@ def _row(row: int):
     if row == 6:
         hats = GraphHats("cycle", breaks=2)
         return faulty_plan("cycle"), hats.script(), {}, "no_selectable_tasks"
+    if row == 7:
+        return ([task("001")], {"worker": [reply(verdict="no_verdict")]}, {},
+                "stagnation")
+    if row == 8:
+        return split_plan(), {"worker": [Claims(99)]}, {}, "stagnation"
     if row == 11:
         return ([task("001")], rejection, {"cure_pass_ceiling": 0},
                 "cure_ceiling")
@@ -112,7 +118,7 @@ def _row(row: int):
 
 @pytest.mark.parametrize("pause", [True, False],
                          ids=["default", "pause-off"])
-@pytest.mark.parametrize("row", [3, 4, 6, 11, 12])
+@pytest.mark.parametrize("row", [3, 4, 6, 7, 8, 11, 12])
 def test_a_week_changes_nothing_at_a_park(
         tmp_path, monkeypatch, capsys, row, pause):
     plan, script, cfg, reason = _row(row)

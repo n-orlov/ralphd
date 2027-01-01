@@ -99,6 +99,7 @@ from tests.component.engine.test_worker_hat import (
     _drive_until_exhausted,
 )
 from tests.event_wait import scaled
+from tests.replan_at_parks import install_at_stalls
 
 REPO = Path(__file__).resolve().parents[3]
 WORKER_MD = (REPO / "src" / "ralphd" / "prompts" / "worker.md").read_text()
@@ -439,6 +440,7 @@ def _run_resumed(root: Path, handlers: dict, tasks: list[dict],
           "dead_end_resolutions": 0,
           **cfg_kw}
     sup = LoopSupervisor(JobConfig(run_id="v014-worker-split-run", **kw), run, root)
+    install_at_stalls(sup)
     agent = _ScriptedAgent(handlers)
     agent.sup = sup                      # type: ignore[attr-defined]
     sup.runner = agent                    # type: ignore[assignment]
@@ -475,6 +477,7 @@ def _run_resumed_to_exhausted(root: Path, handlers: dict, tasks: list[dict],
           "dead_end_resolutions": 0,
           **cfg_kw}
     sup = LoopSupervisor(JobConfig(run_id="v014-worker-split-run", **kw), run, root)
+    install_at_stalls(sup)
     agent = _ScriptedAgent(handlers)
     agent.sup = sup                      # type: ignore[attr-defined]
     sup.runner = agent                    # type: ignore[assignment]

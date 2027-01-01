@@ -260,7 +260,7 @@ def test_the_built_worker_prompt_says_leftover_petitions_go_to_final_review(tmp_
     passage = passage.split("**A refused `plan_complete` is work", 1)[0]
     assert "ONLY remaining blockers are petitioned tasks" in passage
     assert "goes to final review for a ruling" in passage
-    assert "never failed as a stalled approach" in passage
+    assert "never parked as a stalled approach" in passage
     assert "stagnation guard" in passage
     # the passage sits in the completion-signal section, after `plan_complete`
     head = prompt.split("**Leftover petitions go to final review.**", 1)[0]

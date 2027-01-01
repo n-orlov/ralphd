@@ -41,6 +41,7 @@ from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json
 from tests.event_wait import EXPIRED_DEADLINE, EXPIRED_DEADLINE_EPOCH
+from tests.replan_at_parks import install_at_stalls
 
 
 def _ok(text: str) -> IterationResult:
@@ -97,6 +98,7 @@ def _supervisor_over(run: RunDir, root: Path, **cfg_kw) -> LoopSupervisor:
           **cfg_kw}
     cfg = JobConfig(run_id="task022-mid-plan-review", **kw)
     sup = LoopSupervisor(cfg, run, root)
+    install_at_stalls(sup)
     sup._approach = 1
     return sup
 

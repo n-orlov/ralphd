@@ -597,14 +597,15 @@ def test_task_status_renders_track_the_declaration_not_a_constant():
 
 
 def test_the_stagnation_and_graph_fault_guard_conditions_are_declared_and_rendered():
-    """v0.36 requirement F: stagnation on ANY approach replans
-    (`stagnation_exhausted`) and a graph fault replans the same approach
-    (`unschedulable_task_graph`). Both guard names under-state their
-    condition, so it is declared as data (`GUARD_CONDITION_NOTES`) and
+    """A spent per-approach spend cap replans (`stagnation_exhausted`, the
+    edge a stalled approach took before v0.46) and a graph fault replans the
+    same approach (`unschedulable_task_graph`). Both guard names under-state
+    their condition, so it is declared as data (`GUARD_CONDITION_NOTES`) and
     rendered into the generated block; the retired `worker -> paused`
     stagnation/graph edges are gone from the table."""
     stag = transitions.guard_condition_note("stagnation_exhausted")
-    assert stag and "EVERY approach that stalls" in stag
+    assert stag and "a per-approach spend cap spent" in stag
+    assert "the run parks" in stag
     graph = transitions.guard_condition_note("unschedulable_task_graph")
     assert graph and "a second one parks the run" in graph
     block = _embedded_block_table_docs()

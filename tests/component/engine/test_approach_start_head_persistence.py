@@ -22,6 +22,7 @@ from ralphd.engine import transitions
 from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json
+from tests.replan_at_parks import install_at_stalls
 
 
 def _git(cwd: Path, *args: str) -> None:
@@ -224,6 +225,7 @@ def _make_worker_supervisor(root: Path, workspace: Path, runner,
                              infra_retry_backoff_max_s=0.0,
                              infra_outage_budget_s=1000.0, max_approaches=3)
     sup = LoopSupervisor(cfg, run, workspace)
+    install_at_stalls(sup)
     sup.runner = runner  # type: ignore[assignment]
     sup._approach = 1
     return sup

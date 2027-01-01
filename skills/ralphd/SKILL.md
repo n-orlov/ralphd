@@ -289,6 +289,12 @@ A task graph that faults a second time in one approach parks the run
 (`deadEndKind: no_selectable`, the question names the faulty edges); a bare
 `ralphctl answer <run>` replans that approach once more.
 
+Three worker iterations in a row without progress park it too (`deadEndKind:
+stagnation`): a bare `ralphctl answer <run>` goes on in the same approach with a
+fresh count. If the question names a task split off another one that used up its own
+progress budget, the same answer gives it one more budget. Nothing is archived unless
+you answer `--replan`.
+
 `ralphctl answer <run> --replan` at a dead end or a findings park archives the
 approach, closes the open findings that the question names and plans the next
 approach on the same workspace tree. With no approach left it grants one.

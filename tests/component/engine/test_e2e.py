@@ -24,9 +24,10 @@ from pathlib import Path
 
 import pytest
 
+from ralphd.engine.state import read_events
 from tests.conftest import RALPHD_ENGINE, wait_hold_entered
 from tests.docker_default import stub_client_calls, stub_client_env
-from tests.event_wait import scaled
+from tests.event_wait import scaled, wait_for_event
 from tests.flowlib import (answer_dead_end_parks, replan_at_findings_parks,
                            wait_engine_exit)
 
@@ -64,23 +65,27 @@ def test_review_rejection_starts_new_approach(engine_factory):
     assert (e.run_dir / "approaches" / "01" / "review-findings.md").exists()
 
 
-def test_stagnation_guard_fails_job(engine_factory):
-    """v0.36 requirement F.1: with `max_approaches=1` this is the run's
-    LAST approach, so genuine no-progress (`STUB_WORKER_STALLS`) archives
-    the approach and, with none left, holds `exhausted` on `approaches` --
-    neither failing the job silently nor parking it (the 0.35
-    `state: "paused"`, `pauseReason: "stagnation"`). The engine process
-    exits on its own (a hold is resumable, not idle), and the held run
-    carries no verdict."""
+def test_stagnation_guard_parks_the_job(engine_factory):
+    """Genuine no-progress (`STUB_WORKER_STALLS`) parks the real engine on the
+    `stagnation` question: nothing is archived, no verdict is settled, and a
+    bare answer sends the worker on in the same approach, up to the next park."""
     e = engine_factory(job={"on_complete": "exit", "max_approaches": 1},
                        stub_env={"STUB_WORKER_STALLS": "1"})
-    assert wait_engine_exit(e, timeout=60) == 1
-    status = json.loads((e.run_dir / "status.json").read_text())
-    assert status["state"] == "exhausted"
-    assert status["exhaustedBudget"] == "approaches"
-    assert status.get("pauseReason") is None
+    status = e.wait_state(("awaiting_input",), timeout=60)
+    question = status["inputQuestion"]
+    assert (question["kind"], question["deadEndKind"]) == (
+        "dead_end", "stagnation")
     assert status.get("verdict") is None, status
-    assert (e.run_dir / "approaches" / "01").is_dir()
+    used = status["iterationsUsed"]
+    code, record = e.api("POST", "/answer", {})
+    assert (code, record["outcome"]) == (200, "dead_end_released")
+    wait_for_event(
+        lambda: len(read_events(e.run_dir, types=("input.parked",))) == 2 or None,
+        what="the second park")
+    status = e.wait_state(("awaiting_input",))
+    assert status["approach"] == 1
+    assert status["iterationsUsed"] == used + 3
+    assert not (e.run_dir / "approaches" / "01").exists()
 
 
 def test_budget_exhaustion_fails_job(engine_factory):

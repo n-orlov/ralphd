@@ -58,6 +58,7 @@ from tests.component.judges.test_replacement_criteria_reask import (
     _Judge,
     _review,
 )
+from tests.replan_at_parks import install_at_stalls
 
 OLD_CRITERIA = (
     "This task's own successCriteria can only be verified using a state "
@@ -145,6 +146,7 @@ def _worker_supervisor(tmp_path: Path, task: dict) -> tuple[LoopSupervisor, RunD
         model_overrides={"worker": "prov/worker-model-x",
                          "review": "prov/review-model-y"})
     sup = LoopSupervisor(cfg, run, root)
+    install_at_stalls(sup)
     sup._approach = 1
     return sup, run, root
 

@@ -27,11 +27,8 @@ planning death no longer spends the run's one permitted product approach.
 `_step_planning`'s new mechanism (`src/ralphd/engine/loop.py`): a plan-
 ingestion failure now tracks its own two-strike signature on a dedicated,
 non-approach-keyed pair of status.json fields
-(`planningDeathSignature`/`planningDeathDetail`) instead of the
-`blockerSignatures`/`blockerSignatureOrigins` maps worker stagnation (#61)
-owns -- a zero-deliverable retry deliberately never advances
-`self._approach`, so "approach N vs approach N-1" is not a question those
-maps can answer for it any longer. Unless that dedicated comparison fires,
+(`planningDeathSignature`/`planningDeathDetail`) -- a zero-deliverable
+retry deliberately never advances `self._approach`. Unless that dedicated comparison fires,
 `_step_planning` still reaches `replan` via the `empty_plan` guard exactly
 as before; `_step_replan` (reading `self._replan_guard`, the guard
 `_advance` recorded on the way in) retries planning on the SAME approach

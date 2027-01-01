@@ -1,12 +1,8 @@
-"""v0.36 requirement F.1 / F.2: stops that are not about findings heal
-themselves or fail -- stagnation and dependency-graph faults.
+"""v0.36 requirement F.1 / F.2, as v0.46 leaves them: what a stalled approach
+records, and dependency-graph faults.
 
-F.1  A stalled approach, on ANY approach (silent or progressed, and the
-     exhausted-forced-split-child case), is archived and replanned on
-     approach + 1 over the same workspace tree. With no approach left the
-     run holds `exhausted` with `exhaustedBudget: approaches`. 0.35 parked
-     all of these as `paused` / `stagnation_last_approach` and waited for an
-     operator.
+F.1  A stalled approach parks (`test_stagnation_parks.py`), whether or not it
+     progressed before; the stagnation event says which.
 
 F.2  A `dependsOn` cycle or an edge to an id that is not in the plan
      replans the SAME approach, uncharged (as `empty_plan` does), with the
@@ -30,7 +26,7 @@ import pytest
 
 from ralphd.engine import transitions
 from ralphd.engine.runner import IterationResult
-from ralphd.engine.state import RunDir, atomic_write_json
+from ralphd.engine.state import atomic_write_json
 from tests.conftest import make_supervisor, scripted_supervisor
 from tests.event_wait import scaled
 
@@ -90,87 +86,12 @@ def _propose(sup, tasks: list[dict]) -> IterationResult:
 _supervisor = scripted_supervisor(
     run_id="v036-self-heal", iterations=40, vigilant=False,
     on_complete="exit", infra_outage_budget_s=1000.0,
-    # v0.41 C: `pause` keeps the 0.40 stagnation and graph-fault handling
-    # these pins describe; the same flows under `resolve` are
-    # tests/component/engine/test_dead_end_triggers.py.
     dead_end="pause")
 
 
 # ===========================================================================
-# F.1  Stagnation self-heals on every approach.
+# F.1  A stalled approach.
 # ===========================================================================
-
-
-class _QuietWorker:
-    """A worker that writes one file on its first call (the workspace tree
-    the next approach must keep) and afterwards reports prose only, naming
-    the wall differently on every approach so the repeated-blocker guard is
-    not what ends the run."""
-
-    def __init__(self) -> None:
-        self.calls = 0
-
-    def __call__(self, sup, prompt=""):
-        self.calls += 1
-        if self.calls == 1:
-            (sup.workspace / "approach-one-work.txt").write_text("kept")
-        return _ok(f"wall number {sup._approach}: I cannot get past it")
-
-
-def test_stagnation_archives_and_replans_then_holds_exhausted_with_no_approach_left(
-        tmp_path):
-    """Approach 1 of 2 stalls silently: it is archived and the run plans
-    approach 2 over the same workspace tree. Approach 2 stalls too, with no
-    approach left: the run holds `exhausted` on `approaches` (0.35 parked on
-    `stagnation_last_approach` and waited for an operator)."""
-    root = tmp_path / "run"
-    sup = _supervisor(
-        root, {"planning": [lambda s, p: _propose(s, [_task()])],
-               "worker": [_QuietWorker()]},
-        max_approaches=2, workspace="ws")
-    RunDir(root=root).update_status(state="starting")
-
-    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), scaled(120)))
-
-    status = json.loads((root / "status.json").read_text())
-    assert final == "exhausted", status
-    assert status["state"] == "exhausted"
-    assert status["exhaustedBudget"] == "approaches"
-    assert status["approach"] == 2
-    assert status.get("verdict") is None
-    # approach 1 was archived and approach 2 was planned afresh; the last
-    # approach is archived too before the run holds.
-    assert sorted(d.name for d in (root / "approaches").iterdir()) == ["01", "02"]
-    assert sup.runner.calls["planning"] == 2
-    # the workspace tree the first approach left is kept for the second.
-    assert (sup.workspace / "approach-one-work.txt").read_text() == "kept"
-    _assert_never_parked(root)
-    # "stagnation" is no longer a pause reason the run ever records.
-    logs = [ev for ev in _events(root) if ev.get("type") == "log"
-            and STAGNATION_LOG in (ev.get("message") or "")]
-    assert len(logs) == 2
-
-
-def test_stagnation_on_the_last_approach_with_the_same_wall_holds_exhausted_not_failed(
-        tmp_path):
-    """The same-structural-wall guard (#61) ends a run `failed` only while
-    a further approach would have been spent on that wall; on the last
-    approach the run holds `exhausted`, which an operator can top up."""
-    root = tmp_path / "run"
-    sup = _supervisor(
-        root, {"planning": [lambda s, p: _propose(s, [_task()])],
-               "worker": [lambda s, p: _ok("blocked by the very same wall")]},
-        max_approaches=2)
-    RunDir(root=root).update_status(state="starting")
-
-    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), scaled(120)))
-
-    status = json.loads((root / "status.json").read_text())
-    assert final == "exhausted", status
-    assert status["exhaustedBudget"] == "approaches"
-    signatures = status.get("blockerSignatures") or {}
-    assert signatures.get("1") == signatures.get("2")
-    _assert_never_parked(root)
 
 
 def _init_git(workspace: Path) -> None:
@@ -186,10 +107,9 @@ def _init_git(workspace: Path) -> None:
                    check=True, capture_output=True)
 
 
-def test_a_progressed_approach_that_stalls_replans_like_a_silent_one(tmp_path):
-    """0.35 parked an approach that gained a workspace commit before it
-    stalled. Now it is archived and replanned; the stagnation event records
-    that it progressed, and the commits stay in the tree."""
+def test_a_progressed_approach_that_stalls_parks_like_a_silent_one(tmp_path):
+    """An approach that gained a workspace commit before it stalled: the
+    stagnation event records that it progressed, and the commits stay."""
     workspace = tmp_path / "ws"
     _init_git(workspace)
     calls = {"n": 0}
@@ -207,7 +127,7 @@ def test_a_progressed_approach_that_stalls_replans_like_a_silent_one(tmp_path):
     sup = make_supervisor(
         tmp_path / "run", run_id="v036-progressed", workspace=workspace,
         iterations=30, max_approaches=3, vigilant=False, on_complete="exit",
-        dead_end="pause", tasks=[_task()], status={"state": "running"},
+        tasks=[_task()], status={"state": "running"}, replan_at_parks=False,
         runner_factory=lambda s: None)
     sup.runner = type("R", (), {
         "interrupt": lambda self: False,
@@ -215,85 +135,25 @@ def test_a_progressed_approach_that_stalls_replans_like_a_silent_one(tmp_path):
     })()
     sup._approach = 1
 
-    outcome = asyncio.run(sup._step_worker())
+    async def parked():
+        raise _Parked
 
-    assert outcome == ("advance", "replan", "stagnation_exhausted")
+    sup._park_until_resumed = parked
+    with pytest.raises(_Parked):
+        asyncio.run(sup._step_worker())
+
     root = sup.run.root
-    assert (root / "approaches" / "01").is_dir()
-    assert sup._pause.is_set() is True
-    _assert_never_parked(root)
+    question = sup.run.read_status()["inputQuestion"]
+    assert question["deadEndKind"] == "stagnation"
+    assert not (root / "approaches" / "01").exists()
     stagnation = [ev for ev in _events(root) if ev.get("type") == "log"
                   and STAGNATION_LOG in (ev.get("message") or "")]
     assert [ev["approachProgressed"] for ev in stagnation] == [True]
-    assert sup._step_replan() == ("advance", "planning", "budget_and_approach_left")
-    assert sup._approach == 2
     assert (workspace / "work.txt").read_text() == "real work"
 
 
 async def _coro(value):
     return value
-
-
-def _spent_split_child_supervisor(tmp_path: Path, **cfg):
-    child = {"id": "c1", "title": "split child", "status": "pending",
-             "successCriteria": "the child's slice works",
-             "origin": "worker", "splitFrom": "p1"}
-    parent = {"id": "p1", "title": "split parent", "status": "superseded",
-              "successCriteria": "the whole thing works"}
-
-    class _MustNotRun:
-        calls = 0
-
-        def interrupt(self):
-            return False
-
-        async def run(self, *a, **kw):
-            type(self).calls += 1
-            return _ok("a forced-split iteration was dispatched")
-
-    return make_supervisor(
-        tmp_path / "run", run_id="v036-spent-child", cfg_defaults=False,
-        prd=True, vigilant=False, iterations=10, contract_retry_max=1,
-        dead_end="pause", tasks=[parent, child],
-        status={"state": "running",
-                "progressBudget": {"taskId": "c1", "used": 3, "budget": 3}},
-        runner=_MustNotRun(), **{"max_approaches": 3, **cfg})
-
-
-def test_an_exhausted_forced_split_child_archives_and_replans(tmp_path):
-    """0.35 parked the exhausted-split-child case as `stagnation_last_
-    approach` on a non-last approach; it now takes the same archive-and-
-    replan edge as any other stall, and never dispatches the doomed second
-    split."""
-    sup = _spent_split_child_supervisor(tmp_path)
-    sup._approach = 1
-
-    outcome = asyncio.run(sup._step_worker())
-
-    assert outcome == ("advance", "replan", "stagnation_exhausted")
-    assert type(sup.runner).calls == 0
-    root = sup.run.root
-    assert (root / "approaches" / "01").is_dir()
-    _assert_never_parked(root)
-    ids = {t["id"]: t for t in sup.run.read_tasks()["tasks"]}
-    assert set(ids) == {"p1", "c1"}            # no grandchild
-    assert sup._step_replan() == ("advance", "planning", "budget_and_approach_left")
-    assert sup._approach == 2
-
-
-def test_an_exhausted_forced_split_child_on_the_last_approach_holds_exhausted(
-        tmp_path):
-    sup = _spent_split_child_supervisor(tmp_path, max_approaches=1)
-    sup._approach = 1
-
-    assert asyncio.run(sup._step_worker()) == (
-        "advance", "replan", "stagnation_exhausted")
-    assert sup._step_replan() == ("tail",)
-    assert sup._finish_tail_unverified() == "exhausted"
-    status = sup.run.read_status()
-    assert status["state"] == "exhausted"
-    assert status["exhaustedBudget"] == "approaches"
-    _assert_never_parked(sup.run.root)
 
 
 def test_the_stagnation_pause_edges_are_gone_from_the_transition_table():

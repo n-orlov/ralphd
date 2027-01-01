@@ -46,6 +46,8 @@ import hashlib
 import json
 from pathlib import Path
 
+import pytest
+
 from ralphd.engine import findings, hat_tools, run_record, scheduler, state as state_mod, transitions
 from ralphd.engine import loop as loop_mod
 from ralphd.engine.loop import LoopSupervisor
@@ -863,14 +865,14 @@ def test_resume_without_a_ruling_asks_review_again_and_parks_again(
 
 
 # ===========================================================================
-# 11. `worker`'s side of the SAME generalisation (task 012): stagnation on
-#     the last approach pauses/escalates instead of ending `failed` silently.
+# 11. `worker`'s side: the `stagnation` park of a 0.35 run directory. What
+#     a stalled approach does now is in `test_stagnation_parks.py`.
 # ===========================================================================
 
 
 def test_the_worker_to_paused_stagnation_edge_is_retired_in_both_variants():
-    """v0.36 requirement F.1: the stagnation guard replans on every
-    approach, so `worker` has no `paused` successor for it any more."""
+    """A stalled approach parks inside the worker step (v0.46), so `worker`
+    has no `paused` successor for it."""
     for vigilant in (True, False):
         by_guard = {e.guard: e.target for e in
                    transitions.successors("worker", vigilant)}
@@ -903,48 +905,6 @@ def test_the_generated_mermaid_carries_the_replan_edge_not_the_retired_pause():
     assert "worker --> replan : stagnation_exhausted" in rendered
     assert "worker --> paused : stagnation_last_approach" not in rendered
     assert "paused --> worker : paused_resumed_stagnation" in rendered
-
-
-def test_stagnant_last_approach_archives_and_holds_exhausted_instead_of_pausing(
-        tmp_path):
-    """v0.36 requirement F.1, last approach: the approach is archived, the
-    replan has no approach left, and the run holds `exhausted` with
-    `exhaustedBudget: approaches` -- no pause, no escalation."""
-    root = tmp_path / "run"
-    sup = _supervisor_worker(root, max_approaches=1)
-    sup._approach = 1
-    notifier = _StubNotifier()
-    sup.notifier = notifier
-
-    outcome = asyncio.run(sup._step_worker())
-
-    assert outcome == ("advance", "replan", "stagnation_exhausted")
-    assert sup._pause.is_set() is True       # never paused
-    assert (root / "approaches" / "01").is_dir()   # archived
-    assert notifier.messages == []
-    assert _events(root, "operator_escalation") == []
-
-    assert sup._step_replan() == ("tail",)
-    assert sup._approaches_exhausted_tail is True
-    assert sup._finish_tail_unverified() == "exhausted"
-    status = sup.run.read_status()
-    assert status.get("state") == "exhausted"
-    assert status.get("exhaustedBudget") == "approaches"
-    assert status.get("pauseReason") is None
-    assert status.get("verdict") is None
-
-
-def test_a_stagnant_approach_never_emits_an_escalation_with_no_notifier(
-        tmp_path):
-    root = tmp_path / "run"
-    sup = _supervisor_worker(root, max_approaches=1)
-    sup._approach = 1
-    assert sup.notifier is None
-
-    outcome = asyncio.run(sup._step_worker())
-    assert outcome == ("advance", "replan", "stagnation_exhausted")
-    assert sup._pause.is_set() is True
-    assert _events(root, "operator_escalation") == []
 
 
 def _park_as_0_35_did(sup: LoopSupervisor, approach: int = 1) -> None:
@@ -1020,153 +980,9 @@ def test_paused_awaiting_stagnation_ruling_is_false_once_a_new_iteration_started
     assert sup._paused_awaiting_stagnation_ruling(1) is False
 
 
-def test_a_stagnant_approach_with_approaches_left_archives_and_replans(tmp_path):
-    root = tmp_path / "run"
-    sup = _supervisor_worker(root, max_approaches=2)
-    sup._approach = 1
-    notifier = _StubNotifier()
-    sup.notifier = notifier
-
-    outcome = asyncio.run(sup._step_worker())
-
-    assert outcome == ("advance", "replan", "stagnation_exhausted")
-    # the approach WAS archived and the run was never paused or escalated.
-    assert (root / "approaches" / "01").is_dir()
-    assert sup._pause.is_set() is True
-    assert notifier.messages == []
-    assert _events(root, "operator_escalation") == []
-    status = sup.run.read_status()
-    assert status.get("state") != "paused"
-    assert status.get("pauseReason") is None
-    # and the replan opens approach 2 (decision 5), uncharged by nothing else.
-    assert sup._step_replan() == ("advance", "planning", "budget_and_approach_left")
-    assert sup._approach == 2
-
-
 # ===========================================================================
-# 11b. Task 018 (PRD requirement B.3, #156): a PROGRESSING approach --
-#      neither the last, nor genuinely silent -- pauses too, not just the
-#      last approach.
-# ===========================================================================
-
-
-def _git(cwd: Path, *args: str) -> None:
-    import subprocess
-    subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
-
-
-def _init_git_workspace(workspace: Path) -> None:
-    workspace.mkdir(parents=True, exist_ok=True)
-    _git(workspace, "init", "-q")
-    _git(workspace, "config", "user.email", "t@example.com")
-    _git(workspace, "config", "user.name", "t")
-    (workspace / "seed.txt").write_text("seed")
-    _git(workspace, "add", "-A")
-    _git(workspace, "commit", "-q", "-m", "seed")
-
-
-class _CommitsThenGoesQuietRunner:
-    """The FIRST call commits a real file into `workspace` (the approach
-    gains a commit); every call after that leaves the tree untouched and
-    reports plain text with no structured claim -- so the per-iteration
-    `commits_gained` witness (task 010) is true ONLY on call 1, and the
-    three-strike counter still trips on calls 2-4, exactly as it would for a
-    genuinely silent approach. The only difference from silence is that
-    THIS approach's own HEAD, read once before call 1, no longer equals the
-    HEAD read at the stagnation-exhaustion decision point."""
-
-    def __init__(self, workspace: Path) -> None:
-        self.workspace = workspace
-        self.calls = 0
-
-    def interrupt(self) -> bool:
-        return False
-
-    async def run(self, prompt, transcript, **kw) -> IterationResult:
-        self.calls += 1
-        if self.calls == 1:
-            (self.workspace / "progress.txt").write_text("real work")
-            _git(self.workspace, "add", "-A")
-            _git(self.workspace, "commit", "-q", "-m", "real progress")
-        return _result(f"iteration {self.calls}: nothing further to report")
-
-
-def _progressing_approach_supervisor(tmp_path: Path, **cfg_kw) -> LoopSupervisor:
-    workspace = tmp_path / "workspace"
-    _init_git_workspace(workspace)
-    root = tmp_path / "run"
-    run = RunDir(root=root)
-    run.update_status(state="running")
-    atomic_write_json(run.tasks_file, {"version": 1, "tasks": [_task()]})
-    kw = {"run_id": "task018-progressing-approach", "vigilant": False,
-          "on_complete": "exit", "iterations": 20,
-          "infra_retry_backoff_s": [0.0], "infra_retry_backoff_max_s": 0.0,
-          "infra_outage_budget_s": 1000.0, "max_approaches": 3,
-          "dead_end": "pause", **cfg_kw}
-    cfg = loop_mod.JobConfig(**kw)
-    sup = LoopSupervisor(cfg, run, workspace)
-    sup._approach = 1
-    sup.runner = _CommitsThenGoesQuietRunner(workspace)  # type: ignore[assignment]
-    return sup
-
-
-def test_a_progressing_approach_1_of_3_with_commits_present_archives_and_replans(
-        tmp_path):
-    sup = _progressing_approach_supervisor(tmp_path)
-    notifier = _StubNotifier()
-    sup.notifier = notifier
-
-    outcome = asyncio.run(sup._step_worker())
-
-    # replanned, not paused -- stagnation self-heals on a progressing
-    # approach too (v0.36 requirement F.1); the 0.35 park is gone.
-    assert outcome == ("advance", "replan", "stagnation_exhausted")
-    status = sup.run.read_status()
-    assert status.get("state") != "paused"
-    assert status.get("pauseReason") is None
-    assert (sup.run.root / "approaches" / "01").is_dir()
-    assert _events(sup.run.root, "operator_escalation") == []
-    assert notifier.messages == []
-    # the workspace tree (the commits the approach made) is kept.
-    assert sup._workspace_head_sha() is not None
-    # the replan opens approach 2 of 3 over the same tree.
-    assert sup._step_replan() == ("advance", "planning", "budget_and_approach_left")
-    assert sup._approach == 2
-
-
-def test_a_superseded_task_present_replans_a_stagnant_non_last_approach(
-        tmp_path):
-    """The PRD's OTHER B.3 witness (#156): "a superseded task's children
-    exhaust their budgets too" -- no git commit anywhere, but a forced
-    split (task 016) already happened THIS approach. v0.36 requirement
-    F.1: that approach is archived and replanned like any other."""
-    root = tmp_path / "run"
-    sup = _supervisor_worker(
-        root, max_approaches=3,
-        tasks=[
-            {"id": "parent", "title": "the split parent", "status": "superseded",
-             "successCriteria": "n/a"},
-            _task(id="child"),
-        ])
-    sup._approach = 1
-    notifier = _StubNotifier()
-    sup.notifier = notifier
-
-    outcome = asyncio.run(sup._step_worker())
-
-    assert outcome == ("advance", "replan", "stagnation_exhausted")
-    status = sup.run.read_status()
-    assert status.get("state") != "paused"
-    assert status.get("pauseReason") is None
-    assert (root / "approaches" / "01").is_dir()
-    assert _events(root, "operator_escalation") == []
-    assert notifier.messages == []
-
-
-# ===========================================================================
-# 11c. Task 018 (PRD requirement B.3, #156): the SECOND exhaustion -- a
-#      `superseded` parent's own split child spending ITS budget pauses
-#      instead of forcing yet another split.
+# 11c. Task 018 (PRD requirement B.3, #156): what is NOT the second
+#      exhaustion, on which the run parks (`test_stagnation_parks.py`).
 # ===========================================================================
 
 
@@ -1215,53 +1031,8 @@ def _second_exhaustion_supervisor(tmp_path: Path, parent_status="superseded",
         status={"state": "running",
                 "progressBudget": {"taskId": "018c", "used": 3, "budget": 3}},
         runner_factory=lambda sup: _SplitProposingRunner(),
+        replan_at_parks=True,
         **{"max_approaches": 3, **cfg})
-
-
-def test_a_superseded_parents_child_exhausting_its_budget_archives_and_replans(
-        tmp_path):
-    sup = _second_exhaustion_supervisor(tmp_path)
-    sup._approach = 1
-    notifier = _StubNotifier()
-    sup.notifier = notifier
-
-    outcome = asyncio.run(sup._step_worker())
-
-    # approach 1 of 3 is archived and replanned -- never another forced
-    # split, never a park.
-    assert outcome == ("advance", "replan", "stagnation_exhausted")
-    assert sup.runner.calls == 0, "a forced-split iteration was dispatched"
-    status = sup.run.read_status()
-    assert status.get("state") != PAUSED_STATE
-    assert status.get("pauseReason") is None
-    assert (sup.run.root / "approaches" / "01").is_dir()
-
-    # no recursion: no grandchild inserted, the child not superseded.
-    tasks = {t["id"]: t for t in sup.run.read_tasks()["tasks"]}
-    assert set(tasks) == {"018p", "018c"}
-    assert tasks["018c"]["status"] != "superseded"
-
-    assert _events(sup.run.root, "operator_escalation") == []
-    assert notifier.messages == []
-    assert sup._step_replan() == ("advance", "planning", "budget_and_approach_left")
-    assert sup._approach == 2
-
-
-def test_a_second_exhaustion_with_no_approach_left_holds_exhausted(tmp_path):
-    """v0.36 requirement F.1: the exhausted-split-child case on the LAST
-    approach has nowhere to replan to, so the run holds `exhausted` on
-    `approaches` instead of parking."""
-    sup = _second_exhaustion_supervisor(tmp_path, max_approaches=1)
-    sup._approach = 1
-
-    assert asyncio.run(sup._step_worker()) == (
-        "advance", "replan", "stagnation_exhausted")
-    assert sup._step_replan() == ("tail",)
-    assert sup._finish_tail_unverified() == "exhausted"
-    status = sup.run.read_status()
-    assert status.get("state") == "exhausted"
-    assert status.get("exhaustedBudget") == "approaches"
-    assert sup.runner.calls == 0
 
 
 def test_a_child_of_a_still_live_parent_still_forces_its_first_split(tmp_path):
@@ -1352,7 +1123,7 @@ def _flow_step(sup, i):
         "evidence": [{"kind": "file", "ref": f"c{j}.txt"}]}})
 
 
-def test_budget_exhaustion_drives_a_forced_split_a_superseded_parent_a_picked_child_and_a_second_stall_replan(
+def test_budget_exhaustion_drives_a_forced_split_a_superseded_parent_a_picked_child_and_a_park(
         tmp_path):
     """Three corroborated `file`-evidence progress claims spend
     `020p`'s own default budget (`estimatedIterations` absent, 1+2==3) to
@@ -1365,19 +1136,24 @@ def test_budget_exhaustion_drives_a_forced_split_a_superseded_parent_a_picked_ch
     forward); three more corroborated claims spend `020c`'s own budget to
     3/3; the eighth pass -- `020c`'s own `splitFrom` parent already
     `superseded` -- is the SECOND exhaustion (task 018, B.3): the run
-    archives and replans BEFORE dispatching a doomed second split, never
-    recursing into a grandchild."""
+    parks BEFORE dispatching a doomed second split, never recursing into a
+    grandchild."""
     root = tmp_path / "run"
     sup = _supervisor_split_flow(
         root, _flow_step,
         tasks=[_task(id=FLOW_PARENT, status="in-progress")])
     sup._approach = 1
-    notifier = _StubNotifier()
-    sup.notifier = notifier
 
-    outcome = asyncio.run(sup._step_worker())
+    class _Parked(BaseException):
+        pass
 
-    assert outcome == ("advance", "replan", "stagnation_exhausted")
+    async def parked():
+        raise _Parked
+
+    sup._park_until_resumed = parked
+    with pytest.raises(_Parked):
+        asyncio.run(sup._step_worker())
+
     assert sup.runner.calls == 7, (
         f"flow: expected 7 dispatched iterations (3 on the parent, the "
         f"split itself, 3 on the child), got {sup.runner.calls}")
@@ -1395,20 +1171,13 @@ def test_budget_exhaustion_drives_a_forced_split_a_superseded_parent_a_picked_ch
     assert picked is not None and picked["id"] == FLOW_CHILD
 
     status = sup.run.read_status()
-    assert status.get("state") != PAUSED_STATE
-    assert status.get("pauseReason") is None
-    assert (root / "approaches" / "01").is_dir()
+    assert status["inputQuestion"]["splitChild"]["id"] == FLOW_CHILD
+    assert not (root / "approaches" / "01").exists()
     budget_record = status.get("progressBudget")
     assert budget_record == {
         "taskId": FLOW_CHILD, "used": 3, "budget": 3}, budget_record
 
     assert _events(root, "operator_escalation") == []
-    logged = [e for e in
-              (json.loads(x) for x in
-               (root / "events.jsonl").read_text().splitlines() if x.strip())
-              if e.get("exhaustedSplitChild")]
-    assert [e["exhaustedSplitChild"] for e in logged] == [FLOW_CHILD]
-
     claims = [e for e in
               (json.loads(x) for x in
                (root / "events.jsonl").read_text().splitlines() if x.strip())
@@ -1417,8 +1186,6 @@ def test_budget_exhaustion_drives_a_forced_split_a_superseded_parent_a_picked_ch
     assert all(c["corroborated"] for c in claims), claims
     assert [c["taskId"] for c in claims] == (
         [FLOW_PARENT] * 3 + [FLOW_CHILD] * 3)
-
-    assert notifier.messages == []
 
 
 # ===========================================================================

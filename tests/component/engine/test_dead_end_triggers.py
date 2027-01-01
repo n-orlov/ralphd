@@ -1,9 +1,6 @@
-"""v0.41 C: the stagnation trigger reaches the resolver before its 0.40 fallback.
-
-`stagnation` dispatches it once per episode before the archive-and-replan. A
-productive plan edit resumes the same approach; any other outcome (a spent
-budget, an exhausted contract ladder) takes the path the guard had on 0.40. A
-graph fault reaches no resolver (v0.46, `test_dead_end_parks.py`).
+"""The limits of the dead-end triggers, and what a petition's remedy cure and a
+petition that a validated task supersedes do to them (v0.42 B.2). The parks
+themselves are in `test_dead_end_parks.py` and `test_stagnation_parks.py`.
 
 Every node drives the real `_step_worker` with fake hats (a per-phase script)
 and a stubbed park wait: nothing sleeps and nothing touches a real harness.
@@ -13,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import subprocess
 from pathlib import Path
 
 import pytest
@@ -86,21 +82,9 @@ def _park_recorder(sup) -> dict:
     return snapshot
 
 
-def _insert(tid, supersedes=(), deps=()) -> dict:
-    return {"op": "task-insert", "task": {
-        "id": tid, "title": f"replacement {tid}",
-        "successCriteria": f"task {tid} delivers what it replaces",
-        "dependsOn": list(deps), "supersedes": list(supersedes)}}
-
-
 def _repoint(tid, deps) -> dict:
     return {"op": "task-update", "taskId": tid,
             "changes": {"dependsOn": list(deps)}}
-
-
-def _skip(tid) -> dict:
-    return {"op": "skip", "taskId": tid,
-            "justification": f"replaced by the task that supersedes {tid}"}
 
 
 def _edit(*ops) -> dict:
@@ -110,10 +94,6 @@ def _edit(*ops) -> dict:
 
 def _reply(payload):
     return lambda sup, prompt: _ok(payload)
-
-
-def _garbage(sup, prompt=""):
-    return _ok("this is not a resolver report")
 
 
 def _escalate(sup, prompt=""):
@@ -162,133 +142,15 @@ def test_pause_keeps_the_graph_fault_replan_with_no_resolver(tmp_path):
     assert not _events(sup, "dead_end.escalated")
 
 
-# -- C.3: stagnation -----------------------------------------------------------
+# -- stagnation -----------------------------------------------------------
 
 def _stagnation_plan() -> list[dict]:
     return [_task("001"), _task("002", dependsOn=["001"])]
 
 
-def _replace_001() -> dict:
-    return _edit(_insert("003", supersedes=["001"]), _repoint("002", ["003"]),
-                 _skip("001"))
-
-
-def _worker_that_finishes_003(sup, prompt=""):
-    """No progress on anything but the resolver's replacement task."""
-    doc = sup.run.read_tasks()
-    claimed = [t["id"] for t in doc["tasks"] if t.get("status") == "in-progress"]
-    if claimed and claimed[0] in ("003", "002"):
-        return _completing_worker(sup, prompt)
-    return _ok({"verdict": "no_verdict"})
-
-
-def _drive(sup) -> tuple:
-    """`_step_worker` the way the dispatch loop runs it: a worker-to-worker
-    advance (the approach resumed after a resolver edit) re-enters it."""
-    while True:
-        outcome = asyncio.run(sup._step_worker())
-        if outcome[:2] != ("advance", "worker"):
-            return outcome
-
-
-def _stagnation_flow(tmp_path, resolver, worker=_no_verdict, **cfg):
+def _stagnation_flow(tmp_path, **cfg):
     sup = _supervisor(tmp_path, _stagnation_plan(), **cfg)
-    runner = attach_runner(sup, ScriptedRunner({
-        "resolver": [resolver], "worker": [worker]}))
-    return sup, runner
-
-
-def test_a_plan_edit_resumes_the_same_approach_and_starts_a_new_episode(
-        tmp_path):
-    sup, runner = _stagnation_flow(tmp_path, _reply(_replace_001()),
-                                   worker=_worker_that_finishes_003)
-
-    outcome = _drive(sup)
-
-    assert outcome[1] == "review", "the repaired plan ran to its end"
-    assert runner.phases_seen.count("resolver") == 1
-    assert sup._approach == 1
-    assert not (sup.run.root / "approaches" / "01").exists(), "not archived"
-    assert sup._stagnation_episode == 1, "a new episode began"
-    [detected] = _events(sup, "dead_end.detected")
-    assert detected["kind"] == "stagnation"
-    [resolved] = _events(sup, "dead_end.resolved")
-    assert (resolved["kind"], resolved["action"]) == ("stagnation",
-                                                      "plan_edit")
-    assert "deadEnd" not in _status(sup)
-
-
-def test_the_resolver_is_dispatched_once_in_an_episode(tmp_path):
-    """The guard firing again inside the episode that already had its
-    resolver takes the 0.40 archive-and-replan: no second dispatch."""
-    sup, runner = _stagnation_flow(tmp_path, _garbage)
-    ids = ["001", "002"]
-
-    first = asyncio.run(sup._handle_dead_end("stagnation", ids))
-    dispatched = runner.calls["resolver"]
-    used = _status(sup)["deadEndResolutions"]["run"]
-    second = asyncio.run(sup._handle_dead_end("stagnation", ids))
-
-    assert (first, second) == ("fallback", "fallback")
-    assert used == 1 and dispatched >= 1
-    assert runner.calls["resolver"] == dispatched, "no second dispatch"
-    assert _status(sup)["deadEndResolutions"]["run"] == 1
-    # the guard still detected it both times
-    assert len(_events(sup, "dead_end.detected")) == 2
-
-
-def test_a_stagnation_with_nothing_to_offer_replans_as_on_040(tmp_path):
-    sup, runner = _stagnation_flow(tmp_path, _garbage)
-
-    outcome = _drive(sup)
-
-    assert outcome == ("advance", "replan", "stagnation_exhausted")
-    assert set(runner.phases_seen) - {"worker"} == {"resolver"}
-    assert runner.phases_seen.index("resolver") > 0
-    assert (sup.run.root / "approaches" / "01").is_dir()
-    assert _events(sup, "dead_end.escalated")[0]["reason"] == "contract"
-
-
-def test_a_second_episode_with_the_budget_spent_replans_as_on_040(tmp_path):
-    # the edit does not help (the worker never finishes anything), so the
-    # guard fires again in the new episode with the run's one dispatch spent
-    sup, runner = _stagnation_flow(tmp_path, _reply(_replace_001()),
-                                   dead_end_resolutions=1)
-
-    outcome = _drive(sup)
-
-    assert outcome == ("advance", "replan", "stagnation_exhausted")
-    assert runner.phases_seen.count("resolver") == 1
-    assert [e["kind"] for e in _events(sup, "dead_end.detected")] == [
-        "stagnation", "stagnation"]
-    assert len(_events(sup, "dead_end.resolved")) == 1
-    [escalated] = _events(sup, "dead_end.escalated")
-    assert (escalated["kind"], escalated["reason"]) == ("stagnation",
-                                                        "budget")
-    assert (sup.run.root / "approaches" / "01").is_dir()
-    assert sup._stagnation_episode == 1
-
-
-def test_an_escalation_parks_the_run_before_any_archive(tmp_path):
-    sup, runner = _stagnation_flow(tmp_path, _escalate)
-    snapshot = _park_recorder(sup)
-
-    with pytest.raises(_Parked):
-        asyncio.run(sup._step_worker())
-
-    assert snapshot["state"] == "awaiting_input"
-    assert snapshot["inputQuestion"]["deadEndKind"] == "stagnation"
-    assert not (sup.run.root / "approaches" / "01").exists()
-
-
-def test_pause_never_dispatches_the_resolver_at_stagnation(tmp_path):
-    sup, runner = _stagnation_flow(tmp_path, _reply(_replace_001()),
-                                   dead_end="pause")
-
-    outcome = asyncio.run(sup._step_worker())
-
-    assert outcome == ("advance", "replan", "stagnation_exhausted")
-    assert "resolver" not in runner.phases_seen
+    return sup, attach_runner(sup, ScriptedRunner({"worker": [_no_verdict]}))
 
 
 # -- the limits this wave leaves alone ----------------------------------------
@@ -300,87 +162,14 @@ def test_the_validation_attempt_limit_is_unchanged():
 
 
 def test_the_guard_fires_on_the_fourth_worker_call_as_on_040(tmp_path):
-    sup, runner = _stagnation_flow(tmp_path, _garbage, dead_end="pause")
+    sup, runner = _stagnation_flow(tmp_path)
+    snapshot = _park_recorder(sup)
 
-    asyncio.run(sup._step_worker())
+    with pytest.raises(_Parked):
+        asyncio.run(sup._step_worker())
 
     assert runner.calls["worker"] == 4
-
-
-# -- Decision 13: no git dependency ---------------------------------------------
-
-def _git_workspace(path: Path) -> Path:
-    path.mkdir(parents=True)
-    for args in (["init", "-q"], ["config", "user.email", "t@example.invalid"],
-                 ["config", "user.name", "t"],
-                 ["commit", "-q", "--allow-empty", "-m", "seed"]):
-        subprocess.run(["git", *args], cwd=path, check=True,
-                       capture_output=True)
-    return path
-
-
-def _bare_workspace(path: Path) -> Path:
-    path.mkdir(parents=True)
-    assert not (path / ".git").exists()
-    return path
-
-
-def _scrub(value, replacements: list[tuple[str, str]]):
-    if isinstance(value, str):
-        for old, new in replacements:
-            value = value.replace(old, new)
-        return value
-    if isinstance(value, list):
-        return [_scrub(v, replacements) for v in value]
-    if isinstance(value, dict):
-        return {k: _scrub(v, replacements) for k, v in value.items()}
-    return value
-
-
-def _normalised(sup, workspace: Path) -> tuple[list, list]:
-    """Events (type and payload, minus time and per-run identifiers) and the
-    task table of a finished flow."""
-    drop = {"ts", "tsEpoch", "t", "time", "timestamp", "seq", "id", "runId", "iteration",
-            "iterationId", "durationS", "duration_s", "usage", "path"}
-    replace = [(str(workspace), "<workspace>"), (str(sup.run.root), "<run>")]
-    events = [_scrub({k: v for k, v in e.items() if k not in drop}, replace)
-              for e in _events(sup)]
-    tasks = json.loads(json.dumps(sup.run.read_tasks()["tasks"]))
-    for t in tasks:
-        t.pop("updatedAt", None)
-    return events, tasks
-
-
-def _run_resolver_flow(tmp_path, repository: str):
-    make = _git_workspace if repository == "git" else _bare_workspace
-    workspace = make(tmp_path / repository / "ws")
-    sup, runner = _stagnation_flow(tmp_path / repository,
-                                   _reply(_replace_001()),
-                                   worker=_worker_that_finishes_003,
-                                   workspace=workspace)
-
-    outcome = _drive(sup)
-
-    assert "resolver" in runner.phases_seen
-    assert outcome[1] == "review"
-    [resolved] = _events(sup, "dead_end.resolved")
-    assert resolved["action"] == "plan_edit"
-    assert _tasks(sup)["002"]["dependsOn"] == ["003"]
-    assert "deadEnd" not in _status(sup)
-    # the resolver is shown the plan and its history, nothing from git
-    resolver_prompt = runner.prompts[runner.phases_seen.index("resolver")]
-    assert "## Dead end" in resolver_prompt
-    return sup, workspace
-
-
-def test_the_resolver_flow_runs_the_same_with_and_without_a_repository(
-        tmp_path):
-    with_git = _normalised(*_run_resolver_flow(tmp_path, "git"))
-    without = _normalised(*_run_resolver_flow(tmp_path, "none"))
-
-    assert [e["type"] for e in without[0]] == [e["type"] for e in with_git[0]]
-    assert without[0] == with_git[0], "the same events"
-    assert without[1] == with_git[1], "the same tasks.json"
+    assert snapshot["inputQuestion"]["deadEndKind"] == "stagnation"
 
 
 # ---------------------------------------------------------------------------

@@ -186,7 +186,7 @@ def _warmup_step() -> dict:
 
 def _failing_approach_logged(run: RunDir) -> bool:
     for ev in _events_of_type(run, "log"):
-        if ev.get("level") == "error" and "failing approach" in str(ev.get("message", "")):
+        if ev.get("level") == "error" and "no task progress" in str(ev.get("message", "")):
             return True
     return False
 

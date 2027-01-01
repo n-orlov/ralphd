@@ -2342,31 +2342,23 @@ def test_petition_notice_exits_and_the_waiver_is_not_a_ruling_in_the_api_and_arc
     assert "A host edit of the `tasks.json` view is reported (`plan.external_edit_refused`)" in arch
 
 
-# Task 027 (retry): a resolver `escalate` parks the run on the dead-end park
-# (`LoopSupervisor.RESOLVER_DISPATCH_KINDS` is every kind but `unreachable`, `validation_exhausted` and
-# `no_selectable`, which always park, and `_escalate_dead_end` parks on reason `resolver`); and the
+# Task 027 (retry): every dead end parks (PRD v0.46 R1), and the
 # outstanding-cure blocker is `state.is_review_cure` (a replacement of a current-pass cure counts, PRD
 # v0.42 A.2), not a review-cure origin alone.
 
-def test_dead_end_kind_docs_cover_every_kind_a_resolver_escalation_parks():
+def test_dead_end_kind_docs_cover_every_kind_that_parks():
     from ralphd.engine import dead_end
-    from ralphd.engine.loop import LoopSupervisor
 
-    assert set(LoopSupervisor.RESOLVER_DISPATCH_KINDS) == (
-        set(dead_end.DEAD_END_KINDS) - {dead_end.KIND_UNREACHABLE,
-                                        dead_end.KIND_NO_SELECTABLE,
-                                        dead_end.KIND_VALIDATION_EXHAUSTED})
+    assert set(dead_end.DEAD_END_KINDS) == {
+        "unreachable", "no_selectable", "stagnation", "validation_exhausted"}
     api = _doc("docs/api.md")
     assert "`inputQuestion.deadEndKind` is `unreachable` or `validation_exhausted`," not in api
-    assert ("`unreachable`, `validation_exhausted` and `no_selectable`, which always park, and `stagnation` when the "
-            "resolver's `escalate` reply parks it") in api
-    assert ("and for a task that used up its validation attempts (`validation_exhausted`), for a task graph that "
-            "faults a second time in one approach (`no_selectable`), and for `stagnation` when the resolver's "
-            "`escalate` reply asks you") in _doc("docs/cli.md")
-    assert ("a resolver `escalate` reply parks the run on the dead-end park below (`deadEndKind` names the kind)"
-            ) in _doc("SPEC.md")
-    assert ("an `escalate` reply parks the run on the dead-end park (`inputQuestion.deadEndKind` names the kind)"
-            ) in _doc("docs/solution-tech-spec.md")
+    assert ("`inputQuestion.deadEndKind` is the dead end's kind: `unreachable`, `validation_exhausted`, "
+            "`no_selectable` or `stagnation`") in api
+    assert ("and for a task that used up its validation attempts (`validation_exhausted`), for no progress "
+            "(`stagnation`), and for a task graph that faults a second time in one approach (`no_selectable`)") in _doc("docs/cli.md")
+    assert "decides nothing since v0.46: every kind parks under either value" in _doc("SPEC.md")
+    assert "No dead end is handed to the resolver since v0.46" in _doc("docs/solution-tech-spec.md")
 
 
 def test_outstanding_cure_blocker_docs_count_a_replacement_of_a_current_pass_cure():
@@ -2390,34 +2382,34 @@ def test_outstanding_cure_blocker_docs_count_a_replacement_of_a_current_pass_cur
             "pass is outstanding too") in _doc("docs/architecture.md")
 
 
-# Task 027 (retry 2): the no-progress guard is a dead end like the others. Under `dead_end: resolve` the
-# resolver sees it first and its `escalate` reply parks the run (`_handle_dead_end` returns "parked"),
-# `pause` does not park it, and a plan finished but for
+# Task 027 (retry 2): the no-progress guard is a dead end like the others and parks the run (PRD v0.46
+# R1), and a plan finished but for
 # unsettled petitions goes to final review on its first no-progress pass (`_leftover_petitions`, PRD v0.42
-# B.1), so no routing passage may say the guard never parks or always archives and replans.
+# B.1), so no routing passage may say the guard never parks or archives and replans by itself.
 
-def test_no_progress_routing_docs_name_the_resolver_park_and_the_leftover_petition_review():
+def test_no_progress_routing_docs_name_the_park_and_the_leftover_petition_review():
     from ralphd.engine import transitions
     from ralphd.engine.loop import LoopSupervisor
 
     assert callable(LoopSupervisor._leftover_petitions)
     spec = _doc("SPEC.md")
     assert "A stagnating approach or a broken task graph never parks the run" not in spec
-    assert ("the run parks on one only when the resolver's `escalate` reply asks the operator -- the "
-            "dead-end park (`inputQuestion.kind: \"dead_end\"`, `deadEndKind` naming the kind)") in spec
+    assert ("An approach that makes no progress, and a task graph that is broken a second time in one approach, "
+            "are dead ends (§4.6): the run parks (`inputQuestion.kind: \"dead_end\"`, `deadEndKind` naming the "
+            "kind)") in spec
     assert "| **No progress on a plan finished but for unsettled petitions** (v0.42 B.1)" in spec
-    assert "A resolver `escalate` reply parks instead (above), with nothing archived" in spec
+    assert ("A bare `ralphctl answer` goes on in the same approach with a fresh count; `--replan` archives it and "
+            "plans the next one | `awaiting_input`; nothing is archived |") in spec
     tech = _doc("docs/solution-tech-spec.md")
     assert '"no progress on any approach: archive, approach + 1; none left: exhausted"' not in tech
-    assert ('DeadEnd -->|"an unreachable plan, a validation-exhausted task, a second graph fault, or the '
-            'resolver escalates (no progress)"| DeadPark') in tech
+    assert 'DeadEnd --> DeadPark["awaiting_input: dead-end question"]' in tech
     assert ("the no-progress guard on a plan finished but for unsettled petitions routes here on its first pass "
             "(v0.42 B.1)\"| Review") in tech
     cli = _doc("docs/cli.md")
     assert "The no-progress guard never stops a run for an operator" not in cli
-    assert "The no-progress guard stops a run for you only when the resolver's `escalate` reply parks it" in cli
+    assert "The no-progress guard parks the run on a [`dead_end` question]" in cli
     note = transitions.guard_condition_note("stagnation_exhausted")
-    assert "neither repaired the plan nor escalated it to the dead-end park" in note
+    assert "Three iterations without progress take no edge: the run parks" in note
     assert " ".join(note.split()) in _doc("docs/architecture.md")
 
 

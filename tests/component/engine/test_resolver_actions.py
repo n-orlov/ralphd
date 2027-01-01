@@ -619,7 +619,7 @@ def test_an_escalation_parks_in_awaiting_input_with_the_question(tmp_path):
     snapshot = _park_recorder(sup)
 
     async def dispatch_then_wait():
-        await sup._handle_dead_end("stagnation", ["001", "002"])
+        await sup._run_resolver("stagnation", ["001", "002"])
         await sup._hold_dead_end_park()
 
     with pytest.raises(_Parked):
@@ -631,51 +631,9 @@ def test_an_escalation_parks_in_awaiting_input_with_the_question(tmp_path):
     assert question["kind"] == "dead_end"
     assert question["text"].startswith(QUESTION)
     assert question["deadEndKind"] == "stagnation"
-    assert snapshot["deadEnd"]["state"] == "escalated"
     [esc] = _events(sup, resolver_mod.ESCALATED_EVENT)
     assert esc["reason"] == "resolver" and esc["question"] == QUESTION
     assert any(QUESTION in t for t in sup.notifier.texts)
-
-
-def test_an_answer_resumes_the_worker_loop(tmp_path):
-    sup = _supervisor(tmp_path, [
-        _task("001", "pending"),
-        _task("002", "pending", title="sweep", dependsOn=["001"])])
-    answered: list[bool] = []
-
-    def worker(s, prompt):
-        """No progress until the operator has answered."""
-        if answered:
-            return _worker_completing(s, prompt)
-        return _ok({"verdict": "no_verdict"})
-
-    runner = attach_runner(sup, ScriptedRunner({
-        "resolver": [_reply({"escalate": {"question": QUESTION}})],
-        "worker": [worker]}))
-    parks: list[dict] = []
-
-    async def parked():
-        parks.append(sup.run.read_status())
-        record = sup.answer()
-        assert record["outcome"] == "dead_end_released"
-        answered.append(True)
-        return 0.0
-
-    sup._park_until_resumed = parked
-
-    async def drive():
-        while True:
-            outcome = await sup._step_worker()
-            if outcome[:2] != ("advance", "worker"):
-                return outcome
-
-    outcome = asyncio.run(drive())
-
-    assert len(parks) == 1
-    assert outcome[1] == "review"
-    assert _tasks(sup)["002"]["status"] == "completed"
-    assert runner.calls["resolver"] == 1, "the answer did not ask the resolver again"
-    assert "deadEnd" not in _status(sup)
 
 
 # -- B.6: the budgets -------------------------------------------------------

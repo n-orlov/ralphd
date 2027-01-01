@@ -23,9 +23,10 @@ from tests import stub_env_ratchet as ratchet
 REPO = Path(__file__).resolve().parents[3]
 
 # The frozen seed: the test modules that set a STUB_* variable at the launch sha, keyed by the
-# module paths of the tree now (a `git mv` of a listed module renames its line in both files).
-LAUNCH_SIZE = 141
-LAUNCH_DIGEST = "05167df0850c5683828b09e4e966aab26e399c21ea03e3c1d8f2e6527d912a9f"
+# module paths of the tree now (a `git mv` of a listed module renames its line in both files, and
+# a deleted module leaves both).
+LAUNCH_SIZE = 140
+LAUNCH_DIGEST = "0ce7f4ffc7950687dea8856ce179c1cd4538204a7f06ae549a9e5c412399889d"
 
 VAR = "STUB" + "_PLANTED"
 SETS_IT = f'import os\n\n\ndef test_x(monkeypatch):\n    monkeypatch.setenv("{VAR}", "1")\n'

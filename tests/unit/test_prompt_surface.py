@@ -72,9 +72,9 @@ def test_failed_task_is_stated_to_block_the_completion_signal_forever():
 
 def test_the_danger_of_a_permanently_blocked_plan_is_spelled_out():
     _assert_all("why blocking forever is unsafe", [
-        r"fail the approach and replan",
-        r"from scratch",
-        r"work is already finished",
+        r"parks the whole run",
+        r"waits for its supervisor",
+        r"work already finished",
         r"no review pass",
     ])
 
