@@ -10,22 +10,24 @@ ids. A retry first makes durable what it found, and, only after the start table 
 as this initialisation's, removes them and makes them anew.
 
 The journal's and the mark's directories are made first, where they are missing, by `make_directories`:
-closed, and durable in their parents. The caller does that before it takes the controller's locks, one
-of which is a file in the journal's directory, and holds the locks for `init`.
+closed, and durable in their parents. The caller holds the controller's locks for `init`. One of them is a
+file in the journal's directory: `made_locked` makes that directory with its lock already held.
 """
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import functools
 import os
 import sqlite3
 import stat
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import NoReturn
 
+from ralphd.dist.lock import lock_path
 from ralphd.dist.protocol import private
 from ralphd.dist.protocol.durable import REAL, Filesystem, is_absent, is_temporary
 from ralphd.dist.store import catalogue as store
@@ -71,6 +73,38 @@ def make_directories(*directories: str, fs: Filesystem = REAL) -> None:
                     raise
                 break  # this user made no entry there
             level = parent
+
+
+@contextlib.contextmanager
+def made_locked(
+    directory: str, lock: Callable[[str], contextlib.AbstractContextManager[object]], fs: Filesystem = REAL
+) -> Iterator[bool]:
+    """Make the missing `directory` as `make_directories` does, with what `lock` gives for the lock file in
+    it held from before it has its name and for the block. The block is given whether it was made here:
+    ``False``, with no lock held, where another made it first.
+
+    It is made under the temporary name ``.<name>.tmp`` beside it. One that an earlier try left there is
+    used again, and means nothing until then. An `OSError` leaves what was made.
+    """
+    path = directory.rstrip(os.sep)
+    parent, name = os.path.split(path)
+    make_directories(parent, fs=fs)
+    temporary = os.path.join(parent, f".{name}.tmp")
+    with private.creating_closed():
+        fs.make_dir(temporary, 0o700)
+    if (why := private.problem([temporary])) is not None:  # not one that this made
+        raise PermissionError(errno.EACCES, why, temporary)
+    with lock(lock_path(temporary)):
+        made = True
+        try:
+            fs.rename_new(temporary, path)
+        except FileExistsError:
+            made = False
+        if made:
+            fs.fsync_dir(parent)
+            yield True
+            return
+    yield False
 
 
 def _may_have_been_made(path: str, fs: Filesystem) -> bool:

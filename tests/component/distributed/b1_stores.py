@@ -21,9 +21,10 @@ import pytest
 
 from ralphd.dist.controller import start as command
 from ralphd.dist.protocol import codec
+from ralphd.dist.protocol.durable import REAL, Filesystem
 from ralphd.dist.store import catalogue as store
 from ralphd.dist.store import from_b1, journal, mark, reading, startup
-from ralphd.testing.distfake.crashes import CUT, KILL, LOST, Loss
+from ralphd.testing.distfake.crashes import CUT, KILL, LOST, CrashFilesystem, Loss, Point
 from tests.component.distributed.test_dist_init import MIGRATIONS, Stepper
 from tests.event_wait import scaled
 
@@ -175,8 +176,20 @@ class Installation:
             for path in (self.paths.mark, self.paths.journal):
                 Path(path).parent.mkdir(mode=0o700)
         b1_catalogue(self.paths.catalogue)
+        self._as_new()
+
+    def _as_new(self) -> None:
         self.served = 0
         self.config: dict = {"auth": "none", "node_auth": "none"}
+        self.fs: Filesystem = REAL  # the command's
+
+    @classmethod
+    def over(cls, root: Path) -> Installation:
+        """The one that is under `root` already."""
+        one = cls.__new__(cls)
+        one.root, one.disk, one.paths = root, root / "disk", paths_of(root)
+        one._as_new()
+        return one
 
     async def _serve(self, controller, config, ledger) -> None:
         self.served += 1
@@ -194,7 +207,7 @@ class Installation:
             "init": ["--init", str(path)],
             "recover": ["--new-admin-token", str(path), "--token-file", str(self.root / "token")],
         }[form]
-        stores = command.Stores(os.path.dirname(self.paths.journal), os.path.dirname(self.paths.mark))
+        stores = command.Stores(os.path.dirname(self.paths.journal), os.path.dirname(self.paths.mark), self.fs)
         return command.main(argv, serve=self._serve, stores=stores, **{"migrations": MIGRATIONS, **seams})
 
     def refused(self, capsys, form: str = "start", **seams) -> tuple[str, str]:
@@ -256,7 +269,8 @@ class Installation:
 
 def killed(one: Installation, where: str, loss: str = "killed") -> None:
     """The upgrade of `one`, or the rest of it, in a process that is killed at `where`: a statement of
-    `STATEMENTS`, or `after-<k>` or `before-<k>` of the seam's operations."""
+    `STATEMENTS`, or `after-<k>` or `before-<k>` of the seam's operations; or the whole start, at a point of
+    `MAKING`."""
     child = subprocess.run(
         [sys.executable, "-m", "tests.component.distributed.b1_stores", str(one.root), where, loss],
         cwd=ROOT, timeout=scaled(10), capture_output=True, text=True, check=False)
@@ -324,6 +338,14 @@ STATEMENTS = {
     "ahead-of-the-position": ("UPDATE catalogue_meta SET position", 1),
     "past-the-position": ("close", 1),
 }
+# the start's own steps ahead of the upgrade's: the journal's directory, made with its lock already taken
+MAKING = {point.name: point for point in (
+    Point("before-the-directory-is-made", "make_dir", ".journal.tmp", before=True),
+    Point("the-directory-is-made", "make_dir", ".journal.tmp"),
+    Point("before-it-has-its-name", "rename_new", "journal", before=True),
+    Point("it-has-its-name", "rename_new", "journal"),
+    Point("its-name-is-synced", "fsync_dir", "journal"),
+)}
 LOSSES = {"killed": None, "power-lost": LOST, "power-lost-names-kept": Loss(names=True)}
 
 
@@ -393,8 +415,12 @@ def ends_as_without(one: Installation, capsys, without_a_kill) -> None:
 
 if __name__ == "__main__":
     _root, _where, _loss = sys.argv[1:]
-    _one = Installation.__new__(Installation)
-    _one.root, _one.disk, _one.paths = Path(_root), Path(_root) / "disk", paths_of(Path(_root))
+    _one = Installation.over(Path(_root))
+    if _where in MAKING:
+        _one.fs = _fs = CrashFilesystem(_one.disk)
+        _fs.arm(MAKING[_where], LOSSES[_loss], end=KILL)
+        _one.run()
+        sys.exit("the start ended and was not killed")
     upgrade_in_process(
         _one, Killing(_one.disk), _where, _loss,
         connect=_dying(*STATEMENTS[_where]) if _where in STATEMENTS else None)

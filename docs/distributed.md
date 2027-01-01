@@ -725,7 +725,10 @@ when the process dies. Before that one, every form takes a `flock` on `.lock` in
 [`journal_lock`] and holds it as long. A second controller, and an `--init` or a recovery beside a running
 one, is refused `controller_locked` before it looks at the catalogue, also where it names another
 catalogue beside the same journal, and then it writes nothing. A lock file is the one thing a refused
-command leaves behind. When a lock file cannot be opened at all (no such directory), nothing starts and no
+command leaves behind, and only in a directory that was there: where the journal's is missing, `--init` and
+the upgrade of b1's catalogue read the stores under the catalogue's lock alone, refuse what there is to
+refuse, and only then make the directory, as `.<name>.tmp` beside it, take the lock in it and give it its
+name. If another controller has made it first, both locks are taken as above and everything is read again. When a lock file cannot be opened at all (no such directory), nothing starts and no
 file is created; where it is the catalogue's, an ordinary start gives the file's own reason from the classification below, `--init` and a
 recovery `catalogue_unreadable`.
 
@@ -1100,7 +1103,8 @@ starting again and see that none is left; upgrade the controller first, with eve
 still stopped; and upgrade no state directory or run root until the controller has passed its drain check
 and finished the upgrade.
 
-The upgrade makes the journal's and the mark's directories where they are missing, closed, and then:
+The upgrade makes the journal's and the mark's directories where they are missing, closed, once nothing is
+left to refuse, and then:
 
 1. writes the mark as `upgrading` with a new journal id;
 2. migrates the catalogue in one transaction, which records that id;

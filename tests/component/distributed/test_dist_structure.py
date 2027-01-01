@@ -544,13 +544,14 @@ def package_sources() -> dict[str, str]:
 CALLS: dict[str, str] = {
     # -- the controller: a worker's connection, its hello --
     "controller.start.main": "&serve_forever _start _recover _init controller.config.load_config",
-    "controller.start._start": "check_actions check_worker_listener check_directories journal_lock _judge"
+    "controller.start._start": "check_actions check_worker_listener check_directories _judged"
     " store.startup.start open_catalogue .serve"
     " controller.first_admin.start_step controller.refusals.Refusals.write_counts",
-    "controller.start._recover": "check_directories journal_lock _judge open_for_recovery"
+    "controller.start._recover": "check_directories _judged open_for_recovery"
     " controller.first_admin.recover",
-    "controller.start._init": "journal_lock _create",
-    "controller.start._create": "_judge init_catalogue",
+    "controller.start._init": "_judged init_catalogue",
+    "controller.start._judged": "journal_lock &journal_lock _judge*2 store.initialise.made_locked",
+    "store.initialise.made_locked": ".lock protocol.private.problem",
     "controller.start._judge": "store.reading.read store.startup.decide store.startup.start !classify_before_write",
     "store.reading.read": "!unreadable_mark_refuses",
     "controller.start.journal_lock": "!journal_lock",
@@ -1410,7 +1411,7 @@ ALONE: dict[str, str] = {
     "store.catalogue.open_connection": "create_catalogue controller.start.open_catalogue"
     " controller.start.open_for_recovery store.backup.backup store.reading._fits"
     " store.from_b1._finish store.from_b1._check_repeats",  # the latter on a private copy
-    "controller.start.init_catalogue": "_create",
+    "controller.start.init_catalogue": "_init",
     "controller.start.open_catalogue": "_start",
     "store.startup.apply_entry": "apply_last_entry store.reading._fits",  # the latter on a private copy
     "store.startup.set_position": "apply_entry store.initialise._make_catalogue store.reading._made"

@@ -13,6 +13,7 @@ needs.require_websockets()
 from tests.component.distributed.b1_stores import (
     KILLS,
     LOSSES,
+    MAKING,
     STATEMENTS,
     STEPS,
     Installation,
@@ -25,6 +26,20 @@ from tests.component.distributed.b1_stores import (
 from tests.component.distributed.test_dist_init import Stepper
 
 pytestmark = pytest.mark.component
+
+
+@pytest.mark.parametrize("loss", LOSSES)
+@pytest.mark.parametrize("where", MAKING)
+def test_a_start_killed_as_it_makes_the_journals_directory_is_finished_by_the_next(
+    tmp_path, capsys, without_a_kill, where, loss  # noqa: F811
+):
+    one = Installation(tmp_path / "one")
+    held = one.files()
+    killed(one, where, loss)
+    left = {name: data for name, data in one.files().items() if name not in held}
+    assert set(left) <= {"disk/.journal.tmp", "disk/journal"} and len(left) <= 1  # and no store
+    assert {name: one.files()[name] for name in held} == held
+    ends_as_without(one, capsys, without_a_kill)
 
 
 def _ids(name: str) -> str:

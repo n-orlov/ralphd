@@ -10,6 +10,7 @@ that this build's own processes write.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import os
 import re
 import sqlite3
@@ -22,9 +23,11 @@ from ralphd.testing.distfake import needs
 needs.require_websockets()
 
 from ralphd.dist.controller import start as command
+from ralphd.dist.lock import lock_path, try_lock_file
+from ralphd.dist.protocol.durable import Filesystem
 from ralphd.dist.store import catalogue as store
 from ralphd.dist.store import classify as cls
-from ralphd.dist.store import from_b1, journal, mark
+from ralphd.dist.store import from_b1, initialise, journal, mark
 from tests.component.distributed.b1_stores import (
     SECRETS,
     STATEMENTS,
@@ -243,7 +246,8 @@ def test_an_undrained_catalogue_of_b1_is_refused_by_name_and_stays(tmp_path, cap
     assert one.files() == held  # no mark, no journal and no directory made
     assert one.served == 0
     # the other forms say what a start would say, and change nothing either
-    assert "a start refuses upgrade_needs_drain" in one.refused(capsys, "init")[1] if directories else True
+    assert "a start refuses upgrade_needs_drain" in one.refused(capsys, "init")[1]
+    assert one.refused(capsys, "recover")[0] == "upgrade_needs_drain"
     assert one.files() == held
 
 
@@ -257,6 +261,64 @@ def test_b1_that_still_runs_keeps_the_upgrade_out(tmp_path, capsys):
     finally:
         lock.release()
     one.started(capsys)
+
+
+class Between(Filesystem):
+    """Another controller comes, by `comes`, just before the journal's directory gets its name; `locked` says
+    whether its lock was held once it had it."""
+
+    def __init__(self, comes=lambda: None) -> None:
+        self.comes, self.locked = comes, None
+
+    def rename_new(self, source: str, target: str) -> None:
+        if os.path.basename(target) == "journal":
+            self.comes()
+        super().rename_new(source, target)
+        if os.path.basename(target) == "journal":
+            self.locked = try_lock_file(lock_path(target)) is None
+
+
+def test_the_journals_directory_has_its_name_only_with_its_lock_held(tmp_path, capsys):
+    one = Installation(tmp_path / "one")
+    one.fs = Between()
+    one.started(capsys)
+    assert one.fs.locked is True
+    one.stores()
+
+
+def test_another_controller_that_makes_the_journals_directory_first_keeps_it(tmp_path, capsys, agreeing_stores):
+    """One that runs there has the lock; of one that is gone again the stores are read, and not taken."""
+    one = Installation(tmp_path / "one")
+    held = one.files()
+    lock = []
+
+    def runs() -> None:
+        initialise.make_directories(os.path.dirname(one.paths.journal))
+        lock.append(try_lock_file(lock_path(os.path.dirname(one.paths.journal))))
+
+    one.fs = Between(runs)
+    assert one.refused(capsys)[0] == "controller_locked"
+    lock[0].release()
+    assert {name: data for name, data in one.files().items() if not name.startswith("disk/")} == {
+        name: data for name, data in held.items() if not name.startswith("disk/")}
+    assert sorted(os.listdir(one.disk)) == [".journal.tmp", "journal"] and one.mark() is None
+
+    two = Installation(tmp_path / "two")
+    others = two.root / "state" / "others.db"
+    agreeing_stores.damaged(two.paths.catalogue)  # it ends beside the journal of the other
+    left = []
+
+    def ran() -> None:
+        initialise.make_directories(*(os.path.dirname(path) for path in (two.paths.journal, two.paths.mark)))
+        initialise.init(
+            dataclasses.replace(two.paths, catalogue=str(others)), migrations=MIGRATIONS, now=lambda: 7)
+        left.append(two.files())
+
+    two.fs = Between(ran)
+    reason, said = two.refused(capsys)
+    assert reason == "catalogue_foreign" and "nothing was changed" in said, said
+    assert two.files() == left[0]
+    assert two.served == one.served == 0
 
 
 def test_a_catalogue_of_version_1_is_refused_as_b1s_to_upgrade(tmp_path, capsys):
@@ -273,8 +335,11 @@ def test_a_catalogue_of_version_1_is_refused_as_b1s_to_upgrade(tmp_path, capsys)
     assert one.files() == held
 
 
-def test_a_first_admin_file_that_b1_would_refuse_is_refused_before_anything_is_written(tmp_path, capsys):
-    one = Installation(tmp_path / "one", directories=True)
+@pytest.mark.parametrize("directories", [False, True], ids=["as-b1-leaves-it", "the-directories-made"])
+def test_a_first_admin_file_that_b1_would_refuse_is_refused_before_anything_is_written(
+    tmp_path, capsys, directories
+):
+    one = Installation(tmp_path / "one", directories=directories)
     committed(one.paths.catalogue, "UPDATE catalogue_meta SET first_admin_generation = NULL",
               "DELETE FROM api_tokens WHERE token_id = 'tok-1'",
               "UPDATE command_bindings SET principal = 'local' WHERE principal = 'tok-1'",
@@ -349,6 +414,14 @@ def test_b1_that_ran_again_during_an_unfinished_upgrade_has_to_drain_again(tmp_p
     committed(one.paths.catalogue, "DELETE FROM queue")
     one.started(capsys)
     one.stores()
+
+
+def test_the_offline_tool_makes_no_directory_over_b1s_drained_catalogue(tmp_path, capsys):
+    one = Installation(tmp_path / "one")
+    held = one.files()
+    assert "No such file or directory" in one.refused(capsys, "recover")[1]
+    assert one.files() == held and not (one.root / "token").exists()
+    one.started(capsys)
 
 
 def test_the_offline_tool_writes_nothing_over_an_unfinished_upgrade(tmp_path, capsys, agreeing_stores):

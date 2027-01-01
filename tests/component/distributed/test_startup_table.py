@@ -877,9 +877,9 @@ DAMAGED = {
 }
 
 
-@pytest.mark.parametrize("beside", ["finished-stores", "nothing"])
+@pytest.mark.parametrize("beside", ["finished-stores", "nothing", "no-journal-directory"])
 @pytest.mark.parametrize("what", DAMAGED)
-def test_a_damaged_or_newer_mark_refuses_every_form_and_stays(tmp_path, capsys, what, beside):
+def test_a_damaged_or_newer_mark_refuses_every_form_and_stays(tmp_path, capsys, agreeing_stores, what, beside):
     damage, expected = DAMAGED[what]
     controller = OnFiles(tmp_path)
     controller.world.init()
@@ -888,15 +888,18 @@ def test_a_damaged_or_newer_mark_refuses_every_form_and_stays(tmp_path, capsys, 
     if beside == "nothing":
         os.unlink(controller.paths.journal)
         os.unlink(controller.paths.catalogue)
-    held = controller.files()
+    elif beside == "no-journal-directory":
+        shutil.rmtree(controller.root / "journal")
+        agreeing_stores.damaged(controller.paths.catalogue)
+    held = held_of(controller)
 
     for form in FORMS:
         reason, said = controller.refused(form, capsys)
         assert reason == expected, (form, said)
         assert str(path) in said
-        assert controller.files() == held, form
+        assert held_of(controller) == held, form
     assert controller.init_refuses() == expected
-    assert controller.files() == held
+    assert held_of(controller) == held
     assert controller.served == 0
 
 
@@ -1043,6 +1046,53 @@ def test_a_mark_that_cannot_be_read_stops_the_upgrade_until_the_error_has_gone(
     assert controller.served == 1
     found_mark, _ = upgraded(controller)
     assert (found_mark.journal == JOURNAL) is (state == "an-upgrading-mark")
+
+
+# the operations of the seam that change nothing
+LOOKING = ("lstat", "open_read", "read_open", "read_range", "close", "list_dir")
+
+
+@pytest.mark.parametrize("journal_directory", [True, False], ids=["", "no-journal-directory"])
+@pytest.mark.parametrize("state", ["no-mark", "an-upgrading-mark"])
+def test_whichever_look_or_read_ahead_of_the_upgrade_fails_everything_stays_as_found(
+    tmp_path, capsys, state, journal_directory
+):
+    """Each look and each read ahead of the first change, and every one of the mark until the upgrade writes it,
+    fails in a start of its own."""
+    controller = of_b1(tmp_path, journal_directory=journal_directory)
+    if state == "an-upgrading-mark":
+        upgrading_mark(controller)
+    with_wal_and_shm(controller.world)
+    shutil.copytree(controller.root, tmp_path / "probe")
+    probe = OnFiles(tmp_path / "probe")
+    if not journal_directory:
+        os.rmdir(probe.root / "journal")
+    probe.fs = Broken()
+    assert probe.run("start") == 0, capsys.readouterr().err
+    tried = [(step, os.path.relpath(path, probe.root)) for step, path in probe.fs.tried]
+    first_change = next(k for k, (step, _) in enumerate(tried) if step not in LOOKING)
+    tried = tried[: tried.index(("create_temp", "marks/mark.json"))]
+    assert {step for step, name in tried if name == "marks/mark.json"} == (
+        {"open_read", "lstat"} if state == "no-mark" else {"open_read", "read_open", "close"})
+    held = held_of(controller)
+
+    for k, (step, name) in enumerate(tried):
+        if k >= first_change and name != "marks/mark.json":
+            continue
+        fs = controller.fs = Broken()
+        path = os.path.normpath(controller.root / name)
+        fs.fail_once(step, path, tried[: k + 1].count((step, name)), errno.EIO)
+        reason, said = controller.refused("start", capsys)
+        assert fs.failed is not None, "the fault was not reached"
+        assert held_of(controller) == held, (step, name, said)
+        if path == controller.paths.mark:
+            assert reason == "mark_unreadable" and "nothing was changed" in said, said
+    assert controller.served == 0
+
+    controller.fs = None
+    assert controller.run("start") == 0, capsys.readouterr().err
+    assert controller.served == 1
+    upgraded(controller)
 
 
 @pytest.mark.parametrize("journal_directory", [True, False], ids=["", "no-journal-directory"])

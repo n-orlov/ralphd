@@ -18,7 +18,7 @@ from ralphd.testing.distfake import needs
 needs.require_websockets()
 
 from ralphd.dist.controller import start
-from ralphd.dist.lock import lock_path
+from ralphd.dist.lock import lock_path, try_lock_file
 from ralphd.dist.protocol import codec
 from ralphd.dist.protocol.durable import REAL, Filesystem
 from ralphd.dist.store import initialise, journal, mark, startup
@@ -108,23 +108,22 @@ def test_init_makes_a_missing_directory_closed_and_durable_before_it_uses_it(
     tmp_path, monkeypatch, open_umask, which, nested
 ):
     site = Site(tmp_path, **{which: f"{nested}{which}"})
-    synced_at_the_lock: list[set[str]] = []
-    real = start.try_lock_file
+    at_the_first_store: list[tuple[set[str], bool]] = []
+    real = start.init_catalogue
 
-    def locking(path: str):
-        if path == lock_path(site.directories["journal"]):
-            synced_at_the_lock.append({op.path for op in site.fs.ops if op.op == "fsync_dir"})
-        return real(path)
+    def making(catalogue: str, **given) -> str:
+        held = try_lock_file(lock_path(site.directories["journal"])) is None
+        at_the_first_store.append(({op.path for op in site.fs.ops if op.op == "fsync_dir"}, held))
+        return real(catalogue, **given)
 
-    monkeypatch.setattr(start, "try_lock_file", locking)
+    monkeypatch.setattr(start, "init_catalogue", making)
 
     assert site.run("init") == 0
 
     assert site.modes() == [0o700] * len(site.levels())
-    # the journal's levels were durable in their parents before the lock, a file in the last, was taken
-    journal_dir = site.directories["journal"]
-    parents = {str(path.parent) for path in (journal_dir, *journal_dir.parents) if site.disk in path.parents}
-    assert [parents - synced for synced in synced_at_the_lock] == [set()]
+    # every level was durable in its parent, and the lock in the journal's held, before a store was made
+    parents = {str(path.parent) for path in site.levels()}
+    assert [(parents - synced, held) for synced, held in at_the_first_store] == [(set(), True)]
     site.fs.power_loss(LOST)
     assert site.modes() == [0o700] * len(site.levels())
 
@@ -166,12 +165,14 @@ def test_a_directory_is_closed_where_the_umask_is_set_aside(tmp_path):
     assert site.modes() == [0o700] * 3
 
 
-# each level of three below `disk` on each side, killed after it is made and before its parent is synced
+# each level of three below `disk` on each side, killed after it is made and before its parent is synced; the
+# journal's own is made under a temporary name
 INTERRUPTIONS = [
     Point(f"{step}-{name}", step, name, before=step == "fsync_dir")
     for name in ("j1", "j2", "journal", "m1", "m2", "marks")
-    for step in ("make_dir", "fsync_dir")
+    for step in ("rename_new" if name == "journal" else "make_dir", "fsync_dir")
 ]
+INTERRUPTIONS.append(Point("make_dir-journal", "make_dir", ".journal.tmp"))
 
 
 @pytest.mark.parametrize("point", INTERRUPTIONS, ids=lambda point: point.name)
@@ -184,6 +185,7 @@ def test_an_init_after_a_kill_syncs_what_the_killed_one_made(tmp_path, point):
 
     assert site.run("init") == 0, "the retry failed"
 
+    assert list(site.disk.rglob("*.tmp")) == []  # what was made under a temporary name got its own
     site.fs.power_loss(LOST)
     assert site.modes() == [0o700] * 6
 
@@ -199,25 +201,43 @@ class Failing(CrashFilesystem):
         super()._at(step, path, before)
 
 
-@pytest.mark.parametrize("step", ["lstat", "make_dir", "fsync_dir"])
-@pytest.mark.parametrize("which", STORES)
+@pytest.mark.parametrize("which, step", [
+    *((which, step) for which in STORES for step in ("lstat", "make_dir", "fsync_dir")), ("journal", "rename_new")])
 def test_a_step_of_the_making_that_fails_leaves_nothing_relied_on(tmp_path, capsys, which, step):
     site = Site(tmp_path, **{which: f"new/{which}"})
     site.fs = Failing(site.disk)
     directory = site.directories[which]
-    # the parent of the deepest level is what is synced for it
-    site.fs.broken = (step, str(directory.parent if step == "fsync_dir" else directory))
+    # the parent of the deepest level is what is synced for it, and the journal's is made under another name
+    made = directory.with_name(".journal.tmp") if which == "journal" else directory
+    site.fs.broken = (step, str({"fsync_dir": directory.parent, "make_dir": made}.get(step, directory)))
 
     for _ in range(2):  # also while it still fails, when the level may be there already
         assert site.run("init") == start.EXIT_REFUSED
         assert f"no {step}" in capsys.readouterr().err
         assert not (site.root / "data" / "catalogue.db").exists()
-        assert not Path(lock_path(directory)).exists()
+        assert sorted(path.name for path in site.disk.rglob("*") if path.is_file()) in ([], [".lock"])
 
     site.fs.broken = None
     assert site.run("init") == 0
     site.fs.power_loss(LOST)
     assert site.modes() == [0o700] * len(site.levels())
+
+
+def test_a_temporary_directory_that_is_open_does_not_become_the_journals(tmp_path, capsys):
+    site = Site(tmp_path)
+    left = site.disk / ".journal.tmp"
+    left.mkdir()
+    left.chmod(0o755)
+    before = site.tree()
+
+    assert site.run("init") == start.EXIT_REFUSED
+
+    assert f"{left} is open to group or others" in capsys.readouterr().err
+    site.forget_locks()
+    assert site.tree() == before
+    left.chmod(0o700)
+    assert site.run("init") == 0
+    assert site.modes() == [0o700] * 2
 
 
 @pytest.mark.parametrize("writable", [False, True])

@@ -32,6 +32,7 @@ from tests.component.distributed.b1_stores import (
     without_a_kill,  # noqa: F401 - fixture
 )
 from tests.component.distributed.test_dist_init import MIGRATIONS, Stepper
+from tests.component.distributed.test_dist_store_directories import Failing
 
 pytestmark = pytest.mark.component
 
@@ -81,6 +82,39 @@ def test_a_step_of_the_rest_that_fails_ends_it_and_the_next_start_finishes(
     assert one.served == 0
     if LOSSES[loss] is not None:
         fs.power_loss(LOSSES[loss])
+    ends_as_without(one, capsys, without_a_kill)
+
+
+# the start's own steps ahead of the upgrade's, which make the journal's directory with its lock taken
+MAKING_FAILS = {
+    "the-look": ("lstat", "disk/journal"), "the-look-at-its-parent": ("lstat", "disk"),
+    "the-parents-sync": ("fsync_dir", "."), "the-making": ("make_dir", "disk/.journal.tmp"),
+    "its-name": ("rename_new", "disk/journal"), "the-sync-of-its-name": ("fsync_dir", "disk"),
+}
+
+
+@pytest.mark.parametrize("loss", LOSSES.values(), ids=LOSSES)
+@pytest.mark.parametrize("what", MAKING_FAILS)
+def test_a_start_that_cannot_make_the_journals_directory_writes_no_store_and_the_next_finishes(
+    tmp_path, capsys, without_a_kill, what, loss  # noqa: F811
+):
+    one = Installation(tmp_path / "one")
+    held = one.files()
+    step, name = MAKING_FAILS[what]
+    fs = one.fs = Failing(one.disk)
+    fs.broken = (step, os.path.normpath(one.root / name))
+
+    for _ in range(2):  # also while it still fails, when the directory may have its name already
+        _, said = one.refused(capsys)
+        assert f"no {step}" in said, said
+        left = {name: data for name, data in one.files().items() if name not in held}
+        assert set(left) <= {"disk/.journal.tmp", "disk/journal"} and len(left) <= 1  # and no store
+        assert {name: one.files()[name] for name in held} == held
+    assert one.served == 0
+
+    fs.broken = None
+    if loss is not None:
+        fs.power_loss(loss)
     ends_as_without(one, capsys, without_a_kill)
 
 
