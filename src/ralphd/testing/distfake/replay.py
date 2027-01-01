@@ -9,8 +9,14 @@ holds, into an empty schema 3 catalogue and compares the counted tables (`counte
 which writes are not counted). Credentials are void in the replay, and a1's generation is not
 compared. While it runs it judges each statement: its mark, what it reads, that it asks for no clock
 or random value, and that it writes out the numbers SQLite would else choose. After each entry it
-looks up what the entry's facts say in the rows, and at the end every row that means a fact has had
-one.
+looks up what the entry's facts say in the rows. At the end the last facts still agree with them, and
+every row that means a fact has had one.
+
+An audit row that no entry has is excepted only when the counted-refusal writer made it
+(`counted.EXCEPTIONS.writer`): an ordinary refused write makes such rows too. So the watch stands in
+the ledger's transitions, tells that writer by the module of its decision, and keeps its rows
+(`Watch.decided`). Those of a controller in another process have to be told with `Watch.refused`; until
+then they are reported.
 
 `Watch` stands at the end of every distributed component test (the directory's `conftest.py`): it
 judges every journal and catalogue the test leaves, so a scenario asks for nothing. Its `damaged` is for the
@@ -20,6 +26,7 @@ live epoch without a link has an outage (`live_without_link`).
 
 from __future__ import annotations
 
+import functools
 import os
 import re
 import shutil
@@ -27,7 +34,7 @@ import sqlite3
 import stat
 import tempfile
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -56,6 +63,9 @@ ORDERED = ("command_bindings", "request_bindings")  # their rowid is read: it or
 # of the one row of `catalogue_meta`: a1's generation, the entry's own place, and what the upgrade's
 # migration writes by itself
 UNCOMPARED_META = frozenset({"generation", "position", "digest", "journal_id"})
+# what of it no statement of an entry may write, and what none may read: the replay has other values there
+ENTRYS_OWN = frozenset({"position", "digest"})
+UNREPEATED_META = ENTRYS_OWN | {"generation"}
 TOKEN_TABLES = ("api_tokens", "enrolment_tokens")
 WRITES = (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE)
 _INSERT = re.compile(r"\s*INSERT\s+(?:OR\s+\w+\s+)?INTO\s+\w+\s*\(([^()]*)\)\s*VALUES\s*\(", re.IGNORECASE)
@@ -111,6 +121,17 @@ def unlisted(seen: Touched) -> list[str]:
     })
 
 
+def _unrepeated(table: str, column: str, written: Collection[str]) -> bool:
+    """Whether a replay finds other values there: what is excepted, the audit log with the rows of the
+    counted refusals, and what the entry itself or a1's ledger writes of the metadata. In the tables
+    `written` by the statement, SQLite reads the new row for its constraints."""
+    return (
+        _excepted(table, column)
+        or table == "audit_log" and table not in written
+        or table == "catalogue_meta" and column in UNREPEATED_META and table not in written
+    )
+
+
 def _values(rest: str) -> list[str]:
     """The values of the one row that `rest` begins with, after its opening parenthesis; empty when it
     cannot be told, or when another row follows."""
@@ -132,17 +153,34 @@ def _values(rest: str) -> list[str]:
     return []
 
 
-def _left_to_sqlite(sql: str, table: str) -> bool:
-    """Whether the insert `sql` leaves the number of its row in `table` to be chosen when it runs."""
+def _written_out(value: str, before: str, params: Sequence[Any]) -> bool:
+    """Whether the SQL `value` is a whole number that stands there or is bound; `before` is the SQL before
+    it, which says which of `params` a question mark takes."""
+    if value != "?":
+        return value.isdigit()
+    if re.search(r"\?\d|--|/\*", before):  # the parameter cannot be told
+        return False
+    place = re.sub(r"'[^']*'|\"[^\"]*\"", "", before).count("?")
+    return place < len(params) and type(params[place]) is int
+
+
+def _insert_writes_out(sql: str, column: str, params: Sequence[Any]) -> bool:
+    """Whether the insert `sql` gives the row's number, `column`, itself."""
     found = _INSERT.match(sql)
     if found is None:
-        return True
-    columns = [column.strip() for column in found[1].split(",")]
+        return False
+    columns = [name.strip() for name in found[1].split(",")]
     values = _values(sql[found.end():])
-    if len(values) != len(columns) or NUMBERED[table] not in columns:
-        return True
-    given = values[columns.index(NUMBERED[table])]
-    return not (given == "?" or given.isdigit())
+    if len(values) != len(columns) or column not in columns:
+        return False
+    at = columns.index(column)
+    return _written_out(values[at], sql[:found.end()] + ",".join(values[:at]), params)
+
+
+def _update_writes_out(sql: str, column: str, params: Sequence[Any]) -> bool:
+    """Whether the update `sql` gives the row's new number, `column`, itself."""
+    found = re.search(rf"(?:\bSET|,)\s+{column}\s*=\s*(\?|\d+)\s*(?:,|\bWHERE\b|;?\s*$)", sql, re.IGNORECASE)
+    return found is not None and _written_out(found[1], sql[:found.start(1)], params)
 
 
 def statement_problems(one: Any, seen: Touched) -> list[str]:
@@ -154,18 +192,26 @@ def statement_problems(one: Any, seen: Touched) -> list[str]:
     if not one.counted and beyond:
         problems.append(f"is marked excepted and writes {beyond}, which P.2.1 does not list")
     if one.counted:
+        written = {table for action, table, _ in seen if action in WRITES}
         read = sorted({
             f"{table}.{column}" for action, table, column in seen
-            if action == sqlite3.SQLITE_READ and _excepted(table, column)
+            if action == sqlite3.SQLITE_READ and _unrepeated(table, column, written)
         })
         if read:
             problems.append(f"is counted and reads the excepted {read}")
+    if any(action == sqlite3.SQLITE_UPDATE and table == "catalogue_meta" and column in ENTRYS_OWN
+           for action, table, column in seen):
+        problems.append("writes the entry's own position or digest")
     unstable = sorted({name for action, _, name in seen if action == sqlite3.SQLITE_FUNCTION and name in UNSTABLE})
     if unstable:
         problems.append(f"asks for a clock or a random value: {unstable}")
     for table in sorted({table for action, table, _ in seen if action == sqlite3.SQLITE_INSERT and table in NUMBERED}):
-        if _left_to_sqlite(one.sql, table):
+        if not _insert_writes_out(one.sql, NUMBERED[table], one.params):
             problems.append(f"leaves {table}.{NUMBERED[table]} to SQLite")
+    changed = {(table, column.lower()) for action, table, column in seen if action == sqlite3.SQLITE_UPDATE}
+    for table, number in sorted(changed & set(NUMBERED.items())):
+        if not _update_writes_out(one.sql, number, one.params):
+            problems.append(f"leaves {table}.{number} to SQLite")
     return problems
 
 
@@ -205,7 +251,8 @@ SAYS: Mapping[str, Says] = {
             "payload": "payload", "payload_sha256": "payload_sha256", "catalogue": "catalogue_id",
             "generation": "issue_generation",
         },
-        unchecked=frozenset({"request", "principal"}), converted={"payload": _payload},
+        unchecked=frozenset({"request", "principal"}),  # of another table: `_request_problems`
+        converted={"payload": _payload},
     ),
     "accept": Says(
         "assignments", {"assignment": "assignment_id"}, {"run": "run_id", "epoch": "epoch"},
@@ -218,8 +265,11 @@ SAYS: Mapping[str, Says] = {
     ),
     "command": Says(
         "command_bindings", {"command": "command_id"},
-        {"run": "run_id", "epoch": "epoch", "kind": "kind", "assignment": "assignment_id", "arguments": "arguments"},
-        may=frozenset({"assignment", "arguments"}), unchecked=frozenset({"principal"}),
+        {
+            "run": "run_id", "epoch": "epoch", "kind": "kind", "assignment": "assignment_id", "arguments": "arguments",
+            "principal": "principal",
+        },
+        may=frozenset({"assignment", "arguments", "principal"}),
     ),
     "command_answer": Says(
         "command_bindings", {"command": "command_id"}, {"run": "run_id", "epoch": "epoch", "answer": "answer"},
@@ -252,6 +302,7 @@ ALSO_MEANT = (
     ("command_bindings", "answer IS NOT NULL", "command_answer", ("command_id",)),
 )
 
+Standing = dict[tuple[Any, ...], tuple[int, Mapping[str, Any]]]  # the last fact of each row, and its entry
 Named = dict[str, set[tuple[Any, ...]]]  # fact name -> the columns of `MEANT` of the rows it found
 
 
@@ -264,6 +315,8 @@ def _node_problems(conn: sqlite3.Connection, fact: Mapping[str, Any]) -> list[st
     state, key = fact.get("state"), fact.get("public_key")
     if state not in NODE_STATES:
         return [f"its state is {state!r}"]
+    if key is None and state != "revoked":
+        return [f"it says no key that is {state}"]
     installation = fact["installation"]
     if key is not None:
         current = int(state in ("registered", "rotated"))
@@ -274,6 +327,39 @@ def _node_problems(conn: sqlite3.Connection, fact: Mapping[str, Any]) -> list[st
     if state == "revoked" and revoked == [(None,)]:
         return ["the rows do not have the node revoked"]
     return []
+
+
+def _request_problems(conn: sqlite3.Connection, fact: Mapping[str, Any]) -> list[str]:
+    """Of the request that a reservation goes back to, if it had an id."""
+    request, principal = fact.get("request"), fact.get("principal")
+    if request is None:
+        return []
+    found = _rows(conn, "request_bindings", ("principal",), {"request_id": request})
+    return [] if found == [(principal,)] else [f"its request {request!r} is by {principal!r}, and the rows say {found}"]
+
+
+def _where(says: Says, fact: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        column: says.converted.get(key, lambda one: one)(fact[key]) for key, column in says.by.items() if key in fact
+    }
+
+
+def stand(standing: Standing, position: int, fact: Mapping[str, Any]) -> None:
+    """Keep `fact` of the entry at `position` as what its row is from now on, in the place of what earlier
+    facts said of it: a hold is ended, and a cause is held again."""
+    says = SAYS.get(fact["fact"])
+    if says is None:
+        return
+    where = _where(says, fact)
+    for key, (_, earlier) in list(standing.items()):
+        other = SAYS[earlier["fact"]]
+        if other.table != says.table or other.absent == says.absent:
+            continue
+        theirs = _where(other, earlier)
+        ending, held = (where, theirs) if says.absent else (theirs, where)
+        if all(held.get(column) == value for column, value in ending.items()):
+            del standing[key]
+    standing[(fact["fact"], *where.items())] = position, fact
 
 
 def fact_problems(conn: sqlite3.Connection, fact: Mapping[str, Any], named: Named) -> list[str]:
@@ -293,7 +379,7 @@ def fact_problems(conn: sqlite3.Connection, fact: Mapping[str, Any], named: Name
     def value(key: str) -> Any:
         return says.converted.get(key, lambda one: one)(fact.get(key))
 
-    where = {column: value(key) for key, column in says.by.items() if key in fact}
+    where = _where(says, fact)
     if says.absent:
         there = _rows(conn, says.table, ("1",), where)
         return [f"its row is still in {says.table}"] if there else []
@@ -314,6 +400,8 @@ def fact_problems(conn: sqlite3.Connection, fact: Mapping[str, Any], named: Name
             named.setdefault(name, set()).update(_rows(conn, table, columns, where))
     if name == "node":
         differs += _node_problems(conn, fact)
+    if name == "reserve":
+        differs += _request_problems(conn, fact)
     return differs
 
 
@@ -342,24 +430,30 @@ def _replay(conn: sqlite3.Connection, entries: Sequence[Entry]) -> list[str]:
     """Run the counted statements of `entries` into `conn` and judge them and the facts."""
     problems: list[str] = []
     named: Named = {}
+    standing: Standing = {}
     for entry in entries:
         conn.execute("BEGIN IMMEDIATE")
         for number, one in enumerate(entry.statements, 1):
             at = f"entry {entry.position}, statement {number}"
             try:
                 seen = touched(conn, one.sql, one.params)
+                problems += [f"{at} {problem}: {one.sql}" for problem in statement_problems(one, seen)]
                 if one.counted:
                     conn.execute(one.sql, one.params)
             except sqlite3.Error as exc:
                 conn.execute("ROLLBACK")
                 return [*problems, f"{at} cannot run in the replay: {exc}: {one.sql}"]
-            problems += [f"{at} {problem}: {one.sql}" for problem in statement_problems(one, seen)]
         conn.execute("COMMIT")
         for fact in entry.facts:
-            problems += [
-                f"entry {entry.position}, fact `{fact['fact']}`: {problem}"
-                for problem in fact_problems(conn, fact, named)
-            ]
+            found = fact_problems(conn, fact, named)
+            problems += [f"entry {entry.position}, fact `{fact['fact']}`: {problem}" for problem in found]
+            if not found:
+                stand(standing, entry.position, fact)
+    for position, fact in standing.values():  # no later entry changed its row without a fact
+        problems += [
+            f"entry {position}, fact `{fact['fact']}`, no longer: {problem}"
+            for problem in fact_problems(conn, fact, named)
+        ]
     return problems + unmeant(conn, named)
 
 
@@ -371,8 +465,11 @@ def _records(conn: sqlite3.Connection, table: str, columns: Sequence[str]) -> li
     return [dict(zip(columns, row, strict=True)) for row in _rows(conn, table, columns, {})]
 
 
-def _compare(replayed: sqlite3.Connection, live: sqlite3.Connection) -> list[str]:
-    """Where the counted tables of the catalogue differ from the replay's."""
+def _compare(
+    replayed: sqlite3.Connection, live: sqlite3.Connection, refused: Collection[tuple[Any, ...]]
+) -> list[str]:
+    """Where the counted tables of the catalogue differ from the replay's. `refused` are the audit rows
+    that the counted-refusal writer made."""
     problems: list[str] = []
     listing = "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
     for (table,) in replayed.execute(listing).fetchall():
@@ -401,13 +498,8 @@ def _compare(replayed: sqlite3.Connection, live: sqlite3.Connection) -> list[str
             _first_admin_mark(replayed, ours, theirs)
         have, want = (Counter(tuple(row.values()) for row in rows) for rows in (theirs, ours))
         lacking, extra = list((want - have).elements()), list((have - want).elements())
-        if table == "audit_log":
-            # the numbers that counted refusals took are gaps in the replay
-            taken = {row[columns.index("number")] for row in want}
-            extra = [
-                row for row in extra
-                if row[columns.index("outcome")] != "refused" or row[columns.index("number")] in taken
-            ]
+        if table == "audit_log":  # the numbers that counted refusals took are gaps in the replay
+            extra = [row for row in extra if row not in refused]
         if lacking or extra:
             problems.append(
                 f"{table} {columns} differs: the journal alone has {lacking[:3]}, the catalogue alone {extra[:3]}"
@@ -423,10 +515,12 @@ def _first_admin_mark(replayed: sqlite3.Connection, ours: list[dict], theirs: li
 
 
 def judge(
-    product: Product, entries: Sequence[Entry], live: sqlite3.Connection, scratch: str | os.PathLike[str]
+    product: Product, entries: Sequence[Entry], live: sqlite3.Connection, scratch: str | os.PathLike[str],
+    refused: Collection[tuple[Any, ...]] = (),
 ) -> list[str]:
     """What is wrong between the journal `entries` and the catalogue `live`, which holds a position in it.
-    `scratch` is an empty directory for the replay's catalogue."""
+    `scratch` is an empty directory for the replay's catalogue, and `refused` are the rows of `audit_log`
+    that the counted-refusal writer made."""
     position, digest, catalogue_id = live.execute(
         "SELECT position, digest, catalogue_id FROM catalogue_meta WHERE id = 1"
     ).fetchone()
@@ -442,12 +536,15 @@ def judge(
         problems = _replay(replayed, entries[:position])
         if any("cannot run in the replay" in problem for problem in problems):
             return problems
-        return problems + _compare(replayed, live)
+        return problems + _compare(replayed, live, refused)
     finally:
         replayed.close()
 
 
 # --- the stores a test leaves ---------------------------------------------------------------------------
+
+Journals = Mapping[str, list[Sequence[Entry]]]  # catalogue id -> the entries of each journal there is of it
+Refused = Mapping[str, Collection[tuple[Any, ...]]]  # catalogue id -> the counted-refusal writer's audit rows
 
 
 def _is_database(path: str) -> bool:
@@ -470,7 +567,7 @@ def _entries(product: Product, path: str) -> Sequence[Entry]:
         return ()
 
 
-def _judge_file(product: Product, path: str, journals: Mapping[str, list[Sequence[Entry]]]) -> list[str]:
+def _judge_file(product: Product, path: str, journals: Journals, refused: Refused) -> list[str]:
     """What is wrong between the database at `path` and every journal of its catalogue; empty when one
     of them agrees with it, and for a file that no journal is about."""
     with tempfile.TemporaryDirectory() as scratch:
@@ -495,7 +592,7 @@ def _judge_file(product: Product, path: str, journals: Mapping[str, list[Sequenc
             for number, entries in enumerate(journals.get(catalogue_id, ())):
                 beside = os.path.join(scratch, str(number))
                 os.mkdir(beside)
-                problems = judge(product, entries, live, beside)
+                problems = judge(product, entries, live, beside, refused.get(catalogue_id, ()))
                 if not problems:
                     return []
                 found = found or problems
@@ -504,9 +601,25 @@ def _judge_file(product: Product, path: str, journals: Mapping[str, list[Sequenc
             live.close()
 
 
-def _disagreements(product: Product, path: str, journals: Mapping[str, list[Sequence[Entry]]]) -> list[str]:
+def _disagreements(product: Product, path: str, journals: Journals, refused: Refused) -> list[str]:
     # no journal: nothing to replay, and no file is opened
-    return _judge_file(product, path, journals) if journals and _is_database(path) else []
+    return _judge_file(product, path, journals, refused) if journals and _is_database(path) else []
+
+
+def audit_rows(view: Any, writes: Sequence[Any]) -> list[tuple[Any, ...]]:
+    """The rows that `writes`, of the transition that sees `view`, add to the audit log. They are run on the
+    log's last row, in memory, so they are known before the commit, which a kill may follow."""
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.execute(view.one("SELECT sql FROM sqlite_master WHERE name = 'audit_log'")[0])
+        last = view.one("SELECT * FROM audit_log ORDER BY number DESC LIMIT 1")
+        if last is not None:
+            conn.execute(f"INSERT INTO audit_log VALUES ({', '.join('?' * len(last))})", last)
+        for write in writes:
+            conn.execute(write.sql, write.params)
+        return [row for row in conn.execute("SELECT * FROM audit_log").fetchall() if row != last]
+    finally:
+        conn.close()
 
 
 def live_without_link(controller: Any, ledger: Any) -> list[str]:
@@ -544,6 +657,7 @@ class Watch:
         self.roots: list[Path] = []  # whose journals and catalogues are judged at the end
         self._pairs: set[tuple[str, str]] = set()  # the journal and catalogue a start or `--init` read
         self._damaged: set[str] = set()
+        self._refused: dict[str, set[tuple[Any, ...]]] = {}
 
     def note(self, journal_path: str | os.PathLike[str], catalogue: str | os.PathLike[str]) -> None:
         """A start or `--init` read these stores."""
@@ -552,6 +666,25 @@ class Watch:
     def look(self, controller: Any, ledger: Any) -> None:
         """A running controller, after its start or after a complete transition."""
         self.found += live_without_link(controller, ledger)
+
+    def refused(self, catalogue_id: str, rows: Collection[tuple[Any, ...]]) -> None:
+        """The counted-refusal writer makes these rows of this catalogue's audit log, which no entry has."""
+        self._refused.setdefault(catalogue_id, set()).update(rows)
+
+    def decided(self, decide: Callable[[Any], Any]) -> Callable[[Any], Any]:
+        """The decision function of a transition that is about to run, which keeps the rows it writes if it
+        is the counted-refusal writer's. No other module's rows are excepted, whatever they look like."""
+        if getattr(decide, "__module__", None) != EXCEPTIONS.writer:
+            return decide
+
+        @functools.wraps(decide)  # its module too, which another watch over the same ledger asks for
+        def noted(view: Any) -> Any:
+            decision = decide(view)
+            if decision.writes and view.one("SELECT 1 FROM sqlite_master WHERE name = 'outages'"):  # schema 3
+                self.refused(view.catalogue_id, audit_rows(view, decision.writes))
+            return decision
+
+        return noted
 
     def damaged(self, catalogue: str | os.PathLike[str]) -> None:
         """The test makes this catalogue and its journal disagree on purpose. It is judged still, and it
@@ -578,14 +711,14 @@ class Watch:
 
     def disagreements(self, catalogue: str | os.PathLike[str]) -> list[str]:
         """What is wrong now between the catalogue at this path and its journal."""
-        return _disagreements(self.product, os.path.realpath(catalogue), self._stores()[0])
+        return _disagreements(self.product, os.path.realpath(catalogue), self._stores()[0], self._refused)
 
     def check(self) -> list[str]:
         """What is wrong with the running controllers looked at so far and with the stores as they are."""
         journals, databases = self._stores()
         problems = list(dict.fromkeys(self.found))
         for path in sorted(databases | self._damaged):
-            found = _disagreements(self.product, path, journals)
+            found = _disagreements(self.product, path, journals, self._refused)
             if path not in self._damaged:
                 problems += [f"{path}: {problem}" for problem in found]
             elif not found:

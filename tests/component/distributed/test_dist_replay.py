@@ -19,14 +19,18 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
+from ralphd.dist import admin
+from ralphd.dist.controller import audit, writes
 from ralphd.dist.controller import start as command
 from ralphd.dist.controller.controller import Controller, NodeLink
 from ralphd.dist.controller.ledger import Decision, Ledger, Write
+from ralphd.dist.controller.refusals import Refusals
 from ralphd.dist.protocol import codec, counted
 from ralphd.dist.protocol.clock import SystemClock
 from ralphd.dist.store import catalogue as store
 from ralphd.dist.store import initialise, journal, mark, startup
 from ralphd.testing.distfake import manifests, replay
+from ralphd.testing.distfake.clock import FakeClock
 from tests.component.distributed import stores_agree
 
 pytestmark = pytest.mark.component
@@ -77,6 +81,37 @@ class Journalled:
             conn.execute("COMMIT")
         finally:
             conn.close()
+
+    def ledger(self, act) -> None:
+        """What `act` does with the product's ledger, which does not journal yet."""
+        conn = sqlite3.connect(self.paths.catalogue, isolation_level=None)
+        try:
+            act(Ledger(conn, die=pytest.fail))
+        finally:
+            conn.close()
+
+
+# a caller's submission: refused as a write, or counted by the counted-refusal writer, it makes one form of row
+SUBMIT = audit.Request(audit.LOCAL, "socket", "submit")
+
+
+def counted_refusal(one: Journalled, request: audit.Request = SUBMIT) -> None:
+    one.ledger(lambda ledger: Refusals(SystemClock()).tally(ledger, request, "invalid"))
+
+
+def refused_write(one: Journalled) -> None:
+    one.ledger(lambda ledger: writes.refused(Controller(clock=SystemClock()), ledger, SUBMIT, "invalid"))
+
+
+def refused_in_its_transition(one: Journalled) -> None:
+    def refuse(view, at):
+        raise admin.Refused("invalid", "no")
+
+    def act(ledger):
+        with pytest.raises(admin.Refused):
+            writes.commit(Controller(clock=SystemClock()), ledger, SUBMIT, judge=refuse)
+
+    one.ledger(act)
 
 
 def node(name: str = "node-a", key: str = "aa", generation: int = 1):
@@ -176,7 +211,8 @@ def story(one: Journalled, wrong: dict[str, dict] | None = None) -> str:
                     "kind": "note", "arguments": "{}", "principal": "local"}
     change([*binding(), audit_row(1)], [command_fact])
     # uncounted changes: a counted refusal's row, whose number stays a gap, and history
-    one.run(audit_row(2, "refused"), ("INSERT INTO events VALUES ('run-1', 1, 1, '{}')", ()))
+    counted_refusal(one)
+    one.run(("INSERT INTO events VALUES ('run-1', 1, 1, '{}')", ()))
     change(
         [("UPDATE command_bindings SET answer = ? WHERE command_id = ?",
           (codec.canonical_dumps(ANSWER).decode(), "c-1")),
@@ -219,6 +255,9 @@ OTHER_JOB = (
     " VALUES ('job-9', x'7b7d', ?, NULL, 'run-9', {})"
 )
 
+DISCONNECT = (
+    "INSERT INTO node_disconnects (id, node, link, cause, at) VALUES (?, 'node-a', 1, 'closed', ?)", (None, NOW)
+)
 
 def job(generation: str = "7"):
     return (OTHER_JOB.format(generation), (manifests.SHA,))
@@ -241,6 +280,10 @@ FINDS = {
         "nodes ['name'"),
     "a-row-that-no-entry-has": (lambda one, _: one.run(job()), "jobs ['job_id'"),
     "an-audit-row-that-no-entry-has": (lambda one, _: one.run(audit_row(9)), "audit_log ["),
+    "a-refused-row-that-no-entry-has": (lambda one, _: one.run(audit_row(9, "refused")), "audit_log ["),
+    "a-refused-write-that-no-entry-has": (lambda one, _: refused_write(one), "audit_log ["),
+    "a-write-refused-in-its-transition-that-no-entry-has": (
+        lambda one, _: refused_in_its_transition(one), "audit_log ["),
     "an-audit-row-is-lacking": (lambda one, _: one.change([audit_row(9)], live=[]), "audit_log ["),
     "a-clock-value": (
         lambda one, _: one.change([job("CAST(strftime('%s', 'now') AS INTEGER)")]), "asks for a clock"),
@@ -254,6 +297,36 @@ FINDS = {
     "a-queue-position-left-to-sqlite": (
         lambda one, _: one.change([job(), ("INSERT INTO queue (job_id, node) VALUES ('job-9', NULL)", ())]),
         "leaves queue.position to SQLite"),
+    "a-queue-position-bound-to-null": (
+        lambda one, _: one.change([job(), ("INSERT INTO queue (position, job_id) VALUES (?, ?)", (None, "job-9"))]),
+        "leaves queue.position to SQLite"),
+    "a-queue-position-bound-to-null-after-another-value": (
+        lambda one, _: one.change([
+            job(), ("INSERT INTO queue (node, job_id, position) VALUES (COALESCE(?, '?'), ?, ?)", (None, "job-9", None)),
+        ], live=[job(), ("INSERT INTO queue (position, job_id, node) VALUES (1, 'job-9', '?')", ())]),
+        "leaves queue.position to SQLite"),
+    "an-audit-number-bound-to-null": (
+        lambda one, _: one.change([(audit_row(9)[0], (None, *audit_row(9)[1][1:]))]),
+        "leaves audit_log.number to SQLite"),
+    "a-rowid-bound-to-null": (
+        lambda one, _: one.change([(
+            "INSERT INTO request_bindings (rowid, request_id, principal, action, target, digest, state,"
+            " bound_generation) VALUES (?, 'r-9', 'local', 'note', 'run-1', ?, 'final', 7)", (None, HASH))]),
+        "leaves request_bindings.rowid to SQLite"),
+    "the-id-of-an-excepted-row-bound-to-null": (
+        lambda one, _: one.change([job()], excepted=[DISCONNECT]), "leaves node_disconnects.id to SQLite"),
+    "a-number-computed-in-an-update": (
+        lambda one, _: one.change([("UPDATE request_bindings SET rowid = rowid + 1 WHERE request_id = ?", ("c-1",))]),
+        "leaves request_bindings.rowid to SQLite"),
+    "a-read-of-the-audit-log": (
+        lambda one, _: one.change([job("(SELECT MAX(number) + 1 FROM audit_log)")]),
+        "reads the excepted ['audit_log.', 'audit_log.number']"),
+    "a-read-of-the-generation": (
+        lambda one, _: one.change([job("(SELECT generation + 1 FROM catalogue_meta)")]),
+        "reads the excepted ['catalogue_meta.generation']"),
+    "the-entry's-own-position-in-a-statement": (
+        lambda one, _: one.change([("UPDATE catalogue_meta SET position = ?", (99,))]),
+        "writes the entry's own position"),
     "an-epoch-computed-in-the-statement": (reserved_by_computing, "leaves assignments.epoch to SQLite"),
     "an-audit-number-computed-in-the-statement": (
         lambda one, _: one.change([(
@@ -269,6 +342,10 @@ FINDS = {
         lambda one, _: one.run(("UPDATE command_bindings SET rowid = 8", ())), "command_bindings ['rowid'"),
     "a-row-that-means-a-fact-without-one": (
         lambda one, _: one.change(held("stale_epoch_live")[0]), "of holds has no fact `hold`"),
+    "a-verdict-changed-by-a-later-entry-without-a-fact": (
+        lambda one, _: one.change([("UPDATE verdicts SET clock = 10", ())]), "fact `verdict`, no longer"),
+    "a-hold-ended-by-a-later-entry-without-a-fact": (
+        lambda one, _: one.change([("DELETE FROM holds WHERE cause = 'unknown_run'", ())]), "fact `hold`, no longer"),
     "a-hold-that-its-end-leaves": (
         lambda one, _: one.change(
             facts=[{"fact": "hold_end", "run": "run-1", "cause": "unknown_run", "installation": None}]),
@@ -336,6 +413,76 @@ def test_the_check_finds_a_fact_that_disagrees_with_its_rows(tmp_path, agreeing_
     agreeing_stores.damaged(one.paths.catalogue)
     found = agreeing_stores.disagreements(one.paths.catalogue)
     assert any(f"fact `{name}`" in problem for problem in found), found
+
+
+def test_what_the_counted_refusal_writer_makes_is_told_from_an_ordinary_refusal_of_one_form(
+        tmp_path, agreeing_stores):
+    """P.2.1 knows the rows by their writer: these two differ in the number and the time alone."""
+    one = Journalled(tmp_path)
+    counted_refusal(one)
+    counted_refusal(one, audit.Request(None, "worker", "read", peer="127.0.0.1"))
+    assert agreeing_stores.check() == []
+    refused_write(one)
+    with sqlite3.connect(one.paths.catalogue) as conn:
+        rows = [row[2:] for row in conn.execute("SELECT * FROM audit_log ORDER BY number")]
+    conn.close()
+    assert rows[0] == rows[2] != rows[1]
+    agreeing_stores.damaged(one.paths.catalogue)
+    [found] = agreeing_stores.disagreements(one.paths.catalogue)
+    assert "the catalogue alone [(3," in found
+
+
+def test_a_minute_of_counted_refusals_written_in_one_transition_is_excepted(tmp_path, agreeing_stores):
+    one = Journalled(tmp_path)
+
+    def act(ledger):
+        refusals = Refusals(FakeClock())
+        for reason in ("invalid", "forbidden") * 3:
+            refusals.tally(ledger, SUBMIT, reason)
+        refusals.write_counts(ledger)
+
+    one.ledger(act)
+    with sqlite3.connect(one.paths.catalogue) as conn:
+        assert conn.execute("SELECT SUM(count), COUNT(*) FROM audit_log").fetchone()[0] == 6
+    conn.close()
+    assert agreeing_stores.check() == []
+
+
+def test_numbers_written_out_anywhere_in_a_statement_agree(tmp_path, agreeing_stores):
+    """As a literal, and as a value bound after other question marks and after one that is text."""
+    one = Journalled(tmp_path)
+    one.change(*node())
+    one.change([
+        job(),
+        ("INSERT INTO queue (job_id, node, position) VALUES (COALESCE(?, '?'), ?, ?)", ("job-9", None, 4)),
+        ("UPDATE queue SET node = ?, position = ? WHERE job_id = ?", ("node-a", 5, "job-9")),
+        ("UPDATE queue SET position = 6", ()),
+    ])
+    assert agreeing_stores.check() == []
+
+
+def test_a_cause_that_is_held_again_agrees(tmp_path, agreeing_stores):
+    one = Journalled(tmp_path)
+    story(one)
+    one.change(*held("history_conflict"))
+    assert agreeing_stores.check() == []
+
+
+def test_a_reservation_says_whose_request_it_goes_back_to(tmp_path, agreeing_stores):
+    one = Journalled(tmp_path)
+    catalogue_id = journal.read(one.paths.journal).entries[0].facts[0]["catalogue"]
+    one.change(*node())
+    asked = (
+        "INSERT INTO request_bindings (rowid, request_id, principal, action, target, digest, state, outcome,"
+        " bound_generation) VALUES (1, 'r-1', 'local', 'submit', NULL, ?, 'final', '{}', 2)", (HASH,))
+    one.change([*submission(), asked])
+    statements, [fact] = reservation(catalogue_id)
+    one.change(statements, [{**fact, "request": "r-1", "principal": "local"}])
+    assert agreeing_stores.check() == []
+    one.change(facts=[{**fact, "request": "r-1", "principal": "another"}])
+    agreeing_stores.damaged(one.paths.catalogue)
+    found = agreeing_stores.disagreements(one.paths.catalogue)
+    assert any("its request 'r-1' is by 'another'" in problem for problem in found), found
 
 
 def test_a_node_fact_says_the_state_of_its_key(tmp_path, agreeing_stores):

@@ -8,6 +8,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+from ralphd.dist.controller.ledger import Ledger
 from ralphd.dist.store import catalogue as store
 from ralphd.dist.store import journal, reading
 from ralphd.testing.distfake import needs, replay
@@ -26,8 +27,8 @@ PRODUCT = replay.Product(journal.NAME, _entries, _empty)
 
 
 def watch(patch: Any) -> replay.Watch:
-    """A watch that notes what a start or `--init` reads and, when asked for, looks at each controller
-    after its start and after each of its transitions."""
+    """A watch that notes what a start or `--init` reads and which audit rows the counted-refusal writer
+    makes and, when asked for, looks at each controller after its start and after each of its transitions."""
     one = replay.Watch(PRODUCT)
     read = reading.read
 
@@ -36,6 +37,8 @@ def watch(patch: Any) -> replay.Watch:
         return read(paths, **given)
 
     patch.setattr(reading, "read", noted)
+    transition = Ledger.transition
+    patch.setattr(Ledger, "transition", lambda ledger, decide: transition(ledger, one.decided(decide)))
     if replay.LIVE_WITHOUT_LINK_ON and not needs.websockets_missing():
         _look_at_controllers(one, patch)
     return one
@@ -44,7 +47,6 @@ def watch(patch: Any) -> replay.Watch:
 def _look_at_controllers(one: replay.Watch, patch: Any) -> None:
     from ralphd.dist.controller import start
     from ralphd.dist.controller.controller import Controller
-    from ralphd.dist.controller.ledger import Ledger
 
     made, transition, run = Controller.__init__, Ledger.transition, start._start
     last: list[Any] = [None]  # the last controller made: that of a ledger composed by hand
