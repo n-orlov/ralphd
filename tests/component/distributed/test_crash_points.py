@@ -33,7 +33,6 @@ needs.require_websockets()
 
 from ralphd.dist.controller import facts as said_facts
 from ralphd.dist.controller.ledger import EXIT_COMMIT_FAILED, Decision, Ledger, Records, Write
-from ralphd.dist.protocol import codec
 from ralphd.dist.protocol.clock import ControllerTime
 from ralphd.dist.store import catalogue as store
 from ralphd.dist.store import initialise, journal, mark, startup
@@ -49,9 +48,7 @@ from tests.component.distributed.crash_changes import (
     KILLS,
     RESTARTED_IN,
     RESTARTS,
-    SENT,
     kill_at_each_point,
-    unheld,
 )
 from tests.event_wait import wait_bound
 
@@ -654,24 +651,6 @@ def test_the_split_of_the_crash_cases_loses_none() -> None:
     assert sorted(RESTARTED_IN.values()) == sorted({left for left, _, _ in RESTARTS})
     for module in {*KILLED_IN, *RESTARTED_IN}:
         assert (Path(__file__).parent / f"{module}.py").is_file()
-
-
-# a frame that the doomed controller may have sent, of which an empty journal holds nothing
-UNHELD = {
-    "answer": {"id": "r-1"},
-    "assignment": {"assignment": "a-1"},
-    "resend": {"assignment": "a-1"},
-    "command": {"command": "c-1"},
-    "lookup": {"command": "c-1"},
-    "event_ack": {"position": 1},
-}
-
-
-@pytest.mark.parametrize("frame_type", UNHELD)
-def test_the_oracle_reports_what_the_journal_does_not_hold(frame_type) -> None:
-    line = SENT + codec.canonical_dumps({"type": frame_type, **UNHELD[frame_type]}).decode()
-
-    assert unheld([line], ()) == [line]
 
 
 @pytest.mark.parametrize("kill", KILLS)

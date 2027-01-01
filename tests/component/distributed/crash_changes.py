@@ -76,6 +76,7 @@ class Machine:
         self.number = 0
         self.connection = await transport.dial(self.url)
         hello = manifests.hello(entries, attempt=self.attempt, catalogue=self.catalogue, generation=1)
+        self.record(SAID + hello)
         await played.say_hello(self.connection, hello)
         self.link_id = (await self.hear("welcome"))["link"]
 
@@ -124,7 +125,7 @@ class World:
     async def ask(self, verb: str, request: str, **args: Any) -> dict[str, Any]:
         answer = await self.admin.handle(socket_line.line({"verb": verb, "id": request, **args}))
         assert answer["ok"], answer
-        self.machine.record(SENT + codec.canonical_dumps({"type": "answer", "id": request}).decode())
+        self.machine.record(SENT + codec.canonical_dumps({"type": "answer", "id": request, "verb": verb}).decode())
         return answer
 
 
@@ -400,19 +401,52 @@ def _statements(entries: tuple[journal.Entry, ...], start_: str) -> list[journal
     return [one for entry in entries for one in entry.statements if one.sql.startswith(start_)]
 
 
+def _events_held(entries: tuple[journal.Entry, ...], run: str, epoch: int) -> int:
+    return sum(tuple(one.params[:2]) == (run, epoch) for one in _statements(entries, "INSERT INTO events"))
+
+
+def _tuple_is_held(entries: tuple[journal.Entry, ...], run: str, said: dict[str, Any]) -> bool:
+    """Whether the completion tuple `said` is in the journal, and its verdict too once its history is."""
+    taken = any(
+        said["assignment"] in one.params for one in _statements(entries, "INSERT OR IGNORE INTO completion_pending")
+    )
+    due = _events_held(entries, run, said["epoch"]) >= said["final"]
+    return taken and (not due or _fact(entries, "verdict", run=run, epoch=said["epoch"]))
+
+
+def _reported_is_held(entries: tuple[journal.Entry, ...], reported: dict[str, Any]) -> bool:
+    """Whether what an inventory's entry says is in the journal: that the assignment was accepted, and its
+    completion tuple where it has one."""
+    if reported["entry"] != "assignment" or reported["buffered"] is not None or reported["commands"]:
+        raise AssertionError(f"the oracle has no rule for the inventory's entry {reported!r}")
+    return _fact(entries, "accept", assignment=reported["assignment"]) and (
+        reported["completion"] is None or _tuple_is_held(entries, reported["run"], reported["completion"])
+    )
+
+
+def _welcome_is_held(entries: tuple[journal.Entry, ...], frame: dict[str, Any], hello: dict[str, Any]) -> bool:
+    """A `welcome` answers the inventory of its `hello`: it says that every entry of it is taken, and the
+    position up to which the events of each are."""
+    if hello["evidence"] or hello["watermarks"]:
+        raise AssertionError("the oracle has no rule for an inventory's evidence and watermarks")
+    return all(_reported_is_held(entries, one) for one in hello["entries"]) and all(
+        _events_held(entries, one["run"], one["epoch"]) >= one["position"] for one in frame["positions"]
+    )
+
+
 def _acked_is_held(entries: tuple[journal.Entry, ...], frame: dict[str, Any]) -> bool:
     """Whether what the acknowledged frame `frame` of the worker said is in the journal."""
     match frame["type"]:
         case "accepted":
             return _fact(entries, "accept", assignment=frame["assignment"])
         case "finished":
-            return bool(_statements(entries, "INSERT OR IGNORE INTO completion_pending"))
+            return _tuple_is_held(entries, frame["run"], frame["tuple"])
         case "result":
             return _fact(entries, "command_answer", command=frame["command"])
         case "live":  # the one that contradicts: it is recorded as a hold
             return _fact(entries, "hold", run=RUN)
         case "events":
-            return len(_statements(entries, "INSERT INTO events")) >= len(frame["events"])
+            return _events_held(entries, frame["run"], frame["epoch"]) >= max(one["seq"] for one in frame["events"])
     raise AssertionError(f"the oracle has no rule for an acknowledged {frame['type']!r}")
 
 
@@ -420,17 +454,27 @@ def unheld(lines: list[str], entries: tuple[journal.Entry, ...]) -> list[str]:
     """The frames and answers that left the controller and that `entries` do not hold. `lines` are what the
     doomed process printed, `sent` and `said` in their order."""
     said: dict[tuple[int, int], dict[str, Any]] = {}
+    hellos: dict[int, dict[str, Any]] = {}
     lost = []
     for line in lines:
         if line.startswith(SAID):
             frame = codec.decode(line.removeprefix(SAID))
-            said[frame["link"], frame["number"]] = frame
+            if frame["type"] == "hello":
+                hellos[frame["attempt"]] = frame
+            else:
+                said[frame["link"], frame["number"]] = frame
         if not line.startswith(SENT):
             continue
         frame = codec.decode(line.removeprefix(SENT))
         match frame["type"]:
-            case "proceed" | "welcome" | "heartbeat":
-                kept = True  # they say nothing of a change
+            case "heartbeat":
+                kept = True  # it has no content
+            case "proceed":  # only a registered node is let in, and the played worker is node-a's
+                kept = _fact(entries, "node", installation=manifests.NODES["node-a"])
+            case "welcome":
+                kept = _welcome_is_held(entries, frame, hellos[frame["attempt"]])
+            case "answer" if frame["verb"] == "command":  # its caller is told the worker's result
+                kept = _fact(entries, "command_answer", command=frame["id"])
             case "answer":
                 kept = any(frame["id"] in one.params for one in _statements(entries, "INSERT"))
             case "assignment" | "resend":
@@ -442,7 +486,7 @@ def unheld(lines: list[str], entries: tuple[journal.Entry, ...]) -> list[str]:
                     _acked_is_held(entries, said[frame["link"], one["number"]]) for one in frame["dispositions"]
                 )
             case "event_ack":
-                kept = len(_statements(entries, "INSERT INTO events")) >= frame["position"]
+                kept = _events_held(entries, frame["run"], frame["epoch"]) >= frame["position"]
             case other:
                 raise AssertionError(f"the oracle has no rule for a sent {other!r}")
         if not kept:
@@ -459,16 +503,16 @@ def sent_assignment(lines: list[str]) -> dict[str, Any] | None:
 # --- the processes --------------------------------------------------------------------------------------
 
 
-def say_what_is_sent() -> None:
-    """In a process that is to die: print each text frame as it is handed to the socket. The played
+def send_and_record(record: Callable[[str], None]) -> Callable[[Any, str], Awaitable[None]]:
+    """`transport.send_text` that records each text frame as it is handed to the socket. The played
     worker's own frames go past this, by its connection."""
     real = transport.send_text
 
     async def send_text(connection: Any, text: str) -> None:
-        say(SENT + text)
+        record(SENT + text)
         await real(connection, text)
 
-    transport.send_text = send_text
+    return send_text
 
 
 def reach_committed(fs: Any, ledger: Any) -> None:
@@ -507,7 +551,7 @@ def changing(root: str, name: str, kill: str) -> None:
     fs = stores.filesystem()
     change = CHANGES[name]
     point, loss, _ = KILLS[kill]
-    say_what_is_sent()
+    transport.send_text = send_and_record(say)
 
     async def serve(controller, ledger) -> None:
         reach_committed(fs, ledger)
@@ -521,23 +565,46 @@ def changing(root: str, name: str, kill: str) -> None:
     stores.start(serve, fs=fs)
 
 
+def change_made(stores: Stores, name: str, lines: list[str]) -> int:
+    """A controller that nothing kills makes the change `name`. `lines` takes what it sends and what its
+    worker says, up to the change's own effects; the entries of the journal when the change was asked."""
+    change = CHANGES[name]
+    base = 0
+
+    async def serve(controller, ledger) -> None:
+        nonlocal base
+        async with world(controller, ledger, stores, record=lines.append) as made:
+            kept = await change.setup(made)
+            base = ledger._records.journal.position
+            acting = asyncio.ensure_future(change.act(made, kept))
+            if name == "command":  # its caller waits for the worker, which has not answered yet
+                await made.machine.hear("command")
+                acting.cancel()
+                await asyncio.wait([acting])
+            else:
+                await acting
+            if made.asking is not None:
+                await made.asking
+
+    assert stores.start(serve) == 0
+    return base
+
+
 # --- what a case judges -------------------------------------------------------------------------------
 
 
-def _position(stores: Stores) -> int:
+def _committed(stores: Stores, number: str) -> int:
     conn = sqlite3.connect(f"file:{stores.catalogue}?mode=ro", uri=True)
     try:
-        return conn.execute("SELECT position FROM catalogue_meta").fetchone()[0]
+        return conn.execute(f"SELECT {number}").fetchone()[0]
     finally:
         conn.close()
 
 
-def _committed_events(stores: Stores) -> int:
-    conn = sqlite3.connect(f"file:{stores.catalogue}?mode=ro", uri=True)
-    try:
-        return conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
-    finally:
-        conn.close()
+def _generations(lines: list[str]) -> list[int]:
+    """The catalogue generations that the frames sent have named."""
+    sent = [codec.decode(line.removeprefix(SENT)) for line in lines if line.startswith(SENT)]
+    return [frame["generation"] for frame in sent if "generation" in frame]
 
 
 def started_twice(stores: Stores, name: str, doomed: Doomed, survives: bool) -> None:
@@ -549,12 +616,15 @@ def started_twice(stores: Stores, name: str, doomed: Doomed, survives: bool) -> 
         entries = journal.read(str(stores.journal)).entries
         assert [entry.position for entry in entries] == list(range(1, len(entries) + 1))
         assert len(held_in(change, entries)) == times
-        assert _position(stores) == len(entries)
+        assert _committed(stores, "position FROM catalogue_meta") == len(entries)
         if name == "last-event-with-its-verdict":
-            assert _committed_events(stores) == times
+            assert _committed(stores, "COUNT(*) FROM events") == times
 
     async def first(controller, ledger) -> None:
         judge(ledger, survives)
+        # also of a change that P.2.1 excepts, which the catalogue alone holds
+        named = _generations(doomed.lines)
+        assert _committed(stores, "generation FROM catalogue_meta") >= max(named, default=0)
         assert unheld(doomed.lines, journal.read(str(stores.journal)).entries) == []
 
     async def second(controller, ledger) -> None:
