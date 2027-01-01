@@ -13,7 +13,7 @@ import json
 
 import pytest
 
-from ralphd.engine import dead_end, deferral_poll
+from ralphd.engine import dead_end, deferral_poll, findings
 from ralphd.engine.state import atomic_write_json
 from tests.covers import covers
 from tests.parklib import (LeftParked, ParkedRun, commands_of,
@@ -719,6 +719,120 @@ def test_a_park_wakes_once_whenever_the_engine_dies(parked_run, dies):
     assert run.parks[-1]["pauseReason"] == status["pauseReason"]
     assert len(hats.prompts) == 1
     assert run.wakes().count(("input_needed", "no_selectable_tasks")) == 1
+
+
+def dies_in_answer(run, *never_done: str, command: tuple = ()):
+    """A supervisor whose answer is the engine's last act: the process dies
+    before the steps `never_done` of `LoopSupervisor.answer`."""
+    def supervisor(status):
+        for step in never_done:
+            setattr(run.sup, step, lambda *args, **kwargs: None)
+        run.cli("answer", run.id, *command)
+        raise LeftParked
+
+    return supervisor
+
+
+@pytest.mark.parametrize("never_done", [("_clear_dead_end", "resume"),
+                                        ("resume",)])
+@pytest.mark.parametrize("kind", sorted(GRAPH_FAULTS))
+def test_an_accepted_answer_outlives_the_engine_that_took_it(
+        parked_run, kind, never_done):
+    """The engine dies after it recorded the answer and before it released the
+    park: the next one makes the replan, asks nobody again and wakes nobody."""
+    hats = GraphHats(kind)
+    run = parked_run(faulty_plan(kind), hats.script())
+    assert run.drive(dies_in_answer(run, *never_done)) is None
+    status = run.sup.run.read_status()
+    assert status["state"] == "awaiting_input"
+    assert len(run.events("input.answered")) == 1 and len(hats.prompts) == 1
+
+    run.restart()
+    assert run.drive() == "succeeded"
+
+    assert (len(run.parks), len(hats.prompts)) == (1, 2)
+    final = run.sup.run.read_status()
+    assert final["approach"] == 1 and final["inputQuestion"] is None
+    assert "graphReplan" not in final and "deadEnd" not in final
+    assert len(run.events("input.parked")) == 1
+    assert len(run.events("input.answered")) == 1
+    assert run.wakes().count(("input_needed", "no_selectable_tasks")) == 1
+
+
+def test_an_engine_that_died_before_the_answer_was_recorded_still_asks(
+        parked_run):
+    """An earlier park's answer does not count for the next one, although the
+    two questions say the same."""
+    hats = GraphHats("cycle", breaks=2)
+    run = parked_run(faulty_plan("cycle"), hats.script())
+    emit = run.sup.run.emit
+
+    def dies_before_the_second_park_is_told(type_, **fields):
+        if type_ == "input.parked" and len(run.parks) == 1:
+            raise LeftParked
+        return emit(type_, **fields)
+
+    run.sup.run.emit = dies_before_the_second_park_is_told
+    assert run.drive(lambda status: run.cli("answer", run.id)) is None
+    assert run.sup.run.read_status()["state"] == "awaiting_input"
+    assert len(run.events("input.answered")) == 1
+
+    run.restart()
+    assert run.drive(lambda status: run.cli("answer", run.id)) == "succeeded"
+
+    assert (len(run.parks), len(hats.prompts)) == (2, 3)
+    assert run.wakes().count(("input_needed", "no_selectable_tasks")) == 2
+
+
+def test_a_question_without_an_id_is_asked_again_over_an_earlier_answer(
+        parked_run):
+    """0.45 gave a question no id, so an answer in the log may be one to an
+    earlier park: the run asks rather than go on unasked."""
+    hats = GraphHats("cycle")
+    run = parked_run(faulty_plan("cycle"), hats.script())
+    assert run.drive(dies_in_answer(run, "_clear_dead_end", "resume")) is None
+    status, log = run.root / "status.json", run.root / "events.jsonl"
+    seeded = json.loads(status.read_text())
+    qid = seeded["inputQuestion"].pop("questionId")
+    atomic_write_json(status, seeded)
+    log.write_text(log.read_text().replace(f'"{qid}"', "null"))
+
+    run.restart()
+    assert run.drive(lambda status: run.cli("answer", run.id)) == "succeeded"
+
+    assert (len(run.parks), len(hats.prompts)) == (2, 2)
+    assert len(run.events("input.parked")) == 2
+
+
+@pytest.mark.parametrize("told", [True, False])
+def test_an_accepted_answer_to_findings_outlives_the_engine_too(
+        parked_run, told):
+    """The same for a park with an outcome of its own: the waiver is carried
+    out once, also when the engine died before it logged the answer."""
+    def rejects(sup, prompt=""):
+        findings.write_findings_json(sup.run.findings_json_file, [{
+            "severity": "blocking", "clause": "task 001 works",
+            "evidence": "it does not", "curable": False}])
+        return ok({"verdict": "rejected"})
+
+    run = parked_run([task("001", "completed")], {
+        "worker": [reply(verdict="plan_complete")], "review": [rejects]})
+    if not told:
+        emit = run.sup.run.emit
+        run.sup.run.emit = lambda type_, **fields: (
+            None if type_ == "input.answered" else emit(type_, **fields))
+    assert run.drive(dies_in_answer(
+        run, "resume", command=("--waive", "F1"))) is None
+    assert run.sup.run.read_status()["state"] == "awaiting_input"
+
+    run.restart()
+    assert run.drive() == "succeeded"
+
+    assert len(run.parks) == 1
+    assert run.hats.phases_seen.count("review") == 1
+    assert len(run.events("input.parked")) == 1
+    assert len(run.events("input.answered")) == 1
+    assert [kind for kind, _ in run.wakes()].count("input_needed") == 1
 
 
 def test_a_run_that_0_45_ended_on_its_task_graph_still_loads(parked_run):

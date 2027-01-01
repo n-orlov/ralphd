@@ -33,7 +33,7 @@ HEAD = "a" * 40
 KINDS = ("petition_hold", "verified_unchanged", "verified_unchanged_gate")
 
 PARKED_COMMON = {
-    "kind", "trigger", "judge", "findings", "cureRoundsUsed",
+    "questionId", "kind", "trigger", "judge", "findings", "cureRoundsUsed",
     "cureRoundsAllowed", "approach", "maxApproaches", "expiresAt",
     "onTimeout", "heldTasks", "text"}
 FINDINGS_ONLY_EVENTS = {"operator_escalation",
@@ -129,11 +129,13 @@ IGNORED = [
 def test_ignored_fields_still_release_with_exactly_the_answered_payload(
         tmp_path, which, body):
     sup, _ = _park(tmp_path, which)
+    asked = sup.run.read_status()["inputQuestion"]
     with TestClient(create_app(sup.cfg, sup.run, sup)) as client:
         response = client.post("/answer", json=body)
 
     assert response.status_code == 200, response.text
     expected = {
+        "questionId": asked["questionId"],
         "outcome": ("petition_hold_released" if which == "petition_hold"
                     else "verified_unchanged_released"),
         "kind": which.replace("_gate", ""), "approach": 1}

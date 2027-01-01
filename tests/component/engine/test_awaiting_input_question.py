@@ -45,7 +45,7 @@ EXPECTED_PARKED_AT = utc_from_epoch(PARK_EPOCH)
 EXPECTED_EXPIRES_AT = utc_from_epoch(PARK_EPOCH + 60 * 60)
 
 _QUESTION_KEYS = {
-    "kind", "trigger", "judge", "findings", "cureRoundsUsed",
+    "questionId", "kind", "trigger", "judge", "findings", "cureRoundsUsed",
     "cureRoundsAllowed", "approach", "maxApproaches", "parkedAt",
     "expiresAt", "onTimeout",
 }

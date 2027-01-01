@@ -1652,12 +1652,15 @@ def build_input_question(
     the same expiry; `null` when the timeout is 0 and always for a `secret`
     question, which never expires. A park raised by a phase's gate (PRD v0.37
     D.3) carries `planPhase`, the phase id; every other question has no such
-    key."""
+    key. `questionId` names this one park: the `input.parked` event and the
+    record of the answer carry it, so a restarted engine can tell whether the
+    question was told and whether it was answered."""
     minutes = DEFAULT_INPUT_TIMEOUT_MIN if timeout_min is None else timeout_min
     expires_at = None
     if kind not in NEVER_EXPIRING_INPUT_KINDS and minutes and minutes > 0:
         expires_at = utc_from_epoch(parked_at_epoch + minutes * 60)
     question = {
+        "questionId": secrets.token_hex(6),
         "kind": kind,
         "trigger": trigger,
         "judge": judge,

@@ -898,6 +898,9 @@ class LoopSupervisor:
         # run parked on (`awaiting_input`), kept by this episode with the
         # SAME absolute `expiresAt` -- None when the run was not parked.
         self._opening_parked_question: dict | None = None
+        # True when the engine died after it accepted the answer to that
+        # question and before it released the park.
+        self._opening_park_answered = False
         # v0.42 B.3: the kind of the opening park an `amend --reopen` ruling
         # released before `_resume_point` ran (`_release_park_for_reopened`).
         self._opening_park_released_by_reopen: str | None = None
@@ -2245,10 +2248,18 @@ class LoopSupervisor:
             record["trigger"] = ladder.TRIGGER_LAST_CURE_PASS
         if principal is not None:
             record["principal"] = principal
+        record.update(self._question_ref(question))
         self.run.update_status(inputAnswer=record)
         self.run.emit("input.answered", **record)
         self.resume()
         return record
+
+    @staticmethod
+    def _question_ref(question: object) -> dict:
+        """The key that binds an answer's record to the question it answers
+        (none for a question that an older engine asked)."""
+        qid = question.get("questionId") if isinstance(question, dict) else None
+        return {"questionId": qid} if qid else {}
 
     def _park_answer_note(self, note: object) -> str | None:
         """v0.42 B.5: the `--note-file` text a special-kind park's answer
@@ -2305,7 +2316,8 @@ class LoopSupervisor:
                   "kind": state.PETITION_HOLD_KIND,
                   "approach": question.get("approach"),
                   "heldTaskIds": [e.get("taskId") for e in
-                                  question.get("heldTasks") or []]}
+                                  question.get("heldTasks") or []],
+                  **self._question_ref(question)}
         self._record_park_answer(record, note_text, note_name, principal)
         self.run.emit("input.answered", **record)
         self.resume()
@@ -2341,7 +2353,8 @@ class LoopSupervisor:
                   "kind": state.DEAD_END_KIND,
                   "deadEndKind": question.get("deadEndKind"),
                   "approach": question.get("approach"),
-                  "tasks": list(question.get("tasks") or [])}
+                  "tasks": list(question.get("tasks") or []),
+                  **self._question_ref(question)}
         self._record_park_answer(record, note_text, note_name, principal)
         self.run.emit("input.answered", **record)
         self._clear_dead_end()
@@ -2371,7 +2384,8 @@ class LoopSupervisor:
         note_text = self._park_answer_note(note)
         record = {"outcome": "verified_unchanged_released",
                   "kind": state.VERIFIED_UNCHANGED_KIND,
-                  "approach": question.get("approach")}
+                  "approach": question.get("approach"),
+                  **self._question_ref(question)}
         self._record_park_answer(record, note_text, note_name, principal)
         self.run.emit("input.answered", **record)
         self.resume()
@@ -2406,7 +2420,8 @@ class LoopSupervisor:
         note_text = self._park_answer_note(note)
         record = {"outcome": "secret_handled", "kind": "secret",
                   "approach": question.get("approach"),
-                  "baseSha": question.get("baseSha")}
+                  "baseSha": question.get("baseSha"),
+                  **self._question_ref(question)}
         self._record_park_answer(record, note_text, note_name, principal)
         self.run.update_status(**{self.COMMIT_SECRET_SCAN_STATUS_KEY: None})
         self.run.emit("input.answered", **record)
@@ -5691,6 +5706,14 @@ class LoopSupervisor:
                     " question that `amend --reopen` released at startup; "
                     "re-reading the plan at the worker"))
             return approach, True, "worker"
+        if self._opening_park_answered:
+            self.run.emit(
+                "log",
+                message=(
+                    f"resuming existing run-dir state: approach {approach} "
+                    "is parked in awaiting_input and its answer is on record; "
+                    "releasing the park and carrying the answer out"))
+            return approach, False, "paused"
         if self._opening_parked_question is not None:
             self.run.emit(
                 "log",
@@ -7214,19 +7237,28 @@ class LoopSupervisor:
             endings.append(entry)
         return endings[-PREVIOUS_ENDINGS_MAX:]
 
-    def _park_event_is_open(self) -> bool:
-        """Whether the log says that the run waits at a park: the same reading
-        as `callbacks_reader.open_park`."""
-        is_open = False
+    def _told_and_answered(self, question: dict,
+                           answer: object) -> tuple[bool, bool]:
+        """Whether the supervisor was told of the persisted `question` and
+        whether its answer was accepted. The log says so by the question's id;
+        `answer` is `inputAnswer`, which is written before the event."""
+        qid = question.get("questionId")
+        told = answered = False
         for ev in state.read_events(
-                self.run.root, types=("input.parked", "input.answered",
-                                      "input.timed_out", "state")):
+                self.run.root, types=("input.parked", "input.answered")):
+            if ev.get("questionId") != qid:
+                continue
             if ev["type"] == "input.parked":
-                is_open = is_open or ev.get("timeoutAtPark") is not True
-            elif (ev["type"] != "state"
-                    or ev.get("state") != AWAITING_INPUT_STATE):
-                is_open = False
-        return is_open
+                told = True
+            elif qid:
+                answered = True
+            else:       # an older engine's log: the answer to an earlier park
+                told = False
+        if (qid and not answered and isinstance(answer, dict)
+                and answer.get("questionId") == qid):
+            self.run.emit("input.answered", **answer)
+            answered = True
+        return told, answered
 
     async def _run_job_core(self) -> str:
         """Returns the settled final state: succeeded | failed | aborted.
@@ -7366,7 +7398,10 @@ class LoopSupervisor:
         self.run.emit("state",
                       state=AWAITING_INPUT_STATE if parked else "running",
                       resumed=self._resuming_existing_run_dir())
-        if parked and not self._park_event_is_open():
+        told, self._opening_park_answered = (
+            self._told_and_answered(parked, opening_status.get("inputAnswer"))
+            if parked else (True, False))
+        if not told:
             # the engine died between the park's status and its event, the one
             # thing that wakes the supervisor
             self.run.emit("input.parked", **{k: v for k, v in parked.items()
@@ -20790,7 +20825,14 @@ class LoopSupervisor:
         """
         opening = self.run.read_status()
         reason = opening.get("pauseReason")
-        if not self.budget_left() and not (
+        if self._opening_park_answered:
+            # The engine died after it accepted this answer: release the park
+            # as `answer()` does, and carry the answer out below.
+            self._opening_park_answered = False
+            if self._is_dead_end_park(opening):
+                self._clear_dead_end()
+            self.resume()
+        elif not self.budget_left() and not (
                 self._abort_reason is None
                 and (self._is_verdict_gate_unchanged_park(opening)
                      or self._is_dead_end_park(opening))):
@@ -21285,6 +21327,7 @@ class LoopSupervisor:
         replacement = dict(question)
         replacement.pop("reminderSentAt", None)
         replacement.update(
+            questionId=secrets.token_hex(6),
             trigger="cure_rounds_spent", cureRoundsUsed=used,
             cureRoundsAllowed=allowed,
             parkedAt=state.utc_from_epoch(self._now_epoch()))
@@ -25964,6 +26007,7 @@ class LoopSupervisor:
             # now see no question and take the default `review` edge.
             # `_resume_point` starts it at the worker instead.
             self._opening_parked_question = None
+            self._opening_park_answered = False
             self._opening_park_released_by_reopen = str(question.get("kind"))
         self.run.emit("log", message=(
             f"park released by `amend --reopen` of task(s) "
