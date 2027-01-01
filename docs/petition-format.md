@@ -10,8 +10,8 @@ the same PRD).
 ## Where the file lives
 
 **Task 065 (requirement N.6, #150): the run dir, not the workspace tree.**
-The engine's own writers (`engine.petitions.file_worker_petition`/
-`file_exhaustion_petition`) and its own reader/write-back path
+The engine's own writer (`engine.petitions.file_worker_petition`) and its
+own reader/write-back path
 (`open_petitions_in_workspace`/`write_back_petition_adjudication`) take an
 optional `run` handle; every production call site in `LoopSupervisor`
 passes its own run, so a filing and its later adjudication both land in
@@ -31,32 +31,23 @@ prompt context (`_petitions_review_context`). This repository ignores
 its history.
 
 **Task 008 (requirement H): no workspace-tree fallback at all.** Calling
-any of the four functions above with a run handle writes only inside that
+any of the functions above with a run handle writes only inside that
 run's own directory, exactly as N.6 already described. Calling one
 **without** a run handle used to fall back to reading or writing whichever
 `<wave>-petitions.md` file happened to exist under the workspace tree —
 the shape a call with no run handle at all (every pre-existing test
 fixture that exercised these functions directly, never a production call
 site) took before this task. That fallback is retired outright: without a
-run handle, `file_worker_petition`/`file_exhaustion_petition` refuse (an
+run handle, `file_worker_petition` refuses (an
 error string, nothing written) and `write_back_petition_adjudication`
 performs a documented no-op (`None`, nothing written) — `artifacts/
 reports/` is left byte-identical either way. `open_petitions_in_workspace`
 (a pure reader) is unaffected: it still reads a workspace file when one
 exists.
 
-**This cure (requirement H.2, #200): the same posture for the one helper
-the four functions above never named.** `engine.petitions.ensure_
-petitions_file` predates task 008 and had already lost every production
-caller when task 008 landed — but it remained directly callable, and its
-own tree-creation path still created a brand-new `<wave>-petitions.md`
-under the workspace on demand, precisely the write task 008's own
-requirement forbids on ANY path, not merely the two writers it named.
-Calling `ensure_petitions_file` now never creates or modifies anything:
-it returns the CURRENT wave's file if one already exists on disk, else
-`None`, always — a pure read, the exact shape `open_petitions_in_
-workspace` already took, and `artifacts/reports/` stays byte-identical
-no matter what workspace or contract text is passed in.
+Only a worker files a petition. A task that used up its validation attempts is
+`failed` and parks the run for its supervisor (`docs/cli.md`, the `dead_end`
+question); the engine files nothing in the worker's name.
 
 ## One petition per obligation
 

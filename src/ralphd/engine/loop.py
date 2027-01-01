@@ -10248,10 +10248,7 @@ class LoopSupervisor:
         new lands in the wave's `<wave>-petitions.md` for either failure
         mode. A valid declaration is filed EXACTLY ONCE: this method is
         the ONLY call site `_step_worker` gives `petitions.
-        file_worker_petition` for a worker's own declaration (as opposed
-        to `petitions.file_exhaustion_petition`, the SEPARATE writer
-        `_verify_task` already used for validation-ladder exhaustion
-        before this task, untouched by this change), and `enforce_
+        file_worker_petition` for a worker's own declaration, and `enforce_
         contract` calls its `extra_validate` hook at most once per
         attempt, succeeding (and stopping) the first time it returns no
         errors.
@@ -14406,15 +14403,11 @@ class LoopSupervisor:
                     return outcome
                 continue
             tasks_before = self.run.read_tasks()
-            # v0.41 A: a task whose validation attempts ran out is a dead end
-            # of kind `validation_exhausted`, detected here -- before the
-            # scheduler picks the next task -- whether or not anything
-            # depends on it yet. Handled once per task and approach.
-            outcome = await self._detect_validation_exhausted(tasks_before)
-            if outcome is not None:
-                if outcome != "fallback":
-                    continue
-                tasks_before = self.run.read_tasks()
+            # v0.46: a task whose validation attempts ran out parks the run
+            # here, before the scheduler picks the next task, whether or not
+            # anything depends on it -- once per task and approach.
+            if self._park_validation_exhausted(tasks_before):
+                continue
             # Task 116 (#60 pillar 3, fact 9): the HARNESS -- not the agent
             # -- decides which task a worker iteration works on, through
             # the pure scheduler (task 115) applied to the plan as it
@@ -16074,34 +16067,25 @@ class LoopSupervisor:
                     self._advance("worker", "verify",
                                  "completed_task_pending_verification")
                     any_failed = False
-                    exhausted_now = False
                     for task in pending_verify:
                         if self.budget_left():
                             await self._gate()
                             ok = await self._verify_task(task)
                             any_failed = any_failed or not ok
-                            # v0.41 C: a rejection that used up the task's
-                            # last validation attempt ends this verify
-                            # batch, so the next iteration is the resolver;
-                            # the tasks still awaiting validation keep their
-                            # status and are verified on a later pass.
+                            # A rejection that used up the task's last
+                            # validation attempt ends this verify batch: the
+                            # run parks first, and the tasks still awaiting
+                            # validation are verified on a later pass.
                             if not ok and self._task_validation_exhausted(
                                     task.get("id")):
-                                exhausted_now = True
                                 break
                     self._advance(
                         "verify", "worker",
                         "verify_failed_retry_same_task" if any_failed
                         else "verify_passed_next_task")
-                    # v0.41 A: a verify that just used up a task's last
-                    # validation attempt is the `validation_exhausted` dead
-                    # end, detected at that moment -- before the scheduler
-                    # picks the next task, and before the budget check that
-                    # would otherwise end the loop first.
-                    exhausted_outcome = await self._detect_validation_exhausted(
-                        self.run.read_tasks())
-                    if exhausted_outcome in ("parked", "edited") or (
-                            exhausted_now and exhausted_outcome is not None):
+                    # before the scheduler picks the next task, and before
+                    # the budget check that would end the loop first
+                    if self._park_validation_exhausted(self.run.read_tasks()):
                         continue
                 # Re-read after any verification-driven status updates
                 tasks_after = self.run.read_tasks()
@@ -16463,10 +16447,11 @@ class LoopSupervisor:
 
         # v0.41 A: what the last pass left behind is detected before the
         # budget check below, so a dead end reached on the last iteration
-        # the budget allows is still recorded (and, under `pause`, parked):
-        # a task the last verify exhausted, and the stagnation guard firing.
-        await self._detect_validation_exhausted(self.run.read_tasks())
+        # the budget allows is still recorded and parked: a task the last
+        # verify exhausted, and the stagnation guard firing.
         await self._hold_dead_end_park()
+        if self._park_validation_exhausted(self.run.read_tasks()):
+            await self._hold_dead_end_park()
         if stagnation_fired:
             # v0.41 C: the resolver is dispatched (once per episode) before
             # the archive-and-replan. A productive plan edit, or an operator
@@ -23325,52 +23310,46 @@ class LoopSupervisor:
             fault.get("dependentTaskIds") or [])
         return sorted({str(i) for i in ids})
 
-    def _dead_end_seen_exhausted(self) -> set:
-        """`(approach, task id)` pairs a `validation_exhausted` dead end was
-        already detected for, read back once per process from the event log
-        so a restarted engine does not detect the same task twice. A
-        `task.reopened` event (v0.42 B.3) forgets the task's pairs, here and
-        in `apply_operator_reopen_rulings`, so a second exhaustion after the
-        reopen is detected again."""
-        seen = getattr(self, "_validation_exhausted_seen", None)
-        if seen is None:
-            seen = set()
-            for ev in state.read_events(
-                    self.run.root, types=(dead_end_mod.DETECTED_EVENT,
-                                          state.TASK_REOPENED_EVENT)):
-                if ev.get("type") == state.TASK_REOPENED_EVENT:
-                    # v0.42 B.3: a reopened task starts over, so its next
-                    # exhaustion is a new dead end, not the one already seen.
-                    seen -= {p for p in seen if p[1] == str(ev.get("taskId"))}
-                elif ev.get("kind") == dead_end_mod.KIND_VALIDATION_EXHAUSTED:
-                    for tid in ev.get("taskIds") or []:
-                        seen.add((ev.get("approach"), str(tid)))
-            self._validation_exhausted_seen = seen
-        return seen
+    def _answered_exhausted(self) -> set:
+        """`(approach, task id)` pairs whose `validation_exhausted` park the
+        supervisor answered: the run goes on without these tasks and parks on
+        none of them again by itself. Read from the event log, so a restarted
+        engine knows it too. A park that nobody answered (the run was aborted
+        in it) is not in the set and is raised again. A task that leaves
+        `failed` (a reopen, a cure pass, a new plan that uses its id) starts
+        over and is forgotten. A park that a reopen released was ruled on, not
+        answered: what else it named parks again."""
+        answered: set[tuple] = set()
+        reopened: set[str] = set()
+        for ev in state.read_events(
+                self.run.root, types=("task", "input.parked", "input.answered",
+                                      state.TASK_REOPENED_EVENT)):
+            kind = ev.get("type")
+            if kind == "task":
+                if ev.get("newStatus") != "failed":
+                    answered -= {p for p in answered
+                                 if p[1] == str(ev.get("taskId"))}
+            elif kind == state.TASK_REOPENED_EVENT:
+                reopened.add(str(ev.get("taskId")))
+            elif kind == "input.parked":
+                reopened = set()
+            elif ev.get("deadEndKind") == dead_end_mod.KIND_VALIDATION_EXHAUSTED:
+                ids = {str(tid) for tid in ev.get("tasks") or []}
+                if not ids & reopened:
+                    answered |= {(ev.get("approach"), tid) for tid in ids}
+        return answered
 
-    def _new_validation_exhausted_ids(self, tasks_doc: dict) -> list[str]:
+    def _unanswered_exhausted_ids(self, tasks: list) -> set[str]:
         """Tasks that are `failed` with `failureKind: validation-exhausted`
-        and not yet detected on this approach. They are marked seen here, so
-        a pass that parks on them does not park again after the answer."""
-        seen = self._dead_end_seen_exhausted()
-        fresh = []
-        all_tasks = tasks_doc.get("tasks") or []
-        for t in all_tasks:
-            if (isinstance(t, dict) and t.get("id") not in (None, "")
-                    and t.get("status") == "failed"
-                    and t.get("failureKind")
-                    == TASK_FAILURE_VALIDATION_EXHAUSTED
-                    and (self._approach, str(t["id"])) not in seen
-                    # v0.42 B.2: a failed donor whose REFUTED petition
-                    # already has a live remedy cure is being worked, not
-                    # a dead end; it is not marked seen, so it is detected
-                    # when the cure chain itself dies.
-                    and not petitions.failed_task_covered_by_remedy(
-                        t, all_tasks)):
-                fresh.append(str(t["id"]))
-        for tid in fresh:
-            seen.add((self._approach, tid))
-        return sorted(fresh)
+        and whose park was not answered in this approach."""
+        spent = {str(t["id"]) for t in tasks
+                 if isinstance(t, dict) and t.get("id") not in (None, "")
+                 and t.get("status") == "failed"
+                 and t.get("failureKind") == TASK_FAILURE_VALIDATION_EXHAUSTED}
+        if not spent:
+            return spent
+        return spent - {tid for approach, tid in self._answered_exhausted()
+                        if approach == self._approach}
 
     def _task_validation_exhausted(self, task_id) -> bool:
         """True when `task_id` is `failed` with `failureKind:
@@ -23382,15 +23361,27 @@ class LoopSupervisor:
                         == TASK_FAILURE_VALIDATION_EXHAUSTED)
         return False
 
-    async def _detect_validation_exhausted(self, tasks_doc: dict) -> str | None:
-        """Detect and handle the `validation_exhausted` dead end for every
-        task whose validation attempts ran out since the last check. `None`
-        when there is none, else `_handle_dead_end`'s outcome."""
-        exhausted_ids = self._new_validation_exhausted_ids(tasks_doc)
-        if not exhausted_ids:
-            return None
-        return await self._handle_dead_end(
-            dead_end_mod.KIND_VALIDATION_EXHAUSTED, exhausted_ids)
+    def _park_validation_exhausted(self, tasks_doc: dict) -> bool:
+        """Park the run on every task whose validation attempts ran out and
+        that no `answer` has dealt with yet; False when there is none. A bare
+        `answer` goes on without these tasks, so each parks once. A run that
+        is ending on an abort is not parked: the resumed run asks."""
+        tasks = tasks_doc.get("tasks") or []
+        unanswered = self._unanswered_exhausted_ids(tasks)
+        # v0.42 B.2: a failed donor whose REFUTED petition already has a live
+        # remedy cure is being worked, not a dead end; it parks when the cure
+        # chain dies.
+        ids = sorted(str(t["id"]) for t in tasks
+                     if isinstance(t, dict) and str(t.get("id")) in unanswered
+                     and not petitions.failed_task_covered_by_remedy(t, tasks))
+        if not ids or self._abort_reason is not None:
+            return False
+        kind = dead_end_mod.KIND_VALIDATION_EXHAUSTED
+        self.run.emit(dead_end_mod.DETECTED_EVENT, kind=kind, taskIds=ids,
+                      approach=self._approach)
+        self._set_dead_end_state(kind, ids, dead_end_mod.STATE_ESCALATED)
+        self._park_for_dead_end(kind, ids, gate_tasks=self._gate_waits_for(ids))
+        return True
 
     async def _hold_dead_end_park(self) -> None:
         """Wait out a dead-end park the worker loop can no longer reach its
@@ -23947,28 +23938,24 @@ class LoopSupervisor:
 
     # The kinds whose detection point dispatches the resolver, each reached
     # from its own trigger (v0.41 C) before the fallback it had on 0.40 (the
-    # scheduler's next pick, the graph-fault replan, the archive-and-replan).
-    # `unreachable` always parks (`_park_unreachable`).
-    RESOLVER_DISPATCH_KINDS = tuple(
-        kind for kind in dead_end_mod.DEAD_END_KINDS
-        if kind != dead_end_mod.KIND_UNREACHABLE)
+    # graph-fault replan, the archive-and-replan). The other two always park
+    # (`_park_unreachable`, `_park_validation_exhausted`).
+    RESOLVER_DISPATCH_KINDS = (dead_end_mod.KIND_NO_SELECTABLE,
+                               dead_end_mod.KIND_STAGNATION)
 
     async def _handle_dead_end(self, kind: str, task_ids,
                                extra: dict | None = None) -> str:
-        """Record a detected dead end of a kind other than `unreachable`
-        (`_park_unreachable`) and route it. Returns `"parked"` (the run waits
-        in `awaiting_input`), `"edited"` (a resolver changed the plan; the
+        """Record a detected dead end of a kind in `RESOLVER_DISPATCH_KINDS`
+        and route it. Returns `"parked"` (the resolver escalated and the run
+        waits in `awaiting_input`), `"edited"` (it changed the plan; the
         caller re-reads it) or `"fallback"` (the caller follows the behaviour
-        the kind had on 0.40)."""
+        the kind had on 0.40; always under `dead_end: pause`)."""
         ids = sorted(str(t) for t in task_ids)
         mode = getattr(self.cfg, "dead_end", dead_end_mod.DEFAULT_DEAD_END)
         self.run.emit(dead_end_mod.DETECTED_EVENT, kind=kind, taskIds=ids,
                       approach=self._approach, **(extra or {}))
         if mode == dead_end_mod.SETTING_PAUSE:
             self._set_dead_end_state(kind, ids, dead_end_mod.STATE_ESCALATED)
-            if kind in dead_end_mod.PAUSE_PARKED_KINDS:
-                self._park_for_dead_end(kind, ids)
-                return "parked"
             return "fallback"
         self._set_dead_end_state(kind, ids, dead_end_mod.STATE_RESOLVING)
         outcome = await self._dispatch_dead_end_resolver(kind, ids)
@@ -23976,20 +23963,17 @@ class LoopSupervisor:
             self._clear_dead_end()
             return "edited"
         self._set_dead_end_state(kind, ids, dead_end_mod.STATE_ESCALATED)
-        if outcome == "parked":
-            return "parked"
-        if kind == dead_end_mod.KIND_VALIDATION_EXHAUSTED:
-            self._clear_dead_end()
-        return "fallback"
+        return "parked" if outcome == "parked" else "fallback"
 
     def _park_for_dead_end(self, kind: str, task_ids: list[str],
                            asked: str | None = None,
-                           note: str | None = None) -> None:
+                           gate_tasks: list[str] | None = None) -> None:
         """Park the run in `awaiting_input` (`pauseReason:
         operator_input_needed`, `inputQuestion.kind: dead_end`): the one park
         function of every dead end. The question says what the plan holds now
         (`dead_end.question`): the kind, the tasks, what the engine saw (with
-        `note`) and the commands that answer it. It never expires: the
+        the `gate_tasks` a closed pre-review gate waits for) and the commands
+        that answer it. It never expires: the
         supervisor repairs the plan and `ralphctl answer`s, and the run
         re-reads it from the top of the worker loop (a plan that is still
         stuck parks again). No review verdict stands behind this park, so
@@ -24016,7 +24000,7 @@ class LoopSupervisor:
         tasks_doc = self.run.read_tasks()
         question.update(dead_end_mod.question(
             kind, task_ids, self.cfg.run_id, tasks_doc.get("tasks") or [],
-            self._waiting_behind_dead(tasks_doc), note))
+            self._waiting_behind_dead(tasks_doc), gate_tasks))
         if asked:
             # the resolver escalated: its question leads, the way out follows
             question["text"] = f"{asked}\n\n{question['text']}"
@@ -24570,16 +24554,15 @@ class LoopSupervisor:
         and replacements of this approach's open gate records.
 
         A survivor can still move when it is `failed` with `failureKind:
-        validation-exhausted` and that dead end has not been detected on
-        this approach yet -- its handling (`_detect_validation_exhausted`)
-        may still replace it, and the gate waits for a replacement like any
-        surviving task -- or when it is in one of
+        validation-exhausted` and the park on that
+        (`_park_validation_exhausted`) has no answer yet -- or when it is in
+        one of
         `_GATE_CURE_MOVING_STATUSES` and every dead (`failed`/`skipped`)
         root it depends on, directly or through a chain of other tasks
         (`state.task_blocked_by_chain`), can still move in the same sense.
         A replacement that depends on a different cure which ran out of
-        attempts and was already handled with nothing to replace it can
-        therefore move no further, however `pending` it reads. The chain is
+        attempts, and which an answer left as it is, can therefore move no
+        further, however `pending` it reads. The chain is
         read over `_deferral_graph_view`, the graph `_unreachable_task_ids`
         reads: an edge an `untilTasks` deferral added does not block while
         that deferral still has a release of its own (a `deferredUntil`
@@ -24600,18 +24583,12 @@ class LoopSupervisor:
             gates, approach=self._current_approach())
         if not records:
             return False, []
-        seen = self._dead_end_seen_exhausted()
+        unanswered = self._unanswered_exhausted_ids(tasks)
         by_id = {str(t.get("id")): t for t in tasks
                  if isinstance(t, dict) and t.get("id") not in (None, "")}
         order = {tid: i for i, tid in enumerate(by_id)}
         done = ("validated",) if self.cfg.vigilant else (
             "completed", "validated")
-
-        def may_be_replaced(t: dict) -> bool:
-            return (t.get("status") == "failed"
-                    and t.get("failureKind")
-                    == TASK_FAILURE_VALIDATION_EXHAUSTED
-                    and (self._approach, str(t.get("id"))) not in seen)
 
         chain: dict | None = None
         stuck: set[str] = set()
@@ -24624,7 +24601,7 @@ class LoopSupervisor:
                 status = t.get("status", "pending")
                 if status in done:
                     continue
-                if may_be_replaced(t):
+                if str(t["id"]) in unanswered:
                     return True, []
                 if status not in self._GATE_CURE_MOVING_STATUSES:
                     stuck.add(str(t["id"]))
@@ -24639,7 +24616,7 @@ class LoopSupervisor:
                 dead = [r for r in chain.get(str(t["id"]), [])
                         if by_id.get(r, {}).get("status")
                         in state.TASK_DEPENDENCY_DEAD_STATUSES
-                        and not may_be_replaced(by_id[r])]
+                        and r not in unanswered]
                 if not dead:
                     return True, []
                 stuck.update(dead)
@@ -24663,9 +24640,9 @@ class LoopSupervisor:
         The gate is not run and no confirmation (the phase review, or the
         final review the worker loop would leave for) is dispatched: like an
         unreachable plan it is never reviewed, so the run parks for the
-        operator with a dead-end question naming those tasks
-        (`validation_exhausted` for a cure that ran out of attempts,
-        `unreachable` otherwise). The record stays open, so a repaired plan
+        operator with an `unreachable` question naming those tasks. A cure
+        that ran out of attempts was asked about once before this
+        (`_park_validation_exhausted`). The record stays open, so a repaired plan
         (a replacement that settles) runs the gate before the confirmation,
         and a plan that is still stuck parks again. Returns True when it
         parked (the caller re-enters the worker loop), False when nothing is
@@ -24673,21 +24650,29 @@ class LoopSupervisor:
         stuck = self._pre_review_gate_stuck_ids()
         if not stuck:
             return False
-        by_id = {str(t.get("id")): t
-                 for t in self.run.read_tasks().get("tasks") or []
-                 if isinstance(t, dict)}
-        exhausted = any(
-            by_id.get(tid, {}).get("failureKind")
-            == TASK_FAILURE_VALIDATION_EXHAUSTED for tid in stuck)
-        kind = (dead_end_mod.KIND_VALIDATION_EXHAUSTED if exhausted
-                else dead_end_mod.KIND_UNREACHABLE)
+        kind = dead_end_mod.KIND_UNREACHABLE
         self.run.emit(dead_end_mod.DETECTED_EVENT, kind=kind, taskIds=stuck,
                       approach=self._approach, preReviewGate=True)
         self._set_dead_end_state(kind, stuck, dead_end_mod.STATE_ESCALATED)
-        self._park_for_dead_end(
-            kind, stuck, note="the pre-review gate stays closed until every "
-                              "cure task of its pass is settled")
+        self._park_for_dead_end(kind, stuck, gate_tasks=stuck)
         return True
+
+    def _gate_waits_for(self, task_ids: list[str]) -> list[str]:
+        """Those of `task_ids` an open pre-review gate of this approach waits
+        for: a surviving cure task (or replacement) of its pass, or a dead
+        task that one waits behind."""
+        if not self._pre_review_gate_holding():
+            return []
+        doc = self.run.read_tasks()
+        gates = self.run.read_status().get(pre_review_gate.STATUS_KEY)
+        behind = self._waiting_behind_dead(doc)
+        waited: set[str] = set()
+        for pass_id in pre_review_gate.open_records(
+                gates, approach=self._current_approach()):
+            for t in pre_review_gate.surviving_tasks(
+                    doc.get("tasks") or [], gates[pass_id]):
+                waited.update((str(t["id"]), *behind.get(str(t["id"]), [])))
+        return [tid for tid in task_ids if tid in waited]
 
     def _pre_review_gate_held(self, tasks: list) -> frozenset:
         """The pending task ids an open gate record keeps out of selection
@@ -25910,8 +25895,6 @@ class LoopSupervisor:
                     f"operator reopen ruling {r.get('file')} REFUSED for "
                     f"task {r.get('taskId')}: {r.get('reason')}"))
         if reopened:
-            seen = self._dead_end_seen_exhausted()
-            seen -= {p for p in seen if p[1] in reopened}
             self._emit_task_changes()
             self._release_park_for_reopened(reopened)
         return results
@@ -27151,10 +27134,8 @@ class LoopSupervisor:
         the original otherwise; task 056/#1's single decision of which file
         *is* the run's PRD). '' when there is no PRD file yet (very early in
         planning, or a stub run dir): every caller treats absence as "the
-        contract says nothing", which is the default-safe direction for both
-        readers -- the materiality rubric falls back to the engine default
-        rubric (requirement A.2/A.3, #110/#139) and exhaustion falls back
-        to the pre-wave `failed` routing (requirement C.3, #114).
+        contract says nothing": the materiality rubric falls back to the
+        engine default rubric (requirement A.2/A.3, #110/#139).
         """
         prd = prd_path(self.run.root) or self.run.prd_file
         try:
@@ -27930,8 +27911,8 @@ class LoopSupervisor:
         # would ever move it out, its dependents would block, and the
         # stagnation guard would pause the run with no event naming the
         # cause. It fails as validation-exhausted, the same label the
-        # ordinary exhaustion branch below writes, so `_unresolved_
-        # failures` routes it to review.
+        # ordinary exhaustion branch below writes, and parks the run the
+        # same way.
         if (form_remedy is None
                 and task.get("validationAttempts", 0) >= VALIDATION_ATTEMPT_LIMIT):
             return self._fail_verify_skipped_exhausted(tid)
@@ -28125,31 +28106,6 @@ class LoopSupervisor:
         # no valid contract payload at all (`contract_errors`, set above).
         # Ensure status is validation-failed and increment the counter.
         tasks_data = self.run.read_tasks()
-        # Task 009 (PRD requirement C.1, #187): whether THIS call is the one
-        # that moves `t` into `petitioned` -- set below, inside the
-        # `attempts >= VALIDATION_ATTEMPT_LIMIT` branch, the ONLY place in
-        # the engine that ever writes that status. Read again right after
-        # `self.run.write_tasks(tasks_data)` a few lines down, so the
-        # bounded, off-budget mid-run adjudication episode
-        # (`_maybe_run_midrun_adjudication_episode`) is triggered from the
-        # TRANSITION ITSELF -- synchronously, before this method ever
-        # returns to its caller -- rather than only from the two pre-
-        # existing call sites (`_step_worker`'s `pending_verify` gate and
-        # its `selected is None` "held" branch), both of which need a
-        # LATER pass through `_step_worker`'s own `while` loop to ever run.
-        # A pass that exhausts its iteration/deadline budget on the exact
-        # iteration that files the petition never reaches either of those
-        # -- the loop's `while self.budget_left():` guard simply exits --
-        # so the #187 deadlock shape (every other open task blocked on this
-        # one, directly or transitively) could sit un-adjudicated for the
-        # whole rest of the approach. Calling it here closes that gap: the
-        # episode is off-budget (`_refund_iteration("adjudication")`) and
-        # already
-        # deduped per obligation (`self._petition_adjudication_seen`), so
-        # firing it unconditionally the moment the status write lands costs
-        # nothing extra on every other pass that reaches it a second time
-        # through one of the two pre-existing sites.
-        became_petitioned = False
         rejection: tuple[int, str] | None = None
         for t in tasks_data.get("tasks", []):
             if t["id"] == tid:
@@ -28180,78 +28136,20 @@ class LoopSupervisor:
                             "signal", signal="tierLadderExhausted",
                             taskId=tid, tier=state.task_effective_tier(t))
                 if attempts >= VALIDATION_ATTEMPT_LIMIT:
-                    # Task 009 (requirement C.1, #114): a contract that
-                    # carries a petition protocol -- detected the same
-                    # default-safe way requirement A.3 (#110) detects a
-                    # materiality rubric: by what is actually PRESENT in the
-                    # CONTRACT's own text (`petitions.contract_declares_
-                    # petition_protocol` over `self._contract_text()`)
-                    # rather than a flag nobody would remember to set --
-                    # routes exhaustion to `petitioned`, filing the
-                    # last-attempt handoff already written into
-                    # `validationNotes` above as the petition's evidence
-                    # (`petitions.file_exhaustion_petition`), INSTEAD of
-                    # forcing `failed`.
-                    #
-                    # Task 011 (requirement C.3, #114) corrected the
-                    # discriminant: it used to be whether the WORKSPACE
-                    # carried any `<wave>-petitions.md` file, which routed a
-                    # run whose contract says nothing about petitions to
-                    # `petitioned` merely because the repo still carried an
-                    # EARLIER wave's petitions file. The contract -- and
-                    # nothing else -- decides the branch now; the workspace
-                    # file is only the filing TARGET, created on demand
-                    # (`petitions.ensure_petitions_file`) so its absence can
-                    # never become a second, hidden discriminant.
-                    #
-                    # A contract that declares no protocol (backward
-                    # compatibility, requirement C.3) falls straight through
-                    # to the `failed` branch below, exactly as it always has;
-                    # so does a filing `file_exhaustion_petition` itself
-                    # refuses (a duplicate obligation) -- exhaustion must
-                    # always land the task SOMEWHERE, never nowhere, and
-                    # `failed` is the safe fallback either way.
-                    #
-                    # Task 065 (requirement N.6, #150): passing `run=self.run`
-                    # routes the filing into `self.run.petitions_file` --
-                    # RUN-scope -- rather than the workspace's tracked
-                    # `<wave>-petitions.md` file, so `ensure_petitions_file`
-                    # (a workspace-only concern) is no longer consulted at
-                    # all here; #150 stays CLOSED.
-                    contract_text = self._contract_text()
-                    if petitions.contract_declares_petition_protocol(
-                            contract_text):
-                        petition_errors = petitions.file_exhaustion_petition(
-                            self.workspace, t, contract_text, run=self.run)
-                    else:
-                        petition_errors = [
-                            petitions.NO_PETITION_PROTOCOL_NOTICE]
-                    if not petition_errors:
-                        t["status"] = "petitioned"
-                        became_petitioned = True
-                        log.warning(
-                            "task %s consumed all %d validation attempts; "
-                            "contract carries a petition protocol, so the "
-                            "last-attempt handoff is filed as a petition and "
-                            "the task routes to 'petitioned' for adjudication "
-                            "rather than 'failed'", tid, attempts)
-                    else:
-                        # Task 024 (#33): the engine forcing `failed` here
-                        # means ONE thing -- the validation rounds are used
-                        # up -- and it says so on the record, because the
-                        # same status is also what an agent writes when it
-                        # judges a requirement unmeetable. Without the label
-                        # the two are indistinguishable to every later reader
-                        # (operator, review prompt, `ralphctl tasks`), and the
-                        # run's routing (see `_unresolved_failures`) would
-                        # have to guess.
-                        t["status"] = "failed"
-                        t["failureKind"] = TASK_FAILURE_VALIDATION_EXHAUSTED
-                        log.warning(
-                            "task %s consumed all %d validation attempts "
-                            "(failureKind=%s); this records the rounds spent, not "
-                            "a judgement that the requirement is unmeetable",
-                            tid, attempts, TASK_FAILURE_VALIDATION_EXHAUSTED)
+                    # Task 024 (#33): the engine forcing `failed` here means
+                    # ONE thing -- the validation rounds are used up -- and
+                    # it says so on the record, because the same status is
+                    # also what an agent writes when it judges a requirement
+                    # unmeetable. Without the label the two are
+                    # indistinguishable to every later reader. The run parks
+                    # on it (`_park_validation_exhausted`).
+                    t["status"] = "failed"
+                    t["failureKind"] = TASK_FAILURE_VALIDATION_EXHAUSTED
+                    log.warning(
+                        "task %s consumed all %d validation attempts "
+                        "(failureKind=%s); this records the rounds spent, not "
+                        "a judgement that the requirement is unmeetable",
+                        tid, attempts, TASK_FAILURE_VALIDATION_EXHAUSTED)
                 break
         self.run.write_tasks(tasks_data)
         self._emit_task_changes()
@@ -28261,13 +28159,6 @@ class LoopSupervisor:
             # resolver is shown every one (`engine/resolver.py`).
             self.run.emit(resolver_mod.REJECTED_EVENT, taskId=tid,
                           attempt=rejection[0], reason=rejection[1])
-        if became_petitioned:
-            # Task 009 (PRD requirement C.1, #187): the transition into
-            # `petitioned` THIS call just wrote, above, is the trigger
-            # point -- fire the bounded, off-budget adjudication episode
-            # right here, before returning, rather than leaving it to the
-            # next pass through `_step_worker`'s own `while` loop.
-            await self._maybe_run_midrun_adjudication_episode()
         return False
 
     def _warn_if_batched(self, before: dict, after: dict) -> None:

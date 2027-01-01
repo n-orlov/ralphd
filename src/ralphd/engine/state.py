@@ -13582,9 +13582,8 @@ class RunDir:
     def petitions_file(self) -> Path:
         """Task 065 (requirement N.6, #150): the RUN-scope home for OPEN
         impossibility-petition filings -- a worker's own typed
-        declaration (`engine.petitions.file_worker_petition`) and the
-        engine's own exhaustion filing (`engine.petitions.
-        file_exhaustion_petition`) both write HERE, at `self.root`, once a
+        declaration (`engine.petitions.file_worker_petition`) is
+        written HERE, at `self.root`, once a
         caller passes this run's own handle -- never into a tracked
         `artifacts/reports/<wave>-petitions.md` file in the WORKSPACE
         (`docs/petition-format.md`'s original file, `#150`'s glob-

@@ -11,7 +11,8 @@ detected by the engine (never by a hat):
   tasks remain (the dependency-graph fault: a cycle, an edge to nothing);
 - `stagnation`: the no-progress stagnation guard fires;
 - `validation_exhausted`: a task's validation attempts ran out and it became
-  `failed`, whether or not anything depends on it yet.
+  `failed`, whether or not anything depends on it. It parks once: a bare
+  `answer` goes on without the task.
 
 Detection emits `dead_end.detected` (`kind`, `taskIds`, `approach`) and sets
 `deadEnd` on status.json (`kind`, `tasks`, `approach`, `state`:
@@ -38,11 +39,10 @@ DEFAULT_DEAD_END = SETTING_RESOLVE
 # Where the recorded value came from (`job.yaml`'s `dead_end_source`).
 DEAD_END_SOURCES = ("default", "template", "flag", "resume")
 
-# `unreachable` parks in `awaiting_input` under either setting (v0.46). The
-# setting decides about the other three: under `pause` these park too, and the
-# rest keep their 0.40 behaviour (the uncharged graph-fault replan, the
+# `unreachable` and `validation_exhausted` park in `awaiting_input` under either
+# setting (v0.46). The setting decides about the other two: under `pause` they
+# keep their 0.40 behaviour (the uncharged graph-fault replan, the
 # archive-and-replan of a stalled approach).
-PAUSE_PARKED_KINDS = (KIND_VALIDATION_EXHAUSTED,)
 
 STATE_RESOLVING = "resolving"
 STATE_ESCALATED = "escalated"
@@ -84,6 +84,21 @@ def _ids(ids) -> str:
     return ", ".join(ids)
 
 
+# how much of a verifier's last rejection the question quotes
+_REJECTION_CHARS = 400
+
+
+def _last_rejection(task: dict) -> str:
+    """How often the verifier rejected `task`, and its last reason."""
+    reason = " ".join(str(task.get("validationNotes") or "").split())
+    if len(reason) > _REJECTION_CHARS:
+        reason = reason[:_REJECTION_CHARS] + "..."
+    attempts = task.get("validationAttempts")
+    how_often = f"was rejected {attempts} times" if attempts else "was rejected"
+    return (f"task {task['id']} {how_often}, the last time with: "
+            f"{reason or '(no reason recorded)'}")
+
+
 def _steer_message(task_ids: list[str], waiting: dict[str, list[str]],
                    dead_ids, depends_on: dict[str, list[str]]) -> str:
     """The plan edit a supervisor asks for: one clause for each waiting task
@@ -102,7 +117,8 @@ def _steer_message(task_ids: list[str], waiting: dict[str, list[str]],
 
 
 def question(kind: str, task_ids, run_id: str, tasks: list,
-             waiting: dict[str, list[str]], note: str | None = None) -> dict:
+             waiting: dict[str, list[str]],
+             gate_tasks: list[str] | None = None) -> dict:
     """What `inputQuestion` says about a dead end, beside the fields every
     park has: the kind, the tasks (`waitingTasks`: what waits, and behind
     which dead tasks; `deadTasks`: with their status), what the engine saw
@@ -110,7 +126,8 @@ def question(kind: str, task_ids, run_id: str, tasks: list,
     (`commands`: `command` and `effect`), and all of it as `text`.
 
     `waiting` maps each blocked task to the dead tasks it waits behind; those
-    behind none of `task_ids` are left out. `note` is appended to `saw`."""
+    behind none of `task_ids` are left out. `gate_tasks` are the tasks a
+    closed pre-review gate waits for, which no answer opens."""
     ids = sorted(str(t) for t in task_ids)
     by_id = {str(t["id"]): t for t in tasks
              if isinstance(t, dict) and t.get("id") not in (None, "")}
@@ -127,12 +144,15 @@ def question(kind: str, task_ids, run_id: str, tasks: list,
     saw += [f"task {d['taskId']} is {d['status']}"
             + (f" ({d['failureKind']})" if d.get("failureKind") else "")
             for d in dead]
+    if kind == KIND_VALIDATION_EXHAUSTED:
+        saw += [_last_rejection(by_id[d["taskId"]]) for d in dead]
     saw += [f"task {tid} waits behind {_ids(roots)}"
             for tid, roots in behind.items()]
     if not dead and not behind:
         saw.append(f"tasks involved: {_ids(ids) or '(none named)'}")
-    if note:
-        saw.append(note)
+    if gate_tasks:
+        saw.append(f"the pre-review gate stays closed until {_ids(gate_tasks)}"
+                   " is settled or replaced")
 
     run = shlex.quote(run_id)
     commands = [
@@ -141,16 +161,22 @@ def question(kind: str, task_ids, run_id: str, tasks: list,
          "effect": f"do task {d['taskId']} again with the criteria in <file>; "
                    "this releases the park, no `answer` is needed"}
         for d in dead if d["status"] == "failed"]
-    message = _steer_message(ids, behind, dead_ids, {
-        tid: [str(d) for d in by_id.get(tid, {}).get("dependsOn") or []]
-        for tid in behind})
-    commands += [
-        {"command": f"ralphctl steer {run} {shlex.quote(message)}",
-         "effect": "ask for a plan edit; it is made once the park is "
-                   "answered, so send the next command too"},
-        {"command": f"ralphctl answer {run}",
-         "effect": "the run re-reads the plan and goes on; a plan that is "
-                   "still stuck parks again"}]
+    if kind == KIND_VALIDATION_EXHAUSTED:
+        on = (f"go on without {_ids(ids)}: what does not depend on it runs; "
+              "then the run parks on what waits behind it, or is reviewed")
+    else:
+        message = _steer_message(ids, behind, dead_ids, {
+            tid: [str(d) for d in by_id.get(tid, {}).get("dependsOn") or []]
+            for tid in behind})
+        commands.append(
+            {"command": f"ralphctl steer {run} {shlex.quote(message)}",
+             "effect": "ask for a plan edit; it is made once the park is "
+                       "answered, so send the next command too"})
+        on = ("the run re-reads the plan and goes on; a plan that is still "
+              "stuck parks again")
+    if gate_tasks:
+        on += "; this does not open the pre-review gate"
+    commands.append({"command": f"ralphctl answer {run}", "effect": on})
     text = "\n".join(
         [f"run {run_id} reached a dead end ({kind}): {'; '.join(saw)}.",
          "Answer with:",

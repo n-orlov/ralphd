@@ -1,6 +1,6 @@
 """v0.41 A.1 / A.2 / A.4: the four dead-end kinds are detected by the engine at
 their own loop points; an unreachable plan is never reviewed and parks under
-either setting; `dead_end: pause` also parks `validation_exhausted`.
+either setting, and so does `validation_exhausted`.
 
 Every node drives the real `_step_worker` with fake hats (a per-phase script) and
 a recording stand-in for the park's wait; none sleeps. The resolver is a later
@@ -69,10 +69,17 @@ def _status(sup) -> dict:
     return json.loads((sup.run.root / "status.json").read_text())
 
 
-def _park_recorder(sup) -> dict:
+def _park_recorder(sup, answer_first: bool = False) -> dict:
+    """The status at the park that ends the run; with `answer_first` the run's
+    first park gets a bare answer."""
     snapshot: dict = {}
+    parks: list = []
 
     async def parked():
+        parks.append(1)
+        if answer_first and len(parks) == 1:
+            sup.answer()
+            return 0.0
         snapshot.update(sup.run.read_status())
         raise _Parked()
 
@@ -180,7 +187,7 @@ def test_an_unreachable_plan_is_never_reviewed_and_spends_no_cure_pass(
         "worker": [_completing_worker_vigilant],
         "review": [lambda s, p: _ok({"verdict": "verified"})]}))
     resolving = _resolver_spy(sup)
-    snapshot = _park_recorder(sup)
+    snapshot = _park_recorder(sup, answer_first=True)
 
     with pytest.raises(_Parked):
         asyncio.run(sup._step_worker())
@@ -191,14 +198,11 @@ def test_an_unreachable_plan_is_never_reviewed_and_spends_no_cure_pass(
     assert sup._cure_passes_for_approach(1) == 0
     assert snapshot["state"] == "awaiting_input"
     assert snapshot["deadEnd"]["state"] == "escalated"
-    if setting == "resolve":
-        assert [(r["kind"], r["state"]) for r in resolving] == [
-            ("validation_exhausted", "resolving")]
-        assert snapshot["deadEnd"]["kind"] == "unreachable"
-        assert snapshot["deadEnd"]["tasks"] == ["001", "002"]
-    else:
-        assert resolving == [], "pause never dispatches the resolver"
-        assert snapshot["deadEnd"]["kind"] == "validation_exhausted"
+    assert resolving == []
+    assert [e["kind"] for e in _detected(sup)] == [
+        "validation_exhausted", "unreachable"]
+    assert snapshot["deadEnd"]["kind"] == "unreachable"
+    assert snapshot["deadEnd"]["tasks"] == ["001", "002"]
 
 
 def test_pause_parks_unreachable_with_a_question_naming_kind_and_tasks(tmp_path):
@@ -346,36 +350,10 @@ def _exhausting_plan() -> list[dict]:
             _task("002", "pending")]
 
 
-def test_validation_exhausted_is_detected_before_the_next_task_is_picked(
-        tmp_path):
-    sup = _supervisor(tmp_path, _exhausting_plan(), vigilant=True)
-    runner = attach_runner(sup, ScriptedRunner({
-        "verify": [_rejecting_verify],
-        "worker": [_completing_worker_vigilant, _completing_worker_vigilant,
-                   _no_task_worker]}))
-    resolving = _resolver_spy(sup)
-
-    asyncio.run(sup._step_worker())
-
-    [ev] = _detected(sup)
-    assert ev["kind"] == "validation_exhausted"
-    assert ev["taskIds"] == ["001"]
-    assert ev["approach"] == 1
-    assert [r["state"] for r in resolving] == ["resolving"]
-    assert resolving[0]["tasks"] == ["001"]
-    # detected before the scheduler picked 002: only the retry of 001 and
-    # its verify had run when the resolver was asked
-    assert resolving[0]["phasesSeen"] == ["worker", "verify"]
-    # resolve with nothing resolved follows the 0.40 path: 002 ran
-    statuses = {t["id"]: t["status"] for t in sup.run.read_tasks()["tasks"]}
-    assert statuses["001"] == "failed" and statuses["002"] in (
-        "completed", "awaiting-validation", "validated")
-    assert "deadEnd" not in _status(sup)
-
-
-def test_pause_parks_validation_exhausted_before_the_next_task(tmp_path):
+@pytest.mark.parametrize("setting", ["resolve", "pause"])
+def test_validation_exhausted_parks_before_the_next_task(tmp_path, setting):
     sup = _supervisor(tmp_path, _exhausting_plan(), vigilant=True,
-                      dead_end="pause")
+                      dead_end=setting)
     runner = attach_runner(sup, ScriptedRunner({
         "verify": [_rejecting_verify],
         "worker": [_completing_worker_vigilant, _completing_worker_vigilant,
@@ -385,6 +363,9 @@ def test_pause_parks_validation_exhausted_before_the_next_task(tmp_path):
     with pytest.raises(_Parked):
         asyncio.run(sup._step_worker())
 
+    [ev] = _detected(sup)
+    assert (ev["kind"], ev["taskIds"], ev["approach"]) == (
+        "validation_exhausted", ["001"], 1)
     # only the retry that exhausted 001 ran; 002 was never picked
     assert runner.phases_seen == ["worker", "verify"], runner.phases_seen
     assert snapshot["state"] == "awaiting_input"
@@ -425,37 +406,14 @@ def _sweep_behind_a_last_attempt() -> list[dict]:
             _task("002", "pending", title="sweep", dependsOn=["001"])]
 
 
-def test_validation_exhausted_on_the_last_iteration_is_detected_at_once(
-        tmp_path):
+@pytest.mark.parametrize("setting", ["resolve", "pause"])
+def test_validation_exhausted_on_the_last_iteration_parks_at_once(
+        tmp_path, setting):
     """The verify that used up the last attempt ran on the budget's last
-    iteration: the dead end is detected at that moment, not at a next pass
-    that never comes."""
+    iteration: the run parks at that moment, not at a next pass that never
+    comes."""
     sup = _supervisor(tmp_path, _sweep_behind_a_last_attempt(),
-                      vigilant=True, iterations=2)
-    runner = attach_runner(sup, ScriptedRunner({
-        "verify": [_rejecting_verify],
-        "worker": [_completing_worker_vigilant]}))
-    resolving = _resolver_spy(sup)
-    snapshot = _park_recorder(sup)
-
-    with pytest.raises(_Parked):
-        asyncio.run(sup._step_worker())
-
-    assert runner.phases_seen == ["worker", "verify"], runner.phases_seen
-    # and the sweep behind it parks before the run holds `exhausted`
-    assert snapshot["inputQuestion"]["deadEndKind"] == "unreachable"
-    [ev, behind] = _detected(sup)
-    assert behind["kind"] == "unreachable"
-    assert ev["kind"] == "validation_exhausted"
-    assert ev["taskIds"] == ["001"]
-    assert ev["approach"] == 1
-    assert [(r["kind"], r["tasks"], r["state"]) for r in resolving] == [
-        ("validation_exhausted", ["001"], "resolving")]
-
-
-def test_pause_parks_validation_exhausted_on_the_last_iteration(tmp_path):
-    sup = _supervisor(tmp_path, _sweep_behind_a_last_attempt(),
-                      vigilant=True, iterations=2, dead_end="pause")
+                      vigilant=True, iterations=2, dead_end=setting)
     runner = attach_runner(sup, ScriptedRunner({
         "verify": [_rejecting_verify],
         "worker": [_completing_worker_vigilant]}))
@@ -686,13 +644,12 @@ def test_a_reopen_is_idempotent_across_an_engine_restart(tmp_path):
     _record_reopen()
     assert [d["applied"] for d in sup.apply_operator_reopen_rulings()] == [True]
     # the task fails again after the reopen, then the engine restarts: the
-    # process caches are gone, the event log is what a new process reads
+    # process cache is gone, the event log is what a new process reads
     doc = sup.run.read_tasks()
     doc["tasks"][0].update(status="failed", failureKind="validation-exhausted",
                            validationAttempts=3)
     sup.run.write_tasks(doc)
     del sup._reopen_handled
-    del sup._validation_exhausted_seen
 
     assert sup.apply_operator_reopen_rulings() == []
     assert _task_row(sup, "001")["status"] == "failed"
@@ -705,6 +662,8 @@ def test_a_second_exhaustion_after_the_reopen_is_detected_again(tmp_path):
     seen_after: list = []
 
     async def parked():
+        if seen_after:
+            raise _Parked()
         _record_reopen()
         sup.apply_operator_reopen_rulings()
         # the reopened task exhausts its attempts again
@@ -712,19 +671,15 @@ def test_a_second_exhaustion_after_the_reopen_is_detected_again(tmp_path):
         doc["tasks"][0].update(status="failed", validationAttempts=3,
                                failureKind="validation-exhausted")
         sup.run.write_tasks(doc)
-        seen_after.append(sup._new_validation_exhausted_ids(
-            sup.run.read_tasks()))
-        # and again for a restarted engine, which rebuilds its memory from
-        # the event log: the first detection must not suppress the second
-        sup._validation_exhausted_seen = None
-        seen_after.append(sup._new_validation_exhausted_ids(
-            sup.run.read_tasks()))
+        seen_after.append(sup._unanswered_exhausted_ids(doc["tasks"]))
         return 0.0
 
     sup._park_until_resumed = parked
-    asyncio.run(sup._step_worker())
+    with pytest.raises(_Parked):
+        asyncio.run(sup._step_worker())
 
-    assert seen_after == [["001"], ["001"]]
+    assert seen_after == [{"001"}]
+    assert len(_detected(sup)) == 2
 
 
 def test_a_reopen_leaves_a_park_that_does_not_name_the_task_parked(tmp_path):

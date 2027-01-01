@@ -157,7 +157,7 @@ class ParkedRun:
             "apiUrl": f"http://127.0.0.1:{port}"}))
         seed_endpoint(self.ctl.registry, self.id, port)
 
-    def ralphctl(self, *argv: str) -> str:
+    def cli(self, *argv: str) -> str:
         done = self.ctl.run(*argv)
         assert done.returncode == 0, (argv, done.stdout, done.stderr)
         return done.stdout
@@ -169,7 +169,7 @@ class ParkedRun:
         assert not re.search(r"<[a-z ]+>", command), command
         program, *argv = shlex.split(command)
         assert program == "ralphctl"
-        return self.ralphctl(*argv)
+        return self.cli(*argv)
 
     def events(self, *types: str) -> list[dict]:
         lines = (self.root / "events.jsonl").read_text().splitlines()

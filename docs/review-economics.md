@@ -121,9 +121,8 @@ from that refutation inheriting the failed task's own dependents, so the refutat
 leaves work rather than a doomed remainder. A REFUTED one with a `form` remedy
 (PRD v0.43 A.7) stays `petitioned` until one engine-run verify against its own
 criteria decides it: `validated` with the remedy as one residual debt row on a
-pass, `failed` with that verify's notes on a rejection. A contract that predates this mechanism, or declares no
-petition protocol at all, keeps the plain `failed` routing it always had —
-this section adds a path, it narrows none.
+pass, `failed` with that verify's notes on a rejection. A task that used up its validation attempts is not a
+petition: it is `failed`, and the run parks on it for its supervisor.
 
 ## Criteria amendment
 

@@ -418,16 +418,9 @@ def test_every_real_verify_rejection_reaches_the_prompt_in_order(tmp_path):
     attach_runner(sup, ScriptedRunner({
         "worker": [worker, worker, worker, lambda s, p: _ok({"verdict": "no_verdict"})],
         "verify": [verify]}))
-    prompts: list[str] = []
-
-    async def spy(kind, task_ids):
-        prompts.append(sup._resolver_prompt(kind, task_ids))
-        return None
-
-    sup._dispatch_dead_end_resolver = spy
 
     class _Parked(Exception):
-        """The plan is unreachable once 001 failed: the run parks."""
+        """001 used up its attempts: the run parks."""
 
     async def park(*args, **kwargs):
         raise _Parked
@@ -435,6 +428,7 @@ def test_every_real_verify_rejection_reaches_the_prompt_in_order(tmp_path):
     sup._park_until_resumed = park
     with pytest.raises(_Parked):
         asyncio.run(sup._step_worker())
+    prompts = [sup._resolver_prompt("no_selectable", ["001"])]
 
     events = state.read_events(sup.run.root, types=[resolver.REJECTED_EVENT])
     assert [(e["taskId"], e["attempt"], e["reason"]) for e in events] == [

@@ -27,6 +27,7 @@ import json
 import pytest
 
 from ralphd.engine import deferral_poll, pre_review_gate, redact, state
+from ralphd.engine.hat_tools import SteerToolBroker
 from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir
@@ -115,14 +116,12 @@ class World:
         ws = tmp_path / "workspace"
         _init_workspace(ws)
         RunDir(root=tmp_path / "run").update_status(state="starting")
-        self.resolver_reply = None
         self.rejects: set[str] = set()
         # per-task worker reports, one per claim (the default `complete`
         # once a task's script is spent); the harness applies each one
         self.worker_script: dict[str, list] = {}
         hats = {"worker": [self._worker], "verify": [self._verify],
-                "review": [self._review], "steer": [lambda s, p: _ok({})],
-                "resolver": [self._resolver]}
+                "review": [self._review], "steer": [lambda s, p: _ok({})]}
         extra = {"pre_review_gate_cmd": cmd} if cmd else {}
         self.sup = _supervisor(tmp_path, hats, vigilant=vigilant, **extra,
                                **cfg)
@@ -173,13 +172,6 @@ class World:
             return _ok({"task_id": tid, "verdict": "rejected",
                         "reason": "the cure does not hold yet"})
         return _ok({"task_id": tid, "verdict": "verified"})
-
-    def _resolver(self, sup, prompt=""):
-        self.trace.append("resolver")
-        reply = self.resolver_reply
-        if isinstance(reply, list):  # one reply per call, the last repeats
-            reply = reply.pop(0) if len(reply) > 1 else reply[0]
-        return _ok(reply)
 
     def _review(self, sup, prompt=""):
         self.prompts.append(prompt)
@@ -648,11 +640,10 @@ def _resumed(w, *, gate_results, vigilant):
     restarted engine finds them; its gate calls go to a new `FakeGate`."""
     r = World.__new__(World)
     r.trace, r.prompts, r.tmp = [], [], w.tmp
-    r.resolver_reply, r.rejects, r.worker_script = None, set(), {}
+    r.rejects, r.worker_script = set(), {}
     r.sup = _supervisor(
         w.tmp, {"worker": [r._worker], "verify": [r._verify],
-                "review": [r._review], "steer": [lambda s, p: _ok({})],
-                "resolver": [r._resolver]},
+                "review": [r._review], "steer": [lambda s, p: _ok({})]},
         vigilant=vigilant, pre_review_gate_cmd=CMD)
     r.sup._approach = 1
     r.gate = FakeGate(r.trace, gate_results)
@@ -1135,29 +1126,59 @@ def _set_status(w, tid, **fields):
     w.sup.run.write_tasks(doc)
 
 
+def _supervisor_replaces(w, new_id, old_id, *, deps=(), phase="one",
+                         skip_old=True, criteria="the replacement delivers the cure"):
+    """The supervisor's plan edit, made with the steer hat's own tools: insert
+    `new_id` superseding `old_id`, and (when `skip_old`) skip `old_id`."""
+    broker = SteerToolBroker(run=w.sup.run, vigilant=w.sup.cfg.vigilant,
+                             repoint_replacement=True)
+    new = {"id": new_id, "title": f"replacement {new_id}",
+           "successCriteria": criteria, "dependsOn": list(deps),
+           "supersedes": [old_id], **({"phase": phase} if phase else {})}
+    done = broker.execute("task-insert", {"task": new})
+    assert done["ok"], done
+    if skip_old:
+        done = broker.execute("task-update", {
+            "taskId": old_id, "changes": {"status": "skipped"},
+            "justification": f"replaced by {new_id}"})
+        assert done["ok"], done
+
+
+def _edited_while_parked(w, edit) -> list:
+    """The first park gets `edit()` and a bare answer; a second one raises."""
+    parks: list = []
+
+    async def parked():
+        question = w.sup.run.read_status()["inputQuestion"]
+        parks.append((question["deadEndKind"], question["tasks"]))
+        if len(parks) > 1:
+            raise _Parked()
+        edit()
+        w.sup.answer()
+        return 0.0
+    w.sup._park_until_resumed = parked
+    return parks
+
+
 def test_a_phase_review_waits_while_an_exhausted_cure_is_replaced_and_settles(
         tmp_path):
     """A real phase pass's cure ran out of validation attempts and a resumed
     worker pass finds it `failed`: the phase is due, but its review is the
-    pass's confirmation and waits -- through the resolver's replacement and
-    that replacement's validation -- until the gate has run."""
+    pass's confirmation and waits -- through the park, the supervisor's
+    replacement and that replacement's validation -- until the gate has run."""
     w = World(tmp_path, [_done("001", phase="one", status="validated"),
                          _phase_two_task()], phased=True, vigilant=True)
     _take_pass(w, "phase", _cure_finding("requirement A"))
     (cure,) = w.gates()["a1-one-1"]["cureTaskIds"]
     _set_status(w, cure, status="failed", validationAttempts=3,
                 failureKind="validation-exhausted")
-    w.resolver_reply = {"plan_edit": {"reason": "replace the cure", "operations": [
-        {"op": "task-insert", "task": {
-            "id": "003", "title": "replacement", "phase": "one",
-            "successCriteria": "the replacement delivers the cure",
-            "dependsOn": [], "supersedes": [cure]}},
-        {"op": "skip", "taskId": cure,
-         "justification": "replaced by 003"}]}}
+    parks = _edited_while_parked(
+        w, lambda: _supervisor_replaces(w, "003", cure))
 
     w.run()
 
-    assert w.trace[:5] == ["resolver", "work:003", "verify:003", "gate",
+    assert parks == [("validation_exhausted", [cure])]
+    assert w.trace[:4] == ["work:003", "verify:003", "gate",
                            "phase-review"], w.trace
     assert w.gates()["a1-one-1"]["state"] == "passed"
 
@@ -1192,18 +1213,24 @@ def _stuck_world(tmp_path, scope, failure, **cfg):
     if failure == "requirement-unmet":
         _set_status(w, cure, status="failed", failureKind=failure)
     else:
-        # resumed after its dead end was detected and handled (a resolver
-        # that offered nothing): the persisted detection is not repeated
+        # resumed after the supervisor answered its park: that is not
+        # asked again
         _set_status(w, cure, status="failed", validationAttempts=3,
                     failureKind="validation-exhausted")
-        w.sup.run.emit("dead_end.detected", kind="validation_exhausted",
-                       taskIds=[cure], approach=1)
+        _answered(w, cure)
     return w, cure
+
+
+def _answered(w, *cures):
+    """What a bare answer to the park on exhausted `cures` leaves behind."""
+    w.sup.run.emit("input.answered", outcome="dead_end_released",
+                   kind="dead_end", deadEndKind="validation_exhausted",
+                   approach=1, tasks=list(cures))
 
 
 @pytest.mark.parametrize("scope", ["final", "peer", "phase"])
 @pytest.mark.parametrize("failure", ["requirement-unmet",
-                                     "validation-exhausted-already-handled"])
+                                     "validation-exhausted-already-answered"])
 def test_a_cure_left_failed_runs_no_gate_and_dispatches_no_confirmation(
         tmp_path, scope, failure):
     """A cure that ends `failed` with nothing left to replace it never
@@ -1226,9 +1253,7 @@ def test_a_cure_left_failed_runs_no_gate_and_dispatches_no_confirmation(
     question = snapshot["inputQuestion"]
     assert snapshot["state"] == "awaiting_input"
     assert (question["kind"], question["tasks"]) == ("dead_end", [cure])
-    assert question["deadEndKind"] == (
-        "validation_exhausted" if failure != "requirement-unmet"
-        else "unreachable")
+    assert question["deadEndKind"] == "unreachable"
 
 
 @pytest.mark.parametrize("scope", ["final", "phase"])
@@ -1421,29 +1446,16 @@ def _exhaust(w, tid):
                 failureKind="validation-exhausted")
 
 
-def _replace(w, new_id, old_id, *, skip_old, phase="one"):
-    """The resolver's next answer: insert `new_id` superseding `old_id`, and
-    (when `skip_old`) skip `old_id` in the same edit."""
-    ops = [{"op": "task-insert", "task": {
-        "id": new_id, "title": f"replacement {new_id}", "phase": phase,
-        "successCriteria": f"{new_id} delivers the cure", "dependsOn": [],
-        "supersedes": [old_id]}}]
-    if skip_old:
-        ops.append({"op": "skip", "taskId": old_id,
-                    "justification": f"replaced by {new_id}"})
-    w.resolver_reply = {"plan_edit": {"reason": "replace", "operations": ops}}
-
-
 def _chained_phase_pass(tmp_path, *, skip_middle):
     """A real vigilant phase pass whose cure ran out of attempts and was
-    replaced (left `failed`) by 003, which ran out of attempts in turn."""
+    replaced (left `failed`) by 003, which ran out of attempts in turn; the
+    supervisor replaces that one with 004."""
     w = World(tmp_path, [_done("001", phase="one", status="validated"),
                          _phase_two_task()], phased=True, vigilant=True)
     _take_pass(w, "phase", _cure_finding("requirement A"))
     (cure,) = w.gates()["a1-one-1"]["cureTaskIds"]
     _exhaust(w, cure)
-    w.sup.run.emit("dead_end.detected", kind="validation_exhausted",
-                   taskIds=[cure], approach=1)
+    _answered(w, cure)
     doc = w.sup.run.read_tasks()
     doc["tasks"].append({"id": "003", "title": "replacement 003",
                          "phase": "one", "status": "pending",
@@ -1451,8 +1463,9 @@ def _chained_phase_pass(tmp_path, *, skip_middle):
                          "dependsOn": [], "supersedes": [cure]})
     w.sup.run.write_tasks(doc)
     _exhaust(w, "003")
-    _replace(w, "004", "003", skip_old=skip_middle)
-    return w, cure
+    parks = _edited_while_parked(w, lambda: _supervisor_replaces(
+        w, "004", "003", skip_old=skip_middle))
+    return w, parks
 
 
 @pytest.mark.parametrize("skip_middle", [True, False])
@@ -1462,7 +1475,7 @@ def test_the_replacement_of_a_replacement_releases_the_gate_once_it_settles(
     left failed) <- 004. Once 004 is validated it is the only survivor, so
     the gate runs and the phase confirmation follows -- no park on the
     replaced root."""
-    w, cure = _chained_phase_pass(tmp_path, skip_middle=skip_middle)
+    w, parks = _chained_phase_pass(tmp_path, skip_middle=skip_middle)
     entry = w.gates()["a1-one-1"]
     tasks = w.sup.run.read_tasks()["tasks"]
     doc_after = tasks + [{"id": "004", "status": "validated",
@@ -1472,7 +1485,8 @@ def test_the_replacement_of_a_replacement_releases_the_gate_once_it_settles(
 
     w.run()
 
-    assert w.trace[:5] == ["resolver", "work:004", "verify:004", "gate",
+    assert parks == [("validation_exhausted", ["003"])]
+    assert w.trace[:4] == ["work:004", "verify:004", "gate",
                            "phase-review"], w.trace
     assert w.gates()["a1-one-1"]["state"] == "passed"
     assert len(w.gate.calls) == 1
@@ -1573,7 +1587,6 @@ def _blocked_hold_pass(tmp_path, scope, reopened, *, mode, failure, vigilant):
         tasks.append(_phase_two_task())
     w = World(tmp_path, tasks, phased=scope == "phase", vigilant=vigilant,
               peer_verdict_gate=scope == "peer", dead_end=mode)
-    w.resolver_reply = {"escalate": {"question": "stuck"}}
     _take_pass(w, scope, _cure_finding("requirement A", **extra))
     (entry,) = w.gates().values()
     (cure,) = entry["cureTaskIds"]
@@ -1710,19 +1723,17 @@ def _take_two_cure_pass(w, scope):
 
 def _cross_blocked_pass(tmp_path, scope, *, via):
     """A real vigilant granted pass of `scope` with two cures and a reopened
-    sweep. The first cure ran out of attempts; the resolver's accepted
-    answer replaces it with 003, which depends on the SECOND cure -- directly
-    (`via="direct"`) or through an ordinary task `mid` (`via="mid"`). The
-    second cure then runs out of attempts under the real verify verdict
-    handler, and the resolver's answer to that dead end offers nothing."""
+    sweep. The first cure ran out of attempts and the supervisor replaced it
+    with 003, which depends on the SECOND cure -- directly (`via="direct"`) or
+    through an ordinary task `mid` (`via="mid"`). The second cure then runs
+    out of attempts under the real verify verdict handler."""
     phase = {"phase": "one"} if scope == "phase" else {}
     tasks = [_done("001", status="validated", **phase),
              _sweep(status="validated", after=("001",), **phase)]
     if scope == "phase":
         tasks.append(_phase_two_task())
     w = World(tmp_path, tasks, phased=scope == "phase", vigilant=True,
-              peer_verdict_gate=scope == "peer", dead_end="resolve")
-    # the resolver's inserts continue the plan's numbering
+              peer_verdict_gate=scope == "peer")
     w.r1, w.r2 = ("003", "004") if scope == "phase" else ("002", "003")
     first, second, held = _take_two_cure_pass(w, scope)
     _exhaust(w, first)
@@ -1737,15 +1748,8 @@ def _cross_blocked_pass(tmp_path, scope, *, via):
                              "dependsOn": [second]})
         w.sup.run.write_tasks(doc)
         after = "mid"
-    w.resolver_reply = [
-        {"plan_edit": {"reason": "replace the first cure", "operations": [
-            {"op": "task-insert", "task": {
-                "id": w.r1, "title": f"replacement {w.r1}", **phase,
-                "successCriteria": f"{w.r1} delivers the first cure",
-                "dependsOn": [after], "supersedes": [first]}},
-            {"op": "skip", "taskId": first,
-             "justification": f"replaced by {w.r1}"}]}},
-        {"escalate": {"question": "nothing replaces the second cure"}}]
+    _supervisor_replaces(w, w.r1, first, deps=[after],
+                         phase=phase.get("phase"))
     return w, first, second, held
 
 
@@ -1755,27 +1759,27 @@ def test_an_answer_that_leaves_a_replacement_behind_another_exhausted_cure_parks
         tmp_path, scope, via):
     """The verifier's case at cc4865de4: replacement 003 is `pending` but
     waits, directly or through `mid`, on the second cure, which ran out of
-    attempts with nothing to replace it. Each answer that changes nothing
-    parks again as `validation_exhausted` naming that cure -- no stagnation
-    dead end, no replan, no gate call, no held sweep, no confirmation."""
+    attempts with nothing to replace it. The run parks on that once; each
+    further answer that changes nothing parks it as `unreachable`, naming that
+    cure -- no stagnation dead end, no replan, no gate call, no held sweep, no
+    confirmation."""
     w, first, second, held = _cross_blocked_pass(tmp_path, scope, via=via)
     parks = _answering_parks(w, limit=4)
 
     assert _drive(w, steps=10) == "parked"
 
-    assert w.trace[:4] == ["resolver", f"work:{second}", f"verify:{second}",
-                           "resolver"], w.trace
+    assert w.trace == [f"work:{second}", f"verify:{second}"]
     assert w.tasks()[w.r1]["status"] == "pending"
     assert w.tasks()[w.r1]["supersedes"] == [first]
     assert w.tasks()[second]["failureKind"] == "validation-exhausted"
     assert len(parks) == 4, parks
+    assert parks[0] == ("validation_exhausted", [second])
     for kind, named in parks[1:]:
-        assert kind == "validation_exhausted" and second in named, parks
+        assert kind == "unreachable" and second in named, parks
     assert [e for e in w.events("dead_end.detected")
             if e.get("kind") == "stagnation"] == []
     assert w.events("approach.failed") == []
     assert w.gate.calls == []
-    assert w.trace[4:] == [], w.trace
     (entry,) = w.gates().values()
     assert entry["state"] == "pending"
     assert w.tasks()[held]["status"] == "pending"
@@ -1814,7 +1818,7 @@ def test_a_repair_of_the_other_exhausted_cure_runs_the_gate_once_before_the_swee
 
     assert len(parks) == 2 and second in parks[1], parks
     mid = ["work:mid", "verify:mid"] if via == "mid" else []
-    assert w.trace[4:12 + len(mid)] == [
+    assert w.trace[2:10 + len(mid)] == [
         "work:004", "verify:004", *mid, "work:003", "verify:003", "gate",
         f"work:{held}", f"verify:{held}", "phase-review"], w.trace
     assert w.trace.count("gate") == 1 and len(w.gate.calls) == 1
@@ -1824,28 +1828,23 @@ def test_a_repair_of_the_other_exhausted_cure_runs_the_gate_once_before_the_swee
 
 
 @pytest.mark.parametrize("scope", ["final", "phase"])
-def test_a_resolver_that_replaces_the_other_exhausted_cure_too_runs_the_gate_once(
+def test_a_replacement_of_the_other_exhausted_cure_too_runs_the_gate_once(
         tmp_path, scope):
-    """No park at all: the resolver's second accepted answer replaces the
-    second cure with 004 as well, and the engine re-points 003 onto it. The
+    """One park: the supervisor replaces the second cure with 004 as well
+    while the run is parked, and the engine re-points 003 onto it. The
     gate waits for 004 and 003 to validate, runs once, and only then does the
     reopened sweep go."""
     w, first, second, held = _cross_blocked_pass(tmp_path, scope, via="direct")
     phase = {"phase": "one"} if scope == "phase" else {}
-    w.resolver_reply[1] = {"plan_edit": {
-        "reason": "replace the second cure", "operations": [
-            {"op": "task-insert", "task": {
-                "id": w.r2, "title": f"replacement {w.r2}", **phase,
-                "successCriteria": f"{w.r2} delivers the second cure",
-                "dependsOn": [], "supersedes": [second]}},
-            {"op": "skip", "taskId": second,
-             "justification": f"replaced by {w.r2}"}]}}
+    parks = _edited_while_parked(w, lambda: _supervisor_replaces(
+        w, w.r2, second, phase=phase.get("phase")))
 
     w.run()
 
+    assert parks == [("validation_exhausted", [second])]
     assert w.tasks()[w.r1]["dependsOn"] == [w.r2]
     gate_at = w.trace.index("gate")
-    assert w.trace[4:gate_at] == [f"work:{w.r2}", f"verify:{w.r2}",
+    assert w.trace[2:gate_at] == [f"work:{w.r2}", f"verify:{w.r2}",
                                   f"work:{w.r1}", f"verify:{w.r1}"], w.trace
     assert w.trace[gate_at + 1:gate_at + 3] == [f"work:{held}",
                                                 f"verify:{held}"], w.trace
@@ -1856,8 +1855,8 @@ def test_a_resolver_that_replaces_the_other_exhausted_cure_too_runs_the_gate_onc
 def test_a_survivor_behind_a_dead_root_moves_only_while_that_root_may_be_replaced(
         tmp_path):
     """The same rule at the decision itself: a `pending` replacement waiting
-    on an exhausted cure whose dead end is not detected yet can still move
-    (the detection may replace that cure); once detected, or behind a cure
+    on an exhausted cure nobody was asked about yet can still move (the answer
+    may come with a replacement); once that is answered, or behind a cure
     `skipped` with nothing in its place, it cannot, and the park names that
     root, not only the replacement."""
     w = World(tmp_path, [
@@ -1872,7 +1871,7 @@ def test_a_survivor_behind_a_dead_root_moves_only_while_that_root_may_be_replace
 
     assert w.sup._pre_review_gate_progress() == (True, [])
 
-    w.sup._dead_end_seen_exhausted().add((1, "cure-01-02"))
+    _answered(w, "cure-01-02")
     assert w.sup._pre_review_gate_progress() == (False, ["cure-01-02"])
 
     _set_status(w, "cure-01-02", status="validated", failureKind=None)

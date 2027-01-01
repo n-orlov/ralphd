@@ -342,51 +342,6 @@ def _read_run_petitions_text(run) -> str:
         return ""
 
 
-# ---------------------------------------------------------------------------
-# Task 011 (requirement C.3, #114): does the run's CONTRACT carry a petition
-# protocol at all?
-# ---------------------------------------------------------------------------
-
-# A heading or a list item that names petitions -- the shape an opt-in
-# actually takes in a contract (`## C -- exhaustion is a petition, not a
-# failure`; `- Petitions: file one per obligation ...`). Restricted to those
-# two line shapes, plus the explicit phrases below, for the same reason
-# `findings.extract_materiality_rubric` matches a HEADING rather than a
-# keyword: a contract that merely mentions the noun in passing ("v0.15 filed
-# no petition") has not adopted a protocol, and requirement C.3's default is
-# the pre-wave `failed` routing whenever the contract is silent.
-_PETITION_HEADING_RE = re.compile(
-    r"^[ \t]*#{1,6}[ \t]+.*\bpetitions?\b.*$", re.IGNORECASE | re.MULTILINE)
-_PETITION_LIST_ITEM_RE = re.compile(
-    r"^[ \t]*(?:[-*+]|\d+[.)])[ \t]+.*\bpetitions?\b.*$",
-    re.IGNORECASE | re.MULTILINE)
-
-# Phrases that declare the protocol wherever they appear, heading or prose:
-# each one describes the MECHANISM (a filing, a status, a format document),
-# not merely the noun.
-PETITION_PROTOCOL_PHRASES = (
-    "petition protocol",
-    "petition-format",
-    "petitioned",
-    "impossibility petition",
-    "impossibility declaration",
-    "file a petition",
-    "files a petition",
-    "petition is filed",
-    "petitions are filed",
-)
-
-# The explicit, quotable statement of the default this module falls back to
-# when a contract declares no protocol -- the exact string
-# `LoopSupervisor._verify_task` records as the reason exhaustion took the
-# pre-wave route, reused verbatim by the pinning tests so the two never
-# drift apart.
-NO_PETITION_PROTOCOL_NOTICE = (
-    "no petition protocol: the run's contract declares none, so exhaustion "
-    "keeps the pre-wave 'failed' routing (requirement C.3's default-safe "
-    "fallback)"
-)
-
 # The wave token `_current_wave_name` derives from the contract's own text
 # when it names one (`v0.16` -> `v0.16-petitions.md`), else this neutral
 # fallback. No production writer ever creates a workspace file from this
@@ -397,41 +352,10 @@ _WAVE_RE = re.compile(r"\bv(\d+\.\d+)(?:\.\d+)?\b")
 DEFAULT_PETITIONS_WAVE = "run"
 
 
-def contract_declares_petition_protocol(contract_text: str) -> bool:
-    """Whether `contract_text` (the run's PRD/composite-PRD text -- "the
-    contract", the same text `findings.extract_materiality_rubric` reads)
-    carries a petition protocol.
-
-    This is the ONE discriminant requirement C.3 puts between the two
-    exhaustion routes (`LoopSupervisor._verify_task`): a contract that
-    declares a protocol routes an exhausted task to `petitioned`; a contract
-    that declares none keeps today's `failed` +
-    `TASK_FAILURE_VALIDATION_EXHAUSTED` routing, exactly as before this
-    wave. Deliberately NOT keyed on whether the workspace happens to carry
-    an `artifacts/reports/*-petitions.md` file: a repo can carry a historical
-    petitions file from an EARLIER wave (this repo does) while the contract
-    the current run works from says nothing about petitions at all, and that
-    run must keep the old routing -- the workspace's file inventory is not
-    its contract.
-
-    Detection is by-presence, the same default-safe pattern requirement A.3
-    (#110) uses for the materiality rubric: nothing to set, nothing to
-    remember, and silence means the pre-wave behaviour.
-    """
-    text = contract_text or ""
-    lowered = text.lower()
-    if any(phrase in lowered for phrase in PETITION_PROTOCOL_PHRASES):
-        return True
-    return bool(_PETITION_HEADING_RE.search(text)
-                or _PETITION_LIST_ITEM_RE.search(text))
-
-
 def _current_wave_name(contract_text: str = "") -> str:
     """The wave token this run's CONTRACT names (`v0.16` -> `"v0.16"`),
-    else `DEFAULT_PETITIONS_WAVE` -- the one derivation `ensure_petitions_
-    file`, `open_petitions_in_workspace` and `file_exhaustion_petition`
-    now all share, so "the current wave" means the same file to a reader
-    and a writer by construction rather than by convention.
+    else `DEFAULT_PETITIONS_WAVE` -- the one derivation of which workspace
+    file is "the current wave's" (`open_petitions_in_workspace`).
     """
     match = _WAVE_RE.search(contract_text or "")
     return f"v{match.group(1)}" if match else DEFAULT_PETITIONS_WAVE
@@ -476,47 +400,6 @@ def _current_wave_petitions_path(
     if wave == DEFAULT_PETITIONS_WAVE and len(files) == 1:
         return default_path, files[0]
     return default_path, None
-
-
-def ensure_petitions_file(workspace: Path, contract_text: str = "") -> Path | None:
-    """The CURRENT wave's petitions file (`_current_wave_petitions_path`)
-    IF ONE ALREADY EXISTS on disk -- `None` otherwise. This function never
-    creates, writes or modifies anything under `workspace`.
-
-    This used to create an empty `<wave>-petitions.md` when the workspace
-    had none yet, so that a contract which DOES declare the protocol never
-    fell back to `failed` merely because no wave file had been created
-    yet. Requirement H (task 008) retired every production writer's
-    workspace-tree fallback -- `file_worker_petition`, `file_exhaustion_
-    petition` and `write_back_petition_adjudication` all refuse or no-op
-    without a run handle rather than writing into `artifacts/reports/` --
-    and left this function with no remaining production caller at all
-    (`file_exhaustion_petition`'s own docstring already says so). But the
-    review probe that named requirement H.2 (#200) found this helper still
-    directly callable and still tree-creating: "the contract says no
-    petition writer on any path, not merely the two planned writers." So
-    this function's tree-creation path is retired outright, the same way
-    the two writers' fallbacks were -- turned into the explicit, documented
-    no-op/refusal this docstring states: called against an EMPTY
-    workspace (no `<wave>-petitions.md` anywhere under it), it creates
-    NOTHING and returns `None`, no matter what `contract_text` says or
-    whether `contract_declares_petition_protocol` would return `True` for
-    it. `tests/test_petitions.py::test_ensure_petitions_file_never_creates_
-    in_an_empty_workspace` (this cure) is the regression: an empty
-    `tmp_path` stays byte-for-byte empty (no new file, no new directory)
-    after this call.
-
-    Kept, rather than deleted outright, purely as the read-only lookup
-    `_current_wave_petitions_path` already was: when the CURRENT wave's
-    file already exists on disk, this returns that existing `Path`
-    unchanged -- a pure read, not a write -- so any caller that only ever
-    wants "the current wave's file, if the workspace already carries one"
-    keeps working. There is no PRODUCTION caller left; `docs/petition-
-    format.md`/`file_exhaustion_petition`'s own docstring name the run-dir
-    writers as the only filing paths a real run takes.
-    """
-    _default_path, existing = _current_wave_petitions_path(workspace, contract_text)
-    return existing
 
 
 _TASK_OBLIGATION_REF_RE = re.compile(
@@ -572,8 +455,7 @@ def _obligation_is_history(obligation: str, task_ids: set[str],
     history unless AT LEAST ONE of the following resolves --
 
     1. a task reference -- either `Task <id>` (`task_petition_obligation`'s
-       own format, the shape an ENGINE-filed exhaustion petition always
-       takes) or a BARE id with no literal `task` keyword at all (task 012,
+       own format) or a BARE id with no literal `task` keyword at all (task 012,
        requirement E.1, #212: ids are already unique and already checked
        against the current plan, so the word `task` was never load-bearing)
        -- either way, whose id is in `task_ids`; or
@@ -671,9 +553,8 @@ def open_petitions_in_workspace(
     surfaced an earlier wave's still-unadjudicated petitions to every later
     wave's review too (the mid-run adjudication episode re-adjudicated 14
     foreign petitions from v0.16-v0.18 alongside this run's own, #150).
-    Scoped to `_current_wave_petitions_path`'s single current-wave file
-    (the same derivation `ensure_petitions_file` uses, so a reader and a
-    writer agree on "the current wave" by construction). `contract_text`
+    Scoped to `_current_wave_petitions_path`'s single current-wave file.
+    `contract_text`
     defaults to `""` (no wave named -> `DEFAULT_PETITIONS_WAVE`), which is
     also the only case a lone existing file is still accepted as current,
     so every pre-existing wave-less caller behaves exactly as before while
@@ -684,7 +565,7 @@ def open_petitions_in_workspace(
     pre-existing caller): when given, `run.petitions_file`'s own text (if
     any) is parsed the identical way and its open petitions are folded
     into the result -- this is the counterpart read to `file_worker_
-    petition`/`file_exhaustion_petition`'s run-dir write path, so a
+    petition`'s run-dir write path, so a
     petition this run's OWN engine filed (never into the workspace tree
     at all, per N.6) is still surfaced to review. `run=None` keeps this
     function reading the workspace's tracked file only, exactly as before
@@ -814,10 +695,7 @@ def filed_petition_for_obligation(workspace: Path, obligation: str,
     obligation rule), while the write target is the CURRENT wave's file
     alone (`_current_wave_petitions_path`) -- or, once a caller passes
     `run`, the run dir's own file exclusively, never the workspace at
-    all. Extracted (task 018, requirement E.1) so `file_exhaustion_
-    petition` can ask the duplicate question BEFORE it asks `ensure_
-    petitions_file` to create anything -- a refused filing must leave no
-    new current-wave file behind. `run=None` (every pre-existing caller)
+    all. `run=None` (every pre-existing caller)
     scans the workspace only, exactly as before this task.
     """
     key = _normalize_obligation(obligation)
@@ -838,9 +716,8 @@ def filed_petition_for_obligation(workspace: Path, obligation: str,
 
 
 def duplicate_petition_error(existing: dict) -> str:
-    """The one refusal string both writers return for an obligation that
-    already carries a filed petition -- worded once, here, so the worker's
-    own declaration path and the exhaustion path never drift apart."""
+    """The refusal string for an obligation that already carries a filed
+    petition."""
     return (
         "petition: an obligation already has a filed "
         f"petition ({existing['obligation']!r}) -- a duplicate "
@@ -882,10 +759,8 @@ def file_worker_petition(workspace: Path, obligation: str, ptype: str,
     retired outright, not merely narrowed: called without a run handle,
     this function now REFUSES -- no `artifacts/reports/` file is created
     or modified, ever, no matter what a caller passes for `workspace`.
-    Every production call site (`LoopSupervisor._apply_worker_petition_
-    declaration`, `petitions.file_exhaustion_petition`) already passes
-    its own run handle (task 065), so this is a no-op for them; it only
-    changes the return value for a caller that has none.
+    Every production call site already passes its own run handle (task
+    065), so this only changes the return value for a caller that has none.
 
     `task_id` is the task that files it, when a task does.
 
@@ -924,97 +799,15 @@ def file_worker_petition(workspace: Path, obligation: str, ptype: str,
     return []
 
 
-# Task 009 (requirement C.1, #114): the engine's own default classification
-# for a petition it files itself, on EXHAUSTION, never on a worker's own
-# typed claim (that is `file_worker_petition`'s `ptype` argument, supplied
-# by the worker's own declaration, task 004). A spent validation ladder is,
-# structurally, closest to `self-referential`'s own definition -- "a
-# criterion that can only be verified using a state the criterion's own
-# satisfaction would have to create" -- which is exactly what three failed
-# attempts against the same criteria text demonstrate, without the engine
-# ever having to guess at `environmental`/`temporal`/`external` facts it has
-# no way to check on its own. A later adjudicator (mid-run or approach-end
-# review) may retype or REFUTE this filing exactly like any other.
-PETITION_TYPE_EXHAUSTION_DEFAULT = "self-referential"
-
-
 def task_petition_obligation(task: dict) -> str:
-    """The obligation string an engine-filed petition for `task` names --
-    stable across every attempt on the same task, and the SAME text both
-    `file_exhaustion_petition` (below) files under and
+    """The obligation string that names `task` as a whole -- stable across
+    every attempt on the same task, and the text
     `apply_refuted_petition_adjudications`/`_outstanding_for_completion`
-    (task 010, requirement C.2, #114) later match a review adjudication
-    against. Extracted so all three sites agree on the shape by
-    construction rather than by convention.
+    (task 010, requirement C.2, #114) match a review adjudication against.
     """
     tid = task.get("id", "?")
     title = (task.get("title") or "").strip()
     return f"Task {tid}: {title}" if title else f"Task {tid}"
-
-
-def file_exhaustion_petition(workspace: Path, task: dict,
-                              contract_text: str = "", run=None) -> list[str]:
-    """File a petition on a task's behalf the moment its validation ladder
-    is exhausted (`state.VALIDATION_ATTEMPT_LIMIT`), carrying its
-    last-attempt handoff -- the text already written into
-    `task['validationNotes']` by the verifier's own rejection -- as the
-    petition's evidence (PRD v0.16 requirement C.1, #114: "v0.15 approach
-    4's task 001 handoff was a complete, well-argued petition that had
-    nowhere to go").
-
-    A SECOND writer, beside the worker's own typed declaration (`file_
-    worker_petition`, task 004): the worker may never have declared
-    impossibility explicitly (it can simply keep trying and losing to
-    review), so by the time the ladder is spent there may be no filed
-    petition at all for this obligation -- this is what makes sure
-    exhaustion itself always produces one. Delegates entirely to
-    `file_worker_petition` for the write/duplicate-refusal logic (the same
-    one-petition-per-obligation rule applies to either writer): a normalized
-    obligation already on file, from either writer, is refused rather than
-    re-filed, and the caller
-    (`LoopSupervisor._verify_task`) folds a refusal into the ordinary
-    `failed` routing rather than losing the exhaustion silently.
-
-    The obligation is the task's own id + title (stable across the three
-    attempts that share it, and normalized before comparison, so a
-    worker's own earlier declaration against the SAME task -- filed with
-    the same id+title text -- is treated as the one filing this obligation
-    already has, not a fresh one).
-
-    `run` (task 065, requirement N.6, #150) is forwarded straight to
-    `filed_petition_for_obligation`/`file_worker_petition`, which then
-    write into `run.petitions_file` -- RUN-scope. `LoopSupervisor.
-    _verify_task` is the one production caller and always has one.
-
-    Task 008 (requirement H, this wave): `run=None` used to resolve a
-    CURRENT-wave workspace file via `ensure_petitions_file(workspace,
-    contract_text)` (task 018, requirement E.1, #150) and file into it
-    directly. That fallback is retired along with `file_worker_petition`'s
-    own: with no run handle, this function now REFUSES outright, the same
-    documented no-op `file_worker_petition` itself performs -- no
-    workspace `<wave>-petitions.md` file is created or modified, and
-    `contract_text` (kept only for callers' positional-argument
-    compatibility) is no longer consulted at all in that branch. A
-    duplicate obligation is still refused BEFORE this check, so a refused
-    filing never leaves anything behind either way.
-    """
-    tid = task.get("id", "?")
-    obligation = task_petition_obligation(task)
-    evidence = (task.get("validationNotes") or "").strip() or (
-        f"Task {tid} exhausted its validation ladder with no verifier "
-        "reason recorded on the last attempt.")
-    already = filed_petition_for_obligation(workspace, obligation, run=run)
-    if already is not None:
-        return [duplicate_petition_error(already)]
-    if run is None:
-        return [
-            "petition: no run handle available to file this exhaustion "
-            "petition into -- filing writers no longer fall back to a "
-            "workspace tree write (requirement H, docs/petition-format.md)"
-        ]
-    return file_worker_petition(
-        workspace, obligation, PETITION_TYPE_EXHAUSTION_DEFAULT,
-        evidence, run=run, task_id=task.get("id"))
 
 
 def _adjudication_line(adjudication: str, remedy: str = "") -> str:
@@ -2457,15 +2250,11 @@ def apply_refuted_petition_adjudications(
     remedy (`_refuted_remedy_type`, task 008/A.4, #155):
 
     - `"substance"` (the default -- see `_refuted_remedy_type`) moves the
-      task to `failed`, the same terminal C.2 says an un-rescued
-      exhaustion always lands at, carrying the refutation's own "what
+      task to `failed`, carrying the refutation's own "what
       would satisfy it" text (its `remedy` field) into `validationNotes`
-      on the task record, replacing the stale last-attempt handoff that
-      got it petitioned in the first place. `failureKind` is set to
-      `state.TASK_FAILURE_VALIDATION_EXHAUSTED`, matching the label an
-      un-rescued exhaustion already carries (task 024/#33) -- a REFUTED
-      petition does not invent a new failure vocabulary, it is the SAME
-      exhaustion, just adjudicated. Behaves BYTE-FOR-BYTE as this
+      on the task record. `failureKind` is set to
+      `state.TASK_FAILURE_VALIDATION_EXHAUSTED` (task 024/#33) -- a REFUTED
+      petition does not invent a new failure vocabulary. Behaves BYTE-FOR-BYTE as this
       function did before task 008 (every pre-existing caller, none of
       which ever supplied `remedy_type`, is unaffected).
     - `"form"` (the remedy changes no deliverable, only how it is
@@ -2935,8 +2724,8 @@ def refuted_remedy_cure_findings(adjudications, open_petitions,
        `criteria_amendment_candidates`' own point 4 applies, and here it
        does three jobs at once: an obligation a rogue payload invented
        creates no work; the count of remedy tasks is structurally bounded
-       by the number of filed petitions, which `file_worker_petition`/
-       `file_exhaustion_petition` already cap at one per obligation; and
+       by the number of filed petitions, which `file_worker_petition`
+       already caps at one per obligation; and
        because `open_petitions_in_workspace` returns only filings with no
        `Adjudication` field yet, a re-adjudication arriving after
        `LoopSupervisor._write_back_petition_adjudications` stamped the

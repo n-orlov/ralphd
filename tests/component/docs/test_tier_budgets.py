@@ -50,10 +50,10 @@ LAYER_MARKERS = ("unit", "component", "e2e")
 # in the commit message that moves it.
 TIER_CEILINGS: dict[str, dict[str, int]] = {
     "unit": {"tests": 3099, "modules": 104},
-    "component": {"tests": 29030, "modules": 994},
+    "component": {"tests": 29029, "modules": 992},
     "e2e": {"tests": 522, "modules": 130},
-    "engine": {"tests": 5684, "modules": 289},
-    "judges": {"tests": 1913, "modules": 92},
+    "engine": {"tests": 5693, "modules": 289},
+    "judges": {"tests": 1903, "modules": 90},
     "spend": {"tests": 839, "modules": 38},
     "cli": {"tests": 3877, "modules": 124},
     "hub": {"tests": 1124, "modules": 56},

@@ -1,7 +1,6 @@
 """v0.41 C: each dead-end trigger reaches the resolver before its 0.40 fallback.
 
-`validation_exhausted` dispatches it before the scheduler picks another task;
-`no_selectable` before the graph-fault replan; `stagnation` once per episode
+`no_selectable` dispatches it before the graph-fault replan; `stagnation` once per episode
 before the archive-and-replan. A productive plan edit resumes the same
 approach; any other outcome (a spent budget, an exhausted contract ladder, an
 edit that leaves the graph stuck) takes the path the kind had on 0.40.
@@ -19,7 +18,6 @@ from pathlib import Path
 
 import pytest
 
-from ralphd.engine import resolver as resolver_mod
 from ralphd.engine.runner import IterationResult
 from tests.conftest import ScriptedRunner, attach_runner, make_supervisor
 from tests.covers import covers
@@ -137,100 +135,6 @@ def _completing_worker(sup, prompt=""):
                            else "completed")
     sup.run.write_tasks(doc)
     return _ok({"verdict": "complete", "task_id": claimed[0]})
-
-
-def _verify_rejecting_001(sup, prompt=""):
-    doc = sup.run.read_tasks()
-    tid = next(t["id"] for t in doc["tasks"]
-               if t.get("status") == "awaiting-validation")
-    if tid != "001":
-        return _ok({"task_id": tid, "verdict": "verified"})
-    return _ok({"task_id": tid, "verdict": "rejected",
-                "reason": "criterion 2 is not met"})
-
-
-# -- C.1: validation_exhausted -----------------------------------------------
-
-def _exhaustion_plan() -> list[dict]:
-    """001 is on its last attempt, 002 (the sweep) waits on it, 003 is an
-    independent task a worker could pick next."""
-    return [_task("001", "validation-failed", validationAttempts=2),
-            _task("002", "pending", title="sweep", dependsOn=["001"]),
-            _task("003", "pending")]
-
-
-def _supersede_001() -> dict:
-    return _edit(_insert("004", supersedes=["001"]), _repoint("002", ["004"]),
-                 _skip("001"))
-
-
-def _exhaustion_flow(tmp_path, **cfg):
-    sup = _supervisor(tmp_path, _exhaustion_plan(), vigilant=True, **cfg)
-    runner = attach_runner(sup, ScriptedRunner({
-        "worker": [_completing_worker], "verify": [_verify_rejecting_001],
-        "resolver": [_reply(_supersede_001())],
-        "review": [_reply({"verdict": "verified"})]}))
-    return sup, runner
-
-
-def test_the_iteration_after_the_third_rejection_is_the_resolver(tmp_path):
-    sup, runner = _exhaustion_flow(tmp_path)
-
-    outcome = asyncio.run(sup._step_worker())
-
-    # 001's last attempt, its rejection, then the resolver -- before any
-    # worker on 003 (the independent task the scheduler would pick next)
-    assert runner.phases_seen[:3] == ["worker", "verify", "resolver"], \
-        runner.phases_seen
-    assert runner.phases_seen.count("resolver") == 1
-    assert "review" not in runner.phases_seen
-    [detected] = _events(sup, "dead_end.detected")
-    assert (detected["kind"], detected["taskIds"]) == (
-        "validation_exhausted", ["001"])
-    [resolved] = _events(sup, "dead_end.resolved")
-    assert resolved["kind"] == "validation_exhausted"
-    assert resolved["action"] == "plan_edit"
-    # the edit resumed the same approach and the plan ran to its end
-    assert outcome[1] == "review"
-    assert sup._approach == 1
-    by_id = _tasks(sup)
-    assert by_id["001"]["status"] == "skipped"
-    assert by_id["004"]["origin"] == "resolver"
-    assert by_id["002"]["dependsOn"] == ["004"]
-    assert by_id["002"]["status"] == by_id["004"]["status"] == "validated"
-    assert "deadEnd" not in _status(sup)
-
-
-def test_an_exhausting_rejection_ends_the_verify_batch_for_the_resolver(
-        tmp_path):
-    """003 is already waiting on its verifier when 001's last attempt is
-    rejected in the same verify batch: the iteration right after that
-    rejection is the resolver, not the verify of 003."""
-    plan = _exhaustion_plan()
-    plan[2] = _task("003", "awaiting-validation")
-    sup = _supervisor(tmp_path, plan, vigilant=True)
-    runner = attach_runner(sup, ScriptedRunner({
-        "worker": [_completing_worker], "verify": [_verify_rejecting_001],
-        "resolver": [_reply(_supersede_001())],
-        "review": [_reply({"verdict": "verified"})]}))
-
-    outcome = asyncio.run(sup._step_worker())
-
-    assert runner.phases_seen[:3] == ["worker", "verify", "resolver"], \
-        runner.phases_seen
-    rejections = [(e["taskId"], e["attempt"])
-                  for e in _events(sup, "task.verify_rejected")]
-    assert rejections == [("001", 3)]
-    assert runner.phases_seen.count("resolver") == 1
-    # the resolver ran before 003's verify, so 003 was still waiting on it
-    first_verified = runner.phases_seen.index("verify", 2)
-    assert runner.phases_seen.index("resolver") < first_verified
-    # 003 kept its status through the resolver and was verified afterwards
-    assert outcome[1] == "review"
-    by_id = _tasks(sup)
-    assert by_id["003"]["status"] == "validated"
-    assert by_id["001"]["status"] == "skipped"
-    assert by_id["002"]["dependsOn"] == ["004"]
 
 
 # -- C.2: no_selectable --------------------------------------------------------
@@ -531,18 +435,20 @@ def _normalised(sup, workspace: Path) -> tuple[list, list]:
     return events, tasks
 
 
-def _run_exhaustion_flow(tmp_path, repository: str):
+def _run_cycle_flow(tmp_path, repository: str):
     make = _git_workspace if repository == "git" else _bare_workspace
     workspace = make(tmp_path / repository / "ws")
-    sup, runner = _exhaustion_flow(tmp_path / repository, workspace=workspace)
+    sup, runner = _cycle_flow(tmp_path / repository,
+                              _reply(_edit(_repoint("002", []))),
+                              workspace=workspace)
 
     outcome = asyncio.run(sup._step_worker())
 
-    assert runner.phases_seen[:3] == ["worker", "verify", "resolver"]
+    assert runner.phases_seen[0] == "resolver"
     assert outcome[1] == "review"
     [resolved] = _events(sup, "dead_end.resolved")
     assert resolved["action"] == "plan_edit"
-    assert _tasks(sup)["001"]["status"] == "skipped"
+    assert _tasks(sup)["002"]["dependsOn"] == []
     assert "deadEnd" not in _status(sup)
     # the resolver is shown the plan and its history, nothing from git
     resolver_prompt = runner.prompts[runner.phases_seen.index("resolver")]
@@ -550,10 +456,10 @@ def _run_exhaustion_flow(tmp_path, repository: str):
     return sup, workspace
 
 
-def test_the_exhaustion_flow_runs_the_same_with_and_without_a_repository(
+def test_the_resolver_flow_runs_the_same_with_and_without_a_repository(
         tmp_path):
-    with_git = _normalised(*_run_exhaustion_flow(tmp_path, "git"))
-    without = _normalised(*_run_exhaustion_flow(tmp_path, "none"))
+    with_git = _normalised(*_run_cycle_flow(tmp_path, "git"))
+    without = _normalised(*_run_cycle_flow(tmp_path, "none"))
 
     assert [e["type"] for e in without[0]] == [e["type"] for e in with_git[0]]
     assert without[0] == with_git[0], "the same events"
@@ -561,8 +467,8 @@ def test_the_exhaustion_flow_runs_the_same_with_and_without_a_repository(
 
 
 # ---------------------------------------------------------------------------
-# v0.42 B.2: a petitioned remedy cure, refuted with another substance remedy,
-# gets the next remedy cure -- the run does not park.
+# v0.42 B.2: a refuted petition's failed task does not park the run while its
+# remedy cure is worked.
 # ---------------------------------------------------------------------------
 
 REMEDY_TITLE = "make the impossible thing work"
@@ -572,7 +478,7 @@ PETITION_CONTRACT = """# PRD v0-test
 ## Petition protocol
 
 A task whose criteria cannot be satisfied as written files a petition per
-`docs/petition-format.md`; an exhausted task routes to `petitioned`.
+`docs/petition-format.md`.
 """
 
 
@@ -620,56 +526,6 @@ def _remedy_chain_supervisor(tmp_path: Path):
     sup = _supervisor(tmp_path, plan, vigilant=True, max_approaches=1)
     _seed_petition_run(sup)
     return sup
-
-
-def test_a_refuted_remedy_cure_that_is_itself_petitioned_gets_the_next_remedy_cure(
-        tmp_path):
-    """Reproducer for the B.2 defect. The refuted petition's remedy cure fails
-    verify three times and is petitioned in its turn; ONE prompt adjudication
-    refutes that petition with another substance remedy. The engine inserts the
-    next remedy cure through the one existing path and the run does not park.
-    On d46003192 two paths parked it, stacked. First, the failed donor 001
-    (`validation-exhausted`, covered by the live cure) parked the run as a
-    `dead_end` before the cure was ever verified. With only that trigger
-    suppressed, the run parked `petition_hold` after the cure's three verify
-    rejections, because gate 6 of `refuted_remedy_cure_findings` read the
-    first cure's `remedyFor` (the original obligation, a substring of the
-    cure's own petition obligation) as the next cure already existing,
-    declined it, and left the petitioned-then-failed cure with nothing to do
-    but park."""
-    sup = _remedy_chain_supervisor(tmp_path)
-    first_cure_obligation = f"Task cure-01-01: {FIRST_OBLIGATION}"
-    refute_first = _refute(
-        FIRST_OBLIGATION, "Write the migration. Done when: the migration runs.")
-    refute_cure = _refute(
-        first_cure_obligation,
-        "Run it against fixtures. Done when: the fixture run is green.")
-
-    def judge(sup, prompt=""):
-        # one prompt adjudication of the cure's own petition, once it is open
-        return (refute_cure if first_cure_obligation in prompt
-                else refute_first)(sup, prompt)
-
-    runner = attach_runner(sup, ScriptedRunner({
-        "review": [judge],
-        "worker": [_completing_worker],
-        "verify": [_verifier_rejecting("cure-01-01")],
-        "resolver": [_escalate]}))
-    snapshot = _park_recorder(sup)
-    try:
-        asyncio.run(asyncio.wait_for(sup._step_worker(), scaled(30.0)))
-    except _Parked:
-        pass
-
-    tasks = _tasks(sup)
-    cures = {tid: t for tid, t in tasks.items() if t.get("remedyFor")}
-    assert sorted(cures) == ["cure-01-01", "cure-01-01-2"], (
-        sorted(tasks), snapshot.get("inputQuestion"))
-    assert cures["cure-01-01-2"]["remedyFor"] == first_cure_obligation
-    assert cures["cure-01-01-2"]["successCriteria"] == (
-        "the fixture run is green")
-    assert len(_events(sup, "petition.remedy_task_inserted")) == 2
-    assert not _events(sup, "input.parked"), snapshot.get("inputQuestion")
 
 
 def _run_chain_to_the_end(sup, judge, verifier=None):

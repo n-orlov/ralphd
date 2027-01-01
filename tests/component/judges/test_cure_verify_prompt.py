@@ -232,6 +232,13 @@ def _disclosure_run(tmp_path):
         infra_retry_backoff_s=[0.0], infra_retry_backoff_max_s=0.0,
         infra_outage_budget_s=0.0, tasks=[task],
         runner_factory=lambda s: _DisclosingWorkerRunner())
+
+    async def parked():
+        # every verify rejects, so the run parks on the spent attempts
+        sup.answer()
+        return 0.0
+
+    sup._park_until_resumed = parked
     asyncio.run(sup._step_worker())
     return sup
 

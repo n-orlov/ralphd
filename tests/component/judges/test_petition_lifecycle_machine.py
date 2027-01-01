@@ -1,7 +1,6 @@
 """The petition lifecycle as a stateful property test (E.5).
 
-A petition is FILED once per obligation (a worker's declaration or the engine's own exhaustion
-filing), then ADJUDICATED at most once (CONFIRMED or REFUTED, written back into its own section),
+A petition is FILED once per obligation (a worker's declaration), then ADJUDICATED at most once (CONFIRMED or REFUTED, written back into its own section),
 and every reader (`parse_petitions`, `open_petitions`, `filed_petition_for_obligation`) must see
 exactly what that history says. The hand-enumerated cases that used to pin this one transition
 at a time (a duplicate filing, a write-back into the matching section only, a second
@@ -61,8 +60,6 @@ _OBLIGATION = st.one_of(_OBLIGATIONS, _TEXT)
 _EVIDENCE = st.one_of(st.just(""), _TEXT)
 _REMEDY = st.one_of(st.just(""), st.just("  "), _TEXT)
 _VERDICT = st.sampled_from(["CONFIRMED", "REFUTED", "MAYBE", "", "confirmed"])
-_TASK = st.builds(lambda i, t: {"id": i, "title": t}, st.integers(1, 9).map(str),
-                  st.one_of(st.just(""), _TEXT))
 
 
 def _key(obligation: str) -> str:
@@ -143,29 +140,11 @@ class PetitionLifecycle(RuleBasedStateMachine):
             assert errors == []
             self._expect_filed(obligation, ptype, evidence)
 
-    @rule(task=_TASK, notes=st.one_of(st.just(""), _TEXT))
-    def file_the_exhaustion_petition(self, task, notes):
-        before = self._run_text()
-        task = {**task, "validationNotes": notes}
-        obligation = petitions.task_petition_obligation(task)
-        errors = petitions.file_exhaustion_petition(self.workspace, task, run=self.run)
-        if _key(obligation) in self.filed or _key(obligation) in self.foreign:
-            assert errors
-            assert self._run_text() == before
-        else:
-            assert errors == []
-            self._expect_filed(
-                obligation, petitions.PETITION_TYPE_EXHAUSTION_DEFAULT,
-                notes.strip() or (f"Task {task['id']} exhausted its validation ladder with no "
-                                  "verifier reason recorded on the last attempt."))
-
     @rule()
     def file_without_a_run_handle(self):
         before = self._run_text()
         assert petitions.file_worker_petition(
             self.workspace, "never filed anywhere", "external", "e", run=None)
-        assert petitions.file_exhaustion_petition(
-            self.workspace, {"id": "99", "title": "never filed"}, run=None)
         assert self._run_text() == before
         written = {p.name for p in (self.workspace / "artifacts" / "reports").glob("*.md")}
         assert written == ({self.foreign_file.name} if self.foreign else set())
@@ -295,9 +274,6 @@ LEGAL_SEQUENCES = {
         ("an_older_build_filed_one_in_the_workspace",
          {"obligation": _FILE["obligation"], "ptype": "external"}),
         ("file_a_declaration", _FILE), ("adjudicate", {**_ADJ, "verdict": "CONFIRMED"})],
-    "an exhaustion filing and the same task's second one": [
-        ("file_the_exhaustion_petition", {"task": {"id": "3", "title": "T"}, "notes": "spent"}),
-        ("file_the_exhaustion_petition", {"task": {"id": "3", "title": "T"}, "notes": "again"})],
     "no run handle, no write": [
         ("file_a_declaration", _FILE), ("file_without_a_run_handle", {}),
         ("adjudicate_without_a_run_handle",

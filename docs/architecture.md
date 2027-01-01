@@ -470,7 +470,6 @@ Generated from `src/ralphd/engine/transitions.py`'s task-status mini-FSM (`TASK_
 | `awaiting-validation` | vigilant only | `validated` |
 | `awaiting-validation` | vigilant only | `validation-failed` |
 | `awaiting-validation` | vigilant only | `failed` |
-| `awaiting-validation` | vigilant only | `petitioned` |
 | `validated` | — | `— (terminal)` |
 | `validation-failed` | both | `in-progress` |
 | `validation-failed` | both | `failed` |
@@ -514,7 +513,6 @@ stateDiagram-v2
     awaiting_validation --> validated
     awaiting_validation --> validation_failed
     awaiting_validation --> failed
-    awaiting_validation --> petitioned
     validation_failed --> in_progress
     validation_failed --> failed
     validation_failed --> skipped
@@ -1516,8 +1514,7 @@ the `"adjudicated"` reply value this episode alone may use.
 
 ### A `petitioned` task holds its dependents, pending exactly this adjudication (v0.19 requirement C.1, #149, task 013)
 
-A task routed to `petitioned` (the verify-exhaustion branch just above,
-v0.18 requirement C.1, #114) is not `failed`/`skipped`, so `state.
+A `petitioned` task is not `failed`/`skipped`, so `state.
 task_blocked_by()`'s ordinary dead/doomed fixpoint (SPEC §5.3) never marks
 it, or anything depending on it, as doomed -- it can still resolve. But
 leaving a dependent reading merely `pending` is its own lie: nothing can

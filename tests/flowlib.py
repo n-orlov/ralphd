@@ -386,9 +386,7 @@ def answer_dead_end_parks(run, interval: float = 0.05) -> threading.Thread:
     the engine exits, answers every `dead_end` park it reads on
     `status.json` (`state: awaiting_input`, `inputQuestion.kind: dead_end`)
     with `POST /answer` and no options -- what `ralphctl answer <run>` sends.
-    Any other park is left alone. Under the default `dead_end: resolve`
-    nothing parks on a dead end it can fall back from, so the thread never
-    acts and the flow is exactly the one it was without it."""
+    Any other park is left alone."""
     def operate() -> None:
         while run.proc.poll() is None:
             current = status(run)

@@ -635,11 +635,9 @@ class JobConfig:
     # record (`deferralRounds`), so it survives a resumed process.
     defer_behind_tasks_cap: int = 3
     # v0.41 A: what the engine does at a dead end (`engine/dead_end.py`)
-    # other than an unreachable plan, which always parks.
-    # `resolve` (the default) detects it, records it and hands it to the
-    # resolver; `pause` parks `validation_exhausted` in
-    # `awaiting_input` for the operator instead (graph-fault and stagnation
-    # behave as on 0.40 either way). `dead_end_source` records which layer
+    # other than `unreachable` and `validation_exhausted`, which always park.
+    # `resolve` (the default) hands a graph fault or a stagnation to the
+    # resolver; `pause` does not (both then behave as on 0.40). `dead_end_source` records which layer
     # set it (`default`, `template`, `flag`, `resume`).
     dead_end: str = DEFAULT_DEAD_END
     dead_end_source: str = "default"

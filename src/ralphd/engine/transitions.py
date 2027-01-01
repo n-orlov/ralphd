@@ -1333,13 +1333,10 @@ TASK_STATUS_TABLE: dict[str, tuple[str, ...]] = {
     # relabelling a `failed` task never un-dooms whatever depends on it.
     "failed": ("skipped",),
     "skipped": (),
-    # Task 009 (requirement C.1, #114): `petitioned` is likewise reachable
-    # only via the vigilant delta below (`_verify_task`'s exhaustion branch
-    # -- the only writer -- runs exclusively inside the vigilant verify
-    # sub-cycle); no move OUT of it is declared here yet (that is task
-    # 010's `plan_complete`/REFUTED-routing scope), so it is enumerable
-    # from the base table with no successors, exactly like the other
-    # terminal-shaped entries above.
+    # Task 009 (requirement C.1, #114): no move OUT of `petitioned` is
+    # declared here (its exits are the operator's and the engine's own
+    # tables below), so it is enumerable from the base table with no
+    # successors, exactly like the other terminal-shaped entries above.
     "petitioned": (),
     # v0.20 requirement B.1 (#156, tasks 016/019): terminal, with no
     # successors in either variant -- the work a `superseded` parent named
@@ -1362,13 +1359,10 @@ TASK_STATUS_VIGILANT_DELTA: dict[str, tuple[str, ...]] = {
     # verify's own verdict: `validated` is the vigilant terminal, a
     # negative verdict loops to `validation-failed` for a retry, and an
     # exhausted validation budget (`state.VALIDATION_ATTEMPT_LIMIT`) may
-    # force straight to `failed` -- or, when the contract carries a
-    # petition protocol (task 009, requirement C.1, #114), to `petitioned`
-    # instead -- from here in one disk write (`_verify_task`'s own
-    # sequencing: `validation-failed` is set in memory first, then
-    # overwritten to `failed`/`petitioned` before the single write lands).
-    "awaiting-validation": ("validated", "validation-failed", "failed",
-                            "petitioned"),
+    # force straight to `failed` from here in one disk write
+    # (`_verify_task`'s own sequencing: `validation-failed` is set in memory
+    # first, then overwritten before the single write lands).
+    "awaiting-validation": ("validated", "validation-failed", "failed"),
     # v0.23 requirement B.3 (#221, task 007) declared the un-reopen edge's
     # vigilant target here, as a `pending` entry replacing the base
     # table's. Cure-01-05 (PRD requirement B.3/B.4, F05, #221) REMOVED

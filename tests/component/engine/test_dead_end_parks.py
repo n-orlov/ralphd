@@ -1,5 +1,6 @@
-"""PRD v0.46 R1, row 4: tasks that wait behind a failed or skipped one park the
-run, and the question's own commands answer it.
+"""PRD v0.46 R1, rows 3 and 4: a task that used up its validation attempts, and
+tasks that wait behind a failed or skipped one, park the run, and the question's
+own commands answer it.
 
 Every node runs the whole job in this process (`tests/parklib.py`): the real
 loop with scripted hats, the real API, the real `ralphctl`.
@@ -9,9 +10,10 @@ from __future__ import annotations
 
 import pytest
 
-from ralphd.engine import dead_end
+from ralphd.engine import dead_end, deferral_poll
 from tests.covers import covers
-from tests.parklib import ParkedRun, commands_of, ok, reply, task
+from tests.parklib import (LeftParked, ParkedRun, commands_of,
+                           completing_worker, ok, reply, task)
 
 pytestmark = covers("SPEC §4.6", reference=True)
 
@@ -42,8 +44,8 @@ def test_tasks_behind_a_dead_one_park_the_run_with_its_answers(parked_run):
     printed: list[str] = []
 
     def look_only(status):
-        printed.append(run.ralphctl("status", run.id))
-        run.ralphctl("answer", run.id)
+        printed.append(run.cli("status", run.id))
+        run.cli("answer", run.id)
 
     assert run.drive(look_only) is None
 
@@ -133,10 +135,10 @@ def test_a_bare_answer_parks_again_on_what_still_holds(parked_run):
 
     def frees_one(status):
         repoint(run.sup, "002")
-        run.ralphctl("answer", run.id)
+        run.cli("answer", run.id)
 
     def frees_nothing(status):
-        run.ralphctl("answer", run.id)
+        run.cli("answer", run.id)
 
     assert run.drive(frees_nothing, frees_one) is None
 
@@ -176,21 +178,26 @@ def on_the_last_iteration(parked_run):
                           reason="criterion 2 is not met")]}, **LAST_ITERATION)
 
 
-def test_a_dead_end_of_the_last_iteration_parks_before_exhausted(parked_run):
+def test_dead_ends_of_the_last_iteration_park_before_exhausted(parked_run):
     run = on_the_last_iteration(parked_run)
 
-    assert run.drive(lambda status: run.ralphctl("answer", run.id)) == "exhausted"
+    def answer(status):
+        run.cli("answer", run.id)
 
-    [park] = run.parks
+    assert run.drive(answer, answer) == "exhausted"
+
+    exhausted, behind = run.parks
     assert run.hats.phases_seen == ["worker", "verify"]
     assert run.sup.iterations_used == 3
-    assert park["inputQuestion"]["deadEndKind"] == "unreachable"
-    assert park["deadEnd"]["tasks"] == ["001", "002"]
-    assert "unreachable" in [e["kind"] for e in run.events("dead_end.detected")]
+    assert exhausted["inputQuestion"]["deadEndKind"] == "validation_exhausted"
+    assert behind["inputQuestion"]["deadEndKind"] == "unreachable"
+    assert behind["deadEnd"]["tasks"] == ["001", "002"]
+    assert [e["kind"] for e in run.events("dead_end.detected")] == [
+        "validation_exhausted", "unreachable"]
     order = [e["type"] if e["type"] == "input.parked" else e["state"]
              for e in run.events("input.parked", "state")
              if e["type"] == "input.parked" or e["state"] == "exhausted"]
-    assert order == ["input.parked", "exhausted"]
+    assert order == ["input.parked", "input.parked", "exhausted"]
 
 
 def test_a_restart_over_a_park_with_the_budget_spent_goes_on_waiting(parked_run):
@@ -198,12 +205,277 @@ def test_a_restart_over_a_park_with_the_budget_spent_goes_on_waiting(parked_run)
     assert run.drive() is None
 
     run.restart()
-    assert run.drive() is None
+    assert run.drive(lambda status: run.cli("answer", run.id)) is None
 
     assert [p["inputQuestion"]["deadEndKind"] for p in run.parks] == [
-        "unreachable"] * 2
+        "validation_exhausted"] * 2 + ["unreachable"]
     assert run.sup.run.read_status()["state"] == "awaiting_input"
-    assert len(run.events("input.parked")) == 1
+    assert len(run.events("input.parked")) == 2
+
+
+# -- row 3: a task used up its validation attempts ---------------------------
+
+def verifier(*rejected: str):
+    """Rejects the tasks named, each time with a reason, and passes the rest."""
+    def verify(sup, prompt=""):
+        tid = next(t["id"] for t in sup.run.read_tasks()["tasks"]
+                   if t["status"] == "awaiting-validation")
+        if tid in rejected:
+            return ok({"task_id": tid, "verdict": "rejected",
+                       "reason": f"task {tid} still\nmisses the empty input"})
+        return ok({"task_id": tid, "verdict": "verified"})
+    return verify
+
+
+def exhausting(parked_run, tasks, script=None, **cfg):
+    """A vigilant run whose verifier never accepts task 001."""
+    return parked_run(tasks, {"verify": [verifier("001")], **(script or {})},
+                      vigilant=True, **cfg)
+
+
+def spent(tid: str, *behind: str) -> dict:
+    return task(tid, "failed", *behind, failureKind="validation-exhausted",
+                validationAttempts=3, validationNotes="criterion 2 is not met")
+
+
+def kinds(run) -> list[str]:
+    return [p["inputQuestion"]["deadEndKind"] for p in run.parks]
+
+
+def test_a_task_that_used_up_its_attempts_parks_the_run_once(parked_run):
+    run = exhausting(parked_run, [
+        task("001"), task("002", "pending", "001"), task("003")])
+    # a contract that declares petitions changes nothing
+    run.sup.run.prd_file.write_text(
+        "# PRD\n\n## Petition protocol\n\n- File a petition when stuck.\n")
+    printed: list[str] = []
+
+    def look_only(status):
+        printed.append(run.cli("status", run.id))
+        raise LeftParked
+
+    assert run.drive(look_only) is None
+
+    status = run.parks[0]
+    question = status["inputQuestion"]
+    assert status["state"] == "awaiting_input"
+    assert (question["kind"], question["deadEndKind"], question["tasks"]) == (
+        "dead_end", "validation_exhausted", ["001"])
+    assert question["expiresAt"] is None
+    # parked at the third rejection, before any other task and any other hat
+    assert run.hats.phases_seen == ["worker", "verify"] * 3
+    assert run.statuses() == {"001": "failed", "002": "pending", "003": "pending"}
+    assert not run.sup.run.petitions_file.exists()
+    assert question["deadTasks"] == [{"taskId": "001", "status": "failed",
+                                      "failureKind": "validation-exhausted"}]
+    assert question["waitingTasks"] == [{"taskId": "002", "behind": ["001"]}]
+    for fact in ("a task used up its validation attempts",
+                 "task 001 is failed (validation-exhausted)",
+                 "task 001 was rejected 3 times, the last time with: "
+                 "task 001 still misses the empty input",
+                 "task 002 waits behind 001"):
+        assert fact in question["saw"]
+        assert fact in question["text"]
+        assert fact in printed[0]
+    assert commands_of(question) == [
+        "ralphctl amend parked-run 001 --reopen --file <file>", ANSWER]
+    for command in commands_of(question):
+        assert command in question["text"]
+        assert f"answer:  {command}\n" in printed[0]
+    assert "pre-review gate" not in question["text"]
+    assert [w for w in run.wakes() if w[0] == "input_needed"] == [
+        ("input_needed", "validation_exhausted")]
+
+
+def test_an_answer_goes_on_without_the_task_up_to_what_waits_behind_it(parked_run):
+    run = exhausting(parked_run, [
+        task("001"), task("002", "pending", "001"), task("003"),
+        task("004", "pending", "003")])
+
+    assert run.drive(lambda status: run.run_printed(
+        commands_of(status["inputQuestion"])[-1])) is None
+
+    assert kinds(run) == ["validation_exhausted", "unreachable"]
+    assert run.statuses() == {"001": "failed", "002": "pending",
+                              "003": "validated", "004": "validated"}
+    assert run.parks[1]["inputQuestion"]["tasks"] == ["001", "002"]
+    assert [w for w in run.wakes() if w[0] == "input_needed"] == [
+        ("input_needed", "validation_exhausted"),
+        ("input_needed", "unreachable_tasks")]
+
+
+@pytest.mark.parametrize("others", [[], [task("002"), task("003")]])
+def test_an_answer_with_nothing_behind_the_task_ends_in_the_review(
+        parked_run, others):
+    run = exhausting(parked_run, [task("001"), *others])
+
+    run.drive(lambda status: run.cli("answer", run.id))
+
+    assert kinds(run) == ["validation_exhausted"]
+    assert set(run.statuses().values()) <= {"failed", "validated"}
+    assert "review" in run.hats.phases_seen
+
+
+def test_the_tasks_still_waiting_for_the_verifier_are_verified_after_the_answer(
+        parked_run):
+    run = exhausting(parked_run, [
+        task("001", "awaiting-validation", validationAttempts=2),
+        task("002", "awaiting-validation"), task("003")])
+
+    def supervisor(status):
+        # the rejection ended its verify batch
+        assert run.statuses()["002"] == "awaiting-validation"
+        run.cli("answer", run.id)
+
+    run.drive(supervisor)
+
+    assert kinds(run) == ["validation_exhausted"]
+    assert run.statuses() == {"001": "failed", "002": "validated",
+                              "003": "validated"}
+
+
+def test_an_answered_task_does_not_park_again_after_a_restart(parked_run):
+    def engine_stops(sup, prompt=""):
+        raise LeftParked
+
+    run = exhausting(
+        parked_run, [spent("001"), task("002", "pending", "001"), task("003")],
+        {"worker": [engine_stops, completing_worker]})
+    run.drive(lambda status: run.cli("answer", run.id))
+    assert run.hats.phases_seen == ["worker"]
+
+    run.restart()
+    assert run.drive() is None
+
+    assert run.statuses()["003"] == "validated"
+    assert kinds(run) == ["validation_exhausted", "unreachable"]
+
+
+def test_a_park_nobody_answered_is_raised_again_by_the_resumed_run(parked_run):
+    run = exhausting(parked_run, [spent("001"), task("002")])
+    run.drive(lambda status: run.sup.abort("stop here"))
+    assert run.statuses()["002"] == "pending"
+
+    run.restart()
+    assert run.drive() is None
+
+    assert kinds(run) == ["validation_exhausted"] * 2
+
+
+def test_what_a_0_45_run_left_to_its_resolver_parks_when_it_is_resumed(parked_run):
+    run = exhausting(parked_run, [spent("001"), task("002")],
+                     dead_end="resolve")
+    run.sup.run.emit("dead_end.detected", kind="validation_exhausted",
+                     taskIds=["001"], approach=1)
+    run.sup.run.update_status(state="running", deadEnd=dead_end.record(
+        "validation_exhausted", ["001"], 1, "resolving"))
+
+    assert run.drive() is None
+
+    assert run.hats.phases_seen == []
+    assert kinds(run) == ["validation_exhausted"]
+    assert run.parks[0]["deadEnd"]["state"] == "escalated"
+
+
+def test_the_printed_amend_does_the_task_again_and_asks_about_the_other_one(
+        parked_run, tmp_path):
+    run = parked_run([spent("001"), spent("002"), task("003", "pending", "001")],
+                     {"verify": [verifier()]}, vigilant=True)
+    criteria = tmp_path / "criteria.md"
+    criteria.write_text("task 001 works on the restated input")
+
+    def supervisor(status):
+        reopen = commands_of(status["inputQuestion"])[0]
+        run.run_printed(reopen, file=str(criteria))
+
+    assert run.drive(supervisor) is None
+
+    first, second = (p["inputQuestion"] for p in run.parks)
+    assert first["tasks"] == ["001", "002"]
+    assert second["tasks"] == ["002"]
+    assert second["deadEndKind"] == "validation_exhausted"
+    assert run.statuses()["001"] == "pending"
+
+
+def test_attempts_used_up_again_after_a_reopen_park_again(parked_run, tmp_path):
+    run = exhausting(parked_run, [spent("001")])
+    criteria = tmp_path / "criteria.md"
+    criteria.write_text("task 001 works on the restated input")
+
+    def supervisor(status):
+        run.run_printed(commands_of(status["inputQuestion"])[0],
+                        file=str(criteria))
+
+    assert run.drive(supervisor) is None
+    assert kinds(run) == ["validation_exhausted"] * 2
+    assert run.hats.phases_seen == ["worker", "verify"] * 3
+
+
+def test_an_answered_task_that_starts_over_is_asked_about_again(parked_run):
+    """A new plan (or a cure pass) puts the answered task's id back to work:
+    the answer was about the task as it stood then."""
+    def replanned_meanwhile(sup, prompt=""):
+        doc = sup.run.read_tasks()
+        started_over = doc["tasks"][0]
+        started_over.update(status="pending", validationAttempts=0)
+        del started_over["failureKind"]
+        sup.run.write_tasks(doc)
+        return completing_worker(sup)
+
+    run = exhausting(parked_run, [spent("001"), task("002")],
+                     {"worker": [replanned_meanwhile, completing_worker]})
+
+    run.drive(lambda status: run.cli("answer", run.id))
+
+    assert run.statuses()["002"] == "validated"
+    assert kinds(run) == ["validation_exhausted"] * 2
+
+
+def test_an_exhausted_cure_parks_and_no_answer_opens_the_pre_review_gate(
+        parked_run):
+    """The cure of a pass whose gate is open, beside a task it does not touch
+    and a sweep that the gate holds back."""
+    gate_runs: list[str] = []
+
+    async def gate(cmd, **_kw):
+        gate_runs.append(cmd)
+        return deferral_poll.PollResult(0, False, "all checks passed")
+
+    run = exhausting(parked_run, [
+        task("000", "validated"), task("001", origin="review-cure"),
+        task("002"), task("003", "pending", "000", sweep=True)],
+        pre_review_gate_cmd="make strict-gate")
+    run.sup._gate_runner = gate
+    run.sup.run.update_status(preReviewGate={"a1-final-1": {
+        "approach": 1, "judge": "review", "cureTaskIds": ["001"],
+        "state": "pending"}})
+
+    def answer(status):
+        run.cli("answer", run.id)
+
+    assert run.drive(answer, answer) is None
+
+    asked, *again = (p["inputQuestion"] for p in run.parks)
+    assert kinds(run) == ["validation_exhausted", "unreachable", "unreachable"]
+    for question in (asked, *again):
+        assert question["tasks"] == ["001"]
+        assert ("the pre-review gate stays closed until 001 is settled or "
+                "replaced") in question["saw"]
+        *_, last = question["commands"]
+        assert last["command"] == ANSWER
+        assert "does not open the pre-review gate" in last["effect"]
+        assert last["effect"] in question["text"]
+    # the answer let the independent task run, and nothing past the gate
+    assert run.statuses() == {"000": "validated", "001": "failed",
+                              "002": "validated", "003": "pending"}
+    assert gate_runs == []
+    assert "review" not in run.hats.phases_seen
+    gates = run.sup.run.read_status()["preReviewGate"]
+    assert gates["a1-final-1"]["state"] == "pending"
+    assert [w for w in run.wakes() if w[0] == "input_needed"] == [
+        ("input_needed", "validation_exhausted"),
+        ("input_needed", "unreachable_tasks"),
+        ("input_needed", "unreachable_tasks")]
 
 
 def test_a_question_quotes_ids_that_the_shell_would_read():

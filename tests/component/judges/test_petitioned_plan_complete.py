@@ -67,7 +67,7 @@ def _write_plan(sup: LoopSupervisor, tasks: list[dict]) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_task_petition_obligation_matches_the_exhaustion_filer():
+def test_task_petition_obligation_names_the_task_and_its_title():
     task = _task()
     assert petitions.task_petition_obligation(task) == OBLIGATION
 

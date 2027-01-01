@@ -7,8 +7,9 @@ worker petition's own mechanism and adjudicated the way a worker's is;
 in `status.json`, and `dead_end.resolved` / `dead_end.escalated` carry their
 specified shapes.
 
-Every node drives the real `_step_worker` (or `_dispatch_dead_end_resolver`)
-with fake hats, a recording notifier and a stubbed park wait: nothing sleeps.
+Every node dispatches the real resolver over a plan with a failed task, and some
+then run the real `_step_worker` over what it left, with fake hats, a recording
+notifier and a stubbed park wait: nothing sleeps.
 """
 
 from __future__ import annotations
@@ -150,6 +151,12 @@ def _dispatch(sup, kind="unreachable", ids=("001", "002")):
     return asyncio.run(sup._run_resolver(kind, list(ids)))
 
 
+def _edit_then_work(sup):
+    """The resolver's edit, then the worker loop over the edited plan."""
+    assert _dispatch(sup) == "edited"
+    return asyncio.run(sup._step_worker())
+
+
 # -- B.3: a plan_edit is applied in one write, as a resolver steer ----------
 
 def test_a_superseding_edit_unblocks_the_sweep_and_the_run_proceeds_to_it(
@@ -158,7 +165,7 @@ def test_a_superseding_edit_unblocks_the_sweep_and_the_run_proceeds_to_it(
     runner = attach_runner(sup, ScriptedRunner({
         "resolver": [_reply(_good_edit())], "worker": [_worker_completing]}))
 
-    outcome = asyncio.run(sup._step_worker())
+    outcome = _edit_then_work(sup)
 
     assert outcome[1] == "review", "the sweep ran, then the plan is complete"
     assert runner.phases_seen[0] == "resolver"
@@ -385,7 +392,7 @@ def test_a_forward_referencing_edit_unblocks_the_sweep_and_the_run_reaches_it(
         "resolver": [_reply(_forward_reference_edit())],
         "worker": [_worker_completing]}))
 
-    outcome = asyncio.run(sup._step_worker())
+    outcome = _edit_then_work(sup)
 
     assert outcome[1] == "review", "the sweep ran, then the plan is complete"
     done = [e["taskId"] for e in _events(sup, "task")
@@ -611,15 +618,19 @@ def test_an_escalation_parks_in_awaiting_input_with_the_question(tmp_path):
         "worker": [_worker_completing]}))
     snapshot = _park_recorder(sup)
 
+    async def dispatch_then_wait():
+        await sup._handle_dead_end("no_selectable", ["001", "002"])
+        await sup._hold_dead_end_park()
+
     with pytest.raises(_Parked):
-        asyncio.run(sup._step_worker())
+        asyncio.run(dispatch_then_wait())
 
     assert snapshot["state"] == "awaiting_input"
     assert snapshot["pauseReason"] == "operator_input_needed"
     question = snapshot["inputQuestion"]
     assert question["kind"] == "dead_end"
     assert question["text"].startswith(QUESTION)
-    assert question["deadEndKind"] == "validation_exhausted"
+    assert question["deadEndKind"] == "no_selectable"
     assert snapshot["deadEnd"]["state"] == "escalated"
     [esc] = _events(sup, resolver_mod.ESCALATED_EVENT)
     assert esc["reason"] == "resolver" and esc["question"] == QUESTION
@@ -627,7 +638,9 @@ def test_an_escalation_parks_in_awaiting_input_with_the_question(tmp_path):
 
 
 def test_an_answer_resumes_the_worker_loop(tmp_path):
-    sup = _supervisor(tmp_path)
+    sup = _supervisor(tmp_path, [
+        _task("001", "pending", dependsOn=["002"]),
+        _task("002", "pending", title="sweep", dependsOn=["001"])])
     runner = attach_runner(sup, ScriptedRunner({
         "resolver": [_reply({"escalate": {"question": QUESTION}})],
         "worker": [_worker_completing]}))
@@ -925,7 +938,7 @@ def test_once_the_backed_successor_is_validated_the_dependents_are_selectable(
         "resolver": [_reply(_carrying_edit(f"Done when: {RULING}"))],
         "worker": [_worker_completing]}))
 
-    outcome = asyncio.run(sup._step_worker())
+    outcome = _edit_then_work(sup)
 
     assert outcome[1] == "review"
     [ev] = _events(sup, "dead_end.resolved")
@@ -1017,7 +1030,7 @@ def test_vigilant_once_the_backed_successor_is_validated_the_dependent_runs(
         "resolver": [_reply(_carrying_edit(f"Done when: {RULING}"))],
         "worker": [worker], "verify": [verify]}))
 
-    outcome = asyncio.run(sup._step_worker())
+    outcome = _edit_then_work(sup)
 
     assert outcome[1] == "review"
     [ev] = _events(sup, "dead_end.resolved")

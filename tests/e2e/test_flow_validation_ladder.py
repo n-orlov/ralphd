@@ -18,12 +18,10 @@ and the verifier behave, and this module is the one path each of them walks:
   * **three strikes -> review** -- a verifier that never relents exhausts
     `VALIDATION_ATTEMPT_LIMIT`: the task is marked `failed` with
     `failureKind: "validation-exhausted"` (task 024, #33) rather than
-    leaving the run stuck forever with nobody having looked at it -- once
-    nothing is actionable, the engine itself routes straight to `review`,
-    which still gets the final word
-    (`test_three_strikes_exhausts_validation_and_routes_to_review`). The
-    contract here (a bare "Do the thing." PRD) declares no petition
-    protocol, so this is the plain `failed` route, not `petitioned`.
+    leaving the run stuck forever with nobody having looked at it -- the run
+    parks on it once, and after a bare answer, once nothing is actionable,
+    the engine itself routes to `review`, which still gets the final word
+    (`test_three_strikes_exhausts_validation_and_routes_to_review`).
   * **criteria-tamper is inert (task 004, requirement B)** -- a worker
     that, after one rejection, opens `tasks.json` directly and rewrites
     `successCriteria` itself instead of fixing the work
@@ -62,7 +60,7 @@ import pytest
 import json
 
 from tests.event_wait import scaled
-from tests.flowlib import (assert_step_sequence, events_of, flow_steps,
+from tests.flowlib import (answer_dead_end_parks, assert_step_sequence, events_of, flow_steps,
                                  status, tasks, wait_engine_exit)
 
 
@@ -117,14 +115,10 @@ def test_a_validation_rejection_is_retried_and_then_verifies(engine_factory):
 
 def test_three_strikes_exhausts_validation_and_routes_to_review(engine_factory):
     run = engine_factory(
-        # v0.41 C: the stub agent has no resolver step; a spent resolver
-        # budget leaves the exhausted task on the 0.40 route to review this
-        # flow pins (covering node for `resolve`:
-        # tests/component/engine/test_dead_end_triggers.py)
         job={"run_id": "flow-validation-three-strikes", "on_complete": "exit",
-             "vigilant": True, "max_approaches": 1,
-             "dead_end_resolutions": 0},
+             "vigilant": True, "max_approaches": 1},
         stub_env={"STUB_TASKS": "1", "STUB_VERIFY_FAILS": "999"})
+    answer_dead_end_parks(run)
     assert wait_engine_exit(run, timeout=scaled(60)) == 0, (
         "flow validation ladder (three strikes): the engine did not exit 0 "
         "once nothing was left actionable and review took over")

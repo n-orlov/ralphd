@@ -29,7 +29,7 @@ REPO = Path(__file__).resolve().parents[3]
 # of the tree now. A `git mv` of a listed module re-keys its line here and in the allowlist.
 LAUNCH = {
     "fake-clock": (93, "6a049f6d92a15637c0637c014c48cd3d2cf7db5b60ed6aa3ca0f90c806debd3a"),
-    "nested-pytest": (12, "3c2c5ae49e78a6f0af54232eaa7717717104fe5f0cb65d5a9332f7a2cdf9317c"),
+    "nested-pytest": (11, "8b6f5c493e136348c17ae23c91b007a0c93a714d57f0408b6f85f2ca3bfc2576"),
 }
 
 OFFENCE = {

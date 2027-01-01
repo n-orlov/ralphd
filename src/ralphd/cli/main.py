@@ -12868,11 +12868,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "~/.ralphd/config.yaml, else 60")
     s.add_argument("--dead-end", dest="dead_end", default=None,
                    metavar="resolve|pause",
-                   help="what the run does at a dead end (v0.41 A) other "
-                        "than an unreachable plan, which always parks: "
-                        "`resolve` (default) hands it to the resolver, "
-                        "`pause` parks `validation_exhausted` in "
-                        "awaiting_input for you. "
+                   help="what the run does at a graph fault or a stagnation "
+                        "(v0.41 A): `resolve` (default) hands it to the "
+                        "resolver, `pause` replans as on 0.40. Every other "
+                        "dead end parks in awaiting_input for you. "
                         "Written to job.yaml as `dead_end` with its "
                         "source; `resume --dead-end` changes it")
     s.add_argument("--infra-outage-budget", type=int, default=None, metavar="SECONDS",

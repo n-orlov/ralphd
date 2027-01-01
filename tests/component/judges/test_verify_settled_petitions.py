@@ -232,16 +232,6 @@ def test_both_kinds_of_ruling_of_the_task_are_listed(tmp_path, config):
             f"  - **remedy**: {REMEDY}\n") in section
 
 
-def test_the_exhaustion_petition_is_filed_by_its_task(tmp_path, config):
-    sup = _sup(tmp_path, config)
-    task = sup.run.read_tasks()["tasks"][0]
-    assert petitions.file_exhaustion_petition(
-        sup.workspace, task, run=sup.run) == []
-    _rule(sup, petitions.task_petition_obligation(task), "CONFIRMED")
-
-    assert [e["task"] for e in _entries(sup)] == ["1"]
-
-
 def test_a_ruling_stays_with_its_task_when_the_criteria_change(
         tmp_path, config):
     sup = _sup(tmp_path, config)
