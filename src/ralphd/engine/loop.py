@@ -20964,10 +20964,12 @@ class LoopSupervisor:
         started = self._now_epoch()
         expired = False
         while not self._pause.is_set() and self._abort_reason is None:
-            remind_at = self._remind_if_due()
+            # both read before the reminder is looked at, so that an expiry
+            # seen here has had the reminder due with it
+            now = self._now_epoch()
             expiry = state.input_expiry_epoch(
                 self.run.read_status().get("inputQuestion"))
-            now = self._now_epoch()
+            remind_at = self._remind_if_due()
             if expiry is not None and now >= expiry:
                 expired = True
                 break
@@ -21347,7 +21349,9 @@ class LoopSupervisor:
             "cure_rounds_spent", allowed - used, approach,
             int(self.cfg.max_approaches),
             all(f.get("curable") is True for f in findings_in))
-        self.run.update_status(inputQuestion=replacement)
+        # a new question, so a new series of reminders (R4.4)
+        self.run.update_status(inputQuestion=replacement,
+                               reminderSeries=REMOVE_STATUS_KEY)
         if (question.get("judge") == "verdict_gate"
                 and not question.get("planPhase")):
             # the final peer-gate rejection is now the curable, rounds-spent
@@ -21841,7 +21845,7 @@ class LoopSupervisor:
         return lines
 
     # -- the notifications of an `awaiting_input` park (v0.36 E.4, R4.4) ----
-    _REMINDER_MAX_GAP_MIN = 24 * 60
+    _REMINDER_MAX_GAP_S = 24 * 3600
 
     def _parked_input_question(self) -> dict | None:
         """The `inputQuestion` the run is parked on, or None."""
@@ -21937,33 +21941,39 @@ class LoopSupervisor:
                 or not isinstance(question, dict)):
             return None
         now = self._now_epoch()
-        first = float(self.cfg.input_timeout_min)
+        # whole seconds, as `expiresAt` is, so that each gap is exactly double
+        first = (max(1, int(self.cfg.input_timeout_min * 60))
+                 if self.cfg.input_timeout_min > 0 else 0)
         series = status.get("reminderSeries")
         try:
             due = state.parse_utc(series["nextAt"])
-            gap, sent = float(series["gapMin"]), int(series["sent"])
+            gap, sent = int(series["gapS"]), int(series["sent"])
         except (TypeError, KeyError, ValueError):
-            gap, sent = first or self._REMINDER_MAX_GAP_MIN, 0
+            gap, sent = first or self._REMINDER_MAX_GAP_S, 0
             try:
                 since = state.parse_utc(str(question.get("parkedAt")))
             except ValueError:
                 since = now
-            due = self._save_reminder_series(since + gap * 60, gap, sent)
+            # never after the park's own expiry
+            expiry = state.input_expiry_epoch(question)
+            due = self._save_reminder_series(
+                since + gap if expiry is None else min(since + gap, expiry),
+                gap, sent)
         if now < due:
             return due
-        gap = (min(2 * gap, self._REMINDER_MAX_GAP_MIN) if first
-               else self._REMINDER_MAX_GAP_MIN)
+        gap = (min(2 * gap, self._REMINDER_MAX_GAP_S) if first
+               else self._REMINDER_MAX_GAP_S)
         # saved before it is sent, so that a restart never sends it twice
-        due = self._save_reminder_series(now + gap * 60, gap, sent + 1)
+        due = self._save_reminder_series(now + gap, gap, sent + 1)
         self._send_input_reminder(question)
         return due
 
-    def _save_reminder_series(self, due: float, gap_min: float,
+    def _save_reminder_series(self, due: float, gap_s: int,
                               sent: int) -> float:
         # rounded up: a stamp in the past would be due again at once
         due = math.ceil(due)
         self.run.update_status(reminderSeries={
-            "nextAt": state.utc_from_epoch(due), "gapMin": gap_min,
+            "nextAt": state.utc_from_epoch(due), "gapS": gap_s,
             "sent": sent})
         return due
 
