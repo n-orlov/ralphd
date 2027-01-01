@@ -584,11 +584,9 @@ class OnFiles:
         return refused.value.reason
 
     def files(self) -> dict[str, bytes]:
-        """Every file but the lock files and the command's configuration."""
-        return {
-            name: data for name, data in self.world.files().items()
-            if not name.endswith(".lock") and name != "controller.json"
-        }
+        """Every file but the catalogue's lock, which a refusal may leave, and the command's configuration."""
+        exempt = (f"{os.path.relpath(self.paths.catalogue, self.root)}.lock", "controller.json")
+        return {name: data for name, data in self.world.files().items() if name not in exempt}
 
     def decided(self, *, init: bool = False) -> startup.Verdict:
         return startup.decide(reading_of.read(self.paths, init=init, migrations=MIGRATIONS))
@@ -1010,10 +1008,13 @@ def upgraded(controller: OnFiles) -> tuple[Mark, list]:
     return found_mark, [entries[1].statements, entries[1].facts]
 
 
-def held_of(controller: OnFiles) -> tuple[dict[str, bytes], bool, list[str]]:
-    journal_dir = controller.root / "journal"
-    listed = sorted(name for name in os.listdir(journal_dir) if name != ".lock") if journal_dir.is_dir() else []
-    return controller.files(), journal_dir.is_dir(), listed
+def held_of(controller: OnFiles) -> tuple[dict[str, bytes], dict[str, list[str]]]:
+    """Every file, and the whole listing of the journal's directory, where it is there, and of the mark's."""
+    listed = {
+        name: sorted(os.listdir(controller.root / name))
+        for name in ("journal", "marks") if (controller.root / name).is_dir()
+    }
+    return controller.files(), listed
 
 
 # a mark that is not there can fail only its look: what else fails needs the mark of an interrupted upgrade

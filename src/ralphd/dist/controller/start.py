@@ -24,9 +24,10 @@ With ``auth: token`` an ordinary start also mints the first admin's token once
 Every form first takes the controller lock, a ``flock`` on ``<catalogue>.lock`` that the process keeps
 for its life. Where it is given the directories of the journal and of the mark (`Stores`), both are held
 to the same rule as the catalogue's, ``--init`` makes a missing one closed, and every form takes a lock
-in the journal's directory before the catalogue's [``journal_lock``]. Under both locks it then reads the
-mark, the journal and the catalogue and asks the start table (``ralphd.dist.store.startup``) before it
-writes any of them [``classify_before_write``]: what the table refuses, the start refuses with its reason.
+on the journal's directory itself, which makes no file there, before the catalogue's [``journal_lock``].
+Under both locks it then reads the mark, the journal and the catalogue and asks the start table
+(``ralphd.dist.store.startup``) before it writes any of them [``classify_before_write``]: what the table
+refuses, the start refuses with its reason.
 A missing directory is made only past that verdict (`_judged`).
 
 ``--init`` then creates the catalogue, and is the only path that ever does. An ordinary start classifies
@@ -82,7 +83,7 @@ from ralphd.dist.controller.config import (
 )
 from ralphd.dist.controller.controller import Controller
 from ralphd.dist.controller.ledger import Decision, Ledger, View
-from ralphd.dist.lock import RunLock, lock_path, try_lock_file
+from ralphd.dist.lock import RunLock, try_lock_directory, try_lock_file
 from ralphd.dist.protocol import private, seam, transport
 from ralphd.dist.protocol.clock import ControllerTime, SystemClock
 from ralphd.dist.protocol.durable import REAL, Filesystem, is_absent
@@ -184,14 +185,14 @@ def take_lock(catalogue: str) -> RunLock:
     return lock
 
 
-def journal_lock(path: str) -> contextlib.AbstractContextManager[object]:
-    """The lock at `path`, the file in the journal's directory, held for the block, or
-    ``controller_locked``. Where the directory is there it is taken before any store is read and before the
-    catalogue's lock, so a second controller on the journal writes nothing, whatever catalogue it names.
-    `OSError` when the lock file cannot be opened."""
-    lock = try_lock_file(path)
+def journal_lock(directory: str) -> contextlib.AbstractContextManager[object]:
+    """The lock on `directory`, the journal's, held for the block, or ``controller_locked``. Where the
+    directory is there it is taken before any store is read and before the catalogue's lock, so a second
+    controller on the journal writes nothing, whatever catalogue it names. It is on the directory itself and
+    not on a file in it: a refusal leaves the directory as it was found. `OSError` when it cannot be opened."""
+    lock = try_lock_directory(directory)
     if lock is None and seam.enabled("journal_lock"):
-        raise StartRefused(CONTROLLER_LOCKED, f"another process holds {path}")
+        raise StartRefused(CONTROLLER_LOCKED, f"another process holds {directory}")
     return lock or contextlib.nullcontext()
 
 
@@ -414,7 +415,7 @@ def _judged(
     """The judgement of `_judge` under the journal's lock and the catalogue's, both held for the block.
     `makes` refuses further by raising, and says whether the form makes a missing directory of the journal.
 
-    The journal's lock is a file in that directory, and a refusal makes nothing. So where the directory is
+    The journal's lock is on that directory, and a refusal makes nothing. So where the directory is
     missing, the stores are read once, under the catalogue's lock alone, and only past every refusal is it
     made, its lock taken before it has its name. What was read still holds then: a mark and a journal are
     written only under that lock, which nobody could hold. Where another controller made the directory
@@ -429,7 +430,7 @@ def _judged(
                     if made:
                         yield judged
                         return
-    held = contextlib.nullcontext() if stores is None else journal_lock(lock_path(stores.journal_dir))
+    held = contextlib.nullcontext() if stores is None else journal_lock(stores.journal_dir)
     with held, lock(catalogue):
         judged = _judge(catalogue, stores, seams, init=init)
         if judged is not None:

@@ -10,8 +10,8 @@ ids. A retry first makes durable what it found, and, only after the start table 
 as this initialisation's, removes them and makes them anew.
 
 The journal's and the mark's directories are made first, where they are missing, by `make_directories`:
-closed, and durable in their parents. The caller holds the controller's locks for `init`. One of them is a
-file in the journal's directory: `made_locked` makes that directory with its lock already held.
+closed, and durable in their parents. The caller holds the controller's locks for `init`. One of them is
+on the journal's directory itself: `made_locked` makes that directory with its lock already held.
 """
 
 from __future__ import annotations
@@ -27,7 +27,6 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import NoReturn
 
-from ralphd.dist.lock import lock_path
 from ralphd.dist.protocol import private
 from ralphd.dist.protocol.durable import REAL, Filesystem, is_absent, is_temporary
 from ralphd.dist.store import catalogue as store
@@ -79,9 +78,9 @@ def make_directories(*directories: str, fs: Filesystem = REAL) -> None:
 def made_locked(
     directory: str, lock: Callable[[str], contextlib.AbstractContextManager[object]], fs: Filesystem = REAL
 ) -> Iterator[bool]:
-    """Make the missing `directory` as `make_directories` does, with what `lock` gives for the lock file in
-    it held from before it has its name and for the block. The block is given whether it was made here:
-    ``False``, with no lock held, where another made it first.
+    """Make the missing `directory` as `make_directories` does, with what `lock` gives for it held from
+    before it has its name and for the block. The block is given whether it was made here: ``False``, with
+    no lock held and nothing left of this try, where another made it first.
 
     It is made under the temporary name ``.<name>.tmp`` beside it. One that an earlier try left there is
     used again, and means nothing until then. An `OSError` leaves what was made.
@@ -94,12 +93,14 @@ def made_locked(
         fs.make_dir(temporary, 0o700)
     if (why := private.problem([temporary])) is not None:  # not one that this made
         raise PermissionError(errno.EACCES, why, temporary)
-    with lock(lock_path(temporary)):
+    with lock(temporary):
         made = True
         try:
             fs.rename_new(temporary, path)
         except FileExistsError:
             made = False
+            with contextlib.suppress(OSError):
+                os.rmdir(temporary)  # nothing was put in it
         if made:
             fs.fsync_dir(parent)
             yield True

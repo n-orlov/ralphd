@@ -721,16 +721,18 @@ error and exits 1.
 
 Every form of the command, [the offline recovery](#recovering-an-admin-token) included, first takes the
 controller lock, a `flock` on `<catalogue>.lock` that the process holds for its life; the kernel drops it
-when the process dies. Before that one, every form takes a `flock` on `.lock` in the journal's directory
-[`journal_lock`] and holds it as long. A second controller, and an `--init` or a recovery beside a running
-one, is refused `controller_locked` before it looks at the catalogue, also where it names another
-catalogue beside the same journal, and then it writes nothing. A lock file is the one thing a refused
-command leaves behind, and only in a directory that was there: where the journal's is missing, `--init` and
-the upgrade of b1's catalogue read the stores under the catalogue's lock alone, refuse what there is to
-refuse, and only then make the directory, as `.<name>.tmp` beside it, take the lock in it and give it its
-name. If another controller has made it first, both locks are taken as above and everything is read again. When a lock file cannot be opened at all (no such directory), nothing starts and no
-file is created; where it is the catalogue's, an ordinary start gives the file's own reason from the classification below, `--init` and a
-recovery `catalogue_unreadable`.
+when the process dies. Before that one, every form takes a `flock` on the journal's directory itself
+[`journal_lock`], which makes no file in it, and holds it as long. A second controller, and an `--init`
+or a recovery beside a running one, is refused `controller_locked` before it looks at the catalogue, also
+where it names another catalogue beside the same journal, and then it writes nothing. The catalogue's
+lock file is the one thing a refused command leaves behind; the directories of the journal and of the
+mark stay as they were found. Where the journal's is missing, `--init` and the upgrade of b1's catalogue
+read the stores under the catalogue's lock alone, refuse what there is to refuse, and only then make the
+directory, as `.<name>.tmp` beside it, take the lock on it and give it its name. If another controller
+has made it first, both locks are taken as above and everything is read again. When a lock cannot be
+opened at all (no such directory), nothing starts and no file is created; where it is the catalogue's, an
+ordinary start gives the file's own reason from the classification below, `--init` and a recovery
+`catalogue_unreadable`.
 
 `--init` is the only path that creates a catalogue. It refuses a path that is not the one allowed form
 (`catalogue_path_unsupported`) and an existing file or `-wal` (`already_initialised`), then creates the file

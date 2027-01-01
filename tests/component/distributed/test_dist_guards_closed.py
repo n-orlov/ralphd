@@ -14,7 +14,7 @@ needs.require_websockets()
 
 from ralphd.dist.controller import start
 from ralphd.dist.launcher import server
-from ralphd.dist.lock import lock_path, try_lock_file
+from ralphd.dist.lock import try_lock_directory
 from ralphd.dist.protocol import codec
 from ralphd.dist.worker import start as worker_start
 from ralphd.testing.distfake import nominated
@@ -221,7 +221,7 @@ def test_guard_journal_lock(short, capsys, monkeypatch, variant: str) -> None:  
     assert one.controller("--init", stores=stores) == 0
     capsys.readouterr()
 
-    with try_lock_file(lock_path(stores.journal_dir)):
+    with try_lock_directory(stores.journal_dir):
         before = one.tree()
         with nominated.transition():
             status = one.controller("--init", catalogue="other.db", stores=stores)

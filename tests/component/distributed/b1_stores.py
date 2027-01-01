@@ -223,11 +223,13 @@ class Installation:
         assert self.served == served + 1
 
     def files(self) -> dict[str, bytes | None]:
-        """Every file and directory but the locks, the admin socket's and the command's configuration."""
+        """Every file and directory but the catalogue's lock, the admin socket's and the command's
+        configuration."""
+        exempt = (os.path.basename(self.paths.catalogue) + ".lock", "controller.json", "admin")
         return {
             str(path.relative_to(self.root)): path.read_bytes() if path.is_file() else None
             for path in sorted(self.root.rglob("*"))
-            if not path.name.endswith((".lock", "-shm")) and path.name not in ("controller.json", "admin")
+            if not path.name.endswith("-shm") and path.name not in exempt
         }
 
     def mark(self) -> mark.Mark | None:

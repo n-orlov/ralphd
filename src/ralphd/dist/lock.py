@@ -4,7 +4,8 @@ The lock is the ``flock``, never the file's existence: the kernel drops it when 
 killed engine leaves the file behind and no lock. Nothing here blocks, and nothing here removes the
 file.
 
-One more lock lives here: a worker holds `try_lock_directory` on its state directory for its life.
+One more lock lives here, which makes no file: for its life a worker holds `try_lock_directory` on its
+state directory, and a controller on the journal's.
 
 * `try_lock` takes it exclusively. This is the take an engine keeps for its life and a launcher holds
   across a never-started decision.

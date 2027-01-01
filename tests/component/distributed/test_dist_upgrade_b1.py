@@ -23,7 +23,7 @@ from ralphd.testing.distfake import needs
 needs.require_websockets()
 
 from ralphd.dist.controller import start as command
-from ralphd.dist.lock import lock_path, try_lock_file
+from ralphd.dist.lock import try_lock_directory
 from ralphd.dist.protocol.durable import Filesystem
 from ralphd.dist.store import catalogue as store
 from ralphd.dist.store import classify as cls
@@ -275,7 +275,7 @@ class Between(Filesystem):
             self.comes()
         super().rename_new(source, target)
         if os.path.basename(target) == "journal":
-            self.locked = try_lock_file(lock_path(target)) is None
+            self.locked = try_lock_directory(target) is None
 
 
 def test_the_journals_directory_has_its_name_only_with_its_lock_held(tmp_path, capsys):
@@ -294,14 +294,14 @@ def test_another_controller_that_makes_the_journals_directory_first_keeps_it(tmp
 
     def runs() -> None:
         initialise.make_directories(os.path.dirname(one.paths.journal))
-        lock.append(try_lock_file(lock_path(os.path.dirname(one.paths.journal))))
+        lock.append(try_lock_directory(os.path.dirname(one.paths.journal)))
 
     one.fs = Between(runs)
     assert one.refused(capsys)[0] == "controller_locked"
     lock[0].release()
     assert {name: data for name, data in one.files().items() if not name.startswith("disk/")} == {
         name: data for name, data in held.items() if not name.startswith("disk/")}
-    assert sorted(os.listdir(one.disk)) == [".journal.tmp", "journal"] and one.mark() is None
+    assert os.listdir(one.disk) == ["journal"] and one.mark() is None
 
     two = Installation(tmp_path / "two")
     others = two.root / "state" / "others.db"
@@ -317,6 +317,8 @@ def test_another_controller_that_makes_the_journals_directory_first_keeps_it(tmp
     two.fs = Between(ran)
     reason, said = two.refused(capsys)
     assert reason == "catalogue_foreign" and "nothing was changed" in said, said
+    # the directory this start was making under a temporary name is gone too
+    assert left[0].pop("disk/.journal.tmp", "not there") is None
     assert two.files() == left[0]
     assert two.served == one.served == 0
 

@@ -18,7 +18,7 @@ from ralphd.testing.distfake import needs
 needs.require_websockets()
 
 from ralphd.dist.controller import start
-from ralphd.dist.lock import lock_path, try_lock_file
+from ralphd.dist.lock import try_lock_directory
 from ralphd.dist.protocol import codec
 from ralphd.dist.protocol.durable import REAL, Filesystem
 from ralphd.dist.store import initialise, journal, mark, startup
@@ -112,7 +112,7 @@ def test_init_makes_a_missing_directory_closed_and_durable_before_it_uses_it(
     real = start.init_catalogue
 
     def making(catalogue: str, **given) -> str:
-        held = try_lock_file(lock_path(site.directories["journal"])) is None
+        held = try_lock_directory(site.directories["journal"]) is None
         at_the_first_store.append(({op.path for op in site.fs.ops if op.op == "fsync_dir"}, held))
         return real(catalogue, **given)
 
@@ -215,7 +215,7 @@ def test_a_step_of_the_making_that_fails_leaves_nothing_relied_on(tmp_path, caps
         assert site.run("init") == start.EXIT_REFUSED
         assert f"no {step}" in capsys.readouterr().err
         assert not (site.root / "data" / "catalogue.db").exists()
-        assert sorted(path.name for path in site.disk.rglob("*") if path.is_file()) in ([], [".lock"])
+        assert [path for path in site.disk.rglob("*") if path.is_file()] == []
 
     site.fs.broken = None
     assert site.run("init") == 0
@@ -324,7 +324,7 @@ def test_a_second_controller_on_the_journal_is_refused_and_writes_nothing(tmp_pa
 
     assert site.run("start", serve=serving) == 0
 
-    held = lock_path(site.directories["journal"])
+    held = site.directories["journal"]
     refusal = f"controller: controller_locked: another process holds {held}\n"
     assert seen == [(start.EXIT_REFUSED, refusal, True)]
     # the lock goes with its holder
