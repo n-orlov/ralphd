@@ -2343,8 +2343,8 @@ def test_petition_notice_exits_and_the_waiver_is_not_a_ruling_in_the_api_and_arc
 
 
 # Task 027 (retry): a resolver `escalate` parks the run on the dead-end park
-# (`LoopSupervisor.RESOLVER_DISPATCH_KINDS` is every kind but `unreachable` and `validation_exhausted`, which always
-# park, and `_escalate_dead_end` parks on reason `resolver`), so all four kinds can park; and the
+# (`LoopSupervisor.RESOLVER_DISPATCH_KINDS` is every kind but `unreachable`, `validation_exhausted` and
+# `no_selectable`, which always park, and `_escalate_dead_end` parks on reason `resolver`); and the
 # outstanding-cure blocker is `state.is_review_cure` (a replacement of a current-pass cure counts, PRD
 # v0.42 A.2), not a review-cure origin alone.
 
@@ -2354,13 +2354,15 @@ def test_dead_end_kind_docs_cover_every_kind_a_resolver_escalation_parks():
 
     assert set(LoopSupervisor.RESOLVER_DISPATCH_KINDS) == (
         set(dead_end.DEAD_END_KINDS) - {dead_end.KIND_UNREACHABLE,
+                                        dead_end.KIND_NO_SELECTABLE,
                                         dead_end.KIND_VALIDATION_EXHAUSTED})
     api = _doc("docs/api.md")
     assert "`inputQuestion.deadEndKind` is `unreachable` or `validation_exhausted`," not in api
-    assert ("`unreachable` and `validation_exhausted`, which always park, and `stagnation` or `no_selectable` when the "
+    assert ("`unreachable`, `validation_exhausted` and `no_selectable`, which always park, and `stagnation` when the "
             "resolver's `escalate` reply parks it") in api
-    assert ("and for a task that used up its validation attempts (`validation_exhausted`), and for `stagnation` and "
-            "`no_selectable` when the resolver's `escalate` reply asks you") in _doc("docs/cli.md")
+    assert ("and for a task that used up its validation attempts (`validation_exhausted`), for a task graph that "
+            "faults a second time in one approach (`no_selectable`), and for `stagnation` when the resolver's "
+            "`escalate` reply asks you") in _doc("docs/cli.md")
     assert ("a resolver `escalate` reply parks the run on the dead-end park below (`deadEndKind` names the kind)"
             ) in _doc("SPEC.md")
     assert ("an `escalate` reply parks the run on the dead-end park (`inputQuestion.deadEndKind` names the kind)"
@@ -2401,15 +2403,14 @@ def test_no_progress_routing_docs_name_the_resolver_park_and_the_leftover_petiti
     assert callable(LoopSupervisor._leftover_petitions)
     spec = _doc("SPEC.md")
     assert "A stagnating approach or a broken task graph never parks the run" not in spec
-    assert ("The run parks only when the resolver's `escalate` reply asks the operator -- the dead-end park "
-            "(`inputQuestion.kind: \"dead_end\"`, `deadEndKind` naming the kind, `no_selectable` and "
-            "`stagnation` included)") in spec
+    assert ("the run parks on one only when the resolver's `escalate` reply asks the operator -- the "
+            "dead-end park (`inputQuestion.kind: \"dead_end\"`, `deadEndKind` naming the kind)") in spec
     assert "| **No progress on a plan finished but for unsettled petitions** (v0.42 B.1)" in spec
     assert "A resolver `escalate` reply parks instead (above), with nothing archived" in spec
     tech = _doc("docs/solution-tech-spec.md")
     assert '"no progress on any approach: archive, approach + 1; none left: exhausted"' not in tech
-    assert ('DeadEnd -->|"an unreachable plan, a validation-exhausted task, or the resolver escalates '
-            '(any other kind)"| DeadPark') in tech
+    assert ('DeadEnd -->|"an unreachable plan, a validation-exhausted task, a second graph fault, or the '
+            'resolver escalates (no progress)"| DeadPark') in tech
     assert ("the no-progress guard on a plan finished but for unsettled petitions routes here on its first pass "
             "(v0.42 B.1)\"| Review") in tech
     cli = _doc("docs/cli.md")

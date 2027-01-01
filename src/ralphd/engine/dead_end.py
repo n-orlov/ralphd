@@ -8,7 +8,9 @@ detected by the engine (never by a hat):
 - `unreachable`: the worker loop is about to leave for review (no task is
   selectable and none is in progress) while at least one task is blocked;
 - `no_selectable`: no task is selectable, none is blocked and non-terminal
-  tasks remain (the dependency-graph fault: a cycle, an edge to nothing);
+  tasks remain (the dependency-graph fault: a cycle, an edge to nothing), for
+  the second time in one approach -- the first replans it, uncharged, and is
+  no dead end;
 - `stagnation`: the no-progress stagnation guard fires;
 - `validation_exhausted`: a task's validation attempts ran out and it became
   `failed`, whether or not anything depends on it. It parks once: a bare
@@ -39,9 +41,9 @@ DEFAULT_DEAD_END = SETTING_RESOLVE
 # Where the recorded value came from (`job.yaml`'s `dead_end_source`).
 DEAD_END_SOURCES = ("default", "template", "flag", "resume")
 
-# `unreachable` and `validation_exhausted` park in `awaiting_input` under either
-# setting (v0.46). The setting decides about the other two: under `pause` they
-# keep their 0.40 behaviour (the uncharged graph-fault replan, the
+# `unreachable`, `no_selectable` and `validation_exhausted` park in
+# `awaiting_input` under either setting (v0.46). The setting decides about
+# `stagnation`: under `pause` it keeps its 0.40 behaviour (the
 # archive-and-replan of a stalled approach).
 
 STATE_RESOLVING = "resolving"
@@ -75,7 +77,9 @@ _WHAT = {
         "skipped, and the tasks that depend on it can never run"),
     KIND_VALIDATION_EXHAUSTED: (
         "a task used up its validation attempts and is now failed"),
-    KIND_NO_SELECTABLE: "no task can be selected",
+    KIND_NO_SELECTABLE: (
+        "no task can be selected: the task graph cannot be scheduled, for "
+        "the second time in this approach"),
     KIND_STAGNATION: "the approach made no progress",
 }
 
@@ -118,7 +122,8 @@ def _steer_message(task_ids: list[str], waiting: dict[str, list[str]],
 
 def question(kind: str, task_ids, run_id: str, tasks: list,
              waiting: dict[str, list[str]],
-             gate_tasks: list[str] | None = None) -> dict:
+             gate_tasks: list[str] | None = None,
+             edges: list[dict] | None = None) -> dict:
     """What `inputQuestion` says about a dead end, beside the fields every
     park has: the kind, the tasks (`waitingTasks`: what waits, and behind
     which dead tasks; `deadTasks`: with their status), what the engine saw
@@ -127,7 +132,8 @@ def question(kind: str, task_ids, run_id: str, tasks: list,
 
     `waiting` maps each blocked task to the dead tasks it waits behind; those
     behind none of `task_ids` are left out. `gate_tasks` are the tasks a
-    closed pre-review gate waits for, which no answer opens."""
+    closed pre-review gate waits for, which no answer opens. `edges` are
+    the faulty `dependsOn` edges of a graph fault (`from`, `to`)."""
     ids = sorted(str(t) for t in task_ids)
     by_id = {str(t["id"]): t for t in tasks
              if isinstance(t, dict) and t.get("id") not in (None, "")}
@@ -148,7 +154,12 @@ def question(kind: str, task_ids, run_id: str, tasks: list,
         saw += [_last_rejection(by_id[d["taskId"]]) for d in dead]
     saw += [f"task {tid} waits behind {_ids(roots)}"
             for tid, roots in behind.items()]
-    if not dead and not behind:
+    edges = [{"from": str(e.get("from")), "to": str(e.get("to"))}
+             for e in edges or []]
+    saw += [f"task {e['from']} depends on {e['to']}"
+            + ("" if e["to"] in by_id else " (not a task in the plan)")
+            for e in edges]
+    if not dead and not behind and not edges:
         saw.append(f"tasks involved: {_ids(ids) or '(none named)'}")
     if gate_tasks:
         saw.append(f"the pre-review gate stays closed until {_ids(gate_tasks)}"
@@ -164,6 +175,9 @@ def question(kind: str, task_ids, run_id: str, tasks: list,
     if kind == KIND_VALIDATION_EXHAUSTED:
         on = (f"go on without {_ids(ids)}: what does not depend on it runs; "
               "then the run parks on what waits behind it, or is reviewed")
+    elif kind == KIND_NO_SELECTABLE:
+        on = ("replan this approach once more, under the same approach "
+              "number; planning is told the faulty edges")
     else:
         message = _steer_message(ids, behind, dead_ids, {
             tid: [str(d) for d in by_id.get(tid, {}).get("dependsOn") or []]
@@ -185,4 +199,4 @@ def question(kind: str, task_ids, run_id: str, tasks: list,
             "waitingTasks": [{"taskId": tid, "behind": roots}
                              for tid, roots in behind.items()],
             "deadTasks": dead, "saw": "; ".join(saw), "commands": commands,
-            "text": text}
+            "text": text, **({"edges": edges} if edges else {})}

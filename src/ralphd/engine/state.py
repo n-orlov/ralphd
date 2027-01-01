@@ -1167,6 +1167,11 @@ def unpause_refusal(run_id: str, status: dict) -> str | None:
                 f"{run_id} <task> --reopen --file <ruling>`, which releases "
                 "the park itself once applied), then run a bare "
                 f"`ralphctl answer {run_id}` so the run re-reads the plan")
+        if question.get("deadEndKind") == "no_selectable":
+            return (
+                "this run is awaiting input on a task graph that cannot be "
+                f"scheduled: run `ralphctl answer {run_id}` to replan the "
+                "approach once more")
         if question.get("kind") == DEAD_END_KIND:
             return (
                 "this run is awaiting input on a dead end "

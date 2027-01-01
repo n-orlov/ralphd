@@ -184,7 +184,6 @@ Generated from `src/ralphd/engine/transitions.py` by `scripts/render_transition_
 | `worker` | worker | both | `review` | `unsatisfiable_and_nothing_left` |
 | `worker` | worker | both | `worker` | `worker_deferred_reordered` |
 | `worker` | worker | both | `replan` | `unschedulable_task_graph` |
-| `worker` | worker | both | `finishing` | `unschedulable_task_graph` |
 | `worker` | worker | vigilant only | `verify` | `completed_task_pending_verification` |
 | `verify` | verify | vigilant only | `worker` | `verify_failed_retry_same_task` |
 | `verify` | verify | vigilant only | `worker` | `verify_passed_next_task` |
@@ -250,7 +249,7 @@ Generated from `src/ralphd/engine/transitions.py` by `scripts/render_transition_
 Guards whose declared condition is wider than their name (`transitions.GUARD_CONDITION_NOTES`, rendered here so the table states it instead of a reader inferring it):
 
 - `stagnation_exhausted` — fires on EVERY approach that stalls three iterations running, progressed or silent, once the dead-end resolver (v0.41 C, `dead_end: resolve`, once per episode) neither repaired the plan nor escalated it to the dead-end park, or at once under `pause`; never on a plan finished but for unsettled petitions, whose first no-progress pass goes to final review instead (v0.42 B.1); and on a `superseded` parent's split child spending its own `progressBudget` a second time (v0.36 requirement F.1), and -- from any hat-bearing step, through `ENGINE_EDGES` where the step declares no edge of its own -- on a per-approach spend cap spent on an approach that is not the last (v0.39 requirement B.2): the approach is archived and the run replans on approach + 1 over the same workspace tree; with no approach left `replan` holds `exhausted` (`exhaustedBudget: approaches`).
-- `unschedulable_task_graph` — a `dependsOn` cycle or an edge to an id that is not in the plan (v0.36 requirement F.2), once the dead-end resolver (v0.41 C, `dead_end: resolve`) made no task selectable and did not escalate it to the dead-end park: the first one on an approach replans the SAME approach, uncharged, with the offending edges named in the planning prompt; a second one on the same approach ends the run `failed` with `ending: unschedulable_task_graph`.
+- `unschedulable_task_graph` — a `dependsOn` cycle or an edge to an id that is not in the plan (v0.36 requirement F.2): the first one on an approach replans the SAME approach, uncharged, with the offending edges named in the planning prompt; a second one parks the run, and the edge is taken again when the supervisor answers that park (v0.46).
 
 <!-- END GENERATED TRANSITION TABLE -->
 
@@ -303,7 +302,6 @@ stateDiagram-v2
     worker --> review : unsatisfiable_and_nothing_left
     worker --> worker : worker_deferred_reordered
     worker --> replan : unschedulable_task_graph
-    worker --> finishing : unschedulable_task_graph
     review --> worker : steering_pending_at_verified
     review --> worker : review_cure_pending_at_verified
     review --> worker : form_reverify_pending_at_verified
@@ -550,9 +548,8 @@ than their name".
 `worker --> replan : unschedulable_task_graph`; `replan` then takes
 `replan --> planning : graph_fault_excluded_from_charge` without bumping the
 approach number (the `empty_plan` shape), and the planning prompt names the
-offending edges. A second graph fault on the same approach takes
-`worker --> finishing : unschedulable_task_graph` and the run ends `failed`
-with `ending: unschedulable_task_graph`.
+offending edges. A second graph fault on the same approach parks the run (the
+`no_selectable` dead end), and the answer to that park takes the same edge again.
 
 ### The router: one constrained question, deterministic-first (task 018, requirement E)
 

@@ -453,16 +453,16 @@ flowchart TD
     Work -->|completion claim in vigilant mode| Verify["Task verification"]
     Verify --> Work
     Work -->|"plan complete, failed tasks with nothing actionable left, or petition-held, and no task waiting behind a failed or skipped one; the no-progress guard on a plan finished but for unsettled petitions routes here on its first pass (v0.42 B.1)"| Review["Whole-result review"]
-    Work -->|"unreachable: a task blocked behind a dead one, or a graph fault beside it (never reviewed, no cure pass); a validation-exhausted task; under resolve also the no-progress guard firing, or a graph fault with nothing blocked"| DeadEnd["Dead-end handling: park an unreachable plan or a spent task; else resolver"]
+    Work -->|"unreachable: a task blocked behind a dead one, or a graph fault beside it (never reviewed, no cure pass); a validation-exhausted task; a second graph fault in an approach; under resolve also the no-progress guard firing"| DeadEnd["Dead-end handling: park an unreachable plan, a spent task or a second graph fault; else resolver"]
     Review -->|"entered with a task blocked behind a dead one, e.g. after a status ruling applied while parked (never reviewed)"| DeadEnd
     DeadEnd -->|"productive plan edit, or an answered park"| Work
-    DeadEnd -->|"an unreachable plan, a validation-exhausted task, or the resolver escalates (any other kind)"| DeadPark["awaiting_input: dead-end question"]
+    DeadEnd -->|"an unreachable plan, a validation-exhausted task, a second graph fault, or the resolver escalates (no progress)"| DeadPark["awaiting_input: dead-end question"]
     DeadEnd -->|"no progress and the resolver neither edited nor escalated: archive, approach + 1; none left: exhausted"| Replan
     DeadPark -->|"answer: the worker loop re-reads the plan"| Work
+    DeadPark -->|"answer to a second graph fault: same-approach replan, uncharged"| Plan
     DeadPark -->|"amend --reopen of a failed or petitioned task it names (v0.42 B.3)"| Work
     Work -->|"no progress under pause, or a split child spending its budget again: archive, approach + 1; none left: exhausted"| Replan
-    Work -->|"first dependency cycle or dangling edge on this approach, once the resolver (under resolve) made no task selectable and did not escalate: same-approach replan, uncharged"| Plan
-    Work -->|"second graph fault on the same approach"| Failed["failed, ending unschedulable_task_graph"]
+    Work -->|"first dependency cycle or dangling edge on this approach: same-approach replan, uncharged"| Plan
     Review -->|curable and cure pass available| Cure["Insert cure and retake tasks"]
     Cure --> Work
         Review -->|"rejection with an incurable finding, a reviewer escalation, or cure rounds spent"| Awaiting["awaiting_input: one question, answer or timeout"]
@@ -531,8 +531,8 @@ the non-terminal `exhausted` state with a `null` verdict. Reflection is skipped,
 and `ralphctl resume` continues it into `worker`. An operator abort still ends
 the run `aborted`. Exhausting `max_approaches` holds the run `exhausted` (`approaches`) as
 well, resumable with `--approaches +N`. The structural endings still
-end the run `failed`. These endings are `repeated_blocker_signature`, a repeated
-planning death and `unschedulable_task_graph`. `finishing` is persisted as a
+end the run `failed`. These endings are `repeated_blocker_signature` and a repeated
+planning death. `finishing` is persisted as a
 lifecycle state when a reflection tail remains. Without reflection, the terminal
 state can be written directly.
 
@@ -648,9 +648,8 @@ it is recorded and handled, never reviewed; the declared
 dependency-graph faults: a `dependsOn` cycle among pending tasks, and an edge
 naming an ID that is not in the plan. The first on an approach is an uncharged
 replan of the same approach, whose planning prompt names the offending edges
-(`graphFaultApproaches` records it). A second on the same approach ends the run
-`failed` with `ending: unschedulable_task_graph`; `ralphctl resume` continues it
-once the graph is repaired. Neither parks the run.
+(`graphFaultApproaches` records it). A second on the same approach parks the run
+(`no_selectable`, below); `ralphctl answer` replans the same approach once more.
 
 **Dead ends (v0.41 A).** The engine detects exactly four kinds, each at its own
 loop point (`engine/dead_end.py` holds the vocabulary, `LoopSupervisor._park_unreachable`,
@@ -663,7 +662,7 @@ by any edge, a released park included, after the operator status rulings are app
 and before the review state key is compared, because a ruling applied while the run
 was parked can leave a blocked task behind: the judge is not dispatched, no
 `verified_unchanged` park is taken, and the run returns to the worker loop over the
-`unreachable_not_reviewed` edge), `no_selectable` (the graph-fault case above, with nothing
+`unreachable_not_reviewed` edge), `no_selectable` (a second graph fault as above, with nothing
 blocked), `stagnation` (the no-progress guard fired) and `validation_exhausted` (a task's validation attempts ran out and
 it became `failed`, detected right after the verify that used up the last attempt,
 before the scheduler picks the next task); `stagnation` and
@@ -682,14 +681,14 @@ start --dead-end`, `resume --dead-end`, recorded with `dead_end_source`). Every 
 `inputQuestion.kind: dead_end`, a question naming the kind, the waiting and the dead
 tasks, what the engine saw and the commands that answer it, which `ralphctl status`
 prints; it never expires); `ralphctl answer <run>` releases it and the worker loop
-re-reads the plan, parking again if it is still stuck. Under `pause`, `no_selectable` and
-`stagnation` keep their 0.40 behaviour. With `resolve`, each goes to the
-resolver first, at the point it is detected (v0.41 C): `no_selectable` before the graph-fault replan; the no-progress guard once per
+re-reads the plan, parking again if it is still stuck (to a `no_selectable` question the answer
+means: replan the approach once more; `graphReplan` on status.json keeps that replan owed across a
+restart). Under `pause`, the no-progress dead end keeps its 0.40 behaviour. With `resolve`, it goes to the
+resolver first, at the point it is detected (v0.41 C): the no-progress guard once per
 episode of it, before the archive and replan. A `plan_edit` resumes the worker loop on the
-same approach (after the guard, in a new episode; at `no_selectable` only when the
-scheduler then has a task to select); an `escalate` reply parks the run on the dead-end
+same approach, in a new episode; an `escalate` reply parks the run on the dead-end
 park (`inputQuestion.deadEndKind` names the kind); whatever else comes back, a spent budget included, follows the
-kind's 0.40 fallback.
+0.40 fallback.
 
 The resolver (v0.41 B) is the `resolver` hat (`engine/resolver.py`,
 `prompts/resolver.md`), a `MODEL_HATS` entry that runs where `review` runs unless

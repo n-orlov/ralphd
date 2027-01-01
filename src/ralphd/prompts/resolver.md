@@ -60,23 +60,20 @@ insert a successor whose `successCriteria` carry the ruling's text in full, name
 the failed task in its `supersedes`, and re-point and skip as usual. A task
 whose block carries no ruling is judged on its own facts alone. The engine checks every successor against the ruling: an edit in which any successor for that task does not carry the ruling's text in full, or which re-points a dependent of that task onto no successor that does, is refused and you are asked again.
 
-## The four kinds, and the action that fits each
+## The three kinds, and the action that fits each
 
 | kind | what happened | what usually fits |
 | --- | --- | --- |
 | `validation_exhausted` | a task used up its validation attempts and is `failed` | `plan_edit`: insert a task that delivers the same obligation a different way (smaller, or staged, or with its blocker split out), name the failed task in its `supersedes`, re-point the failed task's dependents, `skip` the failed task. If every rejection says the criterion itself cannot be met as written (a missing capability, a contradiction), `petition` against that clause. If the rejections show a decision only a person can make, `escalate`. |
 | `unreachable` | the plan is about to leave for review while a task is blocked behind a dead one | `plan_edit` that gives the blocked tasks a live route: a superseding insert for the dead task, the dependents re-pointed, the dead task skipped. Or `petition`, when the dead task's obligation is unmeetable. Otherwise `escalate`. |
-| `no_selectable` | no task can be selected, none is blocked and tasks remain (a dependency cycle, or an edge to a task that is not in the plan) | `plan_edit`: a `task-update` that repairs the offending `dependsOn` lists (drop the edge to nothing, break the cycle at its weakest edge). Nothing is skipped, so no superseding insert is needed. |
 | `stagnation` | the approach spent its iterations without progress | `plan_edit` when the plan's shape is the cause (one task is too big: insert smaller tasks that supersede it, re-point and skip it; or an ordering problem: re-point `dependsOn`). `escalate` when the work needs something only the operator can supply, or when you cannot name a structural cause. |
 
 You are dispatched at the moment the engine detects the dead end, before the run
 falls back to what it would do without you: before the scheduler picks another task
-(`validation_exhausted`), before the dependency-graph replan (`no_selectable`) and
-before the approach is archived and replanned (`stagnation`, once per stagnation
-episode). A `plan_edit` that gets the plan moving resumes the same approach. At
-`no_selectable` that means the scheduler has a task to select once your edit is
-applied: an edit that removes the cycle by pointing an edge at a failed or skipped
-task leaves nothing selectable and goes straight to the replan. If it does not, and
+(`validation_exhausted`) and before the approach is archived and replanned
+(`stagnation`, once per stagnation
+episode). A `plan_edit` that gets the plan moving resumes the same approach.
+If it does not, and
 the dead end comes back, the budgets left in the `## Dead end` block
 decide whether you are asked again: a spent budget sends the run on to its fallback
 (a replan, or the operator).

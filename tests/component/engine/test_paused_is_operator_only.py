@@ -174,9 +174,8 @@ def _stagnation(tmp_path):
 def _graph(kind):
     def drive(tmp_path):
         sup, _script, _root = heal._graph_run(tmp_path, kind, rebreak=True)
-        asyncio.run(asyncio.wait_for(sup._run_job_core(), scaled(120)))
-        status = sup.run.read_status()
-        assert status["ending"] == "unschedulable_task_graph"
+        status = heal._run_to_the_park(sup)
+        assert status["inputQuestion"]["deadEndKind"] == "no_selectable"
         return status["state"]
     return drive
 
@@ -220,8 +219,8 @@ DRIVERS = {
     "rejected_incurable": (_rejected_incurable, "awaiting_input"),
     "rejected_repeated_signature": (_rejected_repeated_signature, "running"),
     "stagnation": (_stagnation, "exhausted"),
-    "unschedulable_dependency_cycle": (_graph("cycle"), "failed"),
-    "unresolvable_dependency_edge": (_graph("edge"), "failed"),
+    "unschedulable_dependency_cycle": (_graph("cycle"), "awaiting_input"),
+    "unresolvable_dependency_edge": (_graph("edge"), "awaiting_input"),
     "review_contract_unrepaired": (
         _judge_failed(dict(review=[stops._review_prose])), "failed"),
     "review_findings_unusable": (

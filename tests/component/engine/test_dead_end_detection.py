@@ -278,7 +278,7 @@ def test_an_answer_with_any_option_is_refused_and_leaves_the_park(tmp_path):
 
 # -- no_selectable ----------------------------------------------------------
 
-def test_no_selectable_is_detected_at_the_graph_fault(tmp_path):
+def test_no_selectable_is_detected_at_a_second_graph_fault_only(tmp_path):
     plan = [_task("001", dependsOn=["002"]), _task("002", dependsOn=["001"])]
     sup = _supervisor(tmp_path, plan)
     attach_runner(sup, ScriptedRunner({"worker": [_no_task_worker]}))
@@ -287,12 +287,19 @@ def test_no_selectable_is_detected_at_the_graph_fault(tmp_path):
     outcome = asyncio.run(sup._step_worker())
 
     assert outcome == ("advance", "replan", "unschedulable_task_graph")
+    assert _detected(sup) == [] and "deadEnd" not in _status(sup)
+
+    snapshot = _park_recorder(sup)
+    sup.run.update_status(graphReplan=None)    # the new plan faults again
+    with pytest.raises(_Parked):
+        asyncio.run(sup._step_worker())
+
     [ev] = _detected(sup)
     assert ev["kind"] == "no_selectable"
     assert ev["taskIds"] == ["001", "002"]
     assert ev["approach"] == 1
-    assert [r["state"] for r in resolving] == ["resolving"]
-    assert _status(sup)["deadEnd"] == {
+    assert resolving == []
+    assert snapshot["deadEnd"] == {
         "kind": "no_selectable", "tasks": ["001", "002"], "approach": 1,
         "state": "escalated"}
 

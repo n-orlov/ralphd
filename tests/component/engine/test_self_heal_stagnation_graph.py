@@ -11,8 +11,8 @@ F.1  A stalled approach, on ANY approach (silent or progressed, and the
 F.2  A `dependsOn` cycle or an edge to an id that is not in the plan
      replans the SAME approach, uncharged (as `empty_plan` does), with the
      offending edges named in the planning prompt. A second graph fault on
-     the same approach ends the run `failed` with
-     `ending: unschedulable_task_graph`. 0.35 parked both as `paused` /
+     the same approach parks the run (the `no_selectable` dead end, v0.46).
+     0.35 parked both as `paused` /
      `unschedulable_dependency_cycle` / `unresolvable_dependency_edge`.
 
 Every node drives the real engine with fake hats (a per-phase script) and
@@ -310,7 +310,7 @@ def test_the_stagnation_pause_edges_are_gone_from_the_transition_table():
 
 # ===========================================================================
 # F.2  A graph fault replans the same approach, uncharged; a second one on
-#      that approach ends the run `failed`.
+#      that approach parks the run.
 # ===========================================================================
 
 GRAPH_CASES = {
@@ -398,27 +398,38 @@ def test_a_first_graph_fault_replans_the_same_approach_and_names_the_edges(
     assert all(t["status"] == "pending" for t in doc["tasks"])
 
 
+class _Parked(BaseException):
+    """No `Exception`: the engine would turn one into a failed run."""
+
+
+def _run_to_the_park(sup) -> dict:
+    """Run the job until it parks; the status at the park."""
+    async def parked():
+        raise _Parked
+
+    sup._park_until_resumed = parked
+    with pytest.raises(_Parked):
+        asyncio.run(asyncio.wait_for(sup._run_job_core(), scaled(120)))
+    return sup.run.read_status()
+
+
 @pytest.mark.parametrize("kind", sorted(GRAPH_CASES))
-def test_a_second_graph_fault_on_the_same_approach_ends_failed(tmp_path, kind):
+def test_a_second_graph_fault_on_the_same_approach_parks(tmp_path, kind):
     sup, script, root = _graph_run(tmp_path, kind, rebreak=True)
     edge_text = GRAPH_CASES[kind][1]
 
-    final = asyncio.run(asyncio.wait_for(sup._run_job_core(), scaled(120)))
+    status = _run_to_the_park(sup)
 
-    status = json.loads((root / "status.json").read_text())
-    assert final == "failed", status
-    assert status["state"] == "failed"
-    assert status["ending"] == "unschedulable_task_graph"
+    assert status["state"] == "awaiting_input"
+    assert "ending" not in status
     assert status.get("verdict") is None
     assert status["approach"] == 1                   # never charged an approach
     assert status["graphFaultApproaches"] == [1]
-    assert "twice" in (status.get("reason") or "")
-    assert "002" in (status.get("reason") or "")
+    assert status["inputQuestion"]["deadEndKind"] == "no_selectable"
     assert sup.runner.calls["planning"] == 1         # exactly one replan
     assert len(script.planning_prompts) == 1
     assert edge_text in script.planning_prompts[0]
     assert not (root / "approaches" / "01").exists()
-    _assert_never_parked(root)
     faults = [ev for ev in _events(root) if ev.get("type") == "graph_fault"]
     assert [ev["repeated"] for ev in faults] == [False, True]
     assert all(ev["approach"] == 1 for ev in faults)
@@ -433,14 +444,15 @@ def test_a_graph_fault_message_never_points_at_the_retired_unpause_route(tmp_pat
 
 
 def test_the_failed_graph_fault_run_resumes_at_the_worker_after_a_repair(tmp_path):
-    """`failed` with `ending: unschedulable_task_graph` is resumable through
-    the existing resume point: a fresh engine over the run dir re-enters the
-    approach (planning skipped) and the stale `ending` is cleared when the
-    new episode starts."""
+    """`failed` with `ending: unschedulable_task_graph`, as an engine before
+    v0.46 left a second graph fault, is resumable through the existing resume
+    point: a fresh engine over the run dir re-enters the approach (planning
+    skipped) and the stale `ending` is cleared when the new episode starts."""
     sup, script, root = _graph_run(tmp_path, "cycle", rebreak=True)
-    asyncio.run(asyncio.wait_for(sup._run_job_core(), scaled(120)))
-    assert json.loads((root / "status.json").read_text())["ending"] == \
-        "unschedulable_task_graph"
+    _run_to_the_park(sup)
+    sup.run.update_status(state="failed", ending="unschedulable_task_graph",
+                          verdict=None, inputQuestion=None, pauseReason=None,
+                          deadEnd=None, graphReplan=None)
 
     # the operator repairs the graph, then resumes with a fresh process
     doc = sup.run.read_tasks()

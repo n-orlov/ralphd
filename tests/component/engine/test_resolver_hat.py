@@ -256,7 +256,7 @@ def _prompt_text() -> str:
 
 @pytest.mark.parametrize("kind,action", [
     ("validation_exhausted", "plan_edit"), ("unreachable", "plan_edit"),
-    ("no_selectable", "plan_edit"), ("stagnation", "plan_edit"),
+    ("stagnation", "plan_edit"),
 ])
 def test_the_prompt_names_each_kind_and_the_action_that_fits_it(kind, action):
     rows = [ln for ln in _prompt_text().splitlines()

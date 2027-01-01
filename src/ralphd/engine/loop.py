@@ -1067,10 +1067,8 @@ class LoopSupervisor:
         # behaviour, exactly as before this task).
         self._replan_guard: str | None = None
         # v0.36 requirement F.2: the planning-prompt section naming the
-        # offending edges of a graph-fault replan (one-shot), and the tail
-        # flag for a second graph fault on the same approach.
+        # offending edges of a graph-fault replan (one-shot).
         self._pending_graph_fault_note: str | None = None
-        self._unschedulable_graph_tail = False
 
         # Task 006 (PRD requirement B.2, #111) / task 007 (requirement
         # D.1, finding 5): the operator-escalation seam for a `rejected_
@@ -2316,18 +2314,29 @@ class LoopSupervisor:
     def _answer_dead_end(self, question: dict, secret_handled: bool,
                          note: str | None = None,
                          note_name: str | None = None,
-                         principal: str | None = None, **others) -> dict:
+                         principal: str | None = None,
+                         by_reopen: bool = False, **others) -> dict:
         """v0.41 A: `ralphctl answer <run>` with no option releases a
         `dead_end` park after the operator repaired the plan. The worker
         loop re-reads it from the top: a plan that is still stuck parks
-        again."""
+        again. A park on a second graph fault needs no repair: its answer
+        replans the approach once more (v0.46)."""
         if secret_handled or any(
                 v not in (None, [], ()) for v in others.values()):
+            first = ("this run is parked on a task graph that cannot be "
+                     "scheduled; run "
+                     if question.get("deadEndKind")
+                     == dead_end_mod.KIND_NO_SELECTABLE else
+                     "this run is parked on a dead end; repair the plan "
+                     f"(`ralphctl steer {self.cfg.run_id} ...`), then run ")
             raise answering.AnswerRefused(
-                "this run is parked on a dead end; repair the plan "
-                f"(`ralphctl steer {self.cfg.run_id} ...`), then run "
-                f"`ralphctl answer {self.cfg.run_id}` with no options")
+                f"{first}`ralphctl answer {self.cfg.run_id}` with no options")
         note_text = self._park_answer_note(note)
+        # A bare answer to a second graph fault replans the approach once
+        # more; a release by `amend --reopen` re-reads the plan instead.
+        if (question.get("deadEndKind") == dead_end_mod.KIND_NO_SELECTABLE
+                and not by_reopen):
+            self._owe_graph_replan(question.get("approach"))
         record = {"outcome": "dead_end_released",
                   "kind": state.DEAD_END_KIND,
                   "deadEndKind": question.get("deadEndKind"),
@@ -6080,12 +6089,6 @@ class LoopSupervisor:
         # review-specific branches (mutually exclusive with each by
         # construction: neither call site that sets either flag above ever
         # also sets this one) and before the ordinary fallback below.
-        if self._unschedulable_graph_tail and not self._abort_reason:
-            self._finish(final_state, None,
-                        reason=self._terminal_reason_note,
-                        ending=self.GRAPH_FAULT_ENDING,
-                        **self._unconsumed_steering_patch())
-            return final_state
         if self._approaches_exhausted_tail and not self._abort_reason:
             return self._finish_exhausted(
                 "approaches", reason=self._terminal_reason_note)
@@ -12560,6 +12563,9 @@ class LoopSupervisor:
                 self._pre_cure_repo_heads())
             self._start_phase_records_afresh()
             self.run.write_tasks(ingestion.tasks_doc)
+            if self.GRAPH_REPLAN_KEY in self.run.read_status():
+                self.run.update_status(
+                    **{self.GRAPH_REPLAN_KEY: state.REMOVE_STATUS_KEY})
             # Task 022 (requirement F.1, #222): `PlanIngestionResult.
             # warnings` was accumulated (`normalize_task_tiers`'s
             # degenerate-all-`hard` warning, `normalize_task_
@@ -14300,6 +14306,9 @@ class LoopSupervisor:
                 # v0.42 B.4: the abort that released a park or a pause lands
                 # here: nothing is dispatched, the run takes the tail.
                 return ("tail",)
+            owed = self._take_owed_graph_replan()
+            if owed is not None:
+                return owed
             # GH #209 defect 6: re-read the read-only amendments mount and
             # apply any `mode: status` ruling recorded since this episode
             # started. Before this the applier ran exactly once per engine
@@ -23245,7 +23254,10 @@ class LoopSupervisor:
         return dependents
 
     GRAPH_FAULT_STATUS_KEY = "graphFaultApproaches"
-    GRAPH_FAULT_ENDING = "unschedulable_task_graph"
+    # `{"approach", "note", "owed"}`: the last graph fault's planning note,
+    # and whether a replan of that approach is still to be made. Persisted,
+    # so a restarted engine makes it; gone once planning delivers a plan.
+    GRAPH_REPLAN_KEY = "graphReplan"
 
     @staticmethod
     def _graph_fault_edges(kind: str, fault: dict) -> list[dict]:
@@ -23283,8 +23295,7 @@ class LoopSupervisor:
                      f"{', '.join(map(str, dependents))}.\n")
         text += ("Resubmit a proposal whose `dependsOn` edges form an "
                  "acyclic graph over ids that exist in the proposal. This "
-                 "replan costs no approach; a second unschedulable graph "
-                 "on this approach ends the run.\n")
+                 "replan costs no approach.\n")
         return text
 
     # -- dead ends (v0.41 A) -------------------------------------------------
@@ -23938,10 +23949,9 @@ class LoopSupervisor:
 
     # The kinds whose detection point dispatches the resolver, each reached
     # from its own trigger (v0.41 C) before the fallback it had on 0.40 (the
-    # graph-fault replan, the archive-and-replan). The other two always park
-    # (`_park_unreachable`, `_park_validation_exhausted`).
-    RESOLVER_DISPATCH_KINDS = (dead_end_mod.KIND_NO_SELECTABLE,
-                               dead_end_mod.KIND_STAGNATION)
+    # archive-and-replan). The others never reach it: `unreachable`,
+    # `validation_exhausted` and a second graph fault park.
+    RESOLVER_DISPATCH_KINDS = (dead_end_mod.KIND_STAGNATION,)
 
     async def _handle_dead_end(self, kind: str, task_ids,
                                extra: dict | None = None) -> str:
@@ -23967,7 +23977,8 @@ class LoopSupervisor:
 
     def _park_for_dead_end(self, kind: str, task_ids: list[str],
                            asked: str | None = None,
-                           gate_tasks: list[str] | None = None) -> None:
+                           gate_tasks: list[str] | None = None,
+                           edges: list[dict] | None = None) -> None:
         """Park the run in `awaiting_input` (`pauseReason:
         operator_input_needed`, `inputQuestion.kind: dead_end`): the one park
         function of every dead end. The question says what the plan holds now
@@ -24000,7 +24011,7 @@ class LoopSupervisor:
         tasks_doc = self.run.read_tasks()
         question.update(dead_end_mod.question(
             kind, task_ids, self.cfg.run_id, tasks_doc.get("tasks") or [],
-            self._waiting_behind_dead(tasks_doc), gate_tasks))
+            self._waiting_behind_dead(tasks_doc), gate_tasks, edges))
         if asked:
             # the resolver escalated: its question leads, the way out follows
             question["text"] = f"{asked}\n\n{question['text']}"
@@ -24015,84 +24026,73 @@ class LoopSupervisor:
         self.run.emit("log", message=(
             f"run state recorded `{AWAITING_INPUT_STATE}` on status.json "
             f"(dead end: {kind}; tasks {', '.join(task_ids) or 'none'}); "
-            f"`ralphctl answer {self.cfg.run_id}` releases it after the "
-            "plan is repaired"))
+            f"`ralphctl answer {self.cfg.run_id}` releases it"))
         self._escalation_message(
             f"run {self.cfg.run_id} is parked in awaiting_input\n{text}",
             stage="raised", reason="dead_end", question=question,
             task_ids=task_ids, send=self._notify_input_event)
 
-    def _graph_fault_resolved(self) -> bool:
-        """True when the plan as it stands holds a selectable task: what a
-        resolver's plan edit must achieve at a `no_selectable` dead end to
-        resume the worker loop. An edit that only removes the original
-        fault (a cycle broken by pointing an edge at a dead task, say) and
-        still leaves nothing for the scheduler to pick falls through to the
-        graph-fault path."""
-        doc = self.run.read_tasks()
-        tasks = doc.get("tasks") or []
-        return scheduler.select_next_task(
-            tasks, phases=doc.get("phases"),
-            settled=self._settled_petitioned_ids(doc)) is not None
-
     async def _self_heal_graph_fault(self, kind: str,
                                      fault: dict) -> tuple | None:
         """v0.36 requirement F.2: a `dependsOn` cycle (`kind == "cycle"`)
-        or an edge to an id that is not in the plan (`"edge"`) heals
-        itself. The FIRST graph fault on an approach replans that SAME
-        approach, uncharged, exactly as `empty_plan` does (`_step_replan`
-        sends `unschedulable_task_graph` back to `planning` without
-        bumping `self._approach`), with the offending edges named in the
-        planning prompt (`_graph_fault_planning_note`). A SECOND graph fault
-        on the same approach (`graphFaultApproaches` on status.json, so a
-        fresh process sees it too) ends the run `failed` with
-        `ending: unschedulable_task_graph` through the tail. The engine
-        never parks on a graph fault any more (a resolver that escalated
-        has parked the run before this replan, and the operator's answer
-        resumes the worker loop).
-
-        v0.41 C: under `dead_end: resolve` the resolver is dispatched first;
-        see the `no_selectable` branch below."""
+        or an edge to an id that is not in the plan (`"edge"`). The FIRST
+        graph fault on an approach replans that SAME approach, uncharged,
+        exactly as `empty_plan` does (`_step_replan` sends
+        `unschedulable_task_graph` back to `planning` without bumping
+        `self._approach`), with the offending edges named in the planning
+        prompt (`_graph_fault_planning_note`). A SECOND graph fault on the
+        same approach (`graphFaultApproaches` on status.json, so a fresh
+        process sees it too) is the `no_selectable` dead end: it parks
+        (v0.46), and returns None once the park is answered; the worker
+        loop then takes the owed replan. No resolver is asked."""
         approach = self._approach
         seen = [int(a) for a in
                 (self.run.read_status().get(self.GRAPH_FAULT_STATUS_KEY)
                  or [])]
-        edges = self._graph_fault_edges(kind, fault)
-        # v0.41 A: the graph fault is the `no_selectable` dead end. Its
-        # handling (the uncharged replan, then a failed run) is unchanged
-        # under both `dead_end` settings.
-        # v0.41 C: the resolver is dispatched before the replan below. A
-        # plan edit that leaves a task selectable resumes this same
-        # approach (`None`: the caller re-enters the worker loop); anything
-        # else, a spent budget included, falls through to the replan.
-        outcome = await self._handle_dead_end(
-            dead_end_mod.KIND_NO_SELECTABLE,
-            self._graph_fault_task_ids(kind, fault),
-            extra={"faultKind": kind})
-        if outcome == "parked":
+        repeated = approach in seen
+        note = self._graph_fault_planning_note(kind, fault)
+        self.run.update_status(health="degraded", **{
+            self.GRAPH_FAULT_STATUS_KEY: sorted(set(seen + [approach])),
+            self.GRAPH_REPLAN_KEY: {"approach": approach, "note": note,
+                                    "owed": not repeated}})
+        self.run.emit("graph_fault", approach=approach, kind=kind,
+                      repeated=repeated, **fault)
+        if repeated:
+            ids = self._graph_fault_task_ids(kind, fault)
+            kind_ = dead_end_mod.KIND_NO_SELECTABLE
+            self.run.emit(dead_end_mod.DETECTED_EVENT, kind=kind_,
+                          taskIds=ids, approach=approach, faultKind=kind)
+            self._set_dead_end_state(kind_, ids,
+                                     dead_end_mod.STATE_ESCALATED)
+            self._park_for_dead_end(
+                kind_, ids, edges=self._graph_fault_edges(kind, fault))
             await self._hold_dead_end_park()
             return None
-        if outcome == "edited" and self._graph_fault_resolved():
-            return None
-        edge_text = ", ".join(
-            f"{e.get('from')} -> {e.get('to')}" for e in edges) or "(none)"
-        self.run.update_status(health="degraded")
-        self.run.emit("graph_fault", approach=approach, kind=kind,
-                      repeated=approach in seen, **fault)
-        if approach in seen:
-            self._terminal_reason_note = (
-                f"approach {approach} produced an unschedulable task graph "
-                f"twice ({kind}; offending edge(s): {edge_text}); the "
-                "uncharged replan did not repair it")
-            self._unschedulable_graph_tail = True
-            self._advance("worker", "finishing", "unschedulable_task_graph")
-            return ("tail",)
-        self.run.update_status(
-            **{self.GRAPH_FAULT_STATUS_KEY: sorted(set(seen + [approach]))})
-        self._pending_graph_fault_note = self._graph_fault_planning_note(
-            kind, fault)
+        return self._replan_graph_fault(note)
+
+    def _replan_graph_fault(self, note: str) -> tuple:
+        """Replan this approach, uncharged, telling planning the fault."""
+        self._pending_graph_fault_note = note
         self._advance("worker", "replan", "unschedulable_task_graph")
         return ("advance", "replan", "unschedulable_task_graph")
+
+    def _owe_graph_replan(self, approach) -> None:
+        """A replan of `approach` is to be made (the supervisor's answer)."""
+        record = self.run.read_status().get(self.GRAPH_REPLAN_KEY)
+        # a 0.45 park has no record: its plan is re-read, and a fault found
+        # there is handled as this engine handles any
+        if isinstance(record, dict) and record.get("approach") == approach:
+            self.run.update_status(
+                **{self.GRAPH_REPLAN_KEY: {**record, "owed": True}})
+
+    def _take_owed_graph_replan(self) -> tuple | None:
+        """The replan still owed to this approach, if any: after an answer,
+        or after a restart that cut planning off."""
+        record = self.run.read_status().get(self.GRAPH_REPLAN_KEY)
+        if (not isinstance(record, dict) or not record.get("owed")
+                or record.get("approach") != self._approach):
+            return None
+        return self._replan_graph_fault(str(record.get("note") or ""))
 
     def _unresolved_failures(self, tasks_doc: dict) -> list[dict]:
         """The `failed` tasks of a plan that has nothing actionable left in it.
@@ -25913,7 +25913,8 @@ class LoopSupervisor:
         ids = {str(t) for t in task_ids}
         if question.get("kind") == state.DEAD_END_KIND and ids & {
                 str(t) for t in question.get("tasks") or []}:
-            released = self._answer_dead_end(question, False)
+            released = self._answer_dead_end(question, False,
+                                             by_reopen=True)
         elif question.get("kind") == state.PETITION_HOLD_KIND and ids & {
                 str(e.get("taskId")) for e in question.get("heldTasks") or []
                 if isinstance(e, dict)}:

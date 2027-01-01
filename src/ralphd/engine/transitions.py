@@ -283,10 +283,8 @@ TABLE: dict[str, tuple[Transition, ...]] = {
         # edge (as `empty_plan` does), with the offending edges named in
         # the planning prompt; `LoopSupervisor._self_heal_graph_fault`
         # (loop.py) takes this edge. A SECOND graph fault on the same
-        # approach takes the `finishing` edge below and the run ends
-        # `failed` with `ending: unschedulable_task_graph`.
+        # approach parks the run (v0.46); its answer takes the edge again.
         T("replan", "unschedulable_task_graph"),
-        T("finishing", "unschedulable_task_graph"),
     ),
     "review": (
         # ledger guard 12: a VERIFIED verdict is discarded while operator
@@ -1093,12 +1091,10 @@ GUARD_CONDITION_NOTES: dict[str, str] = {
         "approaches`)."),
     "unschedulable_task_graph": (
         "a `dependsOn` cycle or an edge to an id that is not in the plan "
-        "(v0.36 requirement F.2), once the dead-end resolver (v0.41 C, "
-        "`dead_end: resolve`) made no task selectable and did not escalate "
-        "it to the dead-end park: the first one on an approach replans "
-        "the SAME approach, uncharged, with the offending edges named in "
-        "the planning prompt; a second one on the same approach ends the "
-        "run `failed` with `ending: unschedulable_task_graph`."),
+        "(v0.36 requirement F.2): the first one on an approach replans the "
+        "SAME approach, uncharged, with the offending edges named in the "
+        "planning prompt; a second one parks the run, and the edge is taken "
+        "again when the supervisor answers that park (v0.46)."),
 }
 
 

@@ -634,11 +634,11 @@ class JobConfig:
     # back on ordinary progress accounting. Counted per task on its own
     # record (`deferralRounds`), so it survives a resumed process.
     defer_behind_tasks_cap: int = 3
-    # v0.41 A: what the engine does at a dead end (`engine/dead_end.py`)
-    # other than `unreachable` and `validation_exhausted`, which always park.
-    # `resolve` (the default) hands a graph fault or a stagnation to the
-    # resolver; `pause` does not (both then behave as on 0.40). `dead_end_source` records which layer
-    # set it (`default`, `template`, `flag`, `resume`).
+    # v0.41 A: what the engine does at a stagnation (`engine/dead_end.py`;
+    # every other dead end parks whatever this says). `resolve` (the default)
+    # hands it to the resolver; `pause` does not (it then behaves as on
+    # 0.40). `dead_end_source` records which layer set it (`default`,
+    # `template`, `flag`, `resume`).
     dead_end: str = DEFAULT_DEAD_END
     dead_end_source: str = "default"
     # v0.41 B: how many times the resolver is dispatched, per run and per

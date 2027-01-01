@@ -1,9 +1,9 @@
-"""v0.41 C: each dead-end trigger reaches the resolver before its 0.40 fallback.
+"""v0.41 C: the stagnation trigger reaches the resolver before its 0.40 fallback.
 
-`no_selectable` dispatches it before the graph-fault replan; `stagnation` once per episode
-before the archive-and-replan. A productive plan edit resumes the same
-approach; any other outcome (a spent budget, an exhausted contract ladder, an
-edit that leaves the graph stuck) takes the path the kind had on 0.40.
+`stagnation` dispatches it once per episode before the archive-and-replan. A
+productive plan edit resumes the same approach; any other outcome (a spent
+budget, an exhausted contract ladder) takes the path the guard had on 0.40. A
+graph fault reaches no resolver (v0.46, `test_dead_end_parks.py`).
 
 Every node drives the real `_step_worker` with fake hats (a per-phase script)
 and a stubbed park wait: nothing sleeps and nothing touches a real harness.
@@ -138,7 +138,7 @@ def _completing_worker(sup, prompt=""):
     return _ok({"verdict": "complete", "task_id": claimed[0]})
 
 
-# -- C.2: no_selectable --------------------------------------------------------
+# -- a graph fault -------------------------------------------------------------
 
 def _cycle_plan() -> list[dict]:
     return [_task("001", dependsOn=["002"]), _task("002", dependsOn=["001"])]
@@ -149,91 +149,6 @@ def _cycle_flow(tmp_path, resolver, **cfg):
     runner = attach_runner(sup, ScriptedRunner({
         "resolver": [resolver], "worker": [_completing_worker]}))
     return sup, runner
-
-
-def test_a_plan_edit_that_makes_a_task_selectable_resumes_the_same_approach(
-        tmp_path):
-    sup, runner = _cycle_flow(tmp_path, _reply(_edit(_repoint("002", []))))
-
-    outcome = asyncio.run(sup._step_worker())
-
-    assert runner.phases_seen[0] == "resolver"
-    assert runner.phases_seen.count("resolver") == 1
-    assert outcome[1] == "review", "the worker loop ran the repaired plan"
-    assert sup._approach == 1
-    assert not _events(sup, "graph_fault")
-    assert "graphFaultApproaches" not in _status(sup)
-    [detected] = _events(sup, "dead_end.detected")
-    assert detected["kind"] == "no_selectable"
-    assert [t["status"] for t in _tasks(sup).values()] == ["completed"] * 2
-
-
-def test_a_plan_edit_that_leaves_the_graph_stuck_falls_through_to_the_replan(
-        tmp_path):
-    stuck = _edit(_insert("003", deps=["001"]))
-    sup, runner = _cycle_flow(tmp_path, _reply(stuck))
-
-    outcome = asyncio.run(sup._step_worker())
-
-    assert outcome == ("advance", "replan", "unschedulable_task_graph")
-    assert runner.phases_seen == ["resolver"]
-    [fault] = _events(sup, "graph_fault")
-    assert fault["kind"] == "cycle" and fault["repeated"] is False
-    assert _status(sup)["graphFaultApproaches"] == [1]
-
-
-def test_an_edit_that_removes_the_fault_but_selects_nothing_falls_through(
-        tmp_path):
-    """Pointing 002 at the already-failed 003 breaks the cycle yet leaves
-    the scheduler nothing to pick: the edit is applied, and the graph-fault
-    replan follows at once -- no second resolver for the plan it left
-    unreachable."""
-    plan = _cycle_plan() + [_task("003", "failed",
-                                  failureKind="requirement-unmet")]
-    sup = _supervisor(tmp_path, plan)
-    runner = attach_runner(sup, ScriptedRunner({
-        "resolver": [_reply(_edit(_repoint("002", ["003"])))],
-        "worker": [_completing_worker]}))
-    _park_recorder(sup)  # a park (a second dead end) fails fast, never waits
-
-    outcome = asyncio.run(sup._step_worker())
-
-    assert outcome == ("advance", "replan", "unschedulable_task_graph")
-    assert runner.phases_seen == ["resolver"]
-    assert _tasks(sup)["002"]["dependsOn"] == ["003"]
-    [resolved] = _events(sup, "dead_end.resolved")
-    assert resolved["kind"] == "no_selectable"
-    assert [e["kind"] for e in _events(sup, "dead_end.detected")] == [
-        "no_selectable"]
-    [fault] = _events(sup, "graph_fault")
-    assert fault["kind"] == "cycle" and fault["repeated"] is False
-    assert _status(sup)["graphFaultApproaches"] == [1]
-
-
-def test_a_spent_budget_falls_through_to_the_replan_without_a_dispatch(
-        tmp_path):
-    sup, runner = _cycle_flow(tmp_path, _reply(_edit(_repoint("002", []))),
-                              dead_end_resolutions=0)
-
-    outcome = asyncio.run(sup._step_worker())
-
-    assert outcome == ("advance", "replan", "unschedulable_task_graph")
-    assert runner.phases_seen == [], "a spent budget dispatches no hat"
-    [escalated] = _events(sup, "dead_end.escalated")
-    assert (escalated["kind"], escalated["reason"]) == ("no_selectable",
-                                                        "budget")
-    assert _status(sup)["graphFaultApproaches"] == [1]
-
-
-def test_an_exhausted_contract_ladder_falls_through_to_the_replan(tmp_path):
-    sup, runner = _cycle_flow(tmp_path, _garbage)
-
-    outcome = asyncio.run(sup._step_worker())
-
-    assert outcome == ("advance", "replan", "unschedulable_task_graph")
-    assert set(runner.phases_seen) == {"resolver"}
-    [escalated] = _events(sup, "dead_end.escalated")
-    assert escalated["reason"] == "contract"
 
 
 def test_pause_keeps_the_graph_fault_replan_with_no_resolver(tmp_path):
@@ -436,20 +351,21 @@ def _normalised(sup, workspace: Path) -> tuple[list, list]:
     return events, tasks
 
 
-def _run_cycle_flow(tmp_path, repository: str):
+def _run_resolver_flow(tmp_path, repository: str):
     make = _git_workspace if repository == "git" else _bare_workspace
     workspace = make(tmp_path / repository / "ws")
-    sup, runner = _cycle_flow(tmp_path / repository,
-                              _reply(_edit(_repoint("002", []))),
-                              workspace=workspace)
+    sup, runner = _stagnation_flow(tmp_path / repository,
+                                   _reply(_replace_001()),
+                                   worker=_worker_that_finishes_003,
+                                   workspace=workspace)
 
-    outcome = asyncio.run(sup._step_worker())
+    outcome = _drive(sup)
 
-    assert runner.phases_seen[0] == "resolver"
+    assert "resolver" in runner.phases_seen
     assert outcome[1] == "review"
     [resolved] = _events(sup, "dead_end.resolved")
     assert resolved["action"] == "plan_edit"
-    assert _tasks(sup)["002"]["dependsOn"] == []
+    assert _tasks(sup)["002"]["dependsOn"] == ["003"]
     assert "deadEnd" not in _status(sup)
     # the resolver is shown the plan and its history, nothing from git
     resolver_prompt = runner.prompts[runner.phases_seen.index("resolver")]
@@ -459,8 +375,8 @@ def _run_cycle_flow(tmp_path, repository: str):
 
 def test_the_resolver_flow_runs_the_same_with_and_without_a_repository(
         tmp_path):
-    with_git = _normalised(*_run_cycle_flow(tmp_path, "git"))
-    without = _normalised(*_run_cycle_flow(tmp_path, "none"))
+    with_git = _normalised(*_run_resolver_flow(tmp_path, "git"))
+    without = _normalised(*_run_resolver_flow(tmp_path, "none"))
 
     assert [e["type"] for e in without[0]] == [e["type"] for e in with_git[0]]
     assert without[0] == with_git[0], "the same events"

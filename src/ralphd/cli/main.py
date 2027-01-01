@@ -9026,6 +9026,11 @@ def cmd_answer(args):
             "(the run compares the review state key again: a changed state "
             "dispatches the final review, an unchanged one parks again)", res))
         return
+    if res.get("deadEndKind") == "no_selectable":
+        out(args, res, _ruling_note(
+            "answered: the dead-end park is released (the run replans this "
+            "approach once more)", res))
+        return
     if res.get("kind") == "dead_end":
         out(args, res, _ruling_note(
             "answered: the dead-end park is released (the run "
@@ -12868,9 +12873,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "~/.ralphd/config.yaml, else 60")
     s.add_argument("--dead-end", dest="dead_end", default=None,
                    metavar="resolve|pause",
-                   help="what the run does at a graph fault or a stagnation "
+                   help="what the run does at a stagnation "
                         "(v0.41 A): `resolve` (default) hands it to the "
-                        "resolver, `pause` replans as on 0.40. Every other "
+                        "resolver, `pause` replans as on 0.40. Every "
                         "dead end parks in awaiting_input for you. "
                         "Written to job.yaml as `dead_end` with its "
                         "source; `resume --dead-end` changes it")

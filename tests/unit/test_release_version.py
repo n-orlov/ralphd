@@ -136,8 +136,7 @@ DEAD_END_NEEDLES = {
                                      "defer_behind_tasks_cap"],
     "src/ralphd/prompts/resolver.md": ["plan_edit", "petition", "escalate",
                                        "supersedes", "unreachable",
-                                       "no_selectable", "stagnation",
-                                       "validation_exhausted"],
+                                       "stagnation", "validation_exhausted"],
 }
 
 

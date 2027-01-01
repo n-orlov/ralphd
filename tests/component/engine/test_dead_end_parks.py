@@ -1,6 +1,7 @@
-"""PRD v0.46 R1, rows 3 and 4: a task that used up its validation attempts, and
-tasks that wait behind a failed or skipped one, park the run, and the question's
-own commands answer it.
+"""PRD v0.46 R1, rows 3 to 6: a task that used up its validation attempts, tasks
+that wait behind a failed or skipped one, and a second graph fault in one
+approach park the run, and the question's own commands answer it. A first graph
+fault replans and asks nobody.
 
 Every node runs the whole job in this process (`tests/parklib.py`): the real
 loop with scripted hats, the real API, the real `ralphctl`.
@@ -8,9 +9,12 @@ loop with scripted hats, the real API, the real `ralphctl`.
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from ralphd.engine import dead_end, deferral_poll
+from ralphd.engine.state import atomic_write_json
 from tests.covers import covers
 from tests.parklib import (LeftParked, ParkedRun, commands_of,
                            completing_worker, ok, reply, task)
@@ -487,3 +491,184 @@ def test_a_question_quotes_ids_that_the_shell_would_read():
     assert reopen == "ralphctl amend run-1 'a b' --reopen --file <file>"
     assert steer == ("ralphctl steer run-1 'Change the plan: in dependsOn of "
                      "task 002 replace a b with <task id>, or drop it'")
+
+
+# -- rows 5 and 6: a graph fault ---------------------------------------------
+
+# kind: (what task 001 of the first plan depends on, what task 002 of a later
+# plan is made to depend on)
+GRAPH_FAULTS = {"cycle": ("002", "002"), "edge": ("ghost", "ghost")}
+
+
+def said(kind: str, tid: str, behind: str) -> str:
+    """The faulty edge as the question says it."""
+    missing = " (not a task in the plan)" if kind == "edge" else ""
+    return f"task {tid} depends on {behind}{missing}"
+
+
+class GraphHats:
+    """Planning delivers a sound plan of two tasks. `breaks` times, the worker
+    iteration that completes task 001 puts a fault into the plan, by a write
+    planning's lint does not see."""
+
+    def __init__(self, kind: str, *, breaks: int = 1):
+        self.broken = GRAPH_FAULTS[kind][1]
+        self.breaks = breaks
+        self.prompts: list[str] = []
+
+    def plan(self, sup, prompt=""):
+        self.prompts.append(prompt)
+        atomic_write_json(sup.run.root / "plan-proposal.json", {
+            "version": 1, "tasks": [
+                {"id": tid, "title": f"task {tid}", "dependsOn": behind,
+                 "successCriteria": f"task {tid} works"}
+                for tid, behind in (("001", []), ("002", ["001"]))]})
+        return ok({"proposal_path": "plan-proposal.json", "summary": "planned"})
+
+    def work(self, sup, prompt=""):
+        if self.breaks:
+            self.breaks -= 1
+            repoint(sup, "002", self.broken)
+        return completing_worker(sup, prompt)
+
+    def script(self) -> dict:
+        return {"planning": [self.plan], "worker": [self.work]}
+
+
+def faulty_plan(kind: str) -> list[dict]:
+    return [task("001", "pending", GRAPH_FAULTS[kind][0]),
+            task("002", "pending", "001")]
+
+
+def engine_dies(sup, step: str, call: int) -> None:
+    """The engine process dies as it enters `step` for the `call`-th time; a
+    planning step that a resume skips does not count."""
+    real = getattr(sup, step)
+    calls: list[int] = []
+
+    async def enter(*args, **kwargs):
+        if not kwargs.get("skip_planning", args[:1] == (True,)):
+            calls.append(1)
+            if len(calls) == call:
+                raise LeftParked
+        return await real(*args, **kwargs)
+
+    setattr(sup, step, enter)
+
+
+@pytest.mark.parametrize("kind", sorted(GRAPH_FAULTS))
+def test_a_first_graph_fault_replans_the_approach_and_asks_nobody(
+        parked_run, kind):
+    hats = GraphHats(kind, breaks=0)
+    run = parked_run(faulty_plan(kind), hats.script())
+    assert run.sup.cfg.dead_end == "resolve"
+
+    assert run.drive() == "succeeded"
+
+    assert run.parks == []
+    # no resolver: the replan is the first thing dispatched
+    assert run.hats.phases_seen[:2] == ["planning", "worker"]
+    assert "resolver" not in run.hats.phases_seen
+    assert f"001 -> {GRAPH_FAULTS[kind][0]}" in hats.prompts[0]
+    status = run.sup.run.read_status()
+    assert (status["approach"], status["graphFaultApproaches"]) == (1, [1])
+    assert "graphReplan" not in status
+    assert not (run.root / "approaches" / "01").exists()
+    assert run.events("dead_end.detected", "input.parked") == []
+    assert "input_needed" not in [kind_ for kind_, _ in run.wakes()]
+
+
+@pytest.mark.parametrize("kind", sorted(GRAPH_FAULTS))
+def test_a_second_graph_fault_parks_and_an_answer_replans_once_more(
+        parked_run, kind):
+    hats = GraphHats(kind, breaks=1)
+    run = parked_run(faulty_plan(kind), hats.script())
+    woke: list[list[tuple]] = []
+
+    def supervisor(status):
+        woke.append(run.wakes())
+        [answer] = commands_of(status["inputQuestion"])
+        assert answer == ANSWER
+        assert f"answer:  {ANSWER}\n" in run.cli("status", run.id)
+        assert "replans this approach once more" in run.run_printed(answer)
+
+    assert run.drive(supervisor) == "succeeded"
+
+    assert woke == [[("input_needed", "no_selectable_tasks")]]
+    [status] = run.parks
+    question = status["inputQuestion"]
+    assert status["state"] == "awaiting_input"
+    assert (question["kind"], question["deadEndKind"]) == (
+        "dead_end", "no_selectable")
+    assert question["expiresAt"] is None
+    broken = GRAPH_FAULTS[kind][1]
+    for text in (question["saw"], question["text"]):
+        assert said(kind, "002", broken) in text
+    assert question["edges"] == [{"from": "002", "to": broken}]
+    assert question["tasks"] == ["002"]
+    assert ANSWER in question["text"]
+    # the same approach, planned a second time and told the edges again
+    assert len(hats.prompts) == 2
+    assert f"002 -> {broken}" in hats.prompts[1]
+    final = run.sup.run.read_status()
+    assert final["approach"] == 1 and "ending" not in final
+    assert "graphReplan" not in final and "deadEnd" not in final
+    assert not (run.root / "approaches" / "01").exists()
+    assert "resolver" not in run.hats.phases_seen
+
+
+def test_a_first_fault_before_a_restart_counts_and_the_park_survives_one(
+        parked_run):
+    hats = GraphHats("cycle")
+    run = parked_run(faulty_plan("cycle"), hats.script())
+    engine_dies(run.sup, "_step_worker", 2)     # the new plan is there
+    assert run.drive() is None
+    assert run.parks == [] and len(hats.prompts) == 1
+
+    run.restart()
+    assert run.drive() is None          # the second fault parks
+
+    [status] = run.parks
+    assert status["inputQuestion"]["deadEndKind"] == "no_selectable"
+    assert len(hats.prompts) == 1
+
+    run.restart()
+    assert run.drive(lambda status: run.cli("answer", run.id)) == "succeeded"
+    assert len(hats.prompts) == 2
+    assert run.sup.run.read_status()["approach"] == 1
+    assert run.wakes().count(("input_needed", "no_selectable_tasks")) == 1
+
+
+@pytest.mark.parametrize("answered", [False, True])
+def test_a_replan_that_a_restart_cut_off_is_still_made(parked_run, answered):
+    """The engine dies before planning delivers the plan: after a first fault
+    nobody is asked, and after the answer nobody is asked a second time."""
+    hats = GraphHats("cycle", breaks=1 if answered else 0)
+    run = parked_run(faulty_plan("cycle"), hats.script())
+    engine_dies(run.sup, "_step_planning", 2 if answered else 1)
+    answers = [lambda status: run.cli("answer", run.id)] if answered else []
+    assert run.drive(*answers) is None
+    parks = len(run.parks)
+    assert parks == len(answers)
+
+    run.restart()
+    assert run.drive() == "succeeded"
+
+    assert len(run.parks) == parks
+    assert len(hats.prompts) == (2 if answered else 1)
+    assert "graphReplan" not in run.sup.run.read_status()
+
+
+def test_a_run_that_0_45_ended_on_its_task_graph_still_loads(parked_run):
+    run = parked_run(faulty_plan("cycle"))
+    run.sup.run.update_status(
+        state="failed", ending="unschedulable_task_graph", verdict=None,
+        approach=1, graphFaultApproaches=[1],
+        reason="approach 1 produced an unschedulable task graph twice")
+
+    printed = run.cli("status", run.id)
+    status = json.loads(run.cli("--json", "status", run.id))
+
+    assert "failed" in printed
+    assert "unschedulable task graph twice" in printed
+    assert status["ending"] == "unschedulable_task_graph"

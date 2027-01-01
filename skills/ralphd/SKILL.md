@@ -285,6 +285,10 @@ Steering is consumed at the next iteration boundary (`steering.received` →
 `steering.consumed`); `--now` also interrupts the current iteration, which
 throws away that iteration's work — justify it before using it.
 
+A task graph that faults a second time in one approach parks the run
+(`deadEndKind: no_selectable`, the question names the faulty edges); a bare
+`ralphctl answer <run>` replans that approach once more.
+
 A `failed` or `petitioned` task, or a run parked on one (a `dead_end` or
 `petition_hold` park), is reopened with
 `ralphctl amend <run> <task> --reopen --file <ruling>`: the file is the task's

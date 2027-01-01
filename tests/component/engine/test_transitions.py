@@ -606,11 +606,11 @@ def test_the_stagnation_and_graph_fault_guard_conditions_are_declared_and_render
     stag = transitions.guard_condition_note("stagnation_exhausted")
     assert stag and "EVERY approach that stalls" in stag
     graph = transitions.guard_condition_note("unschedulable_task_graph")
-    assert graph and "ending: unschedulable_task_graph" in graph
+    assert graph and "a second one parks the run" in graph
     block = _embedded_block_table_docs()
     assert "| `worker` | worker | both | `replan` | `stagnation_exhausted` |" in block
     assert "| `worker` | worker | both | `replan` | `unschedulable_task_graph` |" in block
-    assert "| `worker` | worker | both | `finishing` | `unschedulable_task_graph` |" in block
+    assert "| `worker` | worker | both | `finishing` | `unschedulable_task_graph` |" not in block
     assert "| `replan` | — | both | `planning` | `graph_fault_excluded_from_charge` |" in block
     assert "Guards whose declared condition is wider than their name" in block
     assert stag in block and graph in block
