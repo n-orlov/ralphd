@@ -173,6 +173,13 @@ def expected(judge: str, answer: str) -> dict:
         "questions": 1, "answers": 1, "wakes": 1}
 
 
+def hats_called(answer: str) -> dict:
+    """How often one undisturbed answer to the review's finding has the judges
+    and the planner run, the review that raised the finding included."""
+    return {"review": 1 if answer == "waive" else 2, "verdict_gate": 0,
+            "planning": int(answer == "next")}
+
+
 @pytest.fixture
 def parked(tmp_path, monkeypatch, capsys):
     return lambda judge: Parked(tmp_path, monkeypatch, capsys, judge)
@@ -274,11 +281,13 @@ def test_an_answer_takes_effect_once_wherever_the_engine_dies(
     restarted engine carries the answer out once. With the original question
     put back it does so only as long as its own record does not say what the
     answer led to: after that the park stands, a recorded cure counts once,
-    and only a fresh answer goes on."""
+    and only a fresh answer goes on. No judge and no planner runs again for it,
+    except that a plan which died with the engine is made anew."""
     dead_end = judge == "dead-end"
     job = (DeadEnd(tmp_path, monkeypatch, capsys) if dead_end
            else Parked(tmp_path, monkeypatch, capsys, judge))
     once = REPLANNED if dead_end else expected(judge, answer)
+    calls = {"planning": 2} if dead_end else hats_called(answer)
     argv = ANSWERS.get(answer, ())
     run, parked = job.run, job.run.sup.run.read_status()
     stood = count = 0
@@ -298,9 +307,10 @@ def test_an_answer_takes_effect_once_wherever_the_engine_dies(
 
         assert run.drive(supervisor) is None
         pending = "answered" in run.sup.run.read_answers()
-        effective = (not pending
-                     or "carriedOutAnswer" in run.sup.run.read_tasks()
-                     or run.sup.run.read_status()["state"] == "succeeded")
+        ended = run.sup.run.read_status()["state"] == "succeeded"
+        effective = (not pending or ended
+                     or "carriedOutAnswer" in run.sup.run.read_tasks())
+        at_death = dict(job.calls)
         if question == "put back":
             put_back(run, parked)
         if question == "gone" or not effective:
@@ -308,10 +318,19 @@ def test_an_answer_takes_effect_once_wherever_the_engine_dies(
             assert run.drive() == "succeeded", (count, made)
             assert job.result() == once, (count, made)
             assert "answered" not in run.sup.run.read_answers()
+            due = dict(calls)
+            if answer == "next" and not effective:
+                # a planner that had run by then left no plan in the record
+                due["planning"] += at_death["planning"]
+            if ended:       # a run started again after its end is reviewed
+                due["review"] += 1
+            assert job.calls == due, (count, made)
             continue
 
         stood += 1
         stands(job, parked)
+        if not dead_end:
+            assert job.calls == {**calls, "review": 1}, (count, made)
         if answer == "cure":
             result = job.result()
             assert {k: result[k] for k in (
@@ -330,6 +349,7 @@ def test_an_answer_takes_effect_once_wherever_the_engine_dies(
             again |= {"waivers": once["waivers"] + ["requirement A"],
                       "rulings": once["rulings"] * 2}
         assert job.result() == {**once, **again}, (count, made)
+        assert job.calls == calls, (count, made)
     assert count > 5
     assert stood or question == "gone"
 
@@ -366,6 +386,47 @@ def test_a_cure_of_the_gate_an_answer_led_to_is_counted_once(
     assert run.drive(*[job.answer(*WAIVE)] * (question == "put back")) == (
         "succeeded")
     assert job.result() == once
+    # both judges once before the cure and once after it, and in a phased run
+    # once more at the end
+    judged = 3 if judge == "phase-gate" else 2
+    assert job.calls == {
+        "review": judged, "verdict_gate": judged, "planning": 0}
+
+
+@pytest.mark.parametrize("judge,answer", [
+    ("review", "cure"), ("review-before-the-gate", "cure"),
+    ("review", "waive")])
+def test_open_work_comes_before_the_judge_whose_question_was_answered(
+        parked, judge, answer):
+    """The engine dies right after it dropped the answer, before any work that
+    the answer led to. The judge saw that work open already: it is asked again
+    once the work is done, not before."""
+    job = parked(judge)
+    run = job.run
+    if answer == "waive":       # a task that holds the end of the run back
+        data = run.sup.run.read_tasks()
+        data["tasks"].append(task("002", origin="steer"))
+        run.sup.run.write_tasks(data)
+    forget = run.sup.run.forget_answer
+
+    def dropped(seal):
+        forget(seal)
+        raise LeftParked
+
+    run.sup.run.forget_answer = dropped
+    assert run.drive(job.answer(*ANSWERS[answer])) is None
+    seen = len(run.hats.phases_seen)
+    assert job.calls["review"] == 1
+
+    run.restart()
+    assert run.drive() == "succeeded"
+
+    assert run.hats.phases_seen[seen] == "worker"
+    assert job.calls == {
+        "review": 2, "planning": 0,
+        "verdict_gate": int(judge == "review-before-the-gate")}
+    assert set(run.statuses().values()) == {"completed"}
+    assert job.result()["cures"] == int(answer == "cure")
 
 
 def dies_at(owner, name: str, when=lambda *args, **kwargs: True) -> None:

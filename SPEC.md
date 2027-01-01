@@ -1609,9 +1609,11 @@ park again, whatever question `status.json` shows after a restart: that question
 stands, and only a fresh answer goes on. Apart from that, a restart finishes a
 cure found there at once, park or no park: its round, lineage entry, event and
 pre-review gate are made up for, each once, and its tasks are never inserted
-again. Without a park a final verdict named there still ends the run. A final
-peer gate whose verdict was lost with the engine judges again. After a restart the
-engine releases a park, or carries out its answer, only by this entry:
+again. Without a park a final verdict named there still ends the run, and open
+tasks go to the worker before the judge whose question was answered is asked
+again. A final peer gate whose verdict was lost with the engine judges again.
+After a restart the engine releases a park, or carries out its answer, only by
+this entry:
 `status.json` and the event log, which the job can write, release nothing. An
 engine resumed over a park of any kind emits an `input.parked` or an
 `input.answered` that the log is missing, and when the entry matches the question

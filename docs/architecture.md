@@ -3321,8 +3321,9 @@ logic itself lives entirely engine-side and needs no CLI/API cooperation.
 - **Resuming a run paused by `rejected_incurable` (task 007, requirement B,
   #111).** *(v0.36 requirement B folded this edge into the one rejection ladder:
   an incurable finding now parks as `operator_input_needed` in `awaiting_input`,
-  and `_paused_awaiting_operator_input_needed_ruling` routes its resume. What
-  follows describes the 0.35 edge, which a 0.35 run directory can still hold.)*
+  and `_paused_awaiting_operator_input_needed_ruling` routes its resume, unless
+  the task record names an accepted answer and holds open tasks: those go to
+  `worker` first. What follows describes the 0.35 edge, which a 0.35 run directory can still hold.)*
   The `review -> review` `rejected_incurable` edge (task 006) parks
   the run on `self._pause` awaiting an operator ruling, and that pause is an
   in-memory `asyncio.Event`: a container restart while it is held loses it

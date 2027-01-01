@@ -906,8 +906,6 @@ class LoopSupervisor:
         # whether a prior process had started on it (`_spend_answer`).
         self._carrying_out: str | None = None
         self._carried_out_again = False
-        # Whether this episode's opening made up for a recorded cure.
-        self._finished_recorded_cure = False
         # v0.42 B.3: the kind of the opening park an `amend --reopen` ruling
         # released before `_resume_point` ran (`_release_park_for_reopened`).
         self._opening_park_released_by_reopen: str | None = None
@@ -2582,7 +2580,14 @@ class LoopSupervisor:
         else:
             self._take_cure_pass(approach)
         self._spend_answer()
-        self._finished_recorded_cure = True
+
+    def _answer_left_work(self) -> bool:
+        """Whether the task record names an answer and holds open tasks: the
+        escalation that answer settled waits for no ruling any more, so the
+        judge has nothing to look at before that work is done."""
+        data = self.run.read_tasks()
+        return self.CARRIED_OUT_KEY in data and not all(
+            state.task_is_terminal(t) for t in data.get("tasks") or [])
 
     def _replan_answered(self, entry: dict, approach) -> bool:
         """Whether the replan this answer chose had reached planning on the
@@ -5950,14 +5955,6 @@ class LoopSupervisor:
                     "is parked in awaiting_input; keeping the question and "
                     "waiting for an answer"))
             return approach, False, "paused"
-        if self._finished_recorded_cure:
-            self.run.emit(
-                "log",
-                message=(
-                    f"resuming existing run-dir state: approach {approach} "
-                    "has the cure tasks of an accepted answer; re-entering "
-                    "the worker"))
-            return approach, True, "worker"
         if self._archived_approach_awaiting_replan(approach):
             self.run.emit(
                 "log",
@@ -5986,6 +5983,14 @@ class LoopSupervisor:
                     "episode was killed; resuming directly into review "
                     "instead of re-entering worker over already-completed work"))
             return approach, False, "review"
+        if self._answer_left_work():
+            self.run.emit(
+                "log",
+                message=(
+                    f"resuming existing run-dir state: approach {approach} "
+                    "has open work from an accepted answer; re-entering "
+                    "the worker"))
+            return approach, True, "worker"
         if self._paused_awaiting_incurable_ruling(approach):
             self.run.emit(
                 "log",

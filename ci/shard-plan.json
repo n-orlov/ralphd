@@ -782,7 +782,7 @@
     "tests/component/engine/test_absolute_timestamps.py": 3.69,
     "tests/component/engine/test_accepted_answers.py": 2.5,
     "tests/component/engine/test_answer_outcomes.py": 17.81,
-    "tests/component/engine/test_answers_survive_a_death.py": 4.1,
+    "tests/component/engine/test_answers_survive_a_death.py": 4.4,
     "tests/component/engine/test_anthropic_compatible_routing.py": 3.03,
     "tests/component/engine/test_approach_progress_context.py": 0.8,
     "tests/component/engine/test_approach_start_head_persistence.py": 7.37,
@@ -6059,15 +6059,63 @@
      "class": "light",
      "recorded_seconds": 239.8,
      "modules": [
-      "tests/component/cli/test_callbacks_payload.py",
-      "tests/component/cli/test_cli_model_per_hat.py",
-      "tests/component/distributed/test_dist_enrolment_crashes.py",
-      "tests/component/distributed/test_dist_launcher_evidence.py",
-      "tests/component/distributed/test_dist_structure_principals.py",
-      "tests/component/engine/test_anthropic_compatible_routing.py",
-      "tests/component/engine/test_input_timeout.py",
-      "tests/component/engine/test_sibling_cleanup_guidance.py",
-      "tests/component/spend/test_spend_provider_counters.py"
+      "tests/component/distributed/test_dist_worker_listener.py",
+      "tests/component/distributed/test_dist_worker_trim_pace_owed.py",
+      "tests/component/docs/test_ratchet_area_guards.py",
+      "tests/component/hub/test_hub_steer_now_interrupt.py",
+      "tests/component/judges/test_duplicate_petition_findings.py",
+      "tests/component/judges/test_peer_plan_review_gate.py",
+      "tests/component/spend/test_spend_reflection.py"
+     ],
+     "nodes": [
+      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_record_it_did_not_recover[accepted-assignment-finish]",
+      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_record_it_did_not_recover[accepted-assignment-live]",
+      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_record_it_did_not_recover[base-command-hello]",
+      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_record_it_did_not_recover[base-command-start]",
+      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_record_it_did_not_recover[base-first_assignment-accept]",
+      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_record_it_did_not_recover[base-first_assignment-record]",
+      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_record_it_did_not_recover[base-first_assignment-start]",
+      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_record_it_did_not_recover[base-source-start]",
+      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_record_it_did_not_recover[base-watermark-hello]",
+      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_record_it_did_not_recover[base-watermark-start]",
+      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_record_it_did_not_recover[base-watermark-trim]",
+      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_record_it_did_not_recover[held-watermark-start]",
+      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_record_it_did_not_recover[logged-evidence-carry]",
+      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_record_it_did_not_recover[logged-evidence-hello]",
+      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_record_it_did_not_recover[logged-evidence-log]",
+      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_record_it_did_not_recover[logged-evidence-start]",
+      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_record_it_did_not_recover[running-assignment-finish]",
+      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_record_it_did_not_recover[running-assignment-record]",
+      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_record_it_did_not_recover[running-assignment-start]",
+      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_excuses_a_changed_buffer_only_by_a_sync_that_it_needs[a_record-durable]",
+      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_excuses_a_changed_buffer_only_by_a_sync_that_it_needs[a_record-not_durable]",
+      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_excuses_a_changed_buffer_only_by_a_sync_that_it_needs[another_directory-not_durable]",
+      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_excuses_a_changed_buffer_only_by_a_sync_that_it_needs[its_directory-durable]",
+      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_excuses_a_changed_buffer_only_by_a_sync_that_it_needs[the_buffer_of_another_run-not_durable]",
+      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_excuses_a_changed_buffer_only_by_a_sync_that_it_needs[the_directory_above_it-durable]",
+      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_excuses_a_changed_buffer_only_by_a_sync_that_it_needs[the_file-not_durable]",
+      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_excuses_a_changed_buffer_only_by_a_sync_that_it_needs[the_state_directory-not_durable]",
+      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_excuses_a_sync_above_only_where_its_own_entry_is_owed[both-assignments-bytes_not_synced]",
+      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_excuses_a_sync_above_only_where_its_own_entry_is_owed[both-root-bytes_synced]",
+      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_excuses_a_sync_above_only_where_its_own_entry_is_owed[both-state-bytes_synced]",
+      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_excuses_a_sync_above_only_where_its_own_entry_is_owed[root-assignments-bytes_synced]",
+      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_excuses_a_sync_above_only_where_its_own_entry_is_owed[root-root-bytes_synced]",
+      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_excuses_a_sync_above_only_where_its_own_entry_is_owed[root-state-bytes_synced]",
+      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_excuses_a_sync_above_only_where_its_own_entry_is_owed[state-assignments-bytes_not_synced]",
+      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_excuses_a_sync_above_only_where_its_own_entry_is_owed[state-root-bytes_not_synced]",
+      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_excuses_a_sync_above_only_where_its_own_entry_is_owed[state-state-bytes_synced]",
+      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_finds_a_use_that[appends_before_a_sync_of_another_directory]",
+      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_finds_a_use_that[appends_before_the_list_of_the_events]",
+      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_finds_a_use_that[appends_before_the_look_of_the_events]",
+      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_finds_a_use_that[appends_before_the_look_of_the_state]",
+      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_finds_a_use_that[appends_before_the_sync_of_the_file]",
+      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_finds_a_use_that[changes_the_file]",
+      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_finds_a_use_that[drops_the_torn_line_without_an_append]",
+      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_finds_a_use_that[tries_again]",
+      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_finds_a_use_that[trusts_its_memory]",
+      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_finds_a_use_that[writes_before_a_sync_of_a_record]",
+      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_finds_a_use_that[writes_before_a_sync_of_the_directory_above_it]",
+      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_finds_a_use_that[writes_before_it_looks]"
      ]
     },
     {
@@ -6075,33 +6123,19 @@
      "class": "light",
      "recorded_seconds": 239.8,
      "modules": [
-      "tests/component/cli/test_cli_logs_dead_run.py",
-      "tests/component/docs/test_ratchet_area_guards.py",
-      "tests/component/engine/test_deferred_wait_wake_task028a.py",
-      "tests/component/engine/test_mockagent_hats.py",
-      "tests/component/engine/test_undefer_surfaces.py",
-      "tests/component/judges/test_duplicate_petition_findings.py",
-      "tests/component/judges/test_peer_plan_review_gate.py"
+      "tests/component/cli/test_callbacks_payload.py",
+      "tests/component/distributed/test_dist_schedules_01.py",
+      "tests/component/distributed/test_dist_schedules_09.py",
+      "tests/component/engine/test_budget_warning_event.py",
+      "tests/component/engine/test_git_sink_gate_default_and_active_hook.py",
+      "tests/component/engine/test_mockmodel_faults.py",
+      "tests/component/engine/test_review_probes.py",
+      "tests/component/judges/test_sibling_prompt.py",
+      "tests/component/judges/test_uncorroborated_claim_three_strike_task006.py"
      ]
     },
     {
      "id": "component-003",
-     "class": "light",
-     "recorded_seconds": 239.8,
-     "modules": [
-      "tests/component/cli/test_cli_doctor_enriched.py",
-      "tests/component/cli/test_cli_launch_lock.py",
-      "tests/component/distributed/test_dist_guards_causes.py",
-      "tests/component/distributed/test_dist_loopback.py",
-      "tests/component/distributed/test_dist_tlsproxy_role.py",
-      "tests/component/engine/test_claude_transcript_parity.py",
-      "tests/component/engine/test_principal_answer.py",
-      "tests/component/engine/test_request_headers.py",
-      "tests/component/judges/test_petition_hold_report.py"
-     ]
-    },
-    {
-     "id": "component-004",
      "class": "light",
      "recorded_seconds": 239.8,
      "modules": [
@@ -6111,7 +6145,7 @@
       "tests/component/distributed/test_dist_stream_viewers.py",
       "tests/component/engine/test_plan_ingestion.py",
       "tests/component/judges/test_criteria_amendment.py",
-      "tests/component/judges/test_sibling_prompt.py"
+      "tests/component/spend/test_spend_provider_counters.py"
      ],
      "nodes": [
       "tests/component/distributed/test_dist_structure_named.py::test_a_callee_only_named_is_reported[client.cli._read>client.views.iteration-0]",
@@ -6315,31 +6349,15 @@
      ]
     },
     {
-     "id": "component-005",
-     "class": "light",
-     "recorded_seconds": 239.8,
-     "modules": [
-      "tests/component/cli/test_cli_retry.py",
-      "tests/component/cli/test_cli_status_dead_run.py",
-      "tests/component/distributed/test_dist_closed_directories.py",
-      "tests/component/distributed/test_dist_closed_socket.py",
-      "tests/component/distributed/test_dist_resume.py",
-      "tests/component/distributed/test_dist_schedules_25.py",
-      "tests/component/docs/test_spec_state_surface.py",
-      "tests/component/judges/test_confirmed_petition_incurable_remainder.py",
-      "tests/component/judges/test_verify_no_verdict.py"
-     ]
-    },
-    {
-     "id": "component-006",
+     "id": "component-004",
      "class": "light",
      "recorded_seconds": 239.8,
      "modules": [
       "tests/component/container/test_engine_uid_boundary.py",
       "tests/component/distributed/test_dist_guards_refusals.py",
       "tests/component/engine/test_provider_wire_declarations.py",
-      "tests/component/engine/test_reflect_tail_budget.py",
-      "tests/component/engine/test_stub_shims.py"
+      "tests/component/engine/test_stub_shims.py",
+      "tests/component/judges/test_petition_hold_report.py"
      ],
      "nodes": [
       "tests/component/distributed/test_dist_worker_fault_pairs_trim_send.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_that_a_late_trim_left_unrecovered[longer_held-trim_later-send-1of6]",
@@ -6355,19 +6373,50 @@
      ]
     },
     {
+     "id": "component-005",
+     "class": "light",
+     "recorded_seconds": 239.8,
+     "modules": [
+      "tests/component/cli/test_cli_model_per_hat.py",
+      "tests/component/distributed/test_dist_drain_states.py",
+      "tests/component/distributed/test_dist_schedules_16.py",
+      "tests/component/distributed/test_dist_transport.py",
+      "tests/component/engine/test_codex_normaliser.py",
+      "tests/component/engine/test_d1_real_pirunner_active_iteration_reads_within_cap.py",
+      "tests/component/engine/test_git_sink_secret_guard.py",
+      "tests/component/hub/test_llm_header_visibility.py",
+      "tests/component/judges/test_criteria_amendment_authority.py"
+     ]
+    },
+    {
+     "id": "component-006",
+     "class": "light",
+     "recorded_seconds": 239.8,
+     "modules": [
+      "tests/component/cli/test_cli_namespace_record.py",
+      "tests/component/cli/test_run_endpoint.py",
+      "tests/component/cli/test_tasks_stale_cli.py",
+      "tests/component/distributed/test_dist_manifest_limit.py",
+      "tests/component/docs/test_hermetic_environment.py",
+      "tests/component/engine/test_flow_happy_path.py",
+      "tests/component/engine/test_operator_abort_carve_out.py",
+      "tests/component/spend/test_endpoint_billing.py"
+     ]
+    },
+    {
      "id": "component-007",
      "class": "light",
      "recorded_seconds": 239.8,
      "modules": [
-      "tests/component/distributed/test_dist_format_marks.py",
-      "tests/component/distributed/test_dist_schedules_01.py",
-      "tests/component/distributed/test_dist_schedules_09.py",
-      "tests/component/docs/test_llm_profile_examples.py",
-      "tests/component/engine/test_mockmodel_faults.py",
-      "tests/component/engine/test_review_probes.py",
+      "tests/component/cli/test_cli_resume_order.py",
+      "tests/component/distributed/test_dist_durable_looks.py",
+      "tests/component/distributed/test_l2_images.py",
+      "tests/component/docs/conformance/test_name_claims.py",
+      "tests/component/engine/test_commit_scan_hook_hit_fault_pause.py",
+      "tests/component/engine/test_contract_ladder_run_record.py",
+      "tests/component/engine/test_planning_death_terminal_reason.py",
       "tests/component/install/test_cli_skills.py",
-      "tests/component/judges/test_uncorroborated_claim_three_strike_task006.py",
-      "tests/component/spend/test_spend_provider_display.py"
+      "tests/component/judges/test_rejection_ladder.py"
      ]
     },
     {
@@ -6375,51 +6424,27 @@
      "class": "light",
      "recorded_seconds": 239.8,
      "modules": [
-      "tests/component/distributed/test_dist_history_pilot.py",
-      "tests/component/distributed/test_dist_refusal_matrix_stop.py",
-      "tests/component/distributed/test_dist_stream_logs.py",
-      "tests/component/docs/test_shard_class_labels.py",
-      "tests/component/engine/test_codex_normaliser.py",
-      "tests/component/engine/test_deadline.py",
-      "tests/component/engine/test_harness_precedence.py",
-      "tests/component/engine/test_operator_abort_carve_out.py",
-      "tests/component/judges/test_criteria_amendment_authority.py"
+      "tests/component/cli/test_cli_retry.py",
+      "tests/component/distributed/test_dist_closed_directories.py",
+      "tests/component/distributed/test_dist_guards_verdicts.py",
+      "tests/component/distributed/test_dist_history_reads.py",
+      "tests/component/distributed/test_dist_lock_and_durable.py",
+      "tests/component/engine/test_deferred_pin_task024.py"
+     ],
+     "nodes": [
+      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_held-trim_while_appending-hello]",
+      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_held-trim_while_appending-look_up]",
+      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_held-trim_while_appending-trim_later-3of6]",
+      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_held-trim_while_appending-trim_later-6of6]",
+      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_started-trim_while_appending-trim_while_appending-2of4]",
+      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_torn-trim_while_appending-hello-2of2]",
+      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_torn-trim_while_appending-look_up]",
+      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_torn-trim_while_appending-trim]",
+      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_torn-trim_while_appending-trim_while_appending-4of4]"
      ]
     },
     {
      "id": "component-009",
-     "class": "light",
-     "recorded_seconds": 239.8,
-     "modules": [
-      "tests/component/distributed/test_dist_admin.py",
-      "tests/component/distributed/test_dist_history_iterations.py",
-      "tests/component/distributed/test_dist_version2.py",
-      "tests/component/distributed/test_distfake_engine_commands.py",
-      "tests/component/engine/test_deferred_pin_task024.py",
-      "tests/component/engine/test_pre_review_gate.py",
-      "tests/component/hub/test_hub_iteration_row_cache.py",
-      "tests/component/hub/test_hub_log_tail_cache.py",
-      "tests/component/judges/test_verify.py"
-     ]
-    },
-    {
-     "id": "component-010",
-     "class": "light",
-     "recorded_seconds": 239.8,
-     "modules": [
-      "tests/component/distributed/test_dist_client_writes.py",
-      "tests/component/distributed/test_dist_schedules_08.py",
-      "tests/component/docs/test_allure_report_script.py",
-      "tests/component/engine/test_docker_proxy_labels.py",
-      "tests/component/engine/test_endpoint_billing_loop.py",
-      "tests/component/engine/test_git_sink_gate_default_and_active_hook.py",
-      "tests/component/engine/test_notifier_env_isolation.py",
-      "tests/component/engine/test_progress_budget_task013.py",
-      "tests/component/judges/test_phase_gate_cure.py"
-     ]
-    },
-    {
-     "id": "component-011",
      "class": "light",
      "recorded_seconds": 239.8,
      "modules": [
@@ -6428,10 +6453,42 @@
       "tests/component/distributed/test_dist_schedules_36.py",
       "tests/component/distributed/test_dist_turns_sending_order.py",
       "tests/component/engine/test_model_id_recorded.py",
-      "tests/component/engine/test_reflect_engine_cutoff.py",
       "tests/component/engine/test_status_max_approaches.py",
+      "tests/component/judges/test_confirmed_petition_incurable_remainder.py",
       "tests/component/judges/test_h5_peer_gate_deadline.py",
       "tests/component/judges/test_unsatisfiable_criteria.py"
+     ]
+    },
+    {
+     "id": "component-010",
+     "class": "light",
+     "recorded_seconds": 239.8,
+     "modules": [
+      "tests/component/cli/test_cli_doctor_enriched.py",
+      "tests/component/cli/test_cli_launch_lock.py",
+      "tests/component/distributed/test_dist_format_marks.py",
+      "tests/component/distributed/test_dist_loopback.py",
+      "tests/component/distributed/test_dist_tlsproxy_role.py",
+      "tests/component/docs/test_allure_report_script.py",
+      "tests/component/engine/test_claude_transcript_parity.py",
+      "tests/component/engine/test_docker_proxy.py",
+      "tests/component/engine/test_request_headers.py"
+     ]
+    },
+    {
+     "id": "component-011",
+     "class": "light",
+     "recorded_seconds": 239.8,
+     "modules": [
+      "tests/component/cli/test_cli_repair.py",
+      "tests/component/distributed/test_dist_guards_causes.py",
+      "tests/component/distributed/test_dist_ledger_barriers.py",
+      "tests/component/distributed/test_dist_version2_crashes.py",
+      "tests/component/distributed/test_dist_worker_trim_turns_links.py",
+      "tests/component/engine/test_reflect_engine_cutoff.py",
+      "tests/component/hub/test_hub_iteration_row_cache.py",
+      "tests/component/hub/test_hub_undefer_route_missing.py",
+      "tests/component/judges/test_verify.py"
      ]
     },
     {
@@ -6439,63 +6496,15 @@
      "class": "light",
      "recorded_seconds": 239.8,
      "modules": [
-      "tests/component/distributed/test_dist_transport.py",
-      "tests/component/distributed/test_dist_worker_listener.py",
-      "tests/component/distributed/test_dist_worker_trim_pace_owed.py",
-      "tests/component/engine/test_docker_proxy.py",
-      "tests/component/engine/test_planning_death_terminal_reason.py",
-      "tests/component/judges/test_rejection_ladder.py",
-      "tests/component/spend/test_spend_reflection.py"
-     ],
-     "nodes": [
-      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_record_it_did_not_recover[accepted-assignment-finish]",
-      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_record_it_did_not_recover[accepted-assignment-live]",
-      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_record_it_did_not_recover[base-command-hello]",
-      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_record_it_did_not_recover[base-command-start]",
-      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_record_it_did_not_recover[base-first_assignment-accept]",
-      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_record_it_did_not_recover[base-first_assignment-record]",
-      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_record_it_did_not_recover[base-first_assignment-start]",
-      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_record_it_did_not_recover[base-source-start]",
-      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_record_it_did_not_recover[base-watermark-hello]",
-      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_record_it_did_not_recover[base-watermark-start]",
-      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_record_it_did_not_recover[base-watermark-trim]",
-      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_record_it_did_not_recover[held-watermark-start]",
-      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_record_it_did_not_recover[logged-evidence-carry]",
-      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_record_it_did_not_recover[logged-evidence-hello]",
-      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_record_it_did_not_recover[logged-evidence-log]",
-      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_record_it_did_not_recover[logged-evidence-start]",
-      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_record_it_did_not_recover[running-assignment-finish]",
-      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_record_it_did_not_recover[running-assignment-record]",
-      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_record_it_did_not_recover[running-assignment-start]",
-      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_excuses_a_changed_buffer_only_by_a_sync_that_it_needs[a_record-durable]",
-      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_excuses_a_changed_buffer_only_by_a_sync_that_it_needs[a_record-not_durable]",
-      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_excuses_a_changed_buffer_only_by_a_sync_that_it_needs[another_directory-not_durable]",
-      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_excuses_a_changed_buffer_only_by_a_sync_that_it_needs[its_directory-durable]",
-      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_excuses_a_changed_buffer_only_by_a_sync_that_it_needs[the_buffer_of_another_run-not_durable]",
-      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_excuses_a_changed_buffer_only_by_a_sync_that_it_needs[the_directory_above_it-durable]",
-      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_excuses_a_changed_buffer_only_by_a_sync_that_it_needs[the_file-not_durable]",
-      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_excuses_a_changed_buffer_only_by_a_sync_that_it_needs[the_state_directory-not_durable]",
-      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_excuses_a_sync_above_only_where_its_own_entry_is_owed[both-assignments-bytes_not_synced]",
-      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_excuses_a_sync_above_only_where_its_own_entry_is_owed[both-root-bytes_synced]",
-      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_excuses_a_sync_above_only_where_its_own_entry_is_owed[both-state-bytes_synced]",
-      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_excuses_a_sync_above_only_where_its_own_entry_is_owed[root-assignments-bytes_synced]",
-      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_excuses_a_sync_above_only_where_its_own_entry_is_owed[root-root-bytes_synced]",
-      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_excuses_a_sync_above_only_where_its_own_entry_is_owed[root-state-bytes_synced]",
-      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_excuses_a_sync_above_only_where_its_own_entry_is_owed[state-assignments-bytes_not_synced]",
-      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_excuses_a_sync_above_only_where_its_own_entry_is_owed[state-root-bytes_not_synced]",
-      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_excuses_a_sync_above_only_where_its_own_entry_is_owed[state-state-bytes_synced]",
-      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_finds_a_use_that[appends_before_a_sync_of_another_directory]",
-      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_finds_a_use_that[appends_before_the_list_of_the_events]",
-      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_finds_a_use_that[appends_before_the_look_of_the_events]",
-      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_finds_a_use_that[appends_before_the_look_of_the_state]",
-      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_finds_a_use_that[appends_before_the_sync_of_the_file]",
-      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_finds_a_use_that[changes_the_file]",
-      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_finds_a_use_that[drops_the_torn_line_without_an_append]",
-      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_finds_a_use_that[tries_again]",
-      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_finds_a_use_that[trusts_its_memory]",
-      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_finds_a_use_that[writes_before_a_sync_of_a_record]",
-      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_finds_a_use_that[writes_before_a_sync_of_the_directory_above_it]",
-      "tests/component/distributed/test_dist_worker_fault_pairs.py::test_the_judge_finds_a_use_that[writes_before_it_looks]"
+      "tests/component/distributed/test_dist_client_writes.py",
+      "tests/component/distributed/test_dist_schedules_08.py",
+      "tests/component/engine/test_docker_proxy_labels.py",
+      "tests/component/engine/test_endpoint_billing_loop.py",
+      "tests/component/engine/test_notifier_env_isolation.py",
+      "tests/component/engine/test_principal_answer.py",
+      "tests/component/engine/test_progress_budget_task013.py",
+      "tests/component/engine/test_reflect_tail_budget.py",
+      "tests/component/judges/test_phase_gate_cure.py"
      ]
     },
     {
@@ -6503,15 +6512,13 @@
      "class": "light",
      "recorded_seconds": 239.8,
      "modules": [
-      "tests/component/cli/test_cli_start_on_event.py",
-      "tests/component/distributed/test_dist_catalogue_store.py",
-      "tests/component/distributed/test_dist_controller_queries.py",
-      "tests/component/distributed/test_dist_guards_assignment.py",
-      "tests/component/distributed/test_dist_judgement_order.py",
-      "tests/component/distributed/test_dist_single_box.py",
-      "tests/component/distributed/test_dist_worker_pace_runs.py",
-      "tests/component/docs/test_area_table.py",
-      "tests/component/hub/test_tail_whole_call_read_bound.py"
+      "tests/component/cli/test_cli_logs_dead_run.py",
+      "tests/component/cli/test_cli_status_other_run.py",
+      "tests/component/container/test_privsep_record_write.py",
+      "tests/component/engine/test_deferred_wait_wake_task028a.py",
+      "tests/component/engine/test_mockagent_hats.py",
+      "tests/component/engine/test_undefer_surfaces.py",
+      "tests/component/judges/test_petitioned_settled.py"
      ]
     },
     {
@@ -6519,15 +6526,15 @@
      "class": "light",
      "recorded_seconds": 239.8,
      "modules": [
-      "tests/component/cli/test_cli_status_other_run.py",
-      "tests/component/container/test_privsep_record_write.py",
-      "tests/component/distributed/test_dist_drain_states.py",
-      "tests/component/distributed/test_dist_schedules_16.py",
-      "tests/component/engine/test_budget_warning_event.py",
-      "tests/component/engine/test_d1_real_pirunner_active_iteration_reads_within_cap.py",
-      "tests/component/engine/test_git_sink_secret_guard.py",
-      "tests/component/hub/test_llm_header_visibility.py",
-      "tests/component/judges/test_petitioned_settled.py"
+      "tests/component/distributed/test_dist_controller_kills.py",
+      "tests/component/distributed/test_dist_guards_assignment.py",
+      "tests/component/distributed/test_dist_history_artifacts.py",
+      "tests/component/distributed/test_dist_hold_stop_barriers.py",
+      "tests/component/distributed/test_dist_schedules_31.py",
+      "tests/component/docs/test_llm_profile_examples.py",
+      "tests/component/docs/test_mutation_compare.py",
+      "tests/component/engine/test_toolchain_sibling_guidance.py",
+      "tests/component/judges/test_judge_no_verdict_park.py"
      ]
     },
     {
@@ -6535,14 +6542,15 @@
      "class": "light",
      "recorded_seconds": 239.7,
      "modules": [
-      "tests/component/cli/test_cli_namespace_record.py",
-      "tests/component/cli/test_run_endpoint.py",
-      "tests/component/cli/test_tasks_stale_cli.py",
-      "tests/component/distributed/test_dist_manifest_limit.py",
-      "tests/component/docs/test_hermetic_environment.py",
-      "tests/component/engine/test_cured_when.py",
-      "tests/component/engine/test_flow_happy_path.py",
-      "tests/component/spend/test_endpoint_billing.py"
+      "tests/component/cli/test_cli_status_dead_run.py",
+      "tests/component/distributed/test_dist_closed_socket.py",
+      "tests/component/distributed/test_dist_l2_publish.py",
+      "tests/component/distributed/test_dist_resume.py",
+      "tests/component/distributed/test_dist_schedules_25.py",
+      "tests/component/docs/test_area_table.py",
+      "tests/component/docs/test_spec_state_surface.py",
+      "tests/component/judges/test_pause_ruling_release_sequence.py",
+      "tests/component/judges/test_verify_no_verdict.py"
      ]
     },
     {
@@ -6550,14 +6558,14 @@
      "class": "light",
      "recorded_seconds": 239.7,
      "modules": [
-      "tests/component/cli/test_cli_resume_order.py",
-      "tests/component/distributed/test_dist_durable_looks.py",
-      "tests/component/distributed/test_dist_l2_publish.py",
-      "tests/component/distributed/test_l2_images.py",
-      "tests/component/docs/conformance/test_name_claims.py",
-      "tests/component/docs/test_mutation_compare.py",
-      "tests/component/engine/test_commit_scan_hook_hit_fault_pause.py",
-      "tests/component/engine/test_contract_ladder_run_record.py",
+      "tests/component/distributed/test_dist_admin.py",
+      "tests/component/distributed/test_dist_history_iterations.py",
+      "tests/component/distributed/test_dist_version2.py",
+      "tests/component/distributed/test_distfake_engine_commands.py",
+      "tests/component/engine/test_anthropic_compatible_routing.py",
+      "tests/component/engine/test_cured_when.py",
+      "tests/component/engine/test_pre_review_gate.py",
+      "tests/component/hub/test_hub_log_tail_cache.py",
       "tests/component/install/test_skills_placement_detection.py"
      ]
     },
@@ -6566,15 +6574,15 @@
      "class": "light",
      "recorded_seconds": 239.7,
      "modules": [
-      "tests/component/distributed/test_dist_controller_kills.py",
-      "tests/component/distributed/test_dist_history_artifacts.py",
-      "tests/component/distributed/test_dist_hold_stop_barriers.py",
-      "tests/component/distributed/test_dist_schedules_31.py",
-      "tests/component/engine/test_toolchain_sibling_guidance.py",
-      "tests/component/engine/test_worker_verdict_recovery.py",
-      "tests/component/judges/test_judge_no_verdict_park.py",
+      "tests/component/distributed/test_dist_commands.py",
+      "tests/component/distributed/test_dist_history_turns.py",
+      "tests/component/distributed/test_dist_shipped_surface.py",
+      "tests/component/distributed/test_dist_worker_trim_pace_last.py",
+      "tests/component/engine/test_iteration_cancellation_contained.py",
+      "tests/component/judges/test_peer_verdict_gate.py",
       "tests/component/judges/test_review_criteria_reverification.py",
-      "tests/component/judges/test_verified_unchanged_blockers.py"
+      "tests/component/judges/test_verdict_gate.py",
+      "tests/component/spend/test_spend_provider_interrupt.py"
      ]
     },
     {
@@ -6582,19 +6590,47 @@
      "class": "light",
      "recorded_seconds": 239.7,
      "modules": [
-      "tests/component/distributed/test_dist_guards_verdicts.py",
-      "tests/component/distributed/test_dist_schedules_07.py",
-      "tests/component/distributed/test_dist_schedules_10.py",
-      "tests/component/docs/conformance/test_spec_sections.py",
-      "tests/component/docs/test_collection_timeout_guard.py",
+      "tests/component/distributed/test_dist_enrolment_crashes.py",
+      "tests/component/distributed/test_dist_launcher_evidence.py",
+      "tests/component/distributed/test_dist_refusal_matrix_stop.py",
+      "tests/component/distributed/test_dist_structure_principals.py",
+      "tests/component/engine/test_input_timeout.py",
+      "tests/component/engine/test_sibling_cleanup_guidance.py",
+      "tests/component/engine/test_worker_verdict_recovery.py",
       "tests/component/judges/test_gate_confirmation_progress_identity.py",
-      "tests/component/spend/test_pricing_aws.py",
-      "tests/component/spend/test_spend_provider_keys.py",
-      "tests/component/spend/test_zero_quote_basis_notice.py"
+      "tests/component/judges/test_verified_unchanged_blockers.py"
      ]
     },
     {
      "id": "component-019",
+     "class": "light",
+     "recorded_seconds": 239.7,
+     "modules": [
+      "tests/component/distributed/test_dist_catalogue_backup.py",
+      "tests/component/distributed/test_dist_ingest.py",
+      "tests/component/distributed/test_dist_schedules_02.py",
+      "tests/component/engine/test_dead_end_detection.py",
+      "tests/component/engine/test_deferred_until_tasks.py",
+      "tests/component/engine/test_deferred_wait.py",
+      "tests/component/judges/test_petitions_review.py"
+     ],
+     "nodes": [
+      "tests/component/distributed/test_dist_api_ids_crashes.py::test_a_resume_across_a_controller_kill_issues_one_epoch[after_commit-api-api]",
+      "tests/component/distributed/test_dist_api_ids_crashes.py::test_a_resume_across_a_controller_kill_issues_one_epoch[after_commit-api-socket]",
+      "tests/component/distributed/test_dist_api_ids_crashes.py::test_a_resume_across_a_controller_kill_issues_one_epoch[after_commit-socket-socket]",
+      "tests/component/distributed/test_dist_api_ids_crashes.py::test_a_resume_across_a_controller_kill_issues_one_epoch[before_commit-socket-socket]",
+      "tests/component/distributed/test_dist_api_ids_crashes.py::test_a_submit_across_a_controller_kill_makes_one_job[after_commit-api-api]",
+      "tests/component/distributed/test_dist_api_ids_crashes.py::test_a_submit_across_a_controller_kill_makes_one_job[after_commit-socket-api]",
+      "tests/component/distributed/test_dist_api_ids_crashes.py::test_a_submit_across_a_controller_kill_makes_one_job[before_commit-socket-api]",
+      "tests/component/distributed/test_dist_api_ids_crashes.py::test_a_submit_across_a_controller_kill_makes_one_job[before_commit-socket-socket]",
+      "tests/component/distributed/test_dist_api_ids_crashes.py::test_an_api_write_across_a_controller_kill_takes_effect_once[node_revoke-after_commit]",
+      "tests/component/distributed/test_dist_api_ids_crashes.py::test_an_api_write_across_a_controller_kill_takes_effect_once[node_revoke-before_commit]",
+      "tests/component/distributed/test_dist_api_ids_crashes.py::test_an_api_write_across_a_controller_kill_takes_effect_once[token_create-after_commit]",
+      "tests/component/distributed/test_dist_api_ids_crashes.py::test_an_api_write_across_a_controller_kill_takes_effect_once[token_create-before_commit]"
+     ]
+    },
+    {
+     "id": "component-020",
      "class": "light",
      "recorded_seconds": 239.7,
      "modules": [
@@ -6625,7 +6661,7 @@
      ]
     },
     {
-     "id": "component-020",
+     "id": "component-021",
      "class": "light",
      "recorded_seconds": 239.7,
      "modules": [
@@ -6687,35 +6723,19 @@
      ]
     },
     {
-     "id": "component-021",
-     "class": "light",
-     "recorded_seconds": 239.7,
-     "modules": [
-      "tests/component/cli/test_doctor_codex_runtime.py",
-      "tests/component/distributed/test_dist_guards_writes.py",
-      "tests/component/distributed/test_dist_schedules_35.py",
-      "tests/component/distributed/test_dist_schedules_40.py",
-      "tests/component/engine/test_rate_limit_ceiling.py",
-      "tests/component/judges/test_confirmation_downgrade.py",
-      "tests/component/judges/test_petitions_review.py",
-      "tests/component/judges/test_phase_gate_final_and_record.py",
-      "tests/component/judges/test_review_state_key.py"
-     ]
-    },
-    {
      "id": "component-022",
      "class": "light",
      "recorded_seconds": 239.7,
      "modules": [
-      "tests/component/cli/test_durations.py",
-      "tests/component/distributed/test_dist_api_gate.py",
-      "tests/component/distributed/test_dist_client_pull.py",
-      "tests/component/docs/test_test_layout_guard.py",
-      "tests/component/engine/test_answers_survive_a_death.py",
-      "tests/component/engine/test_compat_037_run_dirs.py",
-      "tests/component/engine/test_compat_038_run_dirs.py",
-      "tests/component/hub/test_hub_other_run.py",
-      "tests/component/spend/test_price_strategy_observed_model.py"
+      "tests/component/cli/test_callbacks_promise.py",
+      "tests/component/cli/test_cli_network.py",
+      "tests/component/distributed/test_dist_events_faults.py",
+      "tests/component/distributed/test_dist_events_processes.py",
+      "tests/component/engine/test_long_wait_event.py",
+      "tests/component/engine/test_notify_hat_tool.py",
+      "tests/component/engine/test_undefer.py",
+      "tests/component/hub/test_hub_correlation_id.py",
+      "tests/component/judges/test_petitioned_blocking.py"
      ]
     },
     {
@@ -6723,19 +6743,97 @@
      "class": "light",
      "recorded_seconds": 239.7,
      "modules": [
-      "tests/component/distributed/test_dist_commands.py",
-      "tests/component/distributed/test_dist_history_turns.py",
-      "tests/component/distributed/test_dist_shipped_surface.py",
-      "tests/component/distributed/test_dist_worker_trim_pace_last.py",
-      "tests/component/engine/test_iteration_cancellation_contained.py",
-      "tests/component/engine/test_reflect_derived_facts.py",
-      "tests/component/judges/test_peer_verdict_gate.py",
-      "tests/component/judges/test_verdict_gate.py",
-      "tests/component/spend/test_spend_provider_interrupt.py"
+      "tests/component/cli/test_cli_logs.py",
+      "tests/component/cli/test_cli_provider_wire.py",
+      "tests/component/distributed/test_dist_worker_buffer_owed.py",
+      "tests/component/distributed/test_l2_placement_records.py",
+      "tests/component/engine/test_route_inventory.py",
+      "tests/component/spend/test_budget_spend_unused_provider.py"
+     ],
+     "nodes": [
+      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_held-append-trim_while_appending]",
+      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_held-trim-trim_while_appending]",
+      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_started-append-trim_while_appending]",
+      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_started-trim_while_appending-hello-2of4]",
+      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_started-trim_while_appending-trim_while_appending-1of4]",
+      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_torn-trim_while_appending-hello-1of2]",
+      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_torn-trim_while_appending-trim_later-1of4]",
+      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_torn-trim_while_appending-trim_while_appending-3of4]"
      ]
     },
     {
      "id": "component-024",
+     "class": "light",
+     "recorded_seconds": 239.7,
+     "modules": [
+      "tests/component/cli/test_cli_without_endpoint.py",
+      "tests/component/distributed/test_dist_guards_launcher.py",
+      "tests/component/distributed/test_distfake_history_layout.py",
+      "tests/component/engine/test_claude_code_hat_tools.py",
+      "tests/component/engine/test_cli_version_probe_outcomes.py",
+      "tests/component/hub/test_hub_operator_stop_record.py",
+      "tests/component/hub/test_log_merge_bounded_reads.py",
+      "tests/component/judges/test_review_provisional_verdict.py"
+     ]
+    },
+    {
+     "id": "component-025",
+     "class": "light",
+     "recorded_seconds": 239.7,
+     "modules": [
+      "tests/component/cli/test_doctor_codex_runtime.py",
+      "tests/component/distributed/test_dist_guards_writes.py",
+      "tests/component/distributed/test_dist_schedules_35.py",
+      "tests/component/distributed/test_dist_schedules_40.py",
+      "tests/component/docs/test_xdist_evidence.py",
+      "tests/component/engine/test_rate_limit_ceiling.py",
+      "tests/component/judges/test_confirmation_downgrade.py",
+      "tests/component/judges/test_phase_gate_final_and_record.py",
+      "tests/component/judges/test_review_state_key.py"
+     ]
+    },
+    {
+     "id": "component-026",
+     "class": "light",
+     "recorded_seconds": 239.7,
+     "modules": [
+      "tests/component/container/test_privsep_thread_race.py",
+      "tests/component/distributed/test_dist_history_logs.py",
+      "tests/component/distributed/test_dist_worker_scan.py",
+      "tests/component/engine/test_reflect_signal_unwind.py",
+      "tests/component/engine/test_reflection.py",
+      "tests/component/judges/test_progress_claim_corroboration.py",
+      "tests/component/spend/test_cost_zero_quote_surfaces.py"
+     ],
+     "nodes": [
+      "tests/component/distributed/test_dist_session_memory_peak.py::test_the_session_keeps_and_visits_the_same_at_1000_and_4000_buffered_events[event_acks_arrive-0]",
+      "tests/component/distributed/test_dist_session_memory_peak.py::test_the_session_keeps_and_visits_the_same_at_1000_and_4000_buffered_events[event_acks_arrive-2]",
+      "tests/component/distributed/test_dist_session_memory_peak.py::test_the_session_keeps_and_visits_the_same_at_1000_and_4000_buffered_events[event_acks_arrive-4]",
+      "tests/component/distributed/test_dist_session_memory_peak.py::test_the_session_keeps_and_visits_the_same_at_1000_and_4000_buffered_events[event_acks_arrive-5]",
+      "tests/component/distributed/test_dist_session_memory_peak.py::test_the_session_keeps_and_visits_the_same_at_1000_and_4000_buffered_events[event_acks_arrive-6]",
+      "tests/component/distributed/test_dist_session_memory_peak.py::test_the_session_keeps_and_visits_the_same_at_1000_and_4000_buffered_events[event_acks_lost-1]",
+      "tests/component/distributed/test_dist_session_memory_peak.py::test_the_session_keeps_and_visits_the_same_at_1000_and_4000_buffered_events[event_acks_lost-5]",
+      "tests/component/distributed/test_dist_session_memory_peak.py::test_the_session_keeps_and_visits_the_same_at_1000_and_4000_buffered_events[event_acks_lost-6]"
+     ]
+    },
+    {
+     "id": "component-027",
+     "class": "light",
+     "recorded_seconds": 239.7,
+     "modules": [
+      "tests/component/distributed/test_dist_api_tokens.py",
+      "tests/component/distributed/test_dist_launcher_reconcile.py",
+      "tests/component/distributed/test_dist_obligations_transport.py",
+      "tests/component/distributed/test_dist_worker_unreadable_faults.py",
+      "tests/component/docs/test_mutation_selection.py",
+      "tests/component/engine/test_commit_scan_boundary.py",
+      "tests/component/engine/test_no_progress_instant_failures.py",
+      "tests/component/engine/test_reflect_derived_facts.py",
+      "tests/component/engine/test_resume.py"
+     ]
+    },
+    {
+     "id": "component-028",
      "class": "light",
      "recorded_seconds": 239.7,
      "modules": [
@@ -6758,38 +6856,23 @@
      ]
     },
     {
-     "id": "component-025",
+     "id": "component-029",
      "class": "light",
      "recorded_seconds": 239.7,
      "modules": [
-      "tests/component/distributed/test_dist_guards_launcher.py",
-      "tests/component/distributed/test_dist_launcher_reconcile.py",
-      "tests/component/distributed/test_dist_worker_records.py",
-      "tests/component/distributed/test_dist_worker_trim_pace.py",
-      "tests/component/docs/test_shard_plan.py",
-      "tests/component/engine/test_approach_start_head_persistence.py",
-      "tests/component/engine/test_notify_hat_tool.py",
-      "tests/component/judges/test_review_provisional_verdict.py"
+      "tests/component/distributed/test_dist_guards_closed.py",
+      "tests/component/distributed/test_dist_identity.py",
+      "tests/component/distributed/test_dist_schedules_30.py",
+      "tests/component/docs/conformance/test_command_surface.py",
+      "tests/component/engine/test_compat_037_run_dirs.py",
+      "tests/component/engine/test_compat_038_run_dirs.py",
+      "tests/component/hub/test_hub_run_dir_link_sweep.py",
+      "tests/component/spend/test_price_strategy.py",
+      "tests/component/spend/test_price_strategy_observed_model.py"
      ]
     },
     {
-     "id": "component-026",
-     "class": "light",
-     "recorded_seconds": 239.7,
-     "modules": [
-      "tests/component/cli/test_cli_logs_cut_answer.py",
-      "tests/component/distributed/test_dist_reading.py",
-      "tests/component/distributed/test_dist_schedules_28.py",
-      "tests/component/distributed/test_dist_stream_restarts.py",
-      "tests/component/docs/test_xdist_evidence.py",
-      "tests/component/engine/test_contract_ladder.py",
-      "tests/component/engine/test_flow_control_plane.py",
-      "tests/component/engine/test_signal_fault_class.py",
-      "tests/component/judges/test_pause_ruling_release_sequence.py"
-     ]
-    },
-    {
-     "id": "component-027",
+     "id": "component-030",
      "class": "light",
      "recorded_seconds": 239.7,
      "modules": [
@@ -6804,77 +6887,18 @@
      ]
     },
     {
-     "id": "component-028",
-     "class": "light",
-     "recorded_seconds": 239.7,
-     "modules": [
-      "tests/component/distributed/test_dist_api_tokens.py",
-      "tests/component/distributed/test_dist_schedules_15.py",
-      "tests/component/distributed/test_dist_schedules_42.py",
-      "tests/component/engine/test_claude_code_runner.py",
-      "tests/component/engine/test_dead_end_parks.py",
-      "tests/component/engine/test_terminal_sibling_reap.py",
-      "tests/component/hub/test_cli_ui.py",
-      "tests/component/hub/test_hub_operator_stop_record.py",
-      "tests/component/judges/test_waiver_survives_status_ruling.py"
-     ]
-    },
-    {
-     "id": "component-029",
-     "class": "light",
-     "recorded_seconds": 239.7,
-     "modules": [
-      "tests/component/distributed/test_dist_worker_facts.py",
-      "tests/component/docs/test_jenkinsfile_gate_guard.py",
-      "tests/component/engine/test_commit_scan_boundary.py",
-      "tests/component/engine/test_on_complete_cmd.py",
-      "tests/component/engine/test_paused_is_operator_only.py",
-      "tests/component/engine/test_resume_by_state.py",
-      "tests/component/engine/test_self_heal_stagnation_graph.py",
-      "tests/component/spend/test_cost_zero_quote_surfaces.py"
-     ]
-    },
-    {
-     "id": "component-030",
-     "class": "light",
-     "recorded_seconds": 239.7,
-     "modules": [
-      "tests/component/cli/test_callbacks_promise.py",
-      "tests/component/cli/test_cli_network.py",
-      "tests/component/distributed/test_dist_events_faults.py",
-      "tests/component/distributed/test_dist_events_processes.py",
-      "tests/component/distributed/test_l2_placement_records.py",
-      "tests/component/engine/test_long_wait_event.py",
-      "tests/component/engine/test_undefer.py",
-      "tests/component/hub/test_hub_correlation_id.py",
-      "tests/component/judges/test_petitioned_blocking.py"
-     ]
-    },
-    {
      "id": "component-031",
      "class": "light",
      "recorded_seconds": 239.7,
      "modules": [
-      "tests/component/cli/test_cli_prompts_crud.py",
-      "tests/component/distributed/test_dist_completion_barriers.py",
-      "tests/component/distributed/test_dist_worker_looks_lost.py",
-      "tests/component/docs/test_workspace_reclaim.py",
-      "tests/component/engine/test_rate_limit_wait.py",
-      "tests/component/engine/test_route_inventory.py",
+      "tests/component/distributed/test_dist_controller_queries.py",
+      "tests/component/distributed/test_dist_worker_facts.py",
+      "tests/component/docs/test_jenkinsfile_gate_guard.py",
+      "tests/component/engine/test_on_complete_cmd.py",
+      "tests/component/engine/test_paused_is_operator_only.py",
+      "tests/component/engine/test_resume_by_state.py",
+      "tests/component/engine/test_signal_fault_class.py",
       "tests/component/judges/test_phase_review_prompt.py"
-     ],
-     "nodes": [
-      "tests/component/distributed/test_dist_worker_fault_pairs_appending_copied.py::test_no_pair_of_failures_does_where_an_append_is_copied_in_turns_of_its_own[trim_later-11of15]",
-      "tests/component/distributed/test_dist_worker_fault_pairs_appending_copied.py::test_no_pair_of_failures_does_where_an_append_is_copied_in_turns_of_its_own[trim_later-12of15]",
-      "tests/component/distributed/test_dist_worker_fault_pairs_appending_copied.py::test_no_pair_of_failures_does_where_an_append_is_copied_in_turns_of_its_own[trim_later-14of15]",
-      "tests/component/distributed/test_dist_worker_fault_pairs_appending_copied.py::test_no_pair_of_failures_does_where_an_append_is_copied_in_turns_of_its_own[trim_later-15of15]",
-      "tests/component/distributed/test_dist_worker_fault_pairs_appending_copied.py::test_no_pair_of_failures_does_where_an_append_is_copied_in_turns_of_its_own[trim_later-1of15]",
-      "tests/component/distributed/test_dist_worker_fault_pairs_appending_copied.py::test_no_pair_of_failures_does_where_an_append_is_copied_in_turns_of_its_own[trim_later-4of15]",
-      "tests/component/distributed/test_dist_worker_fault_pairs_appending_copied.py::test_no_pair_of_failures_does_where_an_append_is_copied_in_turns_of_its_own[trim_later-9of15]",
-      "tests/component/distributed/test_dist_worker_fault_pairs_appending_copied.py::test_no_pair_of_failures_does_where_an_append_is_copied_in_turns_of_its_own[trim_while_appending-5of15]",
-      "tests/component/distributed/test_dist_worker_fault_pairs_appending_copied.py::test_no_pair_of_failures_does_where_an_append_is_copied_in_turns_of_its_own[trim_while_appending-6of15]",
-      "tests/component/distributed/test_dist_worker_fault_pairs_appending_copied.py::test_no_pair_of_failures_does_where_an_append_is_copied_in_turns_of_its_own[trim_while_appending-7of15]",
-      "tests/component/distributed/test_dist_worker_fault_pairs_appending_copied.py::test_no_pair_of_failures_does_where_an_append_is_copied_in_turns_of_its_own[trim_while_appending-9of15]"
      ]
     },
     {
@@ -6895,22 +6919,15 @@
      "class": "light",
      "recorded_seconds": 239.7,
      "modules": [
-      "tests/component/cli/test_cli_logs.py",
-      "tests/component/cli/test_cli_provider_wire.py",
-      "tests/component/distributed/test_dist_worker_buffer_owed.py",
+      "tests/component/cli/test_cli_logs_cut_answer.py",
+      "tests/component/distributed/test_dist_reading.py",
+      "tests/component/distributed/test_dist_schedules_28.py",
+      "tests/component/distributed/test_dist_stream_restarts.py",
+      "tests/component/engine/test_contract_ladder.py",
+      "tests/component/engine/test_flow_control_plane.py",
+      "tests/component/engine/test_self_heal_stagnation_graph.py",
       "tests/component/engine/test_steer_hat_tool_surface.py",
-      "tests/component/judges/test_progress_claim_corroboration.py",
-      "tests/component/spend/test_budget_spend_unused_provider.py"
-     ],
-     "nodes": [
-      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_held-append-trim_while_appending]",
-      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_held-trim-trim_while_appending]",
-      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_started-append-trim_while_appending]",
-      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_started-trim_while_appending-hello-2of4]",
-      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_started-trim_while_appending-trim_while_appending-1of4]",
-      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_torn-trim_while_appending-hello-1of2]",
-      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_torn-trim_while_appending-trim_later-1of4]",
-      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_torn-trim_while_appending-trim_while_appending-3of4]"
+      "tests/component/judges/test_waiver_survives_status_ruling.py"
      ]
     },
     {
@@ -6918,13 +6935,14 @@
      "class": "light",
      "recorded_seconds": 239.7,
      "modules": [
-      "tests/component/cli/test_cli_host_writes.py",
-      "tests/component/cli/test_cli_removal_order.py",
-      "tests/component/cli/test_cli_without_endpoint.py",
-      "tests/component/engine/test_claude_code_hat_tools.py",
-      "tests/component/engine/test_cli_version_probe_outcomes.py",
-      "tests/component/engine/test_unchanged_run_guard.py",
-      "tests/component/hub/test_log_merge_bounded_reads.py",
+      "tests/component/cli/test_cli_route_task_selection.py",
+      "tests/component/distributed/test_dist_schedules_47.py",
+      "tests/component/engine/test_contract_ladder_run_record_repair_final.py",
+      "tests/component/engine/test_creds_vars_api_cli.py",
+      "tests/component/engine/test_prompts_api.py",
+      "tests/component/engine/test_standing_rules_pin.py",
+      "tests/component/engine/test_steer.py",
+      "tests/component/engine/test_steering_origin_marker.py",
       "tests/component/spend/test_run_cost_column.py"
      ]
     },
@@ -6933,27 +6951,14 @@
      "class": "light",
      "recorded_seconds": 239.7,
      "modules": [
-      "tests/component/distributed/test_dist_catalogue_backup.py",
-      "tests/component/distributed/test_dist_ingest.py",
-      "tests/component/distributed/test_dist_schedules_02.py",
+      "tests/component/cli/test_status_docker_absent_task080.py",
+      "tests/component/distributed/test_dist_refusals_counted.py",
+      "tests/component/distributed/test_dist_worker_evidence_facts_faults.py",
       "tests/component/engine/test_contract_reask_grounding.py",
-      "tests/component/engine/test_dead_end_detection.py",
-      "tests/component/engine/test_deferred_until_tasks.py",
-      "tests/component/engine/test_deferred_wait.py"
-     ],
-     "nodes": [
-      "tests/component/distributed/test_dist_api_ids_crashes.py::test_a_resume_across_a_controller_kill_issues_one_epoch[after_commit-api-api]",
-      "tests/component/distributed/test_dist_api_ids_crashes.py::test_a_resume_across_a_controller_kill_issues_one_epoch[after_commit-api-socket]",
-      "tests/component/distributed/test_dist_api_ids_crashes.py::test_a_resume_across_a_controller_kill_issues_one_epoch[after_commit-socket-socket]",
-      "tests/component/distributed/test_dist_api_ids_crashes.py::test_a_resume_across_a_controller_kill_issues_one_epoch[before_commit-socket-socket]",
-      "tests/component/distributed/test_dist_api_ids_crashes.py::test_a_submit_across_a_controller_kill_makes_one_job[after_commit-api-api]",
-      "tests/component/distributed/test_dist_api_ids_crashes.py::test_a_submit_across_a_controller_kill_makes_one_job[after_commit-socket-api]",
-      "tests/component/distributed/test_dist_api_ids_crashes.py::test_a_submit_across_a_controller_kill_makes_one_job[before_commit-socket-api]",
-      "tests/component/distributed/test_dist_api_ids_crashes.py::test_a_submit_across_a_controller_kill_makes_one_job[before_commit-socket-socket]",
-      "tests/component/distributed/test_dist_api_ids_crashes.py::test_an_api_write_across_a_controller_kill_takes_effect_once[node_revoke-after_commit]",
-      "tests/component/distributed/test_dist_api_ids_crashes.py::test_an_api_write_across_a_controller_kill_takes_effect_once[node_revoke-before_commit]",
-      "tests/component/distributed/test_dist_api_ids_crashes.py::test_an_api_write_across_a_controller_kill_takes_effect_once[token_create-after_commit]",
-      "tests/component/distributed/test_dist_api_ids_crashes.py::test_an_api_write_across_a_controller_kill_takes_effect_once[token_create-before_commit]"
+      "tests/component/engine/test_e2e.py",
+      "tests/component/engine/test_resolver_hat.py",
+      "tests/component/install/test_image_packaged_inputs.py",
+      "tests/component/judges/test_petition_lifecycle_machine.py"
      ]
     },
     {
@@ -6990,19 +6995,35 @@
      "class": "light",
      "recorded_seconds": 239.7,
      "modules": [
-      "tests/component/cli/test_cli_resume_env_wiring.py",
-      "tests/component/distributed/test_dist_refusal_matrix_start.py",
-      "tests/component/distributed/test_dist_schedule_driver.py",
-      "tests/component/distributed/test_dist_schedules_00.py",
-      "tests/component/docs/test_ci_deps_cache.py",
+      "tests/component/cli/test_cli_llm_test_pi_staging.py",
+      "tests/component/distributed/test_dist_history_pilot.py",
+      "tests/component/distributed/test_dist_stream_logs.py",
+      "tests/component/docs/test_shard_class_labels.py",
       "tests/component/engine/test_approach_progress_context.py",
-      "tests/component/engine/test_escalation_preview_real_edge.py",
-      "tests/component/engine/test_mockmodel_offline.py",
-      "tests/component/spend/test_subscription_cost.py"
+      "tests/component/engine/test_deadline.py",
+      "tests/component/engine/test_end_write_preserves_dispatch_task029.py",
+      "tests/component/engine/test_harness_precedence.py",
+      "tests/component/spend/test_spend_display.py"
      ]
     },
     {
      "id": "component-039",
+     "class": "light",
+     "recorded_seconds": 239.7,
+     "modules": [
+      "tests/component/cli/test_cli_removal_order.py",
+      "tests/component/distributed/test_dist_schedules_15.py",
+      "tests/component/distributed/test_dist_schedules_42.py",
+      "tests/component/engine/test_claude_code_runner.py",
+      "tests/component/engine/test_dead_end_parks.py",
+      "tests/component/engine/test_terminal_sibling_reap.py",
+      "tests/component/engine/test_unchanged_run_guard.py",
+      "tests/component/hub/test_cli_ui.py",
+      "tests/component/spend/test_subscription_cost.py"
+     ]
+    },
+    {
+     "id": "component-040",
      "class": "light",
      "recorded_seconds": 239.7,
      "modules": [
@@ -7017,34 +7038,19 @@
      ]
     },
     {
-     "id": "component-040",
-     "class": "light",
-     "recorded_seconds": 239.7,
-     "modules": [
-      "tests/component/cli/test_cli_resume_llm_wiring.py",
-      "tests/component/distributed/test_dist_l2_stack.py",
-      "tests/component/distributed/test_dist_schedules.py",
-      "tests/component/engine/test_flow_infra_ladder.py",
-      "tests/component/engine/test_last_approach.py",
-      "tests/component/engine/test_pi_golden.py",
-      "tests/component/engine/test_worker_split_proposal.py",
-      "tests/component/hub/test_render_index_malformed_state_patch.py",
-      "tests/component/judges/test_refuted_remedy_form_vs_substance.py"
-     ]
-    },
-    {
      "id": "component-041",
      "class": "light",
      "recorded_seconds": 239.7,
      "modules": [
-      "tests/component/cli/test_status_docker_absent_task080.py",
-      "tests/component/distributed/test_dist_refusals_counted.py",
-      "tests/component/distributed/test_dist_worker_evidence_facts_faults.py",
-      "tests/component/engine/test_e2e.py",
-      "tests/component/engine/test_end_write_preserves_dispatch_task029.py",
-      "tests/component/engine/test_resolver_hat.py",
-      "tests/component/install/test_image_packaged_inputs.py",
-      "tests/component/judges/test_petition_lifecycle_machine.py"
+      "tests/component/cli/test_cli_start_nodetach.py",
+      "tests/component/distributed/test_dist_schedules_12.py",
+      "tests/component/distributed/test_dist_slow_link.py",
+      "tests/component/engine/test_docker_proxy_engine.py",
+      "tests/component/engine/test_flowlib_status_barrier.py",
+      "tests/component/engine/test_llm_test_real_path.py",
+      "tests/component/engine/test_progress_budget_governs_exhaustion_task005.py",
+      "tests/component/hub/test_hub_path_prefix.py",
+      "tests/component/judges/test_refuted_remedy_form_vs_substance.py"
      ]
     },
     {
@@ -7052,27 +7058,35 @@
      "class": "light",
      "recorded_seconds": 239.7,
      "modules": [
-      "tests/component/distributed/test_dist_history_reads.py",
-      "tests/component/distributed/test_dist_lock_and_durable.py",
-      "tests/component/distributed/test_distfake_history_layout.py",
+      "tests/component/cli/test_cli_start_on_event.py",
+      "tests/component/distributed/test_dist_catalogue_store.py",
+      "tests/component/distributed/test_dist_judgement_order.py",
+      "tests/component/distributed/test_dist_single_box.py",
+      "tests/component/distributed/test_dist_worker_pace_runs.py",
       "tests/component/engine/test_cure_freeze_ordering.py",
       "tests/component/engine/test_dead_dependency_blocking.py",
-      "tests/component/hub/test_log_merge.py"
-     ],
-     "nodes": [
-      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_held-trim_while_appending-hello]",
-      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_held-trim_while_appending-look_up]",
-      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_held-trim_while_appending-trim_later-3of6]",
-      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_held-trim_while_appending-trim_later-6of6]",
-      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_started-trim_while_appending-trim_while_appending-2of4]",
-      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_torn-trim_while_appending-hello-2of2]",
-      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_torn-trim_while_appending-look_up]",
-      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_torn-trim_while_appending-trim]",
-      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_torn-trim_while_appending-trim_while_appending-4of4]"
+      "tests/component/hub/test_log_merge.py",
+      "tests/component/hub/test_tail_whole_call_read_bound.py"
      ]
     },
     {
      "id": "component-043",
+     "class": "light",
+     "recorded_seconds": 239.7,
+     "modules": [
+      "tests/component/distributed/test_dist_abort_killed.py",
+      "tests/component/distributed/test_dist_assignment.py",
+      "tests/component/distributed/test_l2_scenario.py",
+      "tests/component/engine/test_commit_scan_escalation_digest.py",
+      "tests/component/engine/test_deferred_until_poller.py",
+      "tests/component/engine/test_instant_infra_retry.py",
+      "tests/component/engine/test_isolated_docker_fixture.py",
+      "tests/component/hub/test_hub_artifacts.py",
+      "tests/component/judges/test_replacement_criteria_reask.py"
+     ]
+    },
+    {
+     "id": "component-044",
      "class": "light",
      "recorded_seconds": 239.7,
      "modules": [
@@ -7087,34 +7101,19 @@
      ]
     },
     {
-     "id": "component-044",
-     "class": "light",
-     "recorded_seconds": 239.7,
-     "modules": [
-      "tests/component/cli/test_cli_logs_tail_syntax.py",
-      "tests/component/cli/test_cli_operator_stop_record.py",
-      "tests/component/distributed/test_dist_history_failures.py",
-      "tests/component/distributed/test_dist_schedules_windows_1.py",
-      "tests/component/engine/test_awaiting_input_question.py",
-      "tests/component/engine/test_isolated_docker_fixture.py",
-      "tests/component/engine/test_tasks_read_hardening.py",
-      "tests/component/engine/test_transitions.py"
-     ]
-    },
-    {
      "id": "component-045",
      "class": "light",
      "recorded_seconds": 239.7,
      "modules": [
-      "tests/component/distributed/test_dist_guards_closed.py",
-      "tests/component/distributed/test_dist_guards_service.py",
-      "tests/component/distributed/test_dist_obligations_transport.py",
-      "tests/component/distributed/test_dist_worker_unreadable_faults.py",
-      "tests/component/docs/test_mutation_selection.py",
-      "tests/component/engine/test_engine_exit_wait_wiring.py",
-      "tests/component/engine/test_no_progress_instant_failures.py",
-      "tests/component/engine/test_resume.py",
-      "tests/component/engine/test_router_engine.py"
+      "tests/component/distributed/test_dist_schedules_07.py",
+      "tests/component/distributed/test_dist_schedules_10.py",
+      "tests/component/distributed/test_distfake_frame_relay.py",
+      "tests/component/docs/conformance/test_spec_sections.py",
+      "tests/component/docs/test_collection_timeout_guard.py",
+      "tests/component/spend/test_pricing_aws.py",
+      "tests/component/spend/test_spend_provider_display.py",
+      "tests/component/spend/test_spend_provider_keys.py",
+      "tests/component/spend/test_zero_quote_basis_notice.py"
      ]
     },
     {
@@ -7122,15 +7121,14 @@
      "class": "light",
      "recorded_seconds": 239.7,
      "modules": [
-      "tests/component/cli/test_cli_route_task_selection.py",
-      "tests/component/distributed/test_dist_schedules_47.py",
-      "tests/component/distributed/test_distfake_frame_relay.py",
-      "tests/component/engine/test_contract_ladder_run_record_repair_final.py",
-      "tests/component/engine/test_creds_vars_api_cli.py",
-      "tests/component/engine/test_prompts_api.py",
-      "tests/component/engine/test_standing_rules_pin.py",
-      "tests/component/engine/test_steer.py",
-      "tests/component/engine/test_steering_origin_marker.py"
+      "tests/component/cli/test_cli_logs_tail_syntax.py",
+      "tests/component/distributed/test_dist_guards_service.py",
+      "tests/component/distributed/test_dist_history_failures.py",
+      "tests/component/distributed/test_dist_schedules_windows_1.py",
+      "tests/component/docs/test_mutation_finalize.py",
+      "tests/component/engine/test_engine_exit_wait_wiring.py",
+      "tests/component/engine/test_router_engine.py",
+      "tests/component/engine/test_transitions.py"
      ]
     },
     {
@@ -7138,15 +7136,15 @@
      "class": "light",
      "recorded_seconds": 239.7,
      "modules": [
-      "tests/component/distributed/test_dist_abort_killed.py",
-      "tests/component/distributed/test_dist_assignment.py",
-      "tests/component/distributed/test_l2_scenario.py",
-      "tests/component/engine/test_commit_scan_escalation_digest.py",
-      "tests/component/engine/test_deferred_until_poller.py",
-      "tests/component/engine/test_instant_infra_retry.py",
+      "tests/component/cli/test_cli_doctor_operator_skill.py",
+      "tests/component/cli/test_cli_rm_callbacks.py",
+      "tests/component/distributed/test_dist_schedules_41.py",
+      "tests/component/distributed/test_dist_turns_sending_work.py",
+      "tests/component/distributed/test_distfake_engine_history_faults.py",
+      "tests/component/engine/test_awaiting_input_question.py",
       "tests/component/engine/test_router_call_link.py",
-      "tests/component/hub/test_hub_artifacts.py",
-      "tests/component/judges/test_replacement_criteria_reask.py"
+      "tests/component/engine/test_steering_consumed_on_success.py",
+      "tests/component/spend/test_spend_every_dispatch.py"
      ]
     },
     {
@@ -7154,15 +7152,15 @@
      "class": "light",
      "recorded_seconds": 239.7,
      "modules": [
+      "tests/component/distributed/test_dist_audit.py",
+      "tests/component/distributed/test_dist_dispatch.py",
       "tests/component/distributed/test_dist_guards_calls.py",
-      "tests/component/distributed/test_dist_identity.py",
-      "tests/component/distributed/test_dist_schedules_30.py",
-      "tests/component/docs/conformance/test_command_surface.py",
-      "tests/component/docs/test_mutation_finalize.py",
-      "tests/component/engine/test_cure_lineage.py",
-      "tests/component/engine/test_flowlib_status_barrier.py",
-      "tests/component/hub/test_hub_run_dir_link_sweep.py",
-      "tests/component/spend/test_price_strategy.py"
+      "tests/component/distributed/test_dist_redelivery_processes.py",
+      "tests/component/distributed/test_dist_schedules_32.py",
+      "tests/component/distributed/test_dist_worker_start.py",
+      "tests/component/engine/test_engine_port_zero.py",
+      "tests/component/engine/test_plan_phases_no_phase_guard.py",
+      "tests/component/engine/test_runner_cancel_before_setsid.py"
      ]
     },
     {
@@ -7549,35 +7547,19 @@
      "class": "light",
      "recorded_seconds": 239.7,
      "modules": [
-      "tests/component/cli/test_cli_start_nodetach.py",
-      "tests/component/distributed/test_dist_schedules_12.py",
-      "tests/component/distributed/test_dist_slow_link.py",
-      "tests/component/engine/test_docker_proxy_engine.py",
-      "tests/component/engine/test_llm_test_real_path.py",
-      "tests/component/engine/test_progress_budget_governs_exhaustion_task005.py",
-      "tests/component/engine/test_rule_route.py",
-      "tests/component/hub/test_hub_path_prefix.py",
+      "tests/component/cli/test_cli_suggestions_guards.py",
+      "tests/component/distributed/test_dist_schedules_11.py",
+      "tests/component/distributed/test_dist_schedules_34.py",
+      "tests/component/engine/test_contract_ladder_deep_repair.py",
+      "tests/component/engine/test_iteration_env_strip.py",
+      "tests/component/engine/test_plan_phases_036_compat.py",
+      "tests/component/engine/test_tasks_stale_api.py",
+      "tests/component/hub/test_hub_run_detail_etag.py",
       "tests/component/judges/test_review_finding_rule_prompt.py"
      ]
     },
     {
      "id": "component-060",
-     "class": "light",
-     "recorded_seconds": 239.7,
-     "modules": [
-      "tests/component/distributed/test_dist_audit.py",
-      "tests/component/distributed/test_dist_dispatch.py",
-      "tests/component/distributed/test_dist_redelivery_processes.py",
-      "tests/component/distributed/test_dist_schedules_32.py",
-      "tests/component/distributed/test_dist_worker_start.py",
-      "tests/component/engine/test_engine_port_zero.py",
-      "tests/component/engine/test_plan_phases_no_phase_guard.py",
-      "tests/component/engine/test_runner_cancel_before_setsid.py",
-      "tests/component/judges/test_verify_notes.py"
-     ]
-    },
-    {
-     "id": "component-061",
      "class": "light",
      "recorded_seconds": 239.7,
      "modules": [
@@ -7600,7 +7582,7 @@
      ]
     },
     {
-     "id": "component-062",
+     "id": "component-061",
      "class": "light",
      "recorded_seconds": 239.7,
      "modules": [
@@ -7620,6 +7602,22 @@
       "tests/component/distributed/test_dist_worker_fault_pairs_appending_repeat.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_started-trim_while_appending-send_on-3of12]",
       "tests/component/distributed/test_dist_worker_fault_pairs_appending_repeat.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_started-trim_while_appending-send_on-5of12]",
       "tests/component/distributed/test_dist_worker_fault_pairs_appending_repeat.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_torn-trim_while_appending-repeat]"
+     ]
+    },
+    {
+     "id": "component-062",
+     "class": "light",
+     "recorded_seconds": 239.7,
+     "modules": [
+      "tests/component/distributed/test_dist_guards_commands.py",
+      "tests/component/distributed/test_dist_guards_events.py",
+      "tests/component/distributed/test_dist_schedules_29.py",
+      "tests/component/distributed/test_dist_stream_starvation.py",
+      "tests/component/engine/test_creds_vars.py",
+      "tests/component/engine/test_iteration_timeout_contained.py",
+      "tests/component/engine/test_router_task_selection.py",
+      "tests/component/judges/test_resume_after_incurable_rejection.py",
+      "tests/component/judges/test_verify_notes.py"
      ]
     },
     {
@@ -8320,6 +8318,22 @@
      "class": "light",
      "recorded_seconds": 239.6,
      "modules": [
+      "tests/component/cli/test_cli_docker_proxy_contract.py",
+      "tests/component/cli/test_cli_resume_callbacks.py",
+      "tests/component/distributed/test_dist_command_kinds.py",
+      "tests/component/distributed/test_dist_launcher.py",
+      "tests/component/distributed/test_dist_schedules_14.py",
+      "tests/component/distributed/test_dist_turns_sending.py",
+      "tests/component/engine/test_debt_resolution.py",
+      "tests/component/engine/test_infra_retry_schedule.py",
+      "tests/component/engine/test_progress_budget_estimate_surface_task028.py"
+     ]
+    },
+    {
+     "id": "component-078",
+     "class": "light",
+     "recorded_seconds": 239.6,
+     "modules": [
       "tests/component/cli/test_cli_doctor_notifier_config.py",
       "tests/component/distributed/test_dist_report_queries.py",
       "tests/component/distributed/test_dist_schedules_27.py",
@@ -8328,22 +8342,6 @@
       "tests/component/engine/test_worker_harness_owned_status.py",
       "tests/component/hub/test_live_logs_prefix_read_bound_other_combinations.py",
       "tests/component/install/test_image_dockerfile.py"
-     ]
-    },
-    {
-     "id": "component-078",
-     "class": "light",
-     "recorded_seconds": 239.6,
-     "modules": [
-      "tests/component/cli/test_cli_doctor_operator_skill.py",
-      "tests/component/cli/test_cli_rm_callbacks.py",
-      "tests/component/distributed/test_dist_schedules_41.py",
-      "tests/component/distributed/test_dist_turns_sending_work.py",
-      "tests/component/distributed/test_distfake_engine_history_faults.py",
-      "tests/component/engine/test_progress_budget_estimate_surface_task028.py",
-      "tests/component/engine/test_steering_consumed_on_success.py",
-      "tests/component/engine/test_task_totals_approach_scope.py",
-      "tests/component/spend/test_spend_every_dispatch.py"
      ]
     },
     {
@@ -8364,6 +8362,22 @@
     },
     {
      "id": "component-080",
+     "class": "light",
+     "recorded_seconds": 239.6,
+     "modules": [
+      "tests/component/cli/test_cli_operator_stop_record.py",
+      "tests/component/cli/test_durations.py",
+      "tests/component/distributed/test_dist_api_gate.py",
+      "tests/component/distributed/test_dist_client_pull.py",
+      "tests/component/distributed/test_dist_under_the_stop.py",
+      "tests/component/docs/test_test_layout_guard.py",
+      "tests/component/engine/test_task_totals_approach_scope.py",
+      "tests/component/engine/test_tasks_read_hardening.py",
+      "tests/component/hub/test_hub_other_run.py"
+     ]
+    },
+    {
+     "id": "component-081",
      "class": "light",
      "recorded_seconds": 239.6,
      "modules": [
@@ -8391,7 +8405,7 @@
      ]
     },
     {
-     "id": "component-081",
+     "id": "component-082",
      "class": "light",
      "recorded_seconds": 239.6,
      "modules": [
@@ -8407,7 +8421,7 @@
      ]
     },
     {
-     "id": "component-082",
+     "id": "component-083",
      "class": "light",
      "recorded_seconds": 239.6,
      "modules": [
@@ -8433,7 +8447,7 @@
      ]
     },
     {
-     "id": "component-083",
+     "id": "component-084",
      "class": "light",
      "recorded_seconds": 239.6,
      "modules": [
@@ -8448,7 +8462,7 @@
      ]
     },
     {
-     "id": "component-084",
+     "id": "component-085",
      "class": "light",
      "recorded_seconds": 239.6,
      "modules": [
@@ -8474,7 +8488,7 @@
      ]
     },
     {
-     "id": "component-085",
+     "id": "component-086",
      "class": "light",
      "recorded_seconds": 239.6,
      "modules": [
@@ -8687,7 +8701,7 @@
      ]
     },
     {
-     "id": "component-086",
+     "id": "component-087",
      "class": "light",
      "recorded_seconds": 239.6,
      "modules": [
@@ -8710,7 +8724,23 @@
      ]
     },
     {
-     "id": "component-087",
+     "id": "component-088",
+     "class": "light",
+     "recorded_seconds": 239.6,
+     "modules": [
+      "tests/component/cli/test_cli_auto_resume_operator_terminated.py",
+      "tests/component/distributed/test_dist_abort.py",
+      "tests/component/distributed/test_dist_completion.py",
+      "tests/component/distributed/test_dist_enrolment.py",
+      "tests/component/distributed/test_dist_stream_events.py",
+      "tests/component/distributed/test_l2_faultproxy_options.py",
+      "tests/component/docs/test_jenkinsfile_cps_safe.py",
+      "tests/component/engine/test_harness_dispatch.py",
+      "tests/component/install/test_image_build.py"
+     ]
+    },
+    {
+     "id": "component-089",
      "class": "light",
      "recorded_seconds": 239.6,
      "modules": [
@@ -8726,23 +8756,34 @@
      ]
     },
     {
-     "id": "component-088",
+     "id": "component-090",
      "class": "light",
      "recorded_seconds": 239.6,
      "modules": [
-      "tests/component/cli/test_cli_suggestions_guards.py",
-      "tests/component/distributed/test_dist_schedules_11.py",
-      "tests/component/distributed/test_dist_schedules_34.py",
-      "tests/component/distributed/test_dist_under_the_stop.py",
-      "tests/component/engine/test_contract_ladder_deep_repair.py",
-      "tests/component/engine/test_iteration_env_strip.py",
-      "tests/component/engine/test_plan_phases_036_compat.py",
-      "tests/component/engine/test_tasks_stale_api.py",
-      "tests/component/hub/test_hub_run_detail_etag.py"
+      "tests/component/cli/test_cli_prompts_crud.py",
+      "tests/component/distributed/test_dist_completion_barriers.py",
+      "tests/component/distributed/test_dist_worker_looks_lost.py",
+      "tests/component/docs/test_workspace_reclaim.py",
+      "tests/component/engine/test_cure_sweep_reopen.py",
+      "tests/component/engine/test_pi_golden.py",
+      "tests/component/engine/test_rate_limit_wait.py"
+     ],
+     "nodes": [
+      "tests/component/distributed/test_dist_worker_fault_pairs_appending_copied.py::test_no_pair_of_failures_does_where_an_append_is_copied_in_turns_of_its_own[trim_later-11of15]",
+      "tests/component/distributed/test_dist_worker_fault_pairs_appending_copied.py::test_no_pair_of_failures_does_where_an_append_is_copied_in_turns_of_its_own[trim_later-12of15]",
+      "tests/component/distributed/test_dist_worker_fault_pairs_appending_copied.py::test_no_pair_of_failures_does_where_an_append_is_copied_in_turns_of_its_own[trim_later-14of15]",
+      "tests/component/distributed/test_dist_worker_fault_pairs_appending_copied.py::test_no_pair_of_failures_does_where_an_append_is_copied_in_turns_of_its_own[trim_later-15of15]",
+      "tests/component/distributed/test_dist_worker_fault_pairs_appending_copied.py::test_no_pair_of_failures_does_where_an_append_is_copied_in_turns_of_its_own[trim_later-1of15]",
+      "tests/component/distributed/test_dist_worker_fault_pairs_appending_copied.py::test_no_pair_of_failures_does_where_an_append_is_copied_in_turns_of_its_own[trim_later-4of15]",
+      "tests/component/distributed/test_dist_worker_fault_pairs_appending_copied.py::test_no_pair_of_failures_does_where_an_append_is_copied_in_turns_of_its_own[trim_later-9of15]",
+      "tests/component/distributed/test_dist_worker_fault_pairs_appending_copied.py::test_no_pair_of_failures_does_where_an_append_is_copied_in_turns_of_its_own[trim_while_appending-5of15]",
+      "tests/component/distributed/test_dist_worker_fault_pairs_appending_copied.py::test_no_pair_of_failures_does_where_an_append_is_copied_in_turns_of_its_own[trim_while_appending-6of15]",
+      "tests/component/distributed/test_dist_worker_fault_pairs_appending_copied.py::test_no_pair_of_failures_does_where_an_append_is_copied_in_turns_of_its_own[trim_while_appending-7of15]",
+      "tests/component/distributed/test_dist_worker_fault_pairs_appending_copied.py::test_no_pair_of_failures_does_where_an_append_is_copied_in_turns_of_its_own[trim_while_appending-9of15]"
      ]
     },
     {
-     "id": "component-089",
+     "id": "component-091",
      "class": "light",
      "recorded_seconds": 239.6,
      "modules": [
@@ -8772,7 +8813,7 @@
      ]
     },
     {
-     "id": "component-090",
+     "id": "component-092",
      "class": "light",
      "recorded_seconds": 239.6,
      "modules": [
@@ -8787,39 +8828,50 @@
      ]
     },
     {
-     "id": "component-091",
-     "class": "light",
-     "recorded_seconds": 239.6,
-     "modules": [
-      "tests/component/cli/test_cli_docker_access_replay.py",
-      "tests/component/cli/test_cli_effort_map.py",
-      "tests/component/distributed/test_dist_schedule_quotas.py",
-      "tests/component/distributed/test_dist_schedules_48.py",
-      "tests/component/distributed/test_dist_verify_turns.py",
-      "tests/component/engine/test_codex_harness_registration.py",
-      "tests/component/engine/test_harness_dispatch.py",
-      "tests/component/engine/test_llm_api.py",
-      "tests/component/engine/test_operator_input_needed_pause.py"
-     ]
-    },
-    {
-     "id": "component-092",
-     "class": "light",
-     "recorded_seconds": 239.6,
-     "modules": [
-      "tests/component/cli/test_cli_image_not_known.py",
-      "tests/component/cli/test_cli_repair.py",
-      "tests/component/distributed/test_dist_guards_reading.py",
-      "tests/component/distributed/test_dist_ledger_barriers.py",
-      "tests/component/distributed/test_dist_version2_crashes.py",
-      "tests/component/distributed/test_dist_worker_scan.py",
-      "tests/component/distributed/test_dist_worker_trim_turns_links.py",
-      "tests/component/hub/test_hub_undefer_route_missing.py",
-      "tests/component/spend/test_spend_display.py"
-     ]
-    },
-    {
      "id": "component-093",
+     "class": "light",
+     "recorded_seconds": 239.6,
+     "modules": [
+      "tests/component/cli/test_cli_host_writes.py",
+      "tests/component/distributed/test_dist_worker_records.py",
+      "tests/component/distributed/test_dist_worker_trim_pace.py",
+      "tests/component/docs/test_shard_plan.py",
+      "tests/component/engine/test_approach_start_head_persistence.py",
+      "tests/component/engine/test_cure_lineage.py",
+      "tests/component/engine/test_rule_route.py",
+      "tests/component/engine/test_status_infra_retry_note.py"
+     ]
+    },
+    {
+     "id": "component-094",
+     "class": "light",
+     "recorded_seconds": 239.6,
+     "modules": [
+      "tests/component/cli/test_cli_logs_rendered_tail.py",
+      "tests/component/distributed/test_dist_disconnect_history.py",
+      "tests/component/distributed/test_dist_guard_disabled.py",
+      "tests/component/engine/test_v05_definition_of_done.py",
+      "tests/component/hub/test_hub_run_file_links.py",
+      "tests/component/hub/test_hub_steer_textarea_and_rule_rows.py",
+      "tests/component/judges/test_operator_ruling_review_verdict.py"
+     ],
+     "nodes": [
+      "tests/component/distributed/test_dist_api_ids_crashes.py::test_a_resume_across_a_controller_kill_issues_one_epoch[after_commit-socket-api]",
+      "tests/component/distributed/test_dist_api_ids_crashes.py::test_a_resume_across_a_controller_kill_issues_one_epoch[before_commit-api-api]",
+      "tests/component/distributed/test_dist_api_ids_crashes.py::test_a_resume_across_a_controller_kill_issues_one_epoch[before_commit-api-socket]",
+      "tests/component/distributed/test_dist_api_ids_crashes.py::test_a_resume_across_a_controller_kill_issues_one_epoch[before_commit-socket-api]",
+      "tests/component/distributed/test_dist_api_ids_crashes.py::test_a_submit_across_a_controller_kill_makes_one_job[after_commit-api-socket]",
+      "tests/component/distributed/test_dist_api_ids_crashes.py::test_a_submit_across_a_controller_kill_makes_one_job[after_commit-socket-socket]",
+      "tests/component/distributed/test_dist_api_ids_crashes.py::test_a_submit_across_a_controller_kill_makes_one_job[before_commit-api-api]",
+      "tests/component/distributed/test_dist_api_ids_crashes.py::test_a_submit_across_a_controller_kill_makes_one_job[before_commit-api-socket]",
+      "tests/component/distributed/test_dist_api_ids_crashes.py::test_an_api_write_across_a_controller_kill_takes_effect_once[enrolment_token-after_commit]",
+      "tests/component/distributed/test_dist_api_ids_crashes.py::test_an_api_write_across_a_controller_kill_takes_effect_once[enrolment_token-before_commit]",
+      "tests/component/distributed/test_dist_api_ids_crashes.py::test_an_api_write_across_a_controller_kill_takes_effect_once[token_revoke-after_commit]",
+      "tests/component/distributed/test_dist_api_ids_crashes.py::test_an_api_write_across_a_controller_kill_takes_effect_once[token_revoke-before_commit]"
+     ]
+    },
+    {
+     "id": "component-095",
      "class": "light",
      "recorded_seconds": 239.6,
      "modules": [
@@ -8847,12 +8899,12 @@
      ]
     },
     {
-     "id": "component-094",
+     "id": "component-096",
      "class": "light",
      "recorded_seconds": 239.6,
      "modules": [
       "tests/component/distributed/test_dist_catalogue_classify.py",
-      "tests/component/engine/test_status_infra_retry_note.py",
+      "tests/component/distributed/test_dist_guards_reading.py",
       "tests/component/engine/test_worker_split_refusal_reprompt.py",
       "tests/component/spend/test_payer_billing.py"
      ],
@@ -9332,7 +9384,7 @@
      ]
     },
     {
-     "id": "component-095",
+     "id": "component-097",
      "class": "light",
      "recorded_seconds": 239.6,
      "modules": [
@@ -9347,13 +9399,13 @@
      ]
     },
     {
-     "id": "component-096",
+     "id": "component-098",
      "class": "light",
      "recorded_seconds": 239.6,
      "modules": [
       "tests/component/distributed/test_dist_links.py",
       "tests/component/engine/test_escalation_undelivered_marker.py",
-      "tests/component/engine/test_v05_definition_of_done.py",
+      "tests/component/engine/test_live_index_custody.py",
       "tests/component/spend/test_spend_interrupt.py"
      ],
      "nodes": [
@@ -9830,7 +9882,7 @@
      ]
     },
     {
-     "id": "component-097",
+     "id": "component-099",
      "class": "light",
      "recorded_seconds": 239.6,
      "modules": [
@@ -9860,23 +9912,7 @@
      ]
     },
     {
-     "id": "component-098",
-     "class": "light",
-     "recorded_seconds": 239.6,
-     "modules": [
-      "tests/component/cli/test_cli_auto_resume_operator_terminated.py",
-      "tests/component/distributed/test_dist_abort.py",
-      "tests/component/distributed/test_dist_completion.py",
-      "tests/component/distributed/test_dist_enrolment.py",
-      "tests/component/distributed/test_dist_stream_events.py",
-      "tests/component/distributed/test_l2_faultproxy_options.py",
-      "tests/component/docs/test_jenkinsfile_cps_safe.py",
-      "tests/component/engine/test_live_index_custody.py",
-      "tests/component/install/test_image_build.py"
-     ]
-    },
-    {
-     "id": "component-099",
+     "id": "component-100",
      "class": "light",
      "recorded_seconds": 239.6,
      "modules": [
@@ -9891,7 +9927,23 @@
      ]
     },
     {
-     "id": "component-100",
+     "id": "component-101",
+     "class": "light",
+     "recorded_seconds": 239.6,
+     "modules": [
+      "tests/component/cli/test_cli_effort_map.py",
+      "tests/component/cli/test_cli_resume_env_wiring.py",
+      "tests/component/distributed/test_dist_guards_credit.py",
+      "tests/component/distributed/test_dist_refusal_matrix_start.py",
+      "tests/component/distributed/test_dist_schedule_driver.py",
+      "tests/component/distributed/test_dist_schedules_00.py",
+      "tests/component/docs/test_ci_deps_cache.py",
+      "tests/component/engine/test_escalation_preview_real_edge.py",
+      "tests/component/engine/test_mockmodel_offline.py"
+     ]
+    },
+    {
+     "id": "component-102",
      "class": "light",
      "recorded_seconds": 239.6,
      "modules": [
@@ -9904,23 +9956,7 @@
      ]
     },
     {
-     "id": "component-101",
-     "class": "light",
-     "recorded_seconds": 239.6,
-     "modules": [
-      "tests/component/distributed/test_dist_guards_commands.py",
-      "tests/component/distributed/test_dist_guards_events.py",
-      "tests/component/distributed/test_dist_schedules_29.py",
-      "tests/component/distributed/test_dist_stream_starvation.py",
-      "tests/component/engine/test_creds_vars.py",
-      "tests/component/engine/test_cure_sweep_reopen.py",
-      "tests/component/engine/test_iteration_timeout_contained.py",
-      "tests/component/engine/test_router_task_selection.py",
-      "tests/component/judges/test_resume_after_incurable_rejection.py"
-     ]
-    },
-    {
-     "id": "component-102",
+     "id": "component-103",
      "class": "light",
      "recorded_seconds": 239.6,
      "modules": [
@@ -9969,7 +10005,7 @@
      ]
     },
     {
-     "id": "component-103",
+     "id": "component-104",
      "class": "light",
      "recorded_seconds": 239.6,
      "modules": [
@@ -9984,7 +10020,7 @@
      ]
     },
     {
-     "id": "component-104",
+     "id": "component-105",
      "class": "light",
      "recorded_seconds": 239.6,
      "modules": [
@@ -10010,7 +10046,31 @@
      ]
     },
     {
-     "id": "component-105",
+     "id": "component-106",
+     "class": "light",
+     "recorded_seconds": 239.6,
+     "modules": [
+      "tests/component/engine/test_interrupt_wake_task028b.py",
+      "tests/component/engine/test_mockagent_dsl.py",
+      "tests/component/engine/test_router_calls_surface.py",
+      "tests/component/hub/test_hub_delete_affordance.py",
+      "tests/component/judges/test_waiver_store_prompts.py"
+     ],
+     "nodes": [
+      "tests/component/distributed/test_dist_worker_fault_pairs_trim_send.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_that_a_late_trim_left_unrecovered[longer_held-trim_later-send-3of6]",
+      "tests/component/distributed/test_dist_worker_fault_pairs_trim_send.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_that_a_late_trim_left_unrecovered[longer_held-trim_later-send-6of6]",
+      "tests/component/distributed/test_dist_worker_fault_pairs_trim_send.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_that_a_late_trim_left_unrecovered[longer_started-trim_later-send-10of12]",
+      "tests/component/distributed/test_dist_worker_fault_pairs_trim_send.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_that_a_late_trim_left_unrecovered[longer_started-trim_later-send-11of12]",
+      "tests/component/distributed/test_dist_worker_fault_pairs_trim_send.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_that_a_late_trim_left_unrecovered[longer_started-trim_later-send-3of12]",
+      "tests/component/distributed/test_dist_worker_fault_pairs_trim_send.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_that_a_late_trim_left_unrecovered[longer_started-trim_later-send-4of12]",
+      "tests/component/distributed/test_dist_worker_fault_pairs_trim_send.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_that_a_late_trim_left_unrecovered[longer_started-trim_later-send-7of12]",
+      "tests/component/distributed/test_dist_worker_fault_pairs_trim_send.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_that_a_late_trim_left_unrecovered[longer_started-trim_later-send-9of12]",
+      "tests/component/distributed/test_dist_worker_fault_pairs_trim_send.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_that_a_late_trim_left_unrecovered[longer_torn-trim_later-send-12of12]",
+      "tests/component/distributed/test_dist_worker_fault_pairs_trim_send.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_that_a_late_trim_left_unrecovered[longer_torn-trim_later-send-8of12]"
+     ]
+    },
+    {
+     "id": "component-107",
      "class": "light",
      "recorded_seconds": 239.6,
      "modules": [
@@ -10021,48 +10081,8 @@
       "tests/component/distributed/test_dist_worker_backlog_reconnect.py",
       "tests/component/docs/test_mutation_setup_estimate.py",
       "tests/component/engine/test_hat_extensibility.py",
-      "tests/component/judges/test_confirmed_petition_not_resurfaced.py",
-      "tests/component/judges/test_worker_progress_claim.py"
-     ]
-    },
-    {
-     "id": "component-106",
-     "class": "light",
-     "recorded_seconds": 239.6,
-     "modules": [
-      "tests/component/cli/test_cli_correlation_id.py",
-      "tests/component/container/test_privsep_thread_race.py",
-      "tests/component/distributed/test_dist_history_logs.py",
-      "tests/component/engine/test_flowlib_engine_exit_wait.py",
-      "tests/component/engine/test_reflection.py",
-      "tests/component/hub/test_hub_spend_bars.py",
-      "tests/component/spend/test_budget_patch.py"
-     ],
-     "nodes": [
-      "tests/component/distributed/test_dist_session_memory_peak.py::test_the_session_keeps_and_visits_the_same_at_1000_and_4000_buffered_events[event_acks_arrive-0]",
-      "tests/component/distributed/test_dist_session_memory_peak.py::test_the_session_keeps_and_visits_the_same_at_1000_and_4000_buffered_events[event_acks_arrive-2]",
-      "tests/component/distributed/test_dist_session_memory_peak.py::test_the_session_keeps_and_visits_the_same_at_1000_and_4000_buffered_events[event_acks_arrive-4]",
-      "tests/component/distributed/test_dist_session_memory_peak.py::test_the_session_keeps_and_visits_the_same_at_1000_and_4000_buffered_events[event_acks_arrive-5]",
-      "tests/component/distributed/test_dist_session_memory_peak.py::test_the_session_keeps_and_visits_the_same_at_1000_and_4000_buffered_events[event_acks_arrive-6]",
-      "tests/component/distributed/test_dist_session_memory_peak.py::test_the_session_keeps_and_visits_the_same_at_1000_and_4000_buffered_events[event_acks_lost-1]",
-      "tests/component/distributed/test_dist_session_memory_peak.py::test_the_session_keeps_and_visits_the_same_at_1000_and_4000_buffered_events[event_acks_lost-5]",
-      "tests/component/distributed/test_dist_session_memory_peak.py::test_the_session_keeps_and_visits_the_same_at_1000_and_4000_buffered_events[event_acks_lost-6]"
-     ]
-    },
-    {
-     "id": "component-107",
-     "class": "light",
-     "recorded_seconds": 239.6,
-     "modules": [
-      "tests/component/cli/test_cli_docker_proxy_contract.py",
-      "tests/component/cli/test_cli_resume_callbacks.py",
-      "tests/component/distributed/test_dist_command_kinds.py",
-      "tests/component/distributed/test_dist_guards_credit.py",
-      "tests/component/distributed/test_dist_launcher.py",
-      "tests/component/distributed/test_dist_schedules_14.py",
-      "tests/component/distributed/test_dist_turns_sending.py",
-      "tests/component/engine/test_debt_resolution.py",
-      "tests/component/engine/test_infra_retry_schedule.py"
+      "tests/component/engine/test_unpause_one_shot_proceed.py",
+      "tests/component/hub/test_hub_parked_panel.py"
      ]
     },
     {
@@ -10070,11 +10090,43 @@
      "class": "light",
      "recorded_seconds": 239.6,
      "modules": [
+      "tests/component/cli/test_cli_docker_access_replay.py",
+      "tests/component/distributed/test_dist_schedule_quotas.py",
+      "tests/component/distributed/test_dist_schedules_48.py",
+      "tests/component/distributed/test_dist_verify_turns.py",
+      "tests/component/engine/test_codex_harness_registration.py",
+      "tests/component/engine/test_flowlib_engine_exit_wait.py",
+      "tests/component/engine/test_llm_api.py",
+      "tests/component/engine/test_operator_input_needed_pause.py",
+      "tests/component/hub/test_hub_spend_bars.py"
+     ]
+    },
+    {
+     "id": "component-109",
+     "class": "light",
+     "recorded_seconds": 239.6,
+     "modules": [
+      "tests/component/cli/test_cli_label_prefix.py",
+      "tests/component/cli/test_cli_status_callbacks.py",
+      "tests/component/distributed/test_dist_schedules_06.py",
+      "tests/component/distributed/test_dist_schedules_38.py",
+      "tests/component/docs/test_coverage_areas.py",
+      "tests/component/engine/test_accepted_answers.py",
+      "tests/component/engine/test_self_inflicted_abort.py",
+      "tests/component/engine/test_tier_escalation.py",
+      "tests/component/hub/test_artifact_paging.py"
+     ]
+    },
+    {
+     "id": "component-110",
+     "class": "light",
+     "recorded_seconds": 239.6,
+     "modules": [
       "tests/component/cli/test_cli_logs_follow_liveness.py",
       "tests/component/docs/test_failure_class.py",
       "tests/component/engine/test_cure_invalidates.py",
+      "tests/component/engine/test_wait_task_prompt.py",
       "tests/component/hub/test_hub_approaches.py",
-      "tests/component/judges/test_petition_hold_bound.py",
       "tests/component/judges/test_review_interrupted_not_rejection.py",
       "tests/component/spend/test_no_spend_caps_run_unchanged.py"
      ],
@@ -10100,35 +10152,7 @@
      ]
     },
     {
-     "id": "component-109",
-     "class": "light",
-     "recorded_seconds": 239.6,
-     "modules": [
-      "tests/component/cli/test_cli_logs_rendered_tail.py",
-      "tests/component/distributed/test_dist_disconnect_history.py",
-      "tests/component/distributed/test_dist_guard_disabled.py",
-      "tests/component/docs/test_coverage_areas.py",
-      "tests/component/hub/test_hub_run_file_links.py",
-      "tests/component/hub/test_hub_steer_textarea_and_rule_rows.py",
-      "tests/component/judges/test_operator_ruling_review_verdict.py"
-     ],
-     "nodes": [
-      "tests/component/distributed/test_dist_api_ids_crashes.py::test_a_resume_across_a_controller_kill_issues_one_epoch[after_commit-socket-api]",
-      "tests/component/distributed/test_dist_api_ids_crashes.py::test_a_resume_across_a_controller_kill_issues_one_epoch[before_commit-api-api]",
-      "tests/component/distributed/test_dist_api_ids_crashes.py::test_a_resume_across_a_controller_kill_issues_one_epoch[before_commit-api-socket]",
-      "tests/component/distributed/test_dist_api_ids_crashes.py::test_a_resume_across_a_controller_kill_issues_one_epoch[before_commit-socket-api]",
-      "tests/component/distributed/test_dist_api_ids_crashes.py::test_a_submit_across_a_controller_kill_makes_one_job[after_commit-api-socket]",
-      "tests/component/distributed/test_dist_api_ids_crashes.py::test_a_submit_across_a_controller_kill_makes_one_job[after_commit-socket-socket]",
-      "tests/component/distributed/test_dist_api_ids_crashes.py::test_a_submit_across_a_controller_kill_makes_one_job[before_commit-api-api]",
-      "tests/component/distributed/test_dist_api_ids_crashes.py::test_a_submit_across_a_controller_kill_makes_one_job[before_commit-api-socket]",
-      "tests/component/distributed/test_dist_api_ids_crashes.py::test_an_api_write_across_a_controller_kill_takes_effect_once[enrolment_token-after_commit]",
-      "tests/component/distributed/test_dist_api_ids_crashes.py::test_an_api_write_across_a_controller_kill_takes_effect_once[enrolment_token-before_commit]",
-      "tests/component/distributed/test_dist_api_ids_crashes.py::test_an_api_write_across_a_controller_kill_takes_effect_once[token_revoke-after_commit]",
-      "tests/component/distributed/test_dist_api_ids_crashes.py::test_an_api_write_across_a_controller_kill_takes_effect_once[token_revoke-before_commit]"
-     ]
-    },
-    {
-     "id": "component-110",
+     "id": "component-111",
      "class": "light",
      "recorded_seconds": 239.6,
      "modules": [
@@ -10144,7 +10168,31 @@
      ]
     },
     {
-     "id": "component-111",
+     "id": "component-112",
+     "class": "light",
+     "recorded_seconds": 239.6,
+     "modules": [
+      "tests/component/cli/test_cli_on_event_position.py",
+      "tests/component/distributed/test_dist_command_barriers.py",
+      "tests/component/distributed/test_dist_completion_construction.py",
+      "tests/component/engine/test_contract_enforcement.py",
+      "tests/component/engine/test_docker_run_report.py",
+      "tests/component/judges/test_no_petition_run_unchanged.py"
+     ],
+     "nodes": [
+      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_held-look_up-trim_while_appending]",
+      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_held-trim_while_appending-trim]",
+      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_held-trim_while_appending-trim_later-1of6]",
+      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_held-trim_while_appending-trim_later-5of6]",
+      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_started-trim_while_appending-append]",
+      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_started-trim_while_appending-hello-3of4]",
+      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_started-trim_while_appending-trim_later-2of2]",
+      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_torn-trim_while_appending-trim_later-4of4]",
+      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_torn-trim_while_appending-trim_while_appending-1of4]"
+     ]
+    },
+    {
+     "id": "component-113",
      "class": "light",
      "recorded_seconds": 239.6,
      "modules": [
@@ -10153,7 +10201,7 @@
       "tests/component/distributed/test_dist_api_ids.py",
       "tests/component/docs/test_docs_semantics.py",
       "tests/component/engine/test_config_effective.py",
-      "tests/component/judges/test_waiver_store_prompts.py",
+      "tests/component/judges/test_petition_hold_bound.py",
       "tests/component/spend/test_spend_counters.py"
      ],
      "nodes": [
@@ -10227,7 +10275,7 @@
      ]
     },
     {
-     "id": "component-112",
+     "id": "component-114",
      "class": "light",
      "recorded_seconds": 239.6,
      "modules": [
@@ -10243,7 +10291,7 @@
      ]
     },
     {
-     "id": "component-113",
+     "id": "component-115",
      "class": "light",
      "recorded_seconds": 239.6,
      "modules": [
@@ -10271,16 +10319,16 @@
      ]
     },
     {
-     "id": "component-114",
+     "id": "component-116",
      "class": "light",
      "recorded_seconds": 239.6,
      "modules": [
       "tests/component/distributed/test_dist_launcher_effects.py",
       "tests/component/distributed/test_dist_worker_looks.py",
       "tests/component/docs/test_e2e_label_prefix.py",
-      "tests/component/engine/test_reflect_signal_unwind.py",
-      "tests/component/engine/test_unpause_one_shot_proceed.py",
-      "tests/component/engine/test_wait_task_prompt.py"
+      "tests/component/engine/test_answers_survive_a_death.py",
+      "tests/component/judges/test_confirmed_petition_not_resurfaced.py",
+      "tests/component/judges/test_worker_progress_claim.py"
      ],
      "nodes": [
       "tests/component/distributed/test_dist_worker_fault_pairs_appending_send.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_held-trim_while_appending-send-1of12]",
@@ -10295,16 +10343,16 @@
      ]
     },
     {
-     "id": "component-115",
+     "id": "component-117",
      "class": "light",
      "recorded_seconds": 239.6,
      "modules": [
       "tests/component/distributed/test_dist_worker_facts_durability.py",
       "tests/component/docs/test_host_dependencies.py",
       "tests/component/engine/test_steering_ledger.py",
+      "tests/component/engine/test_sweep_shape_rules.py",
       "tests/component/hub/test_hub_cost_dialog.py",
       "tests/component/hub/test_hub_features.py",
-      "tests/component/hub/test_hub_parked_panel.py",
       "tests/component/install/test_image_hash.py"
      ],
      "nodes": [
@@ -10379,7 +10427,7 @@
      ]
     },
     {
-     "id": "component-116",
+     "id": "component-118",
      "class": "light",
      "recorded_seconds": 239.6,
      "modules": [
@@ -10406,31 +10454,7 @@
      ]
     },
     {
-     "id": "component-117",
-     "class": "light",
-     "recorded_seconds": 239.6,
-     "modules": [
-      "tests/component/engine/test_interrupt_wake_task028b.py",
-      "tests/component/engine/test_mockagent_dsl.py",
-      "tests/component/engine/test_router_calls_surface.py",
-      "tests/component/engine/test_sweep_shape_rules.py",
-      "tests/component/hub/test_hub_delete_affordance.py"
-     ],
-     "nodes": [
-      "tests/component/distributed/test_dist_worker_fault_pairs_trim_send.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_that_a_late_trim_left_unrecovered[longer_held-trim_later-send-3of6]",
-      "tests/component/distributed/test_dist_worker_fault_pairs_trim_send.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_that_a_late_trim_left_unrecovered[longer_held-trim_later-send-6of6]",
-      "tests/component/distributed/test_dist_worker_fault_pairs_trim_send.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_that_a_late_trim_left_unrecovered[longer_started-trim_later-send-10of12]",
-      "tests/component/distributed/test_dist_worker_fault_pairs_trim_send.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_that_a_late_trim_left_unrecovered[longer_started-trim_later-send-11of12]",
-      "tests/component/distributed/test_dist_worker_fault_pairs_trim_send.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_that_a_late_trim_left_unrecovered[longer_started-trim_later-send-3of12]",
-      "tests/component/distributed/test_dist_worker_fault_pairs_trim_send.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_that_a_late_trim_left_unrecovered[longer_started-trim_later-send-4of12]",
-      "tests/component/distributed/test_dist_worker_fault_pairs_trim_send.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_that_a_late_trim_left_unrecovered[longer_started-trim_later-send-7of12]",
-      "tests/component/distributed/test_dist_worker_fault_pairs_trim_send.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_that_a_late_trim_left_unrecovered[longer_started-trim_later-send-9of12]",
-      "tests/component/distributed/test_dist_worker_fault_pairs_trim_send.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_that_a_late_trim_left_unrecovered[longer_torn-trim_later-send-12of12]",
-      "tests/component/distributed/test_dist_worker_fault_pairs_trim_send.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_that_a_late_trim_left_unrecovered[longer_torn-trim_later-send-8of12]"
-     ]
-    },
-    {
-     "id": "component-118",
+     "id": "component-119",
      "class": "light",
      "recorded_seconds": 239.6,
      "modules": [
@@ -10446,35 +10470,19 @@
      ]
     },
     {
-     "id": "component-119",
+     "id": "component-120",
      "class": "light",
      "recorded_seconds": 239.6,
      "modules": [
       "tests/component/cli/test_cli_budget.py",
+      "tests/component/cli/test_launch_record_seed.py",
       "tests/component/distributed/test_dist_api_writes.py",
       "tests/component/distributed/test_dist_guards_client.py",
       "tests/component/distributed/test_dist_schedules_05.py",
       "tests/component/distributed/test_dist_schedules_43.py",
       "tests/component/docs/test_mutation_plan.py",
-      "tests/component/engine/test_cure_freeze_scheduling_task007.py",
       "tests/component/engine/test_hub_steering.py",
       "tests/component/judges/test_review_state_key_edges.py"
-     ]
-    },
-    {
-     "id": "component-120",
-     "class": "light",
-     "recorded_seconds": 239.6,
-     "modules": [
-      "tests/component/cli/test_cli_label_prefix.py",
-      "tests/component/cli/test_cli_status_callbacks.py",
-      "tests/component/container/test_dockerfile_arch_guard.py",
-      "tests/component/distributed/test_dist_schedules_06.py",
-      "tests/component/distributed/test_dist_schedules_38.py",
-      "tests/component/engine/test_accepted_answers.py",
-      "tests/component/engine/test_self_inflicted_abort.py",
-      "tests/component/engine/test_tier_escalation.py",
-      "tests/component/hub/test_artifact_paging.py"
      ]
     },
     {
@@ -10482,43 +10490,19 @@
      "class": "light",
      "recorded_seconds": 239.6,
      "modules": [
-      "tests/component/cli/test_cli_llm_test_pi_staging.py",
+      "tests/component/cli/test_cli_correlation_id.py",
+      "tests/component/cli/test_cli_image_not_known.py",
+      "tests/component/container/test_dockerfile_arch_guard.py",
       "tests/component/distributed/test_dist_a1_upgrade.py",
-      "tests/component/distributed/test_dist_guards_limit.py",
       "tests/component/distributed/test_dist_revocation.py",
       "tests/component/distributed/test_dist_turns_ingest.py",
       "tests/component/docs/test_extended_plan.py",
-      "tests/component/engine/test_docker_run_report.py",
-      "tests/component/hub/test_hub_steer_now_interrupt.py",
-      "tests/component/install/test_image_recorded.py"
+      "tests/component/install/test_image_recorded.py",
+      "tests/component/spend/test_budget_patch.py"
      ]
     },
     {
      "id": "component-122",
-     "class": "light",
-     "recorded_seconds": 239.6,
-     "modules": [
-      "tests/component/cli/test_cli_on_event_position.py",
-      "tests/component/cli/test_launch_record_seed.py",
-      "tests/component/distributed/test_dist_command_barriers.py",
-      "tests/component/distributed/test_dist_completion_construction.py",
-      "tests/component/engine/test_contract_enforcement.py",
-      "tests/component/judges/test_no_petition_run_unchanged.py"
-     ],
-     "nodes": [
-      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_held-look_up-trim_while_appending]",
-      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_held-trim_while_appending-trim]",
-      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_held-trim_while_appending-trim_later-1of6]",
-      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_held-trim_while_appending-trim_later-5of6]",
-      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_started-trim_while_appending-append]",
-      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_started-trim_while_appending-hello-3of4]",
-      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_started-trim_while_appending-trim_later-2of2]",
-      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_torn-trim_while_appending-trim_later-4of4]",
-      "tests/component/distributed/test_dist_worker_fault_pairs_appending.py::test_no_pair_of_failures_makes_a_worker_rest_on_a_buffer_appended_to_while_it_is_trimmed[longer_torn-trim_while_appending-trim_while_appending-1of4]"
-     ]
-    },
-    {
-     "id": "component-123",
      "class": "light",
      "recorded_seconds": 239.6,
      "modules": [
@@ -10531,6 +10515,22 @@
       "tests/component/docs/test_allure_env_script.py",
       "tests/component/docs/test_unit_boundary.py",
       "tests/component/engine/test_plan_review_rejected_event.py"
+     ]
+    },
+    {
+     "id": "component-123",
+     "class": "light",
+     "recorded_seconds": 239.6,
+     "modules": [
+      "tests/component/cli/test_cli_resume_llm_wiring.py",
+      "tests/component/distributed/test_dist_guards_limit.py",
+      "tests/component/distributed/test_dist_l2_stack.py",
+      "tests/component/distributed/test_dist_schedules.py",
+      "tests/component/engine/test_cure_freeze_scheduling_task007.py",
+      "tests/component/engine/test_flow_infra_ladder.py",
+      "tests/component/engine/test_last_approach.py",
+      "tests/component/engine/test_worker_split_proposal.py",
+      "tests/component/hub/test_render_index_malformed_state_patch.py"
      ]
     },
     {
