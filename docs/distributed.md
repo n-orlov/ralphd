@@ -1774,11 +1774,12 @@ generation. b1 judged a mark by its existence alone.
 |---|---|
 | `{"format":3}` | syncs the mark and its directory, then goes on |
 | `{"format":2}`, b1's | runs b1's own drain check, the table above. A drained directory gets `{"format":3}`; any other is refused `upgrade_needs_drain` |
-| none | refuses `format_mark_missing`: the directory is a1's, and b1's version upgrades it first |
+| none | refuses `format_mark_missing`, whatever the directory holds: it is a1's, and b1's version upgrades it first |
 | a greater `format` | refuses `format_mark_newer` |
-| anything else, and one that can't be looked at, opened, read or closed | refuses `format_mark_unreadable` |
+| anything else, and one that can't be looked at, opened, read, synced or closed | refuses `format_mark_unreadable` |
 
-A refusal changes nothing in the directory. A new mark replaces the old one atomically; where a step fails
+A refusal changes nothing in the directory, and a launcher judges the mark before it makes its lock's file
+there. A new mark replaces the old one atomically; where a step fails
 before the rename the old one stays, and where the sync of the directory fails after it the process does
 not go on: the next one syncs the mark before it goes by it, and a power loss in between leaves b1's mark,
 which is upgraded again. A drain check that can't list or read the records cannot show the directory
@@ -1796,8 +1797,11 @@ the old directories out of use, and remove its old registration with `remove_nod
 name, which gives up resume of its old runs; then set up a new installation with a new state directory and
 run root, by `register` or by `join` with a newly issued token.
 
-A run root without a mark that holds nothing of an installation, neither `<run root>/.launcher` nor the
-run-root marker `<run root>/.installation`, is no a1's: the launcher marks it and goes on. A finished
+An empty run root has no mark either, and the launcher refuses it: the worker's `--init` marks it. A run
+root that is not there at all the launcher makes, never without its mark: it makes the
+directory as `.<name>.tmp` beside it, puts the mark in, syncs both, gives it its name only where nothing
+has that name, and syncs the name before it goes on. A start that ends in between leaves no run root, or
+one with its mark, and the next start uses what is left under the temporary name again. A finished
 record of b1's needs nothing more, and nothing else in a directory is rewritten by the change of its mark.
 
 ### The worker's records
@@ -3594,7 +3598,7 @@ Nothing is created or sent.
 | none | worker start, `identity`, `join` or `join --rotate` of [format 3](#the-value-of-a-format-mark) over b1's state directory that is not drained | `upgrade_needs_drain` |
 | none | the same over a state directory without a format mark | `format_mark_missing` |
 | none | the same over a format mark of a greater format | `format_mark_newer` |
-| none | the same over a format mark that cannot be read | `format_mark_unreadable` |
+| none | the same over a format mark that cannot be read or synced | `format_mark_unreadable` |
 | 39 | `register` of a name that has an identity | `node_registered` |
 | 39 | `register` of an identity another name holds | `identity_registered` |
 | none | a second worker start on one state directory | `worker_locked` |
@@ -3610,9 +3614,9 @@ A refused start serves nothing. A refused request changes no state.
 | a start with the socket's directory or the run root open to group or others, or another user's | `directory_not_private` |
 | a start over an unmarked run root that is not drained | `upgrade_needs_drain` |
 | a start of [format 3](#the-value-of-a-format-mark) over b1's run root that is not drained | `upgrade_needs_drain` |
-| such a start over a run root without a format mark that holds something of an installation | `format_mark_missing` |
+| such a start over a run root that is there without a format mark, an empty one too | `format_mark_missing` |
 | such a start over a format mark of a greater format | `format_mark_newer` |
-| such a start over a format mark that cannot be read | `format_mark_unreadable` |
+| such a start over a format mark that cannot be read or synced, or a run root that cannot be looked at | `format_mark_unreadable` |
 | a start over a launcher generation record that cannot be read | `generation_unreadable` |
 | a request that is not one of the launcher's wire | `bad_request` |
 | a run id that is not one directory name, or starts with a dot | `bad_run` |

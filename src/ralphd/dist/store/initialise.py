@@ -21,7 +21,6 @@ import errno
 import functools
 import os
 import sqlite3
-import stat
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -29,6 +28,7 @@ from typing import NoReturn
 
 from ralphd.dist.protocol import private
 from ralphd.dist.protocol.durable import REAL, Filesystem, is_absent, is_temporary
+from ralphd.dist.protocol.private import make_directories
 from ralphd.dist.store import catalogue as store
 from ralphd.dist.store import journal as journal_mod
 from ralphd.dist.store import mark as mark_mod
@@ -43,35 +43,6 @@ class _Making:
     now: Callable[[], int]
     fs: Filesystem
     connect: store.Connect
-
-
-def make_directories(*directories: str, fs: Filesystem = REAL) -> None:
-    """Make each of `directories` that is missing closed to group and others (mode 0700), every new
-    level of it, and each level durable in its parent before the next is made.
-
-    A level that was there may be one that an earlier try made and did not sync: the parent of each that
-    this user could have made (its own, closed, in a directory it may write) is synced again. An
-    `OSError` leaves what was made, and the next call finishes it.
-    """
-    for directory in directories:
-        level = directory.rstrip(os.sep) or os.sep
-        missing = []
-        while is_absent(level, fs):
-            missing.append(level)
-            level = os.path.dirname(level)
-        with private.creating_closed():
-            for new in reversed(missing):
-                fs.make_dir(new, 0o700)
-                fs.fsync_dir(os.path.dirname(new))
-        while _may_have_been_made(level, fs):
-            parent = os.path.dirname(level)
-            try:
-                fs.fsync_dir(parent)
-            except PermissionError:
-                if os.access(parent, os.W_OK):
-                    raise
-                break  # this user made no entry there
-            level = parent
 
 
 @contextlib.contextmanager
@@ -106,14 +77,6 @@ def made_locked(
             yield True
             return
     yield False
-
-
-def _may_have_been_made(path: str, fs: Filesystem) -> bool:
-    """Whether what is at `path` could be a directory that `make_directories` made."""
-    if path == os.path.dirname(path):
-        return False
-    found = fs.lstat(path)
-    return stat.S_ISDIR(found.st_mode) and found.st_uid == os.geteuid() and not found.st_mode & 0o077
 
 
 def init(

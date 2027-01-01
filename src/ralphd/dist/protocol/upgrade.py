@@ -8,15 +8,18 @@ the launcher, judges its mark before anything else [``admit``], by the format th
   one is a1's and is refused until it is drained, then marked;
 * `READ_FORMAT`, which only a constructor argument gives: the value is read [``format_value_read``].
   Its own goes on; b1's is refused until it is drained by b1's own check, then raised; no mark is
-  a1's and is refused, as are a newer and an unreadable one.
+  a1's and is refused, as are a newer and an unreadable one. So a directory is there only with its
+  mark: a run root that a launcher has to make gets its name with the mark in it [`make_marked`].
 """
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import os
 from collections.abc import Callable, Iterable
 
-from ralphd.dist.protocol import codec, seam
+from ralphd.dist.protocol import codec, private, seam
 from ralphd.dist.protocol.durable import (
     REAL,
     Filesystem,
@@ -51,13 +54,17 @@ def write_mark(path: str, fs: Filesystem = REAL, *, value: int = FORMAT) -> None
     write_record(path, {"format": value}, fs)
 
 
-def _value(path: str, own: int, fs: Filesystem) -> int | None:
-    """The value of the mark at `path` for a process of format `own`: b1's or its own, ``None`` when
-    there is none. `Refused` for a newer one and for one that cannot be read as either."""
+def _value(path: str, own: int, fs: Filesystem) -> int:
+    """The value of the mark at `path` for a process of format `own`: b1's or its own. `Refused` for no
+    mark, for a newer one and for one that cannot be read as either."""
     try:
         record = read_record(path, fs=fs)
         if record is None:
-            return None
+            raise Refused(
+                MARK_MISSING,
+                f"{os.path.dirname(path)} has no format mark: it is a1's, and b1's version upgrades it first,"
+                f" or it is a run root that holds nothing yet, which the worker's `--init` marks. {UNCHANGED}",
+            )
         # the value first: a newer format may hold what this one refuses
         found = codec.POS.check(record.get("format"))
         if found <= own and (found not in (B1_FORMAT, own) or record != {"format": found}):
@@ -69,37 +76,74 @@ def _value(path: str, own: int, fs: Filesystem) -> int | None:
     return found
 
 
+def look(path: str, own: int, fs: Filesystem = REAL) -> int | None:
+    """The value of the mark at `path`, or `Refused`; ``None`` where a process of format `own` does not
+    go by the value."""
+    if own >= READ_FORMAT and seam.enabled("format_value_read"):
+        return _value(path, own, fs)
+    return None
+
+
 def _confirm(path: str, fs: Filesystem) -> None:
     """The mark at `path` and its name are made durable: its writer may have failed to sync them."""
-    fd = fs.open_append(path)
     try:
-        fs.fsync(fd)
-    finally:
-        fs.close(fd)
-    fs.fsync_dir(os.path.dirname(path))
+        fd = fs.open_append(path)
+        try:
+            fs.fsync(fd)
+        finally:
+            fs.close(fd)
+        fs.fsync_dir(os.path.dirname(path))
+    except OSError as exc:
+        raise Refused(
+            MARK_UNREADABLE, f"the format mark {path} cannot be made durable: {exc}. {UNCHANGED}"
+        ) from None
 
 
 def admit(path: str, own: int, undrained: Callable[[], list[str]], fs: Filesystem = REAL) -> None:
     """Let a process of format `own` keep the directory whose mark is at `path`, or raise `Refused`
     with nothing changed. `undrained` is the drain check of that directory: each cause that keeps it
-    from being upgraded. One that passes is marked with `own` before this returns. `OSError` where a
-    look, a write or a sync fails."""
-    if own >= READ_FORMAT and seam.enabled("format_value_read"):
-        found = _value(path, own, fs)
-        if found is None:
-            raise Refused(
-                MARK_MISSING,
-                f"{os.path.dirname(path)} has no format mark: it is a1's, and b1's version upgrades it"
-                f" first. {UNCHANGED}",
-            )
-        if found == own:
-            _confirm(path, fs)
-            return
-    elif not is_absent(path, fs):
+    from being upgraded. One that passes is marked with `own` before this returns. `OSError` where
+    writing that mark fails."""
+    found = look(path, own, fs)
+    if found == own:
+        _confirm(path, fs)
+        return
+    if found is None and not is_absent(path, fs):
         return
     if causes := undrained():
         raise Refused(UNDRAINED, b1_refusal(causes) if own >= READ_FORMAT else refusal(causes))
     write_mark(path, fs, value=own)
+
+
+def make_marked(run_root: str, own: int, fs: Filesystem = REAL) -> None:
+    """Make the run root, where there is none, closed to group and others and with the mark of `own`:
+    both under the temporary name ``.<name>.tmp`` beside it, synced and only then named, so that an end
+    of the process leaves no run root without its mark. What an earlier try left there is used again. A
+    run root that is there, or that another launcher makes meanwhile, is left as it is."""
+    try:
+        if not is_absent(run_root, fs):
+            return
+    except OSError as exc:
+        raise Refused(MARK_UNREADABLE, f"the run root {run_root} cannot be looked at: {exc}. {UNCHANGED}") from None
+    parent, name = os.path.split(run_root)
+    private.make_directories(parent, fs=fs)
+    temporary = os.path.join(parent, f".{name}.tmp")
+    with private.creating_closed():
+        fs.make_dir(temporary, 0o700)
+    if (why := private.problem([temporary])) is not None:  # not one that this made
+        raise PermissionError(errno.EACCES, why, temporary)
+    mark = os.path.join(temporary, RUN_ROOT_MARK)
+    try:
+        write_mark(mark, fs, value=own)
+        fs.rename_new(temporary, run_root)
+    except (FileExistsError, FileNotFoundError):
+        if is_absent(run_root, fs):
+            raise
+        with contextlib.suppress(OSError):  # another launcher's is there; this one may be that one's too
+            fs.unlink(mark)
+            os.rmdir(temporary)
+        return
+    fs.fsync_dir(parent)
 
 
 def cause(assignment: str, run: str, state: str) -> str:

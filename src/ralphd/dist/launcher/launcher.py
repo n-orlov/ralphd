@@ -97,7 +97,7 @@ import os
 import signal
 import subprocess
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any, NamedTuple
 
 from ralphd.dist.lock import LockState, RunLock, process_holds_lock, read_lock, try_lock_file
@@ -107,7 +107,6 @@ from ralphd.dist.protocol.durable import (
     REAL,
     Filesystem,
     UnreadableRecord,
-    is_absent,
     is_temporary,
     read_record,
     write_record,
@@ -194,6 +193,15 @@ class LauncherRefused(Exception):
         super().__init__(f"{reason}: {detail}" if detail else reason)
         self.reason = reason
         self.detail = detail
+
+
+@contextlib.contextmanager
+def _refusing() -> Iterator[None]:
+    """What the format mark refuses inside is this launcher's refusal."""
+    try:
+        yield
+    except upgrade.Refused as exc:
+        raise LauncherRefused(exc.reason, exc.detail) from None
 
 
 def spawn_engine(argv: Sequence[str]) -> subprocess.Popen[bytes]:
@@ -292,8 +300,7 @@ class Launcher:
         `LauncherRefused("launcher_locked")` when another holds the run root. An `OSError` leaves the
         launcher closed.
         """
-        with private.creating_closed():
-            self.fs.make_dir(self.run_root)
+        self._find_run_root()
         lock = try_lock_file(os.path.join(self.run_root, LOCK_FILE))
         if lock is None:
             raise LauncherRefused("launcher_locked", self.run_root)
@@ -436,24 +443,25 @@ class Launcher:
 
     # ---- launcher start ------------------------------------------------------------------------
 
+    def _find_run_root(self) -> None:
+        """Make the run root where there is none. At the format whose value is read it is made with its
+        mark, and one that is there is judged by its mark before the lock's file is made in it."""
+        if self.format_mark < upgrade.READ_FORMAT:
+            with private.creating_closed():
+                self.fs.make_dir(self.run_root)
+            return
+        with _refusing():
+            upgrade.make_marked(self.run_root, self.format_mark, self.fs)
+            upgrade.look(self._mark_path(), self.format_mark, self.fs)
+
+    def _mark_path(self) -> str:
+        return os.path.join(self.run_root, upgrade.RUN_ROOT_MARK)
+
     def _require_format(self) -> None:
         """Let this launcher keep the run root by its format mark, or refuse with nothing changed (C.8,
-        B.5). At the format whose value is read, a run root that holds nothing of an installation is
-        marked: no a1 launcher or ``--init`` left it."""
-        path = os.path.join(self.run_root, upgrade.RUN_ROOT_MARK)
-        try:
-            if self.format_mark >= upgrade.READ_FORMAT and all(
-                is_absent(found, self.fs)
-                for found in (
-                    path, os.path.join(self.run_root, os.path.dirname(STATE_DIR)),
-                    engine_records.run_root_marker_path(self.run_root),
-                )
-            ):
-                upgrade.write_mark(path, self.fs, value=self.format_mark)
-                return
-            upgrade.admit(path, self.format_mark, self._undrained, self.fs)
-        except upgrade.Refused as exc:
-            raise LauncherRefused(exc.reason, exc.detail) from None
+        B.5)."""
+        with _refusing():
+            upgrade.admit(self._mark_path(), self.format_mark, self._undrained, self.fs)
 
     def _undrained(self) -> list[str]:
         """What keeps an unmarked or b1's run root from being upgraded: each state that is ``starting``,

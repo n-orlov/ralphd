@@ -276,39 +276,173 @@ def test_a_launcher_that_cannot_list_its_states_cannot_show_b1s_run_root_drained
     assert root_mark(node).read_bytes() == MARKS["b1"]
 
 
-@pytest.mark.parametrize("made", ["by-the-launcher", "empty"])
-def test_a_launcher_marks_a_run_root_that_holds_nothing_of_an_installation(made: str, tmp_path) -> None:
+def launcher_of(root: Path, **kwargs) -> Launcher:
+    return Launcher(
+        run_root=root, engine_command=["engine"], launch_timeout=10, clock=None, format_mark=OWN, **kwargs
+    )
+
+
+# what an unmarked run root holds: nothing, what no version of the product makes, or something of one
+UNMARKED = {
+    "nothing": (),
+    "a-volumes-own": ("lost+found/",),
+    "a-launchers-lock": (".launcher.lock",),
+    "a-launchers-records": (".launcher/",),
+    "an-installations-marker": (engine_records.RUN_ROOT_MARKER,),
+    "a-run": ("run-1/",),
+    "a-cut-short-mark": (f".{upgrade.RUN_ROOT_MARK}.x.tmp",),
+}
+
+
+@pytest.mark.parametrize("holds", UNMARKED)
+def test_a_launcher_refuses_every_run_root_without_a_mark(holds: str, tmp_path) -> None:
     root = tmp_path / "runs"
-    if made == "empty":
-        root.mkdir(mode=0o700)
-        (root / "lost+found").mkdir()
-    launcher = Launcher(run_root=root, engine_command=["engine"], launch_timeout=10, clock=None, format_mark=OWN)
+    root.mkdir(mode=0o700)
+    for name in UNMARKED[holds]:
+        (root / name).mkdir() if name.endswith("/") else (root / name).write_bytes(b"")
+    before = tree(root)
+
+    with pytest.raises(LauncherRefused) as caught:
+        launcher_of(root).open()
+
+    assert caught.value.reason == upgrade.MARK_MISSING
+    assert str(caught.value).endswith(upgrade.UNCHANGED)
+    assert tree(root) == before, "a refusal made something"
+
+
+def test_the_empty_run_root_a_launcher_refused_gets_its_mark_from_init(tmp_path) -> None:
+    root = tmp_path / "runs"
+    root.mkdir(mode=0o700)
+    with pytest.raises(LauncherRefused) as caught:
+        launcher_of(root).open()
+    assert "the worker's `--init` marks" in str(caught.value)
+
+    worker_start.init_installation(str(tmp_path / "state"), str(root), format_mark=OWN)
+
+    launcher = launcher_of(root)
     launcher.open()
     launcher.close()
-
     assert (root / upgrade.RUN_ROOT_MARK).read_bytes() == MARKS["own"]
+
+
+# ---- a run root that the launcher makes ---------------------------------------------------------
+
+
+def _made(root: Path) -> None:
+    """The run root is there whole, and the launcher keeps it; nothing is left beside it."""
+    launcher = launcher_of(root)
+    launcher.open()
+    launcher.close()
+    assert (root / upgrade.RUN_ROOT_MARK).read_bytes() == MARKS["own"]
+    assert sorted(path.name for path in root.parent.iterdir()) == [root.name]
+    assert root.stat().st_mode & 0o777 == root.parent.stat().st_mode & 0o777 == 0o700
+
+
+def test_a_launcher_makes_a_missing_run_root_with_its_mark(tmp_path) -> None:
+    root = tmp_path / "node" / "runs"
+
+    _made(root)
+
     worker_start.init_installation(str(tmp_path / "state"), str(root), format_mark=OWN)
     assert (root / upgrade.RUN_ROOT_MARK).read_bytes() == MARKS["own"]
 
 
-@pytest.mark.parametrize("left_by", ["an-installation", "a-launcher"])
-def test_an_unmarked_run_root_with_anything_of_an_installation_is_a1s(left_by: str, tmp_path) -> None:
-    root = tmp_path / "runs"
-    root.mkdir(mode=0o700)
-    if left_by == "a-launcher":
-        (root / ".launcher").mkdir()
-    else:
-        (root / engine_records.RUN_ROOT_MARKER).write_bytes(b'{"identity":"inst-a"}')
-    before = tree(root)
-    launcher = Launcher(run_root=root, engine_command=["engine"], launch_timeout=10, clock=None, format_mark=OWN)
+@pytest.mark.parametrize("fails", ["once", "from-then-on"])
+def test_a_step_of_making_the_run_root_that_fails_leaves_none_without_its_mark(fails: str, tmp_path) -> None:
+    def tried(root: Path, cut: int | None) -> tuple[FaultingFilesystem, bool]:
+        """A launcher's start whose step number `cut` fails, and whether it was stopped."""
+        fs = FaultingFilesystem()
+        if cut is not None:
+            fs.failing = lambda step, path: len(fs.tried) == cut or (fails == "from-then-on" and len(fs.tried) > cut)
+        launcher = launcher_of(root, fs=fs)
+        try:
+            launcher.open()
+        except (OSError, LauncherRefused):
+            return fs, True
+        launcher.close()
+        return fs, False
 
+    clean, _ = tried(tmp_path / "clean" / "runs", None)
+    # from the first look to the sync of the new name in its directory
+    steps = clean.tried[: 1 + clean.tried.index(("rename_new", str(tmp_path / "clean" / "runs"))) + 1]
+    assert steps[-1] == ("fsync_dir", str(tmp_path / "clean"))
+    assert {"lstat", "make_dir", "create_temp", "write", "fsync", "close", "rename"} <= {step for step, _ in steps}
+
+    for cut, (step, path) in enumerate(steps, 1):
+        root = tmp_path / str(cut) / "runs"
+        _, stopped = tried(root, cut)
+        assert stopped, f"{step} {path}: the launcher went on"
+        assert not root.exists() or (root / upgrade.RUN_ROOT_MARK).read_bytes() == MARKS["own"], f"{step} {path}"
+        _made(root)
+
+
+@pytest.mark.parametrize("names", ["kept", "lost"])
+def test_nothing_rests_on_a_new_run_root_while_its_name_is_not_synced(names: str, tmp_path) -> None:
+    node = tmp_path / "node"
+    node.mkdir(mode=0o700)
+    root = node / "runs"
+    fs = CrashFilesystem(node)
+    fs.failing = lambda step, path: step == "fsync_dir" and path == str(node) and root.exists()
+
+    for use in ("first", "second"):
+        with pytest.raises(OSError):
+            launcher_of(root, fs=fs).open()
+        assert not (root / ".launcher" / "generation.json").exists(), f"the {use} use went on"
+
+    fs.failing = lambda step, path: False
+    fs.power_loss(Loss(names=names == "kept"))
+    assert held(root / upgrade.RUN_ROOT_MARK) == (MARKS["own"] if names == "kept" else None)
+    _made(root)
+
+
+@pytest.mark.parametrize("meanwhile", ["another-launchers", "one-without-a-mark"])
+def test_a_run_root_that_appears_meanwhile_is_judged_as_it_is(meanwhile: str, tmp_path) -> None:
+    root = tmp_path / "node" / "runs"
+
+    class Meanwhile(FaultingFilesystem):
+        def rename_new(self, source: str, target: str) -> None:
+            if not root.exists():
+                root.mkdir(mode=0o700)
+                if meanwhile == "another-launchers":
+                    upgrade.write_mark(str(root / upgrade.RUN_ROOT_MARK), value=OWN)
+            super().rename_new(source, target)
+
+    launcher = launcher_of(root, fs=Meanwhile())
+    if meanwhile == "another-launchers":
+        launcher.open()
+        launcher.close()
+        _made(root)
+        return
     with pytest.raises(LauncherRefused) as caught:
         launcher.open()
-
     assert caught.value.reason == upgrade.MARK_MISSING
-    assert {path: found[2] for path, found in tree(root).items() if not path.endswith(".lock")} == {
-        path: found[2] for path, found in before.items()
-    }
+    assert list(root.iterdir()) == [] and [path.name for path in root.parent.iterdir()] == ["runs"]
+
+
+def test_a_launcher_whose_try_another_named_goes_on_with_that_one(tmp_path) -> None:
+    """Two launchers make it at once under the one temporary name, and the other names it first."""
+    root = tmp_path / "node" / "runs"
+
+    class Overtaken(FaultingFilesystem):
+        def create_temp(self, directory: str, name: str) -> tuple[int, str]:
+            if not root.exists() and name == upgrade.RUN_ROOT_MARK:
+                upgrade.write_mark(os.path.join(directory, name), value=OWN)
+                os.rename(directory, root)
+            return super().create_temp(directory, name)
+
+    launcher = launcher_of(root, fs=Overtaken())
+    launcher.open()
+    launcher.close()
+    _made(root)
+
+
+def test_a_temporary_run_root_open_to_others_is_not_used(tmp_path) -> None:
+    (tmp_path / ".runs.tmp").mkdir()
+    (tmp_path / ".runs.tmp").chmod(0o755)
+
+    with pytest.raises(PermissionError):
+        launcher_of(tmp_path / "runs").open()
+    assert not (tmp_path / "runs").exists()
 
 
 # ---- --init -------------------------------------------------------------------------------------
@@ -350,9 +484,9 @@ _STEPS = (
     *(("own", step, 1, errno.EIO, upgrade.MARK_UNREADABLE) for step in ("open_read", "read_open", "close")),
     *(("own", step, 1, errno.ENOENT, upgrade.MARK_UNREADABLE) for step in ("read_open", "close")),
     ("a1", "lstat", 1, errno.EIO, upgrade.MARK_UNREADABLE),
-    *(("own", step, 1, errno.EIO, None) for step in ("open_append", "fsync", "fsync_dir")),
-    *(("own", step, 1, errno.ENOENT, None) for step in ("open_append", "fsync")),
-    ("own", "close", 2, errno.EIO, None),
+    *(("own", step, 1, errno.EIO, upgrade.MARK_UNREADABLE) for step in ("open_append", "fsync", "fsync_dir")),
+    *(("own", step, 1, errno.ENOENT, upgrade.MARK_UNREADABLE) for step in ("open_append", "fsync")),
+    ("own", "close", 2, errno.EIO, upgrade.MARK_UNREADABLE),
     *(("b1", step, 1, errno.EIO, None) for step in ("create_temp", "write", "fsync", "rename")),
     *(("b1", step, 1, errno.ENOENT, None) for step in ("write", "fsync")),
     ("b1", "close", 2, errno.EIO, None),
@@ -379,9 +513,7 @@ def _judge(who: str, root: Path, fs: FaultingFilesystem, arm=lambda: None) -> No
         arm()
         asyncio.run(records.require_format())
         return
-    launcher = Launcher(
-        run_root=root, engine_command=["engine"], launch_timeout=10, clock=None, fs=fs, format_mark=OWN
-    )
+    launcher = launcher_of(root, fs=fs)
     arm()
     launcher.open()
     launcher.close()
@@ -416,8 +548,8 @@ def test_a_step_of_the_judgement_that_fails_stops_the_process(
 ) -> None:
     root = _root(who, tmp_path, MARKS[found])
     mark = _mark_of(who, root)
-    if (who, step) == ("launcher", "lstat"):
-        nth += 1  # the first look is the one for a run root that holds nothing
+    if (who, step, nth) == ("launcher", "close", 2):
+        nth += 1  # a launcher reads the mark once more, before it makes its lock's file
     fs = FaultingFilesystem()
     turns: list[str] = []
 
@@ -441,15 +573,33 @@ def test_a_step_of_the_judgement_that_fails_stops_the_process(
         assert mark.read_bytes() == MARKS["own"]
 
 
-@pytest.mark.parametrize("looked_at", [upgrade.RUN_ROOT_MARK, ".launcher", engine_records.RUN_ROOT_MARKER])
-def test_a_look_that_fails_does_not_make_a_run_root_one_that_holds_nothing(looked_at: str, tmp_path) -> None:
-    root = tmp_path / "runs"
-    root.mkdir(mode=0o700)
+@pytest.mark.parametrize("found", ["own", "b1"])
+@pytest.mark.parametrize("step", ["open_read", "read_open", "close"])
+def test_a_launchers_second_reading_that_fails_stops_it_too(step: str, found: str, tmp_path) -> None:
+    root = _root("launcher", tmp_path, MARKS[found])
     fs = FaultingFilesystem()
-    fs.failing = lambda step, path: step == "lstat" and path == str(root / looked_at)
 
-    assert _stopped("launcher", root, fs) is None
-    assert not (root / upgrade.RUN_ROOT_MARK).exists()
+    def arm() -> None:
+        fs.fail_once(step, str(root / upgrade.RUN_ROOT_MARK), 2, errno.EIO)
+
+    assert _stopped("launcher", root, fs, arm) == upgrade.MARK_UNREADABLE
+    assert fs.failed is not None and held(root / upgrade.RUN_ROOT_MARK) == MARKS[found]
+
+
+@pytest.mark.parametrize(
+    ("looked_at", "there"), [("runs", True), ("runs", False), (f"runs/{upgrade.RUN_ROOT_MARK}", True)]
+)
+def test_a_look_that_fails_is_a_refusal_and_makes_no_run_root(looked_at: str, there: bool, tmp_path) -> None:
+    """A failed look at the run root, or at a mark that is not in it, shows neither of them missing."""
+    root = tmp_path / "runs"
+    if there:
+        root.mkdir(mode=0o700)
+    fs = FaultingFilesystem()
+    fs.failing = lambda step, path: step == "lstat" and path == str(tmp_path / looked_at)
+
+    assert _stopped("launcher", root, fs) == upgrade.MARK_UNREADABLE
+    assert root.exists() is there and (not there or list(root.iterdir()) == [])
+    assert sorted(path.name for path in tmp_path.iterdir()) == (["runs"] if there else [])
 
 
 @pytest.mark.parametrize("names", ["kept", "lost"])
@@ -465,7 +615,8 @@ def test_nothing_rests_on_the_new_mark_while_its_directory_is_not_synced(who: st
 
     assert _stopped(who, root, fs, arm) is None
     assert mark.read_bytes() == MARKS["own"]
-    assert _stopped(who, root, fs, arm) is None, "the second use went on"
+    # the second use does not go on either: a worker syncs its directory before it judges the mark
+    assert _stopped(who, root, fs, arm) == (upgrade.MARK_UNREADABLE if who == "launcher" else None)
 
     fs.failing = lambda step, path: False
     fs.power_loss(Loss(names=names == "kept"))
@@ -498,6 +649,25 @@ def _point(form: str, where: str) -> tuple[Point, int]:
     }[where]
 
 
+# the same for a run root that the launcher makes, over the directory it is to be in: ``None``, none there
+MAKING_KILLS = {
+    "marked-killed": None,
+    "marked-lost": None,
+    "before-killed": None,
+    "before-lost": None,
+    "renamed-killed": "own",
+    "renamed-lost": None,
+    "renamed-kept": "own",
+    "synced-lost": "own",
+}
+MAKING_POINTS = {
+    "marked": Point("marked", "rename", upgrade.RUN_ROOT_MARK),
+    "before": Point("before", "rename_new", "runs", before=True),
+    "renamed": Point("renamed", "rename_new", "runs"),
+    "synced": Point("synced", "fsync_dir", "runs"),
+}
+
+
 def killed(form: str, directory: Path, kill: str) -> None:
     """The command of `form` over `directory` in a process of its own, killed at `kill`."""
     child = subprocess.run(
@@ -510,9 +680,9 @@ def killed(form: str, directory: Path, kill: str) -> None:
 def _in_the_child(form: str, directory: Path, kill: str) -> None:
     where, loss = kill.split("-")
     fs = CrashFilesystem(directory, directory.with_name(f"{directory.name}.unsynced"))
-    point, nth = _point(form, where)
+    point, nth = (MAKING_POINTS[where], 1) if form == "making" else _point(form, where)
     fs.arm(point, {"killed": None, "lost": Loss(), "kept": Loss(names=True)}[loss], nth=nth, end=KILL)
-    if form == "launcher":
+    if form in ("launcher", "making"):
         server.Launcher = functools.partial(Launcher, fs=fs)
         server.main([str(directory / "launcher.json")], format_mark=OWN)
     else:
@@ -555,6 +725,31 @@ def test_a_launcher_killed_at_the_new_mark_ends_as_one_that_was_not(
     with pytest.raises(Reached):
         command_of_the_launcher(node, tmp_path, monkeypatch)
     assert root_mark(node).read_bytes() == MARKS["own"]
+
+
+@pytest.mark.parametrize("again", [False, True], ids=["once", "twice"])
+@pytest.mark.parametrize("kill", MAKING_KILLS)
+def test_a_launcher_killed_while_it_makes_its_run_root_leaves_none_without_its_mark(
+    kill: str, again: bool, tmp_path
+) -> None:
+    directory = tmp_path / "node"
+    directory.mkdir(mode=0o700)
+    config = directory / "launcher.json"
+    config.write_bytes(codec.canonical_dumps({
+        "socket": str(tmp_path / "launcher.sock"), "run_root": str(directory / "runs"),
+        "engine_command": ["engine"], "launch_timeout": 10,
+    }))
+
+    killed("making", directory, kill)
+    if again and MAKING_KILLS[kill] is None:  # one that is there is made no more
+        killed("making", directory, kill)
+
+    root = directory / "runs"
+    assert root.exists() is (MAKING_KILLS[kill] is not None)
+    if root.exists():
+        assert (root / upgrade.RUN_ROOT_MARK).read_bytes() == MARKS["own"]
+    config.unlink()
+    _made(root)
 
 
 # the first kill, then the kill of the start after it -> the mark found after that one

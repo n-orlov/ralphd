@@ -13,6 +13,7 @@ import stat
 from collections.abc import Iterable, Iterator
 
 from ralphd.dist.protocol import seam
+from ralphd.dist.protocol.durable import REAL, Filesystem, is_absent
 
 NOT_PRIVATE = "directory_not_private"
 
@@ -52,3 +53,40 @@ def problem(directories: Iterable[str]) -> str | None:
         if seam.enabled("private_directories"):
             return why
     return None
+
+
+def make_directories(*directories: str, fs: Filesystem = REAL) -> None:
+    """Make each of `directories` that is missing closed to group and others (mode 0700), every new
+    level of it, and each level durable in its parent before the next is made.
+
+    A level that was there may be one that an earlier try made and did not sync: the parent of each that
+    this user could have made (its own, closed, in a directory it may write) is synced again. An
+    `OSError` leaves what was made, and the next call finishes it.
+    """
+    for directory in directories:
+        level = directory.rstrip(os.sep) or os.sep
+        missing = []
+        while is_absent(level, fs):
+            missing.append(level)
+            level = os.path.dirname(level)
+        with creating_closed():
+            for new in reversed(missing):
+                fs.make_dir(new, 0o700)
+                fs.fsync_dir(os.path.dirname(new))
+        while _may_have_been_made(level, fs):
+            parent = os.path.dirname(level)
+            try:
+                fs.fsync_dir(parent)
+            except PermissionError:
+                if os.access(parent, os.W_OK):
+                    raise
+                break  # this user made no entry there
+            level = parent
+
+
+def _may_have_been_made(path: str, fs: Filesystem) -> bool:
+    """Whether what is at `path` could be a directory that `make_directories` made."""
+    if path == os.path.dirname(path):
+        return False
+    found = fs.lstat(path)
+    return stat.S_ISDIR(found.st_mode) and found.st_uid == os.geteuid() and not found.st_mode & 0o077

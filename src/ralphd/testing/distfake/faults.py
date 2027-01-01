@@ -86,7 +86,6 @@ class FaultingFilesystem(RecordingFilesystem):
         self._try("make_dir", path)
         super().make_dir(path, mode)
 
-
     def list_dir(self, directory: str) -> list[str]:
         self._try("list_dir", directory)
         return super().list_dir(directory)
@@ -140,6 +139,10 @@ class FaultingFilesystem(RecordingFilesystem):
     def rename(self, source: str, target: str) -> None:
         self._try("rename", target)
         super().rename(source, target)
+
+    def rename_new(self, source: str, target: str) -> None:
+        self._try("rename_new", target)
+        super().rename_new(source, target)
 
     def fsync_dir(self, directory: str) -> None:
         self._try("fsync_dir", directory)

@@ -840,7 +840,8 @@ CALLS: dict[str, str] = {
     "worker.start.require_format": "worker.records.WorkerRecords.require_format",
     "worker.records.WorkerRecords.require_format": "&WorkerRecords._require_format worker.serializer.Serializer.write",
     "worker.records.WorkerRecords._require_format": "protocol.upgrade.admit",
-    "protocol.upgrade.admit": "!format_value_read",
+    "protocol.upgrade.admit": "look",
+    "protocol.upgrade.look": "!format_value_read",
     "worker.start.join": "sole_worker check_installation require_format worker.join.enrol",
     "worker.join.enrol":
         "worker.keys.new_candidate*2 _offer !dead_candidate_replaced worker.keys.promote",

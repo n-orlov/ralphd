@@ -163,6 +163,11 @@ class PowerLossFilesystem(RecordingFilesystem):
         super().fsync_dir(directory)
         self._entries[os.path.abspath(directory)] = self._listed(directory)
 
+    def rename_new(self, source: str, target: str) -> None:
+        super().rename_new(source, target)
+        if os.path.isdir(target):  # what was synced of a directory is its own, under either name
+            self._entries[os.path.abspath(target)] = dict(self._entries.get(os.path.abspath(source), {}))
+
     def power_loss(self) -> None:
         """Leave under `root` only what is durable."""
         shutil.rmtree(self.root)
