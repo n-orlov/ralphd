@@ -19,8 +19,9 @@ detected by the engine (never by a hat):
   `answer` goes on without the task.
 
 Detection emits `dead_end.detected` (`kind`, `taskIds`, `approach`) and sets
-`deadEnd` on status.json (`kind`, `tasks`, `approach`, `state`:
-`resolving` | `escalated`). `deadEnd` is absent when there is none. This
+`deadEnd` on status.json (`kind`, `tasks`, `approach`, `state`: `escalated`;
+an engine before 0.46 also wrote `resolving`). `deadEnd` is absent when there
+is none. This
 module holds the pure parts (vocabulary, the setting's validation, the
 payloads, the park's question); `LoopSupervisor` owns the effects.
 """
@@ -48,7 +49,6 @@ DEAD_END_SOURCES = ("default", "template", "flag", "resume")
 # Every kind parks in `awaiting_input` under either setting (v0.46): the
 # setting is still read and recorded, and decides nothing.
 
-STATE_RESOLVING = "resolving"
 STATE_ESCALATED = "escalated"
 
 STATUS_KEY = "deadEnd"

@@ -138,7 +138,7 @@ def test_section_removed_would_fail_the_pinning_assertions(tmp_path):
 import pytest  # noqa: E402
 
 from ralphd.engine import findings as findings_mod  # noqa: E402
-from ralphd.engine import resolver as resolver_mod  # noqa: E402
+from ralphd.engine.loop import REJECTED_EVENT  # noqa: E402
 from tests.conftest import make_supervisor  # noqa: E402
 
 ROOT_CURED_WHEN = ("every numeric literal token rejects a leading zero, in "
@@ -163,15 +163,16 @@ def _cure_run(tmp_path, extra_tasks=(), *, rejections=("probe 0o17 still lexes",
         findings_by_cure_task_id={"cure-01-01": {
             "clause": "leading zero", "curedWhen": ROOT_CURED_WHEN}})
     for i, reason in enumerate(rejections, start=1):
-        sup.run.emit(resolver_mod.REJECTED_EVENT, taskId="cure-01-01",
+        sup.run.emit(REJECTED_EVENT, taskId="cure-01-01",
                      attempt=i, reason=reason)
     return sup
 
 
 def _resolver_replacement(**over) -> dict:
+    """The replacement an engine before 0.46 had its resolver insert."""
     task = {"id": "002", "title": "lex leading zeros per base",
             "status": "pending", "successCriteria": REPLACEMENT_CRITERIA,
-            "origin": resolver_mod.ORIGIN, "supersedes": ["cure-01-01"]}
+            "origin": "resolver", "supersedes": ["cure-01-01"]}
     task.update(over)
     return task
 
@@ -198,17 +199,8 @@ def _built(sup, task):
 def test_a_task_that_supersedes_a_review_cure_gets_both_cure_sections(
         tmp_path, kind):
     if kind == "resolver-insert":
-        sup = _cure_run(tmp_path)
-        doc = sup.run.read_tasks()
-        summary, errors = resolver_mod.apply_plan_edit({"operations": [
-            {"op": "task-insert", "task": {
-                "id": "001", "title": "lex leading zeros per base",
-                "successCriteria": REPLACEMENT_CRITERIA,
-                "supersedes": ["cure-01-01"]}}]}, doc, vigilant=False)
-        assert errors == [] and summary["inserted"] == ["001"]
-        sup.run.write_tasks(doc)
-        task = next(t for t in doc["tasks"] if t["id"] == "001")
-        assert task["origin"] == resolver_mod.ORIGIN
+        task = _resolver_replacement(id="001")
+        sup = _cure_run(tmp_path, [task])
     else:
         sup = _cure_run(tmp_path)
         task = _steer_replacement(sup)
@@ -362,7 +354,7 @@ def _two_pass_run(tmp_path):
         findings_by_cure_task_id={"cure-02-01": {
             "clause": "leading zero",
             "curedWhen": "pass-2 cured_when of the reopened finding"}})
-    sup.run.emit(resolver_mod.REJECTED_EVENT, taskId="cure-02-01",
+    sup.run.emit(REJECTED_EVENT, taskId="cure-02-01",
                  attempt=1, reason="pass-2 probe: 0b01 still lexes")
     return sup, hop2
 

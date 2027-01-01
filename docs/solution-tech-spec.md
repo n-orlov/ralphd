@@ -687,48 +687,10 @@ go on in the approach with a fresh count, and give the split child it names one 
 budget, which `progressGrants` in that record keeps). `ralphctl answer <run> --replan`
 archives the approach at any of them and plans the next one.
 
-No dead end is handed to the resolver since v0.46; what follows is the hat as it is still
-built. The resolver (v0.41 B) is the `resolver` hat (`engine/resolver.py`,
-`prompts/resolver.md`), a `MODEL_HATS` entry that runs where `review` runs unless
-the lineup names it, with its own spend cap key and provisioning row. It is shown the
-dead end: the kind, each task involved with its `successCriteria`, `dependsOn`,
-dependents, status history and every verify rejection reason (the
-`task.verify_rejected` events), the open petitions, the plan's numbering and the
-budgets left (`dead_end_resolutions`, `dead_end_resolutions_per_task`), all from
-the run's own records and never from git. Its contract is its own, not a step of the
-transition table: the reply carries exactly one of `plan_edit` (`task-insert`,
-`task-update`, `skip` operations), `petition` or `escalate`, and any other shape is
-a contract break that goes through the existing contract ladder. A plan edit
-restructures and never relaxes: it may not change a `successCriteria`, set a task
-`validated`, `completed`, `done` or `in-progress` (or any status but through `skip`), `skip` a task that no insert in the same edit
-`supersedes`, or leave a skipped task's dependent un-re-pointed.
-
-The resolver is also shown, per task of the dead end, the latest operator replacement
-amendment (`amend --reopen`, `--file`) recorded after that task's failure in the same approach (a same id's failure in a prior approach or plan, the same approach's graph-fault replan included, is another task's and confers no authority),
-and its prompt says a ruling is authority, not a question (v0.42 B.6). The engine checks that every
-successor that names such a task in `supersedes` carries the ruling's text in full in its own
-`successCriteria` (one carrier does not excuse a sibling successor that drops it), and that every
-dependent re-pointed off the task names at least one carrying successor in its new `dependsOn`
-(the dependent's own `successCriteria` stay as they were), and records the ruling's identity under
-`amendments` on `dead_end.resolved`. The reply schema is unchanged and the check decides no
-task's status.
-
-The engine applies the reply. A `plan_edit` is linted by `resolver.apply_plan_edit`
-on a copy of the task table (the four refusals, the closed operation set, ids that
-continue the plan's numbering as numbers, intact dependencies) and, when clean, applied by
-`resolver.apply_through_steer` through the steer hat's own tool broker (`source:
-resolver`) against a staged plan, written in ONE `tasks.json` write and logged as a steer
-(`steer.tool_call` per operation, `source`/`origin` `resolver`; the status applier's own
-`amendment_status_applied` per skip, with the status the task held as `previous`;
-inserted tasks carry `origin: resolver`); a refused edit changes nothing and goes through
-the contract ladder, whose exhaustion escalates. A
-`petition` is filed with `petitions.file_worker_petition` and adjudicated by the
-mid-run adjudication episode, as a worker's is. An `escalate` parks the run in
-`awaiting_input` with the resolver's question. The per-run and per-task budgets are
-counted in `status.json` `deadEndResolutions` and read back on resume; a spent one
-escalates (`dead_end.escalated`, reason `budget`) without dispatching the hat. The
-events are `dead_end.resolved` and `dead_end.escalated` (reason `resolver`, `budget`
-or `contract`), and the notifier receives every escalation.
+An engine before 0.46 could hand a dead end to a `resolver` hat. There is none any more:
+a run it left with `deadEnd.state: resolving` parks with its kind when it is resumed (a
+first graph fault replans), its `dead_end.resolved` and `dead_end.escalated` events stay
+readable, and settings that name the hat are accepted without effect (SPEC.md §4.6).
 
 A remainder held on a `petitioned` ancestor is adjudicated at once: on the first
 hold the engine runs the mid-run adjudication episode before it spends any no-task

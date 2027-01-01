@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "tasks": [
+    {
+      "id": "001",
+      "title": "task 001",
+      "status": "skipped",
+      "successCriteria": "task 001 works",
+      "dependsOn": [],
+      "failureKind": "requirement-unmet",
+      "criteriaFingerprint": "64c93761a288a15f8549d23aa0e3e509630d17c7c51e7f14d92eb90f0ee7a9a2",
+      "criteriaOfRecord": "task 001 works",
+      "notes": "replaced by task 003"
+    },
+    {
+      "id": "002",
+      "title": "task 002",
+      "status": "in-progress",
+      "successCriteria": "task 002 works",
+      "dependsOn": [
+        "003"
+      ],
+      "criteriaFingerprint": "6a9631519c6ab4d1f4afe563e3e9fa1306dafa22e264ee7f7ec2440c09a5ead2",
+      "criteriaOfRecord": "task 002 works",
+      "effectiveTier": "normal"
+    },
+    {
+      "id": "003",
+      "title": "task 003",
+      "successCriteria": "task 003 works",
+      "dependsOn": [],
+      "supersedes": [
+        "001"
+      ],
+      "status": "completed",
+      "origin": "resolver",
+      "criteriaFingerprint": "f31dd2735014c15ec573c1f195d6b6c4be3298501fa27b13c9bbb4bafa38430f",
+      "criteriaOfRecord": "task 003 works",
+      "effectiveTier": "normal"
+    }
+  ]
+}

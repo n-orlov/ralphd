@@ -15,7 +15,6 @@ import itertools
 
 import pytest
 
-from ralphd.engine import dead_end
 from ralphd.engine.state import atomic_write_json
 from tests.component.engine.test_answers_survive_a_death import (dies_after,
                                                                  put_back)
@@ -150,6 +149,30 @@ def test_an_abort_in_the_park_ends_the_run(parked_run):
     nothing_was_archived(run)
 
 
+@pytest.mark.parametrize("left, at_once", [("pending", True),
+                                           ("skipped", False)])
+def test_a_park_nobody_answered_is_raised_again_by_the_resumed_run(
+        parked_run, left, at_once):
+    """Without another iteration; a plan with no open task is worked first."""
+    run = parked_run([task("001")], {"worker": [STALLED]})
+
+    def supervisor(status):
+        run.sup.abort("stop here")
+        run.sup._pause.set()
+
+    assert run.drive(supervisor) == "aborted"
+    worked = run.hats.calls["worker"]
+    doc = run.sup.run.read_tasks()
+    doc["tasks"][0]["status"] = left
+    run.sup.run.write_tasks(doc)
+
+    run.restart()
+    assert run.drive() is None
+
+    assert len(run.parks) == 2
+    assert (run.hats.calls["worker"] == worked) is at_once
+
+
 def test_an_option_that_is_no_answer_to_it_is_refused(parked_run):
     run = parked_run([task("001")], {"worker": [STALLED]})
 
@@ -174,8 +197,7 @@ def test_a_stall_on_the_wall_of_the_approach_before_ends_nothing(parked_run):
     run.sup.run.update_status(
         state="running", approach=1,
         blockerSignatures={"0": wall, "1": wall},
-        blockerSignatureOrigins={"0": "stagnation", "1": "stagnation"},
-        deadEnd=dead_end.record("stagnation", ["001"], 1, "resolving"))
+        blockerSignatureOrigins={"0": "stagnation", "1": "stagnation"})
 
     assert run.drive(bare(run)) == "succeeded"
 

@@ -1,0 +1,55 @@
+{
+  "graphFaultApproaches": [
+    1
+  ],
+  "planPhase": null,
+  "updatedAt": "2026-12-01T22:54:29Z",
+  "engineVersion": "0.45.0",
+  "state": "running",
+  "startedAt": "2026-12-01T22:54:29Z",
+  "infraWaitTotalS": 0.0,
+  "pausedTotalS": 0.0,
+  "health": "ok",
+  "infraWait": null,
+  "rateLimitWait": null,
+  "pauseReason": null,
+  "inputQuestion": null,
+  "pauseDetail": null,
+  "iterationsBudget": 30,
+  "maxApproaches": 3,
+  "onComplete": "exit",
+  "verdict": null,
+  "endedAt": null,
+  "reason": null,
+  "previousEndings": [],
+  "unconsumedSteering": [],
+  "approach": 1,
+  "approachStartHeads": {
+    "1": null
+  },
+  "deadEnd": {
+    "kind": "no_selectable",
+    "tasks": [
+      "001",
+      "002"
+    ],
+    "approach": 1,
+    "state": "resolving"
+  },
+  "deadEndResolutions": {
+    "run": 1,
+    "tasks": {
+      "001": 1,
+      "002": 1
+    }
+  },
+  "phase": "resolver",
+  "iteration": 2,
+  "iterationsUsed": 2,
+  "currentIteration": {
+    "number": 2,
+    "phase": "resolver",
+    "model": null,
+    "startedAt": "2026-12-01T22:54:29Z"
+  }
+}

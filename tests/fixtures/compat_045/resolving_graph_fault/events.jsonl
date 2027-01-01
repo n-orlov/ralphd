@@ -1,0 +1,8 @@
+{"id": 1, "ts": "2026-12-01T22:54:29Z", "type": "notifier.unconfigured"}
+{"id": 2, "ts": "2026-12-01T22:54:29Z", "type": "engine.started", "engineVersion": "0.45.0"}
+{"id": 3, "ts": "2026-12-01T22:54:29Z", "type": "state", "state": "running", "resumed": true}
+{"id": 4, "ts": "2026-12-01T22:54:29Z", "type": "log", "message": "resuming existing run-dir state: approach 1, 1 iteration(s) already recorded; skipping planning"}
+{"id": 5, "ts": "2026-12-01T22:54:29Z", "type": "log", "level": "error", "message": "the dependsOn graph holds a cycle that touches the actionable remainder -- no worker iteration could ever move this plan again; replanning this approach instead of grinding through no-progress iterations (task 002, requirement E, #206; v0.36 F.2)", "cycleTaskIds": ["001", "002"], "cycleEdges": [{"from": "001", "to": "002"}, {"from": "002", "to": "001"}], "dependentTaskIds": [], "planUnverifiable": true}
+{"id": 6, "ts": "2026-12-01T22:54:29Z", "type": "dead_end.detected", "kind": "no_selectable", "taskIds": ["001", "002"], "approach": 1, "faultKind": "cycle"}
+{"id": 7, "ts": "2026-12-01T22:54:29Z", "type": "petitions_paths_read", "workspacePath": "/workspace/artifacts/reports/run-petitions.md", "workspaceOpened": false, "workspaceEmpty": false, "runPath": "/run/ralphd/petitions.md", "runOpened": false, "runEmpty": false}
+{"id": 8, "ts": "2026-12-01T22:54:29Z", "type": "iteration.start", "number": 2, "phase": "resolver", "model": null}

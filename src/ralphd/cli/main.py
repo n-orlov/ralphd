@@ -62,9 +62,11 @@ from ..engine.config import (
     MODEL_HATS,
     MUTATING_METHODS,
     PRICE_STRATEGIES,
+    RETIRED_HATS,
     JobConfig,
     endpoint_basis,
     forced_basis,
+    without_retired_hats,
 )
 from ..engine import answer as answering
 from ..engine import findings
@@ -2853,7 +2855,7 @@ def _resolve_model_tiers_table(args, cfg: dict, reg_cfg: dict) -> dict:
                     f"known tiers: {', '.join(TIERS)}; an unrecognised hat or tier "
                     "name still resolves via the anti-downgrade rule, see docs/cli.md)")
         flag_table.setdefault(hat.strip(), {})[tier.strip()] = ref.strip()
-    return _merge_tier_tables(table, flag_table)
+    return without_retired_hats(_merge_tier_tables(table, flag_table))
 
 
 def _resolve_model_table(args, cfg: dict, reg_cfg: dict) -> dict:
@@ -2891,7 +2893,7 @@ def _resolve_model_table(args, cfg: dict, reg_cfg: dict) -> dict:
                     f"(known hats: {', '.join(MODEL_HATS)}; an unrecognised name still "
                     f"resolves via the anti-downgrade rule, see docs/cli.md)")
         table[hat.strip()] = ref.strip()
-    return table
+    return without_retired_hats(table)
 
 
 def _resolve_harness_table(args, cfg: dict, reg_cfg: dict,
@@ -2907,8 +2909,7 @@ def _resolve_harness_table(args, cfg: dict, reg_cfg: dict,
     3. the `--template`'s `job.yaml` `harnesses:` map;
     4. repeatable `--harness-for HAT=NAME`, in argv order.
 
-    `brief` takes the router's resolved entry, and `resolver` the review hat's,
-    unless one of 2-4 names it.
+    `brief` takes the router's resolved entry unless one of 2-4 names it.
 
     Unlike a model table, an unknown hat or harness name is an error
     (`die(2)`): a typo must not silently run a hat on the wrong harness.
@@ -2939,14 +2940,11 @@ def _resolve_harness_table(args, cfg: dict, reg_cfg: dict,
     # here because job.yaml carries every hat).
     if "brief" not in named:
         table["brief"] = table["router"]
-    # v0.41 B: the resolver runs where review runs unless a layer names it.
-    if "resolver" not in named:
-        table["resolver"] = table["review"]
-    return table
+    return without_retired_hats(table)
 
 
 def _check_harness_entry(where: str, hat, name) -> None:
-    if hat not in MODEL_HATS:
+    if hat not in (*MODEL_HATS, *RETIRED_HATS):
         die(2, f"{where}: unknown hat {hat!r} (known hats: {', '.join(MODEL_HATS)})")
     if name not in HARNESSES:
         die(2, f"{where}: unknown harness {name!r} for hat {hat!r} "

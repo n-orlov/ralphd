@@ -1,0 +1,12 @@
+{
+  "number": 4,
+  "phase": "resolver",
+  "model": null,
+  "harness": "pi",
+  "approach": 1,
+  "startedAt": "2026-12-01T22:54:29Z",
+  "assignedTaskId": null,
+  "effectiveTier": "normal",
+  "steeringDelivered": [],
+  "steeringConsumed": []
+}

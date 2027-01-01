@@ -1,0 +1,8 @@
+{"id": 1, "ts": "2026-12-01T22:54:29Z", "type": "notifier.unconfigured"}
+{"id": 2, "ts": "2026-12-01T22:54:29Z", "type": "engine.started", "engineVersion": "0.45.0"}
+{"id": 3, "ts": "2026-12-01T22:54:29Z", "type": "state", "state": "running", "resumed": true}
+{"id": 4, "ts": "2026-12-01T22:54:29Z", "type": "log", "message": "resuming existing run-dir state: approach 1, 1 iteration(s) already recorded; skipping planning"}
+{"id": 5, "ts": "2026-12-01T22:54:29Z", "type": "log", "level": "error", "message": "the doomed set covers the entire actionable remainder of this plan -- no worker iteration could ever move it again; routing to review for a verdict instead of three silent no-progress iterations and a stagnation verdict (task 007, requirement D, #99)", "doomedTaskIds": ["002"], "deadAncestorIds": ["001"], "planUnverifiable": true}
+{"id": 6, "ts": "2026-12-01T22:54:29Z", "type": "dead_end.detected", "kind": "unreachable", "taskIds": ["001", "002"], "approach": 1, "blockedTaskIds": ["002"], "deadTaskIds": ["001"]}
+{"id": 7, "ts": "2026-12-01T22:54:29Z", "type": "petitions_paths_read", "workspacePath": "/workspace/artifacts/reports/run-petitions.md", "workspaceOpened": false, "workspaceEmpty": false, "runPath": "/run/ralphd/petitions.md", "runOpened": false, "runEmpty": false}
+{"id": 8, "ts": "2026-12-01T22:54:29Z", "type": "iteration.start", "number": 2, "phase": "resolver", "model": null}

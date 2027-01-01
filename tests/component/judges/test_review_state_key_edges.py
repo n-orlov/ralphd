@@ -50,12 +50,6 @@ def _ok(payload: dict) -> IterationResult:
     return r
 
 
-def _escalate(sup, prompt=""):
-    """An unreachable plan parks without asking the resolver; the nodes below
-    count its dispatches, and one would escalate."""
-    return _ok({"escalate": {"question": "cannot be replanned"}})
-
-
 def _reply(**payload):
     return lambda sup, prompt="": _ok(payload)
 
@@ -82,8 +76,7 @@ def _supervisor(tmp_path, tasks, handlers, *, phases=None, **cfg):
             "phases": phases})
     sup._now_epoch = lambda: FAKE_NOW          # the fake clock
     sup._workspace_head_sha = lambda: HEAD     # a fixed workspace HEAD
-    runner = attach_runner(sup, ScriptedRunner({"resolver": [_escalate],
-                                                **handlers}))
+    runner = attach_runner(sup, ScriptedRunner(handlers))
     return sup, runner
 
 
@@ -437,7 +430,6 @@ def test_a_reviewable_shape_with_a_blocked_task_beside_it_is_never_reviewed(
     assert snapshot.get("pauseReason") != "verified_unchanged"
     assert snapshot["deadEnd"]["kind"] == "unreachable"
     assert chain_ids <= set(snapshot["deadEnd"]["tasks"]), snapshot["deadEnd"]
-    assert runner.calls.get("resolver", 0) == 0
     assert sup._cure_passes_for_approach(1) == 0
     if seed is _judged_petition_hold:
         # the judged-hold route itself: no no-task worker iteration spent
@@ -519,7 +511,6 @@ def _assert_unreachable_not_judged(sup, runner, snapshot,
     assert blocked <= (set(events[0]["blockedTaskIds"])
                        | set(events[0]["deadTaskIds"]))
     assert events[0]["blockedTaskIds"], "a blocked task is named"
-    assert runner.calls.get("resolver", 0) == 0
     assert sup._cure_passes_for_approach(1) == 0
 
 

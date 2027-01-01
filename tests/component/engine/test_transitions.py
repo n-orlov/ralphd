@@ -1658,14 +1658,7 @@ def test_a_wholly_doomed_remainder_raises_the_fault_instead_of_stagnating(
         pass
 
     RunDir(root=root).update_status(state="starting")
-    # v0.41 B: under `resolve` the resolver sees the dead end first; this one
-    # escalates, so the run parks exactly as it did before the resolver ran
-    # (`test_resolver_actions.py::test_an_escalation_parks_in_awaiting_input_
-    # with_the_question` covers the park itself).
-    sup = _supervisor_doomed(root, {
-        "review": [_review_rejects],
-        "resolver": [lambda sup, prompt="": _ok_doomed(json.dumps(
-            {"escalate": {"question": "the dead task cannot be replaced"}}))]})
+    sup = _supervisor_doomed(root, {"review": [_review_rejects]})
     atomic_write_json(sup.run.tasks_file, {"version": 1, "tasks": tasks})
     sup.iterations_used = 1
 

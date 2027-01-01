@@ -55,7 +55,6 @@ from . import petitions
 from . import plan_ingestion
 from . import pre_review_gate
 from . import prd_brief
-from . import resolver as resolver_mod
 from . import privsep
 from . import spend_caps as spend_caps_mod
 from . import redact
@@ -376,6 +375,25 @@ _SCOPE_PHASE = object()
 _GATE_READBACK_UNSET = object()
 
 
+# One event per verify rejection (`taskId`, `attempt`, `reason`): the task
+# record keeps only the latest `validationNotes`.
+REJECTED_EVENT = "task.verify_rejected"
+
+
+def rejection_reasons(events: list[dict], task: dict) -> list[dict]:
+    """Every verify rejection of the task as `{"attempt", "reason"}`, oldest
+    first. A run dir recorded before the rejection events existed falls back
+    to the task record's own latest `validationNotes`."""
+    tid = task.get("id")
+    out = [{"attempt": ev.get("attempt"), "reason": str(ev.get("reason") or "")}
+           for ev in events
+           if ev.get("type") == REJECTED_EVENT and ev.get("taskId") == tid]
+    if not out and str(task.get("validationNotes") or "").strip():
+        out.append({"attempt": task.get("validationAttempts"),
+                    "reason": str(task["validationNotes"])})
+    return out
+
+
 def _confirmation_cured_when(payload: dict) -> str:
     """The `cured_when` text a confirmation review's cure section shows for
     one recorded cure entry: the finding's own text as `repr` (so the
@@ -600,13 +618,6 @@ class LoopSupervisor:
         # stays blocked across several worker iterations in a row does not
         # grow notes.md by one duplicate line per iteration.
         self._blocked_notes_written: set[str] = set()
-        # PRD v0.43 A.4: `cure.criteria_carried` records a resolver edit's
-        # normalisation produced, with the task dict they were appended to, until accepted.
-        self._resolver_carried: list[tuple[dict, list[dict]]] = []
-        # PRD v0.43 A.6: the same memory for the dependents a resolver
-        # insert's normalisation re-pointed: (inserted task dict, donor id,
-        # [(dependent id, old dependsOn, new dependsOn)]).
-        self._resolver_repointed: list[tuple[dict, str, list]] = []
         # GH #209 defect 6: `_apply_operator_status_rulings()` runs at every
         # worker and review step boundary, not only once per engine episode,
         # so a ruling the engine keeps REFUSING (an illegal transition the
@@ -3772,11 +3783,7 @@ class LoopSupervisor:
                          # approach, not bookkeeping (see this task's
                          # commit message and `artifacts/reports/task-020-
                          # requirement-l-rejection-semantics.md`).
-                         "verdict_gate",
-                         # v0.41 B: the dead-end resolver does real
-                         # reasoning work over the plan: an infra-classified
-                         # fault is retried and refunded like the others.
-                         "resolver")
+                         "verdict_gate")
 
     async def run_iteration(self, phase: str, extra: str = "",
                              prompt_name: str | None = None,
@@ -12557,11 +12564,7 @@ class LoopSupervisor:
                 continue
             if not isinstance(payload, dict):
                 continue
-            if hat == resolver_mod.HAT:
-                # the resolver's contract is its own (not a HAT_SCHEMAS key)
-                if resolver_mod.parse_reply(json.dumps(payload))[1]:
-                    continue
-            elif contracts.validate_payload(hat, payload):
+            if contracts.validate_payload(hat, payload):
                 continue
             return payload
         return None
@@ -14583,7 +14586,14 @@ class LoopSupervisor:
         # make an approach that already gained commits before the restart
         # look, wrongly, like it never gained any.
         approach_start_head = self._approach_start_head(approach)
-        self._clear_dead_end()
+        # Set when the no-progress guard fires, or when a split child has
+        # spent its own progress budget: both are the `stagnation` dead end,
+        # parked on after the loop, on the budget's last iteration too.
+        stagnation_fired = self._stagnation_left_unasked()
+        spent_child: dict | None = (
+            self._spent_split_child_in_progress() if stagnation_fired else None)
+        if not stagnation_fired:
+            self._clear_dead_end()
         # PRD v0.43 A.5: a phased approach says once (deduped on disk, so
         # never again after a restart) that it has no mid-plan review, on
         # entry to the worker state -- vigilant or not, flag on or off.
@@ -14591,12 +14601,7 @@ class LoopSupervisor:
         # makes the same deduped call; a non-vigilant run never reaches it.
         if state.plan_phase_ids(self.run.read_tasks()):
             self._emit_mid_plan_review_suppressed_phased(approach)
-        # Set when the no-progress guard fires, or when a split child has
-        # spent its own progress budget: both are the `stagnation` dead end,
-        # parked on after the loop, on the budget's last iteration too.
-        stagnation_fired = False
-        spent_child: dict | None = None
-        while self.budget_left():
+        while self.budget_left() and not stagnation_fired:
             await self._gate()
             if self._abort_reason is not None:
                 # v0.42 B.4: the abort that released a park or a pause lands
@@ -16722,6 +16727,8 @@ class LoopSupervisor:
         if stagnation_fired or spent_child is not None:
             self._park_stagnation(spent_child)
             await self._hold_dead_end_park()
+            if self._abort_reason is not None:
+                return ("tail",)
             # re-entering the worker step starts a fresh count
             return self._take_answered_replan() or (
                 "advance", "worker", "no_verdict_yet")
@@ -22687,7 +22694,7 @@ class LoopSupervisor:
         rejection of each task on its lineage (`state.review_cure_lineage_
         ids`: the replacements, any later pass's cure that reopened the
         finding, the root), as
-        `{"taskId", "attempt", "reason"}` (`resolver.rejection_reasons`: the
+        `{"taskId", "attempt", "reason"}` (`rejection_reasons`: the
         `task.verify_rejected` events, `validationNotes` as the fallback),
         oldest first, bounded to the last few per task."""
         current = self._current_pass_cure_ids()
@@ -22703,7 +22710,7 @@ class LoopSupervisor:
         cured_when = state.cure_root_cured_when(
             self.run.root, tasks, root_id) or "unknown"
         events = state.read_events(self.run.root,
-                                   types=(resolver_mod.REJECTED_EVENT,))
+                                   types=(REJECTED_EVENT,))
         # every task on the lineage after this one -- replacements, the
         # cures of later passes that reopened the finding, the root -- in
         # walk order
@@ -22714,7 +22721,7 @@ class LoopSupervisor:
                 trail.append(t)
         history = []
         for t in trail:
-            for r in resolver_mod.rejection_reasons(events, t)[-3:]:
+            for r in rejection_reasons(events, t)[-3:]:
                 history.append({"taskId": t.get("id"),
                                 "attempt": r.get("attempt"),
                                 "reason": str(r.get("reason") or "")[:800]})
@@ -23353,6 +23360,18 @@ class LoopSupervisor:
         self._set_dead_end_state(kind, ids, dead_end_mod.STATE_ESCALATED)
         self._park_for_dead_end(kind, ids, split_child=spent_child)
 
+    def _stagnation_left_unasked(self) -> bool:
+        """True when status.json records a stagnation of this approach at the
+        start of the worker step: a 0.45 engine was still resolving it, or
+        this one ended before its park was answered. Every other kind shows
+        in the plan and is detected again; a count of iterations does not. A
+        plan with no open task left has nothing to stall on."""
+        left = self.run.read_status().get(dead_end_mod.STATUS_KEY)
+        return (isinstance(left, dict)
+                and left.get("kind") == dead_end_mod.KIND_STAGNATION
+                and left.get("approach") == self._approach
+                and bool(self._open_task_ids(self.run.read_tasks())))
+
     def _spent_split_child_in_progress(self) -> dict | None:
         """The split child in progress that has spent its own progress budget,
         as `_exhausted_split_child_of_superseded_parent` describes it."""
@@ -23506,234 +23525,6 @@ class LoopSupervisor:
         self.run.update_status(**{dead_end_mod.STATUS_KEY: dead_end_mod.record(
             kind, task_ids, self._approach, state_name)})
 
-    def _resolver_context(self, kind: str, task_ids,
-                          detail: dict | None = None) -> str:
-        """v0.41 B: the `## Dead end` block `resolver.build_context` renders
-        from the task table, the event log, the open petitions and the
-        budgets. Reads nothing from git, so it assembles identically in a
-        workspace with no repository."""
-        tasks_doc = self.run.read_tasks()
-        tasks = tasks_doc.get("tasks") or []
-        events = state.read_events(
-            self.run.root, types=resolver_mod.CONTEXT_EVENT_TYPES)
-        open_petitions = petitions.open_unconfirmed_petitions(
-            self.workspace, self.run, contract_text=self._contract_text(),
-            tasks=tasks)
-        return resolver_mod.build_context(
-            kind=kind, task_ids=task_ids, tasks_doc=tasks_doc, events=events,
-            open_petitions=open_petitions, approach=self._approach,
-            run_limit=self.cfg.dead_end_resolutions,
-            task_limit=self.cfg.dead_end_resolutions_per_task,
-            status=self.run.read_status(), detail=detail,
-            amendments=state.amendment_entries(CONFIG_DIR),
-            applied_reopens=state.reopen_applied_files(self.run.root))
-
-    def _covering_amendments(self, task_ids) -> dict[str, dict]:
-        """v0.42 B.6: the replacement ruling covering each named dead-end task
-        (`resolver.covering_amendments`), the same read the prompt's task
-        sections use, so the check below judges against what the resolver was
-        shown."""
-        events = state.read_events(
-            self.run.root, types=resolver_mod.CONTEXT_EVENT_TYPES)
-        return resolver_mod.covering_amendments(
-            task_ids, events, state.amendment_entries(CONFIG_DIR),
-            self._approach, state.reopen_applied_files(self.run.root))
-
-    def _resolver_prompt(self, kind: str, task_ids,
-                         detail: dict | None = None) -> str:
-        """v0.41 B: the resolver's whole prompt for a dead end -- `prompts/
-        resolver.md` (overlay and mounted copies honoured like every hat's),
-        `_resolver_context`'s `## Dead end` block and the usual `## Job
-        context`."""
-        return self.build_prompt(
-            resolver_mod.HAT, extra=self._resolver_context(
-                kind, task_ids, detail),
-            prompt_name=resolver_mod.PROMPT_NAME)
-
-    def _resolver_budget_spent(self, task_ids: list[str]) -> bool:
-        """True when this dead end has no resolver dispatch left: the run's
-        (`dead_end_resolutions`) or any named task's
-        (`dead_end_resolutions_per_task`) is used up."""
-        left = resolver_mod.budgets_left(
-            self.cfg.dead_end_resolutions,
-            self.cfg.dead_end_resolutions_per_task, self.run.read_status(),
-            task_ids)
-        return left["run"] <= 0 or any(n <= 0 for n in left["perTask"].values())
-
-    def _count_resolver_dispatch(self, task_ids: list[str]) -> None:
-        """Charge one dispatch to the run and to every task the dead end
-        names, in `status.json` `deadEndResolutions` (read back on resume)."""
-        used_run, per_task = resolver_mod.budget_counters(
-            self.run.read_status())
-        for tid in task_ids:
-            per_task[tid] = per_task.get(tid, 0) + 1
-        self.run.update_status(**{resolver_mod.BUDGET_STATUS_KEY: {
-            "run": used_run + 1, "tasks": per_task}})
-
-    def _resolver_semantic_errors(self, payload: dict,
-                                  task_ids=()) -> list[str]:
-        """The half of the resolver's contract the schema cannot express:
-        exactly one well-formed action (`transitions.resolver_report_errors`),
-        then Decision 7's lint of a `plan_edit` against the plan as it stands
-        and, for a task of this dead end an operator ruling covers, the check
-        that a successor carries the ruling's criteria (`resolver.
-        amendment_backing`); a `petition` against an obligation already filed.
-        Never writes."""
-        shape = transitions.resolver_report_errors(payload)
-        if shape:
-            return shape
-        edit = payload.get(transitions.RESOLVER_ACTION_PLAN_EDIT)
-        if isinstance(edit, dict):
-            # PRD v0.43 A.4: normalise first, in place, so the lint and the
-            # amendment-backing check below (and the application later) all
-            # see the same edit.
-            self._normalize_resolver_edit(edit)
-            errors = resolver_mod.lint_plan_edit(
-                edit, self.run.read_tasks(), vigilant=bool(self.cfg.vigilant))
-            # Both checks report together: a lint refusal never hides the
-            # breach of an operator ruling the same edit commits (v0.43 A.6
-            # lints a dependent moved off a covered task, the same move the
-            # ruling check names).
-            return errors + resolver_mod.amendment_backing(
-                edit, self._covering_amendments(task_ids),
-                self.run.read_tasks())[1]
-        filed = payload.get(transitions.RESOLVER_ACTION_PETITION)
-        if isinstance(filed, dict):
-            already = petitions.filed_petition_for_obligation(
-                self.workspace, filed["obligation"], run=self.run)
-            if already is not None:
-                return [petitions.duplicate_petition_error(already)]
-        return []
-
-    async def _escalate_dead_end(self, kind: str, task_ids: list[str],
-                                 reason: str,
-                                 question: str | None = None) -> None:
-        """`dead_end.escalated` (`kind`, `taskIds`, `approach`, `reason`:
-        `resolver` | `budget` | `contract`, and the resolver's `question`),
-        and the notifier hears of it. An escalation the resolver asked for
-        parks the run with its question; a spent budget or an exhausted
-        contract ladder escalates and leaves the kind to its fallback."""
-        extra = {"question": question} if question else {}
-        self.run.emit(resolver_mod.ESCALATED_EVENT, kind=kind,
-                      taskIds=list(task_ids), approach=self._approach,
-                      reason=reason, **extra)
-        if reason == "resolver":
-            self._park_for_dead_end(kind, task_ids, asked=question)
-            return
-        self._escalation_message(
-            f"run {self.cfg.run_id}: dead end ({kind}) escalated to the "
-            f"operator, reason: {reason}. Tasks involved: "
-            f"{', '.join(task_ids) or 'none'}",
-            stage="raised",
-            reason=("dead_end_budget" if reason == "budget"
-                    else "dead_end_contract"),
-            task_ids=task_ids,
-            send=self._notify_input_event)
-
-    async def _run_resolver(
-            self, kind: str, task_ids: list[str]) -> str | None:
-        """The resolver at a dead end. `"edited"` when a productive plan edit
-        (or a petition ruling that changed the plan) resumed the approach,
-        `"parked"` when the resolver escalated and the run waits in
-        `awaiting_input`, `None` when nothing was done (a spent budget, an
-        exhausted contract ladder, a petition that settled nothing) and the
-        dead end follows its fallback. A spent budget escalates without
-        dispatching the hat."""
-        ids = sorted(str(t) for t in task_ids)
-        self._resolver_carried = []
-        self._resolver_repointed = []
-        if self._resolver_budget_spent(ids):
-            await self._escalate_dead_end(kind, ids, "budget")
-            return None
-        if not self.budget_left():
-            return None
-        self._count_resolver_dispatch(ids)
-        await self._gate()
-        result = await self.run_iteration(
-            resolver_mod.HAT, extra=self._resolver_context(kind, ids),
-            prompt_name=resolver_mod.PROMPT_NAME, tier=tiers.DEFAULT_TIER)
-        if result is None:
-            return None
-        event_loop = asyncio.get_running_loop()
-
-        def respond(attempt: int, prior_errors: list[str] | None):
-            if attempt == 0:
-                return last_nonblank_line(result.final_text)
-            raw, _usage = asyncio.run_coroutine_threadsafe(
-                self._ask_contract_fix(
-                    resolver_mod.HAT, prior_errors or [],
-                    final_text=result.final_text), event_loop).result()
-            return last_nonblank_line(raw)
-
-        enforcement = await asyncio.to_thread(
-            contract_enforcement.enforce_contract, resolver_mod.HAT, respond,
-            max_retries=self.cfg.contract_retry_max, state=self.run,
-            extra_validate=lambda p: self._resolver_semantic_errors(p, ids),
-            schema=transitions.RESOLVER_SCHEMA)
-        if not enforcement.ok or enforcement.payload is None:
-            await self._escalate_dead_end(kind, ids, "contract")
-            return None
-        payload = enforcement.payload
-        action = resolver_mod.action_of(payload)
-        body = payload[action]
-        if action == transitions.RESOLVER_ACTION_ESCALATE:
-            await self._escalate_dead_end(kind, ids, "resolver",
-                                          question=body["question"])
-            return "parked"
-        if action == transitions.RESOLVER_ACTION_PETITION:
-            return await self._resolver_petition(kind, ids, body)
-        return await self._apply_resolver_plan_edit(kind, ids, body)
-
-    async def _apply_resolver_plan_edit(self, kind: str, ids: list[str],
-                                        plan_edit: dict) -> str | None:
-        """Apply an accepted `plan_edit` through the steer application path
-        (`resolver.apply_through_steer`: the steer hat's own tool broker,
-        `source: resolver`, against a staged copy of the plan) in ONE
-        `tasks.json` write, then replay the steer audit it produced (one
-        `steer.tool_call` per operation, the status applier's own
-        `amendment_status_applied` per skip, each with `origin: resolver`),
-        the usual `task` events and `dead_end.resolved`. The edit is linted
-        again against the plan as it stands now; a refusal at this point is
-        a contract break and writes nothing."""
-        # PRD v0.43 A.4: idempotent -- the contract check already normalised
-        # this edit; what it carried is read from `_resolver_carried`.
-        self._normalize_resolver_edit(plan_edit)
-        doc, summary, events, errors = resolver_mod.apply_through_steer(
-            self.run, plan_edit, vigilant=bool(self.cfg.vigilant))
-        if errors:
-            self.run.emit("contract.violation", hat=resolver_mod.HAT,
-                          errors=errors)
-            await self._escalate_dead_end(kind, ids, "contract")
-            return None
-        backed, backing_errors = resolver_mod.amendment_backing(
-            plan_edit, self._covering_amendments(ids), self.run.read_tasks())
-        if backing_errors:
-            self.run.emit("contract.violation", hat=resolver_mod.HAT,
-                          errors=backing_errors)
-            await self._escalate_dead_end(kind, ids, "contract")
-            return None
-        self.run.write_tasks(doc)
-        for event_type, fields in events:
-            self.run.emit(event_type, **fields)
-        self._emit_task_changes()
-        for record in self._take_resolver_carried(plan_edit, summary["inserted"]):
-            self.run.emit(state.CURE_CRITERIA_CARRIED_EVENT,
-                          source=resolver_mod.ORIGIN, **record)
-        for successor, donor, changed in self._take_resolver_repointed(
-                plan_edit, summary["inserted"]):
-            state.emit_replacement_repoints(
-                self.run, successor, donor, changed,
-                source=state.REPLACEMENT_REPOINT_SOURCES[1])
-        self.run.emit(resolver_mod.RESOLVED_EVENT, kind=kind,
-                      action=transitions.RESOLVER_ACTION_PLAN_EDIT,
-                      taskIds=list(ids), approach=self._approach,
-                      inserted=summary["inserted"],
-                      updated=summary["updated"], skipped=summary["skipped"],
-                      **({"reason": plan_edit["reason"]}
-                         if plan_edit.get("reason") else {}),
-                      **({"amendments": backed} if backed else {}))
-        return "edited"
-
     def _cure_criteria_kwargs(self) -> dict:
         """What `state.carry_cure_criteria` reads beside the plan: the
         operator's rulings (`CONFIG_DIR`'s amendments), this approach, the
@@ -23755,148 +23546,7 @@ class LoopSupervisor:
         return state.carry_cure_criteria(
             self.run.root, tasks, task, **self._cure_criteria_kwargs())
 
-    def _normalize_resolver_edit(self, plan_edit: dict) -> None:
-        """PRD v0.43 A.4: `_carry_cure_criteria` for every `task-insert` of a
-        resolver `plan_edit`, in place. What it appended is remembered with
-        the very task dict it was appended to (`_resolver_carried`), so a
-        second, idempotent call over the same edit appends nothing and
-        forgets nothing, and a refused attempt's records never reach a later
-        payload (`_take_resolver_carried`)."""
-        for op in plan_edit.get("operations") or []:
-            if not (isinstance(op, dict) and op.get("op") == "task-insert"
-                    and isinstance(op.get("task"), dict)):
-                continue
-            records = self._carry_cure_criteria(op["task"])
-            if records:
-                self._resolver_carried.append((op["task"], records))
-        self._repoint_resolver_replacement(plan_edit)
-
-    def _repoint_resolver_replacement(self, plan_edit: dict) -> None:
-        """PRD v0.43 A.6: when `plan_edit` inserts exactly one task that
-        `supersedes` exactly one `failed` or `petitioned` task, append one
-        `task-update` per dependent of that task, swapping it for the
-        inserted task, so the amendment-backing check, the lint and the
-        application all see the normalised edit. A dependent the edit
-        already re-points (its explicit `dependsOn` update no longer names
-        the superseded task) is left as the resolver wrote it -- and the
-        lint refuses the edit when that update names no task superseding
-        it, since the dependent would then run before any replacement
-        validates; an explicit `dependsOn` update that still names it (an
-        unrelated edge added, say) is swapped in place, so the update keeps
-        its other edges and the dependent still moves; a second call adds
-        nothing. A re-point the lint must refuse (a claimed
-        dependent, a cycle -- including the inserted task's own `dependsOn`
-        naming the task it supersedes -- or a later phase) is added all the
-        same: the lint's own error names the task. Several
-        superseding inserts re-point nothing (the lint names the dependents
-        they leave on the superseded task)."""
-        ops = plan_edit.get("operations") or []
-        inserts = [op["task"] for op in ops
-                   if isinstance(op, dict) and op.get("op") == "task-insert"
-                   and isinstance(op.get("task"), dict)
-                   and op["task"].get("supersedes")]
-        if len(inserts) != 1:
-            return
-        new = inserts[0]
-        data = self.run.read_tasks()
-        donor = state.replacement_donor_id(data, new)
-        if donor is None or new.get("id") in (None, ""):
-            return
-        successor = str(new["id"])
-        own = new.get("dependsOn")
-        if isinstance(own, list) and donor in [str(d) for d in own]:
-            # The replacement waiting on the task it replaces is re-pointed
-            # like any dependent -- onto itself, which the lint refuses as
-            # a self-dependency, refusing the whole edit.
-            new["dependsOn"] = state.repointed_depends_on(own, donor,
-                                                          successor)
-        explicit: dict[str, list[dict]] = {}
-        for op in ops:
-            if (isinstance(op, dict) and op.get("op") == "task-update"
-                    and isinstance(op.get("changes"), dict)
-                    and "dependsOn" in op["changes"]):
-                explicit.setdefault(str(op.get("taskId")), []).append(op)
-        changed: list[tuple[str, list, list]] = []
-        for dep in state.replacement_dependents(data, donor):
-            tid = str(dep.get("id"))
-            old = [str(d) for d in dep.get("dependsOn") or []]
-            if tid in explicit:
-                # The resolver's own update wins where it already drops the
-                # donor (the lint refuses it unless it names a task that
-                # supersedes the donor); where it still names it, the donor
-                # edge is swapped inside that update (the last one is what
-                # lands).
-                last = explicit[tid][-1]["changes"]
-                written = last.get("dependsOn")
-                if not (isinstance(written, list)
-                        and donor in [str(d) for d in written]):
-                    continue
-                fresh = state.repointed_depends_on(written, donor, successor)
-                last["dependsOn"] = fresh
-            else:
-                fresh = state.repointed_depends_on(old, donor, successor)
-                ops.append({"op": "task-update", "taskId": tid,
-                            "changes": {"dependsOn": fresh}})
-            changed.append((tid, old, fresh))
-        if changed:
-            plan_edit["operations"] = ops
-            self._resolver_repointed.append((new, donor, changed))
-
-    def _take_resolver_repointed(self, plan_edit: dict, inserted: list[str]
-                                 ) -> list[tuple[str, str, list]]:
-        """`(successor, donor, changed)` for the accepted `plan_edit`'s
-        re-pointed insert; the whole memory is dropped either way."""
-        kept, self._resolver_repointed = self._resolver_repointed, []
-        live = [op["task"] for op in plan_edit.get("operations") or []
-                if isinstance(op, dict) and op.get("op") == "task-insert"
-                and isinstance(op.get("task"), dict)
-                and str(op["task"].get("id")) in set(map(str, inserted))]
-        return [(str(task["id"]), donor, changed)
-                for task, donor, changed in kept
-                if any(task is t for t in live)]
-
-    def _take_resolver_carried(self, plan_edit: dict,
-                               inserted: list[str]) -> list[dict]:
-        """The records `_normalize_resolver_edit` kept for the inserts of
-        the accepted `plan_edit`; the whole memory is dropped either way (a
-        refused edit emits nothing)."""
-        carried, self._resolver_carried = self._resolver_carried, []
-        tasks = [op["task"] for op in plan_edit.get("operations") or []
-                 if isinstance(op, dict) and op.get("op") == "task-insert"
-                 and isinstance(op.get("task"), dict)
-                 and str(op["task"].get("id")) in set(map(str, inserted))]
-        out: list[dict] = []
-        for task, records in carried:
-            if any(task is t for t in tasks):
-                out.extend(records)
-        return out
-
-    async def _resolver_petition(self, kind: str, ids: list[str],
-                                 body: dict) -> str | None:
-        """File the resolver's petition through the existing petition
-        mechanism (`file_worker_petition`, the engine's own write path) and
-        dispatch the adjudication a worker's petition gets (the mid-run
-        episode: the review hat rules, `_review_verdict` applies the ruling).
-        `"edited"` when the ruling moved the plan, else `None`."""
-        errors = petitions.file_worker_petition(
-            self.workspace, body["obligation"], body["type"],
-            body["evidence"], run=self.run)
-        if errors:
-            self.run.emit("contract.violation", hat=resolver_mod.HAT,
-                          errors=errors)
-            await self._escalate_dead_end(kind, ids, "contract")
-            return None
-        before = json.dumps(self.run.read_tasks(), sort_keys=True)
-        await self._maybe_run_midrun_adjudication_episode()
-        self.run.emit(resolver_mod.RESOLVED_EVENT, kind=kind,
-                      action=transitions.RESOLVER_ACTION_PETITION,
-                      taskIds=list(ids), approach=self._approach,
-                      petition=body["obligation"], petitionType=body["type"])
-        moved = json.dumps(self.run.read_tasks(), sort_keys=True) != before
-        return "edited" if moved else None
-
     def _park_for_dead_end(self, kind: str, task_ids: list[str],
-                           asked: str | None = None,
                            gate_tasks: list[str] | None = None,
                            edges: list[dict] | None = None,
                            split_child: dict | None = None) -> None:
@@ -23934,9 +23584,6 @@ class LoopSupervisor:
             self._waiting_behind_dead(tasks_doc), gate_tasks, edges,
             split_child=split_child, approach=approach,
             open_findings=self._open_findings(question)))
-        if asked:
-            # the resolver escalated: its question leads, the way out follows
-            question["text"] = f"{asked}\n\n{question['text']}"
         text = question["text"]
         self.run.update_status(
             state=AWAITING_INPUT_STATE,
@@ -23966,7 +23613,7 @@ class LoopSupervisor:
         same approach (`graphFaultApproaches` on status.json, so a fresh
         process sees it too) is the `no_selectable` dead end: it parks
         (v0.46), and returns None once the park is answered; the worker
-        loop then takes the owed replan. No resolver is asked."""
+        loop then takes the owed replan."""
         approach = self._approach
         seen = [int(a) for a in [
             *(self.run.read_status().get(self.GRAPH_FAULT_STATUS_KEY) or []),
@@ -25035,7 +24682,7 @@ class LoopSupervisor:
             log.info("task %s re-verified after a REFUTED form remedy",
                      task_id)
         else:
-            self.run.emit(resolver_mod.REJECTED_EVENT, taskId=str(task_id),
+            self.run.emit(REJECTED_EVENT, taskId=str(task_id),
                           attempt=int(t.get("validationAttempts") or 0),
                           reason=why)
         return True
@@ -28087,9 +27734,9 @@ class LoopSupervisor:
         self._emit_task_changes()
         if rejection is not None:
             # v0.41 B: every rejection's reason is kept on the event log
-            # (the task record carries only the latest), so a dead end's
-            # resolver is shown every one (`engine/resolver.py`).
-            self.run.emit(resolver_mod.REJECTED_EVENT, taskId=tid,
+            # (the task record carries only the latest); the worker of a
+            # cure's replacement is shown them (`rejection_reasons`).
+            self.run.emit(REJECTED_EVENT, taskId=tid,
                           attempt=rejection[0], reason=rejection[1])
         return False
 

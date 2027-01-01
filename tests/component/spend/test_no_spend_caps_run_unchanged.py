@@ -439,15 +439,15 @@ def _without_providers(doc):
     return doc
 
 
-# The hats a later version added to every run's provisioning (0.40.2's `brief`,
-# 0.41's `resolver`): the golden predates them, so their rows are what this
+# The hats a later version added to every run's provisioning (0.40.2's
+# `brief`): the golden predates them, so their rows are what this
 # comparison leaves out. Everything else in the table stays held to it.
-ADDED_HATS = ("brief", "resolver")
+ADDED_HATS = ("brief",)
 
 
 def _without_brief_hat(doc):
-    """`doc` without what 0.40.2 and 0.41 add to every run's provisioning:
-    the `brief` and `resolver` hats' rows (and their display lines)."""
+    """`doc` without what 0.40.2 adds to every run's provisioning: the
+    `brief` hat's row (and its display line)."""
     doc = json.loads(json.dumps(doc))
     rows = doc.get("provisioning")
     if isinstance(rows, list):

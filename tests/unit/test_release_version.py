@@ -106,13 +106,13 @@ def test_the_documents_describe_provider_spend_caps(doc):
     assert not missing, f"{doc} does not mention {missing}"
 
 
-# v0.41 G: the documents describe dead ends, the resolver, the new deferral
+# v0.41 G: the documents describe dead ends, the new deferral
 # conditions, the --no-detach exit, the record_write fault and the dependency
 # cache in the present tense, each name spelled exactly as the code spells it.
 DEAD_END_NEEDLES = {
     "SPEC.md": ["--dead-end", "dead_end", "dead_end_resolutions", "deadEnd",
                 "dead_end.detected", "dead_end.resolved", "dead_end.escalated",
-                "`resolver`", "defer_behind_tasks_cap", "untilTasks", "until",
+                "defer_behind_tasks_cap", "untilTasks", "until",
                 "releasedBy", "task.deferred_until_tasks",
                 "task.deferral_released", "task.deferral_condition_met",
                 "task.deferral_timed_out", "record_write"],
@@ -134,9 +134,6 @@ DEAD_END_NEEDLES = {
                    "RALPHD_CI_DEPS_HEALTH_URL"],
     "src/ralphd/prompts/worker.md": ["untilTasks", "until", "releasedBy",
                                      "defer_behind_tasks_cap"],
-    "src/ralphd/prompts/resolver.md": ["plan_edit", "petition", "escalate",
-                                       "supersedes", "unreachable",
-                                       "stagnation", "validation_exhausted"],
 }
 
 
@@ -147,17 +144,19 @@ def test_the_documents_describe_dead_ends_deferrals_and_the_new_settings(doc):
     assert not missing, f"{doc} does not mention {missing}"
 
 
-# Every one of the fifteen names is spelled in the documents exactly as the
+# Every one of the names is spelled in the documents exactly as the
 # code spells it: each is found in the source (not merely in the prose).
+# (Fifteen until v0.46, whose engine writes `dead_end.resolved` and
+# `dead_end.escalated` no more.)
 FIFTEEN_NAMES = ("--dead-end", "dead_end", "dead_end_resolutions",
                  "defer_behind_tasks_cap", "untilTasks", "until", "releasedBy",
-                 "record_write", "dead_end.detected", "dead_end.resolved",
-                 "dead_end.escalated", "task.deferred_until_tasks",
+                 "record_write", "dead_end.detected",
+                 "task.deferred_until_tasks",
                  "task.deferral_released", "task.deferral_condition_met",
                  "task.deferral_timed_out")
 DOCUMENTS = ("SPEC.md", "docs/cli.md", "docs/api.md",
              "docs/solution-tech-spec.md", "docs/ci.md",
-             "src/ralphd/prompts/worker.md", "src/ralphd/prompts/resolver.md")
+             "src/ralphd/prompts/worker.md")
 
 
 def test_the_fifteen_names_are_spelled_as_the_code_spells_them():

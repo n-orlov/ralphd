@@ -1251,9 +1251,7 @@ PETITION_HOLD_INPUT_TRIGGER = "petition_hold"
 # `ralphctl answer` with no change re-parks.
 VERIFIED_UNCHANGED_KIND = "verified_unchanged"
 VERIFIED_UNCHANGED_INPUT_TRIGGER = "verified_unchanged"
-# v0.41 A: the park a dead end lands in when the operator, not the resolver,
-# decides (`dead_end: pause`, or a resolver that escalates):
-# only the operator's plan edit and `ralphctl answer` leave it.
+# v0.41 A: the park every dead end lands in (`engine/dead_end.py`).
 DEAD_END_KIND = "dead_end"
 DEAD_END_INPUT_TRIGGER = "dead_end"
 # The default `input_timeout_min` in minutes (E.1): the delay of a park's first
@@ -4717,12 +4715,9 @@ def steer_task_insert(run: "RunDir", task: dict) -> dict:
     # another under the same id. The engine's end-of-iteration diff only sees
     # the id's status move (`failed -> pending`), never that it is a new task,
     # so the insert itself records the start of the new instance, durably and
-    # before any later write (`resolver._failure_event`). Not a new event type:
-    # the `task` event with no `oldStatus` is the creation event, and
-    # `newInstance` says this one is a real creation even when the status it
-    # names is the one the log last recorded.
-    run.emit("task", taskId=task_id, oldStatus=None, newStatus="pending",
-             newInstance=True)
+    # before any later write: a `task` event with no `oldStatus` is the
+    # creation event.
+    run.emit("task", taskId=task_id, oldStatus=None, newStatus="pending")
     return {"inserted": True, "taskId": task_id}
 
 
@@ -4786,11 +4781,11 @@ def _depends_on_claimed_refusal(task_id: str, status: str) -> str:
         "reach a terminal status (or be skipped) on its own.")
 
 
-# PRD v0.43 A.6: a single resolver or steer `task-insert` that `supersedes`
+# PRD v0.43 A.6: a single steer `task-insert` that `supersedes`
 # exactly one `failed` or `petitioned` task takes over that task's dependents.
 # The engine names the re-pointed ids once the edit is accepted.
 DEPENDENTS_REPOINTED_EVENT = "task.dependents_repointed"
-REPLACEMENT_REPOINT_SOURCES = ("steer-replacement", "resolver-replacement")
+REPLACEMENT_REPOINT_SOURCE = "steer-replacement"
 REPOINTABLE_DONOR_STATUSES: tuple[str, ...] = ("failed", "petitioned")
 
 

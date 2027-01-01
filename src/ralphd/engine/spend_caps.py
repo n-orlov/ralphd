@@ -22,7 +22,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from . import state
-from .config import MODEL_HATS, ZERO_PRICED_BASES, forced_basis
+from .config import MODEL_HATS, RETIRED_HATS, ZERO_PRICED_BASES, forced_basis
 from .llm import _provider_key, _tier_leaf_ref
 from .pricing import RATE_KEYS
 
@@ -54,8 +54,8 @@ def _amount(where: str, key: str, value: object) -> float:
 
 def is_provider_key(key: object) -> bool:
     """True for a cap key that names a provider: a lowercase name of the
-    provider shape that is not a hat name or `total`."""
-    return (isinstance(key, str) and key not in CAP_KEYS
+    provider shape that is not a hat name (a retired one included) or `total`."""
+    return (isinstance(key, str) and key not in (*CAP_KEYS, *RETIRED_HATS)
             and PROVIDER_KEY_RE.fullmatch(key) is not None)
 
 
@@ -78,8 +78,9 @@ def names_provider_cap(raw: object) -> bool:
 def check_key(where: str, key: object) -> str:
     """`key` when it is a hat name, `total` or a provider name; a key spelled
     as a hat name is that hat. Anything else raises, naming the valid hat
-    names, `total` and the provider shape."""
-    if key not in CAP_KEYS and not is_provider_key(key):
+    names, `total` and the provider shape. A retired hat's name passes: the
+    callers leave its cap out."""
+    if key not in (*CAP_KEYS, *RETIRED_HATS) and not is_provider_key(key):
         raise SpendCapError(
             f"{where}: unknown spend cap key {key!r} "
             f"(valid names: {', '.join(CAP_KEYS)}, or {PROVIDER_SHAPE})")
@@ -98,7 +99,8 @@ def parse_level_map(where: str, raw: object) -> dict[str, float]:
         check_key(where, key)
         if isinstance(value, dict):
             value = value.get("usd")
-        out[key] = _amount(where, key, value)
+        if key not in RETIRED_HATS:
+            out[key] = _amount(where, key, value)
     return out
 
 
@@ -156,6 +158,8 @@ def resolve(registry: object, template: object, flag_overall: list[str] | None,
                                ("per_approach", "--spend-cap-approach", flag_approach)):
         for spec in specs or []:
             hat, usd = parse_flag(flag, spec)
+            if hat in RETIRED_HATS:
+                continue
             resolved.setdefault(level, {})[hat] = {"usd": usd, "source": "flag"}
     return resolved
 
@@ -214,7 +218,7 @@ def apply_budget_specs(caps: object, specs: dict[str, list[tuple[str, str, float
         flag = "--spend" if level == "overall" else "--spend-approach"
         entries = out.setdefault(level, {})
         for hat, kind, usd in items:
-            if kind == BUDGET_REMOVE:
+            if kind == BUDGET_REMOVE or hat in RETIRED_HATS:
                 entries.pop(hat, None)
                 continue
             if kind == BUDGET_ADD:

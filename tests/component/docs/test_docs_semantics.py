@@ -2295,9 +2295,8 @@ def test_park_docs_scope_the_ruling_rule_the_abort_phase_and_name_the_phase_gate
 
 
 # Task 027 (the whole-set documentation pass, enumerated by term): the operator control table of SPEC 10.4
-# carries `amend --reopen`, the bare `answer` and the abort exits; docs/api.md names the identity record the
-# resolver's `dead_end.resolved` event carries beside a covering amendment (the record the engine builds in
-# `resolver.amendment_backing`) and the exits the petition-held notice names; the architecture note says a
+# carries `amend --reopen`, the bare `answer` and the abort exits; docs/api.md names the exits the
+# petition-held notice names; the architecture note says a
 # waiver is never a ruling on a petition.
 
 def test_operator_control_table_names_reopen_bare_answer_and_the_abort_exits():
@@ -2310,22 +2309,6 @@ def test_operator_control_table_names_reopen_bare_answer_and_the_abort_exits():
     assert ("| `abort <id>` | terminate the job, state `aborted`; one abort also ends an `awaiting_input` park or a "
             "`paused` hold with no answer and no further dispatch, and `resume` stays available (v0.42 B.4) |"
             ) in spec
-
-
-def test_api_resolved_event_row_names_the_amendment_identity_the_engine_records():
-    from ralphd.engine import resolver
-
-    backed, errors = resolver.amendment_backing(
-        {"operations": [{"op": "task-insert", "task": {
-            "id": "t2", "supersedes": ["t1"], "successCriteria": "ruled text"}}]},
-        {"t1": {"text": "ruled text", "file": "001-t1.md", "mode": "replace", "ts": "2026-01-01T00:00:00Z"}},
-        {"tasks": [{"id": "t1"}]})
-    assert errors == [] and len(backed) == 1
-    identity = "`{" + ", ".join(backed[0]) + "}`"
-    row = next(line for line in (REPO_ROOT / "docs/api.md").read_text(encoding="utf-8").splitlines()
-               if line.startswith("| `dead_end.resolved` |"))
-    assert "`amendments` (one " + identity in " ".join(row.split())
-    assert "`amendments`" in _doc("SPEC.md")
 
 
 def test_petition_notice_exits_and_the_waiver_is_not_a_ruling_in_the_api_and_architecture_docs():
@@ -2358,7 +2341,6 @@ def test_dead_end_kind_docs_cover_every_kind_that_parks():
     assert ("and for a task that used up its validation attempts (`validation_exhausted`), for no progress "
             "(`stagnation`), and for a task graph that faults a second time in one approach (`no_selectable`)") in _doc("docs/cli.md")
     assert "decides nothing since v0.46: every kind parks under either value" in _doc("SPEC.md")
-    assert "No dead end is handed to the resolver since v0.46" in _doc("docs/solution-tech-spec.md")
 
 
 def test_outstanding_cure_blocker_docs_count_a_replacement_of_a_current_pass_cure():

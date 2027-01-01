@@ -340,7 +340,7 @@ ENUMERATED_ABSENCE_ASSERTIONS: tuple[AbsenceAssertion, ...] = (
         "the verifier and phase-review prompts of a PRD without the section "
         "(PRD v0.45 F)",
         ("judge_retry.md", "plan_review.md", "planning.md", "prd_brief.md",
-         "reflect.md", "resolver.md", "review.md", "steer.md",
+         "reflect.md", "review.md", "steer.md",
          "verdict_gate.md", "worker.md"), lowercased=True),
     AbsenceAssertion(
         "test_non_negotiables_prompts.py", (200,),

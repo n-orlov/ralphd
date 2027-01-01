@@ -177,7 +177,7 @@ def surviving_tasks(tasks: list, entry: dict) -> list[dict]:
     replacement took over does not count -- one that is `superseded` (a
     forced split's parent: its children carry the work), or one ANY task of
     the lineage names in its `supersedes`, even a link that is itself skipped
-    or superseded by now (a failed cure a resolver replaced stays `failed`,
+    or superseded by now (a failed cure that was replaced stays `failed`,
     and the replacement of a replacement takes over the whole chain). A
     `skipped` task carries nothing and does not count either."""
     lineage = pass_lineage(tasks, entry)

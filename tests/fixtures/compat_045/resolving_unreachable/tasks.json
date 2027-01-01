@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "tasks": [
+    {
+      "id": "001",
+      "title": "task 001",
+      "status": "failed",
+      "successCriteria": "task 001 works",
+      "dependsOn": [],
+      "failureKind": "requirement-unmet",
+      "criteriaFingerprint": "64c93761a288a15f8549d23aa0e3e509630d17c7c51e7f14d92eb90f0ee7a9a2",
+      "criteriaOfRecord": "task 001 works"
+    },
+    {
+      "id": "002",
+      "title": "task 002",
+      "status": "pending",
+      "successCriteria": "task 002 works",
+      "dependsOn": [
+        "001"
+      ],
+      "criteriaFingerprint": "6a9631519c6ab4d1f4afe563e3e9fa1306dafa22e264ee7f7ec2440c09a5ead2",
+      "criteriaOfRecord": "task 002 works"
+    }
+  ]
+}

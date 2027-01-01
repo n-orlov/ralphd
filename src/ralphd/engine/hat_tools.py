@@ -570,16 +570,12 @@ class SteerToolBroker:
     # `LoopSupervisor` passes a callable that normalises the task dict in
     # place and returns one record per clause appended; the broker emits
     # `cure.criteria_carried` for each only once the insert landed. `None`
-    # (every other broker, the resolver's staged one included -- a resolver
-    # batch is normalised once, as a whole, before it reaches the broker)
-    # carries nothing.
+    # (every other broker) carries nothing.
     carry_cure_criteria: "Callable[[dict], list[dict]] | None" = None
     # PRD v0.43 A.6: the steer hat's broker re-points the dependents of the
     # one `failed`/`petitioned` task a `task-insert` supersedes onto the
     # inserted task, refusing the insert when that would touch a claimed
-    # task, close a cycle or add a later-phase dependency. A resolver batch
-    # is normalised once as a whole (`LoopSupervisor._normalize_resolver_
-    # edit`), so its staged broker leaves this off and never re-does it.
+    # task, close a cycle or add a later-phase dependency.
     repoint_replacement: bool = False
 
     def wired_tools(self) -> dict[str, dict]:
@@ -671,7 +667,7 @@ class SteerToolBroker:
                     result["repointed"] = (
                         state_module.apply_replacement_repoints(
                             self.run, str(task["id"]), donor_id,
-                            source=state_module.REPLACEMENT_REPOINT_SOURCES[0]))
+                            source=state_module.REPLACEMENT_REPOINT_SOURCE))
                 if result.get("inserted"):
                     for record in carried:
                         self.run.emit(

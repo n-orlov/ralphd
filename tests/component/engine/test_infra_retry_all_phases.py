@@ -66,11 +66,8 @@ def test_every_phase_goes_through_the_infra_retry_wrapper():
     refunded through its own mechanism (`LoopSupervisor.REFUND_KINDS`),
     never this one -- so a fourth new hat added to the table is covered by
     this assertion automatically instead of silently passing."""
-    # v0.41 B: the dead-end resolver is a hat dispatched outside the step
-    # table (no `HAT_SCHEMAS` entry, its contract is `RESOLVER_SCHEMA`), and
-    # rides the wrapper like every hat but `steer`.
     assert set(LoopSupervisor.INFRA_RETRY_PHASES) == (
-        set(transitions.HAT_SCHEMAS) - {"steer"} | {"resolver"})
+        set(transitions.HAT_SCHEMAS) - {"steer"})
 
 
 # -- verify: no double-count against MAX_VERIFY_ERROR_RETRIES --------------

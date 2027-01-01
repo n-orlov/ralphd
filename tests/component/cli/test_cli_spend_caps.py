@@ -9,6 +9,7 @@ import pytest
 import yaml
 from tests.component.cli.test_cli_docker import Ctl
 
+from ralphd.engine import spend_caps
 from ralphd.engine.config import JobConfig
 from ralphd.engine.spend_caps import CAP_KEYS
 
@@ -49,23 +50,41 @@ def _template(ctl: Ctl, caps: str) -> None:
 
 
 def test_the_valid_keys_are_the_nine_model_hats_and_total():
-    # (the name predates v0.40.2's tenth hat, `brief` and v0.41's eleventh,
-    # `resolver`; it is kept so the node keeps its smoke/fast membership in
+    # (the name predates v0.40.2's tenth hat, `brief`; it is kept so the node keeps its smoke/fast membership in
     # tests/data/layers/)
     assert set(CAP_KEYS) == {"planning", "worker", "verify", "review", "plan_review",
                              "reflect", "router", "steer", "verdict_gate", "brief",
-                             "resolver", "total"}
-    assert len(CAP_KEYS) == 12
+                             "total"}
+    assert len(CAP_KEYS) == 11
 
 
 @pytest.mark.parametrize("level,flag", [
     ("overall", "--spend-cap"), ("per_approach", "--spend-cap-approach")])
-def test_a_resolver_cap_is_accepted_and_recorded(ctl, level, flag):
-    # v0.41 B.1: `resolver` is a hat cap key like any other.
-    res = _start(ctl, "caps-resolver", flag, "resolver=3")
+def test_a_retired_hats_cap_is_accepted_and_left_out(ctl, level, flag):
+    # v0.46 R10.2: an older command line or template may still name `resolver`
+    _template(ctl, f"spend_caps:\n  {level}:\n    resolver: 2\n    worker: 4\n")
+    res = _start(ctl, "caps-resolver", "--template", "caps", flag, "resolver=3")
     assert res.returncode == 0, res.stderr
     assert _job(ctl, "caps-resolver")["spend_caps"] == {
-        level: {"resolver": {"usd": 3.0, "source": "flag"}}}
+        level: {"worker": {"usd": 4.0, "source": "template"}}}
+
+
+def test_a_retired_hat_is_accepted_and_left_out_wherever_a_hat_is_named(ctl):
+    _template(ctl, "models: {resolver: prov/own}\nharnesses: {resolver: codex}\n"
+                   "model_tiers: {resolver: {hard: prov/own}}\n")
+    res = _start(ctl, "retired-hat", "--template", "caps",
+                 "--model-for", "resolver=prov/own",
+                 "--harness-for", "resolver=codex",
+                 "--model-for-tier", "resolver:hard=prov/own")
+    assert res.returncode == 0, res.stderr
+    assert "resolver" not in _job_path(ctl, "retired-hat").read_text()
+
+
+def test_a_budget_change_for_a_retired_hat_changes_nothing():
+    caps = {"overall": {"worker": {"usd": 4.0, "source": "flag"}}}
+    for spec in ("resolver=+5", "resolver=5", "resolver=none"):
+        parsed = spend_caps.parse_budget_spec("--spend", spec)
+        assert spend_caps.apply_budget_specs(caps, {"overall": [parsed]}) == caps
 
 
 @pytest.mark.parametrize("flag", ["--spend-cap", "--spend-cap-approach"])

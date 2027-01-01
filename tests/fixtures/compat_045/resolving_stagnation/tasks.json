@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "tasks": [
+    {
+      "id": "001",
+      "title": "task 001",
+      "status": "in-progress",
+      "successCriteria": "task 001 works",
+      "dependsOn": [],
+      "criteriaFingerprint": "64c93761a288a15f8549d23aa0e3e509630d17c7c51e7f14d92eb90f0ee7a9a2",
+      "criteriaOfRecord": "task 001 works",
+      "effectiveTier": "normal"
+    }
+  ]
+}

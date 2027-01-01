@@ -213,7 +213,6 @@ def test_a_rejecting_reverify_fails_the_task_with_the_verify_notes_and_no_retry(
     verify = _verifier([_reject("criterion 2 is still unmet at HEAD")])
     runner = _run_worker(sup, {
         "verify": [verify], "worker": [_completing_worker([])],
-        "resolver": [lambda s, p: _ok({"escalate": {"question": "stuck"}})],
         "review": [lambda s, p: _ok({"verdict": "verified"})]})
 
     held = _tasks(sup)[HELD]
@@ -304,8 +303,6 @@ def test_an_operator_status_ruling_while_pending_cancels_the_record(tmp_path):
                           approach=1)
     verify = _verifier([_pass()])
     _run_worker(sup, {"verify": [verify], "worker": [_completing_worker([])],
-                      "resolver": [lambda s, p: _ok(
-                          {"escalate": {"question": "q"}})],
                       "review": [lambda s, p: _ok({"verdict": "verified"})]})
 
     assert not verify.seen
@@ -372,8 +369,6 @@ def test_an_operator_status_ruling_recorded_while_the_verify_runs_beats_its_verd
                               **ruling)
         return _ok(_pass())
     _run_worker(sup, {"verify": [verify], "worker": [_completing_worker([])],
-                      "resolver": [lambda s, p: _ok(
-                          {"escalate": {"question": "q"}})],
                       "review": [lambda s, p: _ok({"verdict": "verified"})]})
 
     held = _tasks(sup)[HELD]
@@ -958,8 +953,7 @@ def test_a_real_hold_whose_reverification_rejects_fails_the_task_and_is_not_retr
     verify = _verifier([_reject("criterion 2 is still unmet at HEAD")])
     runner = _run_worker(sup, {
         "review": [_hold_judge()], "verify": [verify],
-        "worker": [_completing_worker([])],
-        "resolver": [lambda s, p: _ok({"escalate": {"question": "stuck"}})]})
+        "worker": [_completing_worker([])]})
 
     held = _tasks(sup)[HELD]
     assert held["status"] == "failed"
@@ -983,8 +977,7 @@ def test_a_real_hold_survives_a_verifier_fault_and_a_fresh_supervisor_retries_it
     sup.cfg.iterations = 1 + len(faults)   # review + the faulting verifies
     runner = attach_runner(sup, ScriptedRunner({
         "review": [_hold_judge()], "verify": [first],
-        "worker": [_completing_worker([])],
-        "resolver": [lambda s, p: _ok({"escalate": {"question": "q"}})]}))
+        "worker": [_completing_worker([])]}))
     _no_park(sup)
     try:
         asyncio.run(asyncio.wait_for(sup._step_worker(), scaled(30.0)))
@@ -1026,8 +1019,7 @@ def test_a_real_hold_with_a_substance_remedy_still_fails_the_task_and_runs_no_ve
     verify = _verifier([_pass()])
     runner = _run_worker(sup, {
         "review": [_hold_judge("substance", remedy)], "verify": [verify],
-        "worker": [_completing_worker([])],
-        "resolver": [lambda s, p: _ok({"escalate": {"question": "q"}})]})
+        "worker": [_completing_worker([])]})
 
     held = _tasks(sup)[HELD]
     assert held["status"] == "failed" and held["validationNotes"] == remedy

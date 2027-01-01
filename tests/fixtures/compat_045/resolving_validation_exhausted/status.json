@@ -1,0 +1,106 @@
+{
+  "engineVersion": "0.45.0",
+  "planPhase": null,
+  "updatedAt": "2026-12-01T22:54:29Z",
+  "state": "running",
+  "startedAt": "2026-12-01T22:54:29Z",
+  "infraWaitTotalS": 0.0,
+  "pausedTotalS": 0.0,
+  "health": "ok",
+  "infraWait": null,
+  "rateLimitWait": null,
+  "pauseReason": null,
+  "inputQuestion": null,
+  "pauseDetail": null,
+  "iterationsBudget": 30,
+  "maxApproaches": 3,
+  "onComplete": "exit",
+  "verdict": null,
+  "endedAt": null,
+  "reason": null,
+  "previousEndings": [],
+  "unconsumedSteering": [],
+  "approach": 1,
+  "approachStartHeads": {
+    "1": null
+  },
+  "phase": "resolver",
+  "iteration": 4,
+  "iterationsUsed": 4,
+  "currentIteration": {
+    "number": 4,
+    "phase": "resolver",
+    "model": null,
+    "startedAt": "2026-12-01T22:54:29Z"
+  },
+  "usage": {
+    "input": 2,
+    "output": 2,
+    "totalTokens": 4,
+    "byPhase": {
+      "worker": {
+        "input": 1,
+        "output": 1,
+        "totalTokens": 2
+      },
+      "verify": {
+        "input": 1,
+        "output": 1,
+        "totalTokens": 2
+      }
+    },
+    "byApproach": {
+      "1": {
+        "input": 2,
+        "output": 2,
+        "totalTokens": 4
+      }
+    },
+    "byTier": {
+      "hard": {
+        "input": 1,
+        "output": 1,
+        "totalTokens": 2,
+        "iterations": 1
+      },
+      "normal": {
+        "input": 1,
+        "output": 1,
+        "totalTokens": 2,
+        "iterations": 1
+      }
+    }
+  },
+  "spend": {
+    "providers": {
+      "overall": {},
+      "byApproach": {}
+    },
+    "overall": {
+      "worker": 0.0,
+      "total": 0.0,
+      "verify": 0.0
+    },
+    "byApproach": {
+      "1": {
+        "worker": 0.0,
+        "total": 0.0,
+        "verify": 0.0
+      }
+    }
+  },
+  "deadEnd": {
+    "kind": "validation_exhausted",
+    "tasks": [
+      "001"
+    ],
+    "approach": 1,
+    "state": "resolving"
+  },
+  "deadEndResolutions": {
+    "run": 1,
+    "tasks": {
+      "001": 1
+    }
+  }
+}

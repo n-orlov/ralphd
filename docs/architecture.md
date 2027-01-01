@@ -656,22 +656,20 @@ one per phase: `planning.md`, `worker.md`, `review.md`, `task-verify.md`,
 (task 018, PRD requirement K — the opt-in peer plan-review gate) and
 `verdict_gate.md` (task 020, PRD requirement L — the opt-in, genuinely
 BLIND peer verdict gate), plus `judge_retry.md` (the bounded-budget wording a
-judging hat's retry prompt appends, not a phase of its own), `prd_brief.md`
+judging hat's retry prompt appends, not a phase of its own) and `prd_brief.md`
 (v0.40.2, SPEC §4.8 — the `brief` hat's summariser prompt that writes the
-PRD brief worker, task-verify and steer prompts carry) and `resolver.md`
-(v0.41, SPEC §4.6 — the dead-end resolver hat's prompt). Every one
+PRD brief worker, task-verify and steer prompts carry). Every one
 of them is **overridable by mount**: a file of the same
 name in `/config/prompts/` (mapped by the CLI) takes precedence, resolved per
 iteration through the config overlay order (§5). Runtime replacement over the
 API (`PUT /config/prompts/{name}`, taking effect next iteration) covers the
 four phases `engine/config.py: PROMPT_NAMES` lists — `reflect`, `steer`,
-`plan_review`, `verdict_gate`, `judge_retry`, `prd_brief` and `resolver` are deliberately
-not among them (none of the seven is listed
+`plan_review`, `verdict_gate`, `judge_retry` and `prd_brief` are deliberately
+not among them (none of the six is listed
 by `GET /config/prompts` or `ralphctl prompts ls` either), so the
 post-terminal reflection prompt, the steer hat's prompt, the peer
 plan-review hat's prompt, the peer verdict-gate hat's prompt, the judge
-retry wording, the PRD brief's summariser prompt and the dead-end resolver's
-prompt can only be replaced by a mount or in the image.
+retry wording and the PRD brief's summariser prompt can only be replaced by a mount or in the image.
 `PUT /config/prompts/{name}` is one of
 the routes `control_token` gates unconditionally (task 005, requirement A /
 #62, SPEC §13.3), and no spawned iteration's own process can ever present
@@ -1548,16 +1546,13 @@ permanently stuck: either the ancestor resolves and the hold lifts, or it
 fails and the hold becomes an actionable doom -- with, where the refutation
 named work, a replacement task already carrying its dependents.
 
-A replacement the resolver or the steer hat inserts is the third such path
-(v0.43 A.6): an edit that inserts exactly one task that `supersedes` exactly
-one `failed` or `petitioned` task has the dependents of that task re-pointed
-onto the inserted task by the engine, before the edit is checked
-(`LoopSupervisor._repoint_resolver_replacement` for a resolver batch, once, as a
-whole; `SteerToolBroker.repoint_replacement` for one steer `task-insert`). The
-edit is refused as a whole when that would touch an `in-progress` or
-`validation-failed` dependent, close a cycle or add a later-phase edge; an edit
-inserting several tasks that supersede the same task is not re-pointed, and the
-lint refuses it naming every dependent it leaves on that task.
+A replacement the steer hat inserts is the third such path
+(v0.43 A.6): a `task-insert` that `supersedes` exactly one task, a `failed` or
+`petitioned` one, has the dependents of that task re-pointed onto the inserted
+task by the engine (`SteerToolBroker.repoint_replacement`). The insert is
+refused when that would touch an `in-progress` or `validation-failed`
+dependent, close a cycle or add a later-phase edge; an insert that supersedes
+several tasks re-points nothing.
 
 ### The adjudication MAC and its run-secrets mount (v0.19 requirement E.4, #150/#152, task 020)
 
@@ -1671,7 +1666,7 @@ entry for at all -- a run entirely on this side of task 035.
 
 Each hat resolves its model independently: per-hat override (`models:`/
 `model_overrides:`, keyed by `planning`, `worker`, `verify`, `review`,
-`reflect`, `steer`, `plan_review`, `verdict_gate`, `router`, `brief`, `resolver`) → job default (`model`, `None` =
+`reflect`, `steer`, `plan_review`, `verdict_gate`, `router`, `brief`) → job default (`model`, `None` =
 pi's own default). An unrecognised hat name degrades to `planning`'s own
 configured entry (`UNRECOGNISED_HAT_FALLBACK`), never to some cheaper tier —
 a typo must never quietly downgrade a phase. `steer` (task 009, PRD
@@ -1692,13 +1687,9 @@ has its own `brief_model` key ahead of `model_overrides["brief"]`, and with
 neither set it takes the router's whole resolution, not the job default; its
 harness (`harnesses:`) and `bundle_for` thinking entry fall back to the
 router's the same way, though like the router's own call the brief's side
-call passes no thinking or effort to the runner. `resolver` (v0.41, SPEC §4.6, the
-dead-end resolver) takes the `review` hat's whole resolution the same way: with no
-`resolver` entry in `model_overrides`/`models`, `harnesses` or `thinking_overrides`
-it runs on `review`'s model, harness and thinking, never the worker's, and with no
-`model_tiers.resolver` and no `model_overrides.resolver` it borrows
-`model_tiers.review` (`JobConfig.tier_table_for`), so a review tier override reaches
-the resolver at that tier too.
+call passes no thinking or effort to the runner. An entry for `resolver`, a hat
+that engines before 0.46 had, is dropped from every one of these tables when
+the job's settings are read (`config.RETIRED_HATS`).
 Each hat's `(model, thinking)` PAIR — never just the model — is what
 `JobConfig.bundle_for(hat)` (task 007) actually returns: `thinking_overrides:`
 is the same per-hat table for `pi --thinking`/reasoning settings, kept as a
@@ -5193,11 +5184,6 @@ stuck with a path forward:
 - **B.5 `answer --note-file` is never dropped.** Every special park handler (`petition_hold`,
   `dead_end`, `secret`, `verified_unchanged`) is handed the note and its name and records a ruling
   under `rulings/` (`rulingFile` in the output) or refuses the answer with the park held.
-- **B.6 the resolver is given the amendments that cover a dead end.** For each task of the dead end the
-  latest replacement amendment recorded after the task's failure in the same approach is part of the
-  resolver's block; the engine checks that each successor, and each re-pointed dependent's replacement,
-  carries the ruling's text, and records the amendment identity on `dead_end.resolved`. The reply
-  schema is unchanged.
 
 The C-series fixes four independent defects. `cmd_resume` iterates named workspaces without
 shadowing the job container's name, so the relaunch keeps `--name ralphd-<run>` (`<prefix>-<run>` under another label prefix) and the matching
@@ -5249,8 +5235,8 @@ the specification in SPEC.md and the operator surface in docs/cli.md.
   first failure inserts one gate-repair task, checked by an engine rerun of the gate rather than by verify.
   The pass itself is charged as a cure round when it is granted, as before; the gate and the repair task
   add no charge on top and leave the pass's lineage and counters alone. Unset, nothing changes.
-- **A.4 a substitute carries the cure's `cured_when`.** A resolver or steer insert that supersedes a
-  review cure is normalised before the amendment check and the lint, so the effective clause (the
+- **A.4 a substitute carries the cure's `cured_when`.** A steer insert that supersedes a
+  review cure is normalised before it is applied, so the effective clause (the
   operator ruling's, or none when waived) travels down the replacement chain
   (`cure.criteria_carried`), and the worker and verify prompts name the historical criteria apart from the
   ruling's rule.

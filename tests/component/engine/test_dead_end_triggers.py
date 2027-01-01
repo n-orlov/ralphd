@@ -82,24 +82,6 @@ def _park_recorder(sup) -> dict:
     return snapshot
 
 
-def _repoint(tid, deps) -> dict:
-    return {"op": "task-update", "taskId": tid,
-            "changes": {"dependsOn": list(deps)}}
-
-
-def _edit(*ops) -> dict:
-    return {"plan_edit": {"operations": list(ops),
-                          "reason": "gets the plan moving"}}
-
-
-def _reply(payload):
-    return lambda sup, prompt: _ok(payload)
-
-
-def _escalate(sup, prompt=""):
-    return _ok({"escalate": {"question": "which way should the plan go?"}})
-
-
 def _no_verdict(sup, prompt=""):
     return _ok({"verdict": "no_verdict"})
 
@@ -124,16 +106,15 @@ def _cycle_plan() -> list[dict]:
     return [_task("001", dependsOn=["002"]), _task("002", dependsOn=["001"])]
 
 
-def _cycle_flow(tmp_path, resolver, **cfg):
+def _cycle_flow(tmp_path, **cfg):
     sup = _supervisor(tmp_path, _cycle_plan(), **cfg)
     runner = attach_runner(sup, ScriptedRunner({
-        "resolver": [resolver], "worker": [_completing_worker]}))
+        "worker": [_completing_worker]}))
     return sup, runner
 
 
 def test_pause_keeps_the_graph_fault_replan_with_no_resolver(tmp_path):
-    sup, runner = _cycle_flow(tmp_path, _reply(_edit(_repoint("002", []))),
-                              dead_end="pause")
+    sup, runner = _cycle_flow(tmp_path, dead_end="pause")
 
     outcome = asyncio.run(sup._step_worker())
 
@@ -238,8 +219,7 @@ def _remedy_chain_supervisor(tmp_path: Path):
 def _run_chain_to_the_end(sup, judge, verifier=None):
     runner = attach_runner(sup, ScriptedRunner({
         "review": [judge], "worker": [_completing_worker],
-        "verify": [verifier or _verifier_rejecting("cure-01-01")],
-        "resolver": [_escalate]}))
+        "verify": [verifier or _verifier_rejecting("cure-01-01")]}))
     snapshot = _park_recorder(sup)
     try:
         asyncio.run(asyncio.wait_for(sup._step_worker(), scaled(30.0)))
@@ -252,7 +232,7 @@ def test_a_failed_donor_covered_by_its_remedy_cure_does_not_park_the_run(
         tmp_path):
     """The REFUTED petition fails its task and inserts the one remedy cure;
     the failed donor is `validation-exhausted`, but a live cure covers it, so
-    the resolver is not dispatched and nothing parks while the cure is worked."""
+    nothing parks while the cure is worked."""
     sup = _remedy_chain_supervisor(tmp_path)
     runner, snapshot = _run_chain_to_the_end(
         sup, _refute(FIRST_OBLIGATION,
@@ -266,7 +246,6 @@ def test_a_failed_donor_covered_by_its_remedy_cure_does_not_park_the_run(
     assert tasks["002"]["dependsOn"] == ["cure-01-01"]
     assert len(_events(sup, "petition.remedy_task_inserted")) == 1
     assert not _events(sup, "input.parked"), snapshot.get("inputQuestion")
-    assert "resolver" not in runner.phases_seen
     assert not _events(sup, "dead_end.detected")
 
 
@@ -429,7 +408,7 @@ def test_the_engine_skip_is_refused_without_a_validated_successor(
 
 def test_only_a_petitioned_task_takes_the_engine_skip(tmp_path):
     """A validated task naming a task that is not `petitioned` in
-    `supersedes` moves nothing (a `failed` donor is the resolver's business),
+    `supersedes` moves nothing (a `failed` donor is not the petition's business),
     and a hat's own report of `petitioned -> skipped` stays illegal."""
     from ralphd.engine import state, transitions
     tasks = _petition_plan("validated")

@@ -3,8 +3,7 @@ their own loop points; an unreachable plan is never reviewed, and every kind
 parks under either setting.
 
 Every node drives the real `_step_worker` with fake hats (a per-phase script) and
-a recording stand-in for the park's wait; none sleeps. No node asks
-the resolver: a spy stands in its place.
+a recording stand-in for the park's wait; none sleeps.
 """
 
 from __future__ import annotations
@@ -85,21 +84,6 @@ def _park_recorder(sup, answer_first: bool = False) -> dict:
     return snapshot
 
 
-def _resolver_spy(sup) -> list[dict]:
-    """Record the `deadEnd` status if the resolver is ever run."""
-    seen: list[dict] = []
-
-    async def spy(kind, task_ids):
-        seen.append(dict(sup.run.read_status().get("deadEnd") or {}))
-        phases = getattr(sup.runner, "phases_seen", None)
-        if phases is not None:
-            seen[-1]["phasesSeen"] = list(phases)
-        return None
-
-    sup._run_resolver = spy
-    return seen
-
-
 def _no_task_worker(sup, prompt):
     return _ok({"verdict": "no_verdict"})
 
@@ -153,7 +137,6 @@ def _unreachable_plan() -> list[dict]:
 def test_unreachable_is_detected_with_its_tasks_and_status(tmp_path):
     sup = _supervisor(tmp_path, _unreachable_plan())
     runner = attach_runner(sup, ScriptedRunner({"worker": [_no_task_worker]}))
-    resolving = _resolver_spy(sup)
     snapshot = _park_recorder(sup)
 
     with pytest.raises(_Parked):
@@ -163,7 +146,7 @@ def test_unreachable_is_detected_with_its_tasks_and_status(tmp_path):
     assert ev["kind"] == "unreachable"
     assert ev["taskIds"] == ["001", "002"]
     assert ev["approach"] == 1
-    assert resolving == [] and runner.phases_seen == []
+    assert runner.phases_seen == []
     assert snapshot["deadEnd"] == {"kind": "unreachable",
                                    "tasks": ["001", "002"], "approach": 1,
                                    "state": "escalated"}
@@ -184,7 +167,6 @@ def test_an_unreachable_plan_is_never_reviewed_and_spends_no_cure_pass(
         "verify": [_rejecting_verify],
         "worker": [_completing_worker_vigilant],
         "review": [lambda s, p: _ok({"verdict": "verified"})]}))
-    resolving = _resolver_spy(sup)
     snapshot = _park_recorder(sup, answer_first=True)
 
     with pytest.raises(_Parked):
@@ -196,7 +178,6 @@ def test_an_unreachable_plan_is_never_reviewed_and_spends_no_cure_pass(
     assert sup._cure_passes_for_approach(1) == 0
     assert snapshot["state"] == "awaiting_input"
     assert snapshot["deadEnd"]["state"] == "escalated"
-    assert resolving == []
     assert [e["kind"] for e in _detected(sup)] == [
         "validation_exhausted", "unreachable"]
     assert snapshot["deadEnd"]["kind"] == "unreachable"
@@ -280,7 +261,6 @@ def test_no_selectable_is_detected_at_a_second_graph_fault_only(tmp_path):
     plan = [_task("001", dependsOn=["002"]), _task("002", dependsOn=["001"])]
     sup = _supervisor(tmp_path, plan)
     attach_runner(sup, ScriptedRunner({"worker": [_no_task_worker]}))
-    resolving = _resolver_spy(sup)
 
     outcome = asyncio.run(sup._step_worker())
 
@@ -296,7 +276,6 @@ def test_no_selectable_is_detected_at_a_second_graph_fault_only(tmp_path):
     assert ev["kind"] == "no_selectable"
     assert ev["taskIds"] == ["001", "002"]
     assert ev["approach"] == 1
-    assert resolving == []
     assert snapshot["deadEnd"] == {
         "kind": "no_selectable", "tasks": ["001", "002"], "approach": 1,
         "state": "escalated"}
@@ -308,7 +287,6 @@ def test_stagnation_is_detected_when_the_guard_fires(tmp_path):
     plan = [_task("001"), _task("002", dependsOn=["001"])]
     sup = _supervisor(tmp_path, plan)
     attach_runner(sup, ScriptedRunner({"worker": [_no_task_worker]}))
-    resolving = _resolver_spy(sup)
     snapshot = _park_recorder(sup)
 
     with pytest.raises(_Parked):
@@ -318,7 +296,6 @@ def test_stagnation_is_detected_when_the_guard_fires(tmp_path):
     assert ev["kind"] == "stagnation"
     assert ev["taskIds"] == ["001", "002"]
     assert ev["approach"] == 1
-    assert resolving == []
     assert snapshot["deadEnd"] == {
         "kind": "stagnation", "tasks": ["001", "002"], "approach": 1,
         "state": "escalated"}
@@ -333,7 +310,6 @@ def test_stagnation_on_the_last_iteration_the_budget_allows_is_detected(
     # pass claims 001, which is progress)
     sup = _supervisor(tmp_path, plan, iterations=4)
     runner = attach_runner(sup, ScriptedRunner({"worker": [_no_task_worker]}))
-    resolving = _resolver_spy(sup)
     snapshot = _park_recorder(sup)
 
     with pytest.raises(_Parked):
@@ -343,7 +319,6 @@ def test_stagnation_on_the_last_iteration_the_budget_allows_is_detected(
     [ev] = _detected(sup)
     assert ev["kind"] == "stagnation"
     assert ev["taskIds"] == ["001", "002"]
-    assert resolving == []
     assert snapshot["deadEnd"] == {
         "kind": "stagnation", "tasks": ["001", "002"], "approach": 1,
         "state": "escalated"}
@@ -455,7 +430,6 @@ def test_a_blocked_task_waiting_on_its_verifier_is_unreachable_not_reviewed(
                                          "verdict": "verified"})],
             "worker": [_no_task_worker],
             "review": [lambda s, p: _ok({"verdict": "verified"})]}))
-        resolving = _resolver_spy(sup)
         snapshot = _park_recorder(sup)
 
         with pytest.raises(_Parked):
@@ -471,7 +445,6 @@ def test_a_blocked_task_waiting_on_its_verifier_is_unreachable_not_reviewed(
         assert snapshot["inputQuestion"]["deadEndKind"] == "unreachable"
         assert snapshot["deadEnd"]["kind"] == "unreachable"
         assert snapshot["deadEnd"]["tasks"] == ["001", "002"]
-        assert resolving == []
 
 
 def test_a_cycle_beside_a_blocked_task_is_unreachable_not_no_selectable(

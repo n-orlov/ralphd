@@ -1,0 +1,31 @@
+{
+  "number": 2,
+  "phase": "worker",
+  "model": null,
+  "harness": "pi",
+  "approach": 1,
+  "startedAt": "2026-12-01T22:54:29Z",
+  "assignedTaskId": "001",
+  "effectiveTier": "hard",
+  "steeringDelivered": [],
+  "steeringConsumed": [],
+  "endedAt": "2026-12-01T22:54:29Z",
+  "exitCode": 0,
+  "interrupted": false,
+  "timedOut": false,
+  "noTrafficTimeout": false,
+  "sawComplete": false,
+  "sawVerified": false,
+  "error": null,
+  "faultClass": null,
+  "modelResolved": null,
+  "modelRaw": null,
+  "usage": {
+    "input": 1,
+    "output": 1,
+    "totalTokens": 2
+  },
+  "appliedVerdict": "complete",
+  "appliedTaskId": "001",
+  "workerFinalExcerpt": "{\"verdict\": \"complete\", \"task_id\": \"001\"}"
+}

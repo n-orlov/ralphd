@@ -364,14 +364,21 @@ def _migrate_legacy_model_config(raw: dict) -> dict:
 # the router (`brief_model`/`models["brief"]`), and when nothing names it,
 # it resolves to whatever the router resolves to (`model_for`,
 # `harness_for`, `bundle_for`).
-#
-# `resolver` (v0.41 B): the dead-end resolver. A real entry like the rest;
-# with no `resolver` entry anywhere in the lineup (`model_overrides`/`models`,
-# `harnesses`, `thinking_overrides`) it runs where the `review` hat runs --
-# model, harness and thinking -- never where the worker does.
 MODEL_HATS: tuple[str, ...] = (
     "planning", "worker", "verify", "review", "reflect", "router", "steer",
-    "plan_review", "verdict_gate", "brief", "resolver")
+    "plan_review", "verdict_gate", "brief")
+
+# Hats an older engine had. A job.yaml, a template or a command line may still
+# name them wherever a hat can be named; the entry is dropped, without effect.
+RETIRED_HATS: tuple[str, ...] = ("resolver",)
+
+
+def without_retired_hats(table):
+    """A per-hat table without the entries of `RETIRED_HATS`."""
+    if not isinstance(table, dict):
+        return table
+    return {hat: v for hat, v in table.items() if hat not in RETIRED_HATS}
+
 
 # The agent harnesses a hat can run on. `pi` is the default and the only one
 # every hat has always used; `claude-code` runs the hat on the Claude Code
@@ -631,8 +638,7 @@ class JobConfig:
     # `template`, `flag`, `resume`).
     dead_end: str = DEFAULT_DEAD_END
     dead_end_source: str = "default"
-    # v0.41 B: the resolver's dispatch budgets, per run and per task. No dead
-    # end is handed to it since v0.46.
+    # v0.41 B: read, recorded and shown, and without effect since v0.46.
     dead_end_resolutions: int = 6
     dead_end_resolutions_per_task: int = 2
     # Task 020 (PRD requirement L, #101): the opt-in peer VERDICT gate.
@@ -1047,6 +1053,9 @@ class JobConfig:
             merged = dict(self.models)
             merged.update(self.model_overrides)
             self.model_overrides = merged
+        for _key in ("models", "model_overrides", "model_tiers", "harnesses",
+                     "thinking_overrides"):
+            setattr(self, _key, without_retired_hats(getattr(self, _key)))
 
     @classmethod
     def load(cls, path: Path | None = None) -> JobConfig:
@@ -1273,12 +1282,6 @@ class JobConfig:
             if override := self.model_overrides.get("brief"):
                 return override
             return self.model_for("router")
-        if phase == "resolver":
-            # v0.41 B: the per-hat entry, then whatever `review` resolves to
-            # (never the worker's model).
-            if override := self.model_overrides.get("resolver"):
-                return override
-            return self.model_for("review")
         if phase == "router":
             if self.router_model:
                 return self.router_model
@@ -1311,20 +1314,9 @@ class JobConfig:
         return self.model
 
     def tier_table_for(self, hat: str) -> dict | None:
-        """`hat`'s own `model_tiers` table, or None when it has none.
-
-        v0.41 B: a resolver with no lineup entry of its own (no
-        `model_tiers['resolver']` and no `model_overrides['resolver']`)
-        borrows review's table, so every tier it is dispatched at resolves
-        to the model review resolves to at that tier -- never the worker's
-        or the bare `model` field. The one reader of this for dispatch is
-        `tiers.default_host_map`; the provisioning table and the spend-cap
-        lineup read it too, so every surface shows the same answer."""
+        """`hat`'s own `model_tiers` table, or None when it has none."""
         raw = self.model_tiers if isinstance(self.model_tiers, dict) else {}
         table = raw.get(hat)
-        if (hat == "resolver" and not isinstance(table, dict)
-                and not self.model_overrides.get("resolver")):
-            table = raw.get("review")
         return table if isinstance(table, dict) else None
 
     def harness_for(self, hat: str) -> str:
@@ -1336,9 +1328,6 @@ class JobConfig:
         if key == "brief" and not table.get("brief"):
             # v0.40.2: an unconfigured brief hat runs where the router runs.
             return self.harness_for("router")
-        if key == "resolver" and not table.get("resolver"):
-            # v0.41 B: an unconfigured resolver runs where review runs.
-            return self.harness_for("review")
         return table.get(key) or DEFAULT_HARNESS
 
     def billing_for(self, harness: str,
@@ -1405,9 +1394,6 @@ class JobConfig:
         if override is None and phase == "brief":
             # v0.40.2: the brief hat borrows the router's thinking entry.
             override = self.thinking_overrides.get("router")
-        if override is None and phase == "resolver":
-            # v0.41 B: the resolver borrows review's thinking entry.
-            override = self.thinking_overrides.get("review")
         if override is None:
             return HatBundle(model=model, thinking=self.thinking,
                               harness=harness)

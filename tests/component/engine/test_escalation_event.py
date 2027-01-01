@@ -198,20 +198,6 @@ def _dead_end_park(tmp_path, **cfg):
         question=_question(sup, "dead_end", "dead_end"))
 
 
-def _dead_end_escalation(reason: str):
-    def row(tmp_path, **cfg):
-        sup = _supervisor(tmp_path, **cfg)
-
-        def drive():
-            asyncio.run(sup._escalate_dead_end(
-                "stagnation", ["001"], reason))
-
-        return sup, drive, dict(
-            reason=f"dead_end_{reason}", taskIds=["001"], question=None)
-
-    return row
-
-
 def _park_on_findings(sup, plan_phase: str | None = None) -> dict:
     """A real findings park with the default input timeout, and nothing sent
     for it: the message under test is a later one."""
@@ -262,8 +248,6 @@ ROWS = {
     "_step_worker-petition_held": _petition_held,
     "_park_for_petition_hold": _petition_hold,
     "_park_for_dead_end": _dead_end_park,
-    "_escalate_dead_end-budget": _dead_end_escalation("budget"),
-    "_escalate_dead_end-contract": _dead_end_escalation("contract"),
     "_send_input_reminder": _reminder,
 }
 
@@ -271,14 +255,11 @@ ROWS = {
 # what a row's message reports, where that is not a park
 REPORTS = {
     "_say_operator_needed": ("deferred_wait.operator_needed",),
-    "_escalate_dead_end-budget": ("dead_end.escalated",),
-    "_escalate_dead_end-contract": ("dead_end.escalated",),
 }
 
 
 def _assert_follows_what_it_reports(sup, row) -> None:
-    """The event comes after the park or `operator_escalation` it reports, or
-    after the escalated dead end."""
+    """The event comes after the park or `operator_escalation` it reports."""
     types = [e["type"] for e in _events(sup)]
     at = types.index(ESCALATION)
     wanted = REPORTS.get(row, ("input.parked", "operator_escalation"))
@@ -303,18 +284,6 @@ def test_each_message_writes_one_event_without_a_notifier(tmp_path, row):
     assert "hub:" not in text
     _assert_follows_what_it_reports(sup, row)
     assert _events(sup, "notification.failed") == []
-
-
-def test_a_resolver_escalation_gives_only_the_parks_event(tmp_path):
-    sup = _supervisor(tmp_path)
-
-    asyncio.run(sup._escalate_dead_end(
-        "stagnation", ["001"], "resolver", question="which way?"))
-
-    [event] = _events(sup, ESCALATION)
-    assert (event["reason"], event["stage"]) == ("dead_end", "raised")
-    assert "which way?" in event["text"]
-    _assert_follows_what_it_reports(sup, "_park_for_dead_end")
 
 
 def test_a_version_drift_message_writes_no_event(tmp_path, monkeypatch):

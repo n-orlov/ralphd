@@ -1,0 +1,15 @@
+{"id": 1, "ts": "2026-12-01T22:54:29Z", "type": "notifier.unconfigured"}
+{"id": 2, "ts": "2026-12-01T22:54:29Z", "type": "engine.started", "engineVersion": "0.45.0"}
+{"id": 3, "ts": "2026-12-01T22:54:29Z", "type": "state", "state": "running", "resumed": true}
+{"id": 4, "ts": "2026-12-01T22:54:29Z", "type": "log", "message": "resuming existing run-dir state: approach 1, 1 iteration(s) already recorded; skipping planning"}
+{"id": 5, "ts": "2026-12-01T22:54:29Z", "type": "task", "taskId": "001", "oldStatus": "pending", "newStatus": "in-progress", "approach": 1, "tsEpoch": 1796165669.389298}
+{"id": 6, "ts": "2026-12-01T22:54:29Z", "type": "iteration.start", "number": 2, "phase": "worker", "model": null}
+{"id": 7, "ts": "2026-12-01T22:54:29Z", "type": "iteration.end", "number": 2, "phase": "worker", "exitCode": 0, "interrupted": false, "sawComplete": false, "sawVerified": false, "error": null, "faultClass": null}
+{"id": 8, "ts": "2026-12-01T22:54:29Z", "type": "iteration.start", "number": 3, "phase": "worker", "model": null}
+{"id": 9, "ts": "2026-12-01T22:54:29Z", "type": "iteration.end", "number": 3, "phase": "worker", "exitCode": 0, "interrupted": false, "sawComplete": false, "sawVerified": false, "error": null, "faultClass": null}
+{"id": 10, "ts": "2026-12-01T22:54:29Z", "type": "iteration.start", "number": 4, "phase": "worker", "model": null}
+{"id": 11, "ts": "2026-12-01T22:54:29Z", "type": "iteration.end", "number": 4, "phase": "worker", "exitCode": 0, "interrupted": false, "sawComplete": false, "sawVerified": false, "error": null, "faultClass": null}
+{"id": 12, "ts": "2026-12-01T22:54:29Z", "type": "log", "level": "error", "message": "3 iterations with no task progress; failing approach (outstanding: 001 (in-progress))", "outstandingTasks": [{"id": "001", "status": "in-progress"}], "approachProgressed": false, "awaitingValidation": []}
+{"id": 13, "ts": "2026-12-01T22:54:29Z", "type": "dead_end.detected", "kind": "stagnation", "taskIds": ["001"], "approach": 1}
+{"id": 14, "ts": "2026-12-01T22:54:29Z", "type": "petitions_paths_read", "workspacePath": "/workspace/artifacts/reports/run-petitions.md", "workspaceOpened": false, "workspaceEmpty": false, "runPath": "/run/ralphd/petitions.md", "runOpened": false, "runEmpty": false}
+{"id": 15, "ts": "2026-12-01T22:54:29Z", "type": "iteration.start", "number": 5, "phase": "resolver", "model": null}

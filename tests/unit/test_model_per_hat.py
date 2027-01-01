@@ -44,8 +44,9 @@ import pytest
 
 from ralphd.engine.config import (DEFAULT_HAT_MODEL_REF, MODEL_HATS,
                                   UNRECOGNISED_HAT_FALLBACK, JobConfig)
+from ralphd.engine.tiers import default_host_map
 
-HATS = MODEL_HATS  # ("planning", "worker", "verify", "review", "reflect", "router", "steer", "plan_review", "verdict_gate", "brief", "resolver")
+HATS = MODEL_HATS  # ("planning", "worker", "verify", "review", "reflect", "router", "steer", "plan_review", "verdict_gate", "brief")
 
 
 # --------------------------------------------------------- the two constants
@@ -60,7 +61,7 @@ def test_the_two_constants_are_named_and_kept_apart():
     assert UNRECOGNISED_HAT_FALLBACK in MODEL_HATS
     assert set(MODEL_HATS) == {"planning", "worker", "verify", "review",
                                "reflect", "router", "steer", "plan_review",
-                               "verdict_gate", "brief", "resolver"}
+                               "verdict_gate", "brief"}
 
 
 # ------------------------------------------------- absent-table equivalence
@@ -172,3 +173,33 @@ def test_an_unrecognised_hat_name_with_nothing_configured_is_pi_default():
 def test_a_family_of_typo_hat_names_all_take_the_anti_downgrade_path(typo):
     cfg = JobConfig(model="strong", models={"worker": "cheap", "planning": "opus"})
     assert cfg.model_for(typo) == "opus"
+
+
+# ------------------------------------------------- a hat an older engine had
+
+
+def test_settings_that_name_a_retired_hat_have_no_effect():
+    """v0.46 R10.2: a 0.45 job.yaml names `resolver` in every per-hat table.
+    Not even the fallback of an unknown name may pick its entries up."""
+    plain = dict(
+        model="prov/base", models={"review": "prov/review"},
+        model_tiers={"worker": {"hard": "prov/strong"}},
+        harnesses={"review": "claude-code"}, thinking_overrides={"worker": "low"},
+        spend_caps={"overall": {"review": {"usd": 5.0, "source": "flag"}}})
+    named = {
+        "models": "prov/own", "model_overrides": "prov/own",
+        "model_tiers": {"hard": "prov/own"}, "harnesses": "codex",
+        "thinking_overrides": "max"}
+    old = JobConfig(**{
+        **plain,
+        **{key: {**plain.get(key, {}), "resolver": value}
+           for key, value in named.items()},
+        "spend_caps": {"overall": {**plain["spend_caps"]["overall"],
+                                   "resolver": {"usd": 3.0, "source": "flag"}},
+                       "per_approach": {"resolver": {"usd": 1.0}}}})
+    new = JobConfig(**plain)
+
+    assert old.effective() == new.effective()
+    assert old.provisioning_table() == new.provisioning_table()
+    assert default_host_map(old) == default_host_map(new)
+    assert old.spend_caps == new.spend_caps
