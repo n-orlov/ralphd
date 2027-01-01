@@ -246,6 +246,7 @@ no_token_per_restart mint writes a_restart_after_the_mark
 FENCING = """
 classify_before_write catalogue_missing table a_torn_tail_beside_a_missing_catalogue
 controller_time drain time a_wall_clock_set_back
+format_value_read upgrade_needs_drain refusals b1s_mark_beside_an_unfinished_record
 journal_first drain ledger a_kill_where_the_mark_is_replaced
 journal_repeats_catalogue drain ledger counted_refusals_between_changes
 journal_lock controller_locked closed a_second_controller_on_the_journal

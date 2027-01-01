@@ -837,6 +837,10 @@ CALLS: dict[str, str] = {
     "worker.start.main":
         "load_config check_directories sole_worker check_installation serve_forever identify join",
     "worker.start.identify": "sole_worker check_installation require_format worker.keys.registrable",
+    "worker.start.require_format": "worker.records.WorkerRecords.require_format",
+    "worker.records.WorkerRecords.require_format": "&WorkerRecords._require_format worker.serializer.Serializer.write",
+    "worker.records.WorkerRecords._require_format": "protocol.upgrade.admit",
+    "protocol.upgrade.admit": "!format_value_read",
     "worker.start.join": "sole_worker check_installation require_format worker.join.enrol",
     "worker.join.enrol":
         "worker.keys.new_candidate*2 _offer !dead_candidate_replaced worker.keys.promote",
@@ -847,7 +851,7 @@ CALLS: dict[str, str] = {
     "worker.start.check_installation": "_identity*2",
     "worker.start._identity": "protocol.names.too_long",
     "worker.start.sole_worker": "!worker_locked",
-    "worker.start.serve_forever": "&serve_forever.session worker.link.stay_linked"
+    "worker.start.serve_forever": "require_format &serve_forever.session worker.link.stay_linked"
     " worker.records.WorkerRecords.unfinish_begun"
     " &worker.launcher_client.LauncherClient.bind worker.commands.Commands.reissue worker.ingest.Ingestor.run"
     " worker.launch.Launches.run &worker.keys.promote",
@@ -933,7 +937,8 @@ CALLS: dict[str, str] = {
     "launcher.server.serve": "&_connection",
     "launcher.server._connection": "launcher.launcher.Launcher.handle",
     "launcher.server._poll_forever": "launcher.launcher.Launcher.poll",
-    "launcher.launcher.Launcher.open": "Launcher._reconcile !launcher_start_reconcile",
+    "launcher.launcher.Launcher.open": "Launcher._require_format Launcher._reconcile !launcher_start_reconcile",
+    "launcher.launcher.Launcher._require_format": "protocol.upgrade.admit",
     "launcher.launcher.Launcher._reconcile": "Launcher._reconcile_run_root*2 !launcher_scoped",
     "launcher.launcher.Launcher._reconcile_run_root": "Launcher._settle_row Launcher._finish_begin",
     "launcher.launcher.Launcher._settle_row": "Launcher._observe_adopted",
@@ -1239,7 +1244,7 @@ ENTRIES: dict[str, str] = {
         "abort_reissued_at_start abort_request_retried ack_range_check ack_refusal_reported answer_from_evidence "
         "codec_before_compare command_admission completion_built_from_evidence durable_negative_answer epoch_check "
         "event_ack_recovery evidence_logged_before_send failed_scan_header_only final_mark_equals_source "
-        "finished_record_answer ingest_within_mark link_order mismatch_reaches_the_stop log_every_foreign_lock mark_required "
+        "finished_record_answer format_value_read ingest_within_mark link_order mismatch_reaches_the_stop log_every_foreign_lock mark_required "
         "never_started_tuple no_plaintext_off_loopback no_start_without_frame node_names_are_bounded opening_always_fits "
         "orphan_command_entries oversize_evidence_kept oversize_notice_is_fixed_size "
         "payload_digest_check private_directories promote_only_proven "
@@ -1270,12 +1275,12 @@ ENTRIES: dict[str, str] = {
         "epoch_check no_start_without_frame",
     # the launcher process
     "launcher.server.main":
-        "abort_effect_per_id launcher_probe_serialized launcher_scoped launcher_start_reconcile "
+        "abort_effect_per_id format_value_read launcher_probe_serialized launcher_scoped launcher_start_reconcile "
         "lock_held_across_decision pidfd_signal private_directories probe_before_never_started retry_keeps_command_id run_root_binding "
         "signal_proves_abort starting_before_spawn unmatched_exit_ambiguous",
     # a launcher start
     "launcher.launcher.Launcher.open":
-        "launcher_scoped launcher_start_reconcile lock_held_across_decision probe_before_never_started",
+        "format_value_read launcher_scoped launcher_start_reconcile lock_held_across_decision probe_before_never_started",
     # a worker's request
     "launcher.launcher.Launcher.handle":
         "abort_effect_per_id launcher_probe_serialized lock_held_across_decision pidfd_signal "

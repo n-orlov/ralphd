@@ -13,10 +13,11 @@ from ralphd.testing.distfake import needs
 needs.require_websockets()
 
 from ralphd.dist.lock import try_lock_directory
-from ralphd.dist.protocol import codec, engine_records
+from ralphd.dist.protocol import codec, engine_records, launcher_wire, upgrade
 from ralphd.dist.protocol.durable import write_record
 from ralphd.dist.worker import start as worker_start
 from ralphd.dist.worker.launcher_client import LauncherClient, LauncherMismatch
+from ralphd.dist.worker.records import WorkerRecords
 from ralphd.dist.worker.session import Unacceptable
 from ralphd.testing.distfake import manifests, nominated
 from tests.component.distributed.test_dist_abort import Aborts, not_accepted
@@ -108,7 +109,7 @@ async def test_guard_run_root_binding(short, variant: str) -> None:  # noqa: F81
         while line := await reader.readline():
             request = codec.decode(line)
             reply = {"ok": True, **{name: request[name] for name in ("device", "inode", "marker")}}
-            writer.write(codec.canonical_dumps({**reply, "marker": "inst-z"}) + b"\n")
+            writer.write(launcher_wire.line_of({**reply, "marker": "inst-z"}))
         writer.close()
 
     run_root = short / "runs"
@@ -128,6 +129,25 @@ async def test_guard_run_root_binding(short, variant: str) -> None:  # noqa: F81
             await client.close()
 
         assert said == ["launcher_mismatch"], "refusal: a launcher of another run root was not refused launcher_mismatch"
+
+
+@pytest.mark.parametrize("variant", ["b1s_mark_beside_an_unfinished_record"])
+async def test_guard_format_value_read(tmp_path, variant: str) -> None:
+    """Refusal: a process of the format whose value is read over b1's state directory with work unfinished."""
+    mark = tmp_path / upgrade.STATE_MARK
+    records = WorkerRecords(tmp_path)
+    await records.bind(manifests.CATALOGUE, 5)
+    await records.accept(manifests.assignment_frame(1))
+    upgrade.write_mark(str(mark), value=upgrade.B1_FORMAT)
+    keeper = WorkerRecords(tmp_path, format_mark=upgrade.READ_FORMAT)
+    said = []
+    with nominated.transition():
+        try:
+            await keeper.require_format()
+        except upgrade.Refused as exc:
+            said.append(exc.reason)
+
+    assert said == ["upgrade_needs_drain"], "refusal: b1's undrained state directory was not refused upgrade_needs_drain"
 
 
 @pytest.mark.parametrize("variant", ["other_catalogue"])

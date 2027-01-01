@@ -416,12 +416,15 @@ def _unreadable_entry(command: str) -> dict[str, Any]:
 
 class WorkerRecords:
     def __init__(
-        self, state_dir: str | os.PathLike[str], *, serializer: Serializer | None = None, fs: Filesystem = REAL
+        self, state_dir: str | os.PathLike[str], *, serializer: Serializer | None = None, fs: Filesystem = REAL,
+        format_mark: int = upgrade.FORMAT,
     ) -> None:
-        """Make durable what a process before this one left, creating nothing."""
+        """Make durable what a process before this one left, creating nothing. `format_mark` is the
+        format of the state directory's mark that this process is of."""
         self.state_dir = os.path.abspath(state_dir)
         self.serializer = serializer or Serializer()
         self.fs = fs
+        self.format_mark = format_mark
         self._held: dict[str, _Buffer] = {}  # buffer path -> its facts, while it is durably as they say
         self._trims: dict[str, _Trim] = {}  # buffer path -> its delayed trim, while one runs
         self._trimming: set[asyncio.Task[None]] = set()  # the tasks of those
@@ -818,7 +821,7 @@ class WorkerRecords:
     # ---- the format mark ------------------------------------------------------------------------
 
     def _undrained(self) -> list[str]:
-        """What keeps an a1 state directory from being upgraded: each assignment record that is
+        """What keeps an a1 or a b1 state directory from being upgraded: each assignment record that is
         neither ``finished`` nor ``never_started``, or cannot be shown to be one of them. A command log
         without its answer is no cause."""
         try:
@@ -836,20 +839,13 @@ class WorkerRecords:
                 causes.append(upgrade.cause(record["assignment"], record["run"], record["state"]))
         return causes
 
-    def _require_format(self) -> list[str]:
-        path = self._path(upgrade.STATE_MARK)
-        if not is_absent(path, self.fs):
-            return []
-        causes = self._undrained()
-        if not causes:
-            upgrade.write_mark(path, self.fs)
-        return causes
+    def _require_format(self) -> None:
+        upgrade.admit(self._path(upgrade.STATE_MARK), self.format_mark, self._undrained, self.fs)
 
-    async def require_format(self) -> list[str]:
-        """Before anything else is made of the directory (C.8): mark an a1 one that is drained, and
-        return what keeps one that is not from being marked, changing nothing. A marked directory is
-        not looked into."""
-        return await self.serializer.write(self._require_format)
+    async def require_format(self) -> None:
+        """Before anything else is made of the directory (C.8, B.5): mark one that may be upgraded, and
+        raise `upgrade.Refused` for any other that this process may not keep, changing nothing."""
+        await self.serializer.write(self._require_format)
 
     # ---- what a process before this one left ----------------------------------------------------
 

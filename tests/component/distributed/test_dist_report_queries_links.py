@@ -20,7 +20,7 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
-from ralphd.dist.protocol import codec, engine_records, frames, transport
+from ralphd.dist.protocol import codec, engine_records, frames, launcher_wire, transport
 from ralphd.dist.worker import link as worker_link
 from ralphd.dist.worker.ingest import Ingestor
 from ralphd.dist.worker.launch import Launches
@@ -71,7 +71,7 @@ class Launcher:
                     answer = reply("exited", outcome="succeeded", evidence="child")
                 else:
                     answer = reply("none")
-            writer.write(codec.canonical_dumps(answer) + b"\n")
+            writer.write(launcher_wire.line_of(answer))
         writer.close()
 
 
@@ -215,7 +215,7 @@ async def next_link(worker: Worker, launcher: Launcher, controller: Controller) 
     await until(reported, "the report on the next link")
     assert old._closed and launcher.held == launcher.dropped
 
-    launcher.held[0].write(codec.canonical_dumps(reply("exited", outcome="succeeded", evidence="child")) + b"\n")
+    launcher.held[0].write(launcher_wire.line_of(reply("exited", outcome="succeeded", evidence="child")))
     for _ in range(20):
         await asyncio.sleep(0)
     await old.publish()

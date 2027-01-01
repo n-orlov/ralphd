@@ -54,7 +54,7 @@ from ralphd.dist.launcher.launcher import (
 )
 from ralphd.dist.launcher.server import load_config, serve_forever
 from ralphd.dist.lock import LockState, read_lock
-from ralphd.dist.protocol import codec, engine_records, transport
+from ralphd.dist.protocol import codec, engine_records, launcher_wire, transport
 from ralphd.dist.protocol.clock import SystemClock
 from ralphd.dist.worker import start as worker_start
 from ralphd.dist.worker.launcher_client import LauncherClient
@@ -463,8 +463,8 @@ class Aborting(Node):
         reader, writer = await asyncio.open_unix_connection(str(self.directory / "s"))
         try:
             query = {"verb": "query", "run": FAULTED, "assignment": self.assignment(FAULTED)}
-            writer.write(codec.canonical_dumps(query) + b"\n")
-            assert codec.decode(await asyncio.wait_for(reader.readline(), wait_bound()))["ok"]
+            writer.write(launcher_wire.line_of(query))
+            assert launcher_wire.message_of(await asyncio.wait_for(reader.readline(), wait_bound()))["ok"]
         finally:
             writer.close()
 

@@ -6,7 +6,7 @@ timed out and reaped with no request.
 The configuration is one JSON object: ``socket`` and ``run_root`` (absolute paths),
 ``engine_command`` (the argument list an engine is started with, before its launch argument) and
 ``launch_timeout`` (whole seconds). The socket is mode ``0600``; each line a client sends is one
-request of `ralphd.dist.protocol.launcher_wire` and gets one line back.
+request of `ralphd.dist.protocol.launcher_wire`, with its version, and gets one line back.
 
 The directory of the socket and the run root are this user's alone: a start refuses one that is open
 to group or others, or another user's, before it opens anything (``ralphd.dist.protocol.private``).
@@ -21,7 +21,7 @@ import sys
 from typing import Any
 
 from ralphd.dist.launcher.launcher import POLL_SECONDS, Launcher, LauncherRefused
-from ralphd.dist.protocol import codec, private
+from ralphd.dist.protocol import codec, launcher_wire, private, upgrade
 from ralphd.dist.protocol.clock import SystemClock
 from ralphd.dist.protocol.frames import array_of
 
@@ -69,7 +69,13 @@ async def _connection(
         while line := await reader.readline():
             if not line.endswith(b"\n"):  # cut off: not a request
                 break
-            writer.write(codec.canonical_dumps(launcher.handle(line)) + b"\n")
+            try:
+                request = codec.canonical_dumps(launcher_wire.message_of(line))
+            except codec.CodecError:
+                reply = {"ok": False, "reason": "bad_request"}
+            else:
+                reply = launcher.handle(request)
+            writer.write(launcher_wire.line_of(reply))
             await writer.drain()
     except ConnectionError:
         pass
@@ -103,7 +109,8 @@ async def serve_forever(launcher: Launcher, socket_path: str) -> None:
         await asyncio.gather(server.serve_forever(), _poll_forever(launcher))
 
 
-def main(argv: list[str]) -> int:
+def main(argv: list[str], *, format_mark: int = upgrade.FORMAT) -> int:
+    """`format_mark` is the format of the run root's mark that the launcher is of."""
     if len(argv) != 1:
         print("usage: python -m ralphd.dist.launcher <config>", file=sys.stderr)
         return EXIT_BAD_CONFIG
@@ -117,6 +124,7 @@ def main(argv: list[str]) -> int:
         engine_command=config["engine_command"],
         launch_timeout=config["launch_timeout"],
         clock=SystemClock(),
+        format_mark=format_mark,
     )
     try:
         check_directories(config)

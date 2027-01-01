@@ -107,6 +107,7 @@ from ralphd.dist.protocol.durable import (
     REAL,
     Filesystem,
     UnreadableRecord,
+    is_absent,
     is_temporary,
     read_record,
     write_record,
@@ -159,6 +160,7 @@ REFUSAL_REASONS: tuple[str, ...] = (
     "io_error",
     "launcher_mismatch",
     upgrade.UNDRAINED,
+    *upgrade.MARK_REFUSALS,
     private.NOT_PRIVATE,
 )
 
@@ -264,14 +266,17 @@ class Launcher:
         clock: Clock,
         fs: Filesystem = REAL,
         spawn: Callable[[Sequence[str]], Any] = spawn_engine,
+        format_mark: int = upgrade.FORMAT,
     ) -> None:
-        """`launch_timeout` seconds on `clock` bound a spawn's wait for its engine's identity."""
+        """`launch_timeout` seconds on `clock` bound a spawn's wait for its engine's identity.
+        `format_mark` is the format of the run root's mark that the launcher is of."""
         self.run_root = os.path.abspath(run_root)
         self.engine_command = list(engine_command)
         self.launch_timeout = launch_timeout
         self.clock = clock
         self.fs = fs
         self.spawn = spawn
+        self.format_mark = format_mark
         self.generation = 0  # of the last `open`
         self.children: dict[str, Child] = {}  # by assignment id
         self.serial = threading.Lock()  # held by each request and each `poll`, to its end
@@ -432,17 +437,40 @@ class Launcher:
     # ---- launcher start ------------------------------------------------------------------------
 
     def _require_format(self) -> None:
-        """Mark an a1 run root that is drained; refuse one that is not, changing nothing (C.8)."""
+        """Let this launcher keep the run root by its format mark, or refuse with nothing changed (C.8,
+        B.5). At the format whose value is read, a run root that holds nothing of an installation is
+        marked: no a1 launcher or ``--init`` left it."""
         path = os.path.join(self.run_root, upgrade.RUN_ROOT_MARK)
-        if upgrade.is_marked(path):
-            return
+        try:
+            if self.format_mark >= upgrade.READ_FORMAT and all(
+                is_absent(found, self.fs)
+                for found in (
+                    path, os.path.join(self.run_root, os.path.dirname(STATE_DIR)),
+                    engine_records.run_root_marker_path(self.run_root),
+                )
+            ):
+                upgrade.write_mark(path, self.fs, value=self.format_mark)
+                return
+            upgrade.admit(path, self.format_mark, self._undrained, self.fs)
+        except upgrade.Refused as exc:
+            raise LauncherRefused(exc.reason, exc.detail) from None
+
+    def _undrained(self) -> list[str]:
+        """What keeps an unmarked or b1's run root from being upgraded: each state that is ``starting``,
+        ``live`` or ``ambiguous``, or cannot be read. An `OSError` of the listing itself is a cause too
+        where the mark's value is read: nothing shows that the run root is drained."""
         states = os.path.join(self.run_root, STATE_DIR)
         try:
-            found = _records_of(states)
-        except FileNotFoundError:
-            if os.path.islink(states):
+            try:
+                found = _records_of(states)
+            except FileNotFoundError:
+                if os.path.islink(states):
+                    raise
+                found = []
+        except OSError as exc:
+            if self.format_mark < upgrade.READ_FORMAT:
                 raise
-            found = []
+            return [f"the state records cannot be listed: {exc}"]
         causes = []
         for one in found:
             try:
@@ -452,9 +480,7 @@ class Launcher:
                 continue
             if row is not None and row["state"] in _UNDRAINED:
                 causes.append(upgrade.cause(row["assignment"], row["run"], row["state"]))
-        if causes:
-            raise LauncherRefused(upgrade.UNDRAINED, upgrade.refusal(causes))
-        upgrade.write_mark(path, self.fs)
+        return causes
 
     def _bump_generation(self) -> None:
         path = os.path.join(self.run_root, GENERATION_FILE)

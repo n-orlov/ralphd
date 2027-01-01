@@ -99,17 +99,6 @@ def refusal(causes: list[Cause]) -> str:
     return text
 
 
-# B.5's order of the upgrade from b1, as the controller's refusal gives it
-B1_ORDER = (
-    "The order of the upgrade: submit nothing more and drain with b1 running, since only its processes can"
-    " finish their work; then stop all of b1's processes, controller, workers and launchers, keep them from"
-    " starting again, and see that none is left; upgrade the controller first, with every worker and launcher"
-    " still stopped; upgrade no state directory or run root until the controller has passed its drain check"
-    " and finished the upgrade, and until then run no new worker's `identity`, `join` or `join --rotate` over"
-    " an existing state directory"
-)
-
-
 def b1_refusal(causes: list[Cause]) -> str:
     """The controller's words for b1's undrained catalogue: what is still to drain, apart from it what b1's
     drain check calls permanent, and the order of the upgrade."""
@@ -120,7 +109,7 @@ def b1_refusal(causes: list[Cause]) -> str:
         text += (
             f" Can't be drained, on b1 either, so this catalogue stays on b1: {'; '.join(permanent)}."
         )
-    return f"{text} Nothing has been upgraded, and b1 may run again. {B1_ORDER}"
+    return f"{text} Nothing has been upgraded, and b1 may run again. {upgrade.B1_ORDER}"
 
 
 def judge(conn: sqlite3.Connection, first: cls.Classification) -> cls.Classification:

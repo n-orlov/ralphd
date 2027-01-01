@@ -37,7 +37,7 @@ from ralphd.dist.launcher.launcher import (
 )
 from ralphd.dist.launcher.server import load_config, serve_forever
 from ralphd.dist.lock import LockState, read_lock
-from ralphd.dist.protocol import engine_records
+from ralphd.dist.protocol import engine_records, launcher_wire
 from ralphd.dist.protocol.clock import SystemClock
 from ralphd.dist.protocol.durable import Filesystem, write_record
 from ralphd.testing.distfake import children as fake
@@ -104,10 +104,10 @@ class Connection:
         self.replies = self.socket.makefile("rb")
 
     def send(self, request: dict) -> None:
-        self.socket.sendall(json.dumps(request).encode() + b"\n")
+        self.socket.sendall(launcher_wire.line_of(request))
 
     def reply(self) -> dict:
-        return json.loads(self.replies.readline())
+        return launcher_wire.message_of(self.replies.readline())
 
     def close(self) -> None:
         self.replies.close()

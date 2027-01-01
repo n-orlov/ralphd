@@ -1,5 +1,7 @@
 """The worker's end of the launcher's Unix socket (PRD P.5, ``ralphd.dist.protocol.launcher_wire``).
 
+Every answer says the wire's version; one that says none, or another, is no answer.
+
 The first request on a connection asks which run root the launcher is on. The two must be the same
 directory, by device and inode, holding the marker of this installation [``run_root_binding``];
 otherwise the connection is closed with nothing else sent on it. One request is in flight at a time,
@@ -14,7 +16,7 @@ import sys
 from collections.abc import Mapping
 from typing import Any
 
-from ralphd.dist.protocol import codec, engine_records, launcher_wire, seam
+from ralphd.dist.protocol import engine_records, launcher_wire, seam
 
 
 class LauncherMismatch(Exception):
@@ -36,7 +38,7 @@ class LauncherClient:
         """A new connection to whatever launcher listens now, its run root checked.
 
         `LauncherMismatch` for another run root; `OSError`, `EOFError` or `CodecError` when the
-        launcher cannot say.
+        launcher cannot say, one of another wire version included.
         """
         async with self._turn:
             self._close()
@@ -75,12 +77,12 @@ class LauncherClient:
         assert self._streams is not None
         reader, writer = self._streams
         try:
-            writer.write(codec.canonical_dumps(message) + b"\n")
+            writer.write(launcher_wire.line_of(message))
             await writer.drain()
             line = await reader.readline()
             if not line.endswith(b"\n"):
                 raise EOFError("the launcher ended the connection")
-            return codec.decode(line)
+            return launcher_wire.message_of(line)
         except BaseException:  # a reply may still come: nothing else is read from this connection
             self._close()
             raise

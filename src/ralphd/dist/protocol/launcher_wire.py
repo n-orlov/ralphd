@@ -1,6 +1,8 @@
 """What the worker and the launcher say to each other over the launcher's Unix socket (PRD P.5).
 
-One JSON object per line each way. The first request on a connection is ``root``: the ``device``,
+One JSON object per line each way. Every request and every answer says the wire's `version`: the
+launcher refuses a line without it, or with another, as ``bad_request``, and a worker takes such an
+answer for none and sends nothing more on that connection [`line_of`, `message_of`]. The first request on a connection is ``root``: the ``device``,
 ``inode`` and ``marker`` of the worker's run root. The launcher answers ``{"ok": true, ...}`` with
 those three of its own, or refuses ``launcher_mismatch`` when they differ and ``marker_missing`` when
 its run root has no marker. The worker sends nothing further unless the reply is its own three
@@ -38,10 +40,13 @@ the run dir's identity record, whose process is running.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 from ralphd.dist.protocol import codec, engine_records
 from ralphd.dist.protocol.frames import EXIT_OUTCOMES, JUDGED, object_of, one_of
+
+VERSION = 3
 
 # the states a launcher records for an assignment
 RECORDED_STATES: tuple[str, ...] = ("starting", "live", "exited", "cancelled", "refused", "ambiguous")
@@ -133,8 +138,25 @@ def decode_end_reply(value: Any) -> dict[str, Any]:
     return reply
 
 
+def line_of(message: Mapping[str, Any]) -> bytes:
+    """The line of the wire that says `message`, a request or an answer, with this version."""
+    return codec.canonical_dumps({**message, "version": VERSION}) + b"\n"
+
+
+def message_of(line: bytes) -> dict[str, Any]:
+    """The request or answer in a line of the wire, without its version: `CodecError` for one that is
+    no object, says no version or says another."""
+    value = codec.decode(line)
+    if not isinstance(value, dict):
+        raise codec.CodecError("not_object", type(value).__name__)
+    if codec.POS.check(value.pop("version", None)) != VERSION:
+        raise codec.CodecError("not_allowed_value", "version")
+    return value
+
+
 def decode_request(data: Any) -> dict[str, Any]:
-    """The request in a line (or an object): `CodecError` when it is none of `REQUEST_FIELDS`."""
+    """The request in a line (or an object), its version taken off: `CodecError` when it is none of
+    `REQUEST_FIELDS`."""
     value = codec.decode(data) if isinstance(data, (bytes, str)) else data
     if not isinstance(value, dict):
         raise codec.CodecError("not_object", type(value).__name__)

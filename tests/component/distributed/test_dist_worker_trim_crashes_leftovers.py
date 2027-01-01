@@ -153,7 +153,7 @@ def test_a_start_over_an_undrained_a1_directory_keeps_the_leftover(installed, mo
 def test_opening_the_records_keeps_the_leftover(installed) -> None:
     async def read() -> None:
         records = WorkerRecords(installed.state)
-        assert await records.require_format() == []
+        await records.require_format()  # a directory it may not keep is raised
         assert records.buffer(RUN, 1) == [event(1)]
         async with records.scan() as scan:
             assert scan.snapshot().buffered[RUN, 1] == [event(1)]

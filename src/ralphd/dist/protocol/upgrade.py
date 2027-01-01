@@ -1,35 +1,112 @@
-"""The format marks of a node's two directories, and the refusal of an undrained a1 one (PRD C.8).
+"""The format marks of a node's two directories, and the refusals over them (PRD C.8, B.5).
 
-The state directory and the run root each hold a mark of their own. A fresh ``--init`` makes both
-with the directories. A directory without its mark is a1's: the process that keeps it, the worker or
-the launcher, refuses to start over it until it is drained, and marks it once that check has passed.
-A marked directory is never checked again.
+The state directory and the run root each hold a mark of their own, the record ``{"format": n}``. A
+fresh ``--init`` makes both with the directories. The process that keeps a directory, the worker or
+the launcher, judges its mark before anything else [``admit``], by the format that process is of:
+
+* `FORMAT`, what the processes are of: a mark is judged by its existence alone. A directory without
+  one is a1's and is refused until it is drained, then marked;
+* `READ_FORMAT`, which only a constructor argument gives: the value is read [``format_value_read``].
+  Its own goes on; b1's is refused until it is drained by b1's own check, then raised; no mark is
+  a1's and is refused, as are a newer and an unreadable one.
 """
 
 from __future__ import annotations
 
 import os
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 
-from ralphd.dist.protocol.durable import REAL, Filesystem, write_record
+from ralphd.dist.protocol import codec, seam
+from ralphd.dist.protocol.durable import (
+    REAL,
+    Filesystem,
+    UnreadableRecord,
+    is_absent,
+    read_record,
+    write_record,
+)
 
 FORMAT = 2
+READ_FORMAT = 3  # the first whose value is read
+B1_FORMAT = 2
 STATE_MARK = "format.json"  # in the state directory
 RUN_ROOT_MARK = ".format.json"  # in the run root, where no run id starts with a dot
 UNDRAINED = "upgrade_needs_drain"
+MARK_MISSING = "format_mark_missing"
+MARK_NEWER = "format_mark_newer"
+MARK_UNREADABLE = "format_mark_unreadable"
+MARK_REFUSALS: tuple[str, ...] = (MARK_MISSING, MARK_NEWER, MARK_UNREADABLE)
 
 
-def is_marked(path: str) -> bool:
-    return os.path.lexists(path)
+class Refused(Exception):
+    """The directory is not this process's to keep; `reason` is the stable word for why."""
+
+    def __init__(self, reason: str, detail: str) -> None:
+        super().__init__(f"{reason}: {detail}")
+        self.reason = reason
+        self.detail = detail
 
 
-def write_mark(path: str, fs: Filesystem = REAL) -> None:
-    write_record(path, {"format": FORMAT}, fs)
+def write_mark(path: str, fs: Filesystem = REAL, *, value: int = FORMAT) -> None:
+    write_record(path, {"format": value}, fs)
+
+
+def _value(path: str, own: int, fs: Filesystem) -> int | None:
+    """The value of the mark at `path` for a process of format `own`: b1's or its own, ``None`` when
+    there is none. `Refused` for a newer one and for one that cannot be read as either."""
+    try:
+        record = read_record(path, fs=fs)
+        if record is None:
+            return None
+        # the value first: a newer format may hold what this one refuses
+        found = codec.POS.check(record.get("format"))
+        if found <= own and (found not in (B1_FORMAT, own) or record != {"format": found}):
+            raise codec.CodecError("not_allowed_value", "format")
+    except (UnreadableRecord, codec.CodecError) as exc:
+        raise Refused(MARK_UNREADABLE, f"the format mark {path} cannot be read: {exc}. {UNCHANGED}") from None
+    if found > own:
+        raise Refused(MARK_NEWER, f"{path} is of format {found}, newer than this version's {own}. {UNCHANGED}")
+    return found
+
+
+def _confirm(path: str, fs: Filesystem) -> None:
+    """The mark at `path` and its name are made durable: its writer may have failed to sync them."""
+    fd = fs.open_append(path)
+    try:
+        fs.fsync(fd)
+    finally:
+        fs.close(fd)
+    fs.fsync_dir(os.path.dirname(path))
+
+
+def admit(path: str, own: int, undrained: Callable[[], list[str]], fs: Filesystem = REAL) -> None:
+    """Let a process of format `own` keep the directory whose mark is at `path`, or raise `Refused`
+    with nothing changed. `undrained` is the drain check of that directory: each cause that keeps it
+    from being upgraded. One that passes is marked with `own` before this returns. `OSError` where a
+    look, a write or a sync fails."""
+    if own >= READ_FORMAT and seam.enabled("format_value_read"):
+        found = _value(path, own, fs)
+        if found is None:
+            raise Refused(
+                MARK_MISSING,
+                f"{os.path.dirname(path)} has no format mark: it is a1's, and b1's version upgrades it"
+                f" first. {UNCHANGED}",
+            )
+        if found == own:
+            _confirm(path, fs)
+            return
+    elif not is_absent(path, fs):
+        return
+    if causes := undrained():
+        raise Refused(UNDRAINED, b1_refusal(causes) if own >= READ_FORMAT else refusal(causes))
+    write_mark(path, fs, value=own)
 
 
 def cause(assignment: str, run: str, state: str) -> str:
     return f"assignment {assignment} of run {run} is {state}"
 
+
+UNCHANGED = "Nothing in the directory has been changed"
 
 # the words all three processes refuse with: what is not drained, and what to do about unsettled work
 NOT_DRAINED = "is a1's and is not drained"
@@ -41,4 +118,28 @@ def refusal(causes: Iterable[str]) -> str:
     return (
         f"this directory {NOT_DRAINED}: {'; '.join(causes)}. {UPGRADE_STEPS}. A held run can never be "
         "drained: such an installation stays on the old version"
+    )
+
+
+# B.5's order of the upgrade from b1, as all three processes' refusals give it
+B1_ORDER = (
+    "The order of the upgrade: submit nothing more and drain with b1 running, since only its processes can"
+    " finish their work; then stop all of b1's processes, controller, workers and launchers, keep them from"
+    " starting again, and see that none is left; upgrade the controller first, with every worker and launcher"
+    " still stopped; upgrade no state directory or run root until the controller has passed its drain check"
+    " and finished the upgrade, and until then run no new worker's `identity`, `join` or `join --rotate` over"
+    " an existing state directory"
+)
+
+
+def b1_refusal(causes: Iterable[str]) -> str:
+    """The words a worker and a launcher of format 3 refuse b1's undrained directory with."""
+    return (
+        f"this directory is b1's and is not drained: {'; '.join(causes)}. {UNCHANGED}. {B1_ORDER}. A"
+        " controller that refused `upgrade_needs_drain` has upgraded nothing, and b1 may run again to finish"
+        " the drain. A controller that has finished its upgrade owes no result from this machine: end its"
+        " remaining engines by hand, keep the old directories out of use, and remove its old registration"
+        " with `remove_node` before reusing the name, which gives up resume of its old runs; then set up a"
+        " new installation with a new state directory and run root, by `register` or by `join` with a newly"
+        " issued token"
     )

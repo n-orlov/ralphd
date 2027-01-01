@@ -304,6 +304,8 @@ NOMINATED_FENCING: dict[tuple[str, str], str] = {
         "refusal: a start refused catalogue_missing changed what it found",
     ("unreadable_mark_refuses", "init_beside_a_damaged_mark"):
         "refusal: a damaged mark was taken for no mark, not refused mark_unreadable",
+    ("format_value_read", "b1s_mark_beside_an_unfinished_record"):
+        "refusal: b1's undrained state directory was not refused upgrade_needs_drain",
     ("controller_time", "a_wall_clock_set_back"):
         "drain: a wall clock set back left a stored expiry undue after its grace had passed",
     ("journal_lock", "a_second_controller_on_the_journal"):

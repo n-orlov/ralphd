@@ -28,7 +28,7 @@ from ralphd.dist.launcher.launcher import (
 )
 from ralphd.dist.launcher.server import BadConfig, load_config, serve
 from ralphd.dist.lock import LockState, read_lock, try_lock
-from ralphd.dist.protocol import codec, engine_records
+from ralphd.dist.protocol import codec, engine_records, launcher_wire
 from ralphd.dist.protocol.durable import write_record
 from ralphd.testing.distfake.clock import FakeClock
 from ralphd.testing.distfake.engine import read_oracle
@@ -651,10 +651,10 @@ def short_dir():
 async def ask(path: Path, *requests: dict) -> list[dict]:
     reader, writer = await asyncio.open_unix_connection(str(path))
     try:
-        writer.write(b"".join(codec.canonical_dumps(r) + b"\n" for r in requests))
+        writer.write(b"".join(launcher_wire.line_of(r) for r in requests))
         await writer.drain()
         return [
-            plain(codec.decode(await asyncio.wait_for(reader.readline(), wait_bound()))) for _ in requests
+            plain(launcher_wire.message_of(await asyncio.wait_for(reader.readline(), wait_bound()))) for _ in requests
         ]
     finally:
         writer.close()
@@ -679,7 +679,7 @@ async def test_the_socket_serves_idempotent_requests(short_dir) -> None:
         ] * 3
         # a line cut off at the end of a connection is no request
         reader, writer = await asyncio.open_unix_connection(str(short_dir / "s"))
-        writer.write(codec.canonical_dumps(start(run="run-3", assignment="a-3")))
+        writer.write(launcher_wire.line_of(start(run="run-3", assignment="a-3"))[:-1])
         writer.write_eof()
         assert await asyncio.wait_for(reader.read(), wait_bound()) == b""
         writer.close()

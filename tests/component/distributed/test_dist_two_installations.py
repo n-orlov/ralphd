@@ -33,7 +33,7 @@ needs.require_websockets()
 
 from ralphd.dist.controller import start
 from ralphd.dist.launcher import server
-from ralphd.dist.protocol import codec, engine_records, seam
+from ralphd.dist.protocol import codec, engine_records, launcher_wire, seam
 from ralphd.dist.store import consistency
 from ralphd.dist.worker import start as worker_start
 from ralphd.testing.distfake import children as fake
@@ -310,9 +310,9 @@ class Host:
         with socket.socket(socket.AF_UNIX) as asked:
             asked.settimeout(wait_bound())
             asked.connect(str(self.socket))
-            asked.sendall(codec.canonical_dumps({"verb": "query", "run": run, "assignment": assignment}) + b"\n")
+            asked.sendall(launcher_wire.line_of({"verb": "query", "run": run, "assignment": assignment}))
             with asked.makefile("rb") as replies:
-                return codec.decode(replies.readline())
+                return launcher_wire.message_of(replies.readline())
 
     async def state(self, run: str, assignment: str, state: str) -> dict:
         """Wait for the node's launcher to answer `state` for the assignment."""
@@ -459,7 +459,7 @@ async def test_launcher_crash_never_touches_another_node() -> None:
         await wait_for_event_async(lambda: a.engines() or None, what="node-a's engine at the gate")
         # a request node-a's launcher has begun to read
         reader, writer = await asyncio.open_unix_connection(str(a.socket))
-        line = codec.canonical_dumps({"verb": "query", "run": "run-1", "assignment": on_a}) + b"\n"
+        line = launcher_wire.line_of({"verb": "query", "run": "run-1", "assignment": on_a})
         writer.write(line[:10])
         await writer.drain()
         before = a.records_of_the_launcher()
@@ -472,7 +472,7 @@ async def test_launcher_crash_never_touches_another_node() -> None:
         assert one.rows(HOLDS) == [], "J5: another node's launcher restart holds this node's run"
         assert a.records_of_the_launcher() == before
         writer.write(line[10:])
-        reply = codec.decode(await asyncio.wait_for(reader.readline(), wait_bound()))
+        reply = launcher_wire.message_of(await asyncio.wait_for(reader.readline(), wait_bound()))
         writer.close()
         assert (reply["state"], reply["lock"]) == ("starting", "free")
         assert len(a.engines()) == 1

@@ -1621,7 +1621,8 @@ is refused `already_initialised` and creates nothing. Otherwise it creates the s
 `0700` (and every directory it has to make, the run root among them), then the identity file and the marker, mode `0600`, each exclusively and synced with the
 directory that names it, making the run root when it is absent, and prints the identity. A creation cut
 short leaves what it wrote: a start refuses it `installation_missing` and `--init`
-`already_initialised`. It also makes the format marks of the two directories
+`already_initialised`. It also makes the format marks of the two directories, each before the identity
+it stands beside, so that a directory that holds one holds its mark
 (see [Format marks and the refusal of an undrained a1 directory](#format-marks-and-the-refusal-of-an-undrained-a1-directory)).
 
 An ordinary start only reads them. It refuses `installation_missing` when either identity is absent or
@@ -1700,7 +1701,8 @@ So a signature made for one frame, catalogue, challenge or opening verifies for 
 The state directory and the run root each hold a format mark of their own, the record `{"format":2}`:
 `format.json` in the state directory and `.format.json` in the run root, where no run id starts with a
 dot. A fresh `--init` makes both with the directories. A run root that a launcher already keeps records
-in (`<run root>/.launcher`) gets no mark from `--init`: that is left to the launcher's own check.
+in (`<run root>/.launcher`) gets no mark from `--init`: that is left to the launcher's own check, as is a
+mark that is there already.
 
 A directory without its mark is a1's. The process that keeps it checks it before it reconciles anything,
 each on the evidence it can reach:
@@ -1760,6 +1762,43 @@ one is migrated on the start path and keeps every row, and the result is checked
 A directory that passes the check is marked at once. From then on every start over it, over live engines
 too, follows the ordinary rules of this page and does not repeat the check. An a1 directory with
 nothing recorded passes.
+
+#### The value of a format mark
+
+A worker or a launcher made for format 3, which no command line or configuration makes one yet, reads
+the value of its directory's mark before anything else (`format_value_read`): the worker at its start and
+in `identity`, `join` and `join --rotate`, each before it dials; the launcher before it raises its
+generation. b1 judged a mark by its existence alone.
+
+| The mark | What the process does |
+|---|---|
+| `{"format":3}` | syncs the mark and its directory, then goes on |
+| `{"format":2}`, b1's | runs b1's own drain check, the table above. A drained directory gets `{"format":3}`; any other is refused `upgrade_needs_drain` |
+| none | refuses `format_mark_missing`: the directory is a1's, and b1's version upgrades it first |
+| a greater `format` | refuses `format_mark_newer` |
+| anything else, and one that can't be looked at, opened, read or closed | refuses `format_mark_unreadable` |
+
+A refusal changes nothing in the directory. A new mark replaces the old one atomically; where a step fails
+before the rename the old one stays, and where the sync of the directory fails after it the process does
+not go on: the next one syncs the mark before it goes by it, and a power loss in between leaves b1's mark,
+which is upgraded again. A drain check that can't list or read the records cannot show the directory
+drained, and is refused the same way.
+
+The refusal of b1's undrained directory gives the order of the upgrade: submit nothing more and drain with
+b1 running, since only its processes can finish their work; stop all of b1's processes, controller,
+workers and launchers, keep them from starting again and see that none is left; upgrade the controller
+first, with every worker and launcher still stopped; and upgrade no state directory or run root until the
+controller has passed its drain check and finished the upgrade, which includes `identity`, `join` and
+`join --rotate` over an existing state directory. A controller that refused `upgrade_needs_drain` has
+upgraded nothing, and b1 may run again to finish the drain. A controller that has finished its upgrade
+owes no result from a machine whose worker or launcher refuses: end its remaining engines by hand, keep
+the old directories out of use, and remove its old registration with `remove_node` before reusing the
+name, which gives up resume of its old runs; then set up a new installation with a new state directory and
+run root, by `register` or by `join` with a newly issued token.
+
+A run root without a mark that holds nothing of an installation, neither `<run root>/.launcher` nor the
+run-root marker `<run root>/.installation`, is no a1's: the launcher marks it and goes on. A finished
+record of b1's needs nothing more, and nothing else in a directory is rewritten by the change of its mark.
 
 ### The worker's records
 
@@ -1953,8 +1992,13 @@ The launcher answers with its own three, or refuses `launcher_mismatch` when the
 `marker_missing` when its run root has no marker. The worker compares the answer with its own, and on
 any difference closes the connection having sent nothing else (`run_root_binding`).
 
-The worker speaks to it over its Unix socket (mode `0600`), one JSON object per line each way:
-`start`, `cancel`, `stop` or `query` for one assignment id, each idempotent. A reply carries the
+The worker speaks to it over its Unix socket (mode `0600`), one JSON object per line each way. The wire
+has a version, 3, which every request and every answer says as `version`, `root` and refusals included.
+The launcher refuses a line without it, or with another, as `bad_request`, and does nothing else with it;
+a worker takes an answer without it, or with another, for none: it closes the connection, sends nothing
+more on it and says a failed scan. So neither b1's launcher under a newer worker nor b1's worker beside a
+newer launcher starts an engine. It gives no protection against b1's worker and b1's launcher started
+together. The requests are `start`, `cancel`, `stop` or `query` for one assignment id, each idempotent. A reply carries the
 assignment's state: `none` (no record), `starting`, `live`, `exited`, `cancelled`, `refused`,
 `ambiguous`, or `unreadable` for a record that cannot be read, which is never written over. A reply
 about an `exited` assignment also carries its outcome, evidence (`child` or `record`) and the exit
@@ -3410,6 +3454,7 @@ The guards of the journal and of the fencing of launches are a third inventory:
 | refusal: `catalogue_missing` | [`classify_before_write`] |
 | the drain contract | [`controller_time`] |
 | refusal: `controller_locked` | [`journal_lock`] |
+| refusal: `upgrade_needs_drain` | [`format_value_read`] |
 | the drain contract | [`journal_first`], [`journal_repeats_catalogue`], [`mark_before_effect`], [`second_change_fatal`], [`tried_before_journal`] |
 | refusal: `mark_unreadable` | [`unreadable_mark_refuses`] |
 
@@ -3546,6 +3591,10 @@ Nothing is created or sent.
 | 39 | worker start with the two identities differing | `installation_mismatch` |
 | 39 | worker start with no catalogue bound but records, or an unreadable binding | `installation_inconsistent` |
 | none | worker start over an unmarked state directory that is not drained | `upgrade_needs_drain` |
+| none | worker start, `identity`, `join` or `join --rotate` of [format 3](#the-value-of-a-format-mark) over b1's state directory that is not drained | `upgrade_needs_drain` |
+| none | the same over a state directory without a format mark | `format_mark_missing` |
+| none | the same over a format mark of a greater format | `format_mark_newer` |
+| none | the same over a format mark that cannot be read | `format_mark_unreadable` |
 | 39 | `register` of a name that has an identity | `node_registered` |
 | 39 | `register` of an identity another name holds | `identity_registered` |
 | none | a second worker start on one state directory | `worker_locked` |
@@ -3560,6 +3609,10 @@ A refused start serves nothing. A refused request changes no state.
 | a second launcher of one run root | `launcher_locked` |
 | a start with the socket's directory or the run root open to group or others, or another user's | `directory_not_private` |
 | a start over an unmarked run root that is not drained | `upgrade_needs_drain` |
+| a start of [format 3](#the-value-of-a-format-mark) over b1's run root that is not drained | `upgrade_needs_drain` |
+| such a start over a run root without a format mark that holds something of an installation | `format_mark_missing` |
+| such a start over a format mark of a greater format | `format_mark_newer` |
+| such a start over a format mark that cannot be read | `format_mark_unreadable` |
 | a start over a launcher generation record that cannot be read | `generation_unreadable` |
 | a request that is not one of the launcher's wire | `bad_request` |
 | a run id that is not one directory name, or starts with a dot | `bad_run` |

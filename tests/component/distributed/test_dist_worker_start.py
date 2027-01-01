@@ -30,7 +30,7 @@ from ralphd.dist.controller.ledger import Ledger
 from ralphd.dist.launcher.launcher import Launcher, state_path
 from ralphd.dist.launcher.server import serve
 from ralphd.dist.lock import try_lock_directory
-from ralphd.dist.protocol import codec, engine_records, seam, transport, upgrade
+from ralphd.dist.protocol import codec, engine_records, launcher_wire, seam, transport, upgrade
 from ralphd.dist.protocol.durable import write_record
 from ralphd.dist.store import catalogue as store
 from ralphd.dist.worker import start as worker_start
@@ -466,7 +466,7 @@ async def test_the_worker_checks_the_launchers_answer_and_sends_nothing_more(nod
             received.append(request)
             reply = {"ok": True, **{name: request[name] for name in ("device", "inode", "marker")}}
             reply[field] += "0"
-            writer.write(codec.canonical_dumps(reply) + b"\n")
+            writer.write(launcher_wire.line_of(reply))
         writer.close()
 
     server = await asyncio.start_unix_server(answer, str(node.socket))

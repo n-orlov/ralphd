@@ -429,6 +429,11 @@ FENCING_GUARDS: dict[str, tuple[Witness, ...]] = {
         ),
     ),
     "controller_time": (_row("time", "controller_time", "a_wall_clock_set_back", DRAIN),),
+    "format_value_read": (
+        _row("refusals", "format_value_read", "b1s_mark_beside_an_unfinished_record", REFUSAL)._replace(
+            codes=("upgrade_needs_drain",)
+        ),
+    ),
     "journal_first": (_row("ledger", "journal_first", "a_kill_where_the_mark_is_replaced", DRAIN),),
     "journal_repeats_catalogue": (
         _row("ledger", "journal_repeats_catalogue", "counted_refusals_between_changes", DRAIN),

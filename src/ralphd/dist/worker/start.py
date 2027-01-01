@@ -20,9 +20,10 @@ An installation is one random identity held twice: in the state directory and in
 refuses before it has created or sent anything.
 
 The state directory and the run root each hold a format mark (``ralphd.dist.protocol.upgrade``). A
-start over a state directory without one, which is a1's, refuses ``upgrade_needs_drain`` while a
-record is neither ``finished`` nor ``never_started``, and else marks it, before anything is
-reconciled.
+start, ``identity`` and ``join`` judge the state directory's before anything is reconciled or dialled:
+one without a mark, which is a1's, is refused ``upgrade_needs_drain`` while a record is neither
+``finished`` nor ``never_started``, and else marked. A process of the format whose value is read
+refuses and marks b1's so instead, and refuses a1's, a newer and an unreadable one.
 
 ``identity`` passes an ordinary start's checks, holding the same lock, and prints what ``register``
 takes: the node name, the identity and a public key (``ralphd.dist.worker.keys.registrable``).
@@ -75,6 +76,7 @@ from ralphd.dist.protocol.durable import (
     REAL,
     Filesystem,
     UnreadableRecord,
+    is_absent,
     is_temporary,
     read_record,
 )
@@ -119,7 +121,8 @@ MISMATCH = "installation_mismatch"
 INCONSISTENT = "installation_inconsistent"
 LOCKED = "worker_locked"
 REFUSAL_REASONS: tuple[str, ...] = (
-    ALREADY_INITIALISED, MISSING, MISMATCH, INCONSISTENT, LOCKED, upgrade.UNDRAINED, private.NOT_PRIVATE,
+    ALREADY_INITIALISED, MISSING, MISMATCH, INCONSISTENT, LOCKED, upgrade.UNDRAINED, *upgrade.MARK_REFUSALS,
+    private.NOT_PRIVATE,
 )
 
 IDENTITY_FILE = "installation.json"
@@ -215,13 +218,16 @@ def _create(path: str, data: bytes, fs: Filesystem) -> None:
     fs.fsync_dir(os.path.dirname(path))
 
 
-def init_installation(state_dir: str, run_root: str, *, fs: Filesystem = REAL) -> str:
+def init_installation(
+    state_dir: str, run_root: str, *, fs: Filesystem = REAL, format_mark: int = upgrade.FORMAT
+) -> str:
     """``--init``: create the state directory and the run-root marker and return their fresh identity.
 
     Either one already there is ``already_initialised`` and nothing is created. Each is created
-    exclusively. Both directories get their format marks; a run root a launcher has already kept
-    records in is left for that launcher to check and mark. A creation cut short leaves what it wrote: a start refuses it
-    (``installation_missing``) and so does ``--init``.
+    exclusively. Both directories get their format marks, of `format_mark`, each before its identity,
+    so that a directory that has one has its mark; a run root a launcher has already kept records in
+    is left for that launcher to check and mark, and so is one that has a mark. A creation cut short
+    leaves what it wrote: a start refuses it (``installation_missing``) and so does ``--init``.
     """
     state_dir = os.path.normpath(state_dir)
     marker = engine_records.run_root_marker_path(os.path.normpath(run_root))
@@ -229,11 +235,11 @@ def init_installation(state_dir: str, run_root: str, *, fs: Filesystem = REAL) -
         raise StartRefused(ALREADY_INITIALISED, "the state directory or the run-root marker exists")
     identity = uuid.uuid4().hex
     with private.creating_closed():
-        _create_installation(state_dir, marker, identity, fs)
+        _create_installation(state_dir, marker, identity, fs, format_mark)
     return identity
 
 
-def _create_installation(state_dir: str, marker: str, identity: str, fs: Filesystem) -> None:
+def _create_installation(state_dir: str, marker: str, identity: str, fs: Filesystem, format_mark: int) -> None:
     record = codec.canonical_dumps({"identity": identity})
     parent, root = os.path.dirname(state_dir), os.path.dirname(marker)
     fs.make_dir(parent)
@@ -251,19 +257,25 @@ def _create_installation(state_dir: str, marker: str, identity: str, fs: Filesys
         raise
     fs.fsync_dir(parent)
     fs.fsync_dir(os.path.dirname(root))
+    state_mark = os.path.join(state_dir, upgrade.STATE_MARK)
+    upgrade.write_mark(state_mark, fs, value=format_mark)
     held = os.path.join(state_dir, IDENTITY_FILE)
     _create(held, record, fs)
+    run_root_mark = os.path.join(root, upgrade.RUN_ROOT_MARK)
+    marks = is_absent(os.path.join(root, ".launcher"), fs) and is_absent(run_root_mark, fs)
+    if marks:
+        upgrade.write_mark(run_root_mark, fs, value=format_mark)
     try:
         _create(marker, record, fs)
     except FileExistsError:
-        # another's marker: take back the state directory this call made
+        # another's marker: take back the state directory and the mark this call made
         with contextlib.suppress(OSError):
+            if marks:
+                fs.unlink(run_root_mark)
             fs.unlink(held)
+            fs.unlink(state_mark)
             os.rmdir(state_dir)
         raise StartRefused(ALREADY_INITIALISED, "the run-root marker exists") from None
-    upgrade.write_mark(os.path.join(state_dir, upgrade.STATE_MARK), fs)
-    if not _exists(os.path.join(root, ".launcher")):
-        upgrade.write_mark(os.path.join(root, upgrade.RUN_ROOT_MARK), fs)
 
 
 def _identity(path: str, fs: Filesystem) -> str:
@@ -341,16 +353,19 @@ def sole_worker(state_dir: str) -> Iterator[None]:
 
 
 async def require_format(store: WorkerRecords) -> None:
-    """``upgrade_needs_drain`` when the state directory is a1's and not drained, with nothing changed."""
-    if causes := await store.require_format():
-        raise StartRefused(upgrade.UNDRAINED, upgrade.refusal(causes))
+    """The refusal of the state directory's format mark (``ralphd.dist.protocol.upgrade``), with
+    nothing changed."""
+    try:
+        await store.require_format()
+    except upgrade.Refused as exc:
+        raise StartRefused(exc.reason, exc.detail) from None
 
 
 async def serve_forever(worker: Worker, config: dict[str, Any], installation: Installation) -> None:
     """Run the checked installation until cancelled (P.14).
 
-    ``installation_inconsistent`` when the command log cannot be listed, ``upgrade_needs_drain`` when
-    the state directory is a1's and not drained, and `BadConfig`, before anything is written, when the
+    ``installation_inconsistent`` when the command log cannot be listed, the refusal of the format mark
+    [`require_format`] over a state directory this process may not keep, and `BadConfig`, before anything is written, when the
     CA file cannot be loaded.
     """
     try:
@@ -493,13 +508,13 @@ async def serve_forever(worker: Worker, config: dict[str, Any], installation: In
         await launcher.close()
 
 
-def identify(config: dict[str, Any]) -> dict[str, str]:
+def identify(config: dict[str, Any], *, format_mark: int = upgrade.FORMAT) -> dict[str, str]:
     """``identity``: what ``register`` takes of this installation, a candidate key stored if it has
     none. The worker's lock is held, and every check of its start is made before anything is written."""
     state_dir = config["state_dir"]
     with sole_worker(state_dir):
         installation = check_installation(state_dir, config["run_root"])
-        asyncio.run(require_format(WorkerRecords(state_dir)))
+        asyncio.run(require_format(WorkerRecords(state_dir, format_mark=format_mark)))
         try:
             key = keys.registrable(state_dir)
         except UnreadableRecord as exc:
@@ -523,7 +538,7 @@ def read_token(path: str | None) -> str:
     return token
 
 
-def join(config: dict[str, Any], token: str, *, rotate: bool) -> str:
+def join(config: dict[str, Any], token: str, *, rotate: bool, format_mark: int = upgrade.FORMAT) -> str:
     """``join``: enrol this installation with `token` and say what was done. The worker's lock is held,
     and every check of its start is made before anything is written or dialled."""
     catalogue, _ = token_shape.named(token, ENROLMENT_PREFIX)
@@ -534,7 +549,7 @@ def join(config: dict[str, Any], token: str, *, rotate: bool) -> str:
             context = transport.tls_context(config["controller_url"], config["ca_file"])
         except OSError as exc:  # an ssl.SSLError is one
             raise BadConfig(f"ca_file cannot be loaded: {exc}") from None
-        asyncio.run(require_format(WorkerRecords(state_dir)))
+        asyncio.run(require_format(WorkerRecords(state_dir, format_mark=format_mark)))
         try:
             return asyncio.run(
                 joining.enrol(
@@ -562,12 +577,13 @@ def _join_arguments(rest: list[str]) -> tuple[bool, str, str | None] | None:
     return None
 
 
-def main(argv: list[str], *, serve: Serve = serve_forever) -> int:
-    """Run one form of the command; `serve` is a test's to replace."""
+def main(argv: list[str], *, serve: Serve = serve_forever, format_mark: int = upgrade.FORMAT) -> int:
+    """Run one form of the command; `serve` is a test's to replace. `format_mark` is the format of the
+    state directory's and the run root's marks that the worker is of."""
     init = argv[:1] == ["--init"]
-    identity = argv[:1] == ["identity"] and len(argv) > 1
+    identifies = argv[:1] == ["identity"] and len(argv) > 1
     joins = argv[:1] == ["join"] and len(argv) > 1
-    rest = argv[1:] if init or identity else argv
+    rest = argv[1:] if init or identifies else argv
     rotate, token_file = False, None
     if joins:
         asked = _join_arguments(argv[1:])
@@ -585,15 +601,18 @@ def main(argv: list[str], *, serve: Serve = serve_forever) -> int:
     try:
         check_directories(config)  # before anything is opened or created
         if init:
-            print(init_installation(config["state_dir"], config["run_root"]), flush=True)
-        elif identity:
-            print(codec.canonical_dumps(identify(config)).decode(), flush=True)
+            identity = init_installation(config["state_dir"], config["run_root"], format_mark=format_mark)
+            print(identity, flush=True)
+        elif identifies:
+            print(codec.canonical_dumps(identify(config, format_mark=format_mark)).decode(), flush=True)
         elif joins:
-            print(f"worker: node {config['node']} {join(config, read_token(token_file), rotate=rotate)}", flush=True)
+            done = join(config, read_token(token_file), rotate=rotate, format_mark=format_mark)
+            print(f"worker: node {config['node']} {done}", flush=True)
         else:
             with sole_worker(config["state_dir"]):
                 installation = check_installation(config["state_dir"], config["run_root"])
-                worker = Worker(clock=SystemClock(), store=WorkerRecords(config["state_dir"]))
+                store = WorkerRecords(config["state_dir"], format_mark=format_mark)
+                worker = Worker(clock=SystemClock(), store=store)
                 asyncio.run(serve(worker, config, installation))
     except BadConfig as exc:
         print(f"worker: bad config: {exc}", file=sys.stderr)
