@@ -21,7 +21,9 @@ engine's own watchdog SIGINTs it after `infra_startup_timeout_s`):
   * **recovered** -- two hung attempts, then a healthy one: the retries cost
     no iteration budget, the run finishes exactly as if the outage had never
     happened, and `infraWaitTotalS` records the two backoff waits actually
-    spent (`test_two_infra_faults_are_retried_then_recovered`);
+    spent (`test_two_infra_faults_are_retried_then_recovered`). It plans in one
+    engine process and does the rest in a second one over the same run dir: one
+    process for the whole job can outrun its exit wait on a slow agent;
   * **the startup window itself** -- a hung attempt is ended by
     `infra_startup_timeout_s`, not by the (900s, configured explicitly)
     `iteration_timeout_s` it would otherwise sit in: with the explicit
@@ -55,6 +57,7 @@ from types import SimpleNamespace
 import pytest
 
 from ralphd.engine.loop import LoopSupervisor
+from ralphd.engine.plan_ingestion import ingest_proposal
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import atomic_write_json
 from tests.conftest import ScriptedRunner, supervisor_factory
@@ -83,18 +86,35 @@ RECOVERED_STEPS = [
     "state:succeeded",
 ]
 
+# The recovered node runs its job in two engine processes over one run dir, because one process for
+# the whole path was still reviewing on a slow agent when the 60 s exit wait ended, and that wait is
+# pinned (`test_every_ladder_node_keeps_the_exit_bound_on_every_agent_class`). The first has an
+# iteration budget of 1, so it plans and ends exhausted; the second does everything else. The engine
+# keeps no plan from a planning iteration that spent its last iteration, so the node writes the
+# proposed one with the engine's own ingestion. These steps are all that the change of process adds
+# to the path, after the planning iteration.
+RESUME_STEPS = ["state:exhausted", "state:running"]
+AFTER_PLANNING = RECOVERED_STEPS.index("iteration:planning") + 1
+
 
 pytestmark = pytest.mark.usefixtures("require_stub_pi")
 
 
 def test_two_infra_faults_are_retried_then_recovered(engine_factory):
+    job = {"run_id": "flow-infra-recovered", "on_complete": "exit",
+           "max_approaches": 1}
+    planned = engine_factory(job={**job, "iterations": 1}, stub_env={"STUB_TASKS": "1"})
+    assert wait_engine_exit(planned, timeout=60) == 1, (
+        "flow infra ladder (recovered): the planning episode must end exhausted")
+    proposal = json.loads((planned.run_dir / "plan-proposal.json").read_text())
+    atomic_write_json(planned.run_dir / "tasks.json", ingest_proposal(proposal))
+
+    # Same tmp dirs, so the same run dir: the engine resumes the plan at `worker`.
     run = engine_factory(
-        job={"run_id": "flow-infra-recovered", "on_complete": "exit",
-             "max_approaches": 1},
+        job=job,
         stub_env={
             "STUB_TASKS": "1",
-            "STUB_INFRA_HANG_SKIP": "1",     # planning stays healthy
-            "STUB_INFRA_HANG_COUNT": "2",    # the next two worker attempts hang
+            "STUB_INFRA_HANG_COUNT": "2",    # the first two worker attempts hang
             "RALPHD_INFRA_STARTUP_TIMEOUT": "1",
             "RALPHD_INFRA_RETRY_BACKOFF_S": "0.05,0.1",
             "RALPHD_INFRA_OUTAGE_BUDGET_S": "60",
@@ -103,8 +123,13 @@ def test_two_infra_faults_are_retried_then_recovered(engine_factory):
         "flow infra ladder (recovered): the engine did not exit 0 once the "
         "third attempt reached the model")
 
-    assert_step_sequence(flow_steps(run), RECOVERED_STEPS,
-                         flow="flow infra ladder (recovered)")
+    assert run.run_dir == planned.run_dir, (
+        "flow infra ladder (recovered): the resumed episode must run over the "
+        "planning episode's run dir")
+    assert_step_sequence(
+        flow_steps(run),
+        RECOVERED_STEPS[:AFTER_PLANNING] + RESUME_STEPS + RECOVERED_STEPS[AFTER_PLANNING:],
+        flow="flow infra ladder (recovered)")
 
     st = status(run)
     assert st.get("state") == "succeeded" and st.get("verdict") == "verified", (
