@@ -136,6 +136,14 @@ def _verified(sup, prompt=""):
     return _ok(json.dumps({"task_id": "1", "verdict": "verified"}))
 
 
+async def _episode_then_worker(sup) -> None:
+    """The judge's pass over the open petitions, which the worker step no longer
+    starts (v0.46 R2.4), and then that step."""
+    await sup._maybe_run_midrun_adjudication_episode()
+    sup._emit_task_changes()
+    await sup._step_worker()
+
+
 def test_episode_runs_before_verify_on_the_review_hat_model_and_confirms_at_run_scope(
         tmp_path):
     sup, run, workspace = _worker_supervisor(tmp_path)
@@ -149,7 +157,7 @@ def test_episode_runs_before_verify_on_the_review_hat_model_and_confirms_at_run_
     agent.sup = sup  # type: ignore[attr-defined]
     sup.runner = agent  # type: ignore[assignment]
 
-    asyncio.run(sup._step_worker())
+    asyncio.run(_episode_then_worker(sup))
 
     # 1. ordering: the episode's own "review" call happened strictly
     # before the "verify" call for the task that was awaiting-validation.

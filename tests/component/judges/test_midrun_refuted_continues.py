@@ -86,6 +86,8 @@ from ralphd.engine.config import JobConfig
 from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json
+from tests.component.judges.test_midrun_adjudication_episode import (
+    _episode_then_worker)
 from tests.event_wait import scaled
 from tests.replan_at_parks import install_at_stalls
 
@@ -220,7 +222,7 @@ def _run_refuted_episode(
     agent.sup = sup  # type: ignore[attr-defined]
     sup.runner = agent  # type: ignore[assignment]
 
-    asyncio.run(sup._step_worker())
+    asyncio.run(_episode_then_worker(sup))
     return sup, run
 
 

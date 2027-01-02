@@ -6666,6 +6666,14 @@ def _format_question_lines(status: dict) -> list[str]:
     findings = question.get("planFindings")
     lines += [f"  finding: {finding}"
               for finding in (findings if isinstance(findings, list) else [])]
+    held = question.get("heldTasks")
+    for entry in held if isinstance(held, list) else []:
+        petition = entry.get("petition") if isinstance(entry, dict) else None
+        if isinstance(petition, dict):
+            lines.append(
+                f"  petition: {petition.get('id')} on task "
+                f"{entry.get('taskId')} [{petition.get('type')}] "
+                f"{petition.get('obligation')}: {petition.get('evidence')}")
     for entry in question["commands"]:
         if isinstance(entry, dict):
             lines += [f"  answer:  {entry.get('command')}",

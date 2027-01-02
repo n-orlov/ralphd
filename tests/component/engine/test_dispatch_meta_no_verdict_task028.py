@@ -10,10 +10,8 @@ proving that invariant survives specifically the no-verdict path (precisely
 the iterations #158/#194 says an operator most wants attributed), not a
 claim that production code changed to make it so.
 
-Uses the same in-process `make_supervisor`/`ScriptedRunner` seam
-`tests/test_petition_hold_report.py` uses for its own `_no_verdict_worker`,
-bounded by `iterations=1` (never an unbounded `while`) plus
-`asyncio.wait_for(..., 10)` so this cannot hang the way the standing rules
+Uses the in-process `make_supervisor`/`ScriptedRunner` seam, bounded by
+`iterations=1` (never an unbounded `while`) plus `asyncio.wait_for(..., 10)` so this cannot hang the way the standing rules
 warn a `_step_worker` test can.
 """
 

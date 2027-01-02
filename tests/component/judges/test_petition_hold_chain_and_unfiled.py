@@ -101,7 +101,12 @@ def test_a_hold_beside_a_dead_doomed_task_still_parks(tmp_path):
     snapshot = _run_to_park(sup, runner)
 
     assert runner.phases_seen == [], runner.phases_seen
-    assert snapshot["inputQuestion"]["kind"] == "petition_hold"
+    question = snapshot["inputQuestion"]
+    # v0.46 R1.5: one park, whose question lists both groups
+    assert (question["kind"], question["deadEndKind"]) == (
+        "dead_end", "unreachable")
+    assert _dependents(question) == {HELD: [DEP_A, "004", "005"]}
+    assert question["waitingTasks"] == [{"taskId": "007", "behind": ["006"]}]
 
 
 def test_an_unfiled_petition_parks_instead_of_idling_a_worker(tmp_path):
@@ -213,7 +218,8 @@ def test_fruitless_two_root_hold_names_the_transitive_dependent_of_each(tmp_path
     question = snapshot["inputQuestion"]
     assert question["kind"] == "petition_hold"
     assert _dependents(question) == {HELD: ["103", "104"], SECOND: ["104"]}
-    assert "104" in question["text"].split(f"Petitioned task {HELD}")[1]
+    assert f"task {HELD} is petitioned; behind it wait 103, 104" in (
+        question["text"])
 
 
 def test_two_deep_branches_with_no_petition_on_file_park_naming_both(tmp_path):
@@ -248,9 +254,7 @@ def test_two_deep_branches_with_no_petition_on_file_park_naming_both(tmp_path):
 
 def test_a_join_of_a_petitioned_and_a_dead_branch_parks_naming_the_join(tmp_path):
     """Not in the finding: 104 waits on HELD directly and on 105, doomed by a
-    skipped 106. Its roots are both, and the park still lists it under HELD.
-    (103 waits on HELD alone: without it the whole remainder is dead-doomed,
-    which is the doomed-plan route, not a petition hold.)"""
+    skipped 106. Its roots are both, and the park lists it under both."""
     plan = [
         {"id": HELD, "title": TITLE, "status": "petitioned",
          "successCriteria": "y"},
@@ -272,7 +276,10 @@ def test_a_join_of_a_petitioned_and_a_dead_branch_parks_naming_the_join(tmp_path
     snapshot = _run_to_park(sup, runner)
 
     assert runner.phases_seen == [], runner.phases_seen
-    assert _dependents(snapshot["inputQuestion"]) == {HELD: ["103", "104"]}
+    question = snapshot["inputQuestion"]
+    assert _dependents(question) == {HELD: ["103", "104"]}
+    assert question["waitingTasks"] == [
+        {"taskId": "104", "behind": ["106"]}, {"taskId": "105", "behind": ["106"]}]
 
 
 def test_chain_map_terminates_on_a_cycle_and_names_the_root_for_each_member():

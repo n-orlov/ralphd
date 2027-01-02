@@ -634,9 +634,8 @@ class LoopSupervisor:
         # genuinely different current status: the report stays factually
         # correct instead of being silenced after the first shape. This is
         # the same per-signature "once, not once per iteration" shape
-        # `_blocked_notes_written` just above and `_petition_hold_already_
-        # reported` already use. Deliberately per-process, like every
-        # other once-per-episode guard in this constructor: a restarted
+        # `_blocked_notes_written` just above already uses. Deliberately
+        # per-process, like every other once-per-episode guard in this constructor: a restarted
         # engine re-reports each refusal exactly once, which is precisely
         # the once-per-episode behaviour this defect's fix inherits and
         # must not lose.
@@ -644,6 +643,8 @@ class LoopSupervisor:
         # the files of the rulings refused so far, None until the first
         # look (`apply_operator_reopen_rulings`)
         self._refused_rulings: set[str] | None = None
+        # the open petitions that the event log names, as last read
+        self._told_petitions: set[str] = set()
         # Task 010 (#5): the error signature the current instant-failure
         # streak is made of, plus the memoised verdict for the attempt
         # _check_instant_failure() scored last (the infra-retry wrapper
@@ -5729,6 +5730,8 @@ class LoopSupervisor:
             # dead-end park the unwinding worker loop raised again) must not
             # hold the run `awaiting_input` with nobody left to answer.
             return 0.0
+        # one filed just before another hold of the run (a pause, a secret)
+        self._announce_petitions()
         waited_s = await self._park_until_resumed()
         self._account_paused_wait(waited_s)
         return waited_s
@@ -7779,9 +7782,11 @@ class LoopSupervisor:
         # mid-flight still holds the review findings files; put them back
         # before anything this episode does reads them.
         self._release_review_channel()
-        self._announce_petitions()
         start_approach, skip_planning, step = self._resume_point()
         self._approach = start_approach
+        self._announce_petitions(
+            parks_next=(skip_planning or step in (
+                "worker", "review", "verdict_gate")) and self._parks_next())
         try:
             while True:
                 try:
@@ -10631,7 +10636,7 @@ class LoopSupervisor:
         self._petition_filed = record["id"]
         self._emit_task_status(task_id, before, state.TASK_STATUS_PETITIONED,
                                petitionId=record["id"])
-        self._announce_petitions()
+        self._announce_petitions(parks_next=self._parks_next())
         return []
 
     def _return_answered_petition(self, doc: dict, task: dict, record: dict,
@@ -10664,15 +10669,31 @@ class LoopSupervisor:
             f"{VALIDATION_ATTEMPT_LIMIT}"))
         return []
 
-    def _announce_petitions(self) -> None:
+    def _parks_next(self) -> bool:
+        """Whether the worker step's next pass parks the run because nothing is
+        left to do: that park tells of the petitions (v0.46 R4.8)."""
+        return (self._pause.is_set() and self._abort_reason is None
+                and not self.run.pending_steering()
+                and self._next_step(self.run.read_tasks()).kind
+                == scheduler.STEP_PARK)
+
+    def _announce_petitions(self, parks_next: bool = False) -> None:
         """Tell of each open petition on record that the event log does not
         name yet, which wakes the supervisor: at its filing, and at the next
         start after a death in between. Its section in the petitions file comes
-        first, so that one on the log has it."""
+        first, so that one on the log has it. A petition that the question of
+        the standing park lists woke the supervisor with that park, which its
+        event then says (`atPark`); when `parks_next`, such a park comes at
+        this boundary and the event waits for it."""
         records = [r for r in self.run.read_tasks().get(
             petitions.PETITIONS_KEY) or [] if r["state"] == petitions.PETITION_OPEN]
-        if not records:
+        if all(r["id"] in self._told_petitions for r in records):
             return
+        status = self.run.read_status()
+        question = status.get("inputQuestion")
+        at_park = {h["petition"]["id"] for h in (question or {}).get(
+                       "heldTasks") or [] if (h.get("petition") or {}).get("id")
+                   } if status.get("state") == AWAITING_INPUT_STATE else ()
         told = {ev.get("petitionId") for ev in state.read_events(
             self.run.root, (petitions.PETITION_FILED_EVENT,))}
         for r in records:
@@ -10682,9 +10703,14 @@ class LoopSupervisor:
                 petitions.file_worker_petition(
                     self.workspace, r["obligation"], r["type"], r["evidence"],
                     run=self.run, task_id=r["task"], petition_id=r["id"])
+            if parks_next:
+                continue
             self.run.emit(petitions.PETITION_FILED_EVENT, petitionId=r["id"],
                           taskId=r["task"], obligation=r["obligation"],
-                          petitionType=r["type"], approach=r["approach"])
+                          petitionType=r["type"], approach=r["approach"],
+                          **({"atPark": True} if r["id"] in at_park else {}))
+        if not parks_next:
+            self._told_petitions = {r["id"] for r in records}
 
     def _adopt_older_petitions(self) -> None:
         """At the start: the petitions that an engine before 0.46 left get
@@ -11839,130 +11865,6 @@ class LoopSupervisor:
                                        cause=self.COMMIT_SECRET_SCAN_EVENT)
                 return
 
-    def _petition_hold_entries(
-        self, tasks_doc: dict, blocked: dict, held_task_ids: list[str],
-    ) -> list[dict]:
-        """One entry per held (petitioned) task: its id, title, the petition
-        on file for it (obligation, type, evidence -- `None` when none is
-        filed) and the ids of the tasks that wait on it."""
-        by_id = {str(t.get("id")): t for t in tasks_doc.get("tasks") or []
-                 if isinstance(t, dict)}
-        entries = []
-        for tid in held_task_ids:
-            task = by_id.get(tid) or {"id": tid}
-            obligation = petitions.task_petition_obligation(task)
-            filed = petitions.filed_petition_for_obligation(
-                self.workspace, obligation, self.run)
-            entries.append({
-                "taskId": tid,
-                "title": str(task.get("title") or ""),
-                "petition": ({
-                    "obligation": filed.get("obligation"),
-                    "type": filed.get("type"),
-                    "evidence": filed.get("evidence"),
-                } if filed else None),
-                "dependents": sorted(
-                    d for d, causes in blocked.items() if tid in causes),
-            })
-        return entries
-
-    def _petition_hold_question_text(self, entries: list[dict]) -> str:
-        """The operator-facing text of a petition-hold park: each petitioned
-        task, its petition, its dependents and the three ruling forms
-        (waive, status, reopen) followed by a bare `answer`."""
-        run_id = self.cfg.run_id
-        lines = [
-            "Nothing is left to do in this plan but petitioned task(s) and "
-            "what waits behind them, and only your ruling settles a petition.",
-        ]
-        for e in entries:
-            pet = e["petition"] or {}
-            lines.append("")
-            lines.append(f"Petitioned task {e['taskId']}"
-                         + (f" ({e['title']})" if e["title"] else ""))
-            lines.append(
-                "  petition: " + (
-                    f"{pet.get('obligation')} [{pet.get('type')}]: "
-                    f"{pet.get('evidence')}" if pet
-                    else "(no petition text on file)"))
-            lines.append("  dependents: "
-                         + (", ".join(e["dependents"]) or "(none)"))
-        gate_tasks = self._gate_waits_for([e["taskId"] for e in entries])
-        if gate_tasks:
-            lines += ["", "The pre-review gate stays closed until "
-                      f"{', '.join(gate_tasks)} is settled or replaced; a bare "
-                      "`answer` does not open it."]
-        first = entries[0]["taskId"] if entries else "<task>"
-        ruled = next((f" --petition {r['id']}" for r in self.run.read_tasks()
-                      .get(petitions.PETITIONS_KEY) or []
-                      if r["task"] == first
-                      and r["state"] == petitions.PETITION_OPEN), "")
-        lines += [
-            "",
-            "Answer with one of:",
-            f"  ralphctl amend {run_id} --waive {first} <reason>{ruled}"
-            f"  (waive the petitioned task; its dependents are unblocked)",
-            f"  ralphctl amend {run_id} {first} --status validated|skipped "
-            f"<reason>{ruled}  (rule the task's status)",
-            f"  ralphctl amend {run_id} {first} --reopen --file <ruling>{ruled}"
-            "  (replace its criteria and move it back to pending)",
-            f"then run a bare `ralphctl answer {run_id}` (no options) so "
-            "the run re-reads the plan. A ruling recorded with `ralphctl "
-            "rule` does not answer this park.",
-        ]
-        return "\n".join(lines)
-
-    def _park_for_petition_hold(
-        self, tasks_doc: dict, blocked: dict, held_task_ids: list[str],
-    ) -> None:
-        """v0.38 A.5: the prompt adjudication of a held petitioned task
-        could not settle it, so the run parks `awaiting_input` with a
-        `petition_hold` question instead of routing to the final review on
-        that state. The question never expires; `ralphctl amend` (a waiver
-        or a status ruling) then `ralphctl answer <run>` leaves it, and the
-        worker re-reads the plan from the top of its loop. Like the secret
-        park it emits no `operator_escalation` event with an `approach`
-        field: no review verdict stands behind it."""
-        self._pause.clear()
-        self.run.emit("log", message="paused at next iteration boundary")
-        status = self.run.read_status()
-        current = status.get("state")
-        if current == "finishing" or current in TERMINAL_STATES:
-            return
-        entries = self._petition_hold_entries(
-            tasks_doc, blocked, held_task_ids)
-        approach = self._approach or 1
-        question = state.build_input_question(
-            judge=None, trigger=state.PETITION_HOLD_INPUT_TRIGGER,
-            blocking=[],
-            cure_rounds_used=self._cure_passes_for_approach(approach),
-            cure_rounds_allowed=self._cure_rounds_allowed(approach),
-            approach=approach, max_approaches=self.cfg.max_approaches,
-            parked_at_epoch=self._now_epoch(),
-            kind=state.PETITION_HOLD_KIND)
-        text = self._petition_hold_question_text(entries)
-        question.update({"heldTasks": entries, "text": text})
-        self.run.update_status(
-            state=AWAITING_INPUT_STATE,
-            pauseReason=state.PETITION_HOLD_INPUT_TRIGGER,
-            pauseDetail=None, inputQuestion=question)
-        self._emit_run_paused(state.PETITION_HOLD_INPUT_TRIGGER)
-        self.run.emit("input.parked", **{k: v for k, v in question.items()
-                                         if k != "parkedAt"})
-        self.run.emit("log", message=(
-            f"run state recorded `{AWAITING_INPUT_STATE}` on status.json "
-            f"(petition hold on {', '.join(held_task_ids)}); apply "
-            f"`ralphctl amend {self.cfg.run_id} --waive <task> <reason>`, "
-            f"`ralphctl amend {self.cfg.run_id} <task> --status "
-            "validated|skipped <reason>` or "
-            f"`ralphctl amend {self.cfg.run_id} <task> --reopen --file "
-            f"<ruling>`, then a bare `ralphctl answer {self.cfg.run_id}`"))
-        self._escalation_message(
-            f"run {self.cfg.run_id} is parked in awaiting_input\n{text}",
-            stage="raised", reason=state.PETITION_HOLD_INPUT_TRIGGER,
-            question=question, task_ids=held_task_ids,
-            send=self._notify_input_event)
-
     def _park_for_commit_secret(self, base_sha: str | None,
                                 head_sha: str | None) -> None:
         """v0.36 F.6/C.5 (it replaces the 0.35 `operator_input_needed`
@@ -13050,7 +12952,7 @@ class LoopSupervisor:
                 if (self._planning_bound_spent(approach)
                         and self._abort_reason is None):
                     self._park_plan_not_accepted(approach)
-                    await self._hold_dead_end_park()
+                    await self._hold_stuck_park()
                     continue
                 if not self.budget_left():
                     # Task 011 (requirement C.1, #169): plain out-of-budget.
@@ -14878,6 +14780,10 @@ class LoopSupervisor:
             # the pass is then taken again: none of them starts a worker
             # iteration or counts as one without progress.
             step = self._next_step(tasks_before)
+            if step.kind != scheduler.STEP_PARK:
+                # one that was to park the run when it was filed, before a
+                # ruling or a steer changed the plan
+                self._announce_petitions()
             if step.kind in (scheduler.STEP_POLL, scheduler.STEP_PARK):
                 self._note_blocked_tasks(step)
             if step.kind == scheduler.STEP_EXHAUSTED:
@@ -16203,11 +16109,11 @@ class LoopSupervisor:
         # budget check below, so a dead end reached on the last iteration
         # the budget allows is still recorded and parked: a task the last
         # verify exhausted, and the stagnation guard firing.
-        await self._hold_dead_end_park()
+        await self._hold_stuck_park()
         replan = self._take_answered_replan()
         if replan is None and self._park_validation_exhausted(
                 self.run.read_tasks()):
-            await self._hold_dead_end_park()
+            await self._hold_stuck_park()
             replan = self._take_answered_replan()
         if replan is not None:
             return replan
@@ -16218,7 +16124,7 @@ class LoopSupervisor:
             spent_child = self._spent_split_child_in_progress()
         if stagnation_fired or spent_child is not None:
             self._park_stagnation(spent_child)
-            await self._hold_dead_end_park()
+            await self._hold_stuck_park()
             if self._abort_reason is not None:
                 return ("tail",)
             # re-entering the worker step starts a fresh count
@@ -16226,13 +16132,13 @@ class LoopSupervisor:
                 "advance", "worker", "no_verdict_yet")
         if self._abort_reason is None and not self.budget_left():
             # v0.46: the last iteration can also leave behind nothing but
-            # tasks that wait behind a dead one. The run parks on that before
-            # it holds `exhausted`.
+            # petitions, dead tasks and what waits behind them. The run parks
+            # on that before it holds `exhausted`.
             tasks_left = self.run.read_tasks()
             left = self._next_step(tasks_left)
-            if left.kind == scheduler.STEP_PARK and not left.petition_hold:
+            if left.kind == scheduler.STEP_PARK:
                 self._park_on_step(left, tasks_left)
-                await self._hold_dead_end_park()
+                await self._hold_stuck_park()
                 replan = self._take_answered_replan()
                 if replan is not None:
                     return replan
@@ -16280,11 +16186,14 @@ class LoopSupervisor:
                      settled=settled)}
                 for pass_id in open_ids]
 
-    def _next_step(self, tasks_doc: dict) -> scheduler.Step:
-        """What runs next over `tasks_doc` (`scheduler.next_step`)."""
+    def _next_step(self, tasks_doc: dict, exhausted=None) -> scheduler.Step:
+        """What runs next over `tasks_doc` (`scheduler.next_step`); `exhausted`
+        are the tasks to ask about, those that nobody answered for unless they
+        are given."""
         return scheduler.next_step(
             tasks_doc, settled=self._settled_petitioned_ids(tasks_doc),
-            exhausted=self._exhausted_to_ask(tasks_doc),
+            exhausted=(self._exhausted_to_ask(tasks_doc) if exhausted is None
+                       else exhausted),
             gates=self._open_pre_review_gates(tasks_doc),
             unverified=self._unverified)
 
@@ -16342,12 +16251,12 @@ class LoopSupervisor:
         """Park the run: everything open is petitioned, dead or behind such a
         task (rows 2 to 4)."""
         if step.petition_hold:
-            self._report_petition_hold(list(step.petitioned),
-                                       sorted(step.behind))
             self._park_for_petition_hold(tasks_doc, step.behind,
                                          list(step.petitioned))
         else:
-            self._park_unreachable(list(step.behind), list(step.dead))
+            self._park_unreachable(
+                list(step.behind), list(step.dead), dead_end_mod.held_tasks(
+                    tasks_doc, step.petitioned, step.behind))
 
     async def _verify_claimed_tasks(self, tasks_doc: dict) -> bool:
         """Run the verifier over every task of `tasks_doc` that claims to be
@@ -16365,12 +16274,6 @@ class LoopSupervisor:
             return False
         self._unverified.clear()
         if pending_verify:
-            # Task 005 PART 2 (requirement A.2, #114): the bounded
-            # mid-run adjudication episode, when one is due, runs
-            # HERE -- strictly before this pass's own
-            # `_verify_task` calls, i.e. before every one of these
-            # tasks' NEXT validation attempt.
-            await self._maybe_run_midrun_adjudication_episode()
             # Task 022 (PRD requirement K.2, #169): the mid-plan
             # review episode, when due, runs HERE too -- same
             # seam, same "strictly before this pass's own
@@ -20485,7 +20388,7 @@ class LoopSupervisor:
         elif not self.budget_left() and not (
                 self._abort_reason is None
                 and (self._is_verdict_gate_unchanged_park(opening)
-                     or self._is_dead_end_park(opening))):
+                     or self._is_stuck_park(opening))):
             self._budget_exhausted_tail = True
             return ("tail",)
         if (opening.get("state") == AWAITING_INPUT_STATE
@@ -22025,90 +21928,6 @@ class LoopSupervisor:
         return {"id": task.get("id"), "splitFrom": parent_id,
                 "used": budget.get("used"), "budget": budget.get("budget")}
 
-    def _petition_hold_already_reported(self, held_task_ids: list[str]) -> bool:
-        """Task 010 (PRD requirement C.3, #149): has this run ALREADY reported
-        this exact petitioned-hold set on the operator escalation surface?
-        Read back from the `operator_escalation` events themselves (`state.
-        read_events`), the SAME seam `_second_exhaustion_already_escalated`
-        just below already reads for its own dedupe -- never an in-memory
-        flag, so a fresh process resuming mid-run (or a second `_step_
-        worker` call in the same process) reaches the same answer as
-        whichever earlier pass reported it, and the report never repeats
-        merely because the hold persists across iterations (the PRD's own
-        "once ... not once per iteration"). Keyed on the SET of held
-        (petitioned) task ids rather than a bare boolean -- exactly like
-        `_blocked_notes_written`'s per-id dedupe for the dead-dependency
-        note -- so a plan that starts held on a DIFFERENT petitioned task
-        later still gets its own fresh report instead of being silenced by
-        an unrelated earlier one.
-        """
-        signature = sorted(str(t) for t in held_task_ids)
-        for ev in state.read_events(self.run.root, types={"operator_escalation"}):
-            if ev.get("reason") != "petition_held":
-                continue
-            if sorted(str(t) for t in ev.get("heldTaskIds") or []) == signature:
-                return True
-        return False
-
-    def _report_petition_hold(self, held_task_ids: list[str],
-                              dependent_ids: list[str]) -> None:
-        """Task 010 (PRD requirement C.3, #149): say that the petitioned tasks
-        hold the plan, once per set of them."""
-        if self._petition_hold_already_reported(held_task_ids):
-            return
-        text = self._petition_held_escalation_text(held_task_ids, dependent_ids)
-        self.run.emit("operator_escalation", reason="petition_held",
-                      heldTaskIds=held_task_ids,
-                      dependentTaskIds=dependent_ids, escalation=text)
-        self._escalation_message(text, stage="raised", reason="petition_held",
-                                 task_ids=held_task_ids, send=self._notify)
-
-    def _petition_held_escalation_text(
-        self, held_task_ids: list[str], dependent_ids: list[str],
-    ) -> str:
-        """Task 010 (PRD requirement C.3, #149): the operator-facing text
-        for a petitioned-hold report -- naming the held (petitioned) task
-        and the dependents its hold reaches, the two facts C.3 itself asks
-        for. `held_task_ids` is `state.task_blocked_by(..., include_
-        petitioned=True)`'s own causes (the petitioned task(s) blocking
-        the plan); `dependent_ids` is the actionable remainder those
-        causes cover.
-
-        Task 003: it also names the operator's two levers the same way
-        every pause text does -- `ralphctl rule <run> --file ... --name
-        ...` to answer (every recorded ruling is rendered into review's
-        and verify's prompt, `_operator_ruling_review_context`, so it
-        reaches the review the hold routes to) and `ralphctl unpause
-        <run>` to proceed once paused -- never `ralphctl resume`, which
-        restarts a fresh container over the run dir instead.
-        """
-        held = ", ".join(held_task_ids) or "(none)"
-        deps = ", ".join(dependent_ids) or "(none)"
-        return (
-            "The entire actionable remainder of this plan is blocked on an "
-            "open, unconfirmed petition -- no worker iteration can move it "
-            "until an adjudication resolves it.\n\n"
-            f"Held (petitioned) task(s): {held}\n"
-            f"Dependent task(s) reaching the hold through dependsOn: {deps}\n\n"
-            "The engine runs one adjudication episode on it now (v0.38 "
-            "A.4); if that does not settle the hold, the run parks "
-            "awaiting_input with a petition_hold question, left by "
-            f"`ralphctl amend {self.cfg.run_id} --waive <task> <reason>`, "
-            f"`ralphctl amend {self.cfg.run_id} <task> --status "
-            "validated|skipped <reason>` or "
-            f"`ralphctl amend {self.cfg.run_id} <task> --reopen --file "
-            f"<ruling>`, then a bare `ralphctl answer "
-            f"{self.cfg.run_id}`. To answer the petition yourself first, "
-            "record a "
-            f"ruling (`ralphctl rule {self.cfg.run_id} --file <ruling.md> "
-            "--name <slug>`) -- review reads every recorded ruling when "
-            "it adjudicates. If you pause the run to do so (`ralphctl "
-            f"pause {self.cfg.run_id}`), proceed with `ralphctl unpause "
-            f"{self.cfg.run_id}`.\n\n"
-            "This is reported once; the hold persisting across further "
-            "iterations does not repeat this notice.\n"
-        )
-
     def _amend_invocation_for_finding(self, finding: dict, index: int) -> str:
         """The exact `ralphctl amend` invocation an operator would run to
         waive the obligation `finding` says is violated (PRD requirement
@@ -22154,9 +21973,13 @@ class LoopSupervisor:
         success blockers and the plan_complete check -- calls this."""
         if tasks_doc is None:
             tasks_doc = self.run.read_tasks()
+        # an open petition on record is closed by its supervisor's ruling alone
+        # (v0.46 R2.4): no judge's word and no waiver of a finding settles it
+        still = {r["task"] for r in tasks_doc.get(petitions.PETITIONS_KEY) or []
+                 if r["state"] == petitions.PETITION_OPEN}
         return state.settled_petitioned_task_ids(
             self.run, tasks_doc.get("tasks") or [], config_root=CONFIG_DIR,
-            approach=self._approach)
+            approach=self._approach) - still
 
     def _terminal_success_blockers(self) -> list[str]:
         """Task 013 (requirement I, #98): the ONE predicate the exit-gate
@@ -22756,7 +22579,13 @@ class LoopSupervisor:
         self.run.emit(dead_end_mod.DETECTED_EVENT, kind=kind, taskIds=ids,
                       approach=self._approach)
         self._set_dead_end_state(kind, ids, dead_end_mod.STATE_ESCALATED)
-        self._park_for_dead_end(kind, ids, gate_tasks=self._gate_waits_for(ids))
+        # what the run comes to without them: when nothing is left to do then,
+        # one question tells of everything that holds the plan (v0.46 R1.5)
+        rest = self._next_step(tasks_doc, exhausted=())
+        held = (dead_end_mod.held_tasks(tasks_doc, rest.petitioned, rest.behind)
+                if rest.kind == scheduler.STEP_PARK else [])
+        self._park_for_dead_end(kind, ids, gate_tasks=self._gate_waits_for(ids),
+                                held=held)
         return True
 
     def _park_stagnation(self, spent_child: dict | None) -> None:
@@ -22810,20 +22639,23 @@ class LoopSupervisor:
                         tasks_doc, t, record)
         return None
 
-    async def _hold_dead_end_park(self) -> None:
-        """Wait out a dead-end park the worker loop can no longer reach its
-        own boundary gate for (its budget is spent): the park holds until
-        the operator answers it, exactly as at any other boundary."""
-        if self._is_dead_end_park(self.run.read_status()):
+    async def _hold_stuck_park(self) -> None:
+        """Wait out a park on a dead end or on petitions that the worker loop
+        can no longer reach its own boundary gate for (its budget is spent):
+        the park holds until the operator answers it, exactly as at any other
+        boundary."""
+        if self._is_stuck_park(self.run.read_status()):
             await self._gate()
 
     @staticmethod
-    def _is_dead_end_park(status: dict) -> bool:
-        """True when `status` records a run parked on a dead end."""
+    def _is_stuck_park(status: dict) -> bool:
+        """True when `status` records a run parked on a dead end or on its
+        petitions."""
         question = status.get("inputQuestion")
         return (status.get("state") == AWAITING_INPUT_STATE
                 and isinstance(question, dict)
-                and question.get("kind") == state.DEAD_END_KIND)
+                and question.get("kind") in (state.DEAD_END_KIND,
+                                             state.PETITION_HOLD_KIND))
 
     def _waiting_behind_dead(self, tasks_doc: dict) -> dict[str, list[str]]:
         """`{waiting id: dead ids}`: every open task that waits behind a failed
@@ -22839,11 +22671,12 @@ class LoopSupervisor:
         return {tid: on for tid, roots in behind.items()
                 if (on := [r for r in roots if r in dead])}
 
-    def _park_unreachable(self, blocked_ids: list[str],
-                          dead_ids: list[str]) -> None:
-        """The `unreachable` dead end (SPEC §4.6): recorded and parked, under
-        either `dead_end` setting. Never reviewed."""
-        ids = sorted(set(blocked_ids) | set(dead_ids))
+    def _park_unreachable(self, blocked_ids: list[str], dead_ids: list[str],
+                          held: list[dict]) -> None:
+        """The `unreachable` dead end (SPEC §4.6): recorded and parked, with
+        the petitions `held` that the rest of the plan waits for. Never
+        reviewed."""
+        ids = sorted({*blocked_ids, *dead_ids, *(h["taskId"] for h in held)})
         self.run.emit(dead_end_mod.DETECTED_EVENT,
                       kind=dead_end_mod.KIND_UNREACHABLE, taskIds=ids,
                       approach=self._approach,
@@ -22852,7 +22685,8 @@ class LoopSupervisor:
         self._set_dead_end_state(dead_end_mod.KIND_UNREACHABLE, ids,
                                  dead_end_mod.STATE_ESCALATED)
         self._park_for_dead_end(dead_end_mod.KIND_UNREACHABLE, ids,
-                                gate_tasks=self._gate_waits_for(ids))
+                                gate_tasks=self._gate_waits_for(ids),
+                                held=held)
 
     def _clear_dead_end(self) -> None:
         """`deadEnd` is absent when there is none."""
@@ -22890,18 +22724,54 @@ class LoopSupervisor:
                            gate_tasks: list[str] | None = None,
                            edges: list[dict] | None = None,
                            split_child: dict | None = None,
-                           said: dict | None = None) -> None:
-        """Park the run in `awaiting_input` (`pauseReason:
-        operator_input_needed`, `inputQuestion.kind: dead_end`): the one park
-        function of every dead end. The question says what the plan holds now
+                           said: dict | None = None,
+                           held: list[dict] | None = None) -> None:
+        """Park the run on a dead end (`pauseReason: operator_input_needed`,
+        `inputQuestion.kind: dead_end`): the one park function of them all. The
+        question says what the plan holds now
         (`dead_end.question`): the kind, the tasks, what the engine saw (with
-        the `gate_tasks` a closed pre-review gate waits for) and the commands
-        that answer it. It never expires: the
-        supervisor repairs the plan and `ralphctl answer`s, and the run
+        the `gate_tasks` a closed pre-review gate waits for and the petitions
+        `held` that hold up the rest) and the commands
+        that answer it. The supervisor repairs the plan and `ralphctl
+        answer`s, and the run
         re-reads it from the top of the worker loop (a plan that is still
         stuck parks again). `said` is what the question says when there is no
-        plan to read. No review verdict stands behind this park, so
-        it emits no `operator_escalation` event."""
+        plan to read."""
+        tasks_doc = self.run.read_tasks()
+        self._park_stuck_plan(
+            state.DEAD_END_KIND, state.DEAD_END_INPUT_TRIGGER,
+            lambda question: said or dead_end_mod.question(
+                kind, task_ids, self.cfg.run_id, tasks_doc.get("tasks") or [],
+                self._waiting_behind_dead(tasks_doc), gate_tasks, edges,
+                split_child=split_child, approach=question["approach"],
+                open_findings=self._open_findings(question),
+                open_petitions=self._open_petitions(), held=held),
+            pause_reason=state.OPERATOR_INPUT_NEEDED_PAUSE_REASON,
+            about=f"dead end: {kind}", task_ids=task_ids)
+
+    def _park_for_petition_hold(self, tasks_doc: dict,
+                                behind: dict[str, list[str]],
+                                petitioned: list[str]) -> None:
+        """Park the run with a `petition_hold` question: nothing is left to do
+        but the tasks `petitioned` and what waits behind them (`behind`). One
+        `ralphctl amend` per petition answers it; the worker loop re-reads the
+        plan afterwards, and parks again on a petition that is still open."""
+        self._park_stuck_plan(
+            state.PETITION_HOLD_KIND, state.PETITION_HOLD_INPUT_TRIGGER,
+            lambda question: dead_end_mod.petition_question(
+                self.cfg.run_id,
+                dead_end_mod.held_tasks(tasks_doc, petitioned, behind),
+                self._gate_waits_for(petitioned)),
+            pause_reason=state.PETITION_HOLD_INPUT_TRIGGER,
+            about="petition hold", task_ids=petitioned)
+
+    def _park_stuck_plan(self, kind: str, trigger: str,
+                         says: Callable[[dict], dict], *, pause_reason: str,
+                         about: str, task_ids: list[str]) -> None:
+        """Hold the run `awaiting_input` on a question of `kind` that no judge
+        asks: `says` adds to the fields every park has what this one says. No
+        review verdict stands behind such a park, so it emits no
+        `operator_escalation` event."""
         status = self.run.read_status()
         current = status.get("state")
         if current == "finishing" or current in TERMINAL_STATES:
@@ -22914,35 +22784,30 @@ class LoopSupervisor:
         self.run.emit("log", message="paused at next iteration boundary")
         approach = self._approach or 1
         question = state.build_input_question(
-            judge=None, trigger=state.DEAD_END_INPUT_TRIGGER, blocking=[],
+            judge=None, trigger=trigger, blocking=[],
             cure_rounds_used=self._cure_passes_for_approach(approach),
             cure_rounds_allowed=self._cure_rounds_allowed(approach),
             approach=approach, max_approaches=self.cfg.max_approaches,
-            parked_at_epoch=self._now_epoch(),
-            kind=state.DEAD_END_KIND)
-        tasks_doc = self.run.read_tasks()
-        question.update(said or dead_end_mod.question(
-            kind, task_ids, self.cfg.run_id, tasks_doc.get("tasks") or [],
-            self._waiting_behind_dead(tasks_doc), gate_tasks, edges,
-            split_child=split_child, approach=approach,
-            open_findings=self._open_findings(question),
-            open_petitions=self._open_petitions()))
-        text = question["text"]
+            parked_at_epoch=self._now_epoch(), kind=kind)
+        question.update(says(question))
         self.run.update_status(
-            state=AWAITING_INPUT_STATE,
-            pauseReason=state.OPERATOR_INPUT_NEEDED_PAUSE_REASON,
+            state=AWAITING_INPUT_STATE, pauseReason=pause_reason,
             pauseDetail=None, inputQuestion=question)
-        self._emit_run_paused(state.OPERATOR_INPUT_NEEDED_PAUSE_REASON)
+        self._emit_run_paused(pause_reason)
         self.run.emit("input.parked", **{k: v for k, v in question.items()
                                          if k != "parkedAt"})
         self.run.emit("log", message=(
             f"run state recorded `{AWAITING_INPUT_STATE}` on status.json "
-            f"(dead end: {kind}; tasks {', '.join(task_ids) or 'none'}); "
-            f"`ralphctl answer {self.cfg.run_id}` releases it"))
+            f"({about}; tasks {', '.join(task_ids) or 'none'}); "
+            f"`ralphctl status {self.cfg.run_id}` prints the commands that "
+            "answer it"))
         self._escalation_message(
-            f"run {self.cfg.run_id} is parked in awaiting_input\n{text}",
-            stage="raised", reason="dead_end", question=question,
-            task_ids=task_ids, send=self._notify_input_event)
+            f"run {self.cfg.run_id} is parked in awaiting_input\n"
+            f"{question['text']}", stage="raised", reason=kind,
+            question=question, task_ids=task_ids,
+            send=self._notify_input_event)
+        # the petitions that left nothing else to do: this park told of them
+        self._announce_petitions()
 
     async def _self_heal_graph_fault(self, fault: dict) -> tuple | None:
         """v0.36 requirement F.2: a circle in the plan (`fault["kind"] ==
@@ -22987,7 +22852,7 @@ class LoopSupervisor:
                                      dead_end_mod.STATE_ESCALATED)
             self._park_for_dead_end(
                 kind_, ids, edges=self._graph_fault_edges(kind, fault))
-            await self._hold_dead_end_park()
+            await self._hold_stuck_park()
             return None
         return self._replan_graph_fault(note)
 
@@ -25253,7 +25118,10 @@ class LoopSupervisor:
             + "".join(state.ruling_text(e, doc) for e in rulings))
 
     async def _maybe_run_midrun_adjudication_episode(self) -> bool:
-        """Task 005 PART 2 (requirement A.2, #114): before the engine ever
+        """Nothing starts this any more: only the supervisor rules on a petition
+        (v0.46 R2.4).
+
+        Task 005 PART 2 (requirement A.2, #114): before the engine ever
         calls `_verify_task` again for any task, run exactly ONE bounded,
         OFF-BUDGET adjudication iteration on the review-hat's OWN model
         (`run_iteration("review", ...)`, which resolves through

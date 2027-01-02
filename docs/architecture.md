@@ -1414,9 +1414,11 @@ mid-run non-terminal value that is never written to `status.json` at all.
 An impossibility petition (`docs/petition-format.md`) filed against a task
 can sit OPEN for the rest of an approach with no ordinary review in sight --
 review only runs once the worker loop as a whole signals completion, and
-nothing works on the petitioned task until the petition is settled (v0.46). `LoopSupervisor._maybe_run_midrun_adjudication_episode()`
-runs, unconditionally, right before `_step_worker`'s own `pending_verify`
-loop hands any task back to `verify` -- a no-op in the overwhelming common
+nothing works on the petitioned task until the petition is settled (v0.46). Since v0.46 the worker loop no longer starts the episode described here: only the supervisor
+rules on a petition, and a plan that waits for nothing else parks (`petition_hold`).
+`LoopSupervisor._maybe_run_midrun_adjudication_episode()`
+ran, unconditionally, right before `_step_worker`'s own `pending_verify`
+loop handed any task back to `verify` -- a no-op in the overwhelming common
 case (no petition open at all), and otherwise exactly ONE bounded, review-
 hat-model iteration per set of newly-open obligations
 (`self._petition_adjudication_seen`, so the SAME open petition is never
@@ -1512,11 +1514,8 @@ verdict: the four display surfaces that pass `include_petitioned=True`
 own prose) say a dependent is blocked on a specific petitioned ancestor,
 never that it is doomed alongside it.
 
-The hold's own resolution is the mid-run adjudication episode just above,
-and nothing else -- there is no separate poll or timer. The SAME petition
-that put the ancestor into `petitioned` is exactly what
-`_maybe_run_midrun_adjudication_episode` settles the next time it runs
-(before the next `pending_verify` hand-off): CONFIRMED leaves the ancestor
+The hold's own resolution is the supervisor's `ralphctl amend` (v0.46). Of a ruling by a
+judge, from an engine before that, CONFIRMED leaves the ancestor
 exactly where it is (still `petitioned`, dependents still held, an operator
 ruling is the next move); REFUTED with a `substance` remedy moves the ancestor to `failed` with the
 remedy attached (a `form` remedy leaves it `petitioned` until its re-verification

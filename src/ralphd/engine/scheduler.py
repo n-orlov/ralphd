@@ -212,10 +212,10 @@ class Step:
 
     @property
     def petition_hold(self) -> bool:
-        """Whether a park is about its petitions: something waits behind them
-        alone, or nothing waits at all."""
-        return bool(self.petitioned) and not (self.behind and all(
-            set(on) & set(self.dead) for on in self.behind.values()))
+        """Whether a park is about its petitions alone. One that is also about
+        tasks behind a dead one is the `unreachable` dead end, whose question
+        lists the petitions too (v0.46 R1.5)."""
+        return bool(self.petitioned) and not self.dead
 
 
 def next_step(tasks_doc: dict, *, settled=(), exhausted=(), gates=(),

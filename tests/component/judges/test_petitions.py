@@ -120,6 +120,7 @@ from ralphd.engine.state import DEPENDENCY_REPOINTED_EVENT
 from tests.conftest import make_supervisor, supervisor_factory
 
 from tests.component.judges.test_midrun_adjudication_episode import (
+    _episode_then_worker,
     _make_petitions_file as _episode_petitions_file,
     _ok as _episode_ok,
     _ScriptedAgent as _EpisodeScriptedAgent,
@@ -373,7 +374,7 @@ def test_episode_answering_adjudicated_settles_with_no_agent_fault(tmp_path):
     agent.sup = sup  # type: ignore[attr-defined]
     sup.runner = agent  # type: ignore[assignment]
 
-    asyncio.run(sup._step_worker())
+    asyncio.run(_episode_then_worker(sup))
 
     # the episode settled on its first attempt, never re-asked: the second
     # "review" call is the one question of PRD v0.45 E.1, asked because the

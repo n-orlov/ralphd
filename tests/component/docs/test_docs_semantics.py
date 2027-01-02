@@ -2046,7 +2046,7 @@ def test_park_docs_describe_abort_reopen_and_the_refused_tasks_json_edit():
             "a reopen of any other task leaves the park held") in api
     spec = _doc("SPEC.md")
     assert "`ralphctl abort <run>` ends the run `aborted` without any answer" in spec
-    assert "the first two only record a ruling" in spec
+    assert "every form but `--reopen` only records a ruling" in spec
     api = _doc("docs/api.md")
     assert "`POST /abort` ends a parked run `aborted` with no answer and no input timeout" in api
 
@@ -2309,12 +2309,10 @@ def test_operator_control_table_names_reopen_bare_answer_and_the_abort_exits():
             ) in spec
 
 
-def test_petition_notice_exits_and_the_waiver_is_not_a_ruling_in_the_api_and_architecture_docs():
-    api = _doc("docs/api.md")
-    assert ("`ralphctl amend <run> --waive <task>`, `amend <run> <task> --status validated|skipped` or `amend <run> "
-            "<task> --reopen --file <ruling>`, then a bare `ralphctl answer <run>`") in api
-    assert ("`ralphctl amend <run> --waive <task>`, `amend <run> <task> --status validated|skipped` or `amend <run> "
-            "<task> --reopen --file <ruling>`, then a bare `ralphctl answer <run>`") in _doc("SPEC.md")
+def test_petition_hold_exits_and_the_waiver_is_not_a_ruling_in_the_documents():
+    # the one command that the park prints for each petition (PRD v0.46 R1 row 2)
+    for rel in ("SPEC.md", "docs/cli.md", "docs/solution-tech-spec.md"):
+        assert '`ralphctl amend <run> <task> "<new criteria>" --petition <id>`' in _doc(rel), rel
     arch = _doc("docs/architecture.md")
     assert ("A waiver covers findings, never a petition: a rejection whose blocking findings are all waived is not "
             "taken as verified while a petition is unruled (the rejection ladder withholds the stored waivers, "

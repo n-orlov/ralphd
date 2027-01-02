@@ -99,6 +99,9 @@ def _worker_sup(tmp_path: Path, name: str, **cfg_kw) -> tuple[LoopSupervisor, Ru
     atomic_write_json(run.tasks_file, {"version": 1, "tasks": [
         {"id": "1", "title": "the task this worker iteration was assigned",
          "status": "in-progress", "successCriteria": "n/a"},
+        # what is left to do when the first one is petitioned
+        {"id": "2", "title": "another", "status": "pending",
+         "successCriteria": "n/a"},
     ]})
     kw = {"iterations": 1, "max_approaches": 3, "vigilant": False,
           "on_complete": "exit", "infra_retry_backoff_s": [0.0],

@@ -547,28 +547,19 @@ def test_planning_is_told_of_a_ruling_that_comes_while_its_prompt_is_made(
     assert NEW in run.hats.prompts[0]
 
 
-@pytest.mark.parametrize("left_open", [False, True])
-def test_no_judge_is_asked_about_a_petition_that_was_just_answered(
-        tmp_path, monkeypatch, capsys, left_open):
-    other = petition("P2", "003", obligation="task 003 works")
+@pytest.mark.parametrize("ruled", [False, True])
+def test_no_judge_is_asked_about_a_petition_ahead_of_a_verifier(
+        tmp_path, monkeypatch, capsys, ruled):
+    """Neither about one that waits for its ruling nor about one that has it."""
     run = Ruled(tmp_path, monkeypatch, capsys, "petitioned", petition(),
-                *([other] if left_open else []),
-                others=[task("004", "awaiting-validation"),
-                        *([task("003", "petitioned")] if left_open else [])],
-                cfg={"vigilant": True},     # the episode runs ahead of a verifier
+                others=[task("004", "awaiting-validation")],
+                cfg={"vigilant": True},
                 script={"verify": [_dies], "review": [_dies]})
-    came = _ruled_after(monkeypatch, run, run.sup, "_midrun_adjudication_extra")
-    used = run.sup.iterations_used_charged
+    if ruled:
+        run.amend(NEW)
     left(run)
-    assert came and run.row["successCriteria"] == NEW
-    if left_open:
-        assert run.hats.phases_seen == ["review"]
-        [asked] = run.hats.prompts
-        assert other["obligation"] in asked
-        assert "**Obligation**: The export opens offline" not in asked
-    else:
-        assert run.hats.phases_seen == ["verify"]
-        assert run.sup.iterations_used_charged == used + 1
+    assert (run.row["successCriteria"] == NEW) is ruled
+    assert run.hats.phases_seen == [*(["worker"] * ruled), "verify"]
 
 
 def test_a_phase_gate_stays_closed_over_a_task_that_was_given_back(run_of):

@@ -301,7 +301,7 @@ non-terminal states, each with one owner:
 | `state` | Entered by | Left by |
 |---|---|---|
 | `paused` | the operator only (`ralphctl pause`, the hub, `POST /pause`); `status.json` records `pausedBy: "operator"` and the optional `pauseNote` | `ralphctl unpause`; `ralphctl abort` (`POST /abort`) ends the run `aborted` and dispatches nothing more (v0.42 B.4) |
-| `awaiting_input` | the engine, only to ask the operator about findings (`inputQuestion`), about a secret found in a commit, or about a held petitioned task the prompt adjudication did not settle (`kind: petition_hold`, below), or because the final review would judge a state a deferred VERIFIED already judged, or the final peer verdict gate a state its own earlier verdict judged (`kind: verified_unchanged`, below), or at a dead end: an unreachable plan, a task that used up its validation attempts, a second graph fault or an approach without progress (`kind: dead_end`, below) | an answer (`ralphctl answer`, `POST /answer`, the hub panel); `ralphctl amend <run> <task> --reopen --file <ruling>` (`POST /reopen`) releases a `dead_end` or `petition_hold` park that names the reopened `failed` or `petitioned` task (v0.42 B.3); `ralphctl abort` (`POST /abort`) ends the run `aborted` and dispatches nothing more (v0.42 B.4) |
+| `awaiting_input` | the engine, only to ask the operator about findings (`inputQuestion`), about a secret found in a commit, or about petitioned tasks that nothing is left to do beside (`kind: petition_hold`, below), or because the final review would judge a state a deferred VERIFIED already judged, or the final peer verdict gate a state its own earlier verdict judged (`kind: verified_unchanged`, below), or at a dead end: an unreachable plan, a task that used up its validation attempts, a second graph fault or an approach without progress (`kind: dead_end`, below) | an answer (`ralphctl answer`, `POST /answer`, the hub panel); `ralphctl amend <run> <task> --reopen --file <ruling>` (`POST /reopen`) releases a `dead_end` or `petition_hold` park that names the reopened `failed` or `petitioned` task (v0.42 B.3); `ralphctl abort` (`POST /abort`) ends the run `aborted` and dispatches nothing more (v0.42 B.4) |
 | `exhausted` | the engine, when the iteration, time or approach budget is spent, or a spend cap is spent (`exhaustedBudget`, `spend:<hat>`, `spend:<provider>`, `spend:total`, `spend:<hat>:approach` or `spend:<provider>:approach`) | `ralphctl resume` with a top-up of that budget; a spend hold is refused naming each spent cap until `budget --spend`/`--spend-approach` lifts it |
 | `running` with `health: degraded` | the engine, during an infrastructure outage | recovery, or `failed` once the outage budget is spent |
 
@@ -701,17 +701,15 @@ then a graph fault. It is asked again before the final review and the peer gate 
 after a restart and after an answered park. Waiting for a deferral, a ruling or an answer
 starts no iteration and counts neither as an iteration without progress nor as a graph fault.
 
-When something waits behind a petition alone, or nothing waits at all but the petition, the
-run parks in `awaiting_input` (`inputQuestion.kind: petition_hold`, never expires): no judge
+When nothing is left to do but petitioned tasks and what waits behind them, the run parks in `awaiting_input` (`inputQuestion.kind: petition_hold`, never expires): no judge
 is asked about the petition, no worker is started without a task, and the final review does
 not begin. The
-question names each petitioned task, its petition, its dependents and the three
-operator rulings, in this order: `ralphctl amend <run> --waive <task>`, `ralphctl amend <run>
-<task> --status validated|skipped` and `ralphctl amend <run> <task> --reopen --file <ruling>`
-(replacement criteria; a failed or petitioned task goes back to `pending`, and a park
+question names each petitioned task, its petition, its dependents and one command for each
+petition, `ralphctl amend <run> <task> "<new criteria>" --petition <id>`, with what goes in
+place of the criteria: `--clause`, `--waive`, `--reopen` and `--status validated|skipped`
+(after a reopen a failed or petitioned task goes back to `pending`, and a park
 that names it in `inputQuestion.heldTasks` is released by the reopen itself, while a reopen
-of a task the park does not name leaves it held), followed by a bare `ralphctl answer <run>` for the
-first two, which releases the park so the worker re-reads the plan. The hold reaches
+of a task the park does not name leaves it held), followed by a bare `ralphctl answer <run>` for the other forms, which releases the park so the worker re-reads the plan. The hold reaches
 through dependency chains: a task that waits on a task that waits on a
 `petitioned` one is held too (the engine reads the hold through
 `state.task_blocked_by_chain`, which names every petitioned or dead root a task
@@ -720,8 +718,10 @@ of both; the display surfaces keep the one-hop map). The open phase's closed
 gate counts as a dependency: a pending task of a later phase cannot run until
 that gate passes, which no held open-phase task allows, so it is held by the
 same roots without a `dependsOn` edge, and so does an open pre-review gate for the work
-it holds back; the question then says that a bare `answer` does not open that gate. When
-everything that waits also waits behind a dead task, the plan is an `unreachable` dead end.
+it holds back; the question then says that a bare `answer` does not open that gate. When something waits behind a dead task as well, the one park is the
+`unreachable` dead end, and its question lists the petitions beside the dead tasks. The park's
+wake lists the petitions, and a petition that leaves nothing else to do gives no wake of its
+own.
 
 The same state is never judged twice. Each final-review dispatch, and each retry
 attempt inside one, records a review state key in the approach's state (`status.json` `reviewStateKeys`): the workspace
@@ -1874,10 +1874,9 @@ When a rejection would archive the approach, an `awaiting_input` park stops it
 first, for review and for the peer verdict gate alike. Either park is answered
 with `ralphctl answer`; a ruling is recorded but does not release it.
 
-Bounded mid-run adjudication
-(`_maybe_run_midrun_adjudication_episode`) is one off-budget iteration on the
-review hat's model at the `hard` tier. It settles open petitions before the next
-verification without waiting for the final whole-result review. An obligation
+No judge is asked about an open petition (v0.46): only the supervisor's `ralphctl amend`
+settles it. The bounded mid-run adjudication (`_maybe_run_midrun_adjudication_episode`), which
+did so before, is no longer started. An obligation
 already adjudicated either way is a settled obligation and is not presented
 again, but only a CONFIRMED adjudication exempts anything. Duplicate filings and
 criteria tampering have engine-detected finding paths.

@@ -57,13 +57,6 @@ def _assert_names_answer(text: str) -> None:
     assert f"ralphctl unpause {SUP.cfg.run_id}" not in text
 
 
-def _assert_names_rule_and_unpause(text: str) -> None:
-    assert "ralphctl resume" not in text
-    assert (f"ralphctl rule {SUP.cfg.run_id} --file <ruling.md> "
-            "--name <slug>") in text
-    assert f"ralphctl unpause {SUP.cfg.run_id}" in text
-
-
 SUP = None
 
 
@@ -93,16 +86,6 @@ def test_operator_input_needed_escalation_text_names_the_answer_command(tmp_path
     text = sup._operator_input_needed_escalation_text(
         1, [_finding()], replan_available=True)
     _assert_names_answer(text)
-
-
-def test_petition_held_escalation_text_names_rule_and_unpause(tmp_path):
-    sup = _sup(tmp_path)
-    text = sup._petition_held_escalation_text(["001"], ["002", "003"])
-    # The petition-hold notice names the operator's answer lever
-    # (`ralphctl rule ... --file ... --name ...`) and the proceed lever
-    # (`ralphctl unpause`), and never the wrong command `ralphctl resume`.
-    _assert_names_rule_and_unpause(text)
-    assert "--file <ruling.md> --name <slug>" in text
 
 
 def test_operator_escalation_digest_text_names_the_answer_command(tmp_path):

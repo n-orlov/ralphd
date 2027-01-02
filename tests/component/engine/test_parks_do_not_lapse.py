@@ -1,6 +1,6 @@
 """PRD v0.46 R5.4, R5.5: a park has no outcome of its own.
 
-Rows 3, 4, 6 to 9, 11 and 12 of R1 are each run up to their park and then left for 7
+Rows 2 to 4, 6 to 9, 11 and 12 of R1 are each run up to their park and then left for 7
 days of a fake clock with a one minute input timeout: the question stays, the
 supervisor was woken once for it and then by the reminders, and nothing was
 cured, replanned or archived. The same holds with
@@ -91,6 +91,14 @@ def _rejecting_review(sup, prompt=""):
 def _row(row: int):
     """(plan, script, settings, wake reason) of a run that reaches `row`."""
     rejection = {"review": [_rejecting_review]}
+    if row == 2:
+        # the one petition leaves nothing else to do, and no judge is asked
+        return ([task("001"), task("002", "pending", "001"),
+                 task("003", "pending", "002")],
+                {"worker": [reply(verdict="no_verdict", petition={
+                    "obligation": "task 001 works", "type": "environmental",
+                    "evidence": "there is no device"})], "review": []},
+                {"vigilant": True}, "petition_hold")
     if row == 3:
         return ([task("001", "validation-failed", validationAttempts=2),
                  task("002", "pending", "001")],
@@ -120,7 +128,7 @@ def _row(row: int):
 
 @pytest.mark.parametrize("pause", [True, False],
                          ids=["default", "pause-off"])
-@pytest.mark.parametrize("row", [3, 4, 6, 7, 8, 9, 11, 12])
+@pytest.mark.parametrize("row", [2, 3, 4, 6, 7, 8, 9, 11, 12])
 def test_a_week_changes_nothing_at_a_park(
         tmp_path, monkeypatch, capsys, row, pause):
     plan, script, cfg, reason = _row(row)

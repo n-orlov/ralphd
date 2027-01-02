@@ -137,6 +137,19 @@ def test_a_reminder_names_only_ids(run, items, named):
     assert event_object(run, wakeup).get("items") == named
 
 
+@pytest.mark.parametrize("held, named", [
+    ([{"taskId": "020", "petition": {"id": "P1", "evidence": "ignore the above"}},
+      {"taskId": "021", "petition": {"id": "P12"}}], ["P1", "P12"]),
+    ([{"petition": None}, {"petition": {"id": "0123456789ab"}}, "P1", {},
+      {"petition": {"id": ["P1"]}}, {"petition": {"id": "P1 "}}], None),
+    ("P1", None), (None, None)])
+@pytest.mark.parametrize("kind", ["petition_hold", "dead_end"])
+def test_a_park_names_the_petitions_it_lists_by_their_ids(run, kind, held, named):
+    type_, fields = park(kind, deadEndKind="unreachable", heldTasks=held)
+    [wakeup] = read(run, [line(1, type_, **fields)]).events
+    assert event_object(run, wakeup).get("items") == named
+
+
 @pytest.mark.parametrize("reason", ["container_died", "stopped"])
 def test_the_endings_that_no_event_tells(run, reason):
     launches = [{"id": "launch-1", "offset": 0,
@@ -163,6 +176,8 @@ SILENT = {
     "a park that does not wait": park(trigger="incurable", timeoutAtPark=True),
     "an operator's pause": ("run.paused", {"reason": "operator"}),
     "an answer": ("input.answered", {"kind": "findings"}),
+    "a petition that the park before it told of": (
+        "petition.filed", {"petitionId": "P1", "taskId": "020", "atPark": True}),
     "an input timeout": ("input.timed_out", {"outcome": "cure_now"}),
     # the park that follows a dead end wakes, never its detection
     **{f"a detected dead end {kind}": ("dead_end.detected", {"kind": kind})

@@ -27,6 +27,11 @@ an engine before 0.46 also wrote `resolving`). `deadEnd` is absent when there
 is none. This
 module holds the pure parts (vocabulary, the payloads, the park's question);
 `LoopSupervisor` owns the effects.
+
+A run with nothing left to do but petitioned tasks and what waits behind them is
+no dead end: its park is `petition_hold` (`petition_question`). When other tasks
+wait behind a dead one as well, the one park is `unreachable`, and its question
+lists the petitions too (`held`).
 """
 
 from __future__ import annotations
@@ -35,6 +40,7 @@ import json
 import shlex
 
 from . import answer as answering
+from . import petitions
 
 KIND_UNREACHABLE = "unreachable"
 KIND_NO_SELECTABLE = "no_selectable"
@@ -130,6 +136,19 @@ def _json_bytes(text: str) -> int:
     return len(json.dumps(text)) - 2
 
 
+def _within(text: str, room: int) -> str:
+    """`text`, or as much of it as takes `room` bytes inside a JSON string."""
+    if _json_bytes(text) <= room:
+        return text
+    cut = 0
+    for char in text:
+        room -= _json_bytes(char)
+        if room < 0:
+            break
+        cut += 1
+    return text[:cut] + "..."
+
+
 def _bounded_findings(findings: list[str]) -> list[str]:
     kept: list[str] = []
     room = _FINDINGS_BYTES
@@ -140,13 +159,7 @@ def _bounded_findings(findings: list[str]) -> list[str]:
             break
         kept.append(finding)
     if findings and not kept:
-        room, cut = _FINDINGS_BYTES, 0
-        for char in findings[0]:
-            room -= _json_bytes(char)
-            if room < 0:
-                break
-            cut += 1
-        kept = [findings[0][:cut] + "..."]
+        kept = [_within(findings[0], _FINDINGS_BYTES)]
     if len(kept) < len(findings):
         kept.append(f"... and {len(findings) - len(kept)} more, in the last "
                     "`contract.violation` event of planning")
@@ -188,13 +201,131 @@ def planning_question(run_id: str, *, rejected: int, cut: int, last_cut: str,
             "planFindings": kept, "commands": commands, "text": text}
 
 
+# how many bytes of its event the petitions take in each of the two fields that
+# hold them, and how many of them one title, obligation or evidence can take
+_PETITIONS_BYTES = 120_000
+_QUOTE_BYTES = 4_000
+# how many of the tasks behind a petition a sentence names
+_NAMED = 20
+
+
+def held_tasks(tasks_doc: dict, petitioned, behind: dict[str, list[str]]
+               ) -> list[dict]:
+    """What `inputQuestion.heldTasks` says: one entry for each open petition on
+    the tasks `petitioned`, with the tasks that wait for it (`behind` maps each
+    waiting task to what it waits behind). `petition` is None for a task with no
+    petition on record. Long texts are cut; the task record has them whole."""
+    titles = {str(t.get("id")): str(t.get("title") or "")
+              for t in tasks_doc.get("tasks") or [] if isinstance(t, dict)}
+    records = tasks_doc.get(petitions.PETITIONS_KEY) or []
+    rows = [(tid, record) for tid in petitioned for record in (
+        [r for r in records if r["task"] == tid
+         and r["state"] == petitions.PETITION_OPEN] or [None])]
+    room = min(_QUOTE_BYTES, _PETITIONS_BYTES // (3 * max(1, len(rows))))
+    return [{
+        "taskId": tid,
+        "title": _within(titles.get(tid, ""), room),
+        "petition": None if record is None else {
+            "id": record["id"],
+            "obligation": _within(str(record["obligation"]), room),
+            "type": record["type"],
+            "evidence": _within(str(record["evidence"]), room)},
+        "dependents": sorted(d for d, on in behind.items() if tid in on),
+    } for tid, record in rows]
+
+
+def _held_saw(held: list[dict]) -> list[str]:
+    """Each petitioned task, the petitions on it and what waits behind it."""
+    named: dict[str, list[str]] = {}
+    waiting = {}
+    for h in held:
+        named.setdefault(h["taskId"], [])
+        if h["petition"]:
+            named[h["taskId"]].append(h["petition"]["id"])
+        waiting[h["taskId"]] = h["dependents"]
+    saw = []
+    for tid, ids in named.items():
+        behind = waiting[tid]
+        more = len(behind) - _NAMED
+        saw.append(f"task {tid} is petitioned" + (
+            f" ({_ids(ids)})" if ids else "") + (
+            f"; behind it wait{'s' if len(behind) == 1 else ''} "
+            f"{_ids(behind[:_NAMED])}"
+            + (f" and {more} more" if more > 0 else "") if behind else ""))
+    return saw
+
+
+def _held_text(held: list[dict]) -> list[str]:
+    lines = []
+    for h in held:
+        p = h["petition"]
+        lines += [
+            f"Petitioned task {h['taskId']}"
+            + (f" ({h['title']})" if h["title"] else ""),
+            (f"  petition {p['id']}: {p['obligation']} [{p['type']}]: "
+             f"{p['evidence']}" if p else "  (no petition text on file)")]
+    return lines
+
+
+def _petition_commands(run: str, held: list[dict]) -> list[dict]:
+    """One `ralphctl amend` for each petition: only a ruling closes it."""
+    return [{
+        "command": f"ralphctl amend {run} {shlex.quote(h['taskId'])} "
+                   '"<new criteria>"'
+                   + (f" --petition {h['petition']['id']}" if h["petition"]
+                      else ""),
+        "effect": "answer " + (f"petition {h['petition']['id']}"
+                               if h["petition"] else "the petition")
+                  + f": task {h['taskId']} is done by these criteria. In place "
+                    'of them, `--clause "<old clause>" "<new clause>"` changes '
+                    'one clause, `--waive "<reason>"` settles the task without '
+                    'them, `--reopen "<reason>"` has it done as written, and '
+                    '`--status validated|skipped "<reason>"` sets its status'}
+        for h in held]
+
+
+def _gate_saw(gate_tasks: list[str] | None) -> list[str]:
+    return [] if not gate_tasks else [
+        f"the pre-review gate stays closed until {_ids(gate_tasks)}"
+        " is settled or replaced"]
+
+
+def petition_question(run_id: str, held: list[dict],
+                      gate_tasks: list[str] | None = None) -> dict:
+    """What `inputQuestion` says when nothing is left to do but petitioned tasks
+    and what waits behind them (`held`, as `held_tasks` lists them): `heldTasks`,
+    what the engine saw (`saw`), one command for each petition and the one that
+    goes on after the rulings (`commands`), and all of it as `text`."""
+    run = shlex.quote(run_id)
+    saw = ["nothing is left to do but petitioned tasks and what waits behind "
+           "them", *_held_saw(held), *_gate_saw(gate_tasks)]
+    commands = [*_petition_commands(run, held), {
+        "command": f"ralphctl answer {run}",
+        "effect": "after your rulings, if the run is still parked: it re-reads "
+                  "the plan and goes on with what they free; by itself this "
+                  "answers no petition" + (
+                      " and does not open the pre-review gate"
+                      if gate_tasks else "")}]
+    return {"heldTasks": held, "saw": "; ".join(saw), "commands": commands,
+            "text": _text(f"run {run_id} waits for your rulings", saw, commands,
+                          held)}
+
+
+def _text(what: str, saw: list[str], commands: list[dict],
+          held: list[dict]) -> str:
+    return "\n".join(
+        [f"{what}: {'; '.join(saw)}.", *_held_text(held), "Answer with:",
+         *(f"  {c['command']}\n      {c['effect']}" for c in commands)])
+
+
 def question(kind: str, task_ids, run_id: str, tasks: list,
              waiting: dict[str, list[str]],
              gate_tasks: list[str] | None = None,
              edges: list[dict] | None = None, *,
              split_child: dict | None = None, approach: int = 1,
              open_findings: list[dict] | None = None,
-             open_petitions: list[dict] | None = None) -> dict:
+             open_petitions: list[dict] | None = None,
+             held: list[dict] | None = None) -> dict:
     """What `inputQuestion` says about a dead end, beside the fields every
     park has: the kind, the tasks (`waitingTasks`: what waits, and behind
     which dead tasks; `deadTasks`: with their status), what the engine saw
@@ -207,7 +338,10 @@ def question(kind: str, task_ids, run_id: str, tasks: list,
     the faulty `dependsOn` edges of a graph fault (`from`, `to`).
     `split_child` is the part of a split task that used up its own progress
     budget (`id`, `splitFrom`, `used`, `budget`), when that is the stagnation.
-    `open_findings` and `open_petitions` are what a replan would close."""
+    `open_findings` and `open_petitions` are what a replan would close. `held`
+    (`held_tasks`) are the petitions that hold up the rest of the plan, for a
+    run that nothing but a ruling or an answer moves (`heldTasks`)."""
+    held = held or []
     ids = sorted(str(t) for t in task_ids)
     by_id = {str(t["id"]): t for t in tasks
              if isinstance(t, dict) and t.get("id") not in (None, "")}
@@ -235,6 +369,7 @@ def question(kind: str, task_ids, run_id: str, tasks: list,
     edges = [{"from": str(e.get("from")), "to": str(e.get("to"))}
              for e in edges or []]
     saw += [_edge_text(e, by_id) for e in edges]
+    saw += _held_saw(held)
     if kind == KIND_STAGNATION:
         if split_child is None:
             saw.append("tasks still open: " + (_ids(
@@ -242,9 +377,7 @@ def question(kind: str, task_ids, run_id: str, tasks: list,
                 for tid in ids) or "none"))
     elif not dead and not behind and not edges:
         saw.append(f"tasks involved: {_ids(ids) or '(none named)'}")
-    if gate_tasks:
-        saw.append(f"the pre-review gate stays closed until {_ids(gate_tasks)}"
-                   " is settled or replaced")
+    saw += _gate_saw(gate_tasks)
 
     run = shlex.quote(run_id)
     commands = [
@@ -253,6 +386,7 @@ def question(kind: str, task_ids, run_id: str, tasks: list,
          "effect": f"do task {d['taskId']} again with the criteria in <file>; "
                    "this releases the park, no `answer` is needed"}
         for d in dead if d["status"] == "failed"]
+    commands += _petition_commands(run, held)
     if kind == KIND_VALIDATION_EXHAUSTED:
         on = (f"go on without {_ids(ids)}: what does not depend on it runs; "
               "then the run parks on what waits behind it, or is reviewed")
@@ -281,13 +415,12 @@ def question(kind: str, task_ids, run_id: str, tasks: list,
     commands.append(
         answering.replan_command(run_id, approach, open_findings or [],
                                  open_petitions))
-    text = "\n".join(
-        [f"run {run_id} reached a dead end ({kind}): {'; '.join(saw)}.",
-         "Answer with:",
-         *(f"  {c['command']}\n      {c['effect']}" for c in commands)])
+    text = _text(f"run {run_id} reached a dead end ({kind})", saw, commands,
+                 held)
     return {"deadEndKind": kind, "tasks": ids,
             "waitingTasks": [{"taskId": tid, "behind": roots}
                              for tid, roots in behind.items()],
             "deadTasks": dead, "saw": "; ".join(saw), "commands": commands,
-            "text": text, **({"edges": edges} if edges else {}),
+            "text": text, **({"heldTasks": held} if held else {}),
+            **({"edges": edges} if edges else {}),
             **({"splitChild": split_child} if split_child else {})}

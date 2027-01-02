@@ -26,7 +26,9 @@ Nothing else files one: text in a file is no petition. In one write the engine
 It then wakes the run's supervisor once (`petition.filed`, a callback
 `input_needed` with the reason `petition` and the task), and the run goes on
 with every other task. Nothing works on the petitioned task until the petition
-is settled.
+is settled. When the petition leaves the run nothing else to do, the run parks at
+that boundary instead, and the park's wake, which lists the petition, is the only
+one.
 
 The supervisor settles it with `ralphctl amend <run> <task> --petition <id>`. The
 engine applies that ruling in the write that gives the petition its `state`:
@@ -318,6 +320,10 @@ silent drop on the anchor test and on the parser), and having fixed that, this
 second, optional question resolves to telling neither
 `LoopSupervisor._verify_task` nor `task-verify.md` anything about an open
 filing.
+
+(Since v0.46 a task with an open petition is `petitioned` and is not verified at
+all before its supervisor rules, and the worker loop starts no adjudication. What
+follows is why verify needed no change before that.)
 
 The reason is that the harm E.7 names is already structurally foreclosed by a
 different, pre-existing seam (v0.24 requirement A.2, #114, before this wave):

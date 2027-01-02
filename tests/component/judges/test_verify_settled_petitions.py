@@ -132,8 +132,10 @@ def test_a_workers_petition_keeps_its_filing_task_from_filing_to_the_verifier(
             {"obligation": CONFIRMED, "adjudication": adjudication,
              field: REMEDY if adjudication == "REFUTED" else SAID}]})
     state.atomic_write_json(sup.run.tasks_file, {
-        "version": 1, "tasks": [{**_task("1"), "status": "pending"}]})
+        "version": 1, "tasks": [{**_task("1"), "status": "pending"},
+                                {**_task("9"), "status": "pending"}]})
 
+    sup.cfg.route_task_selection = False
     sup.cfg.iterations = 1
 
     async def _both():

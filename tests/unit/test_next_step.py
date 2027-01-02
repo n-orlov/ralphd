@@ -246,14 +246,12 @@ def test_the_graph_follows_tasks_gates_and_deferrals_to_what_they_wait_behind():
     assert "the gate of phase p1" in waits["the gate of phase p2"]
 
 
-@pytest.mark.parametrize("dead,petitions_hold", [
-    (["c"], True),      # `b` waits behind the petition alone
-    (["c", "b"], False)])
-def test_a_park_over_petitions_and_dead_tasks_is_one_of_the_two(
-        dead, petitions_hold):
+@pytest.mark.parametrize("dead", [["c"], ["c", "b"]])
+def test_a_park_over_petitions_and_dead_tasks_is_the_dead_end(dead):
+    """Whether or not `b` waits behind the petition alone (v0.46 R1.5)."""
     step = scheduler.next_step({"tasks": [
         PETITIONED, DEAD, *(row(tid, "pending", "p", *(["d"] if tid in dead else []))
                             for tid in ("b", "c"))]})
     assert step.kind == scheduler.STEP_PARK
     assert (step.petitioned, step.dead) == (("p",), ("d",))
-    assert step.petition_hold is petitions_hold
+    assert not step.petition_hold

@@ -13,7 +13,9 @@ engine produced it (the same scenario, run on the 0.40.3 tree). The run on
 
 * the same hats in the same order;
 * identical events (a `task` event's additive v0.42 `approach` stamp aside,
-  like `tsEpoch`), with nothing filtered out: the time-only deferral is
+  like `tsEpoch`), less the one that 0.40 wrote ahead of each verifier as it
+  looked for petitions to put to a judge, which nothing does since v0.46
+  (R2.4): the time-only deferral is
   released as on 0.40, with no `task.deferral_released`;
 * identical `status.json` publications, and a final status that carries no
   `deadEnd` key (the one additive check), no `dead_end.*` event, and no
@@ -129,6 +131,13 @@ def trace_of_the_scenario(root: Path, monkeypatch) -> dict:
     }
 
 
+def _less_the_looks_for_petitions(events: list[dict]) -> list[dict]:
+    return [e for e, then in zip(events, [*events[1:], {}])
+            if not (e["type"] == "petitions_paths_read"
+                    and (then.get("type"), then.get("phase")) == (
+                        "iteration.start", "verify"))]
+
+
 def test_a_no_dead_end_time_deferral_run_matches_the_0_40_trace(
         tmp_path, monkeypatch):
     golden = json.loads(GOLDEN.read_text())
@@ -139,7 +148,7 @@ def test_a_no_dead_end_time_deferral_run_matches_the_0_40_trace(
         "worker", "verify", "worker", "verify", "review"]
     assert "resolver" not in got["hats"]
 
-    assert got["events"] == golden["events"]
+    assert got["events"] == _less_the_looks_for_petitions(golden["events"])
     assert not [e for e in got["events"]
                 if e["type"] == "task.deferral_released"]
     assert not [e for e in got["events"]

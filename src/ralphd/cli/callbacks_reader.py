@@ -48,6 +48,7 @@ _CHUNK = 64 * 1024
 _FAILED_TASK_ID = re.compile(
     r"(cure-|retake-)?[0-9]{1,6}(-[0-9]{1,6}){0,3}[a-z]?")
 _QUESTION_ID = re.compile(r"[0-9a-f]{12}")
+_PETITION_ID = re.compile(r"P[0-9]{1,9}")
 # the values of a `state` event that end a launch
 _RECORD_ENDINGS = ("succeeded", "failed", "aborted", "exhausted")
 # and the two that only a resume or docker can tell
@@ -110,7 +111,7 @@ def _wakeup_of(event: dict) -> tuple[str, str | None, str | None] | None:
             return "input_needed", _park_reason(event), None
         case "input.reminder":
             return "input_needed", "reminder", None
-        case "petition.filed":
+        case "petition.filed" if event.get("atPark") is not True:
             return "input_needed", "petition", _petitioned_task_of(event)
         case "amendment.refused":
             return "input_needed", "ruling_refused", _petitioned_task_of(event)
@@ -137,12 +138,22 @@ def _wakeup_of(event: dict) -> tuple[str, str | None, str | None] | None:
 
 
 def _waiting_items(event: dict) -> tuple[str, ...]:
-    """The ids of what a reminder names; anything else in its list is left out."""
-    items = event.get("items") if event["type"] == "input.reminder" else None
-    if not isinstance(items, list):
+    """The ids of what a reminder names, or of the petitions that a park's
+    question lists; anything else there is left out."""
+    if event["type"] == "input.reminder":
+        listed, form = event.get("items"), _QUESTION_ID
+    elif event["type"] == "input.parked":
+        held = event.get("heldTasks")
+        petitions = [h.get("petition") for h in held if isinstance(h, dict)
+                     ] if isinstance(held, list) else []
+        listed = [p.get("id") for p in petitions if isinstance(p, dict)]
+        form = _PETITION_ID
+    else:
         return ()
-    return tuple(item for item in items
-                 if isinstance(item, str) and _QUESTION_ID.fullmatch(item))
+    if not isinstance(listed, list):
+        return ()
+    return tuple(item for item in listed
+                 if isinstance(item, str) and form.fullmatch(item))
 
 
 # -- what is handed out -------------------------------------------------------
@@ -398,7 +409,8 @@ def open_park(run: Run, end: int, *, now: datetime) -> Wakeup | None:
     event, content = park
     return Wakeup(_event_id(run, b"line", content),
                   _checked_time(event.get("ts"), now) or _format_time(now),
-                  "input_needed", _park_reason(event))
+                  "input_needed", _park_reason(event),
+                  items=_waiting_items(event))
 
 
 # -- reading ------------------------------------------------------------------

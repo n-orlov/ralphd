@@ -364,7 +364,9 @@ def test_ids_stand_across_a_restart_and_a_resume_and_are_not_used_again(
     assert records(run)[:2] == filed
     assert [(r["id"], r["task"]) for r in records(run)[2:]] == [
         ("P3", "001"), ("P4", "009")]
-    assert petition_wakes(run) == ["001", "002", "001", "009"]
+    # the last one left nothing else to do: the park told of it
+    assert petition_wakes(run) == ["001", "002", "001"]
+    assert run.wakes()[-1] == ("input_needed", "petition_hold")
 
 
 def _die_before_write(sup, n: int | None) -> list[str]:

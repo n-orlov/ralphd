@@ -81,7 +81,6 @@ PARKED_STEPS = [
     "iteration:planning",
     "iteration:worker",
     "iteration:worker",
-    "escalation:petition_held@None",
 ]
 ENDED_STEPS = [
     "phase:review@1",

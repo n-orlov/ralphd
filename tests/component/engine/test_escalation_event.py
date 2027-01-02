@@ -17,7 +17,7 @@ import pytest
 from ralphd.engine import hat_tools, ladder, redact, state
 from ralphd.engine.config import MAX_NOTIFY_CHARS
 from ralphd.engine.run_record import build_notifications_section
-from tests.conftest import ScriptedRunner, attach_runner, make_supervisor
+from tests.conftest import make_supervisor
 from tests.event_wait import wait_bound
 
 RUN_ID = "escalation-event"
@@ -54,10 +54,6 @@ def _events(sup, type_: str | None = None) -> list[dict]:
 
 def _question(sup, kind: str, trigger: str) -> dict:
     return {"kind": kind, "trigger": trigger, "expiresAt": None}
-
-
-class _AtThePark(Exception):
-    pass
 
 
 # -- one driver per row of C's table: (supervisor, expected fields) ----------
@@ -154,27 +150,6 @@ def _verified_unchanged(tmp_path, **cfg):
         question=_question(sup, "verified_unchanged", "verified_unchanged"))
 
 
-def _petition_held(tmp_path, **cfg):
-    """`_step_worker`'s own message. The park that follows it in the same
-    pass is another message (`petition_hold`, its own row): the stub ends the
-    pass there."""
-    sup = _supervisor(tmp_path, tasks=[dict(t) for t in HELD_PLAN],
-                      vigilant=False, iterations=5, **cfg)
-    attach_runner(sup, ScriptedRunner({}))
-
-    def park(*args):
-        raise _AtThePark()
-
-    sup._park_for_petition_hold = park
-
-    def drive():
-        with pytest.raises(_AtThePark):
-            asyncio.run(sup._step_worker())
-
-    return sup, drive, dict(
-        reason="petition_held", taskIds=["001"], question=None)
-
-
 def _petition_hold(tmp_path, **cfg):
     sup = _supervisor(tmp_path, tasks=[dict(t) for t in HELD_PLAN], **cfg)
 
@@ -245,7 +220,6 @@ ROWS = {
     "_pause_and_escalate_last_cure_pass": _last_cure_pass,
     "_replace_cut_last_cure_pass_question": _replaced_last_cure_pass,
     "_park_for_verified_unchanged": _verified_unchanged,
-    "_step_worker-petition_held": _petition_held,
     "_park_for_petition_hold": _petition_hold,
     "_park_for_dead_end": _dead_end_park,
     "_send_input_reminder": _reminder,

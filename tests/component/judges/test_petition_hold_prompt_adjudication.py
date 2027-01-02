@@ -76,6 +76,12 @@ def _supervisor(tmp_path):
     return sup
 
 
+def _file(doc: dict) -> dict:
+    return petitions.file_petition(
+        doc, approach=1, task_id=HELD, obligation=OBLIGATION,
+        ptype="environmental", evidence=EVIDENCE)
+
+
 def _judge(adjudications: list[dict]):
     def step(sup, prompt):
         payload = {"verdict": "rejected", "reason": "adjudicating the hold",
@@ -163,6 +169,9 @@ def test_a_confirmed_outcome_unblocks_the_dependents_in_the_same_pass(tmp_path):
 
 def test_a_hold_parks_awaiting_input_without_routing_to_review(tmp_path):
     sup = _supervisor(tmp_path)
+    doc = sup.run.read_tasks()
+    _file(doc)
+    sup.run.write_tasks(doc)
     runner = attach_runner(sup, ScriptedRunner({
         "review": [_judge([])], "worker": [_no_task_worker]}))
 
@@ -186,26 +195,28 @@ def test_a_hold_parks_awaiting_input_without_routing_to_review(tmp_path):
     assert held[0]["petition"]["evidence"] == EVIDENCE
     text = question["text"]
     for needle in (HELD, OBLIGATION, EVIDENCE, DEP_A, DEP_B,
-                   f"ralphctl amend {sup.cfg.run_id} --waive {HELD}",
-                   f"ralphctl amend {sup.cfg.run_id} {HELD} --status "
-                   "validated|skipped"):
+                   f"ralphctl amend {sup.cfg.run_id} {HELD} ",
+                   '--waive "<reason>"', "--status validated|skipped"):
         assert needle in text, (needle, text)
 
 
 def test_the_question_s_commands_name_the_petition(tmp_path):
-    """v0.46 R3.5: `amend` refuses a task with an open petition without it."""
+    """v0.46 R3.5: `amend` refuses a task with an open petition without it.
+    The one command is for new criteria, and says what goes in their place."""
     sup = _supervisor(tmp_path)
     doc = sup.run.read_tasks()
-    filed = petitions.file_petition(
-        doc, approach=1, task_id=HELD, obligation=OBLIGATION,
-        ptype="environmental", evidence=EVIDENCE)
+    filed = _file(doc)
     sup.run.write_tasks(doc)
-    text = sup._petition_hold_question_text(
-        [{"taskId": HELD, "title": "", "petition": None, "dependents": []}])
-    commands = [ln for ln in text.splitlines()
-                if ln.startswith("  ralphctl amend")]
-    assert len(commands) == 3
-    assert all(f" --petition {filed['id']}  (" in ln for ln in commands)
+    attach_runner(sup, ScriptedRunner({}))
+    question = _run_to_park(sup, None)["inputQuestion"]
+    command, answer = question["commands"]
+    assert command["command"] == (
+        f'ralphctl amend {sup.cfg.run_id} {HELD} "<new criteria>" '
+        f"--petition {filed['id']}")
+    assert answer["command"] == f"ralphctl answer {sup.cfg.run_id}"
+    for form in ("--clause", "--waive", "--reopen",
+                 "--status validated|skipped"):
+        assert form in command["effect"]
 
 
 def test_the_park_is_released_by_an_answer_and_the_loop_reparks_an_unmoved_hold(tmp_path):
@@ -329,11 +340,11 @@ def test_a_reopen_of_the_held_petitioned_task_releases_the_park_without_an_answe
     assert sup.apply_operator_reopen_rulings() == []
 
 
-def test_the_park_names_every_accepted_form_in_order_in_text_log_and_notice(
+def test_the_park_names_every_accepted_form_in_text_notice_and_refusal(
         tmp_path):
     """v0.42 B.2: `amend --waive`, `amend --status validated|skipped`,
     `amend --reopen`, then a bare `answer` -- in the question text (which is
-    also the notification body), in the park's log line and in the refusal
+    also the notification body) and in the refusal
     a bare `unpause` of the park answers with."""
     from ralphd.engine import state
 
@@ -344,22 +355,11 @@ def test_the_park_names_every_accepted_form_in_order_in_text_log_and_notice(
     sup.notifier = sent.append
     snapshot = _run_to_park(sup, runner)
     run_id = sup.cfg.run_id
-    assert "--reopen --file" in sent[0], sent[0]    # the held-plan notice too
-    events = [json.loads(x) for x in
-              (sup.run.root / "events.jsonl").read_text().splitlines()
-              if x.strip()]
-    log = next(e["message"] for e in events
-               if e.get("type") == "log"
-               and "petition hold on" in e.get("message", ""))
-
+    [notice] = sent                     # one message tells of the hold
     for where, text in (("question", snapshot["inputQuestion"]["text"]),
-                        ("notification", next(m for m in sent if "parked in awaiting_input" in m)),
-                        ("log", log),
+                        ("notification", notice),
                         ("unpause refusal", state.unpause_refusal(run_id, snapshot))):
-        positions = [text.find(needle) for needle in (
-            f"ralphctl amend {run_id} --waive",
-            "--status validated|skipped",
-            "--reopen --file",
-            f"bare `ralphctl answer {run_id}`")]
-        assert -1 not in positions, (where, positions, text)
-        assert positions == sorted(positions), (where, positions)
+        for needle in ("--waive", "--status validated|skipped", "--reopen"):
+            at = text.find(needle)
+            assert -1 < at < text.find(f"ralphctl answer {run_id}", at), (
+                where, needle, text)

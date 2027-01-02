@@ -52,6 +52,8 @@ from ralphd.engine.config import JobConfig
 from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json
+from tests.component.judges.test_midrun_adjudication_episode import (
+    _episode_then_worker)
 from tests.component.judges.test_replacement_criteria_reask import (
     KINDS,
     _Judge,
@@ -190,7 +192,7 @@ def _run_amendment_episode(
     agent.sup = sup  # type: ignore[attr-defined]
     sup.runner = agent  # type: ignore[assignment]
 
-    asyncio.run(sup._step_worker())
+    asyncio.run(_episode_then_worker(sup))
     return sup, run
 
 
@@ -342,7 +344,7 @@ def test_a_petition_about_a_prd_obligation_is_never_amended(tmp_path):
     agent.sup = sup  # type: ignore[attr-defined]
     sup.runner = agent  # type: ignore[assignment]
 
-    asyncio.run(sup._step_worker())
+    asyncio.run(_episode_then_worker(sup))
 
     on_disk = run.read_tasks()["tasks"][0]
     assert on_disk["successCriteria"] == OLD_CRITERIA

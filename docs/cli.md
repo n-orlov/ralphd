@@ -2528,14 +2528,17 @@ petitioned tasks without a ruling and what waits behind them (dependents reached
 through a chain of other dependents count as held, and a task that waits on two
 petitioned tasks on different branches is listed as a dependent of both; a
 pending task of a later plan phase, which waits on the open phase's closed gate
-while a task of that phase is held, is listed too). It never expires, and its `inputQuestion.text` names each petitioned
-task, its petition, its dependents and the three rulings, in this order: `ralphctl amend <run>
---waive <task> <reason>` or `ralphctl amend <run> <task> --status
-validated|skipped <reason>`, or `ralphctl amend <run> <task> --reopen --file
-<ruling>` (the ruling is the task's replacement criteria; a reopen of a held task,
+while a task of that phase is held, is listed too). It never expires. When other tasks wait
+behind a failed or skipped one as well, the one park is the `unreachable` dead end below, and its
+question lists the petitions too. `ralphctl status` prints the question: what the engine saw (each
+petitioned task and what waits behind it), a `petition:` line for each open petition with its id,
+type, obligation and evidence, and one `answer:` line for each, `ralphctl amend <run> <task>
+"<new criteria>" --petition <id>`. In place of the criteria goes `--clause "<old clause>" "<new
+clause>"`, `--waive "<reason>"`, `--reopen "<reason>"` or `--status validated|skipped
+"<reason>"` ([`amend`](#ralphctl-amend-run-id-task-id-text); a reopen of a held task,
 one `inputQuestion.heldTasks` names, releases the park itself, with no `answer`,
-while a reopen of any other task leaves the run parked). `amend --waive`/`--status` write the
-ruling file on the host and never apply it (their only engine call is the
+while a reopen of any other task leaves the run parked). The other forms write the
+ruling file on the host and do not apply it (their only engine call is the
 read-only legality check a `--status` ruling makes while the record is
 unreadable, below), so record it first and then run `ralphctl answer <run>` with
 no options: the park is released and the worker re-reads the plan (a hold the
@@ -2545,7 +2548,7 @@ ruling did not move parks again). On `answer`, `--waive`, `--accept`, `--cure-ro
 `pauseReason` key the findings park uses; v0.41 A) is what a dead end parks the run on: always for an
 `unreachable` plan (tasks wait behind a `failed` or `skipped` one and nothing else can
 run), and for a task that used up its validation attempts (`validation_exhausted`), for no progress (`stagnation`), for a task graph that faults a second time in one approach (`no_selectable`), and for planning that brings no acceptable plan (`plan_not_accepted`). `ralphctl status` prints it: a `question:` line with the kind and what the engine saw (which
-tasks wait, and behind which), then one `answer:` line for each command that answers it,
+tasks wait, and behind which; with petitions that hold the rest of the plan, a `petition:` line for each), then one `answer:` line for each command that answers it,
 with the run's and the tasks' ids in place and a `<blank>` for what you decide. The same is
 in `inputQuestion` (`deadEndKind`, `tasks`, `waitingTasks`, `deadTasks`, `saw`, `commands`,
 `text`), and it never expires. An `unreachable` plan is never reviewed. Repair the plan through a supported path (`ralphctl steer <run> ...`, or
@@ -6438,7 +6441,7 @@ nothing.
 |---|---|---|---|
 | `input_needed` | from the park, below | `input.parked` | the run waits for an answer. Not when `timeoutAtPark` is true |
 | `input_needed` | `reminder` | `input.reminder` | each such event: the run is [still parked](#reminders-of-a-parked-run). `items` names what waits |
-| `input_needed` | `petition` | `petition.filed` | each such event: a worker petitioned about its task, which `task` names. The run is not parked: that task waits for your ruling and the others go on, see [below](#a-petition-wakes-you-at-once) |
+| `input_needed` | `petition` | `petition.filed` | each such event without `atPark`: a worker petitioned about its task, which `task` names. The run is not parked: that task waits for your ruling and the others go on, see [below](#a-petition-wakes-you-at-once) |
 | `input_needed` | `ruling_refused` | `amendment.refused` | each such event, one for each refused ruling: the engine could not apply your `ralphctl amend` to the task, which `task` names. `ralphctl status` says why, see [above](#a-refusal-the-engine-makes-later); rule again |
 | `input_needed` | `declared`, `operator_files`, `long_wait` | `deferred_wait.operator_needed`, by `reason` (`declared`, `operator_files`, `long_wait`) | each such event. The run is not parked, see [below](#a-wait-that-is-not-a-park) |
 | `task_failed` | none; `task` names it | `task` with `newStatus: "failed"` | each such event |
@@ -6468,6 +6471,9 @@ nothing.
   evidence under `petitions` in the run's `tasks.json`. Rule on the task with
   [`ralphctl amend`](#ralphctl-amend-run-id-task-id-text) and the petition's id
   (`--petition`): new criteria, `--clause`, `--waive`, `--reopen` or `--status`.
+  A petition that leaves the run nothing else to do parks it at once: then the park's
+  wake-up is the only one (`petition_hold`, or `unreachable_tasks` when other tasks wait behind
+  a dead one), and its `items` name the petitions.
 - <a id="a-wait-that-is-not-a-park"></a>**A wait for a deferred task is not a parked run.** The reasons `declared` (the worker
   said the task waits for a person), `operator_files` (its condition looks for a steer, a
   ruling or an amendment) and `long_wait` (idle for 6 hours, which need not mean that you
@@ -6516,7 +6522,7 @@ A callback reads one line of UTF-8 JSON on stdin, then end of file:
 | `events[].type` | from the table |
 | `events[].reason` | from the table, where it gives one |
 | `events[].task` | the id of the failed task, or of the one that was petitioned or ruled on, each under its own rule. A failed task's id (`task_failed`) is delivered only when it matches `(cure-\|retake-)?[0-9]{1,6}(-[0-9]{1,6}){0,3}[a-z]?`. The id of a petitioned task or of one whose ruling was refused (reasons `petition` and `ruling_refused`) is delivered when it is one word, `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, as the ids of every plan are. An id that its rule does not admit is left out: find it with `ralphctl tasks` |
-| `events[].items` | only in a `reminder`: the ids of the parked questions that wait, 12 hexadecimal characters each |
+| `events[].items` | in a `reminder`, the ids of the parked questions that wait, 12 hexadecimal characters each; in the wake-up of a park whose question lists petitions, their ids (`P1`, `P2`, ...) |
 | `events[].stateDir` | the run's state directory, only when it is not `~/.ralphd` |
 
 The record is written inside the job, so nothing in it is copied unchecked.

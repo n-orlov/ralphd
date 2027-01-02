@@ -36,6 +36,7 @@ PARKED_COMMON = {
     "questionId", "kind", "trigger", "judge", "findings", "cureRoundsUsed",
     "cureRoundsAllowed", "approach", "maxApproaches", "expiresAt",
     "heldTasks", "text"}
+SAYS_COMMANDS = {"saw", "commands"}     # of a question with its answers
 FINDINGS_ONLY_EVENTS = {"operator_escalation",
                         "notification.escalation_undelivered"}
 
@@ -279,6 +280,8 @@ def test_input_parked_payload_and_order(tmp_path, which):
     expected_keys = set(PARKED_COMMON)
     if which != "petition_hold":
         expected_keys.add("reviewStateKey")
+    else:
+        expected_keys |= SAYS_COMMANDS
     assert set(question) - {"parkedAt"} == expected_keys
     assert parked["findings"] == [] and parked["expiresAt"] is None
     assert "onTimeout" not in parked
