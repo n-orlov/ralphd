@@ -1392,33 +1392,52 @@ SHA-256 of the run id and `<a>` that of the assignment id.
 | `assignments/<r>/<a>.json` | an assignment: its run, id, job, epoch, node, installation, catalogue, generation, payload and digest |
 | `permits/<a>.json` | the permit of an assignment: run, epoch, id, request number, state (`asked`, `committed`, `consumed`, `revoked`) and the reason of `revoked` |
 | `refusals/<r>/<a>.json` | a refusal of one assignment: run, epoch, id and kind (`verdict`, `abort`, `stop`) |
+| `refusals/<r>/<a>.<n>.json` | another refusal of that assignment, beside the first (`<n>` = 1, 2, ...) |
 | `fences/<r>.json` | the highest epoch of the run that a verdict or an abort ended |
 | `floors/<r>.json` | the lowest epoch that may still write into the run's directory |
 | `retirement.json` | the retirement of the installation, with the list of stops |
 
 A record says the names that its place is made of, and one that says others is damaged. Only "not found"
-is an absence: a file that cannot be read, or that its fields refuse, bars what it could bar and is not
-overwritten by a reading. What is read is made durable before anything rests on it, so a file whose
-directory sync failed after the rename decides nothing until a sync succeeds. The same holds of an
-absence: the directory that lacks the file, or the nearest one above it that is there, is synced with each
-entry up to it, and while that fails the look fails and says no absence.
+is an absence: a file that cannot be read, or that its fields refuse, is never taken for none
+[`unread_authority_bars`]. While it is there, nothing that it could bar is asked for or accepted, and no
+write replaces it. A refusal that is given again is still stored, beside it. What is read is made durable
+before anything rests on it, so a file whose directory sync failed after the rename decides nothing until a
+sync succeeds. The same holds of an absence: the directory that lacks the file, or the nearest one above it
+that is there, is synced with each entry up to it, and while that fails the look fails and says no absence.
 
 The authority lock is held from the check that decides until the write in this directory that rests on
-it, and every creation and replacement of a file here but a floor takes it. Only a listing under that
-lock shows that a file is absent, since a listing beside a replacement can miss the file; a file whose
-name is known is looked at by its name. The floor is written under the run's lock and is looked at by its
-name.
+it [`authority_lock`], and every creation and replacement of a file here but a floor takes it. Only a
+listing under that lock shows that a file is absent, since a listing beside a replacement can miss the
+file [`listing_never_proves_absence`]; a file whose name is known is looked at by its name. The floor is
+written under the run's lock and is looked at by its name.
 
-The **fence** of a run is the highest epoch of it that is known to be over: the higher of its stored
-fence and one below the epoch of each assignment stored for it. So the one atomic write of an assignment
-of epoch n raises the fence to n-1. An assignment that is stored already is answered again and left as it
-is; another one at or below the fence is refused, with nothing written [`epoch_floor`]. A worker that
-keeps this directory stores an assignment there before its own record, needs no record of the epoch
-before, and owes a stop to every lower epoch of the run whose record holds no completion tuple, from that
-write on. No process of the product keeps it yet: a worker still checks a resumed assignment's
-predecessor as [below](#the-workers-records), and nothing is launched by these files. The launcher's
-start, the worker's start and its `--init` each make the directory where it is missing, the worker's start
-only after all its checks.
+The **fence** of a run is the highest epoch of it that is known to be over: the highest of its stored
+fence, one below the epoch of each assignment stored for it and the epoch of each refusal of it by a
+verdict or an abort. So the one atomic write of an assignment of epoch n raises the fence to n-1. An
+assignment that is stored already is answered again and left as it is; a new one is refused, with nothing
+written, on a retired installation, where a refusal of it is stored and at or below the fence
+[`epoch_floor`]. A worker that keeps this directory stores an assignment there before its own record,
+needs no record of the epoch before, and owes a stop to every lower epoch of the run whose record holds no
+completion tuple, from that write on.
+
+A worker asks for a start with a **request number**. For a granted assignment it takes the authority lock,
+looks at the permit and at what else can bar the start (the retirement, the assignment's refusals, the
+fence, the floor), writes the next number and the permit, state `asked`, in one atomic write, and only then
+sends the request. The number is one above the permit's, so none is used twice, also after a restart
+[`request_number`]. No request follows where the permit is `consumed` or `revoked`, which it then stays,
+where something bars the start, or where something that decides it cannot be read. The permit tells three
+things apart [`unread_permit_never_unconsumed`]:
+
+| The permit | The worker |
+|---|---|
+| absent: the look says "not found" | asks |
+| a read error: a look or an opening that fails otherwise, or any error once the file is open | decides nothing, and looks again once per stop timeout |
+| damaged: read, and refused by its rules, one of another assignment, run or epoch or a newer format included | takes it for `consumed`: it asks for nothing, and the file stays |
+
+No process of the product keeps this directory's assignments or permits yet: a worker still checks a
+resumed assignment's predecessor as [below](#the-workers-records), starts an engine without a request,
+and nothing is launched by these files. The launcher's start, the worker's start and its `--init` each make
+the directory where it is missing, the worker's start only after all its checks.
 
 ### The run-dir lock
 
@@ -3578,6 +3597,11 @@ The guards of the journal and of the fencing of launches are a third inventory:
 | (J1) one launch: a frame of a connection that is not the current one was acted on | [`current_connection_only`] |
 | (J1) one launch: an epoch that is over was accepted again | [`epoch_floor`] |
 | (J1) one launch: what a run did to its own directory decided an acceptance | [`authority_outside_run`] |
+| (J1) one launch: a permit that had become `consumed` was overwritten by a new request | [`authority_lock`] |
+| (J1) one launch: a request number was used twice | [`request_number`] |
+| (J1) one launch: a request was made over a permit that could not be read | [`unread_permit_never_unconsumed`] |
+| (J1) one launch: a request was made beside a file that could not be read | [`unread_authority_bars`] |
+| (J1) one launch: a request followed from a file that a listing missed | [`listing_never_proves_absence`] |
 | service: a data frame of an earlier connection reached a call of the current one | [`current_connection_only`] |
 | leak: a credential was written into the journal | [`no_credential_journalled`] |
 

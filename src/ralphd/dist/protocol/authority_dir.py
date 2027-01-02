@@ -12,6 +12,7 @@ File                  Kind        Holds
 assignments/r/a.json  ASSIGNMENT  what an `assignment` frame gave: `ASSIGNED_FIELDS`
 permits/a.json        PERMIT      the request number and how far it got (`PERMIT_STATES`)
 refusals/r/a.json     REFUSAL     a refusal of one assignment (`REFUSAL_KINDS`)
+refusals/r/a.n.json   REFUSAL     another one beside it, n = 1, 2, ...
 fences/r.json         FENCE       the highest epoch of the run that a verdict or an abort ended
 floors/r.json         FLOOR       the lowest epoch that may still write into the run's directory
 retirement.json       RETIREMENT  the installation's retirement, with the exact list of stops
@@ -29,21 +30,32 @@ it (`AuthorityDir.locked`), and every creation, replacement and removal of a fil
 it. Only a listing under it proves that something is absent. The floor is written under the run's lock
 instead, and is looked at by its name.
 
-The fence of a run is the highest epoch of it that is known to be over: the higher of its stored fence
-and one below the epoch of each assignment stored for it. So the one write of an assignment of epoch n
-raises it to n-1, and an assignment at or below it that is not already stored is refused
-[``epoch_floor``].
+The fence of a run is the highest epoch of it that is known to be over: the highest of its stored fence,
+one below the epoch of each assignment stored for it, and the epoch of each refusal of it by a verdict
+or an abort. So the one write of an assignment of epoch n raises it to n-1, and an assignment at or below
+it that is not already stored is refused [``epoch_floor``].
+
+A new request for a start is `Held.request`: under the lock it looks at the permit and at whatever else
+can bar the start, and writes the new request number with the permit in one write, so that a permit that
+became ``consumed`` meanwhile is never overwritten [``authority_lock``] and no number is used twice
+[``request_number``]. Of the permit an absent one, a read error and a damaged one are three things
+(`Held.permit`): only "not found" is absent, a read error decides nothing, and a damaged one counts as
+``consumed`` [``unread_permit_never_unconsumed``]. Any other file that is there and cannot be read, or
+is damaged, bars what it could bar and is not overwritten [``unread_authority_bars``]; a refusal given
+again is then stored beside it (`Held.refuse`).
 """
 
 from __future__ import annotations
 
 import contextlib
 import hashlib
+import itertools
 import os
 import re
 from collections.abc import Iterator, Mapping
 from typing import Any, NamedTuple
 
+from ralphd.dist.lock import RunLock
 from ralphd.dist.protocol import codec, equality, manifest, private, seam
 from ralphd.dist.protocol.durable import (
     REAL,
@@ -59,6 +71,8 @@ AUTHORITY_DIR = os.path.join(".launcher", "authority")  # under the run root
 LOCK_FILE = "lock"
 
 PERMIT_STATES: tuple[str, ...] = ("asked", "committed", "consumed", "revoked")
+# a permit in one of these never becomes anything else
+FINAL_PERMIT_STATES: tuple[str, ...] = ("consumed", "revoked")
 REFUSAL_KINDS: tuple[str, ...] = ("verdict", "abort", "stop")
 
 # what a worker takes from an `assignment` frame, and never changes
@@ -104,10 +118,31 @@ FLOOR = Kind("floors", FLOOR_FIELDS, ("run",))
 RETIREMENT = Kind("retirement", RETIREMENT_FIELDS, ())
 
 _RECORD_NAME = re.compile(r"[0-9a-f]{64}\.json\Z")
+_REFUSAL_NAME = re.compile(r"[0-9a-f]{64}(\.[1-9][0-9]*)?\.json\Z")  # also one written beside another
+_BESIDE = re.compile(r"\.[1-9][0-9]*(?=\.json\Z)")
+
+# the reasons of an `UnreadableRecord` that say the file was not read; any other says that it was read,
+# and refused by the rules of its kind: it is damaged
+READ_ERRORS: tuple[str, ...] = ("io_error", "not_a_file", "gone")
 
 
 class Refused(Exception):
-    """An assignment that may not be stored: nothing was written."""
+    """An assignment that may not be stored, or a permit that may not be changed: nothing was written."""
+
+
+class Permit(NamedTuple):
+    """What a permit says (`Held.permit`). A damaged one is ``consumed`` and has no number."""
+
+    state: str  # of `PERMIT_STATES`
+    number: int | None
+
+
+DAMAGED_PERMIT = Permit("consumed", None)
+
+
+def _slot(path: str, slot: int) -> str:
+    """The `slot`-th file of the refusals whose first is at `path`."""
+    return f"{path[:-len('.json')]}.{slot}.json" if slot else path
 
 
 def _digest(text: str) -> str:
@@ -139,14 +174,37 @@ class AuthorityDir:
 
     def read(self, kind: Kind, **names: str) -> dict[str, Any] | None:
         """The record of `kind` that `names` name, durable, or ``None`` where there is none."""
-        return self._durable(kind, self.path_of(kind, names))
+        return self._read_at(kind, self.path_of(kind, names))
+
+    def _read_at(self, kind: Kind, path: str) -> dict[str, Any] | None:
+        record = self._file_at(kind, path)
+        self._confirm(path)  # the directory that has its name, or lacks it
+        return record
+
+    def _file_at(self, kind: Kind, path: str) -> dict[str, Any] | None:
+        """`_sound`, and what is there and cannot be read is never taken for nothing."""
+        try:
+            return self._sound(kind, path)
+        except UnreadableRecord:
+            if kind == PERMIT:
+                if seam.enabled("unread_permit_never_unconsumed"):
+                    raise
+            elif seam.enabled("unread_authority_bars"):
+                raise
+            return None
 
     def _durable(self, kind: Kind, path: str) -> dict[str, Any] | None:
+        record = self._sound(kind, path)
+        self._confirm(path)  # the directory that has its name, or lacks it
+        return record
+
+    def _sound(self, kind: Kind, path: str) -> dict[str, Any] | None:
+        """The record in the file at `path`, the file synced, its directory not yet."""
         record = read_record(path, kind.fields, self.fs)
         if record is None:
-            self._confirm(path)
             return None
-        if self.path_of(kind, record) != path:
+        home = _BESIDE.sub("", path) if kind == REFUSAL else path
+        if self.path_of(kind, record) != home:
             raise UnreadableRecord(path, "misnamed")
         try:
             fd = self.fs.open_append(path)
@@ -156,7 +214,6 @@ class AuthorityDir:
                 self.fs.close(fd)
         except OSError as exc:  # the file was read: whatever this says, it is no absence
             raise UnreadableRecord(path, "io_error", str(exc)) from None
-        self._confirm(path)
         return record
 
     def _confirm(self, path: str) -> None:
@@ -166,9 +223,9 @@ class AuthorityDir:
         except OSError as exc:
             raise UnreadableRecord(path, "io_error", str(exc)) from None
 
-    def _write(self, kind: Kind, record: Mapping[str, Any]) -> None:
+    def _write(self, kind: Kind, record: Mapping[str, Any], path: str | None = None) -> None:
         codec.decode_object(dict(record), kind.fields)  # what no reader takes is never written
-        path = self.path_of(kind, record)
+        path = path or self.path_of(kind, record)
         private.make_directories(os.path.dirname(path), fs=self.fs)
         write_record(path, record, self.fs)
 
@@ -177,13 +234,16 @@ class AuthorityDir:
         """Hold the authority lock for the block, waiting while another holds it. It is not taken twice
         by one holder, and no run's lock and no answer is waited for inside."""
         private.make_directories(self.path, fs=self.fs)
-        lock = self.fs.lock_file(os.path.join(self.path, LOCK_FILE))
         held = Held(self)
+        # held from the check that decides until the write that rests on it
+        if seam.enabled("authority_lock"):
+            held.lock = self.fs.lock_file(os.path.join(self.path, LOCK_FILE))
         try:
             yield held
         finally:
             held.authority = None  # nothing is done with it afterwards
-            self.fs.unlock(lock)
+            if held.lock is not None:
+                self.fs.unlock(held.lock)
 
     def floor(self, run: str) -> int | None:
         """The stored floor of `run`, looked at by its name, with no lock taken."""
@@ -203,6 +263,7 @@ class Held:
 
     def __init__(self, authority: AuthorityDir) -> None:
         self.authority: AuthorityDir | None = authority
+        self.lock: RunLock | None = None
 
     def _holding(self) -> AuthorityDir:
         if self.authority is None:
@@ -213,19 +274,113 @@ class Held:
         return self._holding().read(kind, **names)
 
     def write(self, kind: Kind, record: Mapping[str, Any]) -> None:
-        """Replace the record of `kind` that `record` names, in one atomic durable write. Not a floor."""
+        """Replace the record of `kind` that `record` names, in one atomic durable write. Not a floor.
+
+        What is there and cannot be read is `UnreadableRecord` and stays. `Refused` for a permit that is
+        ``consumed`` or ``revoked`` and would become something else.
+        """
         if kind == FLOOR:
             raise RuntimeError("a floor is written under its run's lock")
-        self._holding()._write(kind, record)
+        authority = self._holding()
+        names = {name: record[name] for name in kind.names}
+        if kind == PERMIT:
+            there = self.permit(record["run"], record["epoch"], record["assignment"])
+            if there is not None and there.number is None:
+                raise UnreadableRecord(authority.path_of(kind, record), "damaged")
+            if there is not None and there.state in FINAL_PERMIT_STATES and authority.read(kind, **names) != record:
+                raise Refused(f"the permit of {record['assignment']} is {there.state} and stays so")
+        else:
+            authority.read(kind, **names)
+        authority._write(kind, record)
+
+    def permit(self, run: str, epoch: int, assignment: str) -> Permit | None:
+        """What the permit of the assignment says: ``None`` where there is none. A read error is
+        `UnreadableRecord`: nothing is decided by it. One that was read and is refused, one of another
+        run or epoch among them, is `DAMAGED_PERMIT`."""
+        authority = self._holding()
+        try:
+            record = authority.read(PERMIT, assignment=assignment)
+            if record is not None and (record["run"], record["epoch"]) != (run, epoch):
+                if seam.enabled("unread_permit_never_unconsumed"):
+                    raise UnreadableRecord(authority.path_of(PERMIT, record), "misnamed")
+                record = None
+        except UnreadableRecord as exc:
+            if exc.reason in READ_ERRORS:
+                raise
+            return DAMAGED_PERMIT
+        return None if record is None else Permit(record["state"], record["number"])
+
+    def refusals(self, run: str, assignment: str) -> list[dict[str, Any]]:
+        """The refusals stored of the assignment, those written beside another included. Whatever of the
+        run's refusals cannot be read is `UnreadableRecord`: it could be one of this assignment."""
+        return [refusal for refusal in self.listed(REFUSAL, run) if refusal["assignment"] == assignment]
+
+    def refuse(self, refusal: Mapping[str, Any]) -> str:
+        """Store a refusal, and say where it stands. Nothing is overwritten: where the assignment has a
+        refusal that cannot be read, or that says something else, this one is written beside it."""
+        authority = self._holding()
+        codec.decode_object(dict(refusal), REFUSAL_FIELDS)
+        first = authority.path_of(REFUSAL, refusal)
+        for slot in itertools.count():
+            path = _slot(first, slot)
+            if not is_there(path, authority.fs):  # looked at by its name
+                break
+            try:
+                stored = authority._file_at(REFUSAL, path)
+            except UnreadableRecord:
+                continue  # it stays as it is
+            authority._confirm(path)  # where the directory fails, nothing is written into it
+            if stored is None:
+                break
+            if stored == dict(refusal):
+                return path
+        authority._write(REFUSAL, refusal, path)
+        return path
+
+    def bar(self, run: str, epoch: int, assignment: str) -> str | None:
+        """What beside its permit bars a start of the assignment: ``retirement``, ``refusal``, ``fence``
+        or ``floor``, ``None`` for nothing. What of these cannot be read is `UnreadableRecord`."""
+        if self.read(RETIREMENT) is not None:
+            return "retirement"
+        if self.refusals(run, assignment):
+            return "refusal"
+        if epoch <= self.fence(run):
+            return "fence"
+        floor = self._holding().floor(run)
+        return "floor" if floor is not None and epoch < floor else None
+
+    def request(self, run: str, assignment: str) -> dict[str, Any] | None:
+        """A new request for a start (P.5.6): write its number and the permit in one atomic write, and say
+        what the request names, its run, assignment, epoch and number. It is durable when this returns,
+        and only then is it sent.
+
+        ``None``, with nothing written, where none may be made: the assignment is not stored here, its
+        permit is ``consumed`` or ``revoked``, or something bars its start (`bar`). `UnreadableRecord`
+        where something that decides it was not read: nothing is decided, and it is looked at again.
+        """
+        assigned = self.read(ASSIGNMENT, run=run, assignment=assignment)
+        if assigned is None:
+            return None
+        epoch = assigned["epoch"]
+        permit = self.permit(run, epoch, assignment)
+        if permit is not None and permit.state in FINAL_PERMIT_STATES:
+            return None
+        if self.bar(run, epoch, assignment) is not None:
+            return None
+        # each request of the assignment has a number of its own, which the permit keeps
+        number = permit.number + 1 if permit is not None and seam.enabled("request_number") else 1
+        request = {"run": run, "assignment": assignment, "epoch": epoch, "number": number}
+        self.write(PERMIT, {**request, "state": "asked", "reason": None})
+        return request
 
     def listed(self, kind: Kind, run: str) -> list[dict[str, Any]]:
         """Every record of `kind` stored for `run`, each durable; of a kind that has a directory per
         run (`ASSIGNMENT`, `REFUSAL`). A listing that fails, and a record in it that cannot be read,
-        is `UnreadableRecord`."""
+        is `UnreadableRecord`. The lock shuts the writers out for it, so what it lacks is absent."""
         authority = self._holding()
         directory = os.path.dirname(authority.path_of(kind, {"run": run, "assignment": ""}))
         try:
-            names = authority.fs.list_dir(directory)
+            names = self._names(directory)
         except FileNotFoundError as exc:
             if is_there(directory, authority.fs):  # a link that points nowhere is no absence
                 raise UnreadableRecord(directory, "io_error", str(exc)) from None
@@ -233,9 +388,15 @@ class Held:
         except OSError as exc:
             raise UnreadableRecord(directory, "io_error", str(exc)) from None
         records = []
-        for name in sorted(name for name in names if _RECORD_NAME.match(name)):
+        pattern = _REFUSAL_NAME if kind == REFUSAL else _RECORD_NAME
+        for name in sorted(name for name in names if pattern.match(name)):
             path = os.path.join(directory, name)
-            record = authority._durable(kind, path)
+            try:
+                record = authority._durable(kind, path)
+            except UnreadableRecord:
+                if seam.enabled("unread_authority_bars"):
+                    raise
+                continue
             if record is None:  # nothing is removed without the lock
                 raise UnreadableRecord(path, "gone")
             records.append(record)
@@ -243,11 +404,24 @@ class Held:
             authority._confirm(os.path.join(directory, ""))
         return records
 
+    def _names(self, directory: str) -> list[str]:
+        authority = self._holding()
+        # a listing beside a replacement can miss the file: only one under the lock, which every writer
+        # of the files listed here takes, shows that a file is absent
+        if seam.enabled("listing_never_proves_absence") or self.lock is None:
+            return authority.fs.list_dir(directory)
+        authority.fs.unlock(self.lock)
+        try:
+            return authority.fs.list_dir(directory)
+        finally:
+            self.lock = authority.fs.lock_file(os.path.join(authority.path, LOCK_FILE))
+
     def fence(self, run: str) -> int:
         """The highest epoch of `run` that is known to be over, ``0`` for none."""
         stored = self.read(FENCE, run=run)
         below = [assigned["epoch"] - 1 for assigned in self.listed(ASSIGNMENT, run)]
-        return max([0 if stored is None else stored["epoch"], *below])
+        ended = [refusal["epoch"] for refusal in self.listed(REFUSAL, run) if refusal["kind"] != "stop"]
+        return max([0 if stored is None else stored["epoch"], *below, *ended])
 
     def raise_fence(self, run: str, epoch: int) -> None:
         """Store that `epoch` of `run` is over, as a verdict or an abort of it says."""
@@ -259,10 +433,13 @@ class Held:
         """Store an assignment, which raises its run's fence to the epoch below its own.
 
         One that is stored already is left as it is. `Refused`, with nothing written, for another one
-        under the same assignment id and for an epoch at or below the fence. Whatever of the run cannot
-        be read is `UnreadableRecord`: it could bar this one.
+        under the same assignment id, for one that was refused, on a retired installation and for an
+        epoch at or below the fence. Whatever of the run, or a retirement, cannot be read is
+        `UnreadableRecord`: it could bar this one.
         """
         run, epoch, assignment = assigned["run"], assigned["epoch"], assigned["assignment"]
+        retired = self.read(RETIREMENT)
+        refused = self.refusals(run, assignment)
         fence = self.fence(run)
         stored = self.read(ASSIGNMENT, run=run, assignment=assignment)
         if stored is not None:
@@ -271,6 +448,10 @@ class Held:
             ):
                 raise Refused(f"assignment {assignment} is stored otherwise")
             return
+        if retired is not None:
+            raise Refused("the installation is retired")
+        if refused:
+            raise Refused(f"assignment {assignment} was refused")
         if epoch <= fence and seam.enabled("epoch_floor"):
             raise Refused(f"epoch {epoch} of run {run} is over: its fence is {fence}")
         self.write(ASSIGNMENT, {name: assigned[name] for name in ASSIGNED_FIELDS})

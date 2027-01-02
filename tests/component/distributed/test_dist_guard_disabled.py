@@ -301,6 +301,16 @@ NOMINATED_WAVE: dict[tuple[str, str], str] = {
 
 # the guards of the journal and of fencing, in the same columns
 NOMINATED_FENCING: dict[tuple[str, str], str] = {
+    ("authority_lock", "a_permit_consumed_during_a_request"):
+        "J1: a consumed permit was overwritten",
+    ("request_number", "a_restart_between_two_grants"):
+        "J1: a request number was used twice",
+    ("unread_permit_never_unconsumed", "a_damaged_permit_at_a_new_grant"):
+        "J1: a request was made over a permit that counts as consumed",
+    ("unread_authority_bars", "a_damaged_refusal_at_a_grant"):
+        "J1: a request was made although a refusal could not be read",
+    ("listing_never_proves_absence", "a_refusal_beside_a_replacement"):
+        "J1: a request followed from a refusal that a listing missed",
     ("authority_outside_run", "a_run_that_empties_its_directory"):
         "J1: what a run did to its own directory let a settled epoch be accepted",
     ("epoch_floor", "a_settled_epoch_after_a_later_one"):

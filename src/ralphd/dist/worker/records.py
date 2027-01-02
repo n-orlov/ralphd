@@ -1182,6 +1182,16 @@ class WorkerRecords:
         """
         return await self.serializer.write(lambda: self._accept(frame))
 
+    def _number_request(self, run: str, assignment: str) -> dict[str, Any] | None:
+        with self.authority.locked() as held:
+            return held.request(run, assignment)
+
+    async def number_request(self, run: str, assignment: str) -> dict[str, Any] | None:
+        """A new request for a start of an assignment, its number and permit durable in the authority
+        directory before it is given (`authority_dir.Held.request`); ``None`` where none may be made.
+        `OSError` or `UnreadableRecord` where nothing is decided."""
+        return await self.serializer.write(lambda: self._number_request(run, assignment))
+
     def _store_authority(self, assigned: Mapping[str, Any]) -> None:
         with self.authority.locked() as held:
             try:

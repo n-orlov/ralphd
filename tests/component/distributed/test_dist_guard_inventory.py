@@ -244,6 +244,7 @@ no_token_per_restart mint writes a_restart_after_the_mark
 
 # the guards of the journal and of fencing, in OUTSIDE's columns
 FENCING = """
+authority_lock J1 permit a_permit_consumed_during_a_request
 authority_outside_run J1 authority_dir a_run_that_empties_its_directory
 classify_before_write catalogue_missing table a_torn_tail_beside_a_missing_catalogue
 controller_time drain time a_wall_clock_set_back
@@ -256,12 +257,16 @@ format_value_read upgrade_needs_drain refusals b1s_mark_beside_an_unfinished_rec
 journal_first drain ledger a_kill_where_the_mark_is_replaced
 journal_repeats_catalogue drain ledger counted_refusals_between_changes
 journal_lock controller_locked closed a_second_controller_on_the_journal
+listing_never_proves_absence J1 permit a_refusal_beside_a_replacement
 mark_before_effect drain ledger two_changes_and_their_frames
 no_credential_journalled leak ledger a_token_made_through_the_ledger
 offline_same_table journal_rolled_back table a_rolled_back_journal
 predecessor_fits catalogue_old table a_catalogue_the_last_entry_does_not_fit
+request_number J1 permit a_restart_between_two_grants
 second_change_fatal drain ledger a_second_decision_that_raises
 tried_before_journal drain ledger a_change_the_catalogue_refuses
+unread_authority_bars J1 permit a_damaged_refusal_at_a_grant
+unread_permit_never_unconsumed J1 permit a_damaged_permit_at_a_new_grant
 unreadable_mark_refuses mark_unreadable table init_beside_a_damaged_mark
 """
 

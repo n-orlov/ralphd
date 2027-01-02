@@ -896,11 +896,29 @@ CALLS: dict[str, str] = {
     " WorkerRecords._store_authority",
     # the authority directory, of a worker that keeps one
     "worker.records.WorkerRecords._store_authority": "protocol.authority_dir.Held.assign",
-    "protocol.authority_dir.Held.assign": "Held.fence Held.read protocol.equality.same_assignment !epoch_floor",
+    "protocol.authority_dir.Held.assign":
+        "Held.fence Held.read Held.refusals protocol.equality.same_assignment !epoch_floor",
     "protocol.authority_dir.Held.fence": "Held.read Held.listed",
     "protocol.authority_dir.Held.read": "protocol.authority_dir.AuthorityDir.read",
-    "protocol.authority_dir.AuthorityDir.read": "AuthorityDir.path_of AuthorityDir._durable",
+    "protocol.authority_dir.Held.refusals": "Held.listed",
+    "protocol.authority_dir.Held.listed": "Held._names !unread_authority_bars",
+    "protocol.authority_dir.Held._names": "!listing_never_proves_absence",
+    "protocol.authority_dir.AuthorityDir.read": "AuthorityDir.path_of AuthorityDir._read_at",
+    "protocol.authority_dir.AuthorityDir._read_at": "AuthorityDir._file_at",
+    "protocol.authority_dir.AuthorityDir._file_at": "!unread_permit_never_unconsumed !unread_authority_bars",
     "protocol.authority_dir.AuthorityDir.path_of": "!authority_outside_run",
+    "protocol.authority_dir.AuthorityDir.locked": "!authority_lock",
+    # a request for a start, of a worker that keeps one
+    "worker.launch.Launches._ask": "worker.records.WorkerRecords.number_request",
+    "worker.records.WorkerRecords.number_request":
+        "WorkerRecords._number_request worker.serializer.Serializer.write",
+    "worker.records.WorkerRecords._number_request":
+        "protocol.authority_dir.AuthorityDir.locked protocol.authority_dir.Held.request",
+    "protocol.authority_dir.Held.request":
+        "Held.read Held.permit Held.bar Held.write !request_number",
+    "protocol.authority_dir.Held.permit": "protocol.authority_dir.AuthorityDir.read !unread_permit_never_unconsumed",
+    "protocol.authority_dir.Held.bar": "Held.read Held.refusals Held.fence",
+    "protocol.authority_dir.Held.write": "protocol.authority_dir.AuthorityDir.read Held.permit",
     "worker.session.Session._link_acked": "Session._arm",
     "worker.session.Session._event_acked": "Session._committed Session._arm",
     "worker.session.Session._committed": "Session._refuse_position !ack_range_check",
@@ -944,7 +962,7 @@ CALLS: dict[str, str] = {
     "worker.records.WorkerRecords._move": "protocol.equality.same_tuple",
     "worker.completion.construct": "!never_started_tuple !completion_built_from_evidence",
     "worker.launch.Launches.run": "Launches.start_pending",
-    "worker.launch.Launches.start_pending": "worker.records.superseded !no_start_without_frame",
+    "worker.launch.Launches.start_pending": "worker.records.superseded Launches._ask !no_start_without_frame",
     # -- the launcher --
     "launcher.server.main": "check_directories serve_forever launcher.launcher.Launcher.open",
     "launcher.server.check_directories": "protocol.private.problem",
@@ -1296,7 +1314,8 @@ ENTRIES: dict[str, str] = {
         "prefix_verified_before_send record_equality",
     # launches
     "worker.launch.Launches.run":
-        "epoch_check no_start_without_frame",
+        "authority_lock epoch_check listing_never_proves_absence no_start_without_frame request_number "
+        "unread_authority_bars unread_permit_never_unconsumed",
     # the launcher process
     "launcher.server.main":
         "abort_effect_per_id format_value_read launcher_probe_serialized launcher_scoped launcher_start_reconcile "

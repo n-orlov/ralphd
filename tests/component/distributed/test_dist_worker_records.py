@@ -31,6 +31,7 @@ from ralphd.dist.controller.ledger import Ledger
 from ralphd.dist.controller.manifest_transition import apply_hello
 from ralphd.dist.lock import try_lock_directory
 from ralphd.dist.protocol import seam, upgrade
+from ralphd.dist.protocol.authority_dir import AuthorityDir
 from ralphd.dist.protocol.durable import UnreadableRecord
 from ralphd.dist.store import catalogue as store
 from ralphd.dist.worker import records as layout
@@ -343,6 +344,16 @@ def _require_format_of_a_drained(records):
     return records.require_format()
 
 
+def _number_a_request(records):
+    # it numbers requests in an authority directory, which holds the assignment already
+    root = Path(records.state_dir).parent / "runs"
+    root.mkdir(mode=0o700)
+    with AuthorityDir(root).locked() as held:
+        held.assign(FRAME)
+    records.authority = AuthorityDir(root, fs=records.fs)
+    return records.number_request(FRAME["run"], FRAME["assignment"])
+
+
 WRITES = {
     "bind": lambda r: r.bind(manifests.CATALOGUE, 30),
     "see_generation": lambda r: r.see_generation(30),
@@ -365,6 +376,7 @@ WRITES = {
     "record_source": lambda r: r.record_source("run-1", 1, "1", "2"),
     "require_format": lambda r: _require_format_of_a_drained(r),
     "drop_trim_leftovers": lambda r: _drop_a_trim_leftover(r),
+    "number_request": lambda r: _number_a_request(r),
 }
 READS = {
     "binding": (),

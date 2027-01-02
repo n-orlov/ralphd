@@ -423,6 +423,7 @@ WAVE_GUARDS: dict[str, tuple[Witness, ...]] = {
 }
 
 FENCING_GUARDS: dict[str, tuple[Witness, ...]] = {
+    "authority_lock": (_row("permit", "authority_lock", "a_permit_consumed_during_a_request", "J1"),),
     "authority_outside_run": (
         _row("authority_dir", "authority_outside_run", "a_run_that_empties_its_directory", "J1"),
     ),
@@ -447,6 +448,9 @@ FENCING_GUARDS: dict[str, tuple[Witness, ...]] = {
         ),
     ),
     "journal_first": (_row("ledger", "journal_first", "a_kill_where_the_mark_is_replaced", DRAIN),),
+    "listing_never_proves_absence": (
+        _row("permit", "listing_never_proves_absence", "a_refusal_beside_a_replacement", "J1"),
+    ),
     "journal_repeats_catalogue": (
         _row("ledger", "journal_repeats_catalogue", "counted_refusals_between_changes", DRAIN),
     ),
@@ -474,6 +478,9 @@ FENCING_GUARDS: dict[str, tuple[Witness, ...]] = {
             codes=("mark_unreadable",)
         ),
     ),
+    "request_number": (_row("permit", "request_number", "a_restart_between_two_grants", "J1"),),
+    "unread_authority_bars": (_row("permit", "unread_authority_bars", "a_damaged_refusal_at_a_grant", "J1"),),
+    "unread_permit_never_unconsumed": (_row("permit", "unread_permit_never_unconsumed", "a_damaged_permit_at_a_new_grant", "J1"),),
 }
 
 GUARDS: dict[str, tuple[Witness, ...]] = {**P_GUARDS, **WAVE_GUARDS, **FENCING_GUARDS}

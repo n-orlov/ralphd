@@ -7,17 +7,23 @@ start each granted ``pending`` record, again after a backoff for as long as the 
 taken the request. A start is idempotent, so a lost reply is asked again. A record of an older epoch
 than another of its run is never started [``epoch_check``]. A frame of a resumed assignment
 takes the authority back until its predecessor is checked (``ralphd.dist.worker.session``).
+
+With a `start_request` (PRD P.5.6), which no process of the product passes yet, the worker asks for a
+start instead: for each granted ``pending`` record it writes a new request number and the permit in the
+authority directory and only then sends the request. A grant asks once. A read error there decides
+nothing and is looked at again once per `look_again`, the stop timeout.
 """
 
 from __future__ import annotations
 
 import asyncio
+import functools
 import sys
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
 from ralphd.dist.protocol import codec, seam
-from ralphd.dist.protocol.clock import Clock
+from ralphd.dist.protocol.clock import Clock, Timer
 from ralphd.dist.protocol.durable import UnreadableRecord
 from ralphd.dist.worker.launcher_client import LauncherMismatch
 from ralphd.dist.worker.records import ScanFailed, WorkerRecords, superseded
@@ -38,14 +44,20 @@ class Launches:
         clock: Clock,
         delay: Callable[[int], float],
         taken: Callable[[str], None] = lambda assignment: None,
+        start_request: Callable[[Mapping[str, Any]], Awaitable[None]] | None = None,
+        look_again: float = 30.0,
     ) -> None:
         """`delay(n)` is the wait before asking again after `n` failed passes in a row. `taken` is
-        told of each start the launcher takes."""
+        told of each start the launcher takes. `start_request` sends a request for a start, its run,
+        assignment, epoch and number; with it `store` keeps an authority directory."""
         self.store = store
         self.request = request
         self.clock = clock
         self.delay = delay
         self.taken = taken
+        self.start_request = start_request
+        self.look_again = look_again
+        self._looks: dict[str, Timer] = {}  # assignment -> the next look after a read error
         self._authority: set[str] = set()  # assignment ids, this process's alone
         self._taken: set[str] = set()  # those the launcher answered since they were granted
         self._wake = asyncio.Event()
@@ -54,11 +66,44 @@ class Launches:
         """Launch authority for `assignment`, from a frame of the current welcomed link."""
         self._authority.add(assignment)
         self._taken.discard(assignment)
+        self._forget_look(assignment)
         self._wake.set()
 
     def revoke(self, assignment: str) -> None:
         """Give up launch authority for `assignment`, until a frame grants it again."""
         self._authority.discard(assignment)
+        self._forget_look(assignment)
+
+    def _forget_look(self, assignment: str) -> None:
+        if timer := self._looks.pop(assignment, None):
+            timer.cancel()
+
+    def _look(self, assignment: str) -> None:
+        self._looks.pop(assignment, None)
+        self._taken.discard(assignment)
+        self._wake.set()
+
+    async def _ask(self, record: Mapping[str, Any]) -> bool:
+        """One request for a start of `record`'s assignment (PRD P.5.6); false where the request is
+        still to be sent."""
+        assignment = record["assignment"]
+        try:
+            request = await self.store.number_request(record["run"], assignment)
+        except (OSError, UnreadableRecord) as exc:  # nothing is decided by it
+            print(f"worker: no request for {assignment}: {exc}", file=sys.stderr, flush=True)
+            self._taken.add(assignment)
+            self._looks[assignment] = self.clock.call_later(
+                self.look_again, functools.partial(self._look, assignment)
+            )
+            return True
+        if request is not None:
+            try:
+                await self.start_request(request)
+            except (OSError, EOFError) as exc:
+                print(f"worker: the request for {assignment} was not sent: {exc}", file=sys.stderr, flush=True)
+                return False
+        self._taken.add(assignment)
+        return True
 
     async def run(self) -> None:
         """Start what there is authority to start, at once and at each grant, until cancelled."""
@@ -99,6 +144,9 @@ class Launches:
             except _UNREADABLE as exc:
                 print(f"worker: the record of {assignment} cannot be read: {exc}", file=sys.stderr, flush=True)
                 done = False
+                continue
+            if self.start_request is not None:
+                done = await self._ask(record) and done
                 continue
             message = {
                 "verb": "start",

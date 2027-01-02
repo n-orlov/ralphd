@@ -39,17 +39,24 @@ One judge decides every pair, whatever the uses are:
 
 A use is an attempt that may raise, and a sign that it did its work. This package may not import the
 worker's records, so `World` carries them, and what makes them anew.
+
+The authority directory of a node is not the worker's alone, and its two writes of a launch are here: a
+request for a start, which writes the permit, and a refusal (`AUTHORITY_ITEMS`). No request number is used
+twice, so the next request after a failed one may pass over the number that the failed one left (a use's
+`between`).
 """
 
 from __future__ import annotations
 
 import errno
+import hashlib
 import os
 import stat
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field, is_dataclass
 from typing import Any, NamedTuple
 
+from ralphd.dist.protocol import authority_dir, codec
 from ralphd.dist.protocol.durable import Filesystem, is_temporary
 from ralphd.testing.distfake.faults import STOPPED
 
@@ -265,6 +272,14 @@ class PairFilesystem(Filesystem):
         self._files[path] = _File(self._made)
         return self._opened(path, self._files[path])
 
+    def lock_file(self, path: str) -> str:
+        """Nothing else is in this memory to wait for; taking the lock can fail all the same."""
+        self._try("lock_file", path)
+        return path
+
+    def unlock(self, lock: str) -> None:
+        pass
+
     def lstat(self, path: str) -> os.stat_result:
         self._try("lstat", path)
         if path not in self._files:
@@ -455,6 +470,9 @@ class Use:
     did: Callable[[World], bool]  # whether an attempt, this one or one before, did what the use is for
     appends: bool = False  # whether it appends to a buffer: only then may a refused attempt change one
     reads_back: bool = False  # whether it reads a record again after it made it durable
+    # whether `found` of a file is on the way from `was` to `wanted`, where a failed attempt may leave
+    # what is neither: (was, found, wanted)
+    between: Callable[[bytes | None, bytes | None, bytes | None], bool] | None = None
 
 
 def _faults(fs: PairFilesystem) -> list[Fault]:
@@ -488,7 +506,8 @@ def _on_the_way(found: bytes, was: bytes, wanted: bytes) -> bool:
 
 
 def left_wrong(
-    before: dict[str, bytes], now: dict[str, bytes], after: dict[str, bytes], appends: bool
+    before: dict[str, bytes], now: dict[str, bytes], after: dict[str, bytes], appends: bool,
+    between: Callable[[bytes | None, bytes | None, bytes | None], bool] | None = None,
 ) -> list[str]:
     """The files that an attempt which a failure ended left neither as they were in `before`, nor as they
     are `after` the use succeeds. A file that is appended to may be on the way there, by the attempt of a
@@ -497,7 +516,7 @@ def left_wrong(
     wrong = []
     for path in before.keys() | now.keys():
         was, found, wanted = before.get(path), now.get(path), after.get(path)
-        if found in (was, wanted):
+        if found in (was, wanted) or (between is not None and between(was, found, wanted)):
             continue
         if not (appends and path.endswith(APPENDED) and found is not None
                 and _on_the_way(found, _whole(path, was), wanted or b"")):
@@ -526,7 +545,8 @@ def _itself(value: Any) -> Any:
 
 def _state(world: World) -> Any:
     """All that a later attempt can depend on."""
-    records = {name: value for name, value in vars(world.records).items() if name not in ("fs", "serializer")}
+    left_out = ("fs", "serializer", "authority")
+    records = {name: value for name, value in vars(world.records).items() if name not in left_out}
     of = {name: world.shown.get(type(value), _itself)(value) for name, value in world.of.items()}
     return _plain([records, of, world.fs.state(), [what for what, _ in world.claims], world.fs.wrong])
 
@@ -556,7 +576,7 @@ async def run_pairs(
         before = world.fs.files()
         await _attempt(world, first, fault)
         assert world.fs.fired, f"{fault}: it never came"
-        wrong = left_wrong(before, world.fs.files(), done, first.appends)
+        wrong = left_wrong(before, world.fs.files(), done, first.appends, first.between)
         assert not wrong, f"{fault}: a file is not as it was: {wrong}"
         return world
 
@@ -564,7 +584,7 @@ async def run_pairs(
         """Let everything succeed, after an attempt from `before` in which a failure came."""
         left = world.fs.files()
         assert not await _attempt(world, then) and then.did(world), f"{name}: the next attempt does not succeed"
-        wrong = left_wrong(before, left, world.fs.files(), then.appends)
+        wrong = left_wrong(before, left, world.fs.files(), then.appends, then.between)
         assert not wrong, f"{name}: a file is not as it was: {wrong}"
         assert not world.fs.wrong, f"{name}: {world.fs.wrong}"
         lost = [what for what, claim in world.claims if not claim(world.fs.durable)]
@@ -606,3 +626,126 @@ async def run_pairs(
             await other(world)
             await judged(world, name, before)
     return count
+
+
+# ---- the authority directory: a failed permit or refusal write --------------------------------------
+# The worlds here have an `authority_dir.AuthorityDir` as their records.
+
+RUN = "run-1"
+ASSIGNMENT = "a-1"
+RUN_ROOT = "runs"  # under the world's root
+
+
+def _assigned(run: str, assignment: str) -> dict[str, Any]:
+    text = '{"task":"t"}'
+    return {
+        "run": run, "assignment": assignment, "job": "j-1", "epoch": 1, "node": "node-a",
+        "installation": "i-1", "catalogue": "c-1", "generation": 1, "payload": text,
+        "sha256": hashlib.sha256(text.encode()).hexdigest(),
+    }
+
+
+def _refusal(kind: str) -> dict[str, Any]:
+    return {"run": RUN, "assignment": ASSIGNMENT, "epoch": 1, "kind": kind}
+
+
+def _refusals(world: World, refusal: Mapping[str, Any]) -> list[str]:
+    """The files that hold `refusal`."""
+    wanted = codec.canonical_dumps(dict(refusal))
+    return sorted(path for path, data in world.fs.files().items() if data == wanted)
+
+
+def _numbered(path: str, number: int) -> Claim:
+    def claim(read: Callable[[str], bytes | None]) -> bool:
+        data = read(path)
+        return data is not None and codec.decode(data)["number"] >= number
+
+    return claim
+
+
+def _passed_over(was: bytes | None, found: bytes | None, wanted: bytes | None) -> bool:
+    """Whether `found` is the permit with a number that a failed request left: one above that of `was`
+    and below that of `wanted`, and in all else `wanted`."""
+    if found is None or wanted is None:
+        return False
+    one, last = codec.decode(found), codec.decode(wanted)
+    least = 0 if was is None else codec.decode(was).get("number", 0)
+    number = one.pop("number", 0)
+    return least < number < last.pop("number", 0) and one == last
+
+
+async def _request(world: World) -> None:
+    world.of.pop("requested", None)
+    with world.records.locked() as held:
+        request = held.request(RUN, ASSIGNMENT)
+    if request is not None:  # the number is sent now
+        path = world.records.path_of(authority_dir.PERMIT, request)
+        world.say(f"request {request['number']} sent", _numbered(path, request["number"]), path)
+    world.of["requested"] = True
+
+
+def _refuse(kind: str) -> Use:
+    refusal = _refusal(kind)
+
+    async def attempt(world: World) -> None:
+        world.of.pop(kind, None)
+        with world.records.locked() as held:
+            path = held.refuse(refusal)
+        wanted = codec.canonical_dumps(refusal)
+        world.say(f"{kind} refusal taken", lambda read: any(read(one) == wanted for one in _refusals(world, refusal)), path)
+        world.of[kind] = True
+
+    return Use(attempt, lambda world: world.of.get(kind, False))
+
+
+AUTHORITY_ITEMS: dict[str, Use] = {
+    "request": Use(_request, lambda world: world.of.get("requested", False), between=_passed_over),
+    "refusal": _refuse("abort"),
+}
+
+
+class _OwnedFilesystem(PairFilesystem):
+    """The directories below the root are this user's, so that the entry of one that a failed try made is
+    synced again (``private.make_directories``)."""
+
+    def lstat(self, path: str) -> os.stat_result:
+        found = super().lstat(path)
+        if path == self.root or not stat.S_ISDIR(found.st_mode):
+            return found
+        return os.stat_result((found.st_mode, 0, 0, 1, os.geteuid(), 0, 0, 0, 0, 0))
+
+
+async def _stored(root: str, *before: str) -> World:
+    """A node with one assignment stored, after each of `before`: ``asked``, a request made, or ``refused``,
+    a refusal by a stop."""
+    fs = _OwnedFilesystem(root)
+    fs.make_dir(os.path.join(root, RUN_ROOT))
+    fs.fsync_dir(root)
+    authority = authority_dir.AuthorityDir(os.path.join(root, RUN_ROOT), fs=fs)
+    with authority.locked() as held:
+        held.assign(_assigned(RUN, ASSIGNMENT))
+        if "asked" in before:
+            assert held.request(RUN, ASSIGNMENT)
+        if "refused" in before:
+            held.refuse(_refusal("stop"))
+    return World(authority, fs, lambda fs: authority_dir.AuthorityDir(authority.run_root, fs=fs))
+
+
+AUTHORITY_WORLDS: dict[str, tuple[str, ...]] = {"stored": (), "asked": ("asked",), "refused": ("refused",)}
+
+
+def authority_world(name: str, root: str) -> Callable[[], Awaitable[World]]:
+    """What makes the world of that name (`AUTHORITY_WORLDS`), at `root` of its filesystem."""
+
+    async def make() -> World:
+        return await _stored(root, *AUTHORITY_WORLDS[name])
+
+    return make
+
+
+async def another_assignment(world: World) -> None:
+    """What another run, whose files are well, does meanwhile."""
+    with world.records.locked() as held:
+        held.assign(_assigned("run-9", "a-9"))
+        request = held.request("run-9", "a-9")
+    assert request is not None, "the other run's request was not made"

@@ -1,0 +1,689 @@
+"""The permit, the request number and the authority lock (PRD P.5.6, P.5.7, P.6), as the worker uses them.
+
+For each granted record the worker writes, under the authority lock, a new request number and the permit in
+one write, and only then sends. No process of the product does so yet: here the worker's `Launches` is
+given something that sends.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import errno
+import os
+import threading
+from pathlib import Path
+
+import pytest
+
+from ralphd.testing.distfake import needs
+
+needs.require_websockets()
+
+from ralphd.dist.lock import try_lock_file, wait_lock_file
+from ralphd.dist.protocol import authority_dir, codec
+from ralphd.dist.protocol.authority_dir import AuthorityDir
+from ralphd.dist.protocol.durable import REAL, Filesystem, UnreadableRecord
+from ralphd.dist.worker.launch import Launches
+from ralphd.dist.worker.records import WorkerRecords
+from ralphd.testing.distfake import manifests
+from ralphd.testing.distfake.clock import FakeClock
+from ralphd.testing.distfake.faults import FaultingFilesystem
+from ralphd.testing.distfake.fs import RecordingFilesystem
+from tests.component.distributed import journalled
+from tests.component.distributed.test_dist_authority_dir import authority_of, files
+from tests.event_wait import scaled
+
+pytestmark = pytest.mark.component
+
+RUN = "run-1"
+ID = "a-1"
+STOP_TIMEOUT = 30.0
+NAMES = {"run": RUN, "epoch": 1, "assignment": ID}
+
+
+def permit(state: str, number: int = 1, **other) -> dict:
+    return {**NAMES, "number": number, "state": state, "reason": "abort" if state == "revoked" else None, **other}
+
+
+class Node:
+    """A worker with one accepted assignment, whose `Launches` asks for starts."""
+
+    def __init__(self, tmp_path: Path, fs: Filesystem = REAL) -> None:
+        self.tmp_path = tmp_path
+        self.fs = fs
+        self.authority = authority_of(tmp_path, fs)
+        (tmp_path / "state").mkdir(mode=0o700)
+        self.clock = FakeClock()
+        self.sent: list[dict] = []
+        self.started: list[dict] = []  # what went a1's way
+        self.on_send = lambda request: None
+        self.restart()
+
+    def restart(self) -> None:
+        """A new process over the same files, with no grant."""
+        self.records = journalled.opened(WorkerRecords(self.tmp_path / "state", fs=self.fs, authority=self.authority))
+        self.launches = Launches(
+            store=self.records, request=self._start, clock=self.clock, delay=float,
+            start_request=self._send, look_again=STOP_TIMEOUT,
+        )
+
+    async def accept(self) -> Node:
+        await self.records.bind(manifests.CATALOGUE, 5)
+        await self.records.accept(manifests.assignment_frame(1))
+        return self
+
+    async def _start(self, message: dict) -> dict:
+        self.started.append(message)
+        return {"ok": True}
+
+    async def _send(self, request: dict) -> None:
+        self.on_send(request)
+        self.sent.append(request)
+
+    async def granted(self) -> list[int]:
+        """The numbers of the requests that one new grant brings."""
+        before = len(self.sent)
+        journalled.launch_grant(self.launches, ID)
+        assert await self.launches.start_pending()
+        return [request["number"] for request in self.sent[before:]]
+
+    def path(self, kind: authority_dir.Kind) -> Path:
+        return Path(self.authority.path_of(kind, NAMES))
+
+    def put(self, kind: authority_dir.Kind, record: dict) -> None:
+        if kind == authority_dir.FLOOR:
+            self.authority.raise_floor(record["run"], record["floor"])
+            return
+        with self.authority.locked() as held:
+            held.write(kind, record)
+
+    def refuse(self, kind: str) -> Path:
+        with self.authority.locked() as held:
+            return Path(held.refuse({**NAMES, "kind": kind}))
+
+    def stored(self) -> dict | None:
+        return self.authority.read(authority_dir.PERMIT, assignment=ID)
+
+
+async def node_of(tmp_path: Path, fs: Filesystem = REAL) -> Node:
+    return await Node(tmp_path, fs).accept()
+
+
+# ---- one write, then the send ----------------------------------------------------------------------
+
+
+async def test_the_number_and_the_permit_are_one_durable_write_before_the_request_is_sent(tmp_path) -> None:
+    fs = RecordingFilesystem()
+    node = await node_of(tmp_path, fs)
+    path = str(node.path(authority_dir.PERMIT))
+    lock = os.path.join(node.authority.path, authority_dir.LOCK_FILE)
+    seen = []
+
+    def at_the_send(request: dict) -> None:
+        done = [(op.op, op.target or op.path) for op in fs.ops]
+        renames = [at for at, op in enumerate(fs.ops) if op.op == "rename" and op.target == path]
+        assert len(renames) == 1
+        assert ("fsync_dir", os.path.dirname(path)) in done[renames[0] :]
+        free = try_lock_file(lock)  # no answer is waited for under the lock
+        assert free is not None
+        free.release()
+        seen.append(codec.decode(Path(path).read_bytes()))
+
+    node.on_send = at_the_send
+    del fs.ops[:]
+
+    assert await node.granted() == [1]
+
+    assert node.sent == [{**NAMES, "number": 1}]
+    assert seen == [permit("asked")]
+    assert node.started == []  # no start goes a1's way beside it
+
+
+async def test_a_record_without_a_grant_is_not_asked_for_and_a_grant_asks_once(tmp_path) -> None:
+    node = await node_of(tmp_path)
+
+    assert await node.launches.start_pending()
+    assert (node.sent, node.stored()) == ([], None)
+
+    assert await node.granted() == [1]
+    assert await node.launches.start_pending()
+    assert [request["number"] for request in node.sent] == [1]
+
+
+async def test_a_request_that_was_not_sent_is_asked_anew(tmp_path) -> None:
+    node = await node_of(tmp_path)
+    broken = [True]
+
+    def lose(request: dict) -> None:
+        if broken.pop() if broken else False:
+            raise OSError("the link is gone")
+
+    node.on_send = lose
+    journalled.launch_grant(node.launches, ID)
+
+    assert not await node.launches.start_pending()
+    assert await node.launches.start_pending()
+
+    assert [request["number"] for request in node.sent] == [2]  # the first number is used up
+
+
+def test_the_product_s_worker_sends_no_request(tmp_path) -> None:
+    launches = Launches(
+        store=WorkerRecords(tmp_path), request=lambda message: None, clock=FakeClock(), delay=float
+    )
+
+    assert launches.start_request is None
+
+
+# ---- a number is never used twice --------------------------------------------------------------------
+
+
+async def test_a_number_is_never_used_twice_across_restarts_and_refusals(tmp_path) -> None:
+    node = await node_of(tmp_path)
+    numbers = await node.granted()
+    numbers += await node.granted()  # a new grant, after silence
+    node.restart()
+    numbers += await node.granted()
+    node.put(authority_dir.PERMIT, permit("committed", numbers[-1]))  # the controller's commit
+    numbers += await node.granted()  # a new number replaces what the old one had reached
+    assert node.stored() == permit("asked", 4)
+
+    node.refuse("stop")
+
+    assert await node.granted() == []
+    node.restart()
+    assert await node.granted() == []
+    assert numbers == [1, 2, 3, 4]
+    assert node.stored() == permit("asked", 4)
+
+
+@pytest.mark.parametrize("state", authority_dir.FINAL_PERMIT_STATES)
+async def test_a_consumed_or_revoked_permit_never_becomes_anything_else(tmp_path, state: str) -> None:
+    node = await node_of(tmp_path)
+    node.put(authority_dir.PERMIT, permit(state, 3))
+    held = node.path(authority_dir.PERMIT).read_bytes()
+
+    assert await node.granted() == []
+    node.restart()
+    assert await node.granted() == []
+    for other in authority_dir.PERMIT_STATES:
+        for number in (3, 4):
+            if (other, number) != (state, 3):
+                with pytest.raises(authority_dir.Refused, match="stays so"):
+                    node.put(authority_dir.PERMIT, permit(other, number))
+    node.put(authority_dir.PERMIT, permit(state, 3))  # the same again
+
+    assert node.path(authority_dir.PERMIT).read_bytes() == held
+    assert node.sent == []
+
+
+# ---- the permit: absent, a read error, damaged -------------------------------------------------------
+
+
+async def test_an_absent_permit_is_asked_for(tmp_path) -> None:
+    node = await node_of(tmp_path)
+    assert not node.path(authority_dir.PERMIT).exists()
+    with node.authority.locked() as held:
+        assert held.permit(RUN, 1, ID) is None
+
+    assert await node.granted() == [1]
+
+
+class Failing(FaultingFilesystem):
+    """One operation of a reading of `target` fails, each time, with `code`, until `healed`."""
+
+    step: str | None = None
+    target = ""
+    code = errno.EIO
+
+    def _try(self, step: str, path: str) -> None:
+        if (step, path) == (self.step, self.target):
+            self.tried.append((step, path))
+            raise OSError(self.code, f"no {step}", path)
+        super()._try(step, path)
+
+
+READ_ERRORS = {
+    "the_opening": ("open_read", errno.EIO),
+    "the_reading_says_not_found": ("read_open", errno.ENOENT),
+    "the_close_says_not_found": ("close", errno.ENOENT),
+    "the_sync": ("fsync", errno.EIO),
+}
+
+
+@pytest.mark.parametrize("fault", READ_ERRORS)
+async def test_a_read_error_decides_nothing_and_is_looked_at_again(tmp_path, fault: str) -> None:
+    fs = Failing()
+    node = await node_of(tmp_path, fs)
+    assert await node.granted() == [1]
+    held = node.path(authority_dir.PERMIT).read_bytes()
+    fs.step, fs.code = READ_ERRORS[fault]
+    fs.target = str(node.path(authority_dir.PERMIT))
+    with pytest.raises(UnreadableRecord), node.authority.locked() as locked:
+        locked.permit(RUN, 1, ID)
+
+    assert await node.granted() == []
+    for _ in range(2):  # once per stop timeout, and not before
+        node.clock.advance(STOP_TIMEOUT - 1)
+        del fs.tried[:]
+        assert await node.launches.start_pending()
+        assert fs.tried.count((fs.step, fs.target)) == 0
+        node.clock.advance(1)
+        assert await node.launches.start_pending()
+        assert fs.tried.count((fs.step, fs.target)) == 1
+    assert node.path(authority_dir.PERMIT).read_bytes() == held
+    assert len(node.sent) == 1
+
+    fs.step = None
+    node.clock.advance(STOP_TIMEOUT)
+    assert await node.launches.start_pending()
+
+    assert [request["number"] for request in node.sent] == [1, 2]
+
+
+async def test_a_grant_ends_the_wait_for_the_next_look(tmp_path) -> None:
+    fs = Failing()
+    node = await node_of(tmp_path, fs)
+    assert await node.granted() == [1]
+    fs.step, fs.target = "open_read", str(node.path(authority_dir.PERMIT))
+    assert await node.granted() == []
+    fs.step = None
+
+    assert await node.granted() == [2]
+    node.clock.advance(STOP_TIMEOUT)
+    assert await node.launches.start_pending()
+
+    assert [request["number"] for request in node.sent] == [1, 2]
+
+
+DAMAGED = {
+    "cut": lambda: codec.canonical_dumps(permit("asked"))[:-2],
+    "empty": lambda: b"",
+    "another_assignment_s": lambda: codec.canonical_dumps(permit("asked", assignment="a-9")),
+    "another_run_s": lambda: codec.canonical_dumps(permit("asked", run="run-9")),
+    "another_epoch_s": lambda: codec.canonical_dumps(permit("asked", epoch=2)),
+    "a_newer_field": lambda: codec.canonical_dumps(permit("asked", since="tomorrow")),
+    "a_newer_state": lambda: codec.canonical_dumps(permit("parked")),
+}
+
+
+@pytest.mark.parametrize("damage", DAMAGED)
+async def test_a_damaged_permit_counts_as_consumed_and_stays(tmp_path, damage: str) -> None:
+    node = await node_of(tmp_path)
+    assert await node.granted() == [1]
+    content = DAMAGED[damage]()
+    node.path(authority_dir.PERMIT).write_bytes(content)
+
+    with node.authority.locked() as held:
+        assert held.permit(RUN, 1, ID) == authority_dir.DAMAGED_PERMIT
+    assert await node.granted() == []
+    node.clock.advance(10 * STOP_TIMEOUT)  # unlike a read error it is not looked at again
+    assert node.clock.next_deadline() is None
+    for state in authority_dir.PERMIT_STATES:
+        with pytest.raises(UnreadableRecord):
+            node.put(authority_dir.PERMIT, permit(state, 2))
+    node.restart()
+    assert await node.granted() == []
+
+    assert node.path(authority_dir.PERMIT).read_bytes() == content
+    assert len(node.sent) == 1
+
+
+# ---- the other files -----------------------------------------------------------------------------------
+
+# kind -> a record of it that bars no start of the assignment
+OTHERS = {
+    "refusal": (authority_dir.REFUSAL, {**NAMES, "kind": "stop"}),
+    "fence": (authority_dir.FENCE, {"run": RUN, "epoch": 1}),
+    "retirement": (authority_dir.RETIREMENT, {"stops": []}),
+    "assignment": (authority_dir.ASSIGNMENT, manifests.assignment_frame(1)),
+    "floor": (authority_dir.FLOOR, {"run": RUN, "floor": 1}),
+}
+
+
+def other_path(node: Node, name: str) -> Path:
+    kind, record = OTHERS[name]
+    return Path(node.authority.path_of(kind, record))
+
+
+def broken(node: Node, name: str, how: str) -> bytes:
+    """The file of `name` made unreadable; what it holds from now on."""
+    kind, record = OTHERS[name]
+    path = other_path(node, name)
+    if name != "assignment":  # that one is stored already
+        if name == "refusal":
+            node.refuse(record["kind"])
+        else:
+            node.put(kind, record)
+    if how == "damaged":
+        path.write_bytes(path.read_bytes()[:-2])
+    else:
+        node.fs.step, node.fs.target = "open_read", str(path)
+    return path.read_bytes()
+
+
+@pytest.mark.parametrize("how", ["damaged", "a_read_error"])
+@pytest.mark.parametrize("name", OTHERS)
+async def test_a_file_that_cannot_be_read_bars_the_request_and_stays(tmp_path, name: str, how: str) -> None:
+    node = await node_of(tmp_path, Failing())
+    content = broken(node, name, how)
+
+    assert await node.granted() == []
+    node.restart()
+    assert await node.granted() == []
+
+    node.fs.step = None
+    assert other_path(node, name).read_bytes() == content
+    assert (node.sent, node.stored()) == ([], None)
+
+
+@pytest.mark.parametrize("how", ["damaged", "a_read_error"])
+@pytest.mark.parametrize("name", [one for one in OTHERS if one != "floor"])
+async def test_a_file_that_cannot_be_read_bars_the_acceptance(tmp_path, name: str, how: str) -> None:
+    node = await node_of(tmp_path, Failing())
+    content = broken(node, name, how)
+    stored = files(node.authority)
+
+    for assigned in (manifests.assignment_frame(1), manifests.assignment_frame(1, epoch=2, assignment="a-2")):
+        with pytest.raises(UnreadableRecord), node.authority.locked() as held:
+            held.assign(assigned)
+
+    node.fs.step = None
+    assert files(node.authority) == stored
+    assert other_path(node, name).read_bytes() == content
+
+
+@pytest.mark.parametrize("how", ["damaged", "a_read_error"])
+@pytest.mark.parametrize("name", [one for one in OTHERS if one not in ("refusal", "floor")])
+async def test_a_file_that_cannot_be_read_is_not_overwritten_by_a_write(tmp_path, name: str, how: str) -> None:
+    node = await node_of(tmp_path, Failing())
+    content = broken(node, name, how)
+    kind, record = OTHERS[name]
+
+    with pytest.raises(UnreadableRecord):
+        node.put(kind, record)
+
+    node.fs.step = None
+    assert other_path(node, name).read_bytes() == content
+
+
+@pytest.mark.parametrize("how", ["damaged", "a_read_error"])
+async def test_a_floor_that_cannot_be_read_is_not_overwritten(tmp_path, how: str) -> None:
+    node = await node_of(tmp_path, Failing())
+    content = broken(node, "floor", how)
+
+    with pytest.raises(UnreadableRecord):
+        node.authority.raise_floor(RUN, 7)
+
+    node.fs.step = None
+    assert other_path(node, "floor").read_bytes() == content
+
+
+@pytest.mark.parametrize("how", ["damaged", "a_read_error"])
+async def test_a_refusal_given_again_is_stored_beside_one_that_cannot_be_read(tmp_path, how: str) -> None:
+    node = await node_of(tmp_path, Failing())
+    first = node.refuse("abort")
+    content = first.read_bytes()
+    if how == "damaged":
+        content = content[:-2]
+        first.write_bytes(content)
+    else:
+        node.fs.step, node.fs.target = "open_read", str(first)
+
+    beside = node.refuse("abort")
+
+    assert beside.name == first.name.replace(".json", ".1.json")
+    assert codec.decode(beside.read_bytes()) == {**NAMES, "kind": "abort"}
+    assert node.refuse("abort") == beside  # given once more, it is there
+    assert first.read_bytes() == content
+    assert sorted(path.name for path in first.parent.iterdir()) == sorted([first.name, beside.name])
+    assert await node.granted() == []
+
+
+async def test_refusals_of_other_kinds_stand_side_by_side(tmp_path) -> None:
+    node = await node_of(tmp_path)
+
+    paths = [node.refuse(kind) for kind in ("stop", "abort", "verdict", "stop")]
+
+    assert paths[0] == paths[3] and len(set(paths)) == 3
+    with node.authority.locked() as held:
+        assert sorted(one["kind"] for one in held.refusals(RUN, ID)) == ["abort", "stop", "verdict"]
+        assert held.refusals(RUN, "a-2") == []
+
+
+@pytest.mark.parametrize(("kind", "fence"), [("verdict", 1), ("abort", 1), ("stop", 0)])
+async def test_a_verdict_and_an_abort_raise_the_fence(tmp_path, kind: str, fence: int) -> None:
+    node = await node_of(tmp_path)
+
+    node.refuse(kind)
+
+    with node.authority.locked() as held:
+        assert held.fence(RUN) == fence
+
+
+# what is there and bars, each on its own
+BARS = {
+    "retirement": lambda node: node.put(authority_dir.RETIREMENT, {"stops": []}),
+    "refusal": lambda node: node.refuse("stop"),
+    "fence": lambda node: node.put(authority_dir.FENCE, {"run": RUN, "epoch": 1}),
+    "floor": lambda node: node.put(authority_dir.FLOOR, {"run": RUN, "floor": 2}),
+}
+
+
+@pytest.mark.parametrize("name", BARS)
+async def test_what_bars_a_start_bars_the_request(tmp_path, name: str) -> None:
+    node = await node_of(tmp_path)
+    BARS[name](node)
+
+    assert await node.granted() == []
+
+    assert node.stored() is None
+    with node.authority.locked() as held:
+        assert held.bar(RUN, 1, ID) == name
+
+
+async def test_a_floor_at_the_epoch_and_a_fence_below_it_bar_nothing(tmp_path) -> None:
+    node = await node_of(tmp_path)
+    node.put(authority_dir.FLOOR, {"run": RUN, "floor": 1})
+
+    assert await node.granted() == [1]
+
+
+async def test_an_assignment_that_is_not_stored_is_not_asked_for(tmp_path) -> None:
+    node = await node_of(tmp_path)
+
+    assert await node.records.number_request(RUN, "a-9") is None
+
+
+@pytest.mark.parametrize("barred", ["retirement", "refusal"])
+async def test_a_refused_assignment_and_a_retired_installation_take_no_new_one(tmp_path, barred: str) -> None:
+    authority = authority_of(tmp_path)
+    assigned = manifests.assignment_frame(1)
+    with authority.locked() as held:
+        if barred == "retirement":
+            held.write(authority_dir.RETIREMENT, {"stops": []})
+        else:
+            held.refuse({**NAMES, "kind": "stop"})
+        stored = files(authority)
+        with pytest.raises(authority_dir.Refused, match="retired" if barred == "retirement" else "was refused"):
+            held.assign(assigned)
+
+    assert files(authority) == stored
+
+
+# ---- a listing that misses a file ------------------------------------------------------------------
+
+
+class Replacing(Filesystem):
+    """A listing taken beside a replacement of a file of `victims` misses it. A replacement can be under
+    way only while nobody holds the authority lock, since every writer of such a file takes it."""
+
+    def __init__(self, authority_path: str, *victims: Path) -> None:
+        self.lock_path = os.path.join(authority_path, authority_dir.LOCK_FILE)
+        self.victims = {str(victim) for victim in victims}
+        self.missed = 0
+
+    def list_dir(self, directory: str) -> list[str]:
+        names = super().list_dir(directory)
+        free = try_lock_file(self.lock_path)
+        if free is None:
+            return names
+        free.release()
+        kept = [name for name in names if os.path.join(directory, name) not in self.victims]
+        self.missed += len(names) - len(kept)
+        return kept
+
+
+def left_out_permit(node: Node) -> Path:
+    node.put(authority_dir.PERMIT, permit("consumed"))
+    return node.path(authority_dir.PERMIT)
+
+
+def left_out_refusal(node: Node) -> Path:
+    return node.refuse("abort")
+
+
+def left_out_beside(node: Node) -> Path:
+    first = node.refuse("abort")
+    first.write_bytes(first.read_bytes()[:-2])
+    beside = node.refuse("abort")
+    first.unlink()  # the operator takes the damaged file away: the one beside it is what bars
+    return beside
+
+
+LEFT_OUT = {"permit": left_out_permit, "refusal": left_out_refusal, "refusal_beside": left_out_beside}
+
+
+@pytest.mark.parametrize("left_out", LEFT_OUT)
+async def test_no_request_follows_from_a_file_that_a_listing_misses(tmp_path, left_out: str) -> None:
+    node = await node_of(tmp_path)
+    victim = LEFT_OUT[left_out](node)
+    stored = node.stored()
+    seen = Replacing(node.authority.path, victim)
+    # the omission is real: a listing without the lock does not hold the file
+    assert victim.name not in seen.list_dir(str(victim.parent))
+    assert seen.missed == 1
+    node.fs, node.authority = seen, AuthorityDir(node.authority.run_root, fs=seen)
+    node.restart()
+
+    assert await node.granted() == []
+
+    assert node.stored() == stored and seen.missed == 1  # no listing of the request was beside a writer
+
+
+class Listing(Filesystem):
+    """Runs `beside` once, inside the first listing of `directory`."""
+
+    def __init__(self, directory: str, beside) -> None:
+        self.directory, self.beside = directory, beside
+
+    def list_dir(self, directory: str) -> list[str]:
+        if directory == self.directory and self.beside is not None:
+            beside, self.beside = self.beside, None
+            beside()
+        return super().list_dir(directory)
+
+
+class Waiting(Filesystem):
+    """Says in `settled` that the lock is held and waited for."""
+
+    def __init__(self) -> None:
+        self.settled = threading.Event()
+        self.waited = False
+
+    def lock_file(self, path: str):
+        free = try_lock_file(path)
+        if free is None:
+            self.waited = True
+            self.settled.set()
+            return wait_lock_file(path)
+        return free
+
+
+def beside(run_root: str, write) -> tuple[threading.Thread, Waiting]:
+    """Start `write(authority)` in a thread of its own, and wait until it is done or waits for the lock."""
+    fs = Waiting()
+
+    def writing() -> None:
+        try:
+            write(AuthorityDir(run_root, fs=fs))
+        finally:
+            fs.settled.set()
+
+    thread = threading.Thread(target=writing, daemon=True)
+    thread.start()
+    assert fs.settled.wait(scaled(10))
+    return thread, fs
+
+
+async def test_during_a_listing_a_writer_of_the_directory_waits_and_one_of_the_floor_goes_on(tmp_path) -> None:
+    node = await node_of(tmp_path)
+    node.refuse("stop")
+    refusals = node.path(authority_dir.REFUSAL).parent
+    others = []
+
+    def during_the_listing() -> None:
+        def refuse(authority: AuthorityDir) -> None:
+            with authority.locked() as held:
+                held.refuse({**NAMES, "kind": "abort"})
+
+        others.append(beside(node.authority.run_root, refuse))
+        others.append(beside(node.authority.run_root, lambda authority: authority.raise_floor(RUN, 5)))
+        assert len(list(refusals.iterdir())) == 1 and node.authority.floor(RUN) == 5
+
+    listing = AuthorityDir(node.authority.run_root, fs=Listing(str(refusals), during_the_listing))
+    with listing.locked() as held:
+        assert len(held.refusals(RUN, ID)) == 1
+    for thread, _ in others:
+        thread.join(scaled(10))
+
+    assert [(thread.is_alive(), fs.waited) for thread, fs in others] == [(False, True), (False, False)]
+    assert len(list(refusals.iterdir())) == 2
+
+
+# ---- the lock --------------------------------------------------------------------------------------
+
+
+class Writing(Filesystem):
+    """Runs `beside` once, when the replacement of `target` begins: after all that decided it."""
+
+    def __init__(self, target: str, beside) -> None:
+        self.target, self.beside = target, beside
+
+    def create_temp(self, directory: str, name: str) -> tuple[int, str]:
+        if os.path.join(directory, name) == self.target and self.beside is not None:
+            beside, self.beside = self.beside, None
+            beside()
+        return super().create_temp(directory, name)
+
+
+def consume(number: int):
+    """The launcher's last step for the request `number`: under the lock, only of the permit that is still
+    that request's."""
+
+    def write(authority: AuthorityDir) -> None:
+        with authority.locked() as held:
+            there = held.permit(RUN, 1, ID)
+            if there is not None and there.number == number:
+                held.write(authority_dir.PERMIT, permit("consumed", number))
+
+    return write
+
+
+async def test_a_permit_that_is_consumed_at_the_moment_of_a_new_request_is_not_overwritten(tmp_path) -> None:
+    node = await node_of(tmp_path)
+    node.put(authority_dir.PERMIT, permit("committed", 1))
+    others = []
+    fs = Writing(
+        str(node.path(authority_dir.PERMIT)),
+        lambda: others.append(beside(node.authority.run_root, consume(1))),
+    )
+    node.fs, node.authority = fs, AuthorityDir(node.authority.run_root, fs=fs)
+    node.restart()
+
+    assert await node.granted() == [2]
+    [(thread, waiting)] = others
+    thread.join(scaled(10))
+
+    assert not thread.is_alive() and waiting.waited
+    assert node.stored() == permit("asked", 2)  # it found another request's permit, and consumed nothing
