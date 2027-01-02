@@ -492,6 +492,17 @@ def _cure_section(prompt: str) -> str:
     raise AssertionError("no cure section in the prompt")
 
 
+@pytest.mark.parametrize("waive", [False, True])
+def test_the_confirmation_review_checks_off_no_replaced_rule(
+        tmp_path, config_dir, waive):
+    """v0.46 R3.3: review is not given a replaced `cured_when` to check."""
+    _ruling(config_dir, RULED, waive=waive)
+    section = _cure_run(tmp_path)._confirmation_review_context()
+    assert ROOT_CURED_WHEN not in section
+    assert (RULED in section) is not waive
+    assert ("waived by an operator ruling" in section) is waive
+
+
 # Every directive that tells a worker or verifier to test, generalise,
 # petition or reject on the rule `cured_when` states.
 RULE_DIRECTIVES = (

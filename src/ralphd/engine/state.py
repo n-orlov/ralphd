@@ -3719,12 +3719,66 @@ def amendment_entries(config_root: Path) -> list[dict]:
 
 def amendment_effect(entry: dict) -> str:
     """What a ruling does to the criteria, as the prompts name it."""
-    word = ("WAIVE" if entry.get("mode") in (AMENDMENT_MODE_WAIVE,
-                                             AMENDMENT_MODE_CLAUSE_WAIVE)
+    mode = entry.get("mode")
+    if mode == AMENDMENT_MODE_AS_WRITTEN:
+        return "AS WRITTEN"
+    if mode == AMENDMENT_MODE_STATUS:
+        return f"STATUS {entry.get('status')}"
+    word = ("WAIVE" if mode in (AMENDMENT_MODE_WAIVE,
+                                AMENDMENT_MODE_CLAUSE_WAIVE)
             else "REPLACE")
     if entry.get("clause"):
         return f"{word} ONE CLAUSE, \"{entry.get('clause')}\""
     return word
+
+
+# what the text of a ruling on one task is, for each form
+_RULING_MEANS = {
+    AMENDMENT_MODE_REPLACE: "the text is the task's criteria from this ruling "
+    "on; what it replaced binds no longer",
+    AMENDMENT_MODE_REOPEN: "the text is the task's criteria from this ruling "
+    "on; what it replaced binds no longer",
+    AMENDMENT_MODE_CLAUSE: "the text stands in the place of the quoted clause, "
+    "which binds no longer; every other clause stands",
+    AMENDMENT_MODE_CLAUSE_WAIVE: "the quoted clause binds no longer, and the "
+    "text is the reason; every other clause stands",
+    AMENDMENT_MODE_WAIVE: "the task is waived, and the text is the reason",
+    AMENDMENT_MODE_AS_WRITTEN: "the task is done again with its criteria as "
+    "they stand, and the text is the reason",
+    AMENDMENT_MODE_STATUS: "the supervisor gave the task this status, and the "
+    "text is the reason; it does not say that the criteria are met",
+}
+
+
+def ruling_text(entry: dict, tasks_doc: dict) -> str:
+    """One ruling as the prompt of every hat shows it (PRD v0.46 R3.3): the
+    ruling and its text, what that text is, and each petition that it
+    answers. `entry` is the ruling as the host wrote it; `tasks_doc` says what
+    became of it."""
+    from . import petitions
+    wave = entry.get("scope") == "wave"
+    subject = "wave-scoped ruling" if wave else f"task {entry.get('taskId')}"
+    text = (f"\n- **{subject}** ({amendment_effect(entry)}, recorded "
+            f"{entry.get('ts')}): {entry.get('text')}\n")
+    if wave:
+        return text
+    text += f"  - **what it does**: {_RULING_MEANS[entry['mode']]}\n"
+    record = next((r for r in tasks_doc.get(RULINGS_KEY) or []
+                   if r.get("file") == entry.get("file")), {})
+    task = next((t for t in tasks_doc.get("tasks") or [] if isinstance(t, dict)
+                 and str(t.get("id")) == str(entry.get("taskId"))), {})
+    if record.get("newCriteria") not in (None, task.get("successCriteria")):
+        text += ("  - **changed since**: a later ruling changed these "
+                 "criteria; where this text differs from the task's "
+                 "`successCriteria` as they now stand, it binds no longer\n")
+    ids = [entry.get("petition"), *(record.get("petitions") or [])]
+    for p in tasks_doc.get(petitions.PETITIONS_KEY) or []:
+        if p.get("id") in ids:
+            text += (f"  - **answers petition {p['id']}** ({p.get('type')}) "
+                     f"about: {' '.join(str(p.get('obligation')).split())}\n"
+                     "    - the evidence it gave: "
+                     f"{' '.join(str(p.get('evidence')).split())}\n")
+    return text
 
 
 # v0.23 requirement B.3 (#221, task 007): the un-reopen edge's own
@@ -4357,6 +4411,9 @@ def apply_amendment_rulings(run: "RunDir", config_root: Path, *,
         for field in ("failureKind", TASK_TIER_LADDER_EXHAUSTED_FIELD,
                       WAIVED_BY_FIELD):
             task.pop(field, None)
+        if new and new != old:
+            # the supervisor's criteria are no unauthorised rewrite
+            task.pop("criteriaEditedAfterValidationFailure", None)
         if new or mode == AMENDMENT_MODE_AS_WRITTEN:
             task["status"] = "pending"
         else:

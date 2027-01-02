@@ -865,12 +865,38 @@ def file_petition(tasks_doc: dict, *, approach: int | None,
 
 def petition_of(tasks_doc: dict, approach: int, task_id: str,
                 obligation: str) -> dict | None:
-    """The petition this task of this approach already filed about this
+    """The latest petition this task of this approach filed about this
     obligation, or None."""
     key = _normalize_obligation(obligation)
-    return next((r for r in tasks_doc.get(PETITIONS_KEY) or []
+    return next((r for r in reversed(tasks_doc.get(PETITIONS_KEY) or [])
                  if r["approach"] == approach and r["task"] == task_id
                  and _normalize_obligation(r["obligation"]) == key), None)
+
+
+def standing_answer(tasks_doc: dict, record: dict,
+                    task: dict) -> tuple[dict | None, bool]:
+    """`(the applied ruling that closed the petition `record`, whether a
+    petition about the same obligation is now one about new text)` (PRD v0.46
+    R2.7).
+
+    It is about new text when a ruling changed the criteria of `task` with
+    that answer or after it. An answer "as written" about a clause that the
+    criteria still hold stays one, whatever else changed."""
+    from .state import RULINGS_KEY
+    rulings = [r for r in tasks_doc.get(RULINGS_KEY) or []
+               if r.get("task") == record["task"]]
+    at = next((i for i, r in enumerate(rulings)
+               if r.get("file") == record.get("ruling")), None)
+    if at is None:
+        return None, False
+    changed = any("newCriteria" in r for r in rulings[at:])
+    if changed and record["state"] == "as-written" and (
+            record["obligation"] != task_petition_obligation(task)):
+        clause = _TASK_NAMED_RE.sub(
+            "", _normalize_obligation(record["obligation"])).strip(" .")
+        changed = clause not in _normalize_obligation(
+            str(task.get("successCriteria") or ""))
+    return rulings[at], changed
 
 
 def answered_by(tasks_doc: dict, ruling: dict,

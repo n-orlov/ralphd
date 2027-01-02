@@ -10538,7 +10538,13 @@ class LoopSupervisor:
                 evidence, about_clause + declared["evidence"].strip())))
         already = petitions.petition_of(doc, self._approach, task_id, obligation)
         if already is not None:
-            return [petitions.duplicate_petition_error(already)]
+            ruling, new_text = petitions.standing_answer(
+                doc, already, tasks[task_id])
+            if not new_text:
+                if ruling is None:
+                    return [petitions.duplicate_petition_error(already)]
+                return self._return_answered_petition(
+                    doc, tasks[task_id], already, ruling)
         before = tasks[task_id].get("status", "pending")
         if not transitions.is_legal_task_status_transition(
                 before, state.TASK_STATUS_PETITIONED, self.cfg.vigilant):
@@ -10554,6 +10560,36 @@ class LoopSupervisor:
         self._emit_task_status(task_id, before, state.TASK_STATUS_PETITIONED,
                                petitionId=record["id"])
         self._announce_petitions()
+        return []
+
+    def _return_answered_petition(self, doc: dict, task: dict, record: dict,
+                                  ruling: dict) -> list[str]:
+        """The worker petitioned again about what `ruling` answered, which
+        changed nothing it asked about (PRD v0.46 R2.7): nothing is filed, and
+        the task goes back to the worker with the ruling quoted. The round is
+        a validation attempt, and the last one fails the task, which parks the
+        run (row 3). One write."""
+        tid, before = task["id"], task.get("status", "pending")
+        attempts = task.get("validationAttempts", 0) + 1
+        task["validationAttempts"] = attempts
+        task["validationNotes"] = (
+            f"Your petition was not filed: petition {record['id']} about this "
+            f"obligation is answered already, by the supervisor's ruling "
+            f"`{ruling['file']}` ({ruling['mode']}), which says: "
+            f"{ruling['reason']}\nDo the task as its successCriteria stand "
+            "now. This round counted as a validation attempt.")
+        if attempts >= VALIDATION_ATTEMPT_LIMIT:
+            task["status"] = "failed"
+            task["failureKind"] = TASK_FAILURE_VALIDATION_EXHAUSTED
+        self.run.write_tasks(doc)
+        # a petitioning report: nothing else of it applies to its task
+        self._petition_filed = record["id"]
+        if task["status"] != before:
+            self._emit_task_status(tid, before, task["status"])
+        self.run.emit("log", level="warning", message=(
+            f"task {tid} petitioned again about what {record['id']} was "
+            f"answered on; not filed, validation attempt {attempts} of "
+            f"{VALIDATION_ATTEMPT_LIMIT}"))
         return []
 
     def _announce_petitions(self) -> None:
@@ -10803,6 +10839,7 @@ class LoopSupervisor:
             f"- **title**: {task.get('title', '')}\n"
             f"- **status**: {task.get('status', '')}\n"
             f"- **successCriteria**: {task.get('successCriteria', '')}\n")
+        block += self._worker_rulings_context(str(task.get("id", "")))
         # Task 015 (requirement F.2, #145): a re-dispatch at
         # `validationAttempts > 0` is a RETRY, not a fresh pick -- the
         # worker needs told, in its own prompt, exactly what the verifier
@@ -25828,8 +25865,10 @@ class LoopSupervisor:
         decision = ("review" if audience == "review"
                     else "verdict-gate decision")
         binding, orphaned, superseded = self._sort_operator_amendments()
-        if not (binding or orphaned or superseded):
+        kept = self._criteria_keeping_rulings()
+        if not (binding or orphaned or superseded or kept):
             return ""
+        doc = self.run.read_tasks()
         current_approach = self._approach
         orphan_ids = [str(e.get("taskId")) for e in orphaned]
         if orphan_ids:
@@ -25858,13 +25897,7 @@ class LoopSupervisor:
                     "see `ralphctl amend --list` for the orphaned state.")
 
         def render(e: dict) -> str:
-            kind = state.amendment_effect(e)
-            if e.get("scope") == "wave":
-                subject = "wave-scoped ruling"
-            else:
-                subject = f"task {e.get('taskId')}"
-            return (f"\n- **{subject}** ({kind}, recorded "
-                    f"{e.get('ts')}): {e.get('text')}\n")
+            return state.ruling_text(e, doc)
 
         def render_orphaned(e: dict) -> str:
             # Same body as `render`, plus a caveat naming the vanished
@@ -25949,7 +25982,52 @@ class LoopSupervisor:
                 "headings are the ones to apply.\n")
             for e, reason in superseded:
                 lines.append(render(e) + render_superseded_caveat(e, reason))
+        if kept:
+            lines.append(
+                "\n### Rulings that keep the criteria\n"
+                "The operator answered these without changing any criteria: "
+                "`AS WRITTEN` means that the task is held to its "
+                "successCriteria as they stand, and `STATUS` gives a task a "
+                "status, which does not say that its criteria are met. The "
+                "petitions they answer are closed: do not rule on them.\n")
+            lines.extend(map(render, kept))
         return "".join(lines)
+
+    def _criteria_keeping_rulings(self) -> list[dict]:
+        """The applied rulings of this approach that changed no criteria: a
+        task to be done as written, and the status that answered a petition.
+        `_sort_operator_amendments` is about criteria and holds neither."""
+        records = {r["file"]: r for r in
+                   self.run.read_tasks().get(state.RULINGS_KEY) or []}
+        return [
+            e for e in state.amendment_entries(CONFIG_DIR)
+            if e["file"] in records
+            and e.get("approach") in (None, self._approach)
+            and (e.get("mode") == state.AMENDMENT_MODE_AS_WRITTEN
+                 or (e.get("mode") == state.AMENDMENT_MODE_STATUS
+                     and records[e["file"]].get("petitions")))]
+
+    def _worker_rulings_context(self, tid: str) -> str:
+        """PRD v0.46 R3.3: the rulings on the worker's task, wave-wide ones
+        included, as every hat reads them. A ruling that the engine has yet
+        to apply to the task says nothing here. `''` without one."""
+        binding, _orphaned, _superseded = self._sort_operator_amendments()
+        binding += self._criteria_keeping_rulings()
+        doc = self.run.read_tasks()
+        applied = state.ruled_files(doc)
+        rulings = [
+            e for e in binding
+            if e.get("scope") == "wave" or str(e.get("taskId")) == tid
+            and (e.get("binds") != state.AMENDMENT_BINDS_TASK
+                 or e["file"] in applied)]
+        if not rulings:
+            return ""
+        return (
+            "\n## Rulings of the operator on this task\n\n"
+            "Each one binds this task: what it replaces or waives binds no "
+            "longer. A petition about what was answered without a change of "
+            "the criteria is not filed, and costs a validation attempt.\n"
+            + "".join(state.ruling_text(e, doc) for e in rulings))
 
     async def _maybe_run_midrun_adjudication_episode(self) -> bool:
         """Task 005 PART 2 (requirement A.2, #114): before the engine ever
@@ -26843,11 +26921,23 @@ class LoopSupervisor:
             lines.append(
                 "### Every blocking finding of the previous granted "
                 "pass\n\n")
+        tasks = self.run.read_tasks().get("tasks") or []
+
+        def rule(cure_task_id: str, payload: dict) -> str:
+            # PRD v0.46 R3.3: a replaced rule is not checked off
+            ruled = self._cure_ruling(tasks, {"id": cure_task_id})
+            if ruled is None:
+                return f"`cured_when`: {_confirmation_cured_when(payload)}"
+            if ruled["waived"]:
+                return "`cured_when`: waived by an operator ruling"
+            return ("`cured_when`, as an operator ruling replaced it: "
+                    f"{ruled['rule']!r}")
+
         for cure_task_id, payload in findings_by_id.items():
             clause = payload.get("clause", "")
             lines.append(
                 f"- `{cure_task_id}` -- clause: {clause!r}, "
-                f"`cured_when`: {_confirmation_cured_when(payload)}\n")
+                f"{rule(cure_task_id, payload)}\n")
         if remedy_by_id:
             lines.append(
                 "\n### Petition remedy task(s) inserted since the last "
@@ -26855,8 +26945,8 @@ class LoopSupervisor:
             for cure_task_id, payload in remedy_by_id.items():
                 lines.append(
                     f"- `{cure_task_id}` -- clause: "
-                    f"{payload.get('clause', '')!r}, `cured_when`: "
-                    f"{_confirmation_cured_when(payload)}\n")
+                    f"{payload.get('clause', '')!r}, "
+                    f"{rule(cure_task_id, payload)}\n")
         lines.append(f"\n### Diff range\n\n{diff_range}\n\n")
         lines.append(self._confirmation_probe_tests_context(findings_by_id))
         lines.append(
@@ -27125,7 +27215,7 @@ class LoopSupervisor:
         that bind it, wave-wide ones included. `''` when there is neither."""
         rulings = petitions.settled_petitions_for_task(self.run, tid)
         binding, _orphaned, _superseded = self._sort_operator_amendments()
-        amendments = [e for e in binding
+        amendments = [e for e in binding + self._criteria_keeping_rulings()
                       if e.get("scope") == "wave" or str(e.get("taskId")) == tid]
         if not (rulings or amendments):
             return ""
@@ -27146,14 +27236,10 @@ class LoopSupervisor:
                      "on the host, where nothing this run executes can write. "
                      "Each one binds this task: `WAIVE` waives what it names, "
                      "`REPLACE` replaces the criteria with its text; one that "
-                     "names ONE CLAUSE does so for that clause alone.\n")
-        for e in amendments:
-            kind = state.amendment_effect(e)
-            subject = ("wave-wide" if e.get("scope") == "wave"
-                       else f"task {e.get('taskId')}")
-            text += (f"\n- **{subject}** ({kind}, recorded {e.get('ts')}): "
-                     f"{e.get('text')}\n")
-        return text
+                     "names ONE CLAUSE does so for that clause alone. `AS "
+                     "WRITTEN` keeps the criteria as they stand.\n")
+        doc = self.run.read_tasks()
+        return text + "".join(state.ruling_text(e, doc) for e in amendments)
 
     def _verify_task_extra(self, task: dict,
                            form_remedy: dict | None = None) -> str:

@@ -352,7 +352,7 @@ def test_the_amendments_that_bind_the_task_are_listed(tmp_path, config):
 
     assert "**task 1** (REPLACE, recorded " in section
     assert "part 1 needs no index" in section
-    assert "**wave-wide** (WAIVE, recorded " in section
+    assert "**wave-scoped ruling** (WAIVE, recorded " in section
     assert "no part needs a diagram" in section
     assert "first word" not in section
     assert "part 2 may be short" not in section

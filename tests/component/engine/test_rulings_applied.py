@@ -49,7 +49,8 @@ FORMS = {
 
 class Ruled(ParkedRun):
     def __init__(self, tmp_path, monkeypatch, capsys, status="petitioned",
-                 *petitions, criteria=CRITERIA, others=(), script=None, **over):
+                 *petitions, criteria=CRITERIA, others=(), script=None,
+                 cfg=None, **over):
         self.ruling = tmp_path / "ruling.md"
         self.ruling.write_text(NEW + "\n")
         held = task("001", status, successCriteria=criteria,
@@ -57,7 +58,8 @@ class Ruled(ParkedRun):
         if status == "failed":
             held["failureKind"] = "validation-exhausted"
         super().__init__(tmp_path, monkeypatch, capsys,
-                         [held, task("002", "pending", "001"), *others], script)
+                         [held, task("002", "pending", "001"), *others], script,
+                         **(cfg or {}))
         self.config = loop_mod.CONFIG_DIR
         if petitions:
             doc = self.sup.run.read_tasks()

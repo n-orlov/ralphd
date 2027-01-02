@@ -773,6 +773,13 @@ untouched. Re-declaring the same obligation with new phrasing does not
 reopen it; only new obligation text, naming something the existing filing
 did not, is a different obligation.
 
+**After a ruling.** Your prompt shows every ruling on your task. Where a ruling
+changed the criteria, you may petition about the new text: it is a new petition.
+Where it answered a petition and left the criteria alone (do it as written),
+petitioning about that obligation again files nothing: the task comes back to
+you and the round counts as a validation attempt, the last of which fails the
+task.
+
 **The run never grants itself a petition outcome or a criteria amendment.**
 Declaring a petition is not adjudicating it: only review rules a petition
 CONFIRMED (the obligation becomes a disclosed residual for the rest of the

@@ -2560,7 +2560,7 @@ one way: a worker's report on the task it was assigned, in the `petition` field
 petitions about the whole task with its `reason` as the evidence (a `petition`
 field beside it gives the type and more evidence). One that names another task,
 comes with no task assigned, repeats an obligation that the task already
-petitioned about, or is malformed is put back to the worker by the contract
+petitioned about (after a ruling, see below), or is malformed is put back to the worker by the contract
 ladder. An accepted one wins over whatever else the report says about the
 assigned task (`complete`, a split, a deferral, `progress`); its commits stay,
 and of the rest only `proposed_task_updates` and `debt_resolved` are applied. **No
@@ -2585,6 +2585,16 @@ its task and calls the supervisor. The task is the one the filing names, in the
 first approach only, since a later plan can use an id again, or the task that
 the older engine left `petitioned` under that obligation. Without either the
 record names no task.
+
+**A petition after a ruling (v0.46).** The latest petition of the task about the
+obligation decides (`petitions.standing_answer`). One that a ruling closed no
+longer stands in the way when a ruling changed the task's criteria with that
+answer or after it: the new petition gets a new id. An `as-written` answer about
+a clause that the criteria still hold stands whatever else changed. Where the
+answer stands nothing is filed and nothing is re-asked: in one write the task
+keeps its place, `validationAttempts` goes up by one and `validationNotes`
+quote the ruling, and at the limit the task fails `validation-exhausted`, which
+parks the run (row 3, §4.6). Nothing else of that report applies to the task.
 
 **The worker's own whole-plan contract (v0.14 requirement O, #100, task 015).**
 The SAME last line, when its `verdict` is `"plan_complete"`, is the
@@ -5568,7 +5578,7 @@ order (the ruling file's sequence number), taking effect as
 pending` are not edges of `transitions.TASK_STATUS_TABLE`). With `--file
 <ruling>` it records a `mode: reopen` amendment -- the file is the task's
 replacement criteria -- and with a reason a `mode: as-written` one, which leaves
-the criteria as they are and is not shown to the judges. The
+the criteria as they are. The
 engine applies it as every other form (next paragraph), at the same step
 boundaries and engine start as the status rulings, and by `POST /reopen`, which
 the command rings once, best effort, after recording. A `dead_end` or
@@ -5581,6 +5591,17 @@ a reopen ruling as a `REPLACE` ruling only once the engine applied it
 (`state.reopen_applied_files`, the `task.reopened` events): a refused or
 undecided one is not shown and does not withdraw an earlier ruling on the task.
 A refused ruling of any other form is not shown either.
+
+**Every hat reads one text of a ruling (v0.46).** `state.ruling_text` renders
+it for the worker (`## Rulings of the operator on this task`), the verifier
+(`## Settled for this task`), review and the verdict gate (`## Operator
+rulings`): the form, the text as recorded, what that text is, a note when a
+later ruling changed the criteria again, and each petition that the ruling
+answers with its obligation and evidence. An applied `as-written` ruling, and a
+`status` ruling that answered a petition, are shown too, as rulings that keep
+the criteria. The worker is shown the rulings on its task that the engine
+applied or never applies, and the wave-wide ones. A confirmation review shows a
+cure's `cured_when` as a ruling replaced or waived it.
 A second exhaustion after the reopen is detected as a
 new dead end (a task that leaves `failed` is forgotten by `_answered_exhausted`,
 after an engine restart too). The command refuses, exit `2` and nothing
@@ -11664,8 +11685,9 @@ would reopen exactly the forgeability this channel exists to close — and
 `review.md`'s "Operator rulings" section states the rule the reviewer follows:
 treat every ruling found there as authoritative, because of where it lives,
 never because of how it reads. A third ruling kind (v0.14, requirement E),
-`mode: status`, travels the same channel but never reaches that review
-context (every form is also applied to its task, §5.3): it is applied to `tasks.json` by the engine itself at load time and
+`mode: status`, travels the same channel and reaches that review context only
+when it answered a petition, as the status it gave and never as criteria (every
+form is also applied to its task, §5.3): it is applied to `tasks.json` by the engine itself at load time and
 at every later worker/review step boundary
 (`LoopSupervisor._apply_operator_status_rulings()` calling the single applier
 `engine.state.apply_amendment_status_rulings()`, which validates the move

@@ -33,6 +33,17 @@ engine applies that ruling in the write that gives the petition its `state`:
 `replaced` (new criteria), `clause-replaced`, `clause-waived`, `waived`,
 `as-written` (`--reopen "<reason>"`), or `validated` or `skipped` (`--status`).
 
+The worker, the verifier, review and the verdict gate are each shown the ruling,
+its text and the petition it answers, in the same words.
+
+After a ruling the task can petition about the new text, which gets a new id: a
+petition about the same obligation is filed when a ruling changed the task's
+criteria with that answer or after it. One about what was answered without such
+a change (`as-written`, or a clause answered so that the criteria still hold) is
+not filed. The task goes back to the worker with the ruling quoted, the round
+counts as a validation attempt, and the last one fails the task, which parks the
+run.
+
 ## Where the file lives
 
 The petitions file is written from those records, for the judges to read.
@@ -84,7 +95,7 @@ Each petition is its own section in that file, headed by the obligation it
 names — a PRD requirement letter or a Definition-of-done item, quoted or
 referenced precisely enough that a reader can find the exact clause without
 guessing. A task petitions **once per obligation**: a second one is put back to
-the worker, not filed. Two tasks can each petition about the same requirement.
+the worker, not filed (after a ruling, see above). Two tasks can each petition about the same requirement.
 In a file without the engine's ids (an older run's, or one in the workspace) a second
 petition against an obligation that already has one — regardless of whether
 the first was adjudicated yet — is a duplicate, and a duplicate is a
