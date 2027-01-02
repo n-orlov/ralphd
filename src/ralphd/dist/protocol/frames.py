@@ -224,6 +224,7 @@ _ASSIGNMENT_FIELDS: dict[str, Field] = {
     "generation": POS,
     "payload": STR,
     "sha256": STR,
+    "stop_timeout_seconds": POS,  # the controller's, which a stop of this assignment goes by (P.5.9)
 }
 # who bound a command (PRD D.6): ``null`` for a binding made before the upgrade
 PRINCIPAL_FIELDS: dict[str, Field] = {"id": STR, "name": STR}

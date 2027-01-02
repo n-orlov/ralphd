@@ -790,8 +790,9 @@ async def test_what_is_owed_is_found_without_reading_all_records(tmp_path) -> No
     few = await looked(tmp_path / "few", 2)
     many = await looked(tmp_path / "many", 20)
 
-    # the two are those of the runs with an unfinished record, each of which has one assignment
-    assert few == many == ([2, 0], [ID])
+    # the two are those of the runs with an unfinished record, each of which has one assignment; the
+    # third is the owed one's own, by name, for the stop timeout that its stop is sent with
+    assert few == many == ([3, 0], [ID])
 
 
 # ---- a listing that misses a file --------------------------------------------------------------------

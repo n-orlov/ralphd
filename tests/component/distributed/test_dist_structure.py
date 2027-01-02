@@ -1033,7 +1033,7 @@ CALLS: dict[str, str] = {
     "launcher.server.serve": "&_connection",
     "launcher.server._connection": "launcher.launcher.Launcher.handle",
     "launcher.server._poll_forever": "launcher.launcher.Launcher.poll",
-    "launcher.launcher.Launcher.open": "Launcher._taken Launcher._reconcile !launcher_start_reconcile",
+    "launcher.launcher.Launcher.open": "Launcher._taken Launcher._reconcile Launcher._carry_stops !launcher_start_reconcile",
     "launcher.launcher.Launcher._taken": "Launcher._require_format*2",
     "launcher.launcher.Launcher._require_format": "protocol.upgrade.judge",
     "launcher.launcher.Launcher._reconcile": "Launcher._reconcile_run_root*2 !launcher_scoped",
@@ -1041,7 +1041,11 @@ CALLS: dict[str, str] = {
     "launcher.launcher.Launcher._settle_row": "Launcher._observe_adopted",
     "launcher.launcher.Launcher._finish_begin": "Launcher._never_start",
     "launcher.launcher.Launcher.handle": "Launcher._handle*2 !launcher_probe_serialized",
-    "launcher.launcher.Launcher.poll": "Launcher._observe Launcher._go_on Launcher._settle_consuming",
+    "launcher.launcher.Launcher.poll": "Launcher._observe Launcher._go_on Launcher._settle_consuming Launcher._carry_stops",
+    "launcher.launcher.Launcher._carry_stops": "Launcher._take_up_stop Launcher._carry_stop",
+    "launcher.launcher.Launcher._take_up_stop": "!unfinished_stop_goes_on",
+    "launcher.launcher.Launcher._carry_stop": "Launcher._observe Launcher._signal Launcher._kill",
+    "launcher.launcher.Launcher._kill": "Launcher._signal Launcher._send",
     "launcher.launcher.Launcher._handle":
         "Launcher._root Launcher._numbered Launcher._observe Launcher._start Launcher._end",
     # a numbered start (P.5.7, P.5.9), of a launcher that takes them
@@ -1064,8 +1068,9 @@ CALLS: dict[str, str] = {
     "launcher.launcher.Launcher._observe": "Launcher._child_exit Launcher._unmatched_exit Launcher._observe_adopted"
     " !unmatched_exit_ambiguous",
     "launcher.launcher.Launcher._child_exit": "!signal_proves_abort",
-    "launcher.launcher.Launcher._end": "Launcher._never_start*2 Launcher._signal !retry_keeps_command_id"
-    " !abort_effect_per_id",
+    "launcher.launcher.Launcher._end": "Launcher._never_start*2 Launcher._signal*2 Launcher._cancel_waiting"
+    " !retry_keeps_command_id !abort_effect_per_id !unfinished_stop_goes_on",
+    "launcher.launcher.Launcher._cancel_waiting": "Launcher._decide_never_started",
     "launcher.launcher.Launcher._signal": "Launcher._send",
     "launcher.launcher.Launcher._send": "!pidfd_signal",
     "launcher.launcher.Launcher._never_start": "Launcher._end_before_start",
@@ -1406,18 +1411,19 @@ ENTRIES: dict[str, str] = {
         "abort_effect_per_id format_value_read launcher_probe_serialized launcher_scoped launcher_start_reconcile "
         "lock_held_across_decision permit_consumed_once pidfd_signal private_directories probe_before_never_started request_bound "
         "retry_keeps_command_id run_root_binding signal_proves_abort spawn_checks_refusals starting_before_spawn "
-        "unmatched_exit_ambiguous",
+        "unfinished_stop_goes_on unmatched_exit_ambiguous",
     # a launcher start
     "launcher.launcher.Launcher.open":
-        "format_value_read launcher_scoped launcher_start_reconcile lock_held_across_decision probe_before_never_started",
+        "format_value_read launcher_scoped launcher_start_reconcile lock_held_across_decision probe_before_never_started "
+        "unfinished_stop_goes_on",
     # a worker's request
     "launcher.launcher.Launcher.handle":
         "abort_effect_per_id launcher_probe_serialized lock_held_across_decision permit_consumed_once pidfd_signal "
         "probe_before_never_started request_bound retry_keeps_command_id run_root_binding signal_proves_abort "
-        "spawn_checks_refusals starting_before_spawn unmatched_exit_ambiguous",
+        "spawn_checks_refusals starting_before_spawn unfinished_stop_goes_on unmatched_exit_ambiguous",
     # a look at the launcher's children
     "launcher.launcher.Launcher.poll":
-        "request_bound signal_proves_abort unmatched_exit_ambiguous",
+        "request_bound signal_proves_abort unfinished_stop_goes_on unmatched_exit_ambiguous",
 }
 
 # -- the one transition a caller who was not authenticated reaches (B.7), in the module that has it --

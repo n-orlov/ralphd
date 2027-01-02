@@ -106,6 +106,7 @@ def assignment_frame(n: int = 1, *, epoch: int = 1, assignment: str | None = Non
         "generation": 2,
         "payload": PAYLOAD.decode(),
         "sha256": SHA,
+        "stop_timeout_seconds": 30,
     }
 
 

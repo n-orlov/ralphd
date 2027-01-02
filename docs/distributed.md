@@ -68,7 +68,7 @@ number from 1 after `welcome`, in the order of the sender's durable changes.
 | `enrolled` | controller | no | nothing |
 | `hello` | worker | no | protocol `version`, `attempt`, `name`, `identity`, bound `catalogue` id and highest `generation` (both `null` while unbound), `scan` result, `watermarks`, unacked `evidence`, manifest `entries`, `digest`. In its place, when it would be over the limit, [a notice](#the-manifests-limit) |
 | `welcome` | controller | no | `version`, `catalogue` id, `generation`, committed `positions` |
-| `assignment` | controller | yes | run, assignment id, job, epoch, node, installation, catalogue id, issue generation, payload and its `sha256` |
+| `assignment` | controller | yes | run, assignment id, job, epoch, node, installation, catalogue id, issue generation, payload and its `sha256`, and the controller's `stop_timeout_seconds` |
 | `resend` | controller | yes | the same fields as `assignment`, for a launch resend |
 | `command` | controller | yes | command id, run, epoch, assignment, kind, canonical `arguments`, `principal`, the binding commit's `generation` |
 | `lookup` | controller | yes | the same fields as `command`, for a binding whose authority ended |
@@ -655,7 +655,7 @@ otherwise, and a key left out takes its default.
 | `first_admin_file` | where the first admin's token is written | none |
 | `node_grace_seconds` | the seconds a node may be away before its runs are given up, at least 60 | 1800 |
 | `node_grace_seconds_per_node` | an object of node names, each with its own grace, at least 60 | empty |
-| `stop_timeout_seconds` | the seconds an engine is given to end before it is killed | 30 |
+| `stop_timeout_seconds` | the seconds an engine is given to end before it is killed; every `assignment` and `resend` says it | 30 |
 | `orphans` | `hold` or `stop`: what happens to an assignment that a machine reports and the journal does not know; `adopt` is refused | `hold` |
 | `max_body_bytes` | the largest body of an API request | 524288 |
 | `token_default_days`, `token_max_days` | the days an API token created without a life has, and the longest one it may be given, at most 36500 | 90 (`token_max_days` when that is less), 365 |
@@ -1389,7 +1389,7 @@ SHA-256 of the run id and `<a>` that of the assignment id.
 | File | Holds |
 |---|---|
 | `lock` | the authority lock, a `flock` |
-| `assignments/<r>/<a>.json` | an assignment: its run, id, job, epoch, node, installation, catalogue, generation, payload and digest |
+| `assignments/<r>/<a>.json` | an assignment: its run, id, job, epoch, node, installation, catalogue, generation, payload and digest, and the stop timeout its frame came with |
 | `permits/<a>.json` | the permit of an assignment: run, epoch, id, request number, state (`asked`, `committed`, `consumed`, `revoked`) and the reason of `revoked` |
 | `refusals/<r>/<a>.json` | a refusal of one assignment: run, epoch, id, kind (`verdict`, `abort`, `stop`) and reason; of an abort also its command id and binding, of a verdict what is owed after it (`stop` or `finished`) |
 | `refusals/<r>/<a>.<n>.json` | another refusal of that assignment, beside the first (`<n>` = 1, 2, ...) |
@@ -1462,7 +1462,10 @@ What follows can each be done again. The permit is marked `revoked`, with the re
 was read and is not `consumed`; a read error is tried again, and holds no stop up. The start is withdrawn,
 and the launcher is told to stop: `cancel`, or `stop` for a `live` record, under the abort's command id or
 else `refusal:<assignment id>`. A stop that did nothing because the assignment was `starting` is sent under
-a new id, since an id repeats its effect.
+a new id, since an id repeats its effect. Every stop but an abort's is of a fenced copy and says
+`stop_timeout_seconds` ([the kill](#the-stop-of-a-fenced-copy)): the value that its assignment's frame came
+with, as the authority directory keeps it, or 30 while that cannot be read. An abort's stop says it too once
+a verdict, a stop, a retirement or a later epoch has fenced the copy.
 
 The **stop stays owed** until the assignment's record holds its completion tuple [`stop_owed`]. Owed are
 the assignments that a refusal or a retirement names (not those of a verdict whose record was finished,
@@ -2184,8 +2187,8 @@ assignment's state: `none` (no record), `starting`, `live`, `exited`, `cancelled
 `ambiguous`, or `unreadable` for a record that cannot be read, which is never written over. A reply
 about an `exited` assignment also carries its outcome, evidence (`child` or `record`) and the exit
 record's final mark, `null` when there is none. A `cancel` or `stop` reply also carries `effect` and
-`acting` (both `null` for an `unreadable` state), and the request may say `stop_timeout_seconds`, the
-seconds an engine is given to end. The launcher handles one request at a time, each to its end, the
+`acting` (both `null` for an `unreadable` state), and the request of a fenced copy's stop says
+`stop_timeout_seconds`, the seconds its engine is given to end ([the kill](#the-stop-of-a-fenced-copy)). The launcher handles one request at a time, each to its end, the
 spawn included.
 
 A `query` reply always has those three fields (`null` unless `exited`) and the run's lock: `lock`,
@@ -2223,7 +2226,7 @@ A recorded state is not decided again, and nothing spawns twice. What a request 
 | State | `start` | `cancel` or `stop` |
 |---|---|---|
 | `none` | lock taken → `starting`, lock released, engine spawned; unusable payload → `refused` (`invalid_payload`); not taken → `ambiguous` (`lock_held`) | lock taken → `cancelled`; not taken → `ambiguous` (`lock_held`) |
-| `starting` | no second spawn | not acted on: `not_acted`, with no `begin` |
+| `starting` | no second spawn | not acted on: `not_acted`, with no `begin`; a numbered start with no process → `cancelled` |
 | `live` | the state; nothing spawns | the engine is signalled |
 | `exited` | its outcome | its outcome |
 | `cancelled` | the state; nothing spawns | the state |
@@ -2346,16 +2349,41 @@ the assignment's only acting id. Ids are handled one at a time.
 | `signalled` | the id sent the `live` engine `SIGTERM` |
 | `none` | another id acts (`acting` names it), or the assignment had already ended (`acting` is `null` when no id acted) |
 | `not_acted` | the request came at `starting`; written alone, with no `begin` |
-| `uncertain` | the lock was held at `none`; the engine's process was not shown to be the one; a `begin` with no effect; or the assignment's effect records cannot be read |
+| `uncertain` | the lock was held at `none`; the engine's process was not shown to be the one; a `begin` with no effect whose assignment has no live engine; or the assignment's effect records cannot be read |
 
 The signal goes through a pidfd of the identity record's pid, after the process is seen to have the
 identity's start time, so a pid that another process now holds is never signalled. A child of this
 launcher must also be the pid it spawned. An id never acts twice: a retry reads its record and
-repeats the effect. A `begin` left with no effect (a crash or a failed write in between) reads as
-`uncertain` and sends no second signal; at `none`, where nothing was acted on, the retry finishes the
-never-started decision under the lock. An unreadable effect record is never written over, and while
+repeats the effect. A `begin` without its effect (a crash in between) is no stop
+[`unfinished_stop_goes_on`]: while the engine of a `live` assignment is shown to be the one, it is
+signalled again under the same id, and `signalled` is recorded; of any other it reads as `uncertain`. At
+`none`, where nothing was acted on, the retry finishes the never-started decision under the lock. An unreadable effect record is never written over, and while
 one stands no id acts on the assignment. An id stays with the run and epoch of its effect records:
-another is refused `assignment_mismatch`. An effect whose write failed is never answered with.
+another is refused `assignment_mismatch`.
+
+An effect whose write failed is not answered with, but for one: **an effect that happened is recorded as
+having happened**. Where a signal was sent and writing `signalled` fails, that request is `io_error`, the
+launcher keeps the record in memory, answers with it, writes it at its next look or request, and reports
+`aborted` for a child of its own that ends by the signal. A launcher that dies first leaves what the disk
+holds: a `begin` whose engine still runs is signalled again, and one whose engine is gone proves no signal.
+
+A launcher that starts sends `SIGTERM` again to each `live` engine that an earlier one had set out to stop,
+by an effect of `begin` or `signalled`, without waiting for a request. An effect record that cannot be read
+then is looked at again once per default stop timeout, 30 seconds, and nothing is signalled for it until it
+reads.
+
+A numbered start that has no process, waiting or armed, is cancelled for good by a `cancel` or `stop`
+(`cancelled`), once the run's lock can be taken; until then the reply is `not_acted`.
+
+#### The stop of a fenced copy
+
+A **fenced copy** is one whose end was ordered by a verdict, a stop, a retirement or a later epoch of its
+run, and not by an abort alone. Its `cancel` or `stop` says `stop_timeout_seconds`, which the id's effect
+record keeps, also of an id that finds another one acting. The launcher sends the engine `SIGKILL` that
+long after the first such order, through the handle of a child of its own and else after the identity
+match, and once per stop timeout again until its end is seen. The same order sent again puts the kill no
+later. A launcher that starts counts the time anew from its start. An abort's stop says no stop timeout,
+and its engine gets `SIGTERM` only.
 
 The launcher looks at an engine when a request names its assignment, and its server also looks at
 every child it has not reaped a few times a second.
@@ -3761,6 +3789,7 @@ The guards of the journal and of the fencing of launches are a third inventory:
 | (J1) one launch: a request followed from a file that a listing missed | [`listing_never_proves_absence`] |
 | (J1) one launch: a permit of a refused assignment still counted after a part of the refusal was durable | [`refusal_one_write`] |
 | (J1) one launch: a launcher that is new was not told a stop that is owed | [`stop_owed`] |
+| (J1) one launch: an engine that an unfinished stop had not reached was left running by a new launcher | [`unfinished_stop_goes_on`] |
 | (J1) one launch: an inventory lacked what a write of the authority directory said | [`authority_completes_records`] |
 | (J1) one launch: an inventory passed although a file that it needs could not be read | [`needed_file_fails_scan`], [`barred_acceptance_needs_file`] |
 | (J1) one launch: a file that nothing needs any more failed an inventory | [`need_ends`] |

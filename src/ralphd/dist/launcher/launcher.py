@@ -61,16 +61,24 @@ recorded state is not decided again. From ``none``:
   ``cancelled``; not taken, ``ambiguous``.
 
 A ``cancel`` or ``stop`` has one effect per command id, durable before the reply
-[`abort_effect_per_id`]. An id that acts writes ``begin`` before it does and its effect after:
+[`abort_effect_per_id`]; the one exception is a signal that was sent and could not be recorded, which is
+kept in memory as sent and written as soon as it can be. An id that acts writes ``begin`` before it does and its effect after:
 ``cancelled`` for a never-started decision, ``signalled`` for a signal sent, ``uncertain`` when
 neither is shown. The first such id is the assignment's only acting id. Every later id is ``none``,
 naming it, as is an id that finds the assignment already ended (naming nobody). At ``starting``
-nothing is acted on: ``not_acted``, with no ``begin``. An id never acts twice
-[`retry_keeps_command_id`]: a retry reads its record and repeats it. A ``begin`` with no effect (a
-crash or a failed write between) is ``uncertain``, with no second signal; at ``none``, where nothing
-was acted on, the retry finishes the never-started decision under the lock.
+nothing is acted on: ``not_acted``, with no ``begin``; a numbered start that has no process is instead
+cancelled for good, once the run's lock is to be had. An id has one effect
+[`retry_keeps_command_id`]: a retry reads its record and repeats it. A ``begin`` without its effect (a
+crash between) is no stop [`unfinished_stop_goes_on`]: while the identity-matched engine lives it is
+signalled again under the same id, and else it is ``uncertain``; at ``none``, where nothing was acted
+on, the decision is finished under the lock. A launcher that starts sends the signal again to each
+``live`` engine that an earlier one had set out to stop.
 
-A ``live`` engine is sent `END_SIGNAL` through a pidfd of the identity record's pid, once that
+A ``cancel`` or ``stop`` of a fenced copy says ``stop_timeout_seconds``, which the id's record keeps. The
+engine is sent `KILL_SIGNAL` that long after the order, through its handle or the identity match, and so
+once per stop timeout until its end is seen. A launcher that starts counts anew from its start.
+
+A ``live`` engine is sent a signal through a pidfd of the identity record's pid, once that
 process is seen to have the identity's start time [`pidfd_signal`]: a pid another process now holds
 is never signalled.
 
@@ -164,8 +172,13 @@ EFFECT_FIELDS: dict[str, codec.Field] = {
 # the effects of an id that wrote `begin`: the assignment's acting id
 ACTING: tuple[str, ...] = ("begin", "cancelled", "signalled", "uncertain")
 
-# what a `cancel` or `stop` sends a live engine
+# what the record of an id that ordered the end of a fenced copy holds beside them (P.7.3): the seconds
+# after which the engine is sent `KILL_SIGNAL`, and whether it was
+ORDER_FIELDS: dict[str, codec.Field] = {"stop_timeout_seconds": codec.POS, "killed": codec.BOOL}
+
+# what a `cancel` or `stop` sends a live engine, and what follows for a fenced copy that does not end
 END_SIGNAL = signal.SIGTERM
+KILL_SIGNAL = signal.SIGKILL
 
 # the states that keep an a1 run root from being upgraded
 _UNDRAINED: tuple[str, ...] = ("starting", "live", "ambiguous")
@@ -278,6 +291,16 @@ class Start:
     failed: bool = False  # it will make none: the end ``refused`` is still to be recorded
 
 
+@dataclasses.dataclass
+class Stopping:
+    """An engine that a `cancel` or `stop` is still to end: kept in memory, and made anew from the effect
+    records at a launcher's start."""
+
+    again: bool = False  # `END_SIGNAL` is still to be sent again, for a stop of an earlier launcher
+    timeout: int | None = None  # of a fenced copy
+    due: float = math.inf  # of `KILL_SIGNAL`, on the launcher's clock
+
+
 def _digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
@@ -297,6 +320,18 @@ def _record_at(path: str, fs: Filesystem) -> dict[str, Any] | None:
     if record is None:
         return None
     fields = {**RECORD_FIELDS, **NUMBERED_FIELDS} if "number" in record else RECORD_FIELDS
+    try:
+        return codec.decode_object(record, fields)
+    except codec.CodecError as exc:
+        raise UnreadableRecord(path, exc.reason, exc.detail) from None
+
+
+def _effect_at(path: str, fs: Filesystem) -> dict[str, Any] | None:
+    """The effect record at `path`, with the members of a fenced copy's order where it has them."""
+    record = read_record(path, None, fs)
+    if record is None:
+        return None
+    fields = {**EFFECT_FIELDS, **ORDER_FIELDS} if "stop_timeout_seconds" in record else EFFECT_FIELDS
     try:
         return codec.decode_object(record, fields)
     except codec.CodecError as exc:
@@ -365,6 +400,11 @@ class Launcher:
         self._standing: dict[str, dict[str, Any] | None] = {}
         # effect record path -> the record still, likewise
         self._standing_effects: dict[str, dict[str, Any] | None] = {}
+        # effect record path -> a record of a signal that was sent, which is still to be written (P.7.4)
+        self._unwritten: dict[str, dict[str, Any]] = {}
+        self.stopping: dict[str, Stopping] = {}  # by assignment id
+        # effect directories whose stop is still to be taken up, and when each is looked at next
+        self._untaken: dict[str, float] = {}
         self._lock: RunLock | None = None
 
     def open(self) -> None:
@@ -394,11 +434,15 @@ class Launcher:
             self.starts.clear()
             self._standing.clear()
             self._standing_effects.clear()
+            self._unwritten.clear()
+            self.stopping.clear()
+            self._untaken.clear()
             if seam.enabled("launcher_start_reconcile"):
                 self._reconcile()
             else:  # disabled: an engine of an earlier launcher is taken to have died with it
                 for path in _records_of(states):
                     self._settle_row(path, looked_at=False)
+            self._carry_stops()  # the stops that an earlier launcher left unfinished
         except BaseException:
             lock.release()
             raise
@@ -458,6 +502,8 @@ class Launcher:
                 except (OSError, UnreadableRecord, LauncherRefused):
                     start.look = False
                     start.not_before = self.clock.monotonic() + start.about["stop_timeout_seconds"]
+            self._write_sent()
+            self._carry_stops()
 
     def _root(self, request: Mapping[str, Any]) -> dict[str, Any]:
         """Say which run root this is; a worker of another one is refused [``run_root_binding``]."""
@@ -494,7 +540,9 @@ class Launcher:
                 record = self._start(about, request["payload"], history=request.get("history", False))
             elif ends:
                 about = {"assignment": assignment, "run": run, "epoch": request["epoch"]}
-                record, effect, acting = self._end(about, record, request["command"])
+                record, effect, acting = self._end(
+                    about, record, request["command"], request.get("stop_timeout_seconds")
+                )
             reply = self._reply(verb, run, record)
         if ends:
             reply.update(effect=effect, acting=acting)
@@ -658,6 +706,7 @@ class Launcher:
             self._settle_row(path)
         for directory in _records_of(os.path.join(self.run_root, EFFECTS_DIR)):
             self._finish_begin(directory)
+            self._untaken[directory] = -math.inf  # what is left to stop: `_carry_stops`
 
     def _settle_row(self, path: str, *, looked_at: bool = True) -> None:
         try:
@@ -673,17 +722,24 @@ class Launcher:
             else:
                 self._write_exit(record, "failed", "record", None)
 
+    def _effects_in(self, directory: str) -> tuple[str, dict[str, dict[str, Any]]] | None:
+        """The assignment id and effect records of `directory`; ``None`` where it holds none of it."""
+        paths = _records_of(directory)
+        first = _effect_at(paths[0], self.fs) if paths else None
+        if first is None:
+            return None
+        assignment = first["assignment"]
+        if directory != os.path.dirname(effect_path(self.run_root, assignment, "")):
+            return None
+        return assignment, self._effects(assignment)
+
     def _finish_begin(self, directory: str) -> None:
         """The never-started decision of the assignment of `directory` that a `begin` alone left open."""
         try:
-            paths = _records_of(directory)
-            first = read_record(paths[0], EFFECT_FIELDS, self.fs) if paths else None
-            if first is None:
+            found = self._effects_in(directory)
+            if found is None:
                 return
-            assignment = first["assignment"]
-            if directory != os.path.dirname(effect_path(self.run_root, assignment, "")):
-                return
-            effects = self._effects(assignment)
+            assignment, effects = found
             if self._read(assignment) is not None:
                 return  # not at `none`
         except UnreadableRecord:  # nothing is known to be undone: nothing is decided
@@ -692,6 +748,75 @@ class Launcher:
             if one["effect"] == "begin" and engine_records.is_run_id(one["run"]):
                 self._never_start({name: one[name] for name in _ABOUT}, one)
                 return
+
+    def _take_up_stop(self, directory: str) -> None:
+        """What a `cancel` or `stop` of an earlier launcher left to be done to the `live` engine of the
+        assignment of `directory`. A ``begin`` without its ``signalled`` is no stop, and one whose engine
+        lives has not ended it: the engine is signalled again under the same id
+        [``unfinished_stop_goes_on``]. A fenced copy is killed a stop timeout from now."""
+        found = self._effects_in(directory)
+        if found is None:
+            return
+        assignment, effects = found
+        record = self._read(assignment)
+        if record is None or record["state"] != "live":
+            return
+        acting = any(one["effect"] in ("begin", "signalled") for one in effects.values())
+        if acting and seam.enabled("unfinished_stop_goes_on"):
+            self.stopping.setdefault(assignment, Stopping()).again = True
+        for one in effects.values():
+            if "stop_timeout_seconds" in one:
+                self._fence(assignment, one["stop_timeout_seconds"])
+
+    def _fence(self, assignment: str, timeout: int) -> None:
+        """The copy of `assignment` is fenced: it is killed `timeout` seconds after it was first ordered to
+        end. Ordered again, it is killed no later for it."""
+        stopping = self.stopping.setdefault(assignment, Stopping())
+        if stopping.timeout is None:
+            stopping.due = self.clock.monotonic() + timeout
+        else:
+            stopping.due += timeout - stopping.timeout
+        stopping.timeout = timeout
+
+    def _carry_stops(self) -> None:
+        """Take up what an earlier launcher left to be stopped, and go on with each stop that has something
+        left to do. What cannot be read stays to be taken up, and is looked at again once per default stop
+        timeout; a stop that cannot be looked at now is left for the next look."""
+        now = self.clock.monotonic()
+        for directory, since in list(self._untaken.items()):
+            if now < since:
+                continue
+            try:
+                self._take_up_stop(directory)
+            except (OSError, UnreadableRecord):
+                self._untaken[directory] = now + launcher_wire.STOP_TIMEOUT_DEFAULT
+            else:
+                del self._untaken[directory]
+        for assignment, stopping in list(self.stopping.items()):
+            try:
+                self._carry_stop(assignment, stopping)
+            except (OSError, UnreadableRecord, LauncherRefused):
+                continue
+
+    def _carry_stop(self, assignment: str, stopping: Stopping) -> None:
+        record = self._read(assignment)
+        if record is not None:
+            record = self._observe(record)
+        if record is None or record["state"] not in ("starting", "live"):
+            del self.stopping[assignment]  # ended, or nothing this launcher signals
+            return
+        if record["state"] != "live":
+            return
+        now = self.clock.monotonic()
+        kill = now >= stopping.due
+        if not (kill or stopping.again):
+            return
+        if kill:
+            stopping.due = now + stopping.timeout  # once per stop timeout, until the end is seen
+        if not (self._kill(record) if kill else self._signal(record)):
+            return
+        stopping.again = False
+        self._record_sent(record, killed=kill)
 
     # ---- what became of an engine -------------------------------------------------------------
 
@@ -830,15 +955,18 @@ class Launcher:
 
     def _signalled(self, assignment: str) -> bool:
         """Whether an effect record shows the launcher signalled the assignment's engine."""
-        return any(one["effect"] == "signalled" for one in self._effects(assignment).values())
+        return any(one["effect"] == "signalled" or one.get("killed") for one in self._effects(assignment).values())
 
     # ---- cancel and stop -----------------------------------------------------------------------
 
     def _end(
-        self, about: dict[str, Any], record: dict[str, Any] | None, command: str
+        self, about: dict[str, Any], record: dict[str, Any] | None, command: str, timeout: int | None
     ) -> tuple[dict[str, Any] | None, str, str | None]:
-        """A `cancel` or `stop`: the assignment's record after it, and the id's effect and acting id."""
+        """A `cancel` or `stop`, with the stop `timeout` of one for a fenced copy: the assignment's record
+        after it, and the id's effect and acting id."""
         assignment = about["assignment"]
+        self._write_sent()
+        order = None if timeout is None else {"stop_timeout_seconds": timeout, "killed": False}
         try:
             effects = self._effects(assignment)
         except UnreadableRecord:  # any id may have acted: nothing is done, nothing written over
@@ -851,7 +979,15 @@ class Launcher:
             if own["effect"] == "begin":
                 if state == "none":  # it acted on nothing: its decision is still to be made
                     return self._never_start(about, own)
-                own = self._write_effect(about, command, "uncertain", former=own)
+                # unfinished: the engine that lives is signalled again; of any other, nothing is shown
+                sent = state == "live" and seam.enabled("unfinished_stop_goes_on") and self._signal(record)
+                own = self._write_effect(about, command, "signalled" if sent else "uncertain", former=own)
+            if order is not None and state in ("starting", "live"):
+                if "stop_timeout_seconds" not in own:  # the copy was fenced after the id was first given
+                    own = self._write_effect(
+                        about, command, own["effect"], acting=own["acting"], former=own, order=order
+                    )
+                self._fence(assignment, timeout)
             return record, own["effect"], own["acting"]
         acting = next(
             (other for other, one in effects.items() if other != command and one["effect"] in ACTING), None
@@ -859,18 +995,45 @@ class Launcher:
         former = own
         if acting is not None and seam.enabled("abort_effect_per_id"):
             effect = "none"
+        elif state == "starting" and (cancelled := self._cancel_waiting(record, about, command, own)):
+            return (*cancelled, None)
         elif state == "starting":
             effect = "not_acted"
         elif state == "none":
             return self._never_start(about, self._write_effect(about, command, "begin", former=own))
         elif state == "live":
-            former = self._write_effect(about, command, "begin", former=own)
+            former = self._write_effect(about, command, "begin", former=own, order=order)
+            if order is not None:
+                self._fence(assignment, timeout)  # also where the first signal is not to be sent
             effect = "signalled" if self._signal(record) else "uncertain"
         else:
             effect = "none"
         named = acting if effect == "none" else None
-        written = self._write_effect(about, command, effect, acting=named, former=former)
+        written = self._write_effect(about, command, effect, acting=named, former=former, order=order)
+        if order is not None and state in ("starting", "live"):
+            self._fence(assignment, timeout)
         return record, written["effect"], written["acting"]
+
+    def _cancel_waiting(
+        self, record: dict[str, Any], about: dict[str, Any], command: str, own: dict[str, Any] | None
+    ) -> tuple[dict[str, Any], str] | None:
+        """Cancel for good a numbered start that this launcher made no process of (P.7.3), under the run's
+        lock; the record and the id's effect after it. ``None``, with nothing done, for any other record
+        at ``starting``, and while the run's lock is another's."""
+        start = self.starts.get(about["assignment"])
+        if not self._waits(record) or (start is not None and start.consuming):
+            return None
+        lock = self.fs.lock(self._run_dir(record["run"]))
+        if lock is None:
+            return None
+        try:
+            begin = self._write_effect(about, command, "begin", former=own)
+            record = self._decide_never_started(lock, record, "cancelled", former=record)
+        finally:
+            self.fs.unlock(lock)
+        self.starts.pop(about["assignment"], None)
+        self._write_effect(about, command, "cancelled", former=begin)
+        return record, "cancelled"
 
     def _never_start(
         self, about: dict[str, Any], begin: dict[str, Any]
@@ -881,8 +1044,17 @@ class Launcher:
         self._write_effect(about, begin["command"], effect, former=begin)
         return record, effect, None
 
-    def _signal(self, record: Mapping[str, Any]) -> bool:
-        """Send the live engine `END_SIGNAL`; false when its process is not shown to be the engine's."""
+    def _kill(self, record: Mapping[str, Any]) -> bool:
+        """Send the live engine of a fenced copy `KILL_SIGNAL`: a child of this launcher through its
+        handle, and any other as `_signal` does."""
+        child = self.children.get(record["assignment"])
+        if child is None:
+            return self._signal(record, KILL_SIGNAL)
+        return self._send(child.process.pid, child.start_time, KILL_SIGNAL)
+
+    def _signal(self, record: Mapping[str, Any], number: int = END_SIGNAL) -> bool:
+        """Send the live engine the signal `number`; false when its process is not shown to be the
+        engine's."""
         child = self.children.get(record["assignment"])
         try:
             marker = child.marker if child is not None else self._marker()
@@ -894,7 +1066,7 @@ class Launcher:
         pid = identity["pid"]
         if child is not None and pid != child.process.pid:
             return False  # not the process this launcher started
-        return self._send(pid, identity["start_time"], END_SIGNAL)
+        return self._send(pid, identity["start_time"], number)
 
     def _send(
         self,
@@ -946,7 +1118,7 @@ class Launcher:
                 if effect is None:
                     continue
             else:
-                effect = read_record(path, EFFECT_FIELDS, self.fs)
+                effect = _effect_at(path, self.fs)
             if (
                 effect is None
                 or effect["assignment"] != assignment
@@ -964,17 +1136,29 @@ class Launcher:
         *,
         acting: str | None = None,
         former: dict[str, Any] | None,
+        order: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Record the id's effect in place of `former`, which stands when the write fails."""
+        """Record the id's effect in place of `former`, which stands when the write fails, but for a
+        record of a signal that was sent: an effect that happened is kept in memory as having happened,
+        and written as soon as it can be (P.7.4). The order of a fenced copy's end is `order`, or what
+        `former` holds of one."""
         path = effect_path(self.run_root, about["assignment"], command)
         directory = os.path.dirname(path)
         record = {name: about[name] for name in _ABOUT}
         record.update(command=command, effect=effect, acting=acting)
+        record.update({name: former[name] for name in ORDER_FIELDS if former and name in former})
+        record.update(order or {})
+        sent = (effect == "signalled" and (former or {}).get("effect") != "signalled") or (
+            record.get("killed", False) and not (former or {}).get("killed", False)
+        )
         try:
             self.fs.make_dir(directory)
             self.fs.fsync_dir(os.path.dirname(directory))
             write_record(path, record, self.fs)
         except OSError:
+            if sent:
+                self._standing_effects[path] = self._unwritten[path] = record
+                raise
             self._standing_effects[path] = former
             with contextlib.suppress(OSError):
                 if former is None:
@@ -984,7 +1168,28 @@ class Launcher:
                     write_record(path, former, self.fs)
             raise
         self._standing_effects.pop(path, None)
+        self._unwritten.pop(path, None)
         return record
+
+    def _record_sent(self, record: Mapping[str, Any], *, killed: bool) -> None:
+        """Say in the effect records that the engine was signalled: an unfinished id `signalled`, and
+        `killed` in each order of a fenced copy's end after the `KILL_SIGNAL`."""
+        about = {name: record[name] for name in _ABOUT}
+        for command, one in self._effects(about["assignment"]).items():
+            effect = "signalled" if one["effect"] == "begin" else one["effect"]
+            order = None
+            if killed and "stop_timeout_seconds" in one:
+                order = {"stop_timeout_seconds": one["stop_timeout_seconds"], "killed": True}
+            if effect != one["effect"] or (order is not None and not one["killed"]):
+                self._write_effect(about, command, effect, acting=one["acting"], former=one, order=order)
+
+    def _write_sent(self) -> None:
+        """Write what is still to be written of signals that were sent."""
+        for path, record in list(self._unwritten.items()):
+            with contextlib.suppress(OSError):
+                write_record(path, record, self.fs)
+                del self._unwritten[path]
+                del self._standing_effects[path]
 
     # ---- records -------------------------------------------------------------------------------
 

@@ -649,7 +649,7 @@ def _assigned(run: str, assignment: str) -> dict[str, Any]:
     return {
         "run": run, "assignment": assignment, "job": "j-1", "epoch": 1, "node": "node-a",
         "installation": "i-1", "catalogue": "c-1", "generation": 1, "payload": text,
-        "sha256": hashlib.sha256(text.encode()).hexdigest(),
+        "sha256": hashlib.sha256(text.encode()).hexdigest(), "stop_timeout_seconds": 30,
     }
 
 

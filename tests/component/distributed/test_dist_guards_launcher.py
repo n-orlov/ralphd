@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import signal
 from collections import Counter
 
 import pytest
@@ -13,6 +14,7 @@ from ralphd.dist.protocol.authority_dir import AuthorityDir
 from ralphd.dist.protocol.durable import write_record
 from ralphd.testing.distfake import manifests, nominated
 from ralphd.testing.distfake.clock import FakeClock
+from tests.component.distributed.test_dist_launcher_evidence import Node, write_effect
 
 pytestmark = pytest.mark.component
 
@@ -166,3 +168,26 @@ def test_guard_spawn_checks_refusals(tmp_path, variant: str) -> None:
 
     assert spawned == [], "J1: an engine was started for a refused assignment"
     assert seam.hits()["spawn_checks_refusals"] > 0
+
+
+@pytest.mark.parametrize("variant", ["a_launcher_that_died_before_the_signal"])
+def test_guard_unfinished_stop_goes_on(tmp_path, monkeypatch, variant: str) -> None:
+    """J1: a stop wrote its `begin` and its launcher died before the signal; the engine runs, and
+    another launcher starts."""
+    node = Node(tmp_path)
+    try:
+        _, child = node.live()
+        write_effect(node, "begin")
+        sent: list[int] = []
+        sending = signal.pidfd_send_signal
+        monkeypatch.setattr(
+            signal, "pidfd_send_signal", lambda handle, number, *args: (sent.append(number), sending(handle, number))
+        )
+
+        with nominated.transition():
+            node.open()
+
+        assert sent == [signal.SIGTERM], "J1: an engine that an unfinished stop had not reached was left running"
+        assert seam.hits()["unfinished_stop_goes_on"] > 0
+    finally:
+        node.close()

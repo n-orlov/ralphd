@@ -9,7 +9,7 @@ Each file is one canonical record, replaced whole and durably (``ralphd.dist.pro
 File                  Kind        Holds
 ====================  ==========  =============================================================
 ``lock``                          the authority lock: a `flock`, no content
-assignments/r/a.json  ASSIGNMENT  what an `assignment` frame gave: `ASSIGNED_FIELDS`
+assignments/r/a.json  ASSIGNMENT  what an `assignment` frame gave: `STORED_ASSIGNMENT_FIELDS`
 permits/a.json        PERMIT      the request number and how far it got (`PERMIT_STATES`)
 refusals/r/a.json     REFUSAL     a refusal of one assignment (`REFUSAL_KINDS`, `REFUSAL_HOLDS`)
 refusals/r/a.n.json   REFUSAL     another one beside it, n = 1, 2, ...
@@ -107,6 +107,8 @@ ASSIGNED_FIELDS: dict[str, codec.Field] = {
     "payload": codec.STR,
     "sha256": codec.STR,
 }
+# what the directory keeps of the frame: those, and the stop timeout the frame came with (P.5.9)
+STORED_ASSIGNMENT_FIELDS: dict[str, codec.Field] = {**ASSIGNED_FIELDS, "stop_timeout_seconds": codec.POS}
 _ASSIGNMENT_NAMED: dict[str, codec.Field] = {"run": codec.STR, "epoch": codec.POS, "assignment": codec.STR}
 PERMIT_FIELDS: dict[str, codec.Field] = {
     **_ASSIGNMENT_NAMED,
@@ -145,7 +147,7 @@ class Kind(NamedTuple):
         return judged
 
 
-ASSIGNMENT = Kind("assignments", ASSIGNED_FIELDS, ("run", "assignment"))
+ASSIGNMENT = Kind("assignments", STORED_ASSIGNMENT_FIELDS, ("run", "assignment"))
 PERMIT = Kind("permits", PERMIT_FIELDS, ("assignment",))
 REFUSAL = Kind("refusals", REFUSAL_FIELDS, ("run", "assignment"), REFUSAL_HOLDS)
 FENCE = Kind("fences", FENCE_FIELDS, ("run",))
@@ -740,4 +742,4 @@ class Held:
             raise Refused(f"assignment {assignment} was refused")
         if epoch <= fence and seam.enabled("epoch_floor"):
             raise Refused(f"epoch {epoch} of run {run} is over: its fence is {fence}")
-        self.write(ASSIGNMENT, {name: assigned[name] for name in ASSIGNED_FIELDS})
+        self.write(ASSIGNMENT, {name: assigned[name] for name in STORED_ASSIGNMENT_FIELDS})

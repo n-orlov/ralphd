@@ -1,0 +1,617 @@
+"""Stops over a launcher's restarts (PRD P.7.3, P.7.4, D.2).
+
+The launcher runs in process on a real temporary run root (the `Node` of
+test_dist_launcher_evidence.py) with a fake clock, and its engine is a real child process. An engine that
+has not ended of its stop is one that ignores ``SIGTERM``, or one whose signals are recorded and not
+delivered. The worker, where one takes part, is its real session, records and starts, with an authority
+directory, and hands the launcher each request as the wire would.
+"""
+
+from __future__ import annotations
+
+import errno
+import json
+import os
+import signal
+import sys
+from pathlib import Path
+
+import pytest
+
+from ralphd.dist.launcher.launcher import Launcher, effect_path
+from ralphd.dist.lock import try_lock
+from ralphd.dist.protocol import authority_dir, codec, engine_records, frames, launcher_wire
+from ralphd.dist.protocol.authority_dir import AuthorityDir
+from ralphd.dist.worker.launch import Launches
+from ralphd.dist.worker.records import WorkerRecords
+from ralphd.dist.worker.session import Session
+from ralphd.testing.distfake import manifests
+from ralphd.testing.distfake.clock import FakeClock
+from tests.component.distributed import journalled
+from tests.component.distributed.test_dist_launcher_effects import Died, Signals, did, pid_of
+from tests.component.distributed.test_dist_launcher_evidence import (  # noqa: F401 - fixtures
+    RELEASED,
+    Node,
+    about,
+    ask,
+    children,
+    ended,
+    node,
+    stand_in,
+    write_identity,
+)
+from tests.event_wait import wait_bound, wait_for_event
+
+pytestmark = pytest.mark.component
+
+# the fake engine, but for the handler of ``SIGTERM`` that it sets: the signal is ignored
+IGNORING = """
+import signal, sys
+from ralphd.testing.distfake import engine
+
+real = signal.signal
+signal.signal = lambda number, handler: real(number, signal.SIG_IGN if number == signal.SIGTERM else handler)
+sys.exit(engine.main(sys.argv[1:]))
+"""
+ENGINES = {
+    "heeding": [sys.executable, "-m", "ralphd.testing.distfake.engine"],
+    "stubborn": [sys.executable, "-c", IGNORING],
+}
+SECONDS = 7  # not the default
+OWN = "refusal:a-1"  # the command id of a stop that no abort named
+
+
+class Delivery(Signals):
+    """`Signals` that can keep each signal from its process, which then has not ended of it."""
+
+    def __init__(self, monkeypatch) -> None:
+        super().__init__(monkeypatch)
+        self.delivering = True
+        sending = self._send
+        self._send = lambda handle, number, *args: sending(handle, number, *args) if self.delivering else None
+
+
+@pytest.fixture
+def signals(monkeypatch) -> Delivery:
+    return Delivery(monkeypatch)
+
+
+def running(node: Node, children, engine: str = "heeding") -> tuple[Launcher, int]:
+    """A launcher with a real engine holding after its first event, matched, and the engine's pid."""
+    launcher = node.open(spawn=children, engine_command=ENGINES[engine])
+    start = {"verb": "start", "run": "run-1", "assignment": "a-1", "epoch": 1, "payload": RELEASED}
+    assert launcher.handle(start)["state"] == "starting"
+    wait_for_event(lambda: ask(launcher)["state"] == "live" or None, what="the engine to be matched")
+    return launcher, children.processes[-1].pid
+
+
+def order(launcher: Launcher, command: str = "c-1", *, seconds: int | None = None, verb: str = "stop") -> dict:
+    request = {"verb": verb, "run": "run-1", "assignment": "a-1", "epoch": 1, "command": command}
+    if seconds is not None:
+        request["stop_timeout_seconds"] = seconds
+    return launcher.handle(request)
+
+
+def effects(node: Node) -> dict[str, dict]:
+    """The effect records of the assignment, by command id."""
+    directory = Path(effect_path(node.root, "a-1", "c-1")).parent
+    records = [json.loads(path.read_bytes()) for path in directory.glob("*.json")]
+    return {record["command"]: record for record in records}
+
+
+def terms(signals: Signals) -> int:
+    return sum(number == signal.SIGTERM for _, _, number in signals.sent)
+
+
+def kills(signals: Signals) -> int:
+    return sum(number == signal.SIGKILL for _, _, number in signals.sent)
+
+
+def gone(children) -> int:
+    """The status the engine ended with."""
+    return children.processes[-1].wait(wait_bound())
+
+
+def die() -> None:
+    raise Died
+
+
+def advance(node: Node, launcher: Launcher, seconds: float) -> None:
+    node.clock.advance(seconds)
+    launcher.poll()
+
+
+# ---- a restart after each step of a stop, twice ---------------------------------------------------
+
+# where the launcher that takes the stop dies: before the signal, after it with `signalled` unwritten, or
+# after the reply
+STEPS = ("begin", "sent", "signalled")
+
+
+def stopped_until(node: Node, signals: Delivery, launcher: Launcher, step: str, **stop) -> None:
+    """Take a stop of the running engine, which does not end of it, up to `step`."""
+    signals.delivering = False
+    if step == "signalled":
+        assert did(order(launcher, **stop))[:2] == ("live", "signalled")
+        return
+    setattr(signals, "before" if step == "begin" else "after", die)
+    with pytest.raises(Died):
+        order(launcher, **stop)
+    signals.before = signals.after = lambda: None
+    assert effects(node)[stop.get("command", "c-1")]["effect"] == "begin"
+
+
+@pytest.mark.parametrize("verb", ["cancel", "stop"])
+@pytest.mark.parametrize("step", STEPS)
+def test_each_restarted_launcher_signals_the_engine_again_under_the_same_id(
+    node, children, signals, step: str, verb: str
+) -> None:
+    launcher, pid = running(node, children)
+    stopped_until(node, signals, launcher, step, verb=verb)
+
+    for restart in (1, 2):
+        sent = len(signals.sent)
+        launcher = node.open()  # no request: the launcher does it itself
+        assert signals.sent[sent:] == [("pidfd", pid, signal.SIGTERM)], f"restart {restart}"
+        assert {command: one["effect"] for command, one in effects(node).items()} == {"c-1": "signalled"}
+        assert ask(launcher)["state"] == "live"
+
+    signals.delivering = True
+    launcher = node.open()
+    assert gone(children) == -signal.SIGTERM
+    assert about(ended(launcher)) == ("ambiguous", "no_exit_record")  # adopted: a signal proves no outcome
+    assert did(order(launcher, verb=verb)) == ("ambiguous", "signalled", None)
+    assert list(effects(node)) == ["c-1"] and kills(signals) == 0
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_a_launcher_that_dies_while_it_resumes_leaves_the_stop_to_the_next(
+    node, children, signals, when: str
+) -> None:
+    launcher, pid = running(node, children)
+    stopped_until(node, signals, launcher, "begin")
+
+    setattr(signals, when, die)
+    launcher.close()
+    with pytest.raises(Died):
+        node.open()
+    signals.before = signals.after = lambda: None
+    signals.delivering = True
+    sent = len(signals.sent)
+    node.open()
+
+    assert signals.sent[sent:] == [("pidfd", pid, signal.SIGTERM)] and gone(children) == -signal.SIGTERM
+    assert effects(node)["c-1"]["effect"] == "signalled"
+
+
+def test_a_stop_that_another_id_asks_of_is_resumed_under_the_acting_one(node, children, signals) -> None:
+    launcher, pid = running(node, children)
+    stopped_until(node, signals, launcher, "begin")
+
+    again = node.open()
+
+    assert did(order(again, "c-2")) == ("live", "none", "c-1")
+    assert effects(node)["c-1"]["effect"] == "signalled" and terms(signals) == 1  # the resumed one's
+
+
+# ---- a fenced copy is killed, an abort's engine is not --------------------------------------------
+
+
+@pytest.mark.parametrize("restart", [False, True], ids=["same", "restarted"])
+def test_a_fenced_copy_that_ignores_sigterm_is_killed_after_the_stop_time(
+    node, children, signals, restart: bool
+) -> None:
+    launcher, pid = running(node, children, "stubborn")
+    assert did(order(launcher, OWN, seconds=SECONDS)) == ("live", "signalled", None)
+    if restart:
+        node.clock.advance(SECONDS - 1)
+        launcher = node.open()  # the time counts anew from its start
+        assert terms(signals) == 2
+
+    advance(node, launcher, SECONDS - 0.5)
+    assert kills(signals) == 0 and children.processes[-1].poll() is None
+    advance(node, launcher, 0.5)
+
+    assert signals.sent[-1] == ("pidfd", pid, signal.SIGKILL) and gone(children) == -signal.SIGKILL
+    assert effects(node)[OWN]["killed"] is True
+    answer = ended(launcher)
+    if restart:
+        assert about(answer) == ("ambiguous", "no_exit_record")
+    else:
+        assert (answer["state"], answer["outcome"], answer["evidence"]) == ("exited", "aborted", "child")
+
+
+@pytest.mark.parametrize("restart", [False, True], ids=["same", "restarted"])
+def test_an_ordinary_abort_keeps_sigterm_only(node, children, signals, restart: bool) -> None:
+    launcher, _ = running(node, children, "stubborn")
+    assert did(order(launcher, verb="cancel")) == ("live", "signalled", None)
+    if restart:
+        launcher = node.open()
+
+    for _ in range(3):
+        advance(node, launcher, 10 * launcher_wire.STOP_TIMEOUT_DEFAULT)
+
+    assert kills(signals) == 0 and children.processes[-1].poll() is None and ask(launcher)["state"] == "live"
+    assert "stop_timeout_seconds" not in effects(node)["c-1"]
+
+
+def test_a_stop_told_again_kills_no_later(node, children, signals) -> None:
+    launcher, _ = running(node, children, "stubborn")
+    order(launcher, OWN, seconds=SECONDS)
+    for _ in range(3):
+        advance(node, launcher, 2)
+        assert did(order(launcher, OWN, seconds=SECONDS)) == ("live", "signalled", None)
+
+    advance(node, launcher, SECONDS - 6)
+
+    assert kills(signals) == 1 and gone(children) == -signal.SIGKILL
+
+
+@pytest.mark.parametrize("fenced_by", ["the-same-id", "another-id"])
+@pytest.mark.parametrize("restart", [False, True], ids=["same", "restarted"])
+def test_an_aborted_copy_that_is_fenced_later_is_killed(
+    node, children, signals, fenced_by: str, restart: bool
+) -> None:
+    launcher, _ = running(node, children, "stubborn")
+    order(launcher)
+    command = "c-1" if fenced_by == "the-same-id" else OWN
+    answer = did(order(launcher, command, seconds=SECONDS))
+    assert answer == (("live", "signalled", None) if command == "c-1" else ("live", "none", "c-1"))
+    if restart:
+        launcher = node.open()
+
+    advance(node, launcher, SECONDS)
+
+    assert kills(signals) == 1 and gone(children) == -signal.SIGKILL
+    assert effects(node)[command]["killed"] is True
+
+
+def test_a_fenced_stop_whose_first_signal_was_not_sent_still_kills(node, children, signals, monkeypatch) -> None:
+    launcher, pid = running(node, children, "stubborn")
+    opening = os.pidfd_open
+
+    def no_handle(found: int, *args) -> int:
+        raise PermissionError(errno.EPERM, "pidfd_open")
+
+    monkeypatch.setattr(os, "pidfd_open", no_handle)
+    assert did(order(launcher, OWN, seconds=SECONDS)) == ("live", "uncertain", None)
+    monkeypatch.setattr(os, "pidfd_open", opening)
+
+    advance(node, launcher, SECONDS)
+
+    assert gone(children) == -signal.SIGKILL and terms(signals) == 0
+    answer = ended(launcher)
+    assert (answer["state"], answer["outcome"]) == ("exited", "aborted")
+
+
+# ---- only through the handle or the identity match ------------------------------------------------
+
+
+@pytest.mark.parametrize("identity", ["damaged", "another-process"])
+def test_the_kill_of_an_adopted_engine_takes_the_identity_match(node, children, signals, identity: str) -> None:
+    launcher, pid = running(node, children, "stubborn")
+    order(launcher, OWN, seconds=SECONDS)
+    again = node.open()
+    other = stand_in()
+    path = Path(engine_records.identity_path(node.run_dir))
+    whole = path.read_bytes()
+    try:
+        if identity == "damaged":
+            path.write_bytes(b"{")
+        else:
+            record = codec.decode(whole)
+            record.update(pid=other.pid, start_time=engine_records.proc_start_time(other.pid))
+            path.write_bytes(codec.canonical_dumps(record))
+        advance(node, again, SECONDS)
+
+        assert kills(signals) == 0 and other.poll() is None and children.processes[-1].poll() is None
+    finally:
+        path.write_bytes(whole)
+        other.kill()
+        other.wait(wait_bound())
+        other.stdin.close()
+
+
+def test_the_kill_of_its_own_child_goes_through_its_handle(node, children, signals) -> None:
+    launcher, pid = running(node, children, "stubborn")
+    order(launcher, OWN, seconds=SECONDS)
+    Path(engine_records.identity_path(node.run_dir)).write_bytes(b"{")
+
+    advance(node, launcher, SECONDS)
+
+    assert signals.sent[-1] == ("pidfd", pid, signal.SIGKILL) and gone(children) == -signal.SIGKILL
+
+
+# ---- an effect that happened is recorded as having happened (P.7.4) -------------------------------
+
+WRITE_STEPS = ("sync record", "rename", "sync directory")
+
+
+class Unwritable:
+    """Every write of an effect record that says `what` fails at `step`, until `heal`."""
+
+    def __init__(self, node: Node, monkeypatch, step: str, what: str) -> None:
+        self.effects = os.path.dirname(os.path.dirname(effect_path(node.root, "a-1", "c-1")))
+        self.step, self.what, self.failing, self.failed, self._last = step, what, True, 0, False
+        self._fsync, self._rename = os.fsync, os.rename
+        monkeypatch.setattr(os, "fsync", self.fsync)
+        monkeypatch.setattr(os, "rename", self.rename)
+
+    def heal(self) -> None:
+        self.failing = False
+
+    def _says(self, path: str) -> bool:
+        record = json.loads(Path(path).read_bytes())
+        return record["killed"] if self.what == "killed" else record["effect"] == self.what
+
+    def _fail(self, step: str) -> None:
+        if self.failing and step == self.step and self._last:
+            self.failed += 1
+            raise OSError(errno.EIO, step)
+
+    def fsync(self, fd: int) -> None:
+        path = os.readlink(f"/proc/self/fd/{fd}")
+        parent = os.path.dirname(path)
+        if os.path.dirname(parent) == self.effects:
+            self._last = self._says(path)
+            self._fail("sync record")
+        elif parent == self.effects:
+            self._fail("sync directory")
+        self._fsync(fd)
+
+    def rename(self, source: str, target: str) -> None:
+        if os.path.dirname(os.path.dirname(target)) == self.effects:
+            self._last = self._says(source)
+            self._fail("rename")
+        self._rename(source, target)
+
+
+@pytest.mark.parametrize("step", WRITE_STEPS)
+def test_a_signalled_that_cannot_be_written_is_aborted_while_the_launcher_lives(
+    node, children, signals, monkeypatch, step: str
+) -> None:
+    launcher, _ = running(node, children)
+    disk = Unwritable(node, monkeypatch, step, "signalled")
+
+    assert order(launcher) == {"ok": False, "reason": "io_error"}
+    assert gone(children) == -signal.SIGTERM
+    answer = ended(launcher)
+    launcher.poll()
+
+    assert (answer["state"], answer["outcome"], answer["evidence"]) == ("exited", "aborted", "child")
+    assert disk.failed and did(order(launcher)) == ("exited", "signalled", None)
+    written = disk.failed
+    launcher.poll()
+    assert disk.failed > written, "it is written as soon as it can be, so each look tries"
+    disk.heal()
+    launcher.poll()
+    assert effects(node)["c-1"]["effect"] == "signalled" and terms(signals) == 1
+
+
+@pytest.mark.parametrize("survivor", ["begin", "signalled"])
+@pytest.mark.parametrize("step", ["sync record", "sync directory"])
+def test_after_the_launchers_death_only_what_was_stored_counts(
+    node, children, signals, monkeypatch, step: str, survivor: str
+) -> None:
+    launcher, _ = running(node, children)
+    disk = Unwritable(node, monkeypatch, step, "signalled")
+    path = Path(effect_path(node.root, "a-1", "c-1"))
+    assert order(launcher) == {"ok": False, "reason": "io_error"}
+    assert gone(children) == -signal.SIGTERM
+    disk.heal()
+    # which of the two a power loss leaves: a failed sync of the file leaves the old one alone
+    if step == "sync record":
+        assert effects(node)["c-1"]["effect"] == "begin"
+    stored = effects(node)["c-1"]
+    path.write_bytes(codec.canonical_dumps({**stored, "effect": survivor}))
+
+    again = node.open()
+
+    answer = did(order(again))
+    assert answer == ("ambiguous", "uncertain" if survivor == "begin" else "signalled", None)
+    assert about(ask(again)) == ("ambiguous", "no_exit_record")
+
+
+@pytest.mark.parametrize("step", WRITE_STEPS)
+def test_a_resumed_signal_that_cannot_be_recorded_is_still_recorded_later(
+    node, children, signals, monkeypatch, step: str
+) -> None:
+    launcher, pid = running(node, children)
+    stopped_until(node, signals, launcher, "begin")
+    disk = Unwritable(node, monkeypatch, step, "signalled")
+
+    again = node.open()
+    assert terms(signals) == 1 and disk.failed
+    disk.heal()
+    again.poll()
+
+    assert effects(node)["c-1"]["effect"] == "signalled" and terms(signals) == 1  # no second one
+
+
+@pytest.mark.parametrize("step", WRITE_STEPS)
+def test_a_kill_that_cannot_be_recorded_still_ends_aborted(node, children, signals, monkeypatch, step: str) -> None:
+    launcher, _ = running(node, children, "stubborn")
+    # the first signal was never sent, so only the kill shows that the launcher ended the engine
+    signals.delivering = False
+    order(launcher, OWN, seconds=SECONDS)
+    signals.delivering = True
+    stored = effects(node)[OWN]
+    Path(effect_path(node.root, "a-1", OWN)).write_bytes(codec.canonical_dumps({**stored, "effect": "uncertain"}))
+    disk = Unwritable(node, monkeypatch, step, "killed")
+
+    advance(node, launcher, SECONDS)
+    assert gone(children) == -signal.SIGKILL and disk.failed
+    answer = ended(launcher)
+
+    assert (answer["state"], answer["outcome"]) == ("exited", "aborted")
+    disk.heal()
+    launcher.poll()
+    assert effects(node)[OWN]["killed"] is True
+
+
+@pytest.mark.parametrize("step", WRITE_STEPS)
+def test_an_order_that_cannot_be_recorded_arms_nothing_and_is_taken_again(
+    node, children, signals, monkeypatch, step: str
+) -> None:
+    launcher, _ = running(node, children, "stubborn")
+    disk = Unwritable(node, monkeypatch, step, "begin")
+
+    assert order(launcher, OWN, seconds=SECONDS) == {"ok": False, "reason": "io_error"}
+    advance(node, launcher, 2 * SECONDS)
+    assert signals.sent == []
+
+    disk.heal()
+    assert did(order(launcher, OWN, seconds=SECONDS)) == ("live", "signalled", None)
+    advance(node, launcher, SECONDS)
+    assert gone(children) == -signal.SIGKILL
+
+
+def test_a_stop_that_cannot_be_read_at_the_start_stays_to_be_taken_up(node, children, signals, monkeypatch) -> None:
+    launcher, pid = running(node, children)
+    stopped_until(node, signals, launcher, "begin")
+    path = effect_path(node.root, "a-1", "c-1")
+    opening, failing = os.open, [True]
+
+    def unopened(found, *args, **kwargs):
+        if failing and str(found) == path:
+            raise OSError(errno.EIO, "open")
+        return opening(found, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", unopened)
+    again = node.open()
+    again.poll()
+    assert signals.sent == []
+
+    failing.clear()
+    signals.delivering = True
+    advance(node, again, launcher_wire.STOP_TIMEOUT_DEFAULT)
+
+    assert signals.sent == [("pidfd", pid, signal.SIGTERM)] and gone(children) == -signal.SIGTERM
+    assert effects(node)["c-1"]["effect"] == "signalled"
+
+
+# ---- an id not yet started is cancelled for good --------------------------------------------------
+
+
+def waiting(node: Node) -> tuple[Launcher, dict]:
+    """A launcher with a numbered request armed, and what names it."""
+    launcher = node.open(numbered_starts=True)
+    about_ = {"run": "run-1", "assignment": "a-1", "epoch": 1}
+    with AuthorityDir(node.root).locked() as held:
+        held.write(authority_dir.PERMIT, {**about_, "number": 1, "state": "committed", "reason": None})
+    start = {"verb": "start", **about_, "payload": RELEASED, "number": 1, "stop_timeout_seconds": SECONDS}
+    assert launcher.handle(start)["armed"]
+    return launcher, about_
+
+
+@pytest.mark.parametrize("verb", ["cancel", "stop"])
+def test_a_numbered_start_with_no_process_is_cancelled_for_good(node, signals, verb: str) -> None:
+    launcher, about_ = waiting(node)
+
+    assert did(order(launcher, verb=verb)) == ("cancelled", "cancelled", None)
+
+    commit = {"verb": "commit", **about_, "number": 1}
+    assert launcher.handle(commit)["state"] == "cancelled"
+    assert did(order(node.open(numbered_starts=True), verb=verb)) == ("cancelled", "cancelled", None)
+    assert node.spawned == [] and signals.sent == []
+
+
+def test_while_the_run_s_lock_is_another_s_it_is_not_acted_on(node, signals) -> None:
+    launcher, about_ = waiting(node)
+    node.run_dir.mkdir(exist_ok=True)
+
+    with try_lock(node.run_dir):
+        assert did(order(launcher)) == ("starting", "not_acted", None)
+    assert did(order(launcher, "c-1#1")) == ("cancelled", "cancelled", None)
+    assert node.spawned == []
+
+
+# ---- the stop time comes from the controller, over restarts ----------------------------------------
+
+
+class Machine:
+    """A worker that keeps an authority directory, and the launcher it speaks to, with the run's engine."""
+
+    def __init__(self, node: Node, children, state: Path) -> None:
+        self.node, self.state, self.number = node, state, 0
+        state.mkdir(mode=0o700)
+        self.launcher, self.pid = running(node, children, "stubborn")
+        self.restart_worker()
+
+    def restart_worker(self) -> None:
+        self.records = journalled.opened(
+            WorkerRecords(self.state, authority=AuthorityDir(self.node.root))
+        )
+        self.launches = Launches(
+            store=self.records, request=self.request, clock=FakeClock(), delay=float, look_again=SECONDS
+        )
+        self.session = Session(
+            store=self.records, launches=self.launches, send=self.send, node="node-a", identity="inst-a",
+            clock=FakeClock(), retransmit_interval=5,
+        )
+
+    async def send(self, message: str) -> None:
+        pass
+
+    async def request(self, message: dict) -> dict:
+        return self.launcher.handle(dict(message))
+
+    async def welcome(self) -> None:
+        await self.session.handle(frames.encode_frame(
+            "welcome", link=1, attempt=1, version=1, catalogue=manifests.CATALOGUE, generation=5, positions=[]
+        ).decode())
+
+    async def arrives(self, kind: str) -> None:
+        self.number += 1
+        fields = {**manifests.assignment_frame(1), "stop_timeout_seconds": SECONDS}
+        await self.session.handle(
+            frames.encode_frame(kind, link=1, attempt=1, number=self.number, **fields).decode()
+        )
+
+
+@pytest.mark.parametrize("restarted", ["neither", "launcher", "worker", "both"])
+@pytest.mark.parametrize("brought_by", ["assignment", "resend"])
+async def test_the_stop_time_that_the_controller_sent_is_the_one_a_fenced_copy_is_killed_after(
+    node, children, signals, tmp_path, brought_by: str, restarted: str
+) -> None:
+    machine = Machine(node, children, tmp_path / "state")
+    await machine.welcome()
+    await machine.arrives(brought_by)  # of a `resend`, the `assignment` itself was lost
+    await machine.records.refuse("stop", "run-1", 1, "a-1", "copy")
+    assert await machine.launches.send_stops()
+    assert terms(signals) == 1
+
+    if restarted in ("worker", "both"):
+        machine.restart_worker()
+        assert await machine.launches.send_stops()
+    if restarted in ("launcher", "both"):
+        machine.launcher = node.open()
+        if restarted == "both":
+            machine.restart_worker()
+            assert await machine.launches.send_stops()
+    assert [record["stop_timeout_seconds"] for record in effects(node).values()] == [SECONDS]
+
+    advance(node, machine.launcher, SECONDS - 0.5)
+    assert kills(signals) == 0
+    advance(node, machine.launcher, 0.5)
+
+    assert kills(signals) == 1 and gone(children) == -signal.SIGKILL
+
+
+async def test_an_abort_s_stop_says_no_stop_time_until_its_copy_is_fenced(
+    node, children, signals, tmp_path
+) -> None:
+    machine = Machine(node, children, tmp_path / "state")
+    await machine.welcome()
+    await machine.arrives("assignment")
+    binding = {**manifests.refusal("abort")["binding"], "run": "run-1", "epoch": 1, "assignment": "a-1"}
+    await machine.records.refuse("abort", "run-1", 1, "a-1", "abort", command="c-1", binding=binding)
+    assert await machine.launches.send_stops()
+    assert "stop_timeout_seconds" not in effects(node)["c-1"]
+
+    await machine.records.refuse("verdict", "run-1", 1, "a-1", "node_lost")
+    assert await machine.launches.send_stops()
+
+    assert effects(node)["c-1"]["stop_timeout_seconds"] == SECONDS
+    advance(node, machine.launcher, SECONDS)
+    assert gone(children) == -signal.SIGKILL

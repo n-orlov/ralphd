@@ -67,7 +67,7 @@ class Launches:
         self._authority: set[str] = set()  # assignment ids, this process's alone
         self._taken: set[str] = set()  # those the launcher answered since they were granted
         self._wake = asyncio.Event()
-        self._told: set[str] = set()  # the owed stops the launcher has had since the last look
+        self._told: set[OwedStop] = set()  # the owed stops the launcher has had since the last look
         self._tell: Timer | None = None  # of the next telling of them, and look for more
         # assignment -> how many stops the launcher did not act on, each with an id of its own
         self._unacted: dict[str, int] = {}
@@ -152,13 +152,13 @@ class Launches:
         except _UNREADABLE as exc:
             print(f"worker: what is owed a stop cannot be read: {exc}", file=sys.stderr, flush=True)
             return False
-        self._told &= {stop.assignment for stop in owed}
+        self._told &= set(owed)
         self._unacted = {stop.assignment: self._unacted[stop.assignment]
                          for stop in owed if stop.assignment in self._unacted}
         done = True
         for stop in owed:
             self.revoke(stop.assignment)  # the start is withdrawn
-            if stop.assignment not in self._told:
+            if stop not in self._told:
                 done = await self._stop(stop) and done
         # what could not be read may owe one too: with nothing to tell, nothing else would look again
         if (owed or self.store.owed_unread) and self._tell is None:
@@ -187,6 +187,8 @@ class Launches:
             "epoch": stop.epoch,
             "command": command,
         }
+        if stop.stop_timeout_seconds is not None:  # of a fenced copy, whose engine is killed after it
+            message["stop_timeout_seconds"] = stop.stop_timeout_seconds
         try:
             reply = launcher_wire.decode_end_reply(await self.request(message))
         except (OSError, EOFError, codec.CodecError, LauncherMismatch) as exc:
@@ -195,7 +197,7 @@ class Launches:
         # an id repeats its effect: one that did nothing, at ``starting``, never acts
         if reply["effect"] == "not_acted":
             self._unacted[stop.assignment] = unacted + 1
-        self._told.add(stop.assignment)
+        self._told.add(stop)
         self.taken(stop.assignment)  # it may have ended it, which its record is to say
         return True
 

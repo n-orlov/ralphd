@@ -316,7 +316,8 @@ def test_an_effect_that_could_not_be_synced_is_never_answered(
     assert send(launcher) == {"ok": False, "reason": "io_error"}
 
     disk.kept = disk._broken = False
-    assert did(send(launcher))[1:] == ("uncertain", None)  # the begin stands
+    assert did(send(launcher))[1:] == ("signalled", None)  # it happened: written now (P.7.4)
+    assert recorded(node) == ("signalled", None)
     assert signals.sent == sent_to(child.pid)
 
 
@@ -357,7 +358,7 @@ def test_a_retry_of_a_cancel_repeats_cancelled(node, signals) -> None:
 
 
 @pytest.mark.parametrize("when", ["before", "after"])
-def test_a_begin_alone_is_uncertain_with_no_second_signal(node, signals, when: str) -> None:
+def test_a_begin_alone_is_signalled_again_only_while_the_engine_lives(node, signals, when: str) -> None:
     launcher, child = node.live()
 
     def die() -> None:
@@ -374,16 +375,21 @@ def test_a_begin_alone_is_uncertain_with_no_second_signal(node, signals, when: s
         child.engine.kill()  # the signal ended it
 
     again = node.open()
-    state = "live" if when == "before" else "ambiguous"
-    assert did(send(again, "c-1")) == (state, "uncertain", None)
-    assert recorded(node) == ("uncertain", None)
-    assert did(send(again, "c-2")) == (state, "none", "c-1")
-    assert did(send(again, "c-1")) == (state, "uncertain", None)
-    assert signals.sent == sent
+    # a `begin` is no stop: the engine that lives is signalled again under its id, the dead one is not
+    if when == "before":
+        assert signals.sent == sent_to(child.pid) and recorded(node) == ("signalled", None)
+        assert child.process.wait(wait_bound()) == -signal.SIGTERM
+        child.engine.kill()
+    effect = "signalled" if when == "before" else "uncertain"
+    assert did(send(again, "c-1")) == ("ambiguous", effect, None)
+    assert recorded(node) == (effect, None)
+    assert did(send(again, "c-2")) == ("ambiguous", "none", "c-1")
+    assert did(send(again, "c-1")) == ("ambiguous", effect, None)
+    assert signals.sent == (sent_to(child.pid) if when == "before" else sent)
 
 
 @pytest.mark.parametrize("where", ["starting", "live", "exited", "cancelled"])
-def test_a_begin_alone_at_any_state_but_none_is_uncertain(node, signals, where: str) -> None:
+def test_a_begin_alone_is_uncertain_but_at_none_and_of_a_live_engine(node, signals, where: str) -> None:
     if where == "cancelled":
         launcher = node.open()
         assert did(send(launcher, "c-0"))[1] == "cancelled"
@@ -395,10 +401,12 @@ def test_a_begin_alone_at_any_state_but_none_is_uncertain(node, signals, where: 
             child.run()
             child.end(0)
     write_effect(node, "begin")
+    effect = "signalled" if where == "live" else "uncertain"
 
-    assert did(send(launcher)) == (where, "uncertain", None)
+    assert did(send(launcher)) == (where, effect, None)  # SIGTERM takes the stand-in a moment
 
-    assert recorded(node) == ("uncertain", None) and signals.sent == []
+    assert recorded(node) == (effect, None)
+    assert signals.sent == (sent_to(child.pid) if where == "live" else [])
 
 
 @pytest.mark.parametrize("held", [False, True], ids=["lock-free", "lock-held"])

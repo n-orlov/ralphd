@@ -500,6 +500,9 @@ FENCING_GUARDS: dict[str, tuple[Witness, ...]] = {
     "spawn_checks_refusals": (
         _row("launcher", "spawn_checks_refusals", "an_abort_stored_before_the_commit", "J1"),
     ),
+    "unfinished_stop_goes_on": (
+        _row("launcher", "unfinished_stop_goes_on", "a_launcher_that_died_before_the_signal", "J1"),
+    ),
     "unread_authority_bars": (_row("permit", "unread_authority_bars", "a_damaged_refusal_at_a_grant", "J1"),),
     "unread_permit_never_unconsumed": (_row("permit", "unread_permit_never_unconsumed", "a_damaged_permit_at_a_new_grant", "J1"),),
 }

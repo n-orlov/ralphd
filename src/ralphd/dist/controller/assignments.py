@@ -322,6 +322,7 @@ def hand_out(controller: Controller, ledger: Ledger, installation: str, assignme
             return
         fields = {name: assigned[name] for name in _FIELDS}
         fields["payload"] = bytes(fields["payload"]).decode("utf-8")
+        fields["stop_timeout_seconds"] = controller.stop_timeout
         delivery.send_numbered(
             controller,
             ledger,

@@ -24,8 +24,9 @@ of a lower epoch is not gone. The same ``start`` sent again says how far its req
 that is not the current one of the assignment's permit, as it arrives or at a later step, ends there:
 no step, no record and no answer; so does a ``commit`` of an assignment that the authority directory
 bars. The connection goes on, and the ``number`` of an answer says which
-request it is to; whoever replaces a request waits no longer for the older one. ``cancel`` and
-``stop`` may say ``stop_timeout_seconds``.
+request it is to; whoever replaces a request waits no longer for the older one. A ``cancel`` or
+``stop`` of a fenced copy says ``stop_timeout_seconds`` and one of an abort does not: the launcher sends
+the engine of a fenced copy ``SIGKILL`` so long after the order.
 
 Every request is idempotent. Any other reply is ``{"ok": true, "state": ..., "reason": ...}``, the
 assignment's launcher state after the request, or ``{"ok": false, "reason": ...}``, a request that
@@ -59,6 +60,9 @@ from ralphd.dist.protocol import codec, engine_records
 from ralphd.dist.protocol.frames import EXIT_OUTCOMES, JUDGED, object_of, one_of
 
 VERSION = 3
+
+# the seconds an engine is given to end where nothing says otherwise (P.7.3)
+STOP_TIMEOUT_DEFAULT = 30
 
 # the states a launcher records for an assignment
 RECORDED_STATES: tuple[str, ...] = ("starting", "live", "exited", "cancelled", "refused", "ambiguous")

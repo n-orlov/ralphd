@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ralphd.dist.controller.calling import LinkCalls
-from ralphd.dist.controller.config import CALL_LIMIT_FLOOR, LIMITS
+from ralphd.dist.controller.config import CALL_LIMIT_FLOOR, LIMITS, STOP_TIMEOUT_DEFAULT
 from ralphd.dist.controller.credit import Account, Clients
 from ralphd.dist.controller.refusals import Refusals
 from ralphd.dist.protocol import seam
@@ -85,6 +85,7 @@ class Controller:
         download_stall: float = LIMITS["download_stall_timeout"],
         viewer_stall: float = LIMITS["viewer_stall_timeout"],
         call_limit: float = CALL_LIMIT_FLOOR,
+        stop_timeout: int = STOP_TIMEOUT_DEFAULT,
     ) -> None:
         """`clock` times every deadline and interval of this controller and dates its link history.
         It has no default, so a composition that forgets it fails instead of running on real time.
@@ -95,9 +96,11 @@ class Controller:
         `auth` is the mode of a client's credential (B.3): the start gives it from the configuration.
         `max_unwelcomed` bounds the worker connections that have no welcome yet. `link_max_calls`,
         `link_credit_frames` and `max_clients` are the run service's limits, and `call_limit` the seconds of each
-        deadline of its calls. A download whose client takes nothing for `download_stall` seconds is cut, and a stream's viewer
+        deadline of its calls. `stop_timeout` is the seconds an engine is given to end before it is killed,
+        which every assignment a worker is sent says. A download whose client takes nothing for `download_stall` seconds is cut, and a stream's viewer
         whose socket takes none of what waits for it for `viewer_stall` seconds is dropped."""
         self.clock = clock
+        self.stop_timeout = stop_timeout
         self.retransmit_interval = retransmit_interval
         self.request_timeout = request_timeout
         self.token_default_days = token_default_days

@@ -116,6 +116,7 @@ from ralphd.dist.protocol import (
     command_records,
     equality,
     frames,
+    launcher_wire,
     manifest,
     seam,
     upgrade,
@@ -191,7 +192,7 @@ def _bool(value: Any) -> bool:
     return value
 
 
-# what a record takes from its frame is `ASSIGNED_FIELDS`, as the authority directory stores it
+# what a record takes from its frame is `ASSIGNED_FIELDS`; the authority directory keeps the stop timeout too
 ASSIGNMENT_FIELDS: dict[str, codec.Field] = {
     **ASSIGNED_FIELDS,
     "state": one_of(manifest.RECORD_STATES),
@@ -260,13 +261,16 @@ ABORTED_REPLY: Mapping[str, Any] = {"answer": ABORTED, "result": None, "source":
 
 class OwedStop(NamedTuple):
     """A stop that is owed: of which assignment, under which command id the launcher is told, and the
-    reason its permit is revoked with."""
+    reason its permit is revoked with. One of a fenced copy, which is any but an abort's, says the seconds
+    after which its engine is killed (P.7.3)."""
 
     run: str
     epoch: int
     assignment: str
     command: str
     reason: str
+    fenced: bool = False
+    stop_timeout_seconds: int | None = None  # of a fenced one, as `owed_stops` gives it
 
 
 def _own_command(assignment: str) -> str:
@@ -479,6 +483,7 @@ class WorkerRecords:
         self.tell_again: Callable[[], None] | None = None
         self._needs = Needs()  # the files of the authority directory that a scan cannot do without
         self._owed: dict[str, OwedStop] = {}  # assignment -> the stop that is owed of it
+        self._stop_timeouts: dict[str, int] = {}  # assignment -> its stored stop timeout, once read
         self._unrevoked: set[str] = set()  # those of them whose permit may not say so yet
         self._owed_lower: set[str] = set()  # the runs whose lower epochs are still to be looked up
         # whether every refusal was read that is stored and that this process did not take itself
@@ -1205,7 +1210,8 @@ class WorkerRecords:
         if self.authority is not None:
             self._owed_lower.add(assigned["run"])  # a lower epoch is owed its stop from that write on
             try:
-                self._store_authority(assigned)  # first: the record follows from it
+                # first: the record follows from it
+                self._store_authority({**assigned, "stop_timeout_seconds": frame["stop_timeout_seconds"]})
             finally:
                 self._stop_due()  # whatever becomes of the record, and of a write whose outcome is open
         self._see_generation(assigned["generation"])
@@ -1293,7 +1299,8 @@ class WorkerRecords:
             try:
                 if self._assignment_at(path) is None:
                     self._see_generation(assigned["generation"])
-                    record = {**assigned, "state": "pending", "completion": None, "reason": None, "history": True}
+                    record = {name: assigned[name] for name in ASSIGNED_FIELDS}
+                    record.update(state="pending", completion=None, reason=None, history=True)
                     self._write_assignment(path, record, None)
                     self._note_change(self._accepted, assigned["assignment"])
             except (ScanFailed, UnreadableRecord, OSError) as exc:
@@ -1388,7 +1395,7 @@ class WorkerRecords:
         elif kind == "verdict":
             # by what memory holds, which needs no record to be read
             refusal["owes"] = "finished" if self._finished(assignment) else "stop"
-        stop = OwedStop(run, epoch, assignment, command or _own_command(assignment), reason)
+        stop = OwedStop(run, epoch, assignment, command or _own_command(assignment), reason, kind != "abort")
         try:
             with self.authority.locked() as held:
                 # the one write that names what is refused, before anything that follows from it: disabled,
@@ -1418,7 +1425,7 @@ class WorkerRecords:
     @_writes
     def _retire(self, reason: str, stops: Iterable[Mapping[str, Any]]) -> None:
         named = [
-            OwedStop(one["run"], one["epoch"], one["assignment"], _own_command(one["assignment"]), reason)
+            OwedStop(one["run"], one["epoch"], one["assignment"], _own_command(one["assignment"]), reason, True)
             for one in stops
         ]
         retirement = {
@@ -1452,8 +1459,10 @@ class WorkerRecords:
     def _owe(self, stop: OwedStop) -> None:
         held = self._owed.get(stop.assignment)
         if held is None or held.command == _own_command(stop.assignment):  # an abort's id is kept
-            self._owed[stop.assignment] = stop
+            self._owed[stop.assignment] = stop._replace(fenced=stop.fenced or (held is not None and held.fenced))
             self._unrevoked.add(stop.assignment)
+        elif stop.fenced:  # the copy that the abort stops is fenced too
+            self._owed[stop.assignment] = held._replace(fenced=True)
 
     def _revoke(self, held: authority_dir.Held, stop: OwedStop) -> None:
         """Mark the permit of a refused assignment; what fails is tried again at `owed_stops`."""
@@ -1521,12 +1530,14 @@ class WorkerRecords:
             if one["kind"] == "verdict" and one["owes"] == "finished":
                 continue
             command = one["command"] if one["kind"] == "abort" else _own_command(one["assignment"])
-            self._owe(OwedStop(one["run"], one["epoch"], one["assignment"], command, one["reason"]))
+            self._owe(OwedStop(
+                one["run"], one["epoch"], one["assignment"], command, one["reason"], one["kind"] != "abort"
+            ))
         for retirement in retirements:
             for one in retirement["stops"]:
                 self._owe(OwedStop(
                     one["run"], one["epoch"], one["assignment"], _own_command(one["assignment"]),
-                    retirement["reason"],
+                    retirement["reason"], True,
                 ))
 
     @_writes
@@ -1549,10 +1560,11 @@ class WorkerRecords:
             if complete:
                 self._owed_lower.discard(run)
             for epoch, assignment in lower:
-                self._owe(OwedStop(run, epoch, assignment, _own_command(assignment), "superseded"))
+                self._owe(OwedStop(run, epoch, assignment, _own_command(assignment), "superseded", True))
         for assignment in [one for one in self._owed if self._finished(one)]:
             del self._owed[assignment]
             self._unrevoked.discard(assignment)
+            self._stop_timeouts.pop(assignment, None)
         if self._unrevoked:
             try:
                 with self.authority.locked() as held:
@@ -1561,7 +1573,26 @@ class WorkerRecords:
             except OSError as exc:  # the lock: as `_revoke`
                 print(f"worker: no permit is revoked yet: {exc}", file=sys.stderr, flush=True)
         self.owed_unread = not self._owed_found or bool(self._owed_lower)
-        return [self._owed[assignment] for assignment in sorted(self._owed)]
+        return [self._timed(self._owed[assignment]) for assignment in sorted(self._owed)]
+
+    def _timed(self, stop: OwedStop) -> OwedStop:
+        """`stop`, where its copy is fenced with the stop timeout that the authority directory keeps of its
+        assignment (P.5.9). Where that cannot be read now, the stop goes with the default, and it is read
+        again the next time."""
+        if not stop.fenced:
+            return stop
+        seconds = self._stop_timeouts.get(stop.assignment)
+        if seconds is None:
+            try:
+                with self.authority.locked() as held:
+                    stored = held.read(authority_dir.ASSIGNMENT, run=stop.run, assignment=stop.assignment)
+            except (UnreadableRecord, OSError) as exc:
+                print(f"worker: the stop timeout of {stop.assignment} is not read: {exc}", file=sys.stderr, flush=True)
+                stored = None
+            if stored is None:
+                return stop._replace(stop_timeout_seconds=launcher_wire.STOP_TIMEOUT_DEFAULT)
+            seconds = self._stop_timeouts[stop.assignment] = stored["stop_timeout_seconds"]
+        return stop._replace(stop_timeout_seconds=seconds)
 
     async def owed_stops(self) -> list[OwedStop]:
         """The stops that are owed (P.7.2), each until its record holds its completion tuple: of what

@@ -74,6 +74,7 @@ from ralphd.dist.controller import (
 )
 from ralphd.dist.controller.config import (
     PROXY_KEY,
+    STOP_TIMEOUT,
     BadConfig,
     check_api_combinations,
     check_combinations,
@@ -569,6 +570,7 @@ def _serve(
         download_stall=config["download_stall_timeout"],
         viewer_stall=config["viewer_stall_timeout"],
         call_limit=config["call_limit"],
+        stop_timeout=config[STOP_TIMEOUT],
     )
     ledger = Ledger(conn, records=records)
     recover_backups(controller, ledger)
