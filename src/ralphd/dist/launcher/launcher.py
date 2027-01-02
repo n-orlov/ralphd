@@ -30,13 +30,14 @@ read is left as it is. A write or a lock that fails stops the start.
 
 With `numbered_starts`, which no process of the product passes yet, a start belongs to a request of
 the worker (PRD P.5.7, P.5.9) and takes two steps; a ``start`` without a number is ``bad_request``.
-Every step compares the request's number with the assignment's permit in the authority directory: a
+Each step compares the request's number with the assignment's permit in the authority directory, once
+everything else it needs is read, and so does the answer, as the last thing before it is given: a
 request that is not the current one ends there, with no step, no record and no answer, and what waits
 for it is let go [``request_bound``]. ``start`` writes ``starting``, with the number and the
 stop timeout, sends ``SIGKILL`` to each engine of a lower epoch of the run, and is armed once none is
 there: its own lower children are ended and the run's lock can be taken. Nothing waits for that. Until
-then `poll` looks; after a stop timeout the request says ``predecessor_alive`` and is tried again, the
-signal included, once per stop timeout. ``commit`` starts the engine of an armed request, once. A
+then `poll` looks; a stop timeout after the signal the request says ``predecessor_alive`` and is tried
+again, the signal included, once per stop timeout. ``commit`` starts the engine of an armed request, once. A
 ``start`` with a newer number takes over a ``starting`` record that has no engine of this launcher.
 What is armed or waited for is kept in memory alone.
 
@@ -254,7 +255,8 @@ class Start:
     about: dict[str, Any]  # `_ABOUT` and `NUMBERED_FIELDS`
     payload: str
     history: bool
-    due: float = 0.0  # of the next try, on the launcher's clock
+    due: float  # of the next try, on the launcher's clock: a stop timeout after the last one was made
+    tried: bool = False  # the lower epochs found were signalled, once or more
     eager: bool = True  # within the first stop timeout: each `poll` looks whether it is gone
     look: bool = False  # the next `poll` looks, after a signal
     alive: bool = False  # ``predecessor_alive``
@@ -1057,10 +1059,20 @@ class Launcher:
     # ---- numbered starts (P.5.7, P.5.9) ----------------------------------------------------------
 
     def _numbered(self, request: Mapping[str, Any]) -> dict[str, Any]:
-        """A numbered `start` or a `commit`."""
-        verb, assignment = request["verb"], request["assignment"]
+        """The answer to a numbered `start` or a `commit`, which a refusal and a failure are too:
+        `NotCurrent` where the request is not the current one when all of that is known."""
         about = {name: request[name] for name in (*_ABOUT, "number")}
         self._require_current(about)  # as it is taken from the queue
+        try:
+            reply = self._carry_out(request, about)
+        except (OSError, UnreadableRecord, LauncherRefused):
+            self._require_current(about)
+            raise
+        self._require_current(about)
+        return reply
+
+    def _carry_out(self, request: Mapping[str, Any], about: dict[str, Any]) -> dict[str, Any]:
+        verb, assignment = request["verb"], request["assignment"]
         try:
             record = self._read(assignment)
         except UnreadableRecord:
@@ -1087,9 +1099,10 @@ class Launcher:
         return reply
 
     def _require_current(self, about: Mapping[str, Any]) -> Permit:
-        """Before a step of a request: the assignment's permit, where the request of `about` is the
-        current one (P.5.7) [``request_bound``]. Else `NotCurrent`: the request ends there, and what
-        waited for it is let go. `UnreadableRecord` where the permit was not read."""
+        """Immediately before a step of a request, with nothing left to read for it: the assignment's
+        permit, where the request of `about` is the current one (P.5.7) [``request_bound``]. Else
+        `NotCurrent`: the request ends there, and what waited for it is let go. `UnreadableRecord` where
+        the permit was not read."""
         with self.authority.locked() as held:
             permit = held.permit(about["run"], about["epoch"], about["assignment"])
         if (
@@ -1121,11 +1134,10 @@ class Launcher:
             self.starts.pop(assignment, None)  # lets go whatever waited for the older
         start = self.starts.get(assignment)
         if start is None:
-            start = self.starts[assignment] = Start(about, payload, history)
-            start.due = self.clock.monotonic() + about["stop_timeout_seconds"]
+            due = self.clock.monotonic() + about["stop_timeout_seconds"]
+            start = self.starts[assignment] = Start(about, payload, history, due)
             self._kill_lower(start)
-            if not self._ready(start):
-                self._require_current(about)  # before it says that it waits
+            self._ready(start)
         return self._read(assignment)
 
     def _go_on(self, start: Start) -> None:
@@ -1136,19 +1148,17 @@ class Launcher:
         start.look = False
         if self._ready(start) or not due:
             return
-        # not gone within the stop timeout: said, and tried again once per stop timeout
-        start.alive, start.eager = True, False
-        start.due = self.clock.monotonic() + start.about["stop_timeout_seconds"]
+        # not gone within the stop timeout after the signal: said, and tried again once per stop timeout
+        start.alive, start.eager = start.tried, False
         self._kill_lower(start)
         start.look = True
 
     def _kill_lower(self, start: Start) -> None:
         """Send ``SIGKILL`` to each engine of a lower epoch of the run: a child of this launcher, or
-        the identified holder of the run's lock. `NotCurrent` where the request is not the current one
-        any more, and nothing was sent."""
+        the identified holder of the run's lock. The stop timeout runs from the last one sent.
+        `NotCurrent` where the request is not the current one any more, and no more is sent."""
         run, epoch = start.about["run"], start.about["epoch"]
         marker = self._marker()
-        self._require_current(start.about)  # before it kills a lower epoch
         lower = {
             child.process.pid: child.start_time
             for child in self.children.values()
@@ -1157,8 +1167,12 @@ class Launcher:
         holder = self._engine_on_lock(self._run_dir(run))
         if holder is not None and holder["marker"] == marker and holder["epoch"] < epoch:
             lower[holder["pid"]] = holder["start_time"]
+        self._require_current(start.about)  # also where there is none to kill
         for pid, start_time in lower.items():
+            self._require_current(start.about)  # before it kills each lower epoch
             self._send(pid, start_time, signal.SIGKILL)
+        start.tried = True
+        start.due = self.clock.monotonic() + start.about["stop_timeout_seconds"]
 
     def _ready(self, start: Start) -> bool:
         """Arm the start if no engine of a lower epoch is there: no lower child of this launcher runs,
@@ -1175,16 +1189,18 @@ class Launcher:
         if lock is None:
             return False
         try:
-            self._require_current(about)  # when it arms
             record = self._read(assignment)
             if record is None or not self._waits(record):  # decided meanwhile
                 del self.starts[assignment]
                 return True
             argument = self._argument(about, self._marker(), start.payload, start.history)
             if not _is_payload(start.payload) or len(argument.encode("utf-8")) >= MAX_ARGUMENT_BYTES:
-                self._decide_never_started(lock, record, "refused", "invalid_payload")
+                self._decide_never_started(
+                    lock, record, "refused", "invalid_payload", before=lambda: self._require_current(about)
+                )
                 del self.starts[assignment]
                 return True
+            self._require_current(about)  # when it arms
             start.armed, start.alive = True, False
             return True
         finally:
@@ -1193,14 +1209,15 @@ class Launcher:
     def _commit(self, record: dict[str, Any] | None, about: Mapping[str, Any]) -> dict[str, Any] | None:
         """A `commit`: start the engine of the request, if it is armed and its permit committed."""
         assignment = about["assignment"]
-        permit = self._require_current(about)  # at the spawn
         start = self.starts.get(assignment)
         if start is None or start.about["number"] != about["number"] or not start.armed:
             return record
-        if record is None or not self._waits(record) or permit.state != "committed":
+        if record is None or not self._waits(record):
             return record
         marker = self._marker()
         argument = self._argument(record, marker, start.payload, start.history)
+        if self._require_current(about).state != "committed":  # at the spawn
+            return record
         del self.starts[assignment]  # a second `commit` finds nothing armed
         return self._spawn(record, argument, marker, record) or record
 
@@ -1227,10 +1244,19 @@ class Launcher:
             self.fs.unlock(lock)
 
     def _decide_never_started(
-        self, lock: RunLock, about: dict[str, Any], state: str, reason: str | None = None
+        self,
+        lock: RunLock,
+        about: dict[str, Any],
+        state: str,
+        reason: str | None = None,
+        *,
+        before: Callable[[], Any] = lambda: None,
     ) -> dict[str, Any]:
-        """Record that no engine of the assignment will ever start, under the run's lock."""
+        """Record that no engine of the assignment will ever start, under the run's lock. `before` is
+        called before each of the two writes, and what it raises leaves the decision unmade."""
         if not seam.enabled("lock_held_across_decision"):
             self.fs.unlock(lock)
+        before()
         self._write(about, state, reason, confirmed=False)  # durable before it can be taken for one
+        before()
         return self._write(about, state, reason)

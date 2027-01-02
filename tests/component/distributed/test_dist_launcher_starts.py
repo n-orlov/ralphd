@@ -9,15 +9,17 @@ from __future__ import annotations
 import asyncio
 import errno
 import json
+import math
 import os
 import signal
 import sys
 import tempfile
+import types
 from pathlib import Path
 
 import pytest
 
-from ralphd.dist.launcher.launcher import Launcher, spawn_engine, state_path
+from ralphd.dist.launcher.launcher import Child, Launcher, spawn_engine, state_path
 from ralphd.dist.launcher.server import serve
 from ralphd.dist.lock import try_lock
 from ralphd.dist.protocol import authority_dir, codec, engine_records, launcher_wire
@@ -309,6 +311,136 @@ def test_a_request_that_is_replaced_ends_at_its_next_step_without_an_answer(root
     assert record_of(root) == left and launcher.starts == {}
 
 
+class Watched(Filesystem):
+    """Replaces the request after the `nth` file operation that a worker could come between: one that
+    the launcher does without the authority lock, which the worker takes to write a permit. `late` are
+    the steps that the launcher began after that."""
+
+    def __init__(self, root: Path) -> None:
+        self.nth: int | None = None
+        self.replace = lambda: permit(root, 2, "committed")
+        self.replaced = False
+        self.locked = False
+        self.late: list[str] = []
+
+    def reached(self) -> None:
+        if self.nth is not None and not self.locked and not self.replaced:
+            self.nth -= 1
+            if self.nth == 0:
+                self.replaced = True
+                self.replace()
+
+    def step(self, name: str) -> None:
+        if self.replaced:
+            self.late.append(name)
+
+    def lock_file(self, path):
+        lock = super().lock_file(path)
+        self.locked = True
+        return lock
+
+    def unlock(self, lock) -> None:
+        super().unlock(lock)
+        if self.locked:  # the comparison's own end: the step is the very next thing
+            self.locked = False
+        else:
+            self.reached()
+
+    def lock(self, run_dir):
+        lock = super().lock(run_dir)
+        self.reached()
+        return lock
+
+    def read(self, path):
+        try:
+            return super().read(path)
+        finally:
+            self.reached()
+
+    def create_temp(self, directory, name):
+        if not self.locked:
+            self.step("record")  # an operation inside a write that began in time belongs to that step
+        made = super().create_temp(directory, name)
+        self.reached()
+        return made
+
+    def rename(self, source, target) -> None:
+        super().rename(source, target)
+        self.reached()
+
+    def fsync_dir(self, directory) -> None:
+        super().fsync_dir(directory)
+        self.reached()
+
+
+def through_with_replacement(root: Path, monkeypatch, case: str, nth: int) -> bool:
+    """Replace the request of `case` after its `nth` operation. Whether it was through before that."""
+    provision(root)
+    fs, spawns = Watched(root), Spawns(root)
+    launcher = opened(root, fs=fs, spawn=lambda argv: fs.step("spawn") or spawns(argv))
+
+    def engine_on_lock(run_dir):  # a lower epoch, which the look at the processes finds
+        fs.reached()
+        return {"marker": "install-1", "epoch": 0, "pid": os.getpid(),
+                "start_time": engine_records.proc_start_time(os.getpid())}
+
+    monkeypatch.setattr(launcher, "_engine_on_lock", engine_on_lock)
+    monkeypatch.setattr(signal, "pidfd_send_signal", lambda handle, number: fs.step("signal"))
+    permit(root, 1)
+    request = commit() if case == "commit" else start(payload="x" if case == "payload" else PAYLOAD)
+    if case in ("again", "commit"):
+        assert ask(launcher, start()) == answer(armed=True)
+        permit(root, 1, "committed")
+    held = try_lock(str(root / "run-1")) if case == "waits" else None
+    if case == "no_marker":
+        Path(engine_records.run_root_marker_path(root)).unlink()
+
+    fs.nth = nth
+    reply = ask(launcher, request)
+    fs.nth = None
+
+    assert fs.late == [], f"begun after operation {nth}, where the request was replaced"
+    assert (reply is None) == fs.replaced, f"after operation {nth}"
+    if fs.replaced:
+        assert launcher.starts == {}
+        assert case == "no_marker" or ask(launcher, start(2))["number"] == 2  # the newer one goes on
+    if held is not None:
+        held.release()
+    launcher.close()
+    return not fs.replaced
+
+
+@pytest.mark.parametrize("case", ["start", "waits", "payload", "no_marker", "again", "commit"])
+def test_a_request_replaced_between_any_two_operations_takes_no_later_step(tmp_path, monkeypatch, case: str) -> None:
+    """Every place where the worker can replace request 1 while the launcher carries it out, one after
+    the other, until the request is through before its turn comes."""
+    places = 0
+    while not through_with_replacement(tmp_path / str(places), monkeypatch, case, places + 1):
+        places += 1
+    assert places > 0
+
+
+def test_a_request_replaced_between_two_signals_sends_no_second_one(root, monkeypatch) -> None:
+    launcher = opened(root)
+    lower = {pid: engine_records.proc_start_time(pid) for pid in (os.getpid(), os.getppid())}
+    monkeypatch.setattr(launcher, "_engine_on_lock", lambda run_dir: {
+        "marker": "install-1", "epoch": 1, "pid": os.getpid(), "start_time": lower[os.getpid()],
+    })
+    process = types.SimpleNamespace(pid=os.getppid(), poll=lambda: None)
+    launcher.children["a-0"] = Child(process, lower[os.getppid()], "install-1", "", math.inf, "run-1", 2)
+    signals: list[int] = []
+
+    def signalled(handle, number):
+        signals.append(number)
+        permit(root, 2, epoch=3)
+
+    monkeypatch.setattr(signal, "pidfd_send_signal", signalled)
+    permit(root, 1, epoch=3)
+
+    assert ask(launcher, start(epoch=3)) is None
+    assert signals == [signal.SIGKILL] and launcher.starts == {}
+
+
 @pytest.fixture
 def short_dir():
     with tempfile.TemporaryDirectory(prefix="ls-") as made:
@@ -467,6 +599,56 @@ def test_a_lower_epoch_that_stays_is_said_and_tried_once_per_stop_timeout(root, 
 
     assert ask(launcher, start(**SECOND)) == answer(armed=True)
     assert engines.processes[0].wait() == -signal.SIGKILL
+
+
+def test_the_stop_timeout_runs_from_the_signal_and_not_from_before_it(root, monkeypatch) -> None:
+    clock = FakeClock()
+    launcher = opened(root, clock=clock)
+    monkeypatch.setattr(launcher, "_engine_on_lock", lambda run_dir: {
+        "marker": "install-1", "epoch": 1, "pid": os.getpid(),
+        "start_time": engine_records.proc_start_time(os.getpid()),
+    })
+    signalled: list[float] = []
+
+    def slow(handle, number):  # the launcher gets to it late, each time
+        clock.advance(7)
+        signalled.append(clock.monotonic())
+
+    monkeypatch.setattr(signal, "pidfd_send_signal", slow)
+    held = try_lock(str(root / "run-1"))
+    permit(root, 1, **SECOND)
+    waiting, alive = answer(), answer(reason="predecessor_alive")
+    assert ask(launcher, start(**SECOND)) == waiting
+
+    for said in (waiting, alive):
+        last = signalled[-1]
+        clock.advance(TIMEOUT - 1)
+        launcher.poll()
+        assert ask(launcher, start(**SECOND)) == said and signalled[-1] == last
+        clock.advance(1)
+        launcher.poll()
+        assert ask(launcher, start(**SECOND)) == alive and signalled[-1] == last + TIMEOUT + 7
+    assert len(signalled) == 3
+    held.release()
+
+
+def test_a_lower_epoch_that_was_never_signalled_is_not_said_to_have_outlived_its_signal(root, monkeypatch) -> None:
+    clock, fs = FakeClock(), Hooked()
+    launcher = opened(root, clock=clock, fs=fs)
+    held = try_lock(str(root / "run-1"))
+    permit(root, 1, **SECOND)
+    fs.at = ("rename", state_path(root, "a-2"))  # `starting` is written, then the permit cannot be read
+    fs.hook = lambda: setattr(fs, "failing", AuthorityDir(root).path_of(authority_dir.PERMIT, SECOND))
+    assert ask(launcher, start(**SECOND)) == {"ok": False, "reason": "io_error"}
+    fs.failing = None
+
+    clock.advance(TIMEOUT)
+    launcher.poll()  # the first look that gets as far as a signal
+    assert ask(launcher, start(**SECOND)) == answer()
+    clock.advance(TIMEOUT)
+    launcher.poll()
+    assert ask(launcher, start(**SECOND)) == answer(reason="predecessor_alive")
+    held.release()
 
 
 def test_a_holder_that_nothing_identifies_is_waited_for_and_not_signalled(root, monkeypatch) -> None:

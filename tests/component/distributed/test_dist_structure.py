@@ -1046,13 +1046,14 @@ CALLS: dict[str, str] = {
         "Launcher._root Launcher._numbered Launcher._observe Launcher._start Launcher._end",
     # a numbered start (P.5.7, P.5.9), of a launcher that takes them
     "launcher.launcher.Launcher._numbered":
-        "Launcher._require_current Launcher._observe Launcher._arm Launcher._commit",
+        "Launcher._require_current*3 Launcher._carry_out",
+    "launcher.launcher.Launcher._carry_out": "Launcher._observe Launcher._arm Launcher._commit",
     "launcher.launcher.Launcher._require_current":
         "protocol.authority_dir.AuthorityDir.locked protocol.authority_dir.Held.permit !request_bound",
-    "launcher.launcher.Launcher._arm": "Launcher._require_current*2 Launcher._kill_lower Launcher._ready",
+    "launcher.launcher.Launcher._arm": "Launcher._require_current Launcher._kill_lower Launcher._ready",
     "launcher.launcher.Launcher._go_on": "Launcher._ready Launcher._kill_lower",
-    "launcher.launcher.Launcher._kill_lower": "Launcher._require_current Launcher._send",
-    "launcher.launcher.Launcher._ready": "Launcher._require_current Launcher._decide_never_started",
+    "launcher.launcher.Launcher._kill_lower": "Launcher._require_current*2 Launcher._send",
+    "launcher.launcher.Launcher._ready": "Launcher._require_current*2 Launcher._decide_never_started",
     "launcher.launcher.Launcher._commit": "Launcher._require_current",
     "launcher.launcher.Launcher._root": "!run_root_binding",
     "launcher.launcher.Launcher._observe": "Launcher._child_exit Launcher._unmatched_exit Launcher._observe_adopted"
