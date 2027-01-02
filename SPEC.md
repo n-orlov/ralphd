@@ -5653,7 +5653,7 @@ petitions, splits and defers nothing, costs no validation attempt, no progress b
 and no count of iterations without progress, and is not put back to the hat for repair;
 of a worker's report `proposed_task_updates` and `debt_resolved` are kept, and so are
 its commits. No attempt is made with the old prompt after a wait for an endpoint or a
-rate limit. A ruling that moves a task also cancels the return to the status it had
+rate limit. Review and the verdict gate get a new prompt then. A ruling that moves a task also cancels the return to the status it had
 before a cure pass opened it again (`restorationCancelledBy`), and gives a split child
 of a `superseded` task a fresh progress budget, as the bare `answer` of §4.6 does
 (`state.progress_budgets_ruled`, counted from `rulings[]`). Review, a phase's gate and

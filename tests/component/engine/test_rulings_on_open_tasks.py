@@ -318,21 +318,25 @@ def test_a_ruling_that_comes_while_the_prompt_is_made_is_applied_first(
     assert (row["status"], row["successCriteria"]) == ("in-progress", NEW)
 
 
+OUTAGE = {"infra_outage_budget_s": 60.0, "infra_retry_backoff_s": [1.0],
+          "infra_retry_backoff_max_s": 1.0}
+
+
+def _unreachable(sup, prompt=""):
+    result = ok({})
+    result.exit_code, result.final_text = 1, ""
+    result.error_message = "Connection error."
+    result.usage = {}
+    return result
+
+
 @pytest.mark.parametrize("wait", ["outage", "before the first attempt"])
 @pytest.mark.parametrize("hat", ["worker", "verify"])
 def test_no_attempt_is_made_with_criteria_replaced_during_a_wait(
         run_of, monkeypatch, hat, wait):
-    def unreachable(sup, prompt=""):
-        result = ok({})
-        result.exit_code, result.final_text = 1, ""
-        result.error_message = "Connection error."
-        result.usage = {}
-        return result
-    steps = [unreachable, _dies] if wait == "outage" else [_dies]
+    steps = [_unreachable, _dies] if wait == "outage" else [_dies]
     run = run_of("awaiting-validation" if hat == "verify" else "pending",
-                 cfg={"vigilant": True, "infra_outage_budget_s": 60.0,
-                      "infra_retry_backoff_s": [1.0],
-                      "infra_retry_backoff_max_s": 1.0},
+                 cfg={"vigilant": True, **OUTAGE},
                  script={"worker": steps if hat == "worker" else [
                      STALLED, _dies], "verify": steps})
     waited = []
@@ -454,6 +458,33 @@ def test_no_run_ends_verified_past_a_task_that_was_given_back(run_of, judge):
         "review", *gate, "worker", "review", "verdict_gate"]
     again = run.hats.prompts[run.hats.phases_seen.index("worker", 1)]
     assert f"**successCriteria**: {NEW}" in again
+
+
+@pytest.mark.parametrize("judge", ["review", "verdict_gate"])
+def test_a_judge_is_asked_again_with_the_criteria_as_ruled(
+        run_of, monkeypatch, judge):
+    """The ruling came while the endpoint was waited for."""
+    approve = reply(verdict="verified")
+    script = {"review": [approve], "verdict_gate": [approve]}
+    script[judge] = [_unreachable, approve]
+    run = run_of("validated", origin="review-cure",
+                 cfg={"peer_verdict_gate": True, **OUTAGE},
+                 script={"worker": [_finishes], **script})
+    _becomes(run, "002", "completed")
+    state.record_cure_pass_lineage(
+        run.sup.run.root, approach=1, pre_cure_head="abc",
+        findings_by_cure_task_id={"001": {"clause": "the export",
+                                          "curedWhen": CRITERIA}})
+
+    async def backoff(seconds):
+        run.amend(NEW)
+        return seconds, False
+    monkeypatch.setattr(run.sup, "_wait_out_backoff", backoff)
+    assert run.drive() == "succeeded"
+    first, again = [prompt for phase, prompt in zip(
+        run.hats.phases_seen, run.hats.prompts) if phase == judge]
+    assert NEW not in first
+    assert NEW in again and CRITERIA not in again
 
 
 def test_a_phase_gate_stays_closed_over_a_task_that_was_given_back(run_of):

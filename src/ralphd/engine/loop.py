@@ -824,6 +824,8 @@ class LoopSupervisor:
         # rulings are applied on; whether one came since to a worker's task.
         self._criteria_read: tuple | None = None
         self._report_superseded = False
+        # what the judge at work is told beside its prompt, made anew by a call
+        self._judge_context: Callable[[], str] | None = None
         # Descriptive note for the terminal `reason` some tail exits set
         # when they have something more specific to say than the ordinary
         # failed/unverified outcome -- kept separate from
@@ -3950,7 +3952,7 @@ class LoopSupervisor:
 
         A worker or a verifier whose task is ruled on during such a wait is not
         dispatched with its old prompt: the last attempt's result is returned,
-        or None when there was no attempt.
+        or None when there was no attempt. A judge gets a new one.
         """
         retry_max = self.cfg.infra_retry_max  # None == no explicit attempt cap
         budget = self._outage_budget_for(phase)
@@ -3979,6 +3981,10 @@ class LoopSupervisor:
                 # the prompt holds criteria that a ruling replaced during a
                 # wait: no (further) attempt is made with it
                 return result
+            if (phase in ("review", "verdict_gate")
+                    and self._apply_operator_status_rulings()
+                    and self._judge_context is not None):
+                extra = self._judge_context()
             result = await self._run_iteration_once(phase, extra, prompt_name, tier,
                                                     task_id=task_id)
             if getattr(result, "spend_interrupted", False) is True:
@@ -14338,23 +14344,29 @@ class LoopSupervisor:
         (`_verdict_gate_verdict`) both go through it. A retry appends the
         bounded-budget wording (`prompts/judge_retry.md`) to `extra` and runs
         one thinking step lower."""
-        extra = self._operator_amendment_review_context(audience="verdict_gate")
-        # PRD v0.37 requirement C.2: a phase-scoped peer gate carries the
-        # same `## Phase review` section the phase review's prompt does ('' on
-        # a final peer gate, so its prompt is unchanged).
-        extra += self._pre_review_gate_failed_context()
-        extra += self._phase_review_context()
-        # PRD v0.37 requirement E.1: the FINAL peer gate on a phased plan
-        # reads the earlier phase verdicts too ('' on a phase-scoped gate).
-        extra += self._earlier_phase_reviews_context()
-        if retry_wording:
-            extra = (extra + "\n\n" if extra else "") + retry_wording
+        def context() -> str:
+            extra = self._operator_amendment_review_context(
+                audience="verdict_gate")
+            # PRD v0.37 requirement C.2: a phase-scoped peer gate carries the
+            # same `## Phase review` section the phase review's prompt does (''
+            # on a final peer gate, so its prompt is unchanged).
+            extra += self._pre_review_gate_failed_context()
+            extra += self._phase_review_context()
+            # PRD v0.37 requirement E.1: the FINAL peer gate on a phased plan
+            # reads the earlier phase verdicts too ('' on a phase-scoped gate).
+            extra += self._earlier_phase_reviews_context()
+            if retry_wording:
+                extra = (extra + "\n\n" if extra else "") + retry_wording
+            return extra
+        extra = context()
+        self._judge_context = context
         self._judge_retry_step_down = step_down
         try:
             return await self.run_iteration(
                 "verdict_gate", extra=extra,
                 tier=state.run_level_verify_tier())
         finally:
+            self._judge_context = None
             self._judge_retry_step_down = False
 
     async def _verdict_gate_read_reply(
@@ -18423,18 +18435,24 @@ class LoopSupervisor:
         broker.place()
         self._review_tool_broker = broker
         serving = asyncio.create_task(broker.serve())
-        extra = self._review_extra_context()
-        if retry_wording:
-            # #300: a judge retry appends the bounded-budget wording and runs
-            # one thinking step lower, exactly as the verdict_gate's does.
-            extra = (extra + "\n\n" if extra else "") + retry_wording
+
+        def context() -> str:
+            extra = self._review_extra_context()
+            if retry_wording:
+                # #300: a judge retry appends the bounded-budget wording and
+                # runs one thinking step lower, exactly as the verdict_gate's
+                # does.
+                extra = (extra + "\n\n" if extra else "") + retry_wording
+            if self._phase_review_scope is None:
+                # v0.38 B.1: every final-review attempt records the key it is
+                # dispatched on, so the verdict this attempt returns is bound
+                # to the state this attempt saw.
+                self._record_review_dispatch_key(
+                    self._approach, self._review_state_key())
+            return extra
+        extra = context()
+        self._judge_context = context
         self._judge_retry_step_down = step_down
-        if self._phase_review_scope is None:
-            # v0.38 B.1: every final-review attempt records the key it is
-            # dispatched on, so the verdict this attempt returns is bound to
-            # the state this attempt saw.
-            self._record_review_dispatch_key(
-                self._approach, self._review_state_key())
         self._review_probe_dispatch = True
         try:
             result = await self.run_iteration(
@@ -18444,6 +18462,7 @@ class LoopSupervisor:
                 self._settle_review_dispatch_channel()
             return result
         finally:
+            self._judge_context = None
             self._judge_retry_step_down = False
             self._review_probe_dispatch = False
             self._review_probe_attempt = None
