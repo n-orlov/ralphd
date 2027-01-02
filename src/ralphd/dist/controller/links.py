@@ -364,22 +364,22 @@ async def _serve(
                 stale = frames.is_superseded(message, link=link, attempt=admission.manifest["attempt"])
             else:  # a data frame is its connection's
                 stale = not service.is_welcomed(controller, installation, connection)
-            if not stale:
-                watch.cancel()
-                heard = True
-                current = controller.links.get(installation)
-                if current is not None and current.link == link:
-                    may_record = _heard(controller, current, message)
-                    if may_record and record_contacts:
-                        delivery.record_contact(ledger, current)
+            if stale:
+                continue  # dropped at its envelope, its contents undecoded
+            watch.cancel()
+            heard = True
+            current = controller.links.get(installation)
+            if current is not None and current.link == link:
+                may_record = _heard(controller, current, message)
+                if may_record and record_contacts:
+                    delivery.record_contact(ledger, current)
             if isinstance(message, str):
                 kept = receive(controller, ledger, node, installation, message)
             else:
                 kept = service.take_data(controller, installation, connection, message)
             if not kept:
                 break
-            if not stale:
-                watch.arm()
+            watch.arm()
         transport.abort(connection)
     except ConnectionClosedOK:
         cause = "closed"

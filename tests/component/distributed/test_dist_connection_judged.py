@@ -220,6 +220,57 @@ async def test_nothing_of_an_earlier_connection_is_looked_at(controlling, what: 
         assert server.controller.links["inst-a"] is link and not new.cut
 
 
+@pytest.fixture
+def decodes(monkeypatch) -> list[str]:
+    """Every text frame that either end decodes whole, from here on."""
+    decode, seen = frames.decode_frame, []
+
+    def spied(data, **options: Any):
+        seen.append(data if isinstance(data, str) else bytes(data).decode())
+        return decode(data, **options)
+
+    monkeypatch.setattr(frames, "decode_frame", spied)
+    return seen
+
+
+def renamed(message: str, **envelope: int) -> str:
+    """`message` with other numbers in its envelope."""
+    return codec.canonical_dumps({**decoded(message), **envelope}).decode()
+
+
+@pytest.mark.parametrize("names", ["an_old_link", "an_old_attempt"])
+@pytest.mark.parametrize("what", ["a_heartbeat", "an_accepted", "a_service_frame", "an_unknown_type"])
+async def test_a_stale_envelope_on_the_current_connection_is_dropped_undecoded(
+    controlling, decodes, what: str, names: str  # noqa: F811
+) -> None:
+    async with serving(controlling) as server:
+        await server.linked(1)
+        await reserved(server)
+        earlier = server.controller.links["inst-a"]
+        new = await server.linked(2)
+        link = server.controller.links["inst-a"]
+        current = {
+            "a_heartbeat": server.frame("heartbeat"),
+            "an_accepted": server.accepted(1),
+            "a_service_frame": server.frame("end", call=1),
+            "an_unknown_type": server.frame("heartbeat").replace("heartbeat", "launch"),
+        }[what]
+        stale = renamed(current, **({"link": earlier.link} if names == "an_old_link" else {"attempt": 1}))
+        heard = (server.controller.heard.get("inst-a"), link.heard, generation(controlling))
+        server.controller.clock.advance(1)
+        decodes.clear()
+
+        await new.read(stale)
+
+        assert decodes == []
+        assert (server.controller.heard.get("inst-a"), link.heard, generation(controlling)) == heard
+        assert server.controller.links["inst-a"] is link and not new.cut
+
+        await new.read(server.frame("heartbeat"))  # the connection's own frame is decoded, and heard
+
+        assert server.frame("heartbeat") in decodes and link.heard != heard[1]
+
+
 async def test_a_call_gets_the_data_of_its_own_connection_only(controlling) -> None:  # noqa: F811
     async with serving(controlling) as server:
         old = await server.linked(1)
@@ -344,7 +395,7 @@ async def two_links(wire: Wire) -> tuple[str, list[str]]:
 
 
 @pytest.mark.parametrize("what", ["an_assignment", "a_broken_frame", "a_second_welcome", "an_opening_frame"])
-async def test_a_frame_of_an_earlier_link_is_dropped_before_it_is_looked_at(wire, what: str) -> None:
+async def test_a_frame_of_an_earlier_link_is_dropped_before_it_is_looked_at(wire, decodes, what: str) -> None:
     await wire.submit("run-1")
     await wire.connect()
     welcome, assignment = wire.take_down()
@@ -358,19 +409,23 @@ async def test_a_frame_of_an_earlier_link_is_dropped_before_it_is_looked_at(wire
         "a_second_welcome": welcome,
         "an_opening_frame": codec.canonical_dumps({"type": "proceed", "catalogue": "c", **envelope}).decode(),
     }[what]
+    decodes.clear()
 
     await wire.session.handle(message)
 
+    assert decodes == []
     assert (list(wire.records.assignments()), wire.take_up()) == ([], []) and taken == []
 
 
-async def test_a_closed_session_looks_at_nothing(wire) -> None:
+async def test_a_closed_session_looks_at_nothing(wire, decodes) -> None:
     await wire.submit("run-1")
     await wire.connect()
     frames_down = wire.take_down()
     wire.session.close()
+    decodes.clear()
 
     for message in (*frames_down, "{"):
         await wire.session.handle(message)
 
+    assert decodes == []
     assert list(wire.records.assignments()) == [] and wire.take_up() == []
