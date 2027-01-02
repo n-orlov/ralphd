@@ -6,8 +6,9 @@ that no other module opens it.
 **The wake-ups.** Each is one line of `events.jsonl` that the table below
 names, or the ending of a launch. The record is written inside the job, so
 nothing from it is handed on unchecked: types and reasons come from the fixed
-lists here, a task id must be one word, as every plan's ids are
-(`is_task_id`), and a time must parse and not lie in the future.
+lists here, a failed task's id must match `_FAILED_TASK_ID`, a petitioned task's
+id must be one word, as every plan's ids are (`is_task_id`), and a time must
+parse and not lie in the future.
 
 **The position** is the byte offset after the last complete line covered, the
 SHA-256 of that line and of the record's first line, and the number of launch
@@ -44,6 +45,8 @@ from .callbacks_store import Run
 # a longer line is skipped; a longer host.json is missing
 MAX_BYTES = 1024 * 1024
 _CHUNK = 64 * 1024
+_FAILED_TASK_ID = re.compile(
+    r"(cure-|retake-)?[0-9]{1,6}(-[0-9]{1,6}){0,3}[a-z]?")
 _QUESTION_ID = re.compile(r"[0-9a-f]{12}")
 # the values of a `state` event that end a launch
 _RECORD_ENDINGS = ("succeeded", "failed", "aborted", "exhausted")
@@ -86,7 +89,15 @@ def _park_reason(event: dict) -> str:
     return _listed(_OTHER_PARKS, kind)
 
 
-def _task_of(event: dict) -> str | None:
+def _failed_task_of(event: dict) -> str | None:
+    task = event.get("taskId")
+    if isinstance(task, str) and _FAILED_TASK_ID.fullmatch(task):
+        return task
+    return None
+
+
+def _petitioned_task_of(event: dict) -> str | None:
+    # any id a plan can hold: the supervisor is to rule on this very task
     task = event.get("taskId")
     return task if is_task_id(task) else None
 
@@ -100,12 +111,12 @@ def _wakeup_of(event: dict) -> tuple[str, str | None, str | None] | None:
         case "input.reminder":
             return "input_needed", "reminder", None
         case "petition.filed":
-            return "input_needed", "petition", _task_of(event)
+            return "input_needed", "petition", _petitioned_task_of(event)
         case "deferred_wait.operator_needed":
             return ("input_needed",
                     _listed(_OPERATOR_WAITS, event.get("reason")), None)
         case "task" if event.get("newStatus") == "failed":
-            return "task_failed", None, _task_of(event)
+            return "task_failed", None, _failed_task_of(event)
         case "plan_review.rejected":
             return "plan_rejected", "peer_plan_review", None
         case "approach.verdict_recorded" if event.get("verdict") == "rejected":

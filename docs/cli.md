@@ -6478,7 +6478,7 @@ A callback reads one line of UTF-8 JSON on stdin, then end of file:
 | `events[].time` | the event's time, UTC. When its `ts` is no time with a zone, or lies in the future at the first read, the time of that first read, which stays the same while the event waits, until the [callback process](#the-callback-process) is started again and reads it anew |
 | `events[].type` | from the table |
 | `events[].reason` | from the table, where it gives one |
-| `events[].task` | the id of the failed task or of the petitioned one. It is one word, `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, as the ids of every plan are; the plan of an older engine can hold another one, which is left out: find it with `ralphctl tasks` |
+| `events[].task` | the id of the failed task or of the petitioned one, each under its own rule. A failed task's id (`task_failed`) is delivered only when it matches `(cure-\|retake-)?[0-9]{1,6}(-[0-9]{1,6}){0,3}[a-z]?`. A petitioned task's id (reason `petition`) is delivered when it is one word, `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, as the ids of every plan are. An id that its rule does not admit is left out: find it with `ralphctl tasks` |
 | `events[].items` | only in a `reminder`: the ids of the parked questions that wait, 12 hexadecimal characters each |
 | `events[].stateDir` | the run's state directory, only when it is not `~/.ralphd` |
 

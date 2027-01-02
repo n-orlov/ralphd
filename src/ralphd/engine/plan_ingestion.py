@@ -175,8 +175,8 @@ _TASK_PASSTHROUGH_FIELDS: tuple[str, ...] = (
 # hyphens -- it names an artifact file (`phase-reviews/<id>-r<n>-...`).
 PHASE_ID_PATTERN = re.compile(r"[a-z0-9-]+")
 
-# A task id is one plain word: commands take it as an argument, and a run's
-# callbacks hand it out (`cli/callbacks_reader.py`), which pass on no text.
+# A task id is one plain word: commands take it as an argument, and the callback
+# of a petition hands it out (`cli/callbacks_reader.py`), which passes on no text.
 TASK_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 TASK_ID_RULE = ("one word of at most 64 letters, digits, '.', '_' and '-' that "
                 "begins with a letter or a digit")

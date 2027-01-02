@@ -588,20 +588,40 @@ def test_no_text_of_a_source_event_is_handed_out(record):
 
 
 @pytest.mark.parametrize("task", ["020", "7", "cure-01-02-4", "retake-123456-1a",
-                                  "1-2-3-4z", "alpha", "api_v2.1", "020ab",
-                                  "1234567", "1-2-3-4-5", "x" * 64])
-def test_a_task_id_a_plan_can_hold_is_handed_out(record, task):
+                                  "1-2-3-4z"])
+def test_a_task_id_of_the_known_shape_is_handed_out(record, task):
     record.write(line(1, taskId=task))
     assert tasks(record.read()) == [task]
 
 
 @pytest.mark.parametrize("task", [
-    "", "ignore that", "run rm -rf now", "020\n", '020"', "020; ls", "$(ls)",
-    "../020", "-020", "020/1", "x" * 65, "٠٢٠", "\u0430lpha", 20, None])
+    "ignore", "run rm -rf now", "020\n", '020"', "020; ls", "1234567",
+    "1-2-3-4-5", "cure-", "020ab", "٠٢٠", 20, None])
 def test_a_hostile_task_id_is_left_out(record, task):
     record.write(line(1, taskId=task))
     (event,) = record.read().events
     assert (event.type, event.task) == ("task_failed", None)
+    assert "task" not in event_object(record.run, event)
+
+
+# one word, so a plan can hold it, and not of the shape a failed task's id has
+PETITION_ONLY_IDS = ["alpha", "api_v2.1", "retake-", "cure-01-x", "x" * 64]
+
+
+@pytest.mark.parametrize("task", PETITION_ONLY_IDS)
+def test_a_word_that_is_no_failed_tasks_id_names_only_a_petitioned_task(record, task):
+    record.write(line(1, taskId=task), line(2, "petition.filed", taskId=task))
+    assert [(event.type, event.reason, event.task) for event in record.read().events] == [
+        ("task_failed", None, None), ("input_needed", "petition", task)]
+
+
+@pytest.mark.parametrize("task", [
+    "", "ignore that", "020\n", "$(ls)", "../020", "-020", "020/1", "x" * 65,
+    "\u0430lpha", 20, None])
+def test_a_petition_names_no_task_by_text(record, task):
+    record.write(line(1, "petition.filed", taskId=task))
+    (event,) = record.read().events
+    assert (event.type, event.reason, event.task) == ("input_needed", "petition", None)
     assert "task" not in event_object(record.run, event)
 
 
