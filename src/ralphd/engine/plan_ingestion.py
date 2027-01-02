@@ -3624,7 +3624,7 @@ def normalize_task_estimated_iterations(payload: dict) -> list[str]:
 
 
 def _parse_proposal(
-    text: str | None,
+    text: str | None, guard: Any = None,
 ) -> tuple[dict | None, list[str], list[str]]:
     """Turn the raw text of `plan-proposal.json` into
     `(payload, errors, warnings)`, running steps 2 and 3 in order,
@@ -3632,7 +3632,10 @@ def _parse_proposal(
     normalisation (task 025). Mirrors `contract_enforcement.parse_response`'s
     three-shapes shape, for the file channel instead of the inline one.
     `warnings` is always `[]` whenever `errors` is non-empty -- warnings are
-    only ever produced for an already-accepted proposal."""
+    only ever produced for an already-accepted proposal. `guard` is the
+    `plan_guard.PlanGuard` of a plan that the proposal replaces: it finds what
+    the proposal would lose, and keeps the criteria that planning may not touch
+    out of the lint."""
     if text is None or not text.strip():
         return None, ["proposal: no plan-proposal.json produced (absent)"], []
     try:
@@ -3640,7 +3643,11 @@ def _parse_proposal(
     except json.JSONDecodeError as exc:
         return None, [f"proposal: malformed JSON ({exc.msg} at line {exc.lineno} column {exc.colno})"], []
     lint_warnings: list[str] = []
-    errors = _proposal_findings(payload, warnings=lint_warnings)
+    if guard is None:
+        errors = _proposal_findings(payload, warnings=lint_warnings)
+    else:
+        errors = (guard.proposal_findings(payload) + _proposal_findings(
+            guard.lintable(payload), warnings=lint_warnings))
     if errors:
         return None, errors, []
     warnings = list(lint_warnings)
@@ -3742,6 +3749,7 @@ def enforce_plan_ingestion(
     sent_back: int = 0,
     prior_errors: list[str] | None = None,
     on_rejected: Callable[[list[str]], None] | None = None,
+    guard: Callable[[], Any] | None = None,
 ) -> PlanIngestionResult:
     """Validate a planning hat's response end to end -- pointer schema,
     then the proposal file's shape and lint -- re-prompting on any failure.
@@ -3756,7 +3764,8 @@ def enforce_plan_ingestion(
     A step that goes on after a restart or a cut session names how many plans
     it already rejected (`sent_back`, which count against `max_retries`) and
     the last one's `prior_errors`. `on_rejected` is told each rejection before
-    anything else happens."""
+    anything else happens. `guard` gives, for each proposal, the
+    `plan_guard.PlanGuard` of the plan that it would replace."""
     if max_retries < 0:
         raise ValueError("max_retries must be >= 0")
 
@@ -3768,7 +3777,8 @@ def enforce_plan_ingestion(
             errors = pointer_errors
         else:
             proposal_text = read_proposal(pointer["proposal_path"])
-            proposal, errors, warnings = _parse_proposal(proposal_text)
+            proposal, errors, warnings = _parse_proposal(
+                proposal_text, guard() if guard is not None else None)
             if not errors:
                 return PlanIngestionResult(
                     ok=True, tasks_doc=ingest_proposal(proposal),

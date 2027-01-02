@@ -783,11 +783,7 @@ turns into `validated` (the remedy becomes one residual debt row) or `failed`
 (that verify's notes, no retry). A petitioned task reaches `validated` or `skipped` only through
 an operator status ruling (`ralphctl amend <run> <task> --status
 validated|skipped`), which takes either move in both the base and the vigilant
-table, with two engine-only exceptions. When a `validated` task names the
-petitioned task in its `supersedes`, the engine itself moves it
-`petitioned -> skipped` (`transitions.ENGINE_SUPERSESSION_EXITS`,
-`state.apply_petition_supersession`), records the successor as `supersededBy`
-and re-points its dependents at that successor. When the task carries a pending
+table, with one engine-only exception. When the task carries a pending
 form re-verification, the engine itself moves it `petitioned -> validated` on
 that verify's pass or `petitioned -> failed` on its rejection
 (`transitions.ENGINE_FORM_REVERIFY_EXITS`, `LoopSupervisor._decide_form_reverify`).
@@ -831,7 +827,7 @@ stateDiagram-v2
     petitioned --> failed: REFUTED with a substance remedy (inserts a cure task or a chain of them), or a rejected form re-verification
     petitioned --> validated: a passing form re-verification (REFUTED with a form remedy), the engine's own verdict
     petitioned --> validated: operator status ruling only
-    petitioned --> skipped: operator status ruling, or the engine when a validated task supersedes it
+    petitioned --> skipped: operator status ruling only
     active --> failed: work failure
     failed --> skipped: operator status change through steer
 ```

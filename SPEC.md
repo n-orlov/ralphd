@@ -1380,6 +1380,7 @@ puts the label on what a job creates (#319 item 2).
 | `src/ralphd/engine/dead_end.py` | v0.41 A (§4.6): the dead-end vocabulary and its pure half. The five kinds (`unreachable`, `no_selectable`, `stagnation`, `validation_exhausted`, `plan_not_accepted`), the `deadEnd` status record, and the park's question with the commands that answer it (`question`, `planning_question`); `LoopSupervisor._park_unreachable`, `._park_validation_exhausted`, `._self_heal_graph_fault`, `._park_stagnation` and `._park_plan_not_accepted` own the effects |
 | `src/ralphd/engine/contract_enforcement.py` | The re-prompt loop around `contracts.validate_payload` (task 010): malformed JSON, an absent payload, and valid JSON of the wrong shape are all ordinary cases here, re-prompted with the specific validation error up to `contract_retry_max` times, logged loudly to `events.jsonl`, and scored as one agent-fault iteration if the hat never recovers. |
 | `src/ralphd/engine/plan_ingestion.py` | Ingests the planner's file-borne `plan-proposal.json` as untrusted input (task 011): schema validation, then semantic lint (unresolvable `dependsOn`, cycles, duplicate ids, boilerplate `successCriteria`, a task gated on this run's own terminal state, and the two criteria rules: at most `MAX_CHECKABLE_CLAUSES` (5) things to check per criterion, counted one per item of a marked list and otherwise one per sentence, and every `every`/`each`/`all`/`no … anywhere` bounded by a number, named items, a list, backticked text or something the criterion already bounded, with no rule naming a language or test tool). A rejection reports the findings of all tasks at once, schema faults and lint findings together, each with the task, the criterion's text, the rule and what would satisfy it, and `planning.md` states both rules before the first attempt (`render_criteria_rules`, numbers from the lint's constants). Then apply — initialising every task to `pending` regardless of what the planner wrote for `status`. |
+| `src/ralphd/engine/plan_guard.py` | v0.46 R2.5 (§4.3): what a change of the plan must not lose -- the task of an open petition, criteria that a ruling set, a waived task, the open cure of a blocking finding. `PlanGuard` names the `losses` of an edit or a split with the command that settles each, tells planning what to keep (`prompt`), finds what a proposal leaves out or changes (`proposal_findings`) and puts the kept tasks into the new plan (`carry_into`) |
 | `src/ralphd/engine/pre_review_gate.py` | v0.43 requirement A.3: the pure half of the pre-review gate -- the per-pass records kept in `status.json`'s `preReviewGate` (`register`: one `pending` record per granted cure pass of the final review, a phase review or the peer verdict gate, replacing an open one of the same scope; `pass_cure_task_ids`: the pass's own cure tasks out of what `state.insert_cure_tasks` returned, read from its lineage entry), the settlement test (`surviving_tasks`/`settled`: the pass's cure tasks that still stand and their replacements, `pass_lineage`: every task that replaces or is split from one of them, transitively, a cure any link of that lineage names in `supersedes` or a `skipped` one no longer counting, `validated` in vigilant mode and `completed` otherwise, a reopened sweep and a retake never waited for), the hold (`open_records`, `held_task_ids`: the pending tasks an open record keeps out of selection -- its `heldTaskIds` and every sweep) the redacted last-4,000-character output tail, and the repair task (`repair_task`, marked `gateRepairFor`; `review_section`, the `## Pre-review gate failed` text a confirmation review reads). The run itself -- the command through `deferral_poll.run_poll`, the clock bound, the abort race and the two events -- is `LoopSupervisor._run_pre_review_gate_if_due`. |
 | `src/ralphd/engine/runner.py` | `AgentRunner` + `IterationResult`, and the one child-process path every runner shares: spawn, pump and scrub NDJSON into `output.jsonl`, parse events and usage, scan for the exact sentinels, enforce the iteration timeout and the startup-window watchdog, and kill the process group on every exit path. `PiRunner` spawns one `pi` process; `ClaudeCodeRunner` spawns the `claude-code` wrapper (`python -m ralphd.harness.claude_code`) in a per-call scratch area, links the skills into its config dir, and demuxes the wrapper's raw SDK envelopes into a scrubbed `<stem>.claude.jsonl`. `CodexRunner` is the runner registered for the `codex` harness (`LoopSupervisor._runners`); it takes the hat's tool names as `hat_tools`, never pi extensions, and never imports the Claude Agent SDK. Per call it makes `<stem>.codex-scratch/` with a fresh `codex-home/` (the wrapper's `CODEX_HOME`, holding only `config.toml`), the linked `skills/`, `wrapper.json` and `stderr.log`, spawns `python -m ralphd.harness.codex --config <scratch>/wrapper.json`, removes `codex-home/` and `skills/` in a `finally`, and demuxes the wrapper's raw Codex envelopes into a scrubbed `<stem>.codex.jsonl`. Its `_account_cost` prices each message from the run's `pricing` source: `costUSD` for a rate in the operator map, `costDerivedUSD` for one only a built-in table has, unpriced for no rate, with `costBasis` `metered`. |
 | `src/ralphd/engine/llm_ping.py` | `ralphd-engine --llm-ping --harness H [--model M] [--timeout S]`, the far side of `ralphctl llm test` (§7.5): builds the runner an iteration on that harness uses (`PiRunner`, `ClaudeCodeRunner` or `CodexRunner`) over a scratch workspace, sends a one-line prompt, judges the `IterationResult` with `faults.explain_fault` and prints one scrubbed JSON verdict line. A non-zero exit with no error text of its own is reported as `the runner exited N: <tail>`, the tail being `runner_stderr_tail()`: the last 300 scrubbed characters of the child's stderr. It imports no SDK. |
@@ -1580,9 +1581,10 @@ park and at a dead end (§4.6) alike. With no approach left it grants one and sa
 so (`approachesGranted`); `--approaches +N` with it grants N. It is refused, with
 nothing written, beside `--waive`, `--accept` or `K >= 1`. It closes the open
 findings: those of the question, less the waived ones, and those of the approach
-whose cure is not done. The question's replan command and the
-answer's record (`closedFindings`) name them by id and clause. The decision is on
-the record below before the archive begins. A ruling (`ralphctl rule`) is recorded but never releases the park, and a
+whose cure is not done. It closes the open petitions too: each gets the state
+`replanned` before the plan is archived. The question's replan command and the
+answer's record (`closedFindings`, `closedPetitions`) name them by id, with the clause or
+the obligation. The decision is on the record below before the archive begins. A ruling (`ralphctl rule`) is recorded but never releases the park, and a
 bare `unpause` of an `awaiting_input` run is refused naming `ralphctl answer`.
 `answer()` accepts an answer in one write to the record of decisions (below),
 then shows it as `inputAnswer` and emits `input.answered`; the parked step
@@ -2722,7 +2724,7 @@ and records the remedy as one residual debt row; a rejection moves it
 `petitioned -> failed` with that verify's notes and no retry; a verify that
 reaches no verdict (an infrastructure fault) leaves the record pending and it is
 run again. Eligibility is checked again before the verdict is applied: a
-settlement (waiver, CONFIRMED adjudication), a `validated` task that supersedes
+settlement (waiver, CONFIRMED adjudication), a `validated` task that `supersedes`
 the task, or an operator status ruling in between cancels the record
 (`petition.form_reverify_cancelled`) and the newer decision stands; the same
 cancellation is made when a VERIFIED verdict or a phase gate asks for the
@@ -2741,23 +2743,45 @@ a phase review, the mid-run adjudication episode and the hold prompt; a
 `substance` remedy is unchanged (the task fails, a cure is built). No hat may
 report either move.
 
-**A petition a validated task supersedes is skipped by the engine (PRD v0.42
-requirement B.1).** The engine itself takes one of the two exits out of
-`petitioned` that need no operator ruling (the other is the verdict on a pending
-form re-verification, above): `petitioned -> skipped`
-(`transitions.ENGINE_SUPERSESSION_EXITS`, legal only for the engine's own
-`state.apply_petition_supersession`; a hat's report of the move stays refused)
-when a `validated` task names the petitioned task in its `supersedes`. The
-skipped task records that successor (`supersededBy`, and a `notes` line), every
-other task whose `dependsOn` names it is re-pointed at the successor (the
-successor itself just drops the edge), and the event
-`task.petition_superseded` (`taskId`, `successor`, `redirected`) is emitted.
-`LoopSupervisor._apply_petition_supersessions` runs it at the step boundaries
-where operator rulings apply, so it is idempotent. Without a `validated`
-successor (a pending, in-progress or failed one does not count) the skip is
-refused (`state.petition_supersession_refusal`) and, unless a pending form
-re-verification decides the task, only the operator exits apply: `amend
---waive`, `amend --status validated|skipped`, `amend --reopen`.
+**What no change of the plan may lose (v0.46 R2.5, `engine/plan_guard.py`).** Three things
+in `tasks.json` stay until the supervisor or a judge disposes of them:
+
+- the task of an open petition, with its id, its criteria and its status. Only a ruling
+  (`ralphctl amend`, §5.3) or `ralphctl answer --replan` (§4.1) closes the petition. A
+  `validated` task that `supersedes` the petitioned one closes nothing; an engine before 0.46
+  then moved that task to `skipped` (`supersededBy`, `task.petition_superseded`);
+- the criteria that an applied ruling set, until another ruling replaces them, and a task that
+  a ruling waived. What a ruling with `--reopen "<reason>"` confirmed counts as set by it;
+- the open cure of a blocking finding of this approach (`cure-lineage.json`). A task whose
+  `supersedes` names the cure, or a split of it, can take its place: the finding, and a
+  pre-review gate that waits for it, then wait for that task, also when the replaced cure is
+  deleted.
+
+Every writer of the plan but a ruling keeps to this (`PlanGuard`), and a refusal names the
+petition, the ruling or the finding and the `ralphctl amend` command that settles it:
+
+- *a steer's edit*: a `task-delete` or `task-update` that would lose one of them is refused
+  whole, and the refusal goes into the steering ledger's notes. A title, a note, a priority
+  and `dependsOn` may change;
+- *a forced split* is refused for a petitioned task. One of a task with ruled criteria must
+  keep each clause of them word for word in one of its parts, which the prompt says; from then
+  on the parts hold those clauses. The refusal comes back through the contract ladder;
+- *a cure pass* inserts its cures, but reopens no petitioned or waived task (an evidence
+  record, its verification step, a re-take) and restates no criteria that are held. Such a
+  task only gets the edge to the cure, and one `plan.change_refused` event;
+- *a new plan of the same approach* (the uncharged replan of a graph fault and the one after an
+  answer to a second fault, §4.6, and a revision for the peer plan review). Planning is told
+  which tasks its plan must keep. A proposal that leaves
+  one out, renames it, or gives it other criteria, another phase or a status of its own is sent
+  back as a rejected plan, within the bound of §4.6. The criteria of these tasks are not
+  linted. In the one write of the new plan the engine puts the old record of each of them
+  back, whatever its status; only `dependsOn` is the new plan's. It keeps the finished links of
+  a lineage itself (the parent of a split, a cure that was replaced). A phase that holds a kept
+  task keeps its gate, rounds, start and records, but a `passed` gate closes again when the new
+  plan puts other work into that phase. The peer plan review is told not to object to them.
+
+The plan of the next approach keeps none of this: `answer --replan` closes the open petitions,
+and a ruling binds the approach it was made for.
 
 **A closed gate before the last phase refuses `plan_complete` (PRD v0.37
 requirement B.6, #313).** On a plan with `phases`, `_apply_worker_plan_complete_report()`
@@ -4080,7 +4104,8 @@ inserted one instead. The insert is refused, and nothing is written, when that w
 task that is `in-progress` or `validation-failed`, create a `dependsOn` cycle (the inserted
 task's own `dependsOn` naming the task it supersedes included: re-pointed, it would depend on
 itself), or add a dependency on a later phase. An insert that supersedes several tasks
-re-points nothing. `task.dependents_repointed` is emitted once the insert landed. The
+re-points nothing. A petitioned task that is superseded stays `petitioned` until the
+supervisor rules on it (§4.3). `task.dependents_repointed` is emitted once the insert landed. The
 successor is validated like any task and a dependent becomes selectable when it is `completed`
 or `validated`. *The cure carry*: an inserted task that `supersedes` a review cure
 (`state.is_review_cure`) has that cure's effective `cured_when` appended to its
@@ -5138,7 +5163,7 @@ the moment there is no uid boundary to raise into (`privsep.separated()` is
 | `scope` | object | `{level: no-repo\|single-repo\|multi-repo, reasoning}` |
 | `repositories` | array | repositories the plan works in |
 | `discovered` | object | facts the planner learned about the workspace |
-| `petitions[]` | array \| absent | v0.46: the run's petitions in the order of filing, written by the engine only and kept by every later plan (`RunDir.write_tasks`). Each is `{id, approach, task, obligation, type, evidence, state, filedAt}`: `id` is `P1`, `P2`, ..., never used again in the run; `type` is one of the five petition types, or `unsatisfiable` for a whole task; `state` is `open`, or what settled it. `approach` and `task` are `null` for an older run's petition whose task is not proved, and `filedAt` is `null` for every adopted one. Absent in a plan that an engine before 0.46 wrote, until its petitions are adopted (§4.3) |
+| `petitions[]` | array \| absent | v0.46: the run's petitions in the order of filing, written by the engine only and kept by every later plan (`RunDir.write_tasks`). Each is `{id, approach, task, obligation, type, evidence, state, filedAt}`: `id` is `P1`, `P2`, ..., never used again in the run; `type` is one of the five petition types, or `unsatisfiable` for a whole task; `state` is `open`, or what settled it: the disposition that a ruling gave it, or `replanned` when `answer --replan` closed it. `approach` and `task` are `null` for an older run's petition whose task is not proved, and `filedAt` is `null` for every adopted one. Absent in a plan that an engine before 0.46 wrote, until its petitions are adopted (§4.3) |
 | `rulings[]` | array \| absent | v0.46: the `ralphctl amend` rulings that the engine applied, in that order, written by the engine only and kept by every later plan (`RunDir.write_tasks`). Each is `{file, task, approach, mode, petitions, previous, status, reason, at}`, with `oldCriteria` and `newCriteria` where the criteria changed (§5.3) |
 | `tasks[].waivedBy` | string \| absent | v0.46: on a `skipped` task, the file of the ruling that waived it. The task is settled: it satisfies its dependents (§5.3) |
 | `graphReplan` | string \| absent | written by the engine: the `id` of the graph fault this plan was made for (`graphReplan` in the record of decisions, §4.2, which is `{id, approach, note, owed}` until a plan answers it). Absent on any other plan |
@@ -5153,7 +5178,7 @@ the moment there is no uid boundary to raise into (`privsep.separated()` is
 | `tasks[].phase` (engine-inserted tasks) | string \| absent | PRD v0.37 requirement A.4: a task the engine inserts into a phased plan inherits a phase, and an unphased plan never gets the key written by any insertion path. A **cure task** lands in the phase of the gate whose findings it cures (`insert_cure_tasks(..., phase=<id>)`); the final review's and the peer verdict gate's cure tasks, which pass no phase, land in the **last** phase, and so does a fresh re-take task (it takes its cure task's phase). A **remedy task** for a refuted petition lands in the phase of the petitioned task. The children of a worker `proposed_tasks` split (`insert_worker_split_tasks`) land in the parent's phase. A steer `task-insert` with no `phase` lands in the earliest phase whose gate is not `passed` (the last phase when every earlier gate has passed); a steer may name an open phase explicitly. A steer naming a phase whose gate has `passed` is refused, with a message naming the earliest open phase, and one naming a phase the plan does not hold, or any phase on an unphased plan, is refused too. A steer-inserted task's `dependsOn` edge onto a task of a later phase is dropped with a `task.dependency_edge_rejected` event. A cure task is not spliced before, and does not become a dependency of, the plan's last-code-touching task when that task sits in an earlier phase than the cure |
 | `tasks[].id` | string | one word, `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, by convention a zero-padded ordinal such as `"001"`. A plan, a split or a steer's `task-insert` or `task-update` with any other id is refused (`plan_ingestion.is_task_id`), since commands take the id as an argument and the callback of a petition hands it out. The callback of a failed task hands out a narrower set of ids ([docs/cli.md](docs/cli.md#run-callbacks-what-wakes-one-and-what-it-receives)) |
 | `tasks[].title` | string | imperative, one deliverable |
-| `tasks[].status` | string | `pending` \| `in-progress` \| `awaiting-validation` \| `validated` \| `completed` \| `validation-failed` \| `failed` \| `skipped` \| `petitioned` \| `superseded` — every one of them declared in `engine.transitions.TASK_STATUSES` and in the task-status mini-FSM `TASK_STATUS_TABLE`/`TASK_STATUS_VIGILANT_DELTA` (rendered as a generated table and mermaid diagram in `docs/architecture.md`); `awaiting-validation`/`validated` (task 019, requirement F) are the vigilant mini-FSM's own claim/terminal pair, applied by the harness off a hat's declared transition, never written by an agent itself (see the note below the actionable-statuses paragraph); the ENGINE moves a task on its own, with no hat report and no operator ruling, in exactly four transitions: (0) to `petitioned`, when a worker petitions about its task (`LoopSupervisor._apply_worker_petition_declaration`, from `in-progress`) or an older run's open petition is adopted (from any status that is still to do); (1) `in-progress -> superseded` (v0.20 requirement B.1, #156, tasks 016/019), declared in both variants and written by `state.supersede_task()` at a forced split -- `superseded` is the one engine-forced STATUS (`transitions.ENGINE_FORCED_TASK_STATUSES`), terminal for scheduling from the moment it lands, and reportable by no hat and rulable by no operator (see the `superseded` paragraph below the doomed-plan one); and (2) `petitioned -> skipped` (PRD v0.42 requirement B.1, `transitions.ENGINE_SUPERSESSION_EXITS`), written only by `state.apply_petition_supersession()` when a `validated` task names the petitioned task in its `supersedes`: the skipped task records that successor as `supersededBy` and its dependents are re-pointed at it, and without such a validated successor the move is refused and only the operator exits apply (see "A petition a validated task supersedes is skipped by the engine"). `skipped` itself stays a status a hat may report and an operator may rule; this edge and (3) are the only moves out of `petitioned` that are the engine's own: (3) is the PRD v0.43 A.7 verdict of a pending form re-verification (`transitions.ENGINE_FORM_REVERIFY_EXITS`, written by `LoopSupervisor._decide_form_reverify`): `petitioned -> validated` when its one engine-run verify passes, `petitioned -> failed` when it rejects |
+| `tasks[].status` | string | `pending` \| `in-progress` \| `awaiting-validation` \| `validated` \| `completed` \| `validation-failed` \| `failed` \| `skipped` \| `petitioned` \| `superseded` — every one of them declared in `engine.transitions.TASK_STATUSES` and in the task-status mini-FSM `TASK_STATUS_TABLE`/`TASK_STATUS_VIGILANT_DELTA` (rendered as a generated table and mermaid diagram in `docs/architecture.md`); `awaiting-validation`/`validated` (task 019, requirement F) are the vigilant mini-FSM's own claim/terminal pair, applied by the harness off a hat's declared transition, never written by an agent itself (see the note below the actionable-statuses paragraph); the ENGINE moves a task on its own, with no hat report and no operator ruling, in exactly three transitions: (0) to `petitioned`, when a worker petitions about its task (`LoopSupervisor._apply_worker_petition_declaration`, from `in-progress`) or an older run's open petition is adopted (from any status that is still to do); (1) `in-progress -> superseded` (v0.20 requirement B.1, #156, tasks 016/019), declared in both variants and written by `state.supersede_task()` at a forced split -- `superseded` is the one engine-forced STATUS (`transitions.ENGINE_FORCED_TASK_STATUSES`), terminal for scheduling from the moment it lands, and reportable by no hat and rulable by no operator (see the `superseded` paragraph below the doomed-plan one); and (2), the only move out of `petitioned` that is the engine's own, the PRD v0.43 A.7 verdict of a pending form re-verification (`transitions.ENGINE_FORM_REVERIFY_EXITS`, written by `LoopSupervisor._decide_form_reverify`): `petitioned -> validated` when its one engine-run verify passes, `petitioned -> failed` when it rejects |
 | `tasks[].successCriteria` | string | independently checkable, in natural language |
 | `tasks[].description` | string | absent on a planner-authored task — engine-written the moment a cure task is built (`state.cure_task_from_finding`/`insert_cure_tasks`, v0.20 requirement E.2, #171, task 031): the curing finding's own `clause` + `evidence`, joined, human-readable context beside `successCriteria` rather than the criterion itself. The criterion is the finding's own `cured_when`, kept whole (never cut); a finding with none (a pre-0.42 cure, or a direct caller) gets the fixed `state.CURE_CRITERIA_WITHOUT_CURED_WHEN` sentence, never text derived from `clause`/`evidence` (v0.42 A.1) |
 | `tasks[].priority` | int | optional scheduler hint, missing means `0` |
@@ -5466,24 +5491,18 @@ and the adjudication record as well as `tasks.json`, so a waiver recorded
 after the last plan write shows on the next poll.
 
 **A `petitioned` task reaches `validated` or `skipped` only through an operator
-ruling, the engine's own supersession skip, or the engine's own verdict on a
-pending form re-verification (v0.38, #306, #320; PRD v0.42 requirement B.1; PRD
-v0.43 requirement A.7).** The task-status table lists no successor of
-`petitioned`, so a worker's or verify's report of `petitioned -> validated` or
-`petitioned -> skipped` is refused in both variants. There are two exceptions
-that need no operator ruling, and only the engine takes them. When a
-`validated` task names the petitioned task in its `supersedes`,
-`state.apply_petition_supersession` moves it `petitioned -> skipped`
-(`transitions.ENGINE_SUPERSESSION_EXITS`), records the successor as
-`supersededBy` and re-points the task's dependents at it (see "A petition a
-validated task supersedes is skipped by the engine" above). When the task
-carries a pending form re-verification (a REFUTED adjudication with a `form`
-remedy, below), `LoopSupervisor._decide_form_reverify` moves it
+ruling or the engine's own verdict on a pending form re-verification (v0.38,
+GH-306, GH-320; PRD v0.43 requirement A.7).** The task-status table lists no
+successor of `petitioned`, so a worker's or verify's report of
+`petitioned -> validated` or `petitioned -> skipped` is refused in both
+variants. There is one exception that needs no operator ruling, and only the
+engine takes it. When the task carries a pending form re-verification (a
+REFUTED adjudication with a `form` remedy, below),
+`LoopSupervisor._decide_form_reverify` moves it
 `petitioned -> validated` when that one engine-run verify passes, or
 `petitioned -> failed` when it rejects (`transitions.ENGINE_FORM_REVERIFY_EXITS`;
 see "A REFUTED petition with a `form` remedy is re-verified, not failed"
-above). Without a validated successor or a pending form re-verification, the
-operator exits below are the only way out. A REFUTED adjudication with a
+above). Without a pending form re-verification, the operator exits below are the only way out. A REFUTED adjudication with a
 `substance` remedy (the default `remedy_type`) moves the task to `failed` with the
 remedy on `validationNotes` (`petitions.apply_refuted_petition_adjudications`).
 A REFUTED adjudication with a `form` remedy does not fail it (PRD v0.43 A.7):
@@ -5821,7 +5840,7 @@ The three `phase_gate.*` events (PRD v0.37 requirement F.1, #313) each carry `pl
 | `petition.filed` | `petitionId`, `taskId` (or `null`), `obligation`, `petitionType`, `approach` | §4.3: a worker petitioned about its task, once for each petition; also one that an older run left open, at the first start |
 | `input.reminder` | `items` (the ids of what waits: the parked question's) | §12.3a: one reminder of a parked run |
 | `input.parked` | `questionId`, `kind`, `trigger`, `judge`, `findings`, `cureRoundsUsed`, `cureRoundsAllowed`, `approach`, `maxApproaches`, `expiresAt`, and `planPhase` on a phase gate's park (the `inputQuestion` fields, §5.2 -- `parkedAt` is the event's own `ts`) | v0.36 requirement C.1/H.2: the run entered `awaiting_input` on a findings question (§4.1), or (v0.38 A.5, B.2/B.3) on a `petition_hold` or `verified_unchanged` question. Emitted once per park, at the park site, after `status.json` already reads `state: "awaiting_input"`; an engine that died between the two emits it when the run is resumed. A findings park emits it after the `operator_escalation` event that carries the full escalation text. A `petition_hold` or `verified_unchanged` park emits NO `operator_escalation` event: its order is the `status.json` write, `run.paused` (`reason` is the park kind), `input.parked`, a `log` event, then one notification attempt (§12.3a); its payload is the whole `inputQuestion` except `parkedAt` -- the findings fields with `findings: []`, `judge` `null` or `review`/`verdict_gate`, `expiresAt: null`, plus `heldTasks`, `text` and (`verified_unchanged`) `reviewStateKey`, and never `planPhase` |
-| `input.answered` | `outcome` (`"verified"` \| `"cure"` \| `"next_approach"`), `judge`, `approach`, `waived` / `accepted` (finding ids), `cureRounds`, `approachesGranted`, `waiverFiles`, `rulingFile`, `closedFindings` (`{id, clause}` each) when the outcome is `next_approach`, and `planPhase` when the question was a phase gate's, and `trigger: "last_cure_pass"` when the question was that park's (v0.43 A.8); `principal`? (§9.1) and the question's `questionId`, on every kind of park | v0.36 requirement C: `LoopSupervisor.answer` accepted an answer to an `awaiting_input` findings question (`ralphctl answer`, the hub panel or `POST /answer`). Emitted once, after the waivers and the note's ruling were written and `inputAnswer` was persisted, just before the park is released. A `petition_hold` park's answer emits `outcome: "petition_hold_released"`, `kind`, `approach`, `questionId` and `heldTaskIds` only; a `verified_unchanged` park's emits `outcome: "verified_unchanged_released"`, `kind`, `approach` and `questionId` only (a `secret` park's: `outcome: "secret_handled"`, `kind`, `approach`, `questionId`, `baseSha`). A `dead_end` park's emits `outcome: "dead_end_released"`, `kind`, `deadEndKind`, `approach`, `tasks` and `questionId`, and `progressGranted` (a task id) when it gave a split child one more progress budget; with `--replan` the outcome is `next_approach` and `approachesGranted` and `closedFindings` join. Those answers write no waiver and no `inputAnswer`, and carry no `judge`, `waived`, `accepted`, `cureRounds`, `approachesGranted` or `waiverFiles`; they carry `rulingFile` only when the answer's note was recorded as a ruling (v0.42 B.5): the event is emitted, then `resume()` clears the park (`run.unpaused`) |
+| `input.answered` | `outcome` (`"verified"` \| `"cure"` \| `"next_approach"`), `judge`, `approach`, `waived` / `accepted` (finding ids), `cureRounds`, `approachesGranted`, `waiverFiles`, `rulingFile`, `closedFindings` (`{id, clause}` each) and `closedPetitions` (`{id, task, obligation}` each) when the outcome is `next_approach`, and `planPhase` when the question was a phase gate's, and `trigger: "last_cure_pass"` when the question was that park's (v0.43 A.8); `principal`? (§9.1) and the question's `questionId`, on every kind of park | v0.36 requirement C: `LoopSupervisor.answer` accepted an answer to an `awaiting_input` findings question (`ralphctl answer`, the hub panel or `POST /answer`). Emitted once, after the waivers and the note's ruling were written and `inputAnswer` was persisted, just before the park is released. A `petition_hold` park's answer emits `outcome: "petition_hold_released"`, `kind`, `approach`, `questionId` and `heldTaskIds` only; a `verified_unchanged` park's emits `outcome: "verified_unchanged_released"`, `kind`, `approach` and `questionId` only (a `secret` park's: `outcome: "secret_handled"`, `kind`, `approach`, `questionId`, `baseSha`). A `dead_end` park's emits `outcome: "dead_end_released"`, `kind`, `deadEndKind`, `approach`, `tasks` and `questionId`, and `progressGranted` (a task id) when it gave a split child one more progress budget; with `--replan` the outcome is `next_approach` and `approachesGranted` and `closedFindings` join. Those answers write no waiver and no `inputAnswer`, and carry no `judge`, `waived`, `accepted`, `cureRounds`, `approachesGranted` or `waiverFiles`; they carry `rulingFile` only when the answer's note was recorded as a ruling (v0.42 B.5): the event is emitted, then `resume()` clears the park (`run.unpaused`) |
 | `task.verify_rejected` | `taskId`, `attempt`, `reason` | v0.41 B: a verify rejection of a task was recorded (one per rejection; the task record keeps only the latest `validationNotes`); the worker of a cure's replacement is shown the last three of each task before it |
 | `dead_end.detected` | `kind`, `taskIds`, `approach`, and `blockedTaskIds` / `deadTaskIds` (`unreachable`) or `faultKind` (`no_selectable`) | v0.41 A: the engine detected one of the five dead-end kinds (§4.6); status.json `deadEnd` is set in the same step |
 | `verdict_gate.no_verdict` | `hat`, `approach`, `reason` (`"output_truncated"` \| `"empty_reply"`, `"unparseable_reply"`, `"judge_crashed"` or `"judge_timed_out"` for a phase-scoped peer gate, §4.2), `parked` (always `false` since v0.36 F.3), and `outcome` (`"retry"` \| `"spent"` \| `"abort"`) unless no budget remained | the peer verdict gate had no verdict after every retry (§8.4); the fault is an infra fault under the outage budget: `outcome` says whether the gate is asked again after a backoff or the spent budget ends the run `unreviewed`; with no budget left the run ends `unreviewed` at once and `outcome` is absent |
@@ -5862,7 +5881,8 @@ The three `phase_gate.*` events (PRD v0.37 requirement F.1, #313) each carry `pl
 | `petition.form_reverify_cancelled` | `taskId`, `reason` (`settled`, `superseded`, `status_<status>`, `task_gone`) | v0.43 A.7: the pending form re-verification was dropped before its verdict applied; the newer decision stands |
 | `petition.form_reverify_decided` | `taskId`, `outcome` (`validated` or `failed`) | v0.43 A.7: the one engine-run verify of the task's own criteria decided it; a pass also records the remedy as one debt row |
 | `task.dependents_repointed` | `successor`, `superseded`, `taskIds` (the dependents re-pointed from `superseded` to `successor`), `source` (`"steer-replacement"`; an engine before 0.46 also wrote `"resolver-replacement"`) | v0.43 A.6: a single steer `task-insert` that `supersedes` exactly one `failed` or `petitioned` task took over that task's dependents (`state.apply_replacement_repoints`); emitted once the insert landed, after one `task.dependency_repointed` per dependent; never emitted when nothing was re-pointed |
-| `task.petition_superseded` | `taskId`, `successor`, `redirected` (ids of the tasks re-pointed from `taskId` to `successor`), `source` (`"engine-supersession"`) | v0.42 B.1: the engine moved the `petitioned` task `taskId` to `skipped` because the `validated` task `successor` names it in `supersedes` (`state.apply_petition_supersession`); the skipped task records `supersededBy`. Emitted once per task; never emitted without a validated successor |
+| `task.petition_superseded` | `taskId`, `successor`, `redirected`, `source` (`"engine-supersession"`) | written only by engines before 0.46 (v0.42 B.1): the engine moved the `petitioned` task `taskId` to `skipped` because the `validated` task `successor` named it in `supersedes`, and re-pointed the tasks `redirected`. Nothing closes a petition that way any more (§4.3) |
+| `plan.change_refused` | `taskId`, `message`, `source` (`"cure-insertion"`), `level` (`warning`) | v0.46 R2.5: a cure pass left a task as it is, because an open petition or a ruling holds its status or its criteria; `message` names it and the `ralphctl amend` that settles it (§4.3). Emitted once for each such task, after the cures landed |
 
 **A run's terminal `state` event is appended before the status.json write
 that makes `state` itself read as terminal (task 006, #169).**

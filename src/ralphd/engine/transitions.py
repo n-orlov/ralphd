@@ -1306,17 +1306,6 @@ OPERATOR_TASK_STATUS_EXITS: dict[str, tuple[str, ...]] = {
 }
 
 
-# v0.42 B.1: the one exit out of `petitioned` the ENGINE itself takes, with no
-# operator ruling: `petitioned -> skipped` when a `validated` task names the
-# petitioned one in its `supersedes` (`state.apply_petition_supersessions`, the
-# only caller, which also records the successor and redirects dependents).
-# Like the operator exits above it is not in `TASK_STATUS_TABLE`: a hat's own
-# report of the move stays refused, in both variants.
-ENGINE_SUPERSESSION_EXITS: dict[str, tuple[str, ...]] = {
-    "petitioned": ("skipped",),
-}
-
-
 # PRD v0.43 A.7: the two exits out of `petitioned` the ENGINE takes for a task
 # that carries a pending form re-verification (`petitions.FORM_REVERIFY_KEY`):
 # `validated` when that one verify passes, `failed` when it rejects.
@@ -1380,7 +1369,6 @@ def legal_next_task_statuses(status: str, vigilant: bool) -> tuple[str, ...]:
 
 def is_legal_task_status_transition(current: str, target: str, vigilant: bool,
                                     *, operator_ruling: bool = False,
-                                    engine_supersession: bool = False,
                                     form_reverify: bool = False,
                                     gate_rerun: bool = False) -> bool:
     """True iff moving a task from `current` to `target` is legal in this
@@ -1391,10 +1379,6 @@ def is_legal_task_status_transition(current: str, target: str, vigilant: bool,
     `operator_ruling` (v0.38, #306): True only for an operator status ruling,
     which may also take the `OPERATOR_TASK_STATUS_EXITS` of the current
     status. A hat report never sets it.
-
-    `engine_supersession` (v0.42 B.1): True only for the engine's own
-    `petitioned -> skipped` move for a petition a `validated` task
-    supersedes (`ENGINE_SUPERSESSION_EXITS`). A hat report never sets it.
 
     `form_reverify` (PRD v0.43 A.7): True only for the engine's own verdict on
     a task with a pending form re-verification (`ENGINE_FORM_REVERIFY_EXITS`:
@@ -1407,9 +1391,6 @@ def is_legal_task_status_transition(current: str, target: str, vigilant: bool,
     if current == target:
         return True
     if operator_ruling and target in OPERATOR_TASK_STATUS_EXITS.get(current, ()):
-        return True
-    if (engine_supersession
-            and target in ENGINE_SUPERSESSION_EXITS.get(current, ())):
         return True
     if (form_reverify
             and target in ENGINE_FORM_REVERIFY_EXITS.get(current, ())):

@@ -1540,6 +1540,24 @@ refused when that would touch an `in-progress` or `validation-failed`
 dependent, close a cycle or add a later-phase edge; an insert that supersedes
 several tasks re-points nothing.
 
+### What no change of the plan may lose (v0.46 R2.5)
+
+An open petition's task, the criteria that a ruling set (or a task that it waived) and the
+open cure of a blocking finding belong to the supervisor or to a judge. `engine/plan_guard.py`
+is the one place that knows them, and each writer of the plan asks it:
+
+| Writer | What it asks | When something would be lost |
+|---|---|---|
+| a steer's `task-update` or `task-delete` (`state.steer_task_*`) | `PlanGuard.losses` of the plan as it would be | the call is refused whole and nothing is written |
+| a forced split (`LoopSupervisor._apply_forced_split_report`) | the same | the split goes back through the contract ladder |
+| a cure pass (`state.insert_cure_tasks`) | `status_held`, `criteria_held` of each task it would reopen or restate | the task stays as it is and gets the edge to the cure; `plan.change_refused` |
+| a new plan of the same approach (`LoopSupervisor._step_planning`) | `proposal_findings`, and `carry_into` once the plan is accepted | the proposal is sent back as a rejected plan |
+
+Each refusal names the petition, the ruling or the finding and the `ralphctl amend` command
+that settles it. `carry_into` puts the old record of a kept task into the new plan, so its
+status, its attempts and its lineage are as before, and keeps the gate, rounds, start and
+records of its phase. The ruling's own writer (`state.apply_amendment_rulings`) asks nobody.
+
 ### The adjudication MAC and its run-secrets mount (v0.19 requirement E.4, #150/#152, task 020)
 
 `petition_adjudications_recorded` (`petitions.record_confirmed_adjudications`)
@@ -5144,9 +5162,9 @@ stuck with a path forward:
   conclude VERIFIED until each petition has a CONFIRMED or REFUTED ruling. A waiver covers findings, never a
   petition: a rejection whose blocking findings are all waived is not taken as verified while a petition is
   unruled (the rejection ladder withholds the stored waivers, `rejection.waiver_withheld`), and an `answer` that
-  waives every blocking finding of a final review is refused with the park held. The engine skips a
-  `petitioned` task itself only when a `validated` task names it in `supersedes`
-  (`state.apply_petition_supersession`), recording `supersededBy` and re-pointing its dependents.
+  waives every blocking finding of a final review is refused with the park held. Since v0.46 a `validated` task
+  that `supersedes` the petitioned one closes no petition: only a ruling or `answer --replan` does
+  ([What no change of the plan may lose](#what-no-change-of-the-plan-may-lose-v046-r25)).
 - **B.2 a refuted remedy cure does not park the run.** A matched `substance` remedy inserts exactly
   one remedy cure through the existing path; a remedy cure that is itself petitioned and REFUTED with
   another `substance` remedy gets the next remedy cure, and only a hold the adjudication leaves

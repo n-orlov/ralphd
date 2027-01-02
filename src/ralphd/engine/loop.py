@@ -85,6 +85,7 @@ from .faults import (
     rate_limit_resets_at,
 )
 from .llm import current_env
+from .plan_guard import PlanGuard
 from .pricing import resolve_pricing
 from .runner import (
     AgentRunner,
@@ -2105,7 +2106,8 @@ class LoopSupervisor:
         """Put into a findings question what the engine saw and the commands
         that answer it."""
         question.update(answering.findings_question(
-            question, self.cfg.run_id, self._open_findings(question)))
+            question, self.cfg.run_id, self._open_findings(question),
+            self._open_petitions()))
 
     def _open_findings(self, question: dict) -> list[dict]:
         """The findings a replan closes, as `{id, clause}`: those the question
@@ -2120,6 +2122,24 @@ class LoopSupervisor:
                     state.read_cure_lineage(self.run.root)["passes"],
                     approach=int(question.get("approach") or 1),
                     vigilant=bool(self.cfg.vigilant))
+
+    def _open_petitions(self) -> list[dict]:
+        """The petitions a replan closes, as `{id, task, obligation}`."""
+        return [{k: p[k] for k in ("id", "task", "obligation")}
+                for p in self.run.read_tasks().get(petitions.PETITIONS_KEY)
+                or [] if p["state"] == petitions.PETITION_OPEN]
+
+    def _close_petitions_by_replan(self) -> None:
+        """Give every open petition the disposition `replanned`: the approach
+        whose plan it is about is archived, as the supervisor's accepted
+        `--replan` says."""
+        doc = self.run.read_tasks()
+        still = [p for p in doc.get(petitions.PETITIONS_KEY) or []
+                 if p["state"] == petitions.PETITION_OPEN]
+        for p in still:
+            p["state"] = petitions.PETITION_REPLANNED
+        if still:
+            self.run.write_tasks(doc)
 
     @staticmethod
     def _input_trigger(blocking: list[dict], *,
@@ -2270,6 +2290,7 @@ class LoopSupervisor:
             record["closedFindings"] = [
                 f for f in self._open_findings(question)
                 if f["id"] not in waived]
+            record["closedPetitions"] = self._open_petitions()
         if isinstance(question, dict) and question.get("planPhase"):
             record["planPhase"] = question["planPhase"]
         if (isinstance(question, dict) and question.get("trigger")
@@ -2414,7 +2435,8 @@ class LoopSupervisor:
         if plan is not None:
             record.update(approach=approach,
                           approachesGranted=plan.approaches_granted,
-                          closedFindings=self._open_findings(question))
+                          closedFindings=self._open_findings(question),
+                          closedPetitions=self._open_petitions())
             self._accept_park_answer(question, record, note_text, note_name,
                                      principal, plan.max_approaches)
         else:
@@ -8504,9 +8526,10 @@ class LoopSupervisor:
 
     def _depends_on_refusal_notes(self) -> str:
         """Task 012 (PRD requirement D.2, #184): every `dependsOn`-on-a-
-        claimed-task refusal this steer pass's tool broker served, joined
-        into one notes tail -- read from `self._last_steer_broker.served`
-        (the broker's own record of every call it executed this pass,
+        claimed-task refusal, and every refusal to lose a petition, a ruling
+        or an open cure (v0.46 R2.5, `kept`), that this steer pass's tool
+        broker served, joined into one notes tail -- read from
+        `self._last_steer_broker.served` (the broker's own record of every call it executed this pass,
         applied or refused, kept read-only after the pass itself ended by
         `_run_hat_iteration`) rather than from the hat's payload, so the
         refusal reaches the steering ledger even when the hat's own
@@ -8519,10 +8542,11 @@ class LoopSupervisor:
             return ""
         reasons = []
         for call in broker.served:
-            if call.get("tool") != "task-update":
+            if call.get("tool") not in ("task-update", "task-delete"):
                 continue
             detail = (call.get("response") or {}).get("detail") or {}
-            depends_on_result = detail.get("dependsOnResult")
+            depends_on_result = (detail if detail.get("kept")
+                                 else detail.get("dependsOnResult"))
             if depends_on_result and not depends_on_result.get("applied"):
                 reason = depends_on_result.get("reason")
                 if reason and reason not in reasons:
@@ -10891,6 +10915,12 @@ class LoopSupervisor:
                 "will be asked again until it carries one. On acceptance "
                 f"task {task.get('id', '')} becomes `superseded` and the "
                 "split children are picked up next.\n")
+            if PlanGuard(self.run).criteria_held(str(task.get("id"))):
+                block += (
+                    "A ruling of the supervisor set this task's criteria: "
+                    "each clause of them must stand, word for word, in the "
+                    "`successCriteria` of one of the parts, or the split is "
+                    "refused.\n")
         return block + deferred_block + refused_split_block
 
     def _apply_worker_completion_report(self, payload: dict,
@@ -11297,6 +11327,14 @@ class LoopSupervisor:
         inherited = (list(parent_depends_on)
                     if isinstance(parent_depends_on, list) else None)
         to_insert = self._fold_inherited_dependsOn(proposed, inherited)
+        split = copy.deepcopy(tasks_doc)
+        state.insert_worker_split_rows(split, to_insert, assigned_task_id)
+        for t in split.get("tasks", []):
+            if isinstance(t, dict) and t.get("id") == assigned_task_id:
+                t["status"] = state.TASK_STATUS_SUPERSEDED
+        lost = PlanGuard(self.run, tasks_doc).losses(split)
+        if lost:
+            return [f"forced split refused: {why}" for why in lost]
         inserted = state.insert_worker_split_tasks(
             self.run, to_insert, assigned_task_id)
         if not inserted:
@@ -12788,6 +12826,16 @@ class LoopSupervisor:
             step["rejected"] > self.cfg.contract_retry_max
             or step["cut"] > self.PLANNING_CUT_RETRIES)
 
+    def _end_orphaned_deferrals(self, doc: dict) -> None:
+        """A task that a new plan kept waits no longer behind one that the
+        plan does not hold. Its edges are the new plan's own."""
+        ids = {str(t["id"]) for t in doc["tasks"]}
+        for t in doc["tasks"]:
+            behind = t.get(self.DEFERRED_BEHIND_FIELD)
+            if isinstance(behind, list) and not ids.issuperset(
+                    map(str, behind)):
+                self._clear_deferral_record(t, drop_behind_edges=False)
+
     async def _step_planning(self, skip_planning: bool) -> tuple:
         """The `planning` state. Guards: `instant_failure_streak` (self-loop,
         handled by `_one_planning_attempt`'s inner retry `while True`
@@ -12877,6 +12925,7 @@ class LoopSupervisor:
                         + "\n\n".join(under_way["notes"]) + "\n")
                 if pending_graph_fault:
                     extra += pending_graph_fault
+                extra += PlanGuard(self.run).prompt()
                 if prior_errors:
                     extra += (
                         "\n## Your previous plan-proposal.json was "
@@ -12913,6 +12962,7 @@ class LoopSupervisor:
                         sent_back=under_way.get("rejected", 0),
                         prior_errors=under_way.get("findings") or None,
                         on_rejected=self._count_rejected_plan,
+                        guard=lambda: PlanGuard(self.run),
                     )
                 except _PlanningStopped:
                     continue
@@ -12925,6 +12975,10 @@ class LoopSupervisor:
             if not self.budget_left():
                 self._budget_exhausted_tail = True
                 return ("tail",)
+            # The guard is read again: a ruling can have come since the check.
+            if not PlanGuard(self.run).carry_into(ingestion.tasks_doc):
+                self._start_phase_records_afresh()
+            self._end_orphaned_deferrals(ingestion.tasks_doc)
             # PRD v0.37 requirement B.3: the first phase's `startHead` is the
             # workspace HEAD at the end of planning (planning may itself have
             # committed), recorded before the plan is first written.
@@ -12933,7 +12987,6 @@ class LoopSupervisor:
                 state.earliest_open_phase_id(ingestion.tasks_doc),
                 self._workspace_head_sha(),
                 self._pre_cure_repo_heads())
-            self._start_phase_records_afresh()
             # The plan names the graph fault it answers, so this one write
             # also settles the replan: an engine that dies before the record
             # is removed does not make it again.
@@ -13123,7 +13176,8 @@ class LoopSupervisor:
             self._budget_exhausted_tail = True
             return ("tail",)
         self.run.emit("phase", phase="plan_review", approach=approach)
-        result = await self.run_iteration("plan_review")
+        result = await self.run_iteration(
+            "plan_review", extra=PlanGuard(self.run).review_note())
         if result.interrupted and self.budget_left():
             # #161: an interrupted peer iteration (a `steer --now`, the
             # iteration cap, a signal) is not a verdict and must not be
@@ -13139,7 +13193,8 @@ class LoopSupervisor:
                     f"approach {approach}: plan_review iteration was "
                     "interrupted before it could speak; asking the peer "
                     "again instead of spending a revision (#161)"))
-            result = await self.run_iteration("plan_review")
+            result = await self.run_iteration(
+                "plan_review", extra=PlanGuard(self.run).review_note())
         raw_reply = result.final_text or ""
         parse_errors: list[str] = []
         try:
@@ -23481,7 +23536,8 @@ class LoopSupervisor:
             kind, task_ids, self.cfg.run_id, tasks_doc.get("tasks") or [],
             self._waiting_behind_dead(tasks_doc), gate_tasks, edges,
             split_child=split_child, approach=approach,
-            open_findings=self._open_findings(question)))
+            open_findings=self._open_findings(question),
+            open_petitions=self._open_petitions()))
         text = question["text"]
         self.run.update_status(
             state=AWAITING_INPUT_STATE,
@@ -23864,8 +23920,7 @@ class LoopSupervisor:
         """PRD v0.43 A.7: why the pending form re-verification recorded on
         `task_id` may no longer be run or applied, `None` while it is still
         eligible: the task is gone or no longer `petitioned` (an operator
-        status ruling or reopen, an engine supersession already moved it),
-        carries no record, is now settled (a waiver or a CONFIRMED
+        status ruling or reopen already moved it), carries no record, is now settled (a waiver or a CONFIRMED
         adjudication) or a `validated` task now names it in `supersedes`.
         The newer decision stands in every such case."""
         tasks = tasks_doc.get("tasks") or []
@@ -24523,18 +24578,16 @@ class LoopSupervisor:
         """PRD v0.43 A.7 requirement 2: apply one form re-verification's
         verdict to its task, the engine-only transition
         (`transitions.ENGINE_FORM_REVERIFY_EXITS`). Eligibility is checked
-        AGAIN here, against the plan as it is now: a settlement,
-        supersession or operator status ruling that landed while the verify
-        ran cancels the record and the newer decision stands (returns
+        AGAIN here, against the plan as it is now: a settlement or operator
+        status ruling that landed while the verify ran cancels the record and the newer decision stands (returns
         False). A pass writes `petitioned -> validated` and records the
         remedy as ONE residual debt row; a rejection writes `petitioned ->
         failed` with the verify's own notes and no retry.
 
         The operator rulings recorded since this worker pass began (a
-        `--status` or `--reopen` ruling, a petition supersession) are
-        applied FIRST, through the same `_apply_operator_status_rulings` the
-        step boundary calls: the boundary ran before the verify was
-        dispatched, so without this a ruling recorded while the verify ran
+        `--status` or `--reopen` ruling) are applied FIRST, through the same
+        `_apply_operator_status_rulings` the step boundary calls: the
+        boundary ran before the verify was dispatched, so without this a ruling recorded while the verify ran
         would only be read at the next boundary, after the verdict had
         already moved the task. Applied here, the ruling moves the task off
         `petitioned` and the eligibility check below cancels the record."""
@@ -25438,24 +25491,6 @@ class LoopSupervisor:
             f"{', '.join(sorted(ids))}; no `answer` needed"))
         return released
 
-    def _apply_petition_supersessions(self) -> list[dict]:
-        """v0.42 B.1: skip every `petitioned` task that a `validated` task
-        supersedes (`state.apply_petition_supersessions`), recording the
-        successor and re-pointing the dependents, at the same boundaries as
-        the operator rulings. Idempotent: a skipped task is no longer
-        `petitioned`. A task with no such successor is untouched."""
-        try:
-            applied = state.apply_petition_supersessions(
-                self.run, self.cfg.vigilant)
-        except (OSError, json.JSONDecodeError) as exc:
-            self.run.emit("log", message=(
-                "petition supersessions could not be applied: "
-                f"{type(exc).__name__}: {exc}"))
-            return []
-        if applied:
-            self._emit_task_changes()
-        return applied
-
     def _apply_operator_status_rulings(self) -> None:
         """Apply the waiting rulings of `ralphctl amend` to their tasks: every
         form but `--status` first (`apply_operator_reopen_rulings`), then the
@@ -25478,7 +25513,6 @@ class LoopSupervisor:
         broken amendments mount costs nothing more than itself: the run
         continues unruled."""
         self.apply_operator_reopen_rulings()
-        self._apply_petition_supersessions()
         try:
             results = state.apply_amendment_status_rulings(
                 self.run, CONFIG_DIR, self.cfg.vigilant,
@@ -27692,7 +27726,12 @@ class LoopSupervisor:
         protected record -- never a byte-for-byte copy of the
         agent-readable view file at that same name; see the inline note
         below.
+
+        Only a recorded `--replan` leads here (v0.46 R5.1), and it closes the
+        open petitions. That comes first, so that the archived plan shows it;
+        a start after a death in between finds none open any more.
         """
+        self._close_petitions_by_replan()
         dest = self.run.root / "approaches" / f"{approach:02d}"
         dest.mkdir(parents=True, exist_ok=True)
         # Task 004 (requirement B): the archived tasks.json must be the

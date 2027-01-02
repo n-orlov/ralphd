@@ -9005,7 +9005,8 @@ def _replan_reply(res: dict) -> str:
     approach, granted = res.get("approach"), res.get("approachesGranted")
     reply = (f"answered: replan (approach {approach} is archived and approach "
              f"{approach + 1} is planned on the same workspace tree; this "
-             f"{answering.closes(res.get('closedFindings') or [])}")
+             + answering.closes(res.get("closedFindings") or [],
+                                res.get("closedPetitions")))
     if granted:
         reply += f"; it grants {granted} more approach{'es' * (granted > 1)}"
     if res.get("waived"):

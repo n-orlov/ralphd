@@ -193,7 +193,7 @@ marker, for one) settles nothing: the petition stays outstanding:
   and no retry; a verifier that reaches no verdict leaves the record pending
   and it is run again. Until the verdict the task satisfies no dependency and
   allows no phase or final success. A settlement (waiver, CONFIRMED
-  adjudication), a `validated` task that supersedes it or an operator status
+  adjudication), a `validated` task that `supersedes` it or an operator status
   ruling in between cancels the record, and the newer decision stands. No cure
   task is built, and no adjudication validates a task by itself: only that
   verify (or an operator ruling) does. The path is the same whether review

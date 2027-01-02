@@ -326,8 +326,11 @@ def test_a_validated_successor_supersedes_a_pending_record(tmp_path):
 
     assert not verify.seen
     held = _tasks(sup)[HELD]
-    assert held["status"] == "skipped" and held["supersededBy"] == "003"
+    assert held["status"] == "petitioned"       # until the supervisor rules
     assert petitions.FORM_REVERIFY_KEY not in held
+    assert [e["reason"] for e in
+            _events(sup, petitions.FORM_REVERIFY_CANCELLED_EVENT)] \
+        == ["superseded"]
 
 
 def test_a_ruling_that_lands_while_the_verify_runs_beats_its_verdict(tmp_path):
@@ -465,19 +468,10 @@ def _newer_status_ruling(sup):
     sup.run.write_tasks(doc)
 
 
-def _newer_successor(sup):
-    doc = sup.run.read_tasks()
-    doc["tasks"].append({"id": "003", "title": "the replacement",
-                         "status": "validated", "supersedes": [HELD],
-                         "successCriteria": "it holds"})
-    sup.run.write_tasks(doc)
-
-
 @pytest.mark.parametrize("newer,reason,status", [
     (_newer_waiver, "status_skipped", "skipped"),
     (_newer_status_ruling, "status_skipped", "skipped"),
-    (_newer_successor, "status_skipped", "skipped"),   # superseded first
-], ids=["waiver", "status-ruling", "validated-successor"])
+], ids=["waiver", "status-ruling"])
 def test_a_decision_recorded_after_the_refutation_is_cancelled_before_final_success(
         tmp_path, newer, reason, status):
     """A record persisted by REFUTED(form) and made ineligible by a newer
@@ -704,8 +698,7 @@ def test_an_early_verified_checkpoint_asks_the_form_reverification_question(
 @pytest.mark.parametrize("newer,reason,status", [
     (_newer_waiver, "status_skipped", "skipped"),
     (_newer_status_ruling, "status_skipped", "skipped"),
-    (_newer_successor, "status_skipped", "skipped"),
-], ids=["waiver", "status-ruling", "validated-successor"])
+], ids=["waiver", "status-ruling"])
 def test_a_stale_record_is_cancelled_once_on_the_early_verdict_success_edge(
         tmp_path, newer, reason, status):
     sup = _supervisor(tmp_path)

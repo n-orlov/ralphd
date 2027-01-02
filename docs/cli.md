@@ -2489,7 +2489,7 @@ maximum.
 | `--waive <fid>...` | waive these findings: each is written to the waiver store (`<run-root>/waivers/NNN.json`) bound to its PRD clause, so the review, verdict-gate and planning prompts all list it as an authoritative "Operator waivers" section for the rest of the run, across every replan |
 | `--accept <fid>...` | accept these findings (this is also the default for a finding named nowhere) |
 | `--cure-rounds K` | cure rounds to add to the current approach's allowance and cure with now; default `1` (`0` when only `--approaches` is given); `0` means the same as `--replan` |
-| `--replan` | archive this approach, close its open findings and plan the next one on the same workspace tree; also at a [dead end](#a-dead-end-question). With no approach left it grants one and says so. Refused beside `--waive`, `--accept` or `--cure-rounds K>=1`, with nothing written |
+| `--replan` | archive this approach, close its open findings and the open petitions, and plan the next one on the same workspace tree; also at a [dead end](#a-dead-end-question). With no approach left it grants one and says so. Refused beside `--waive`, `--accept` or `--cure-rounds K>=1`, with nothing written |
 | `--approaches +N` | with `--replan` (or `--cure-rounds 0`): grant N approaches, then replan |
 | `--note-file <path>` | record this file as a ruling (`write_ruling`); it reaches both judges and planning |
 | `--name <slug>` | ruling file slug for `--note-file` |
@@ -2503,7 +2503,8 @@ and the next is planned on approach + 1 over the current workspace tree (nothing
 is reset), aimed at the accepted findings, with every waiver, ruling, amendment
 and steer still in force. The question and the reply name the open findings that a
 replan closes: those of the question, less the waived ones, and those of the
-approach whose cure is not done. Nothing but this answer archives the
+approach whose cure is not done. They also name the open petitions, which it closes
+without a ruling. Nothing but this answer archives the
 approach of a parked run: the engine records it first, finishes it after a crash,
 and archives nothing at a restart without that record. Refused, with nothing
 written: `K >= 1` while an accepted finding is `curable: false`, since cure rounds

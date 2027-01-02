@@ -840,6 +840,7 @@ def task_petition_obligation(task: dict) -> str:
 # them into every later plan. The petitions file above is written from them.
 PETITIONS_KEY = "petitions"
 PETITION_OPEN = "open"
+PETITION_REPLANNED = "replanned"    # closed by the supervisor's `--replan`
 PETITION_FILED_EVENT = "petition.filed"
 # what a task can hold when an older engine's open petition about it is found
 _STILL_TO_DO = ("pending", "in-progress", "awaiting-validation",
@@ -1357,6 +1358,13 @@ def open_unconfirmed_petitions(workspace: Path, run=None, *,
     """
     petitions_list = open_petitions_in_workspace(
         workspace, contract_text=contract_text, tasks=tasks, run=run)
+    read_tasks = getattr(run, "read_tasks", None)
+    if petitions_list and callable(read_tasks):
+        # v0.46: a ruling or `answer --replan` closed it on its record
+        closed = {r["id"] for r in read_tasks().get(PETITIONS_KEY) or []
+                  if r["state"] != PETITION_OPEN}
+        petitions_list = [p for p in petitions_list
+                          if p.get("id") not in closed]
     if run is not None and petitions_list:
         # #209 §5: `settled_obligations`, not `confirmed_obligations` -- an
         # obligation review already RULED ON is no longer genuinely open

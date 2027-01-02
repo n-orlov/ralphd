@@ -170,23 +170,38 @@ def named_findings(findings: list[dict]) -> str:
     return ", ".join(f"{f.get('id')}{clause(f)}" for f in findings)
 
 
-def closes(findings: list[dict]) -> str:
+def closes(findings: list[dict], petitions: list[dict] | None = None) -> str:
     """What a replan closes, as the question and the reply say it."""
-    return ("closes the open findings " + named_findings(findings)
-            if findings else "closes no finding, for none is open")
+    by_finding = ("the open findings " + named_findings(findings)
+                  if findings else "no finding, for none is open")
+    if not petitions:
+        return f"closes {by_finding}"
+
+    def clause(petition: dict) -> str:
+        said, task = str(petition.get("obligation") or ""), petition.get("task")
+        # most obligations name their task themselves
+        return said if not task or said.lower().startswith(
+            f"task {task}".lower()) else f"task {task}: {said}"
+
+    named = named_findings([{"id": p.get("id"), "clause": clause(p)}
+                            for p in petitions])
+    return f"closes the open petitions {named} and {by_finding}"
 
 
-def replan_command(run_id: str, approach: int, findings: list[dict]) -> dict:
+def replan_command(run_id: str, approach: int, findings: list[dict],
+                   petitions: list[dict] | None = None) -> dict:
     """The command of a question that replans, and what it does."""
     return {
         "command": f"ralphctl answer {shlex.quote(run_id)} --replan",
         "effect": (f"archive approach {approach} and plan approach "
                    f"{approach + 1} on the same workspace tree (one more is "
-                   f"granted when none is left); this {closes(findings)}")}
+                   f"granted when none is left); this "
+                   f"{closes(findings, petitions)}")}
 
 
 def findings_question(question: dict, run_id: str,
-                      open_findings: list[dict]) -> dict:
+                      open_findings: list[dict],
+                      open_petitions: list[dict] | None = None) -> dict:
     """What a findings question says beside its findings: what the engine saw
     (`saw`) and the commands that answer it (`commands`)."""
     approach = question["approach"]
@@ -209,7 +224,8 @@ def findings_question(question: dict, run_id: str,
                 str(f.get("id")) for f in asked),
             "effect": "waive these findings; the verdict then stands as "
                       "verified"})
-    commands.append(replan_command(run_id, approach, open_findings))
+    commands.append(replan_command(run_id, approach, open_findings,
+                                   open_petitions))
     judge = str(question.get("judge") or "review").replace("_", " ")
     return {"saw": f"the {judge} rejected approach {approach} "
                    f"({question.get('trigger')}): "

@@ -4081,10 +4081,6 @@ def apply_task_status_change(run: "RunDir", task_id: str, target_status: str,
     return record
 
 
-PETITION_SUPERSEDED_EVENT = "task.petition_superseded"
-PETITION_SUPERSESSION_SOURCE = "engine-supersession"
-
-
 def validated_successor_of(tasks: list, task_id: str) -> str | None:
     """v0.42 B.1: the id of the first task, in plan order, that is
     `validated` and names `task_id` in its own `supersedes` list; `None`
@@ -4097,102 +4093,6 @@ def validated_successor_of(tasks: list, task_id: str) -> str | None:
                 and task_id in [str(s) for s in t["supersedes"]]):
             return str(t["id"])
     return None
-
-
-def petition_supersession_refusal(tasks: list, task_id: str,
-                                  vigilant: bool) -> str | None:
-    """v0.42 B.1: why the engine may not move `task_id` from `petitioned` to
-    `skipped` on its own authority, `None` when it may: the task must exist
-    and be `petitioned`, and a `validated` task must name it in `supersedes`.
-    Without such a successor only the operator exits
-    (`transitions.OPERATOR_TASK_STATUS_EXITS`: `amend --waive`,
-    `--status validated|skipped`, `--reopen`) apply."""
-    task = next((t for t in tasks or [] if isinstance(t, dict)
-                 and t.get("id") == task_id), None)
-    if task is None:
-        return "no matching task"
-    current = task.get("status", "pending")
-    if not transitions.is_legal_task_status_transition(
-            current, "skipped", vigilant, engine_supersession=True) \
-            or current != TASK_STATUS_PETITIONED:
-        return (f"only a petitioned task is skipped by supersession; this "
-                f"task is {current!r}")
-    if validated_successor_of(tasks, task_id) is None:
-        return ("no validated task names it in `supersedes`; only the "
-                "operator exits (`amend --waive`, `--status`, `--reopen`) "
-                "apply")
-    return None
-
-
-def apply_petition_supersession(run: "RunDir", task_id: str,
-                                vigilant: bool) -> dict:
-    """v0.42 B.1: the engine moves the `petitioned` task `task_id` to
-    `skipped` when a `validated` task names it in `supersedes`. The skipped
-    task records that successor (`supersededBy`, and a `notes` line), and
-    every other task whose `dependsOn` names it is re-pointed at the
-    successor (the successor itself just drops the edge), so a dependent is
-    held by neither a dead nor a petitioned task. Emits
-    `task.petition_superseded` (`taskId`, `successor`, `redirected`: the
-    re-pointed task ids). Refused (nothing written, `applied: False`, the
-    reason from `petition_supersession_refusal`) without such a successor.
-    Returns `{"taskId", "applied", "reason", "successor", "redirected"}`."""
-    data = run.read_tasks()
-    tasks = data.get("tasks", [])
-    record = {"taskId": task_id, "applied": False, "reason": "",
-              "successor": None, "redirected": []}
-    refusal = petition_supersession_refusal(tasks, task_id, vigilant)
-    if refusal:
-        record["reason"] = refusal
-        return record
-    successor = validated_successor_of(tasks, task_id)
-    redirected: list[str] = []
-    for t in tasks:
-        if not isinstance(t, dict):
-            continue
-        deps = t.get("dependsOn")
-        if t.get("id") == task_id or not isinstance(deps, list):
-            continue
-        if task_id not in deps:
-            continue
-        if t.get("id") == successor:
-            new_deps = [d for d in deps if d != task_id]
-        else:
-            new_deps = []
-            for d in deps:
-                swapped = successor if d == task_id else d
-                if swapped not in new_deps:
-                    new_deps.append(swapped)
-        t["dependsOn"] = new_deps
-        redirected.append(str(t.get("id")))
-    task = next(t for t in tasks
-                if isinstance(t, dict) and t.get("id") == task_id)
-    task["status"] = "skipped"
-    task["supersededBy"] = successor
-    task["notes"] = (f"Skipped by the engine: validated task {successor} "
-                     f"supersedes this petitioned task.")
-    run.write_tasks(data)
-    run.emit(PETITION_SUPERSEDED_EVENT, taskId=task_id, successor=successor,
-             redirected=redirected, source=PETITION_SUPERSESSION_SOURCE)
-    record.update(applied=True, successor=successor, redirected=redirected)
-    return record
-
-
-def apply_petition_supersessions(run: "RunDir", vigilant: bool) -> list[dict]:
-    """v0.42 B.1: `apply_petition_supersession` for every `petitioned` task
-    that has a `validated` successor, in plan order. A petitioned task with
-    no successor is left alone and not reported (this runs at every step
-    boundary). Returns the applied records."""
-    tasks = run.read_tasks().get("tasks", [])
-    out = []
-    for t in tasks:
-        if (isinstance(t, dict) and t.get("status") == TASK_STATUS_PETITIONED
-                and t.get("id") not in (None, "")
-                and validated_successor_of(tasks, t["id"]) is not None):
-            record = apply_petition_supersession(run, t["id"], vigilant)
-            if record["applied"]:
-                out.append(record)
-            tasks = run.read_tasks().get("tasks", [])
-    return out
 
 
 # -- applying a ruling to its task --------------------------------------------
@@ -4471,7 +4371,8 @@ def apply_amendment_rulings(run: "RunDir", config_root: Path, *,
                        else _DISPOSITIONS[AMENDMENT_MODE_WAIVE])
         edited[tid] = edits
         applied.append(_record_ruling(
-            data, e, task, previous=current, disposition=disposition,
+            data, {**e, "approach": e.get("approach") or approach}, task,
+            previous=current, disposition=disposition,
             answers=answers, old=old))
         moved.add(tid)
         results[-1]["status"] = task["status"]
@@ -5043,7 +4944,8 @@ def steer_task_delete(run: "RunDir", task_id: str) -> dict:
     """Remove one task by id. Refuses (writes nothing) while some OTHER
     task's `dependsOn` still names it -- the steer hat's own prompt already
     asks it to re-point or drop those first; this only stops the tool from
-    silently orphaning a dependency if it doesn't.
+    silently orphaning a dependency if it doesn't. Refuses too when the plan
+    would lose a petition, a ruling or an open cure (`plan_guard`).
     """
     data = run.read_tasks()
     tasks = data.get("tasks", [])
@@ -5054,8 +4956,14 @@ def steer_task_delete(run: "RunDir", task_id: str) -> dict:
     if referrers:
         return {"deleted": False, "taskId": task_id,
                 "reason": f"still depended on by {referrers}"}
+    from .plan_guard import PlanGuard
+    guard = PlanGuard(run, data)
     data["tasks"] = [t for t in tasks
                      if not (isinstance(t, dict) and t.get("id") == task_id)]
+    lost = guard.losses(data)
+    if lost:
+        return {"deleted": False, "taskId": task_id, "kept": True,
+                "reason": "; ".join(lost)}
     run.write_tasks(data)
     return {"deleted": True, "taskId": task_id}
 
@@ -5284,11 +5192,22 @@ def steer_task_update(run: "RunDir", task_id: str, changes: dict,
     justification (the default-to-`notes` case, left byte-identical) and
     notes that already end with the exact separator + justification this
     function itself would append (so applying the rule twice is a no-op).
+
+    v0.46 R2.5: a call whose fields, all together, would lose a petition, a
+    ruling or an open cure is refused whole (`plan_guard`).
     """
     if changes.get("id", task_id) != task_id and not plan_ingestion.is_task_id(
             changes["id"]):
         return {"updated": False, "taskId": task_id,
                 "reason": f"a task id is {plan_ingestion.TASK_ID_RULE}"}
+    from .plan_guard import PlanGuard
+    data = run.read_tasks()
+    lost = PlanGuard(run, data).losses({**data, "tasks": [
+        {**t, **changes} if isinstance(t, dict) and t.get("id") == task_id
+        else t for t in data.get("tasks") or []]})
+    if lost:
+        return {"updated": False, "taskId": task_id, "kept": True,
+                "reason": "; ".join(lost)}
     changes = dict(changes)
     target_status = changes.pop("status", None)
     status_result = None
@@ -7262,7 +7181,10 @@ def review_cure_supersedes_chain(tasks: list, task: dict,
             seen.add(sid)
             anc = by_id.get(sid)
             if not isinstance(anc, dict):
-                continue
+                if sid not in (current_pass_ids or ()):
+                    continue
+                # a steer deleted the cure once this replacement stood
+                anc = {"id": sid, "origin": TASK_ORIGIN_REVIEW_CURE}
             hop = path + [anc]
             if is_review_cure_origin(anc) and (
                     current_pass_ids is None or sid in current_pass_ids):
@@ -8696,6 +8618,12 @@ def insert_cure_tasks(run: "RunDir", approach: int, blocking: list,
     or a later one: an edge from an earlier phase onto a later phase's task
     would wait on a gate the cure itself keeps closed.
 
+    A task with an open petition, or one that a ruling waived, is never
+    reopened by the pass, and ruled criteria are not restated (v0.46 R2.5,
+    `plan_guard`): it only gets the edge to the cure, and one
+    `plan.change_refused` event for each such task says so. The cures of the
+    pass land all the same.
+
     `mark` (v0.46) says which accepted answer this pass carries out. It goes
     into `carriedOutAnswer` with the tasks, in one write, with their ids. One
     that has ids already is the mark of a pass whose tasks are on disk: the
@@ -8716,6 +8644,17 @@ def insert_cure_tasks(run: "RunDir", approach: int, blocking: list,
     if phase is not None and phase_ids and phase not in phase_ids:
         raise ValueError(f"insert_cure_tasks: unknown plan phase {phase!r} "
                          f"(phases: {', '.join(phase_ids)})")
+    from .plan_guard import CHANGE_REFUSED_EVENT, PlanGuard
+    guard = PlanGuard(run, data)
+    refused: dict = {}      # task id -> why it is not reopened or restated
+
+    def reopens(task: dict) -> bool:
+        """Whether this pass may reopen `task`, whose status it changes."""
+        if guard.status_held(str(task.get("id"))):
+            refused[str(task.get("id"))] = guard.why(str(task.get("id")))
+            return False
+        return True
+
     existing_ids = {t.get("id") for t in tasks if isinstance(t, dict)}
     freeze_id = last_code_touching_task_id(run, tasks)
     freeze_task = next(
@@ -8888,11 +8827,13 @@ def insert_cure_tasks(run: "RunDir", approach: int, blocking: list,
             if reopened is not None:
                 record_task, verification_tasks = reopened
                 for verification_task in verification_tasks:
-                    verification_task["status"] = "pending"
-                    reset_validation_attempts_for_reopen(verification_task)
                     _append_validated_dependency_edge(
                         run, tasks, verification_task, cure_task_id,
                         "cure-insertion")
+                    if not reopens(verification_task):
+                        continue
+                    verification_task["status"] = "pending"
+                    reset_validation_attempts_for_reopen(verification_task)
                     vid = verification_task.get("id")
                     if vid not in inserted:
                         inserted.append(vid)
@@ -8919,6 +8860,11 @@ def insert_cure_tasks(run: "RunDir", approach: int, blocking: list,
                 # one, and this later reopen must not clobber it with
                 # `"pending"`.
                 rid_for_head = record_task.get("id")
+                if not reopens(record_task):
+                    _append_validated_dependency_edge(
+                        run, tasks, record_task, cure_task_id,
+                        "cure-insertion")
+                    continue
                 pre_cure_heads_status = run.read_status()
                 pre_cure_heads = dict(
                     pre_cure_heads_status.get("preCureHeads") or {})
@@ -9005,19 +8951,24 @@ def insert_cure_tasks(run: "RunDir", approach: int, blocking: list,
                     # fingerprint`, not imported from loop.py, which imports
                     # this module and would make the import circular -- the
                     # same reason given at fix #132 in `steer_task_update`.
+                    _append_validated_dependency_edge(
+                        run, tasks, existing_retake, cure_task_id,
+                        "cure-insertion")
+                    reused_id = existing_retake.get("id")
+                    if not reopens(existing_retake):
+                        continue
                     existing_retake["status"] = "pending"
                     reset_validation_attempts_for_reopen(existing_retake)
                     restated = _retake_task_from_path(
                         approach, index, path_index, path,
                         cure_task_id)["successCriteria"]
-                    existing_retake["successCriteria"] = restated
-                    existing_retake["criteriaFingerprint"] = hashlib.sha256(
-                        restated.encode("utf-8")).hexdigest()
-                    existing_retake["criteriaOfRecord"] = restated
-                    _append_validated_dependency_edge(
-                        run, tasks, existing_retake, cure_task_id,
-                        "cure-insertion")
-                    reused_id = existing_retake.get("id")
+                    if guard.criteria_held(str(reused_id)):
+                        refused[str(reused_id)] = guard.why(str(reused_id))
+                    else:
+                        existing_retake["successCriteria"] = restated
+                        existing_retake["criteriaFingerprint"] = hashlib.sha256(
+                            restated.encode("utf-8")).hexdigest()
+                        existing_retake["criteriaOfRecord"] = restated
                     if reused_id not in inserted:
                         inserted.append(reused_id)
                     continue
@@ -9103,6 +9054,10 @@ def insert_cure_tasks(run: "RunDir", approach: int, blocking: list,
                                     "findings": pass_findings}
     if inserted:
         run.write_tasks(data)
+    for tid, why in refused.items():
+        run.emit(CHANGE_REFUSED_EVENT, level="warning", taskId=tid,
+                 source="cure-insertion",
+                 message=f"the cure pass may not change task {tid}: {why}")
     if pass_findings:
         # Task 004 (v0.27, B.5 foundation, #274): persisted AFTER the
         # `tasks.json` write above, never before it -- a caller reading

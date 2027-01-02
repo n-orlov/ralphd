@@ -181,7 +181,8 @@ def question(kind: str, task_ids, run_id: str, tasks: list,
              gate_tasks: list[str] | None = None,
              edges: list[dict] | None = None, *,
              split_child: dict | None = None, approach: int = 1,
-             open_findings: list[dict] | None = None) -> dict:
+             open_findings: list[dict] | None = None,
+             open_petitions: list[dict] | None = None) -> dict:
     """What `inputQuestion` says about a dead end, beside the fields every
     park has: the kind, the tasks (`waitingTasks`: what waits, and behind
     which dead tasks; `deadTasks`: with their status), what the engine saw
@@ -194,7 +195,7 @@ def question(kind: str, task_ids, run_id: str, tasks: list,
     the faulty `dependsOn` edges of a graph fault (`from`, `to`).
     `split_child` is the part of a split task that used up its own progress
     budget (`id`, `splitFrom`, `used`, `budget`), when that is the stagnation.
-    `open_findings` are the findings a replan would close."""
+    `open_findings` and `open_petitions` are what a replan would close."""
     ids = sorted(str(t) for t in task_ids)
     by_id = {str(t["id"]): t for t in tasks
              if isinstance(t, dict) and t.get("id") not in (None, "")}
@@ -268,7 +269,8 @@ def question(kind: str, task_ids, run_id: str, tasks: list,
         on += "; this does not open the pre-review gate"
     commands.append({"command": f"ralphctl answer {run}", "effect": on})
     commands.append(
-        answering.replan_command(run_id, approach, open_findings or []))
+        answering.replan_command(run_id, approach, open_findings or [],
+                                 open_petitions))
     text = "\n".join(
         [f"run {run_id} reached a dead end ({kind}): {'; '.join(saw)}.",
          "Answer with:",
