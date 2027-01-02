@@ -9656,7 +9656,8 @@ def _amend_repoint(args) -> None:
     """Give a recorded ruling (the `SEQ` of `--list`) another target: a task
     of the current plan, or the wave. Only one that was applied stays where it
     is. The ruling is bound anew: it answers a petition of its new target or
-    none, and a `--clause` ruling needs its clause in the new criteria."""
+    none, a `--clause` ruling needs its clause in the new criteria, and a
+    `--status` ruling a petitioned task."""
     if (args.task_id or args.text or args.file or args.waive
             or args.status or args.force or args.list
             or getattr(args, "clause", None) is not None):
@@ -9694,6 +9695,11 @@ def _amend_repoint(args) -> None:
             (p for p in basis.petitions if p.get("id") == held
              and str(p.get("task")) == str(new_target)), None)
         _amend_closed_petition(petition)
+        now = (basis.task or {}).get("status", "pending")
+        if entry["status"] and basis.planned and now != TASK_STATUS_PETITIONED:
+            die(2, f"ruling {entry['file']} is a --status ruling, which only "
+                   f"a petitioned task takes; task {new_target} is {now!r} "
+                   f"({basis.where}); nothing was recorded")
         if entry.get("clause"):
             _amend_one_clause(entry["clause"], new_target, basis)
     answers = petition and petition["id"]

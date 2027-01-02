@@ -491,6 +491,23 @@ def test_a_clause_is_repointed_only_to_a_task_that_has_it(run_of):
     assert CLAUSES[1] in said and "  1. It is there\n" in said
 
 
+def test_a_status_ruling_is_repointed_only_to_a_petitioned_task(run_of):
+    run = run_of("petitioned", petition(), petition("P2", task="002"))
+    run.recorded("--status", "skipped", "--petition", "P1", "as agreed")
+    repoint = ["--repoint", "1", "--to", "002"]
+    for where in (run.cdir / "record", run.rdir):
+        run.doc["tasks"][1]["status"] = "petitioned"
+        state.atomic_write_json(where / "tasks.json", run.doc)
+    res = run.amend(*repoint, "--petition", "P2", task=None)
+    assert res.returncode == 0, res.stderr
+    [got] = run.entries()
+    assert (got["taskId"], got["status"], got["petition"]) == (
+        "002", "skipped", "P2")
+
+    run.record("failed")
+    assert "'failed'" in run.refused("--repoint", "1", "--to", "001", task=None)
+
+
 def test_list_names_the_petition_and_the_clause(run_of):
     run = run_of("petitioned", petition())
     run.recorded("--clause", CLAUSES[1], "It opens.", "--petition", "P1")

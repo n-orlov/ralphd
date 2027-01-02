@@ -9099,7 +9099,7 @@ lint is recorded, with a printed note. `--repoint` moves any ruling but one that
 applied. At its new target it answers that task's open petition, which
 `--petition` has to name, or none: the petition it answered before stays open, and
 the command says so. A `--clause` ruling moves to the wave, or to a task that has
-its clause once.
+its clause once; of tasks, a `--status` ruling takes only a `petitioned` one.
 
 `retry` targets a **degraded** run — `health: degraded` with a populated
 `infraWait`, sitting out an LLM-endpoint outage on an escalating backoff. It

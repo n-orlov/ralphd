@@ -2801,7 +2801,8 @@ that the petition is still open and waits for a ruling. Where the new target has
 an open petition itself, name it with `--petition <id>`; without it the command is
 refused and prints itself with the id. A `--clause` ruling goes to the wave, or to a
 task whose criteria hold its clause once; otherwise the command prints that task's
-clauses and changes nothing.
+clauses and changes nothing. A `--status` ruling goes to no task but a
+`petitioned` one.
 
 `--repoint` is a distinct mode of its own, like `--list`: combining it with a
 task id, text, `--file`, `--waive`, `--status`, `--clause`, `--force` or `--list` is a
