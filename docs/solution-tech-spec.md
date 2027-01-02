@@ -697,8 +697,9 @@ this order: a task that has just used up its validation attempts (the park above
 runnable task, or a verification that is due; a phase gate or the final review that is due
 and has no open petition in its scope; a deferral that its own time or condition can still
 end; one park when everything open is `petitioned`, dead or behind such a task; and only
-then a graph fault. Waiting for a deferral, a ruling or an answer starts no iteration and
-counts neither as an iteration without progress nor as a graph fault.
+then a graph fault. It is asked again before the final review and the peer gate start, also
+after a restart and after an answered park. Waiting for a deferral, a ruling or an answer
+starts no iteration and counts neither as an iteration without progress nor as a graph fault.
 
 When something waits behind a petition alone, or nothing waits at all but the petition, the
 run parks in `awaiting_input` (`inputQuestion.kind: petition_hold`, never expires): no judge

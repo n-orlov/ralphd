@@ -379,6 +379,9 @@ TABLE: dict[str, tuple[Transition, ...]] = {
         # parked) is handed to dead-end handling and the run goes back to
         # the worker loop without dispatching the review hat.
         T("worker", "unreachable_not_reviewed"),
+        # v0.46 R4.1: whatever brought the run here, something else runs
+        # first: a task, a verification, or a park on an open petition.
+        T("worker", "other_step_first"),
         # rejected, and this was the last approach / budget is gone.
         T("finishing", "rejected_no_approach_left"),
         # requirement A, #72: the review iteration itself got cut short
@@ -736,6 +739,7 @@ PEER_VERDICT_GATE_DELTA: dict[str, tuple[Transition, ...]] = {
         T("paused", "verified_unchanged"),
         # v0.41 A: from `TABLE["review"]` above.
         T("worker", "unreachable_not_reviewed"),
+        T("worker", "other_step_first"),
         T("finishing", "rejected_no_approach_left"),
         T("review", "review_interrupted"),
         T("finishing", "review_unjudged_at_budget_end"),
@@ -778,6 +782,7 @@ PEER_VERDICT_GATE_DELTA: dict[str, tuple[Transition, ...]] = {
         # ruling applied at a restart while the gate was parked) is a dead
         # end and the gate is not dispatched.
         T("worker", "unreachable_not_reviewed"),
+        T("worker", "other_step_first"),
         # v0.46 R3.2: as from `review` above.
         T("worker", "ruled_task_pending"),
         T("replan", "verdict_gate_rejected_approach_left"),

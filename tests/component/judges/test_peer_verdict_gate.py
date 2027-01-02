@@ -130,6 +130,7 @@ def test_gate_off_by_default_table_is_byte_identical_to_today(vigilant):
         # never reviewed; declared in both table variants and covered by
         # tests/component/judges/test_review_state_key_edges.py.
         tr.T("worker", "unreachable_not_reviewed"),
+        tr.T("worker", "other_step_first"),     # v0.46 R4.1
         tr.T("finishing", "rejected_no_approach_left"),
         tr.T("review", "review_interrupted"),
         tr.T("finishing", "review_unjudged_at_budget_end"),
@@ -221,7 +222,9 @@ def test_verdict_gate_has_exactly_the_three_declared_edges(vigilant):
     SEVENTH (`unreachable_not_reviewed` -> `worker`: a plan holding a blocked
     task is a dead end, never judged; covered by the same module); v0.46 R3.2
     adds an EIGHTH (`ruled_task_pending` -> `worker`; covered by
-    engine/test_rulings_on_open_tasks.py)."""
+    engine/test_rulings_on_open_tasks.py); v0.46 R4.1 adds a NINTH
+    (`other_step_first` -> `worker`; covered by
+    engine/test_next_step_runs.py)."""
     edges = tr.successors("verdict_gate", vigilant, peer_verdict_gate=True)
     assert edges == (
         tr.T("finishing", "verdict_gate_approved"),
@@ -229,6 +232,7 @@ def test_verdict_gate_has_exactly_the_three_declared_edges(vigilant):
         tr.T("paused", "verdict_gate_operator_input_needed"),
         tr.T("paused", "verified_unchanged"),
         tr.T("worker", "unreachable_not_reviewed"),
+        tr.T("worker", "other_step_first"),     # v0.46 R4.1
         tr.T("worker", "ruled_task_pending"),
         tr.T("replan", "verdict_gate_rejected_approach_left"),
         tr.T("finishing", "verdict_gate_rejected_no_approach_left"),
@@ -998,7 +1002,9 @@ def test_the_gate_cure_pass_edge_is_declared_only_under_the_peer_delta():
         assert by_guard["unreachable_not_reviewed"] == "worker"
         # v0.46 R3.2: a ruling sent a task back to work.
         assert by_guard["ruled_task_pending"] == "worker"
-        assert len(edges) == 8
+        # v0.46 R4.1: something else runs before the gate.
+        assert by_guard["other_step_first"] == "worker"
+        assert len(edges) == 9
 
 
 # ---------------------------------------------------------------------------

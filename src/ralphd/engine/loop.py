@@ -183,6 +183,17 @@ class _SpendCapSpent(BaseException):
         self.phase = phase
 
 
+class _OtherStepFirst(BaseException):
+    """v0.46 R4.1: raised where a judge was about to be dispatched and a ruling
+    that came meanwhile (it waited, or is asked again) has something else run
+    first. `guard` leads back to the worker step. A `BaseException` for the
+    reason `_SpendCapSpent` is one; nothing is written for the iteration."""
+
+    def __init__(self, guard: str):
+        super().__init__(f"another step runs first: {guard}")
+        self.guard = guard
+
+
 # Phases whose prompt (worker.md / planning.md) explicitly instructs the
 # agent to act on operator steering. "review" and "verify" are pure
 # verification roles ("Do NOT fix anything yourself") with no steering
@@ -6003,9 +6014,8 @@ class LoopSupervisor:
         throwaway worker iteration re-confirming there is nothing left to
         do before ever reaching review again.
 
-        This case and the later ones that start at `review` hold only while
-        the review is what runs next (v0.46 R4.1): a task that can run, a
-        verification that is due or an open petition is the worker step's.
+        This case and the later ones that start at `review` go on at the
+        worker while anything else runs first (`_run_step`, v0.46 R4.1).
 
         A fifth case (task 007): the prior episode paused `review` on the
         `rejected_incurable` self-loop and died before an operator's
@@ -6113,26 +6123,16 @@ class LoopSupervisor:
                     "as a fresh first attempt when its turn comes (never the "
                     "final review)"))
             return approach, True, "worker"
-        # v0.46 R4.1: the cases below that lead straight into the review hold
-        # only while the review is what runs next. A task that can run, a
-        # verification that is due or an open petition comes before it, after
-        # a restart as at any other time, and the worker step takes those.
-        def review_is_next() -> bool:
-            return self._next_step(self.run.read_tasks()).final_review
-
         if self._crashed_mid_review():
-            if review_is_next():
-                self.run.emit(
-                    "log",
-                    message=(
-                        f"resuming existing run-dir state: approach {approach} "
-                        "was mid-review with no verdict recorded when the prior "
-                        "episode was killed; resuming directly into review "
-                        "instead of re-entering worker over already-completed "
-                        "work"))
-                return approach, False, "review"
-            # what runs first can change what the dead review had judged
-            self.run.review_early_verdict_file.unlink(missing_ok=True)
+            self.run.emit(
+                "log",
+                message=(
+                    f"resuming existing run-dir state: approach {approach} "
+                    "was mid-review with no verdict recorded when the prior "
+                    "episode was killed; resuming directly into review "
+                    "instead of re-entering worker over already-completed "
+                    "work"))
+            return approach, False, "review"
         if self._answer_left_work():
             self.run.emit(
                 "log",
@@ -6141,7 +6141,7 @@ class LoopSupervisor:
                     "has open work from an accepted answer; re-entering "
                     "the worker"))
             return approach, True, "worker"
-        if self._paused_awaiting_incurable_ruling(approach) and review_is_next():
+        if self._paused_awaiting_incurable_ruling(approach):
             self.run.emit(
                 "log",
                 message=(
@@ -6152,7 +6152,7 @@ class LoopSupervisor:
                     "ruling recorded while paused is seen by the next review "
                     "iteration"))
             return approach, False, "review"
-        if self._paused_awaiting_last_approach_ruling(approach) and review_is_next():
+        if self._paused_awaiting_last_approach_ruling(approach):
             self.run.emit(
                 "log",
                 message=(
@@ -6163,8 +6163,7 @@ class LoopSupervisor:
                     "approach) so any ruling recorded while paused is seen "
                     "by the next review iteration"))
             return approach, False, "review"
-        if (self._paused_awaiting_operator_input_needed_ruling(approach)
-                and review_is_next()):
+        if self._paused_awaiting_operator_input_needed_ruling(approach):
             self.run.emit(
                 "log",
                 message=(
@@ -6186,7 +6185,7 @@ class LoopSupervisor:
                     "approach) over the same unarchived approach the "
                     "stagnation guard parked instead of failing"))
             return approach, False, "worker"
-        if self._unreviewed_awaiting_resume(approach) and review_is_next():
+        if self._unreviewed_awaiting_resume(approach):
             self.run.emit(
                 "log",
                 message=(
@@ -7793,6 +7792,8 @@ class LoopSupervisor:
                     # was written for the iteration). The outcome is the
                     # run's tail.
                     outcome = self._on_spend_cap_spent(spent)
+                except _OtherStepFirst as other:
+                    outcome = ("advance", "worker", other.guard)
                 if step == "planning":
                     skip_planning = False
                 kind = outcome[0]
@@ -8009,7 +8010,16 @@ class LoopSupervisor:
     async def _run_step(self, step: str, skip_planning: bool) -> tuple:
         """One step of `_run_job_core`'s dispatch loop: the handler the FSM
         position `step` names, and its outcome. Extracted so the loop can
-        catch a spend-cap refusal (`_SpendCapSpent`) around any of them."""
+        catch a spend-cap refusal (`_SpendCapSpent`) around any of them.
+
+        A judge of the whole plan is asked only when that is what runs next
+        (v0.46 R4.1), whichever edge led here: a released park, a restart and
+        an answer do not pass the worker step, which asks the order itself."""
+        if (step in ("review", "verdict_gate") and self._abort_reason is None
+                and (guard := self._runs_before_final_judge()) is not None):
+            # what runs first can change what a stopped review had judged
+            self.run.review_early_verdict_file.unlink(missing_ok=True)
+            return ("advance", "worker", guard)
         if step == "planning":
             outcome = await self._step_planning(skip_planning)
         elif step == "replan":
@@ -13449,16 +13459,10 @@ class LoopSupervisor:
         with no bespoke re-invocation mechanism needed.
         """
         approach = self._approach
-        if self._tasks_given_back() and self._abort_reason is None:
-            return ("advance", "worker", "ruled_task_pending")
-        # v0.41 A: the gate mirrors `_step_review`: a plan that holds a
-        # blocked task is the `unreachable` dead end, never judged. The gate
-        # is entered straight from a released park (`paused_resumed_verdict_
-        # gate`), and a status ruling applied at a restart while it was
-        # parked can leave such a plan behind.
-        if (self._abort_reason is None
-                and self._waiting_behind_dead(self.run.read_tasks())):
-            return ("advance", "worker", "unreachable_not_reviewed")
+        # v0.41 A: as in `_step_review`.
+        guard = self._changed_by_a_ruling()
+        if guard is not None and self._abort_reason is None:
+            return ("advance", "worker", guard)
         # v0.38 B.3: the final peer gate shares the review state key with the
         # final review. A dispatch on the key an earlier verdict of its own
         # already judged is not made: the run parks `verified_unchanged`.
@@ -13540,6 +13544,8 @@ class LoopSupervisor:
         if given_back:
             # v0.46 R3.2: a ruling that came while the gate judged
             return ("advance", "worker", "ruled_task_pending")
+        if not self._next_step(self.run.read_tasks()).final_review:
+            return ("advance", "worker", "other_step_first")
         self._advance("verdict_gate", "finishing", "verdict_gate_approved")
         self.run.emit("signal", signal="VERIFIED")
         self._finish("succeeded", self._review_success_verdict_label(),
@@ -14328,7 +14334,9 @@ class LoopSupervisor:
         (`_verdict_gate_verdict`) both go through it. A retry appends the
         bounded-budget wording (`prompts/judge_retry.md`) to `extra` and runs
         one thinking step lower."""
-        def context() -> str:
+        def context() -> str | None:
+            if self._judge_sent_back() is not None:
+                return None
             extra = self._operator_amendment_review_context(
                 audience="verdict_gate")
             # PRD v0.37 requirement C.2: a phase-scoped peer gate carries the
@@ -14344,11 +14352,22 @@ class LoopSupervisor:
             return extra
         self._judge_retry_step_down = step_down
         try:
-            return await self.run_iteration(
+            result = await self.run_iteration(
                 "verdict_gate", **self._tell(context),
                 tier=state.run_level_verify_tier())
         finally:
             self._judge_retry_step_down = False
+        if result is None and (guard := self._judge_sent_back()) is not None:
+            raise _OtherStepFirst(guard)
+        return result
+
+    def _judge_sent_back(self) -> str | None:
+        """The guard by which the judge about to be asked gives way to what a
+        ruling changed in its scope; `None` when it has the turn."""
+        if self._phase_review_scope is None:
+            return self._changed_by_a_ruling()
+        return ("ruled_task_pending" if self._tasks_given_back(
+            self._phase_review_scope["planPhase"]) else None)
 
     async def _verdict_gate_read_reply(
             self, result) -> tuple[bool, dict | None, str | None]:
@@ -16265,6 +16284,26 @@ class LoopSupervisor:
             gates=self._open_pre_review_gates(tasks_doc),
             unverified=self._unverified)
 
+    def _changed_by_a_ruling(self) -> str | None:
+        """Apply the waiting rulings. The guard that leads back to the worker
+        when one sent a task back to work, or left a task behind a dead one:
+        only a ruling changes the plan while a judge of it has the turn."""
+        if self._tasks_given_back():
+            return "ruled_task_pending"
+        if self._waiting_behind_dead(self.run.read_tasks()):
+            return "unreachable_not_reviewed"
+        return None
+
+    def _runs_before_final_judge(self) -> str | None:
+        """The guard that leads from the final review, or from the peer gate,
+        back to the worker step while anything else runs first (v0.46 R4.1),
+        `None` when the plan is ready for its judge."""
+        guard = self._changed_by_a_ruling()
+        if guard is None and not self._next_step(
+                self.run.read_tasks()).final_review:
+            guard = "other_step_first"
+        return guard
+
     def _final_review_guard(self) -> str | None:
         """The guard of the edge into the final review, `None` while something
         else runs first. A failed task is no reason to withhold the review: its
@@ -17928,7 +17967,9 @@ class LoopSupervisor:
         self._review_tool_broker = broker
         serving = asyncio.create_task(broker.serve())
 
-        def context() -> str:
+        def context() -> str | None:
+            if self._judge_sent_back() is not None:
+                return None
             extra = self._review_extra_context()
             if retry_wording:
                 # #300: a judge retry appends the bounded-budget wording and
@@ -17951,6 +17992,9 @@ class LoopSupervisor:
                 tier=state.run_level_verify_tier())
             if result is not None and not self._review_interrupted(result):
                 self._settle_review_dispatch_channel()
+            if result is None and (
+                    guard := self._judge_sent_back()) is not None:
+                raise _OtherStepFirst(guard)
             return result
         finally:
             self._judge_retry_step_down = False
@@ -18632,6 +18676,12 @@ class LoopSupervisor:
             deferred = self._provisional_verified_form_deferral(approach)
             if deferred is not None:
                 return deferred
+            guard = self._runs_before_final_judge()
+            if guard is not None:
+                # v0.46 R4.1: a ruling came while that attempt judged
+                self._review_checkpoint_timeout_not_budget = False
+                self.run.review_early_verdict_file.unlink(missing_ok=True)
+                return ("advance", "worker", guard)
         # Task cure-01-05 (H.2/H.3/H.7, #264): the checkpoint conclusion has
         # two distinct causes now -- budget/wall clock genuinely spent
         # (task 026's original case), or the full `iteration_timeout_s`
@@ -18897,20 +18947,12 @@ class LoopSupervisor:
         # `amendment_status_applied` event is bracketed inside the review
         # phase it takes effect for, which is also what lets a test pin the
         # boundary off `events.jsonl` rather than off the load site.
-        if self._tasks_given_back():
-            return ("advance", "worker", "ruled_task_pending")
-        # v0.41 A: an unreachable plan is never reviewed, on every edge into
-        # `review`, not only the worker loop's own exits. The worker checks
-        # for a blocked task before it leaves for review, but the plan can
-        # change after that check: a status ruling applied just above (or at
-        # a restart) while the run was parked can leave a task waiting
-        # behind a failed or skipped one, and a released park re-enters
-        # `review` directly. Checked before the state key, so such a plan is
-        # neither reviewed nor parked `verified_unchanged`: it is the
-        # `unreachable` dead end (`dead_end.detected` and its park), and the
-        # worker loop re-reads the plan from the top.
-        if self._waiting_behind_dead(self.run.read_tasks()):
-            return ("advance", "worker", "unreachable_not_reviewed")
+        # v0.41 A: nor is a plan reviewed that a ruling applied just above left
+        # unreachable. Checked before the state key, so that it is not parked
+        # `verified_unchanged` either.
+        guard = self._changed_by_a_ruling()
+        if guard is not None:
+            return ("advance", "worker", guard)
         # v0.38 B.2: the final review is never dispatched twice on the state
         # a deferred VERIFIED already judged. Every `* -> review` edge ends
         # here, so one comparison covers them all.
@@ -19393,6 +19435,14 @@ class LoopSupervisor:
                 if passed:
                     head = self._workspace_head_sha()
                     held = self._phase_pass_blockers(pid)
+        except _OtherStepFirst:
+            # the phase is due again once its tasks are done
+            data = self.run.read_tasks()
+            if after is not None:
+                self._mark_answer(data)
+            state.set_phase_gate(data, pid, state.PHASE_GATE_CLOSED)
+            self.run.write_tasks(data)
+            return None
         finally:
             self._phase_review_scope = None
             self.run.update_status(phase="worker")
@@ -19596,6 +19646,11 @@ class LoopSupervisor:
         if given_back:
             blockers.append(f"task(s) ({', '.join(given_back)}) of phase {pid} "
                             "have new criteria by a ruling and are not done")
+        step = self._next_step(self.run.read_tasks())
+        if not blockers and (step.kind, step.phase) != (
+                scheduler.STEP_REVIEW, pid):
+            # v0.46 R4.1: an answer re-enters the gate without asking the order
+            blockers.append(f"something else runs first ({step.kind})")
         return blockers
 
     async def _run_phase_peer_gate(
@@ -20125,6 +20180,9 @@ class LoopSupervisor:
                            "run can go terminal-succeeded"))
             self._advance("review", "worker", guard)
             return ("advance", "worker", guard)
+        if not self._next_step(self.run.read_tasks()).final_review:
+            # v0.46 R4.1: no success past an open petition, whoever chose it
+            return ("advance", "worker", "other_step_first")
         # Task 020 (requirement L, #101): the opt-in, genuinely BLIND
         # peer verdict gate. `transitions.PEER_VERDICT_GATE_DELTA` is
         # what actually declares this alternate edge legal -- this

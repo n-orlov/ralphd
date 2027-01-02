@@ -12,7 +12,13 @@ import pytest
 
 from ralphd.engine import deferral_poll
 from ralphd.engine.state import atomic_write_json, utc_from_epoch, utcnow
-from tests.parklib import FAKE_NOW, ParkedRun, ok, task
+from tests.component.engine.test_answers_survive_a_death import (
+    ANSWERS,
+    JUDGES,
+    Parked,
+)
+from tests.component.engine.test_rulings_on_open_tasks import _unreachable
+from tests.parklib import FAKE_NOW, ParkedRun, ok, reply, task
 
 LATER = utc_from_epoch(FAKE_NOW + 3600)
 
@@ -243,6 +249,122 @@ def test_a_run_stopped_at_the_final_review_goes_on_with_what_runs_first(
     # no later review may conclude on what the dead one had noted
     if stopped == "killed in the review" and status != "completed":
         assert not run.sup.run.review_early_verdict_file.exists()
+
+
+# -- nor is an answer, or a judge that is asked again ------------------------------------
+
+@pytest.mark.parametrize("judge", ["review", "verdict_gate"])
+@pytest.mark.parametrize("status,hats,park", [
+    ("completed", [], None),
+    ("pending", ["worker", "review"], None),
+    ("awaiting-validation", ["verify", "worker", "review"], None),
+    ("failed", [], "dead_end"),
+    ("petitioned", [], "petition_hold")])
+def test_an_answered_park_goes_on_with_what_runs_first(
+        parked_run, judge, status, hats, park):
+    """The plan changed while the run was parked `verified_unchanged` and its
+    engine was gone: the judge of that park is asked only when its turn comes."""
+    run = parked_run(
+        task("001", "validated"), task("002", "validated"),
+        vigilant=status == "awaiting-validation",
+        peer_verdict_gate=judge == "verdict_gate", script={
+            "verdict_gate": [reply(verdict="verified")],
+            "verify": [reply(task_id="002", verdict="verified")]})
+    key = run.sup._review_state_key()
+    if judge == "review":
+        run.sup._record_review_dispatch_key(1, key)
+        run.sup._record_deferred_verified_key(1, ["a steer"])
+    else:
+        run.sup._record_gate_judged_key(1, key)
+    assert run.drive() is None
+    assert run.parks[0]["pauseReason"] == "verified_unchanged"
+    assert run.parks[0]["inputQuestion"]["judge"] == judge
+
+    doc = run.sup.run.read_tasks()
+    doc["tasks"][1].update(status=status, **(
+        {"failureKind": "validation-exhausted"} if status == "failed" else {}))
+    run.sup.run.write_tasks(doc)
+    run.sup._workspace_head_sha = lambda: "another head"
+    asked_before = len(run.hats.phases_seen)
+    run.restart()
+    run.sup._workspace_head_sha = lambda: "another head"
+    assert run.drive(answer(run)) == (None if park else "succeeded")
+    judges = [] if park else [judge] if judge not in hats else []
+    assert run.hats.phases_seen[asked_before:] == hats + judges
+    assert [p["inputQuestion"]["kind"] for p in run.parks[2:]] == (
+        [park] if park else [])
+
+
+@pytest.mark.parametrize("judge", ["gate", "phase-review", "phase-gate"])
+def test_waiving_the_findings_ends_no_run_past_an_open_petition(
+        tmp_path, monkeypatch, capsys, judge):
+    """Nor does it open a phase gate or ask the peer gate. (At a question of the
+    final review the command is refused: `test_answer_outcomes.py`.)"""
+    job = Parked(tmp_path, monkeypatch, capsys, judge)
+    run, calls = job.run, dict(job.calls)
+    doc = run.sup.run.read_tasks()
+    phase = {"phase": "a"} if doc.get("phases") else {}
+    doc["tasks"].append(task("009", "petitioned", **phase))
+    run.sup.run.write_tasks(doc)
+    assert run.drive(job.answer(*ANSWERS["waive"])) is None
+    assert run.parks[-1]["inputQuestion"]["kind"] == "petition_hold"
+    assert job.calls == calls and not run.events("phase_gate.passed")
+    assert run.sup.run.read_status().get("verdict") != "verified"
+
+    def ruled(status):
+        run.cli("amend", run.id, "009", "--waive", "--petition", "P1", "not needed")
+        run.cli("answer", run.id)
+
+    run.restart()
+    assert run.drive(ruled) == "succeeded"
+    assert job.calls["review"] > calls["review"]
+
+
+@pytest.mark.parametrize("scope", ["plan", "phase"])
+@pytest.mark.parametrize("judge", ["review", "verdict_gate"])
+def test_a_judge_that_waits_gives_way_to_a_task_that_a_ruling_reopens(
+        parked_run, judge, scope):
+    """The endpoint is out while the judge is asked; the ruling comes during
+    the wait, and the judge is asked again after the task is done."""
+    verified = reply(verdict="verified")
+    phase = {"phase": "one"} if scope == "phase" else {}
+    run = parked_run(
+        task("001", "validated", **phase), task("002", "failed", **phase),
+        *([task("003", phase="two")] if phase else []),
+        phases=["one", "two"] if phase else None,
+        peer_verdict_gate=judge == "verdict_gate", infra_outage_budget_s=60.0,
+        script={"review": [verified], "verdict_gate": [verified],
+                judge: [_unreachable, verified]})
+
+    async def backoff(seconds):
+        run.cli("amend", run.id, "002", "--reopen", "the device is back")
+        return seconds, False
+
+    run.sup._wait_out_backoff = backoff
+    assert run.drive() == "succeeded"
+    seen = run.hats.phases_seen
+    first = seen.index(judge)
+    assert seen[first:first + 3] == [judge, "worker", "review"]
+    assert set(run.statuses().values()) <= {"validated", "completed"}
+
+
+def test_an_early_verdict_ends_no_run_past_a_task_that_a_ruling_reopened(
+        parked_run):
+    """The attempt noted `verified`, was ruled past, and hit its time limit."""
+    def cut_off(sup, prompt=""):
+        atomic_write_json(sup.run.review_early_verdict_file,
+                          {"approach": 1, "verdict": "verified", "reason": "early"})
+        run.cli("amend", run.id, "002", "--reopen", "the device is back")
+        result = ok({})
+        result.timed_out, result.final_text = True, ""
+        return result
+
+    run = parked_run(task("001", "validated"), task("002", "failed"),
+                     script={"review": [cut_off, reply(verdict="verified")]})
+    assert run.drive() == "succeeded"
+    assert run.hats.phases_seen == ["worker", "review", "worker", "review"]
+    assert run.statuses()["002"] == "completed"
+    assert "provisionalVerdict" not in run.sup.run.read_status()
 
 
 # -- a circle through a gate (rows 5 and 6) -------------------------------------------

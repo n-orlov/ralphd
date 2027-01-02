@@ -240,7 +240,9 @@ def test_k_zero_with_approaches_left_archives_and_replans_on_the_next(
 def _petitioned_plan(sup, *statuses: str) -> None:
     """Rewrite the plan as one validated task plus a petitioned task per
     `statuses` entry (or, for any other status, a task of that status): the
-    shape of a finished plan whose only blocker is a leftover petition."""
+    shape of a finished plan whose only blocker is a leftover petition. The
+    ruling that fails 002 in some of these tests would park the run on it
+    first (v0.46 R4.1); that question counts as answered here."""
     from ralphd.engine.state import atomic_write_json
     tasks = [{"id": "001", "title": "done", "status": "validated",
               "successCriteria": "it works"}]
@@ -249,6 +251,7 @@ def _petitioned_plan(sup, *statuses: str) -> None:
                       "successCriteria": "it works", "validationAttempts": 3,
                       "validationNotes": "criterion cannot hold"})
     atomic_write_json(sup.run.tasks_file, {"version": 1, "tasks": tasks})
+    sup.run.update_answers(exhausted=[[1, "002"]])
 
 
 @pytest.mark.parametrize("statuses", [("petitioned",),
@@ -461,6 +464,7 @@ def _faulted_pass_then(sup, retry_payload: dict, *, restart=None,
     by_id = {t["id"]: t["status"] for t in sup.run.read_tasks()["tasks"]}
     assert (by_id["002"], by_id["003"]) == statuses
     assert sup._advance("review", "review", outcome1[2]) == "review"
+    sup.run.update_answers(exhausted=[[1, "002"]])
 
     engine = sup if restart is None else restart(sup)
     prompts: list[str] = []

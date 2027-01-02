@@ -3980,10 +3980,14 @@ while the deferral has a time or a condition of its own), the gate of a phase fo
 So a circle can run through a gate (a task deferred behind one of a later phase), and the
 fault then names the gate (`the gate of phase <id>`) as one end of an edge.
 
-A restart keeps this order. A run that stopped in a phase review, in the final review, or
-at one of its stops (the deadline, a question of an older engine) goes back to that review
-only when nothing above comes first; otherwise it resumes in `worker`, which does that and
-reaches the review when it is due.
+Whatever leads to the final review or to the peer verdict gate, the order is asked again
+before either starts: after a restart, after a park on a judge's question is released or
+answered, and after the other judge's approval. When something above comes first, the run
+goes to the worker loop (guard `other_step_first`), which does that and reaches the review
+when it is due; the early verdict of a review that had stopped is dropped. The same holds
+for success: an answer that waives the last findings neither ends the run nor opens a phase
+gate while a petition in its scope is open. A judge that waits (for its endpoint, or to be
+asked again) gives way to a task that a ruling sends back to work meanwhile.
 
 **Waiting is no fault (v0.46 R4.3).** Waiting for a deferral, a ruling or an answer
 starts no iteration, and counts neither as an iteration without progress nor as a graph
@@ -4006,7 +4010,8 @@ there the plan is never reviewed: the judge is not
 dispatched, no `verified_unchanged` park is taken, and the run goes back to the worker loop
 (guard `unreachable_not_reviewed`, from `review` or `verdict_gate`). Before that, and
 again when the judge approves, a task that a ruling sent back to work and that is not done
-leads the run to the worker in the same way (guard `ruled_task_pending`, §5.3).
+leads the run to the worker in the same way (guard `ruled_task_pending`, §5.3), and so
+does anything else that runs before the judge ("What runs next" above).
 `no_selectable`: the task graph is at fault (step 6 above), for the second time in one approach: the first graph fault of an
 approach is no dead end, it replans that approach, uncharged (§4.2), and asks
 nobody. `plan_not_accepted`: planning brought no acceptable plan within its bound

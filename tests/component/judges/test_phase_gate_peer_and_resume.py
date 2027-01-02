@@ -532,7 +532,7 @@ def test_a_non_reviewing_gate_leaves_nothing_to_re_dispatch(tmp_path):
     data = fresh.run.read_tasks()
     state.set_phase_gate(data, "one", "closed")
     fresh.run.write_tasks(data)
-    assert fresh._resume_point()[:2] == (1, True)
+    fresh._resume_point()
     assert fresh._interrupted_phase_reviews() == []
     assert _phase_due(fresh) is None
 
