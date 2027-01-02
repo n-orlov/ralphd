@@ -116,7 +116,6 @@ from ralphd.dist.protocol import (
     command_records,
     equality,
     frames,
-    launcher_wire,
     manifest,
     seam,
     upgrade,
@@ -263,7 +262,7 @@ ABORTED_REPLY: Mapping[str, Any] = {"answer": ABORTED, "result": None, "source":
 class OwedStop(NamedTuple):
     """A stop that is owed: of which assignment, under which command id the launcher is told, and the
     reason its permit is revoked with. One of a fenced copy, which is any but an abort's, says the seconds
-    after which its engine is killed (P.7.3)."""
+    after which its engine is killed (P.7.3), where the authority directory gives them."""
 
     run: str
     epoch: int
@@ -1574,8 +1573,9 @@ class WorkerRecords:
 
     def _timed(self, stop: OwedStop) -> OwedStop:
         """`stop`, where its copy is fenced with the stop timeout that the authority directory keeps of its
-        assignment (P.5.9). Where that cannot be read now, the stop goes with the default, and it is read
-        again the next time."""
+        assignment (P.5.9). Where that cannot be read now, or is not there, the stop goes without one, and
+        no other value stands in for it: the engine is told to end, and nothing kills it after a guessed
+        time. It is read again the next time, and the stop that then says it is another one, told anew."""
         if not stop.fenced:
             return stop
         seconds = self._stop_timeouts.get(stop.assignment)
@@ -1586,9 +1586,8 @@ class WorkerRecords:
             except (UnreadableRecord, OSError) as exc:
                 print(f"worker: the stop timeout of {stop.assignment} is not read: {exc}", file=sys.stderr, flush=True)
                 stored = None
-            if stored is None:
-                return stop._replace(stop_timeout_seconds=launcher_wire.STOP_TIMEOUT_DEFAULT)
-            seconds = self._stop_timeouts[stop.assignment] = stored["stop_timeout_seconds"]
+            if stored is not None:
+                seconds = self._stop_timeouts[stop.assignment] = stored["stop_timeout_seconds"]
         return stop._replace(stop_timeout_seconds=seconds)
 
     async def owed_stops(self) -> list[OwedStop]:

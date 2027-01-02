@@ -1054,8 +1054,8 @@ def test_while_the_run_s_lock_is_another_s_it_is_not_acted_on(node, signals) -> 
 class Machine:
     """A worker that keeps an authority directory, and the launcher it speaks to, with the run's engine."""
 
-    def __init__(self, node: Node, children, state: Path) -> None:
-        self.node, self.state, self.number = node, state, 0
+    def __init__(self, node: Node, children, state: Path, seconds: int | None = None) -> None:
+        self.node, self.state, self.number, self.seconds = node, state, 0, seconds
         state.mkdir(mode=0o700)
         self.launcher, self.pid = running(node, children, "stubborn")
         self.restart_worker()
@@ -1085,7 +1085,8 @@ class Machine:
 
     async def arrives(self, kind: str) -> None:
         self.number += 1
-        fields = {**manifests.assignment_frame(1), "stop_timeout_seconds": SECONDS}
+        seconds = SECONDS if self.seconds is None else self.seconds  # what the controller sends
+        fields = {**manifests.assignment_frame(1), "stop_timeout_seconds": seconds}
         await self.session.handle(
             frames.encode_frame(kind, link=1, attempt=1, number=self.number, **fields).decode()
         )

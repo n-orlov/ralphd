@@ -1464,8 +1464,10 @@ and the launcher is told to stop: `cancel`, or `stop` for a `live` record, under
 else `refusal:<assignment id>`. A stop that did nothing because the assignment was `starting` is sent under
 a new id, since an id repeats its effect. Every stop but an abort's is of a fenced copy and says
 `stop_timeout_seconds` ([the kill](#the-stop-of-a-fenced-copy)): the value that its assignment's frame came
-with, as the authority directory keeps it, or 30 while that cannot be read. An abort's stop says it too once
-a verdict, a stop, a retirement or a later epoch has fenced the copy.
+with, as the authority directory keeps it. While that cannot be read, or is not there, the stop is sent all
+the same, without it: the engine gets `SIGTERM`, and no other value takes its place. The worker reads it
+again at each look, and tells the stop anew once it has it. An abort's stop says it too once a verdict, a
+stop, a retirement or a later epoch has fenced the copy.
 
 The **stop stays owed** until the assignment's record holds its completion tuple [`stop_owed`]. Owed are
 the assignments that a refusal or a retirement names (not those of a verdict whose record was finished,
@@ -2384,9 +2386,11 @@ A **fenced copy** is one whose end was ordered by a verdict, a stop, a retiremen
 run, and not by an abort alone. Its `cancel` or `stop` says `stop_timeout_seconds`, which the id's effect
 record keeps, also of an id that finds another one acting. The launcher sends the engine `SIGKILL` that
 long after the first such order, through the handle of a child of its own and else after the identity
-match, and once per stop timeout again until its end is seen. The same order sent again puts the kill no
-later. A launcher that starts counts the time anew from its start. An abort's stop says no stop timeout,
-and its engine gets `SIGTERM` only.
+match, and once per stop timeout again until its end is seen. The first stop time recorded of an assignment
+is the one it keeps: a later order, with the same or another time, or with none, puts the kill neither
+sooner nor later. A launcher that starts counts the time anew from its start. A stop that says no stop
+timeout, as an abort's does, and a fenced copy's while the worker cannot read the value, sends `SIGTERM`
+only; the kill follows once an order says the time.
 
 The launcher looks at an engine when a request names its assignment, and its server also looks at
 every child it has not reaped a few times a second.

@@ -75,9 +75,11 @@ signalled again under the same id, and else it is ``uncertain``; at ``none``, wh
 on, the decision is finished under the lock. A launcher that starts sends the signal again to each
 ``live`` engine that an earlier one had set out to stop.
 
-A ``cancel`` or ``stop`` of a fenced copy says ``stop_timeout_seconds``, which the id's record keeps. The
-engine is sent `KILL_SIGNAL` that long after the order, through its handle or the identity match, and so
-once per stop timeout until its end is seen. A launcher that starts counts anew from its start.
+A ``cancel`` or ``stop`` of a fenced copy says ``stop_timeout_seconds``, which the id's record keeps; the
+first one recorded of an assignment is kept for every later order. The engine is sent `KILL_SIGNAL` that
+long after the order, through its handle or the identity match, and so once per stop timeout until its end
+is seen. A launcher that starts counts anew from its start. An order without one, an abort's or one whose
+sender has none to say, sends `END_SIGNAL` only.
 
 A ``live`` engine is sent a signal through a pidfd of the identity record's pid, once that
 process is seen to have the identity's start time [`pidfd_signal`]: a pid another process now holds
@@ -796,13 +798,11 @@ class Launcher:
 
     def _fence(self, assignment: str, timeout: int) -> None:
         """The copy of `assignment` is fenced: it is killed `timeout` seconds after it was first ordered to
-        end. Ordered again, it is killed no later for it."""
+        end with a stop time. Ordered again, whatever time that order says, it is killed neither sooner
+        nor later for it."""
         stopping = self.stopping.setdefault(assignment, Stopping())
         if stopping.timeout is None:
-            stopping.due = self.clock.monotonic() + timeout
-        else:
-            stopping.due += timeout - stopping.timeout
-        stopping.timeout = timeout
+            stopping.timeout, stopping.due = timeout, self.clock.monotonic() + timeout
 
     def _carry_stops(self) -> None:
         """Take up what an earlier launcher left to be stopped, and go on with each stop that has something
@@ -1004,6 +1004,10 @@ class Launcher:
         if any((one["run"], one["epoch"]) != (about["run"], about["epoch"]) for one in effects.values()):
             raise LauncherRefused("assignment_mismatch", assignment)  # at `none` only these say so
         state = "none" if record is None else record["state"]
+        if timeout is not None:  # the stop time first recorded of the assignment is the one it keeps
+            kept = (one["stop_timeout_seconds"] for one in effects.values() if "stop_timeout_seconds" in one)
+            timeout = next(kept, timeout)
+            order = {**order, "stop_timeout_seconds": timeout}
         own = effects.get(command)
         if own is not None and seam.enabled("retry_keeps_command_id"):
             if own["effect"] == "begin":

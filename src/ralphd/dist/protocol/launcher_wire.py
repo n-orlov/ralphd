@@ -25,8 +25,8 @@ that is not the current one of the assignment's permit, as it arrives or at a la
 no step, no record and no answer; so does a ``commit`` of an assignment that the authority directory
 bars. The connection goes on, and the ``number`` of an answer says which
 request it is to; whoever replaces a request waits no longer for the older one. A ``cancel`` or
-``stop`` of a fenced copy says ``stop_timeout_seconds`` and one of an abort does not: the launcher sends
-the engine of a fenced copy ``SIGKILL`` so long after the order.
+``stop`` of a fenced copy says ``stop_timeout_seconds``, where its sender has it, and one of an abort does
+not: the launcher sends the engine ``SIGKILL`` so long after the first order that says it.
 
 Every request is idempotent. Any other reply is ``{"ok": true, "state": ..., "reason": ...}``, the
 assignment's launcher state after the request, or ``{"ok": false, "reason": ...}``, a request that
