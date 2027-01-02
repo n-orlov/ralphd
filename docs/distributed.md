@@ -2329,7 +2329,7 @@ An end is proven by one of two kinds of evidence, each with the run's lock taken
 
 | Evidence | The engine | Proven by | Outcome |
 |---|---|---|---|
-| `child` | spawned by this launcher and matched | its `waitpid` status | the exit record's; with none `failed`, or `aborted` for a death by signal when an effect record shows this launcher `signalled` the assignment (`signal_proves_abort`) |
+| `child` | spawned by this launcher and matched | its `waitpid` status | the exit record's; with none `failed`, or `aborted` for a death by signal when this launcher signalled the assignment, or an effect record shows that one did (`signal_proves_abort`) |
 | `record` | adopted: `live`, spawned by an earlier launcher | its exit record | the exit record's |
 
 Otherwise the assignment is `ambiguous`: `lock_held` (another holds the lock), `no_exit_record` (an
@@ -2349,7 +2349,7 @@ the assignment's only acting id. Ids are handled one at a time.
 | `signalled` | the id sent the `live` engine `SIGTERM` |
 | `none` | another id acts (`acting` names it), or the assignment had already ended (`acting` is `null` when no id acted) |
 | `not_acted` | the request came at `starting`; written alone, with no `begin` |
-| `uncertain` | the lock was held at `none`; the engine's process was not shown to be the one; a `begin` with no effect whose assignment has no live engine; or the assignment's effect records cannot be read |
+| `uncertain` | the lock was held at `none`; the engine's process was not shown to be the one; a `begin` with no effect whose assignment has no live engine; or the assignment's effect records cannot be read (but see below for an engine this launcher signalled) |
 
 The signal goes through a pidfd of the identity record's pid, after the process is seen to have the
 identity's start time, so a pid that another process now holds is never signalled. A child of this
@@ -2364,8 +2364,11 @@ another is refused `assignment_mismatch`.
 An effect whose write failed is not answered with, but for one: **an effect that happened is recorded as
 having happened**. Where a signal was sent and writing `signalled` fails, that request is `io_error`, the
 launcher keeps the record in memory, answers with it, writes it at its next look or request, and reports
-`aborted` for a child of its own that ends by the signal. A launcher that dies first leaves what the disk
-holds: a `begin` whose engine still runs is signalled again, and one whose engine is gone proves no signal.
+`aborted` for a child of its own that ends by the signal. Where the effect records cannot be read after a
+signal, the launcher keeps in memory that it sent it: it does not send `SIGTERM` again, and records it at
+the first look or request that can read them. A request that cannot read them for an I/O error is `io_error`
+then, not `uncertain`. A launcher that dies first leaves what the disk holds: a `begin` whose engine still
+runs is signalled again, and one whose engine is gone proves no signal.
 
 A launcher that starts sends `SIGTERM` again to each `live` engine that an earlier one had set out to stop,
 by an effect of `begin` or `signalled`, without waiting for a request. Where the assignment's state record

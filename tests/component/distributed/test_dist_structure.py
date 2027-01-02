@@ -1045,7 +1045,8 @@ CALLS: dict[str, str] = {
     "launcher.launcher.Launcher.poll": "Launcher._observe Launcher._go_on Launcher._settle_consuming Launcher._carry_stops",
     "launcher.launcher.Launcher._carry_stops": "Launcher._take_up_stop Launcher._carry_stop",
     "launcher.launcher.Launcher._take_up_stop": "Launcher._finish Launcher._observe !unfinished_stop_goes_on",
-    "launcher.launcher.Launcher._carry_stop": "Launcher._observe Launcher._signal Launcher._kill",
+    "launcher.launcher.Launcher._carry_stop": "Launcher._observe Launcher._stop",
+    "launcher.launcher.Launcher._stop": "Launcher._kill Launcher._signal",
     "launcher.launcher.Launcher._kill": "Launcher._signal Launcher._send",
     "launcher.launcher.Launcher._handle":
         "Launcher._root Launcher._numbered Launcher._observe Launcher._start Launcher._end",
@@ -1069,7 +1070,7 @@ CALLS: dict[str, str] = {
     "launcher.launcher.Launcher._observe": "Launcher._child_exit Launcher._unmatched_exit Launcher._observe_adopted"
     " !unmatched_exit_ambiguous",
     "launcher.launcher.Launcher._child_exit": "!signal_proves_abort",
-    "launcher.launcher.Launcher._end": "Launcher._never_start*2 Launcher._signal*2 Launcher._cancel_waiting"
+    "launcher.launcher.Launcher._end": "Launcher._never_start*2 Launcher._stop*2 Launcher._cancel_waiting"
     " !retry_keeps_command_id !abort_effect_per_id !unfinished_stop_goes_on",
     "launcher.launcher.Launcher._cancel_waiting": "Launcher._decide_never_started",
     "launcher.launcher.Launcher._signal": "Launcher._send",

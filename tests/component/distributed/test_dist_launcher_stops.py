@@ -10,6 +10,8 @@ directory, and hands the launcher each request as the wire would.
 from __future__ import annotations
 
 import errno
+import functools
+import itertools
 import json
 import os
 import signal
@@ -18,7 +20,7 @@ from pathlib import Path
 
 import pytest
 
-from ralphd.dist.launcher.launcher import Launcher, effect_path, state_path
+from ralphd.dist.launcher.launcher import Launcher, LauncherRefused, effect_path, state_path
 from ralphd.dist.lock import process_holds_lock, try_lock
 from ralphd.dist.protocol import authority_dir, codec, engine_records, frames, launcher_wire
 from ralphd.dist.protocol.authority_dir import AuthorityDir
@@ -77,9 +79,9 @@ def signals(monkeypatch) -> Delivery:
     return Delivery(monkeypatch)
 
 
-def running(node: Node, children, engine: str = "heeding") -> tuple[Launcher, int]:
+def running(node: Node, children, engine: str = "heeding", **kwargs) -> tuple[Launcher, int]:
     """A launcher with a real engine holding after its first event, matched, and the engine's pid."""
-    launcher = node.open(spawn=children, engine_command=ENGINES[engine])
+    launcher = node.open(spawn=children, engine_command=ENGINES[engine], **kwargs)
     start = {"verb": "start", "run": "run-1", "assignment": "a-1", "epoch": 1, "payload": RELEASED}
     assert launcher.handle(start)["state"] == "starting"
     wait_for_event(lambda: ask(launcher)["state"] == "live" or None, what="the engine to be matched")
@@ -562,6 +564,239 @@ def test_a_stop_that_cannot_be_read_at_the_start_stays_to_be_taken_up(node, chil
 
     assert signals.sent == [("pidfd", pid, signal.SIGTERM)] and gone(children) == -signal.SIGTERM
     assert effects(node)["c-1"]["effect"] == "signalled"
+
+
+# ---- what was sent stays sent while the effect records cannot be read -------------------------------
+
+
+class Unread(Filesystem):
+    """The file system of a launcher to which, while `broken`, the effect records of the assignment cannot be
+    read (`what` is ``record``) or listed (``listing``)."""
+
+    def __init__(self, node: Node, what: str) -> None:
+        self.directory = os.path.dirname(effect_path(node.root, "a-1", "c-1"))
+        self.what, self.broken, self.failed = what, False, 0
+
+    def _fault(self, what: str) -> bool:
+        faulty = self.broken and what == self.what
+        self.failed += faulty
+        return faulty
+
+    def break_(self) -> None:
+        self.broken = True
+
+    def heal(self) -> None:
+        self.broken = False
+
+    def open_read(self, path):
+        if os.path.dirname(path) == self.directory and self._fault("record"):
+            raise OSError(errno.EIO, "open", path)
+        return super().open_read(path)
+
+    def list_dir(self, directory: str) -> list[str]:
+        if directory == self.directory and self._fault("listing"):
+            raise OSError(errno.EIO, "list", directory)
+        return super().list_dir(directory)
+
+
+UNREAD = ("record", "listing")
+
+
+@pytest.mark.parametrize("seconds", [None, SECONDS], ids=["abort", "fenced"])
+@pytest.mark.parametrize("by", ["look", "retry"])
+@pytest.mark.parametrize("what", UNREAD)
+def test_a_resumed_signal_whose_records_cannot_be_read_then_is_recorded_and_not_sent_again(
+    node, children, signals, what: str, by: str, seconds: int | None
+) -> None:
+    launcher, pid = running(node, children, "stubborn")
+    stopped_until(node, signals, launcher, "begin", seconds=seconds)
+    signals.delivering = True
+    fs = Unread(node, what)
+    signals.after = fs.break_  # the next operation after the signal was sent, and each one from there
+
+    again = node.open(fs=fs)
+    assert signals.sent == [("pidfd", pid, signal.SIGTERM)]
+    for _ in range(3):
+        again.poll()
+        # no `uncertain`, which the worker would take for the end of it
+        assert order(again, seconds=seconds) == {"ok": False, "reason": "io_error"}
+    assert effects(node)["c-1"]["effect"] == "begin" and fs.failed
+    fs.heal()
+    if by == "look":
+        again.poll()
+        assert effects(node)["c-1"]["effect"] == "signalled"
+    assert did(order(again, seconds=seconds)) == ("live", "signalled", None)
+    again.poll()
+
+    assert effects(node)["c-1"]["effect"] == "signalled" and terms(signals) == 1
+    advance(node, again, SECONDS)
+    assert terms(signals) == 1 and kills(signals) == (0 if seconds is None else 1)
+
+
+@pytest.mark.parametrize("what", UNREAD)
+def test_a_kill_whose_records_cannot_be_read_then_is_recorded_once_they_can(
+    node, children, signals, what: str
+) -> None:
+    launcher, _ = running(node, children, "stubborn")
+    order(launcher)
+    assert did(order(launcher, seconds=SECONDS))[1] == "signalled"
+    assert did(order(launcher, OWN, seconds=SECONDS))[1] == "none"  # two orders of one end
+    fs = Unread(node, what)
+    again = node.open(fs=fs)
+    signals.after = fs.break_
+
+    advance(node, again, SECONDS)
+    assert gone(children) == -signal.SIGKILL
+    again.poll()
+    assert [one["killed"] for one in effects(node).values()] == [False, False]
+    fs.heal()
+    again.poll()
+
+    assert [one["killed"] for one in effects(node).values()] == [True, True] and kills(signals) == 1
+
+
+@pytest.mark.parametrize("step", WRITE_STEPS)
+def test_a_kill_is_recorded_in_each_order_though_the_first_write_fails(
+    node, children, signals, monkeypatch, step: str
+) -> None:
+    launcher, _ = running(node, children, "stubborn")
+    order(launcher, seconds=SECONDS)
+    order(launcher, OWN, seconds=SECONDS)
+    disk = Unwritable(node, monkeypatch, step, "killed")
+
+    advance(node, launcher, SECONDS)
+    assert gone(children) == -signal.SIGKILL and disk.failed
+    disk.heal()
+    launcher.poll()
+
+    assert [one["killed"] for one in effects(node).values()] == [True, True] and kills(signals) == 1
+
+
+@pytest.mark.parametrize("what", UNREAD)
+def test_an_engine_that_ends_of_a_signal_is_aborted_though_its_record_cannot_be_read(
+    node, children, signals, what: str
+) -> None:
+    fs = Unread(node, what)
+    launcher, _ = running(node, children, fs=fs)
+    signals.after = fs.break_
+
+    order(launcher)
+    assert gone(children) == -signal.SIGTERM
+    answer = ended(launcher)
+
+    assert (answer["state"], answer["outcome"], answer["evidence"]) == ("exited", "aborted", "child")
+    fs.heal()
+    assert did(order(launcher)) == ("exited", "signalled", None) and terms(signals) == 1
+
+
+def test_a_stop_that_its_retry_resumed_is_not_taken_up_again(node, children, signals) -> None:
+    launcher, pid = running(node, children, "stubborn")
+    stopped_until(node, signals, launcher, "begin")
+    fs = Unread(node, "record")
+    fs.break_()
+    again = node.open(fs=fs)
+    fs.heal()
+
+    assert did(order(again)) == ("live", "signalled", None)
+    for _ in range(2):  # the look that takes up what the start could not read
+        advance(node, again, launcher_wire.STOP_TIMEOUT_DEFAULT)
+
+    assert signals.sent == [("pidfd", pid, signal.SIGTERM)]
+
+
+OPERATIONS = (
+    "close", "close_read", "create_temp", "fsync", "fsync_dir", "list_dir", "lstat", "make_dir",
+    "open_append", "open_read", "read_open", "rename", "unlink", "write",
+)  # fmt: skip
+
+
+class FailsFrom(Filesystem):
+    """The file system of which the operation number `first` from `arm` on fails, and with `lasting` each
+    one after it too, until `heal`."""
+
+    def __init__(self, first: int, *, lasting: bool) -> None:
+        self.first, self.lasting, self.armed, self.done = first, lasting, False, 0
+
+    def arm(self) -> None:
+        self.armed = True
+
+    def heal(self) -> None:
+        self.armed = False
+
+    def _step(self, name: str, operation, *args):
+        self.done += self.armed
+        failing = self.armed and (self.done == self.first or (self.lasting and self.done > self.first))
+        if name.startswith("close") or not failing:
+            result = operation(*args)  # a descriptor is closed also where that fails
+        if failing:
+            raise OSError(errno.EIO, name)
+        return result
+
+    def __getattribute__(self, name: str):
+        found = super().__getattribute__(name)
+        return functools.partial(self._step, name, found) if name in OPERATIONS else found
+
+
+def left_to_resume(node: Node, fs: FailsFrom) -> Launcher:
+    """A launcher that starts on a `begin`, each of its steps one that can fail."""
+    fs.arm()
+    try:
+        return node.open(fs=fs)
+    except (OSError, LauncherRefused):
+        fs.heal()  # a start that fails is made again
+        return node.open(fs=fs)
+
+
+@pytest.mark.parametrize("lasting", [False, True], ids=["once", "lasting"])
+@pytest.mark.parametrize("step", ["resume", "order", "kill"])
+def test_whichever_operation_fails_a_signal_that_was_sent_is_recorded_and_not_repeated(
+    node, children, signals, step: str, lasting: bool
+) -> None:
+    """A fault at each operation in turn, from the start of the launcher that resumes a `begin`, or from an
+    order or the time of the kill: the signal is sent at most once, and once sent it is soon recorded."""
+    launcher, _ = running(node, children)
+    signals.delivering = False
+    assert did(order(launcher, seconds=SECONDS))[1] == "signalled"
+    path = Path(effect_path(node.root, "a-1", "c-1"))
+    stored, state = effects(node)["c-1"], node.record()
+    count = kills if step == "kill" else terms
+    recorded_after = 0
+
+    for first in itertools.count(1):
+        fs = FailsFrom(first, lasting=lasting)
+        node.launchers[-1].close()
+        Path(state_path(node.root, "a-1")).write_bytes(codec.canonical_dumps(state))
+        path.write_bytes(codec.canonical_dumps({**stored, "effect": "begin" if step == "resume" else "signalled"}))
+        if step == "order":
+            path.unlink()
+        signals.sent.clear()
+        launcher = left_to_resume(node, fs) if step == "resume" else node.open(fs=fs)
+        if step != "resume":
+            signals.sent.clear()
+            fs.arm()
+        if step == "kill":
+            advance(node, launcher, SECONDS)
+        for _ in range(2):
+            order(launcher, seconds=SECONDS)
+            launcher.poll()
+        reached = fs.done >= first
+        fs.heal()
+        launcher.poll()
+        if count(signals):
+            recorded_after += 1
+            record = effects(node)["c-1"]
+            assert record["killed"] if step == "kill" else record["effect"] == "signalled", f"operation {first}"
+        assert order(launcher, seconds=SECONDS)["ok"]
+        if step == "resume":  # also what the start left to be taken up later
+            advance(node, launcher, launcher_wire.STOP_TIMEOUT_DEFAULT)
+            # an identity that could not be read leaves the adopted engine `ambiguous`, and not signalled
+            if count(signals) or node.record()["state"] == "live":
+                assert (terms(signals), effects(node)["c-1"]["effect"]) == (1, "signalled"), f"operation {first}"
+        assert count(signals) <= 1, f"operation {first}: sent again"
+        if not reached:
+            break
+
+    assert first > 10 and recorded_after > 5
 
 
 # ---- what an earlier launcher left is rested on only once it is durable ----------------------------
