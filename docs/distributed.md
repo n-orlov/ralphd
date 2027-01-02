@@ -1451,9 +1451,11 @@ A **refusal** is a verdict, an abort, a stop of one named assignment, or the ret
 installation. The worker takes it under the authority lock by one atomic durable write that names the
 assignment, or, for a retirement, lists each one to stop, and that holds what the later records are made
 from [`refusal_one_write`]. For an abort that write is its `begin`: the command log's `begin` follows it.
-Before the write the refusal is not received, and a write that fails is given again. From it on no permit
-of a named assignment counts, whatever the permit file still says: the retirement, a refusal of the
-assignment and the fence each bar a request. Nothing else needs to be read or written for that, so a
+Before the write the refusal is not received, and a write that fails is given again; where its file stands
+all the same, which a failed sync of the directory leaves open, the worker finds it at its next look at what
+is owed, makes it durable and follows it. From the write on no permit of a named assignment counts,
+whatever the permit file still says: the retirement, a refusal of the assignment and the fence each bar a
+request. Nothing else needs to be read or written for that, so a
 worker that cannot read its own records takes a refusal all the same.
 
 What follows can each be done again. The permit is marked `revoked`, with the refusal's reason, where it
@@ -1466,9 +1468,10 @@ The **stop stays owed** until the assignment's record holds its completion tuple
 the assignments that a refusal or a retirement names (not those of a verdict whose record was finished,
 which owes its report alone) and each lower epoch of a run that a higher one was assigned. The launcher
 is told at once and again once per stop timeout, so that a new launcher incarnation has it. Which stops are
-owed is held in memory. A worker that starts reads the stored refusals and retirements once, and of each
-run with an unfinished record its refusals and its assignments; it reads no record of an assignment for
-this.
+owed is held in memory. A worker that starts reads the stored refusals and retirements, and of each run with
+an unfinished record its refusals and its assignments; it reads no record of an assignment for this. Once is
+enough where all of it could be read. While some of it cannot, the worker looks again once per stop timeout,
+also when nothing it knows of is owed.
 
 No process of the product keeps this directory's assignments, permits or refusals yet: a worker still checks a
 resumed assignment's predecessor as [below](#the-workers-records), starts an engine without a request,

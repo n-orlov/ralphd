@@ -472,7 +472,11 @@ class WorkerRecords:
         self._owed: dict[str, OwedStop] = {}  # assignment -> the stop that is owed of it
         self._unrevoked: set[str] = set()  # those of them whose permit may not say so yet
         self._owed_lower: set[str] = set()  # the runs whose lower epochs are still to be looked up
-        self._owed_found = False  # whether every refusal stored before this process was read
+        # whether every refusal was read that is stored and that this process did not take itself
+        self._owed_found = False
+        # whether the last `owed_stops` could not read all of what may be owed: a stop it does not say
+        # may be owed, and it is to be asked again
+        self.owed_unread = False
         self._evidence_synced = False  # whether this process made the logged entries durable
         self._evidence: dict[int, _Entry] = {}  # id -> its facts
         self._same: dict[str, set[int]] = {}  # `_sameness` -> the ids of its entries
@@ -1191,7 +1195,10 @@ class WorkerRecords:
             raise RecordConflict(f"assignment {assigned['assignment']} is of an older epoch of its run")
         if self.authority is not None:
             self._owed_lower.add(assigned["run"])  # a lower epoch is owed its stop from that write on
-            self._store_authority(assigned)  # first: the record follows from it
+            try:
+                self._store_authority(assigned)  # first: the record follows from it
+            finally:
+                self._stop_due()  # whatever becomes of the record, and of a write whose outcome is open
         self._see_generation(assigned["generation"])
         path = self._assignment_path(assigned["assignment"])
         held = self._assignment_at(path)  # confirmed, where its facts were void
@@ -1205,8 +1212,6 @@ class WorkerRecords:
                 raise RecordConflict(f"assignment {assigned['assignment']} is recorded otherwise")
             self._confirm_assignment(path, held)
         self._note_change(self._accepted, assigned["assignment"])
-        if self.authority is not None:
-            self._stop_due()
         return held
 
     async def accept(self, frame: Mapping[str, Any]) -> dict[str, Any]:
@@ -1248,15 +1253,19 @@ class WorkerRecords:
             # by what memory holds, which needs no record to be read
             refusal["owes"] = "finished" if self._finished(assignment) else "stop"
         stop = OwedStop(run, epoch, assignment, command or _own_command(assignment), reason)
-        with self.authority.locked() as held:
-            # the one write that names what is refused, before anything that follows from it: disabled, a
-            # permit is changed first, and a crash there leaves a refusal half taken
-            if not seam.enabled("refusal_one_write"):
+        try:
+            with self.authority.locked() as held:
+                # the one write that names what is refused, before anything that follows from it: disabled,
+                # a permit is changed first, and a crash there leaves a refusal half taken
+                if not seam.enabled("refusal_one_write"):
+                    self._revoke(held, stop)
+                found, self._owed_found = self._owed_found, False  # a write that fails may have stored it
+                held.refuse(refusal)
+                self._owed_found = found
+                self._owe(stop)
                 self._revoke(held, stop)
-            held.refuse(refusal)
-            self._owe(stop)
-            self._revoke(held, stop)
-        self._stop_due()
+        finally:
+            self._stop_due()
 
     async def refuse(
         self, kind: str, run: str, epoch: int, assignment: str, reason: str, *,
@@ -1264,7 +1273,8 @@ class WorkerRecords:
     ) -> None:
         """Take a ``verdict``, an ``abort``, with its command id and binding, or a ``stop`` of one
         assignment (P.7.1): one atomic durable write in the authority directory, and then what follows
-        from it. `OSError` or `UnreadableRecord` where the write fails: it counts as not received."""
+        from it. `OSError` or `UnreadableRecord` where the write fails: it counts as not received, and what
+        it stored all the same is found at the next `owed_stops`."""
         await self.serializer.write(
             lambda: self._refuse(kind, run, epoch, assignment, reason, command, binding)
         )
@@ -1279,15 +1289,19 @@ class WorkerRecords:
             "reason": reason,
             "stops": [{"run": one.run, "epoch": one.epoch, "assignment": one.assignment} for one in named],
         }
-        with self.authority.locked() as held:
-            if not seam.enabled("refusal_one_write"):
+        try:
+            with self.authority.locked() as held:
+                if not seam.enabled("refusal_one_write"):
+                    for stop in named:
+                        self._revoke(held, stop)
+                found, self._owed_found = self._owed_found, False  # as in `_refuse`
+                held.retire(retirement)
+                self._owed_found = found
                 for stop in named:
+                    self._owe(stop)
                     self._revoke(held, stop)
-            held.retire(retirement)
-            for stop in named:
-                self._owe(stop)
-                self._revoke(held, stop)
-        self._stop_due()
+        finally:
+            self._stop_due()
 
     async def retire(self, reason: str, stops: Iterable[Mapping[str, Any]]) -> None:
         """Take the installation's retirement with its exact list of stops (`run`, `epoch`,
@@ -1378,12 +1392,14 @@ class WorkerRecords:
             with self.authority.locked() as held:
                 for assignment in sorted(self._unrevoked):
                     self._revoke(held, self._owed[assignment])
+        self.owed_unread = not self._owed_found or bool(self._owed_lower)
         return [self._owed[assignment] for assignment in sorted(self._owed)]
 
     async def owed_stops(self) -> list[OwedStop]:
         """The stops that are owed (P.7.2), each until its record holds its completion tuple: of what
         was refused and of each lower epoch of a run. What follows from a refusal and is not done yet is
-        done first. None without an authority directory."""
+        done first. Where not all that says it could be read, `owed_unread` says so after it. None without an
+        authority directory."""
         if self.authority is None:
             return []
         return await self.serializer.write(self._stops)

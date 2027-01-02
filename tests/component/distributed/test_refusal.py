@@ -312,7 +312,7 @@ async def test_a_verdict_of_a_finished_record_owes_its_report_and_no_stop(tmp_pa
     assert await node.owed() == []
 
 
-@pytest.mark.parametrize("step", ["create_temp", "write", "fsync", "rename_new", "fsync_dir"])
+@pytest.mark.parametrize("step", ["create_temp", "write", "fsync", "rename_new"])
 async def test_a_refusal_whose_write_fails_is_not_taken_and_nothing_follows(tmp_path, step: str) -> None:
     node = await node_of(tmp_path)
     place = str(Path(node.authority.path_of(authority_dir.REFUSAL, NAMES)).parent)
@@ -328,6 +328,36 @@ async def test_a_refusal_whose_write_fails_is_not_taken_and_nothing_follows(tmp_
     await node.records.refuse("stop", RUN, 1, ID, "copy")
     assert await node.owed() == [ID]
     assert node.permit(RUN, ID) == ("revoked", "copy")
+
+
+@pytest.mark.parametrize("name", ["verdict", "abort", "stop", "retirement"])
+async def test_a_refusal_that_stands_though_its_directory_s_sync_failed_is_found_and_followed(
+    tmp_path, name: str
+) -> None:
+    """It is not said to be taken, and nothing rests on it until a look has made it durable. An idle worker
+    makes that look itself: the refusal is not given again here."""
+    case = CASES[name]
+    node = await node_of(tmp_path)
+    task = await running(node)
+    await wait_for_event_async(lambda: node.records._owed_found or None, what="the first look")
+    kind, names = (authority_dir.RETIREMENT, {}) if name == "retirement" else (authority_dir.REFUSAL, NAMES)
+    stored = Path(node.authority.path_of(kind, names))
+    node.fs.failing = lambda step, path: step == "fsync_dir" and path == str(stored.parent) and stored.exists()
+
+    with pytest.raises(OSError, match="no fsync_dir"):
+        await case.give(node)
+    await settled(node)
+    node.fs.live()
+    assert node.launcher.had == []  # a power loss may still take it back
+    assert node.permit(RUN, ID) == ("asked", None)
+    node.clock.advance(STOP_TIMEOUT)
+
+    await told(node, len(case.named))
+    node.fs.power_loss()
+    assert case.taken(node)
+    assert await node.owed() == [assignment for _, assignment in case.named]
+    assert [node.permit(*one) for one in case.named] == [("revoked", case.reason)] * len(case.named)
+    await ended(task)
 
 
 @pytest.mark.parametrize("step", ["create_temp", "write", "fsync", "rename", "fsync_dir"])
@@ -489,6 +519,116 @@ async def test_a_lower_epoch_whose_record_could_not_be_read_at_the_start_is_owed
     path.write_bytes(content)
 
     assert await node.owed() == [ID]
+
+
+async def finish_next(node: Node) -> None:
+    """Assign the run's second epoch and finish it, which leaves the first owed its stop."""
+    await CASES["assignment"].give(node)
+    await node.records.finish(NEXT, {**manifests.completion(1), "assignment": NEXT, "epoch": 2})
+
+
+OWED: dict[str, Callable[[Node], Awaitable[Any]]] = {
+    "refusal": CASES["stop"].give,
+    "retirement": lambda node: node.records.retire("removed", STOPS[:1]),
+    "lower_epoch": finish_next,
+}
+
+
+async def settled(node: Node) -> None:
+    """Until the worker has told a stop or waits for a time to look again: an idle one does neither."""
+    await wait_for_event_async(
+        lambda: bool(node.launcher.had) or node.clock.next_deadline() is not None or None,
+        what="a stop that is told, or a next look",
+    )
+
+
+@pytest.mark.parametrize("name", OWED)
+async def test_a_new_process_tells_what_is_owed_whatever_its_first_look_could_not_read(tmp_path, name: str) -> None:
+    """Each step of the first look fails until that look is over, and then none does. Nothing else happens
+    to the worker: no frame and no refusal wakes it."""
+    node = await node_of(tmp_path / "clean")
+    await OWED[name](node)
+    node.restart()
+    del node.fs.tried[:]
+    assert await node.owed() == [ID]
+    steps = list(dict.fromkeys((step, str(Path(path).relative_to(node.tmp_path))) for step, path in node.fs.tried
+                               if path.startswith(str(node.tmp_path))))
+    read = {step for step, _ in steps}
+    assert {"lstat", "open_read", "list_dir", "fsync_dir"} <= read, steps
+    held_up = 0
+
+    for number, (step, place) in enumerate(steps):
+        node = await node_of(tmp_path / str(number))
+        await OWED[name](node)
+        node.restart()
+        failing = (step, str(node.tmp_path / place))
+        node.fs.failing = lambda tried, path, failing=failing: (tried, path) == failing
+        task = await running(node)
+        await settled(node)
+        node.fs.live()
+
+        if not node.launcher.had:
+            held_up += 1
+            node.clock.advance(STOP_TIMEOUT)
+            await told(node, 1)
+
+        assert node.launcher.told() == [("cancel", ID, f"refusal:{ID}")], failing
+        await ended(task)
+
+    assert held_up > 0  # some step kept the first look from finding it
+
+
+async def test_an_idle_worker_looks_again_once_a_damaged_record_reads(tmp_path) -> None:
+    node = await node_of(tmp_path)
+    await finish_next(node)
+    path = Path(node.records._assignment_path(ID))
+    content = path.read_bytes()
+    path.write_bytes(content[:-2])
+    node.restart()
+    task = await running(node)
+    await settled(node)
+    for _ in range(3):  # and goes on looking while it is so
+        node.clock.advance(STOP_TIMEOUT)
+        await wait_for_event_async(lambda: node.clock.next_deadline() is not None or None, what="a next look")
+    assert node.launcher.had == []
+
+    path.write_bytes(content)
+    node.clock.advance(STOP_TIMEOUT)
+
+    await told(node, 1)
+    assert node.launcher.told() == [("cancel", ID, f"refusal:{ID}")]
+    await ended(task)
+
+
+async def test_a_worker_that_read_all_and_is_owed_nothing_does_not_look_again(tmp_path) -> None:
+    node = await node_of(tmp_path)
+
+    assert await node.launches.send_stops()
+
+    assert node.clock.next_deadline() is None
+
+
+@pytest.mark.parametrize("failing", ["the_record_s_write", "the_sync_of_the_stored_name"])
+async def test_a_lower_epoch_is_told_its_stop_though_accepting_the_higher_one_failed(tmp_path, failing: str) -> None:
+    node = await node_of(tmp_path)
+    task = await running(node)
+    await wait_for_event_async(lambda: node.records._owed_found or None, what="the first look")
+    stored = Path(node.authority.path_of(authority_dir.ASSIGNMENT, {"run": RUN, "assignment": NEXT}))
+    fault = {
+        "the_record_s_write": ("create_temp", str(tmp_path / "state" / "assignments")),
+        "the_sync_of_the_stored_name": ("fsync_dir", str(stored.parent)),
+    }[failing]
+    node.fs.failing = lambda step, path: step == fault[0] and path.startswith(fault[1]) and stored.exists()
+
+    with pytest.raises(OSError, match=f"no {fault[0]}"):
+        await CASES["assignment"].give(node)
+    await settled(node)
+    node.fs.live()
+    node.clock.advance(STOP_TIMEOUT)
+
+    await told(node, 1)
+    assert node.launcher.told()[0] == ("cancel", ID, f"refusal:{ID}")
+    await ended(task)
 
 
 async def test_a_refusal_withdraws_the_start(tmp_path) -> None:

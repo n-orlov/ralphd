@@ -16,7 +16,8 @@ nothing and is looked at again once per `look_again`, the stop timeout.
 With an authority directory it also tells the launcher each stop that is owed (`WorkerRecords.owed_stops`,
 PRD P.7.2): the start is withdrawn, and the launcher is sent a ``cancel``, or for a ``live`` record a
 ``stop``. It stays owed until its record holds its completion tuple, and is told again once per
-`look_again`, so that a new launcher incarnation has it [``stop_owed``].
+`look_again`, so that a new launcher incarnation has it [``stop_owed``]. While not all that says what is
+owed can be read, that is looked at again as often, also when nothing is known to be owed.
 """
 
 from __future__ import annotations
@@ -67,7 +68,7 @@ class Launches:
         self._taken: set[str] = set()  # those the launcher answered since they were granted
         self._wake = asyncio.Event()
         self._told: set[str] = set()  # the owed stops the launcher has had since the last look
-        self._tell: Timer | None = None  # of the next telling of them
+        self._tell: Timer | None = None  # of the next telling of them, and look for more
         # assignment -> how many stops the launcher did not act on, each with an id of its own
         self._unacted: dict[str, int] = {}
         store.stop_due = self._wake.set
@@ -153,7 +154,8 @@ class Launches:
             self.revoke(stop.assignment)  # the start is withdrawn
             if stop.assignment not in self._told:
                 done = await self._stop(stop) and done
-        if owed and self._tell is None:
+        # what could not be read may owe one too: with nothing to tell, nothing else would look again
+        if (owed or self.store.owed_unread) and self._tell is None:
             self._tell = self.clock.call_later(self.look_again, self._tell_again)
         return done
 
