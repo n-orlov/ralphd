@@ -11755,14 +11755,18 @@ class LoopSupervisor:
             lines.append("  dependents: "
                          + (", ".join(e["dependents"]) or "(none)"))
         first = entries[0]["taskId"] if entries else "<task>"
+        ruled = next((f" --petition {r['id']}" for r in self.run.read_tasks()
+                      .get(petitions.PETITIONS_KEY) or []
+                      if r["task"] == first
+                      and r["state"] == petitions.PETITION_OPEN), "")
         lines += [
             "",
             "Answer with one of:",
-            f"  ralphctl amend {run_id} --waive {first} <reason>"
+            f"  ralphctl amend {run_id} --waive {first} <reason>{ruled}"
             f"  (waive the petitioned task; its dependents are unblocked)",
             f"  ralphctl amend {run_id} {first} --status validated|skipped "
-            "<reason>  (rule the task's status)",
-            f"  ralphctl amend {run_id} {first} --reopen --file <ruling>"
+            f"<reason>{ruled}  (rule the task's status)",
+            f"  ralphctl amend {run_id} {first} --reopen --file <ruling>{ruled}"
             "  (replace its criteria and move it back to pending)",
             f"then run a bare `ralphctl answer {run_id}` (no options) so "
             "the run re-reads the plan. A ruling recorded with `ralphctl "
@@ -25657,8 +25661,11 @@ class LoopSupervisor:
         # which, since GH #209 defect 6, that method does at this very
         # boundary (a few lines earlier in `_step_review`), so the filter
         # below costs a live status ruling nothing.
+        # `as-written` is left out for the same reason: its text is why the
+        # task is done again, and the criteria stay.
         entries = [e for e in state.amendment_entries(CONFIG_DIR)
-                   if e.get("mode") != state.AMENDMENT_MODE_STATUS]
+                   if e.get("mode") not in (state.AMENDMENT_MODE_STATUS,
+                                            state.AMENDMENT_MODE_AS_WRITTEN)]
         # v0.42 B.3: a `mode: reopen` ruling binds a judge only once the
         # engine APPLIED it (its text is then the task's criteria of
         # record). A refused one (the task was not failed/petitioned) changed
@@ -25690,16 +25697,21 @@ class LoopSupervisor:
         # the operator's current word on it; every earlier entry on that
         # same target was superseded by it. `amendment_entries` returns
         # oldest first (its own contract), so the last index wins.
-        def target_key(e: dict) -> tuple[str, str]:
+        # A ruling on one clause leaves the rest standing: it takes the place
+        # of an earlier one on that clause only, and a later ruling on the
+        # whole task takes the place of both.
+        def target_key(e: dict) -> tuple[str, str, str | None]:
             if e.get("scope") == "wave":
-                return ("wave", "")
-            return ("task", str(e.get("taskId")))
+                return ("wave", "", None)
+            return ("task", str(e.get("taskId")), e.get("clause"))
 
-        latest_on_target: dict[tuple[str, str], int] = {}
+        latest_on_target: dict[tuple, int] = {}
         for i, e in enumerate(entries):
             latest_on_target[target_key(e)] = i
         for i, e in enumerate(entries):
-            if latest_on_target[target_key(e)] != i:
+            key = target_key(e)
+            if i < max(latest_on_target[key],
+                       latest_on_target.get((*key[:2], None), -1)):
                 superseded.append((e, "replaced"))
                 continue
             # Task 018 (D.8, #196): a wave-scoped entry has no task id a
@@ -25810,7 +25822,7 @@ class LoopSupervisor:
 
         A run with no `tasks.json` at all yet (`TasksRead.present` False)
         has no plan for an id to be absent FROM -- exactly
-        `_amend_echo_target_or_die`'s own carve-out -- so every entry is
+        `_amend_task`'s own carve-out -- so every entry is
         treated as belonging to the plan in that case, never orphaned.
 
         Task 018 (D.8, #196): an entry whose `taskId` is the reserved
@@ -25869,7 +25881,7 @@ class LoopSupervisor:
                     "see `ralphctl amend --list` for the orphaned state.")
 
         def render(e: dict) -> str:
-            kind = "WAIVE" if e.get("waive") else "REPLACE"
+            kind = state.amendment_effect(e)
             if e.get("scope") == "wave":
                 subject = "wave-scoped ruling"
             else:
@@ -25924,7 +25936,9 @@ class LoopSupervisor:
              "that task's successCriteria is satisfied as a matter of "
              "operator decision, full stop; a `REPLACE` ruling means the "
              "text below REPLACES that task's successCriteria for the "
-             f"purpose of this {decision}. Do not demand independent "
+             f"purpose of this {decision}. One that names ONE CLAUSE "
+             "changes or waives that clause alone: the others stand. "
+             "Do not demand independent "
              "justification for why the operator is entitled to grant "
              "either kind, and do not let a worker's own claim about a task "
              "substitute for one of these -- only a ruling actually found "
@@ -27154,9 +27168,10 @@ class LoopSupervisor:
             text += ("\n### Operator amendments\n\nWritten by the operator "
                      "on the host, where nothing this run executes can write. "
                      "Each one binds this task: `WAIVE` waives what it names, "
-                     "`REPLACE` replaces the criteria with its text.\n")
+                     "`REPLACE` replaces the criteria with its text; one that "
+                     "names ONE CLAUSE does so for that clause alone.\n")
         for e in amendments:
-            kind = "WAIVE" if e.get("waive") else "REPLACE"
+            kind = state.amendment_effect(e)
             subject = ("wave-wide" if e.get("scope") == "wave"
                        else f"task {e.get('taskId')}")
             text += (f"\n- **{subject}** ({kind}, recorded {e.get('ts')}): "

@@ -103,6 +103,12 @@ def test_a_status_ruling_alone_never_settles_the_petition(tmp_path, cfg_dir):
     _check_every_view_agrees_unsettled(sup)
 
 
+def test_a_waiver_of_one_clause_never_settles_the_petition(tmp_path, cfg_dir):
+    sup = _sup(tmp_path, [_petitioned(), _dependent()])
+    write_amendment(cfg_dir, "001", "no viewer", waive=True, clause="a clause")
+    _check_every_view_agrees_unsettled(sup)
+
+
 def test_a_status_ruling_before_the_waiver_changes_nothing(tmp_path, cfg_dir):
     sup = _sup(tmp_path, [_petitioned(), _dependent()])
     write_amendment(cfg_dir, "001", "restating the state", status="petitioned")

@@ -39,7 +39,6 @@ SPEC §10  # area: cli
 SPEC §10.1  # area: cli
 SPEC §10.2  # area: cli
 SPEC §10.3  # area: cli
-SPEC §10.4  # area: cli
 SPEC §10.5  # area: cli
 SPEC §10.6  # area: cli
 SPEC §10.7  # area: cli

@@ -25,7 +25,7 @@ import json
 
 import pytest
 
-from ralphd.engine import transitions
+from ralphd.engine import petitions, transitions
 from ralphd.engine.runner import IterationResult
 from tests.conftest import ScriptedRunner, attach_runner, make_supervisor
 from tests.event_wait import scaled
@@ -199,6 +199,22 @@ def test_a_fruitless_episode_parks_awaiting_input_without_routing_to_review(tmp_
                    f"ralphctl amend {sup.cfg.run_id} {HELD} --status "
                    "validated|skipped"):
         assert needle in text, (needle, text)
+
+
+def test_the_question_s_commands_name_the_petition(tmp_path):
+    """v0.46 R3.5: `amend` refuses a task with an open petition without it."""
+    sup = _supervisor(tmp_path)
+    doc = sup.run.read_tasks()
+    filed = petitions.file_petition(
+        doc, approach=1, task_id=HELD, obligation=OBLIGATION,
+        ptype="environmental", evidence=EVIDENCE)
+    sup.run.write_tasks(doc)
+    text = sup._petition_hold_question_text(
+        [{"taskId": HELD, "title": "", "petition": None, "dependents": []}])
+    commands = [ln for ln in text.splitlines()
+                if ln.startswith("  ralphctl amend")]
+    assert len(commands) == 3
+    assert all(f" --petition {filed['id']}  (" in ln for ln in commands)
 
 
 def test_a_hold_the_adjudication_leaves_unchanged_parks(tmp_path):

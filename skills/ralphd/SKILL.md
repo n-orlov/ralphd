@@ -132,7 +132,10 @@ What to do for each event type:
   With the reason `petition` it is no parked run either: a worker found its task (`task`)
   impossible as written, the task waits for your ruling and the others go on. Read the
   petition in `petitions` of the run's `tasks.json`, then rule on the task with
-  `ralphctl amend <run> <task>` (`--waive`, `--reopen --file F`, or `--status`).
+  `ralphctl amend <run> <task> --petition <id>` and your decision: `"new criteria"`,
+  `--clause "old" "new"`, `--waive "reason"`, `--reopen "reason"` to have it done as
+  written, or `--status validated|skipped`. Without the id the command is refused and
+  prints itself with it.
 - `task_failed`: `ralphctl tasks <run>` (`task` names it, when given); redirect with `ralphctl steer <run>` if the run does not recover.
 - `plan_rejected`: `ralphctl docs <run>`; the planner normally revises by itself, else `ralphctl steer <run>`.
 - `review_rejected`: `ralphctl docs <run>` for the findings; the run cures them itself, and `ralphctl rule <run> --file F` records a ruling on a wrong one.
@@ -283,7 +286,7 @@ network and workspace, and let them correct you.
 ralphctl steer <run> --file steer-003.txt --name budget-cut
 ralphctl steer <run> --list            # pending and applied, works after the container is gone
 ralphctl budget <run> +200             # top up iterations in flight
-ralphctl amend <run> ...               # record a ruling review must honour
+ralphctl amend <run> <task> ...        # rule on a task; --help shows the forms
 ```
 
 Steering is consumed at the next iteration boundary (`steering.received` →
@@ -319,8 +322,8 @@ and a park that names the task (`inputQuestion.tasks` on a `dead_end` park,
 `inputQuestion.heldTasks` on a `petition_hold` park) is released by the reopen
 itself, so no bare `answer` follows; reopening a task the park does not name
 leaves the run parked, so `answer` it (or `ralphctl abort` it, which needs no
-answer). `--reopen` takes only a task id and `--file`, and is refused, naming the
-status, for any other status. Edit the plan through `steer` or `amend --reopen`,
+answer). `--reopen "<reason>"` does the same and keeps the criteria. Both also take a
+`skipped` task and are refused, naming the status, for any other. Edit the plan through `steer` or `amend --reopen`,
 never by hand in `tasks.json`: the engine's own record is authoritative and
 overwrites a host edit. The overwrite is not silent: the engine's next plan
 write emits a `plan.external_edit_refused` event (in the run's `events.jsonl`)

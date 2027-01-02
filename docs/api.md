@@ -779,10 +779,13 @@ status, else `422`) and `reason` (optional, the justification a `failed ->
 skipped` ruling needs). The engine reads its own authoritative record and asks
 the same `state.task_status_change_refusal` it applies a recorded ruling with,
 so the answer is the engine's own: `{"taskId", "status", "authoritative",
-"found", "current", "allowed", "reason"}`, where `authoritative` is `true` (the
+"found", "current", "allowed", "reason", "planned", "petitions"}`, where `authoritative` is `true` (the
 record was read current, or no record exists yet), `found` says whether the
 record holds the id, `current` is the task's `status` value verbatim, and
-`reason` is `""` when allowed and the refusal's text otherwise. An id the record
+`reason` is `""` when allowed and the refusal's text otherwise. `planned` says
+whether there is a plan, `petitions` holds the run's petitions without their
+evidence, and for a task that the record holds `task` has its `id`, `title`,
+`status` and `successCriteria`. An id the record
 does not hold answers `200` with `found: false` and `current: null`; a task
 whose `status` is `null` (or any other non-string) answers `found: true`,
 `allowed: false` and `reason: "illegal transition"`, exactly as the applier
@@ -791,8 +794,8 @@ parse, is not UTF-8 text, is not a record object with a task list, or cannot be
 read; including when only a last-good copy of an earlier read is available) the
 route answers `503` (`task record unreadable`) instead of deciding from stale
 or missing data. It writes nothing and emits nothing, not even the task
-reader's `.tasks-last-good.json` cache. `ralphctl amend --status` calls it when
-the host cannot read `record/` (docs/cli.md).
+reader's `.tasks-last-good.json` cache. `ralphctl amend` checks every ruling on a
+task against it when the host cannot read `record/` (docs/cli.md).
 
 ### `GET /iterations`
 Array of every iteration's `meta.json` (number, phase, approach, model, timestamps,
@@ -977,7 +980,7 @@ then follows. When the engine process's job ends in the `exhausted` hold (resuma
 | `input.reminder` | one reminder of a parked run: `items`, the ids of what waits (the parked question's `questionId`). The first comes `input_timeout_min` after the park began, each further gap is twice the one before it, up to 24 hours (every 24 hours with `0`) |
 | `input.timed_out` | written by engines before v0.46 only, when a park's expiry passed: `outcome`, `judge`, `trigger`, `approach`, `maxApproaches`, `expiresAt` and the timeout (and `planPhase`). Readers of old event logs still accept it |
 | `input.answered` | `LoopSupervisor.answer` accepted an answer to an `awaiting_input` question (v0.36 requirement C; `POST /answer`, `ralphctl answer` or the hub panel). On a findings question: `outcome` (`"verified"` \| `"cure"` \| `"next_approach"`), `judge`, `approach`, `waived` / `accepted` (finding ids), `cureRounds`, `approachesGranted`, `waiverFiles`, `rulingFile`, `closedFindings` with the outcome `next_approach` (and `planPhase` when the question was a phase gate's, `trigger: "last_cure_pass"` when the question was that park's (v0.43 A.8)), emitted once after the waivers and the note's ruling were written and `status.json`'s `inputAnswer` was persisted, just before the park is released. On a `petition_hold` park: `outcome: "petition_hold_released"`, `kind: "petition_hold"`, `approach`, `heldTaskIds`; on a `verified_unchanged` park: `outcome: "verified_unchanged_released"`, `kind: "verified_unchanged"`, `approach` -- and nothing else but the question's `questionId` and `rulingFile` (v0.42 B.5, present only when the answer carried a note, which is then recorded as a ruling): they write no waiver and no `inputAnswer`, so the event is emitted first, then `resume()` clears the park (`run.unpaused`) and the loop re-enters `worker` / `review` / `verdict_gate`. A `secret` park's own payload is `outcome: "secret_handled"`, `kind: "secret"`, `approach`, `baseSha` (and `rulingFile` the same way). Each of these payloads, and a findings answer's, also carries `questionId`, the question it answers, and `principal` when the `POST /answer` named one |
-| `task.reopened` | an operator `amend --reopen` ruling took effect (v0.42 B.3): `taskId`, `previous` (`failed` or `petitioned`), `status: "pending"`, `source: "operator"`, `file` (the ruling), `approach`, `oldCriteria`, `newCriteria`. Emitted once per ruling. A reopen of a task in another status emits `amendment.refused` (`mode: "reopen"`) instead |
+| `task.reopened` | an operator `amend --reopen` ruling took effect (v0.42 B.3): `taskId`, `previous` (`failed`, `petitioned` or `skipped`), `status: "pending"`, `source: "operator"`, `file` (the ruling), `approach`, `oldCriteria`, `newCriteria`. Emitted once per ruling. A reopen of a task in another status emits `amendment.refused` (`mode: "reopen"`) instead |
 | `plan.external_edit_refused` | the `tasks.json` view was edited out of band and a plan write restored it (v0.42 B.3.2): `message` (names `steer` and `amend --reopen`), `taskIds`, `viewReadable`. Nothing is emitted for an ordinary refresh |
 | `task.dependents_repointed` | a single steer `task-insert` that `supersedes` exactly one `failed` or `petitioned` task took over that task's dependents (v0.43 A.6): `successor`, `superseded`, `taskIds` (the re-pointed dependents), `source` (`"steer-replacement"`; an engine before 0.46 also wrote `"resolver-replacement"`). Emitted once the insert landed; never when nothing was re-pointed |
 | `task.petition_superseded` | the engine skipped a `petitioned` task a `validated` task supersedes (v0.42 B.1): `taskId`, `successor`, `redirected` (the tasks whose `dependsOn` was re-pointed to `successor`), `source` (`"engine-supersession"`). The skipped task carries `supersededBy`. Never emitted without a validated successor |

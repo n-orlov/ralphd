@@ -319,7 +319,7 @@ def _planned(ctl) -> None:
     rdir = ctl.registry / "runs" / RUN
     rdir.mkdir(parents=True)
     (rdir / "tasks.json").write_text(json.dumps({"tasks": [
-        {"id": "001", "title": "one", "status": "failed"}, {"id": "002", "title": "two", "status": "pending"}]}))
+        {"id": "001", "title": "one", "status": "petitioned"}, {"id": "002", "title": "two", "status": "pending"}]}))
 
 
 def _amend(ctl, kind: str):

@@ -238,7 +238,7 @@ def test_an_amendment_is_recorded_and_exits_0(ctl, run, opened, tmp_path, ruling
     ruling_file = tmp_path / "ruling.md"
     ruling_file.write_text("the replacement criteria\n")
     (ctl.registry / "runs" / RUN / "tasks.json").write_text(json.dumps(
-        {"tasks": [{"id": "001", "title": "the task on disk", "status": "failed"}]}))
+        {"tasks": [{"id": "001", "title": "the task on disk", "status": "petitioned"}]}))
 
     res = ctl.run("amend", RUN, *(str(ruling_file) if a == "RULING" else a for a in ruling))
 

@@ -281,11 +281,10 @@ PATH_EXEMPTIONS: _Table = {
         "run_root(args.run_id).is_dir": _RUN_ITSELF,
         "_cfg_path.is_file": _CONFIG,
         "_secrets_dir.is_dir": _CONFIG},
-    ("cli/main.py", "_amend_authoritative_task"): {
+    ("cli/main.py", "_amend_authoritative_record"): {
         "task_record_dir(run_id).is_dir": _CONFIG,
         "os.stat()": "passed on to stat the task record in the config directory"},
-    ("cli/main.py", "_amend_status_door_check"): {"cfg_path.is_file": _CONFIG},
-    ("cli/main.py", "cmd_amend"): {"Path(args.file).read_text": _OPERATOR},
+    ("cli/main.py", "_amend_basis"): {"cfg_path.is_file": _CONFIG},
     ("cli/main.py", "cmd_stop"): {"run_root(args.run_id).exists": _RUN_ITSELF},
     ("cli/main.py", "remove_run_state"): {
         "shutil.rmtree(run_root(run_id))": "deletes the run directory; rmtree follows no link",

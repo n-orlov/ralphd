@@ -1601,17 +1601,31 @@ def _masked(text: str) -> str:
     return text
 
 
-def _sentences(text: str, *, keep_fragment: bool = True) -> list[str]:
-    """The sentences of `text`, stripped of their end marks. With
-    `keep_fragment=False` a last piece that ends in no mark is dropped."""
-    found: list[str] = []
-    start = 0
-    for end in _SENTENCE_END_RE.finditer(_masked(text)):
-        found.append(text[start:end.start()])
-        start = end.end()
+def _narrowed(text: str, start: int, end: int) -> tuple[int, int]:
+    """The span without the white space at its ends."""
+    piece = text[start:end]
+    start += len(piece) - len(piece.lstrip())
+    return start, start + len(piece.strip())
+
+
+def _sentence_spans(text: str, start: int, end: int, *,
+                    keep_fragment: bool = True) -> list[tuple[int, int]]:
+    """The spans of the sentences of `text[start:end]`, without their end
+    marks. With `keep_fragment=False` a last piece that ends in no mark is
+    dropped."""
+    found: list[tuple[int, int]] = []
+    at = start
+    for mark in _SENTENCE_END_RE.finditer(_masked(text[start:end])):
+        found.append((at, start + mark.start()))
+        at = start + mark.end()
     if keep_fragment:
-        found.append(text[start:])
-    return [s.strip() for s in found if s.strip()]
+        found.append((at, end))
+    spans = [_narrowed(text, *span) for span in found]
+    return [(s, e) for s, e in spans if e > s]
+
+
+def _sentences(text: str) -> list[str]:
+    return [text[s:e] for s, e in _sentence_spans(text, 0, len(text))]
 
 
 def _inline_markers(text: str) -> list[tuple[int, int]]:
@@ -1628,10 +1642,11 @@ def _inline_markers(text: str) -> list[tuple[int, int]]:
     return spans if len(spans) >= 2 else []
 
 
-def _list_parts(criteria: str) -> tuple[str, list[str], str] | None:
-    """`(text before, items, text after)` when `criteria` holds a list with
-    markers, else None. A line that is not indented and follows a blank line
-    ends a line list; any other line belongs to the item above it."""
+def _list_spans(criteria: str) -> tuple[
+        tuple[int, int], list[tuple[int, int]], tuple[int, int]] | None:
+    """The spans of `(text before, items, text after)` when `criteria` holds
+    a list with markers, else None. A line that is not indented and follows a
+    blank line ends a line list; any other line belongs to the item above it."""
     markers = list(_LINE_MARKER_RE.finditer(_masked(criteria)))
     if markers:
         indent = min(len(m.group(1)) for m in markers)
@@ -1642,27 +1657,85 @@ def _list_parts(criteria: str) -> tuple[str, list[str], str] | None:
         spans = _inline_markers(criteria)
     if not spans:
         return None
-    ends = [start for start, _ in spans[1:]] + [len(criteria)]
-    items = [criteria[after:end].strip() for (_, after), end in zip(spans, ends)]
-    trailing = ""
+    size = len(criteria)
+    ends = [start for start, _ in spans[1:]] + [size]
+    items = [_narrowed(criteria, after, end)
+             for (_, after), end in zip(spans, ends)]
+    trailing = (size, size)
     if len(markers) >= 2:
-        split = re.split(r"\n[ \t]*\n(?=\S)", items[-1], maxsplit=1)
-        if len(split) == 2:
-            items[-1], trailing = split
-    return criteria[:spans[0][0]].strip(), items, trailing
+        start, end = items[-1]
+        gap = re.search(r"\n[ \t]*\n(?=\S)", criteria[start:end])
+        if gap:
+            items[-1] = (start, start + gap.start())
+            trailing = (start + gap.end(), end)
+    return _narrowed(criteria, 0, spans[0][0]), items, trailing
+
+
+def _list_parts(criteria: str) -> tuple[str, list[str], str] | None:
+    """`_list_spans`, as text."""
+    parts = _list_spans(criteria)
+    if parts is None:
+        return None
+    (b0, b1), items, (a0, a1) = parts
+    return criteria[b0:b1], [criteria[s:e] for s, e in items], criteria[a0:a1]
+
+
+def _clause_spans(criteria: str) -> list[tuple[int, int]]:
+    """Where the things to check in `criteria` stand: one span per item of a
+    list with markers (its sentences are not counted again), one per sentence
+    of other text. The words that only lead into a list count as nothing."""
+    parts = _list_spans(criteria)
+    if parts is None:
+        return _sentence_spans(criteria, 0, len(criteria))
+    before, items, after = parts
+    return (_sentence_spans(criteria, *before, keep_fragment=False)
+            + [(s, s + len(criteria[s:e].rstrip(" .;,"))) for s, e in items]
+            + _sentence_spans(criteria, *after))
 
 
 def _checkable_clauses(criteria: str) -> list[str]:
-    """The things to check in `criteria`: one per item of a list with markers
-    (its sentences are not counted again), one per sentence of other text.
-    The words that only lead into a list count as nothing."""
-    parts = _list_parts(criteria)
-    if parts is None:
-        return _sentences(criteria)
-    before, items, after = parts
-    return (_sentences(before, keep_fragment=False)
-            + [item.rstrip(" .;,") for item in items]
-            + _sentences(after))
+    return [criteria[s:e] for s, e in _clause_spans(criteria)]
+
+
+# -- the one clause that `ralphctl amend --clause` names ---------------------
+
+_CLAUSE_END_MARKS = " .!?;,"
+
+
+def same_clause_key(clause: str) -> str:
+    """What two spellings of one clause share: everything but its white space
+    and the marks that end it."""
+    return " ".join(clause.split()).rstrip(_CLAUSE_END_MARKS)
+
+
+def clauses_of(criteria: str) -> list[str]:
+    """The clauses a ruling can name, each on one line."""
+    return [" ".join(c.split()) for c in _checkable_clauses(criteria)]
+
+
+def clause_positions(criteria: str, clause: str) -> list[tuple[int, int]]:
+    """Where `clause` stands in `criteria` as one whole clause."""
+    key = same_clause_key(clause)
+    return [(s, e) for s, e in _clause_spans(criteria)
+            if key and same_clause_key(criteria[s:e]) == key]
+
+
+def replace_clause(criteria: str, clause: str, new: str) -> str | None:
+    """`criteria` with the one clause replaced by `new` and the rest as it
+    stands; None unless `clause` is one whole clause that occurs once."""
+    found = clause_positions(criteria, clause)
+    if len(found) != 1:
+        return None
+    (start, end), new = found[0], new.strip()
+    if criteria[end:end + 1] and criteria[end] in _CLAUSE_END_MARKS.strip():
+        new = new.rstrip(_CLAUSE_END_MARKS)
+    return criteria[:start] + new + criteria[end:]
+
+
+def criteria_lint(task_id: str, criteria: str) -> list[str]:
+    """What the plan's lint says about one task's criteria alone."""
+    return lint_proposal({"tasks": [
+        {"id": task_id, "title": "", "successCriteria": criteria}]})
 
 
 def _clause_count_overrun(criteria: str) -> tuple[int, str] | None:

@@ -94,7 +94,7 @@ anything new:
   `input_timeout_min`, `spend_caps`). A live change that writes no `job.yaml`
   key is recorded by the engine's `budget_changed` events alone.
 - **Amendment.** Each ruling [`amend`](#ralphctl-amend-run-id-task-id-text)
-  records (a replacement, `--waive`, `--status`, `--wave`, `--reopen`) has a
+  records (a replacement, `--clause`, `--waive`, `--status`, `--wave`, `--reopen`) has a
   `principal:` header line, which `--repoint` keeps.
 
 ## Reaching a run's engine
@@ -2667,57 +2667,74 @@ See [Settings of things that are gone](#settings-of-things-that-are-gone).
 
 ### `ralphctl amend <run-id> <task-id> [text]`
 
-Record an **operator ruling** — a waiver or a replacement of one task's
-`successCriteria` — that the review phase must honour (task 028, #26). For
-when a PRD criterion turns out to be impossible mid-run, or a scope call only
-the operator can make, and the run has no other way to change a verdict:
-steering can redirect what the *worker* does next, but review and verify are
-deliberately outside `STEERING_ACTIONABLE_PHASES` — a steering message never
-reaches them — so without this verb a run just burns every remaining approach
-re-failing the same finding.
+Record your **ruling** on a task. This is the one channel for rulings about
+tasks, and it is how a worker's petition is answered. A steering message never
+reaches the review or the verifier; a ruling does.
+
+| Command | Meaning | Status it takes |
+|---------|---------|-----------------|
+| `amend RUN TASK "new criteria"` | these are the criteria now | any |
+| `amend RUN TASK --clause "old clause" "new clause"` | this one clause changes, the others stay | any |
+| `amend RUN TASK --clause "old clause" --waive "reason"` | this one clause is waived, the others stay | any |
+| `amend RUN TASK --waive "reason"` | the whole task is waived | any |
+| `amend RUN TASK --reopen "reason"` | do it again as it is written | `failed`, `petitioned`, `skipped` |
+| `amend RUN TASK --reopen --file <f>` | do it again by the new criteria in the file | `failed`, `petitioned`, `skipped` |
+| `amend RUN TASK --status validated` or `skipped` | move the task there; the reason is optional | `petitioned` |
 
 | Option | Meaning |
 |--------|---------|
-| `--waive` | a full waiver: that task's criteria are satisfied by operator decision, not a text replacement |
-| `--status <status>` | record a status ruling instead (task 006/029, #26 requirement E; every declared status except the engine-forced `superseded`) — see below |
-| `--approach N` | stamp this ruling as recorded against approach N (task 036, #168) instead of the run's own current approach — see below |
-| `--force` | write even though `task-id` is not in this run's current plan (task 036, #168) — see below |
-| `--wave` | record a **wave-scoped** ruling instead of a task-scoped one — carries no task id at all; see below (task 017, D.7, #196) |
-| `--repoint SEQ` | re-point an already-recorded ruling (its `SEQ`, as shown by `--list`) to a new target instead of recording a new one — see below (task 021, D.12, #196) |
-| `--to TASK_ID` | the new task-id target for `--repoint`; combine with `--wave` instead to re-point onto the wave scope |
-| `--file <f>` | read the ruling text from a file instead of the trailing argument |
+| `--petition ID` | the petition that the ruling answers (`P3`); required for a task that has an open one |
+| `--file <f>` | read the text (criteria, clause or reason) from a file instead of the trailing argument |
+| `--approach N` | stamp the ruling with approach N instead of the run's own current approach; for a task, one that is over is refused |
+| `--force` | record new criteria or a `--waive` for the judges although the task is not in the plan; it overrides no other check |
+| `--wave` | record a **wave-scoped** ruling, which names no task; see below |
+| `--repoint SEQ` | give a recorded ruling (its `SEQ` in `--list`) another target; see below |
+| `--to TASK_ID` | the new task of `--repoint`; use `--wave` instead for the wave |
 | `--list` | **show** this run's recorded rulings instead of recording one |
 
-Text comes from the trailing positional argument, `--file <f>`, or stdin — the
-same three-way choice as `steer`. For a criteria ruling (the default, or
-`--waive`), that text is required and non-empty.
+New criteria, a changed clause and a waiver bind the verifier, the review and the
+verdict gate from their next prompt on. `--reopen` and `--status` also move the
+task, as the sections on them say.
+
+The text is the trailing argument, `--file <f>` or stdin, and may not be empty
+(`--status` needs none, and `--reopen` reads no stdin).
+
+**A ruling is bound.** Its file names the approach, the task, the petition and,
+with `--clause`, the clause. For a task with an open petition a command without
+`--petition` is refused, and prints itself with the right id, ready to run.
+
+**`--clause`** takes one whole clause of the task's criteria: an item of a
+marked list, or else a sentence. White space and the mark at its end do not
+count; everything else does. The clause must occur there once. Otherwise the
+command prints the task's clauses and records nothing.
+
+**What is refused** exits `2` with the reason and records nothing: a petition
+that is closed already or is about another task, an approach that is over, a task
+that is not in the plan, a clause that is not there once, and a status that the
+form does not take. The engine checks the ruling again when it applies it.
+
+**A repeated command** records nothing new and exits `0`: it says that the ruling
+was already applied, or already recorded while the engine has not applied it yet,
+and names its file. The same words are a new ruling when they answer another
+petition, when the task has failed again since they were applied, or when another
+ruling on the task came between. Two commands at the same time get a file each.
+
+**Your text is never refused for how it is worded.** If new criteria break a rule
+of the plan's lint, the command prints a note and records them as they are.
+
+**What the checks read.** The command first prints the task's title and status. It
+reads the run's [task record](#where-task-status-lives), or asks the live engine
+(`GET /tasks/<id>/status-ruling`, read-only) while that holds the record. When the
+record cannot be read and no engine answers, as after a killed container, every
+form but `--status` is checked against the run dir's copy, and the command says
+so. A run that has no plan yet takes new criteria and a `--waive` for any id.
 
 A ruling is recorded on the host, so it needs no engine. For a run without a
 usable [endpoint record](#reaching-a-runs-engine) it is recorded and the command
 exits `0`; only the call that tells the engine at once (`--reopen`) is left out.
-A `--status` or `--reopen` check that has to ask the engine, because the host
-cannot read the task record, still records nothing and exits `4`.
 
-**Before writing anything** (task 036, #168, closing the mis-addressed-ruling
-gap #168 diagnosed), the command reads (never writes) `tasks.json` under the
-run's OWN run dir and echoes `task-id`'s current title and status to stderr —
-so a typo in the id, or a ruling meant for a different task, is visible at
-write time instead of only at review time. When `task-id` is not in the
-current plan at all, the command refuses (exit `2`) unless `--force` is
-given; a run with no `tasks.json` at all yet is not treated as a refusal —
-there is no plan for the id to be absent FROM. The echo/refusal is read-only
-and does not touch the design's unforgeability guarantee below, which is
-entirely about where a ruling gets WRITTEN.
-
-`--approach N` (task 036, #168) stamps `approach: N` in the amendment file's
-fixed header; omitted, the command defaults to the run's own current approach
-read straight from `status.json` (never a value it invents), and if neither
-is available the header simply carries no `approach:` line at all — an old
-entry, or one written before any approach had committed, reads as "the
-approach is unknown" rather than as approach 0. This is the raw materials a
-later review pass uses to scope a ruling to the approach it was actually
-recorded in, rather than reapplying it verbatim to a same-numbered task in a
-fresh replan (#168's incident).
+`--approach` defaults to the approach in `status.json`; if the run has none yet,
+the ruling carries no `approach:` line and counts for the plan it names a task of.
 
 #### `ralphctl amend <run-id> --wave [text]`
 
@@ -2734,7 +2751,8 @@ place. `ralphctl amend <run-id> --list` renders a `SCOPE` column reading
 `"scope": "wave"`/`"scope": "task"` in `--json`), the same `amendment_entries`
 reader every other listing column comes from.
 
-`--wave` is a criteria-ruling target only — it carries the ruling text (or
+`--wave` is a criteria-ruling target only (no `--clause`, `--petition` or
+`--reopen`) — it carries the ruling text (or
 `--file`/stdin) exactly like the default form above, `--waive` still means a
 full waiver rather than a text replacement, and `--approach` still stamps or
 defaults exactly as described above. Combining `--wave` with a task id,
@@ -2758,8 +2776,7 @@ channel. `ralphctl amend <run-id> --list` shows the same fact directly, with
 no event log to parse: a `STATE` column (`_amend_entry_is_orphaned`) reads
 `ORPHANED` for a task-scoped ruling whose `taskId` is absent from this run's
 current `tasks.json` (`_amend_orphaned_task_ids`, the same read-only,
-host-side `read_tasks_doc(persist=False)` `_amend_echo_target_or_die` already
-uses) and `-` otherwise — a wave-scoped ruling is never orphaned (D.7/D.8),
+host-side `read_tasks_doc(persist=False)`) and `-` otherwise — a wave-scoped ruling is never orphaned (D.7/D.8),
 and a run with no `tasks.json` at all yet shows `-` for everything, exactly
 the review-time carve-out. `--json` carries the same fact as a boolean
 `"orphaned"` key on each entry.
@@ -2777,32 +2794,36 @@ text editor. Goes through `engine.state.repoint_amendment` — the same file's
 writer alongside `write_amendment`; `mode:`/`status:`/`approach:`/`ts:` and
 the ruling text are all untouched.
 
+A ruling that was applied cannot be re-pointed, nor can one that answers a
+petition: record a new one (exit `2`, nothing changed). The same goes for a target
+with an open petition, which a ruling has to name, and for a `--clause` ruling
+whose clause is not one clause of the new target's criteria.
+
 `--repoint` is a distinct mode of its own, like `--list`: combining it with a
 task id, text, `--file`, `--waive`, `--status`, `--force` or `--list` is a
 usage error, exit `2`, before any file is touched. It needs EXACTLY one of
 `--to <task-id>`/`--wave` as the new target — neither, or both, is a usage
 error. `--to <task-id>` is refused, exit `2`, naming the id, when that id is
-not in this run's CURRENT plan (`tasks.json`, read the same read-only,
-host-side way `_amend_echo_target_or_die` does) — a re-point must not itself
+not in this run's CURRENT plan — a re-point must not itself
 manufacture a second orphaning; `--wave` carries no such check, mirroring the
 ordinary wave-scoped write path. A `SEQ` with no recorded ruling at all is
 refused, exit `2`, naming the missing sequence number.
 
-#### `ralphctl amend <run-id> <task-id> --reopen --file <ruling>`
+#### `ralphctl amend <run-id> <task-id> --reopen ("<reason>" | --file <ruling>)`
 
-A FOURTH ruling kind (v0.42 B.3): reopen a `failed` or `petitioned` task. It is
-the only path back to `pending` from those two statuses (`amend --status
-pending` is an illegal transition from both, and an edit of `tasks.json` is not
-a path at all, below). `--file` is the task's **replacement criteria**: the
-engine writes it into the task's `successCriteria` with a fresh
-`criteriaFingerprint`/`criteriaOfRecord`, moves the task to `pending`, resets
-its `validationAttempts` to `0` (the spent count stays on the record as
-`priorValidationAttempts`), and drops `failureKind` and `tierLadderExhausted`.
+Do a `failed`, `petitioned` or `skipped` task again (v0.42 B.3). With a reason
+the task is done as it is written: its criteria stay. With `--file` the file is
+the task's **new criteria**: the engine writes it into the task's
+`successCriteria` with a fresh `criteriaFingerprint`/`criteriaOfRecord`. Either
+way it moves the task to `pending`, resets its `validationAttempts` to `0` (the
+spent count stays on the record as `priorValidationAttempts`), and drops
+`failureKind` and `tierLadderExhausted`. No edit of `tasks.json` does that (below).
 A second exhaustion after the reopen is a new dead end and is detected again.
 
 A `--reopen` of a task the park names wakes the parked run itself: a `dead_end` or
 `petition_hold` park that names the reopened task is released, and no bare
-`answer` follows; a park that does not name it stays parked. `ralphctl` records the ruling on the host as `mode: reopen`
+`answer` follows; a park that does not name it stays parked. `ralphctl` records the ruling on the host as `mode: reopen`,
+or `mode: as-written` with a reason
 (the same writer and `--list` listing as every other ruling) and then rings
 `POST /reopen` once, best effort; an engine that cannot be reached applies the
 ruling at its next step boundary or on its next start. A ruling applied on that
@@ -2812,13 +2833,11 @@ once, across restarts too, and ignores one recorded against another approach.
 Review and the peer verdict gate are handed a reopen ruling as the task's
 criteria only once the engine applied it.
 
-`--reopen` takes a task id and `--file` and nothing else (exit `2`: no `--file`,
-no task id, inline text, `--waive`, `--status`, `--wave`, `--list`, `--repoint`).
+`--reopen` takes a task id and a reason or `--file`, not both (exit `2`: neither of
+them, no task id, `--clause`, `--waive`, `--status`, `--wave`, `--list`, `--repoint`).
 On any other status the command is refused, naming the status, and nothing is
 recorded: `ralphctl amend run-1 003 --reopen --file r.md` on a `validated` task
-exits `2` with `reopen refused: task 003 is 'validated' ...`. The decision is
-made on the authoritative task record, like `--status`'s (`--force` records the
-ruling for an id the record does not hold). A ruling the engine itself refuses
+exits `2` with `reopen refused: task 003 is 'validated' ...`. A ruling the engine itself refuses
 when it applies it (the status changed in between) is an `amendment.refused`
 event with `mode: reopen`; a refused ruling changes nothing, so no judge is
 shown it and it does not withdraw an earlier ruling on the task.
@@ -2839,29 +2858,17 @@ The event is on the run's `events.jsonl` (and `ralphctl logs`'s event stream).
 
 #### `ralphctl amend <run-id> <task-id> --status <status> [reason]`
 
-A THIRD ruling kind (task 006/029, #26 requirement E), alongside the
-waiver/replacement above: a typed status ruling the ENGINE itself applies to
-that task's `status` field in `tasks.json`, at load time and at every later
-worker/review step boundary, rather than one that only binds review's
-judgement of successCriteria. Goes through the exact same `write_amendment`
-writer as every other ruling — `status=` instead of `waive=` — there is no
-second writer and no second on-disk shape; the file gets `mode: status` and a
-`status: <status>` header line instead of `mode: waive`/`mode: replace`.
+For a `petitioned` task only (v0.46): the ENGINE itself moves the task's `status`
+field to `validated` or `skipped`, at load time and at every later worker/review
+step boundary. The ruling says nothing about `successCriteria`. Its file has
+`mode: status` and a `status: <status>` header line, and is written by the same
+writer as every other ruling.
 
-`<status>` must be one of `engine.transitions.OPERATOR_RULEABLE_TASK_STATUSES`
-(`pending`, `in-progress`, `awaiting-validation`, `validated`,
-`validation-failed`, `completed`, `failed`, `skipped`, `petitioned`) —
-every declared task status EXCEPT the engine-forced ones
-(`transitions.ENGINE_FORCED_TASK_STATUSES`, today just `superseded`, which
-`state.supersede_task()` writes itself at a spent progress budget; v0.20
-requirement B.1, #156). Anything else is
-rejected right here, on the host, with the full list of legal statuses in the
-error, exit `2` — no file is ever written for a bad status, so a typo can
-never land as an inert file the engine silently ignores. The trailing
-text/`--file`/stdin argument becomes the operator's OPTIONAL reason for a
-status ruling — never required, and never read from stdin when omitted (unlike
-the criteria-ruling path, which blocks on stdin when nothing else is given).
-Combining `--status` with `--waive` is a usage error (exit `2`): a ruling is
+Any other `<status>`, and a task in any other state, is refused with exit `2` and
+no file (`superseded` with the remark that only the engine sets it). To do a dead
+task again use `--reopen`; to go on without it, `--waive`. The trailing text or
+`--file` is an OPTIONAL reason, never read from stdin.
+Combining `--status` with `--waive` or `--clause` is a usage error (exit `2`): a ruling is
 exactly one kind, never two at once.
 
 Applying the ruling to `tasks.json` is NOT this command's job —
@@ -2881,20 +2888,12 @@ every other status move is checked against.
 **The record-time check (v0.38 C.1).** Before it writes anything, `--status`
 loads the run's authoritative task record and asks the engine's own legality
 check (`engine.state.task_status_change_refusal`, the same function the
-engine applies at apply time): the transition table, the operator-ruling exits
-(`petitioned -> validated` and `petitioned -> skipped`, legal in both the base
-and the vigilant table only as an operator ruling; the engine's own form
-re-verification verdict and supersession skip are not rulings and are never
-recorded through `--status`), the `failed -> skipped`
-justification rule, and the un-reopen guard, which an operator ruling on a task
-a cure pass re-opened (`preCureStatuses` in `status.json`) is exempt from
-(`pending -> validated`). An illegal ruling exits `2` with the engine's own
-reason and the task's current status, and **no ruling file is written**. A
-ruling to the status the task already holds is recorded (the engine treats it
-as a no-op). `--force` overrides only the plan-membership check, never this
-one.
+engine applies at apply time). An illegal ruling exits `2` with the engine's own
+reason and the task's current status, and **no ruling file is written**. The
+engine still applies a `--status` ruling that an older `ralphctl` recorded for a
+task in another state, where its transition table takes the move.
 
-**Where task status lives.** Task status is authoritative in
+<a id="where-task-status-lives"></a>**Where task status lives.** Task status is authoritative in
 `~/.ralphd/configs/<run>/record/tasks.json` (the `record/` directory of the
 run's config dir, the engine's protected copy). The run dir's `tasks.json` is a
 **mirror** of that record, kept in sync on every write and what `ralphctl
@@ -2912,7 +2911,7 @@ current and answers `503`, or an answer not marked `authoritative`) `amend` fail
 non-zero exit (`4` unreachable) and records **nothing**. A task the record holds
 with a `null` (or otherwise non-string) status is refused as `illegal
 transition`, never mistaken for an unknown id; an id the record does not hold
-exits `2` unless `--force`, even when the run dir's mirror still names it; retry once the engine
+exits `2`, even when the run dir's mirror still names it; retry once the engine
 answers or the container has exited and released `record/`. A run with no `record/` mount (started before the mount
 existed) is checked against the record the engine keeps in the run dir's
 `.tasks-protected/`, or against the run dir's `tasks.json` when that is the
@@ -2957,17 +2956,19 @@ is told to follow.
 On-disk shape: `config_root(run_id)/amendments/NNN-<task-id>.md`, `NNN`
 assigned monotonically by `ralphctl amend` itself (never supplied by the
 caller), each file a small `task:`/`mode:`/`ts:` header (since v0.42 also
-`tsEpoch:`, the same instant to the sub-second; a
+`tsEpoch:`, the same instant to the sub-second; `approach:`, `petition:` and
+`clause:` lines where the ruling has them; a
 [`principal:`](#principal) line when `RALPHD_PRINCIPAL` named who recorded it) followed by a blank
 line and the ruling text verbatim (`engine.state.write_amendment`/
 `amendment_entries`, the ONE reader/writer pair, mirroring the `steering/`
 convention). `engine.loop`'s `_operator_amendment_review_context()` reads this
 directory directly (never the writable overlay) at every point a review-phase
 prompt is built, and appends every *criteria* ruling found
-(`mode: waive`/`mode: replace`) as a mandatory, unconditional instruction —
+(`mode: waive`/`mode: replace`, and `mode: clause`/`mode: clause-waive`, which
+name one clause and leave the others standing) as a mandatory, unconditional instruction —
 review never has to (and must not) ask why the operator is entitled to grant
-one. A `mode: status` ruling (v0.14, requirement E) is deliberately excluded
-from that context: it changes a task's `status` in `tasks.json`, applied by
+one. A `mode: as-written` ruling changes no criteria and is left out. So is a
+`mode: status` ruling (v0.14, requirement E): it changes a task's `status` in `tasks.json`, applied by
 the ENGINE at load time and at every later worker/review step boundary
 (`LoopSupervisor._apply_operator_status_rulings` →
 `engine.state.apply_amendment_status_rulings`, validated against the
@@ -2983,7 +2984,8 @@ on disk — it always reads `config_root(run_id)/amendments/` directly, live or
 dead run, with a `(no operator rulings recorded)` notice when there are none.
 Unknown run id is exit `3`; combining `--list` with a task id, text, `--file`,
 `--waive` or `--status` is exit `2`, mirroring `steer --list`'s own mutual
-exclusion.
+exclusion. The table names a ruling's petition and clause ahead of its text, and
+`--json` has them as `petition` and `clause` where the ruling has them.
 
 ### `ralphctl interrupt <run-id>`
 
@@ -6429,8 +6431,8 @@ nothing.
   `ralphctl answer` has nothing to answer. The petition has an id (`P1`, `P2`, ... in the
   order of filing, never used again in the run) and stands with its obligation, type and
   evidence under `petitions` in the run's `tasks.json`. Rule on the task with
-  [`ralphctl amend`](#ralphctl-amend-run-id-task-id): `--waive`, `--reopen --file F` with
-  new criteria, or `--status validated|skipped`.
+  [`ralphctl amend`](#ralphctl-amend-run-id-task-id-text) and the petition's id
+  (`--petition`): new criteria, `--clause`, `--waive`, `--reopen` or `--status`.
 - <a id="a-wait-that-is-not-a-park"></a>**A wait for a deferred task is not a parked run.** The reasons `declared` (the worker
   said the task waits for a person), `operator_files` (its condition looks for a steer, a
   ruling or an amendment) and `long_wait` (idle for 6 hours, which need not mean that you

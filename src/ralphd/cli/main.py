@@ -41,7 +41,7 @@ import urllib.request
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import NoReturn, Self
+from typing import NamedTuple, NoReturn, Self
 
 import yaml
 
@@ -71,6 +71,7 @@ from ..engine.config import (
 from ..engine import answer as answering
 from ..engine import findings
 from ..engine import petitions
+from ..engine import plan_ingestion
 from ..engine import docker_access
 from ..engine import spend_caps as spend_caps_mod
 from ..engine import privsep
@@ -85,6 +86,7 @@ from ..engine.spend_caps import CAP_KEYS as SPEND_CAP_KEYS
 from ..engine.skills import InvalidSkillTar, check_skill_members
 from ..engine.transitions import (
     OPERATOR_RULEABLE_TASK_STATUSES,
+    OPERATOR_TASK_STATUS_EXITS,
     TASK_STATUSES,
     reopen_refusal,
 )
@@ -105,12 +107,16 @@ from ..engine.state import (
     NO_ROUTER_CALLS,
     LOADABLE_NONTERMINAL_STATES,
     RUN_DOCUMENT_ABSENT,
+    AMENDMENT_MODE_AS_WRITTEN,
+    AMENDMENT_MODE_CLAUSE_WAIVE,
     AMENDMENT_MODE_REOPEN,
     AMENDMENT_MODE_STATUS,
+    AMENDMENT_MODE_WAIVE,
     AMENDMENT_WAVE_TARGET,
     TASK_BLOCKED_FIELD,
     TASK_FAILURE_KINDS,
     TASK_STATUS_LABELS,
+    TASK_STATUS_PETITIONED,
     TERMINAL_STATES,
     TERMINATION_CLASS_SELF,
     names_another_run,
@@ -220,7 +226,10 @@ from ..engine.state import (
     tasks_read_notice,
     utc_from_epoch,
     utcnow,
-    write_amendment,
+    add_amendment,
+    amendments_lock,
+    applied_amendment_files,
+    ruling_mode,
     ARTIFACT_KIND_LINK,
     ARTIFACT_LINK,
     ARTIFACTS_DIR_NAME,
@@ -9100,60 +9109,22 @@ _AMEND_SNAPSHOT_NOTICE = (
     "--list always reads the run dir directly, live container or not")
 
 
-def _amend_echo_target_or_die(args) -> None:
-    """Task 036 (#168, proposed fix item 4): print the target task's
-    current title and status to stderr BEFORE any amendment file is
-    written, and refuse when `args.task_id` names no task in the run's
-    CURRENT plan -- unless `--force` overrides it. Reads
-    `run_root(args.run_id)/tasks.json` through the same read-only
-    `read_tasks_doc(persist=False)` reader `ralphctl tasks` itself uses;
-    never the API, never docker (this command is host-only, pinned by
-    `test_amend_never_calls_docker_or_the_http_api`).
+def _amend_authoritative_record(run_id: str) -> tuple[str, dict | None]:
+    """The task record an operator ruling is checked against:
+    `record/tasks.json` under the run's config dir (`task_record_dir`). The
+    run dir's `tasks.json` is only a mirror of it, agent-writable and possibly
+    stale.
 
-    A run with NO `tasks.json` at all yet (`TasksRead.present` False --
-    the file has literally never been written) is deliberately NOT a
-    refusal case: there is no plan for the id to be absent FROM, so this
-    prints nothing and returns without complaint, exactly the behaviour
-    every `ralphctl amend` call before this task had. Once a plan exists,
-    though, an id missing from it IS refused (`--force` is the documented
-    override) -- the whole point being to catch a mis-addressed ruling at
-    write time (#168's incident) rather than at review time.
-    """
-    res = read_tasks_doc(run_root(args.run_id), persist=False)
-    if not res.present:
-        return
-    for t in res.tasks:
-        if str(t.get("id")) == str(args.task_id):
-            print(f"ralphctl: task {args.task_id} is currently "
-                  f"{t.get('status', '?')!r}: {t.get('title', '(no title)')}",
-                  file=sys.stderr)
-            return
-    if args.force:
-        print(f"ralphctl: task {args.task_id!r} is not in this run's "
-              "current plan; recording the ruling anyway (--force)",
-              file=sys.stderr)
-        return
-    die(2, f"task {args.task_id!r} is not in this run's current plan "
-           f"(tasks.json); pass --force to record the ruling anyway")
-
-
-def _amend_authoritative_task(run_id: str, task_id: str) -> tuple[str, dict | None]:
-    """The authoritative task row an operator status ruling is checked
-    against. The record is `record/tasks.json` under the run's config dir
-    (`task_record_dir`); the run dir's `tasks.json` is only a mirror of it,
-    agent-writable and possibly stale, so it never decides a refusal.
-
-    Returns `("ok", row)` when the record was read (`row` is None when the
-    record does not name the task: `--force` on an unknown id), `("absent",
-    None)` when no record exists yet (no plan), and `("unreadable", None)`
-    when one exists but cannot be read or parsed -- the live case: a running
-    engine holds `record/` root-owned 0700 (#202), unreadable to the host
-    user until the container exits and releases it. An `os.stat` denied
-    with EACCES (the file behind that 0700 directory) lands there too: it is
-    called directly because `Path.exists()` swallows that error on 3.14.
-    Only when no record mount exists is the record looked for where the
-    engine then keeps it (`privsep.protected_tasks_dir`'s degrade), in the
-    run dir: there no link is followed, and one counts as `"unreadable"`.
+    Returns `("ok", doc)` when the record was read, `("absent", None)` when no
+    record exists yet (no plan), and `("unreadable", None)` when one exists but
+    cannot be read or parsed -- the live case: a running engine holds
+    `record/` root-owned 0700 (#202), unreadable to the host user until the
+    container exits and releases it. An `os.stat` denied with EACCES (the file
+    behind that 0700 directory) lands there too: it is called directly because
+    `Path.exists()` swallows that error on 3.14. Only when no record mount
+    exists is the record looked for where the engine then keeps it
+    (`privsep.protected_tasks_dir`'s degrade), in the run dir: there no link
+    is followed, and one counts as `"unreadable"`.
     """
     if task_record_dir(run_id).is_dir():
         # The mount exists, so the engine keeps the record there and nowhere
@@ -9190,43 +9161,41 @@ def _amend_authoritative_task(run_id: str, task_id: str) -> tuple[str, dict | No
         doc = json.loads(read())
     except (OSError, ValueError):
         return "unreadable", None
-    rows = doc.get("tasks") if isinstance(doc, dict) else None
-    if not isinstance(rows, list):
+    if not isinstance(doc, dict) or not isinstance(doc.get("tasks"), list):
         return "unreadable", None
-    for t in rows:
-        if isinstance(t, dict) and str(t.get("id")) == str(task_id):
-            return "ok", t
-    return "ok", None
+    return "ok", doc
 
 
-def _amend_engine_decision(args, reason: str, status: str | None = None
-                           ) -> tuple[bool, object, str]:
-    """The live engine's own answer to "is this status ruling refused?",
-    via the read-only `GET /tasks/<id>/status-ruling` (the engine reads its
-    own record and asks `state.task_status_change_refusal`). Returns
-    `(found, current_status, refusal)`: `found` False when the engine's
-    record holds no such task, else the record's `status` value verbatim
-    (possibly `None`: a row with `"status": null` is a task, not an unknown
-    id) and `refusal == ""` when allowed. Any way of not getting that answer
-    (no recorded API, unreachable, an engine without the route, a body not
-    marked authoritative or missing `found`/`allowed`) exits non-zero with
-    nothing recorded: a ruling is never accepted on a decision nobody
-    authoritative made."""
-    path = (f"/tasks/{urllib.parse.quote(str(args.task_id), safe='')}"
+def _amend_engine_decision(run_id: str, task_id: str, status: str | None,
+                           reason: str) -> dict | None:
+    """The live engine's own word on the task, its petitions and, for
+    `--status`, whether it refuses that ruling, via the read-only `GET
+    /tasks/<id>/status-ruling` (the engine reads its own record). `found` is
+    False when that record holds no such task, else `current` is its `status`
+    value verbatim (possibly `None`: a row with `"status": null` is a task,
+    not an unknown id).
+
+    Returns None when no engine can be reached and no `--status` was asked
+    for. Any other way of not getting that answer (an engine without the
+    route, a body not marked authoritative or missing `found`/`allowed`, and
+    for `--status` no engine at all) exits non-zero with nothing recorded."""
+    path = (f"/tasks/{urllib.parse.quote(str(task_id), safe='')}"
             f"/status-ruling?status="
-            f"{urllib.parse.quote(status or args.status, safe='')}"
+            f"{urllib.parse.quote(status or 'pending', safe='')}"
             f"&reason={urllib.parse.quote(reason or '', safe='')}")
     unavailable = (
         f"the authoritative task record "
-        f"({task_record_dir(args.run_id) / 'tasks.json'}) cannot be read from "
+        f"({task_record_dir(run_id) / 'tasks.json'}) cannot be read from "
         "this host user (a live run holds record/ root-owned until its "
         "container exits) and the run's engine did not supply a decision "
-        "for this status ruling; nothing was recorded. Retry once the "
+        "for this ruling; nothing was recorded. Retry once the "
         "engine is reachable, or after the run has exited and released the "
         "record")
     try:
-        res = api(args.run_id, "GET", path, timeout=10)
+        res = api(run_id, "GET", path, timeout=10)
     except SystemExit as e:
+        if e.code == 4 and status is None:
+            return None
         die(e.code if isinstance(e.code, int) and e.code else 4, unavailable)
     # Only an answer the engine itself marks authoritative (read current
     # off its own record) decides; anything else -- a body without the
@@ -9235,140 +9204,273 @@ def _amend_engine_decision(args, reason: str, status: str | None = None
             or not isinstance(res.get("found"), bool)
             or not isinstance(res.get("allowed"), bool)):
         die(4, unavailable)
-    if not res["found"]:
-        return False, None, ""
-    return True, res.get("current"), "" if res["allowed"] else str(
-        res.get("reason") or "refused by the engine")
+    return res
 
 
-def _amend_status_door_check(args, reason: str) -> None:
-    """v0.38 C.1: refuse an operator status ruling the engine would refuse
-    when it applies it, before any ruling file is written. Asks the engine's
-    own `state.task_status_change_refusal` (the transition table, the
-    operator-ruling exits and the cure-reopened guard) against the
-    authoritative task record, so the refusal carries the engine's reason.
-    A ruling to the status the task already holds is not refused (the engine
-    treats it as a no-op).
+class _AmendBasis(NamedTuple):
+    """What a ruling about a task is checked against."""
 
-    When the record exists but cannot be read (a live container holds it
-    root-owned), the decision is the live engine's: it is asked through
-    `GET /tasks/<id>/status-ruling` and its reason is shown on a refusal. If
-    the engine cannot answer, the command fails and records nothing. The run
-    dir's mirror is never consulted -- it is agent-writable and may be stale
-    -- so an id the authoritative record does not hold is refused (exit 2)
-    unless `--force`, even when the mirror names it."""
-    state, task = _amend_authoritative_task(args.run_id, args.task_id)
-    if state == "absent":
-        return
+    planned: bool               # the run has a plan
+    where: str                  # what was read, for a refusal's text
+    task: dict | None           # None: the plan holds no such task
+    petitions: list             # the run's petitions
+    refusal: str = ""           # the engine's rules refuse this `--status`
+
+
+def _amend_basis(run_id: str, task_id: str, status: str | None = None,
+                 reason: str = "") -> _AmendBasis:
+    """The task and the run's petitions, off the authoritative record, or as
+    the live engine tells them while it holds that record. With neither (an
+    engine that was killed leaves the record locked until the resume), off the
+    run dir's copy: the engine checks each ruling again when it applies it,
+    so a copy that is wrong grants nothing. `--status` takes no copy."""
+    state, doc = _amend_authoritative_record(run_id)
+    where = "record/tasks.json"
     if state == "unreadable":
-        found, current, refusal = _amend_engine_decision(args, reason)
-        where = "the engine's record"
-    else:
-        found = task is not None
-        current = task.get("status", "pending") if found else None
-        where = "record/tasks.json"
-        refusal = ""
-        if found:
-            cfg_path = config_root(args.run_id) / "job.yaml"
-            vigilant = (JobConfig.load(cfg_path).vigilant
-                        if cfg_path.is_file() else False)
-            status = read_run_json(run_root(args.run_id), "status.json", {}) or {}
-            refusal = task_status_change_refusal(
-                current, args.status, vigilant, source="operator",
-                justification=reason,
-                cure_reopened=str(args.task_id) in (
-                    status.get("preCureStatuses") or {})) or ""
-    if not found:
-        if args.force:
-            return
-        die(2, f"task {args.task_id!r} is not in the authoritative task "
-               f"record ({where}); pass --force to record the ruling anyway; "
-               "nothing was recorded")
-    if refusal:
-        die(2, f"status ruling refused: task {args.task_id} is {current!r} "
-               f"({where}); {current!r} -> {args.status!r} is not allowed: "
-               f"{refusal}; nothing was recorded")
+        said = _amend_engine_decision(run_id, task_id, status, reason)
+        if said is not None:
+            task = ({"id": task_id, "status": said.get("current"),
+                     **(said.get("task") or {})} if said["found"] else None)
+            return _AmendBasis(
+                said.get("planned", True), "the engine's record", task, said.get("petitions") or [],
+                "" if said["allowed"] else str(
+                    said.get("reason") or "refused by the engine"))
+    if state != "ok":
+        res = read_tasks_doc(run_root(run_id), persist=False)
+        if not res.present:
+            return _AmendBasis(False, where, None, [])
+        doc, where = res.doc, "the run dir's tasks.json"
+        if state == "unreadable":
+            print("ralphctl: no engine answers and its task record cannot be "
+                  "read from here: this ruling is checked against the run "
+                  "dir's copy, and by the engine when it applies it",
+                  file=sys.stderr)
+    task = next((t for t in doc.get("tasks") or [] if isinstance(t, dict)
+                 and str(t.get("id")) == str(task_id)), None)
+    refusal = None
+    if status and task is not None:
+        cfg_path = config_root(run_id) / "job.yaml"
+        vigilant = (JobConfig.load(cfg_path).vigilant
+                    if cfg_path.is_file() else False)
+        live = read_run_json(run_root(run_id), "status.json", {}) or {}
+        refusal = task_status_change_refusal(
+            task.get("status", "pending"), status, vigilant,
+            source="operator", justification=reason,
+            cure_reopened=str(task_id) in (live.get("preCureStatuses") or {}))
+    return _AmendBasis(
+        True, where, task,
+        [p for p in doc.get(petitions.PETITIONS_KEY) or []
+         if isinstance(p, dict)], refusal or "")
 
 
-def _amend_reopen_door_check(args) -> None:
-    """v0.42 B.3: refuse `--reopen` for a task that is not `failed` or
-    `petitioned`, naming its status, before any ruling file is written. The
-    decision is made on the authoritative record, like the status door
-    (`_amend_status_door_check`); when a live container holds it unreadable
-    the engine is asked (`_amend_engine_decision`), and when it cannot
-    answer nothing is recorded. An id the record does not hold is refused
-    unless `--force`."""
-    state, task = _amend_authoritative_task(args.run_id, args.task_id)
-    if state == "absent":
+def _amend_form(args) -> dict:
+    """Which ruling the options ask for, as `add_amendment` takes it. Options
+    that do not go together end the command."""
+    clause = getattr(args, "clause", None)
+    if getattr(args, "reopen", False):
+        if (args.waive or args.status or args.wave or args.list
+                or clause is not None or args.repoint is not None or args.to):
+            die(2, "--reopen takes a task id and a reason or --file only; "
+                   "drop the --clause/--waive/--status/--wave/--list/"
+                   "--repoint/--to")
+        if not args.task_id or bool(args.text) == bool(args.file):
+            die(2, "--reopen needs a task id and either the reason why it is "
+                   "done again as written, or --file with its new criteria")
+        return {"reopen": True} if args.file else {"as_written": True}
+    if args.status:
+        if args.waive or clause is not None:
+            die(2, "--status and --waive or --clause are different ruling "
+                   "kinds; drop one")
+        if args.status not in OPERATOR_RULEABLE_TASK_STATUSES:
+            engine_forced = [s for s in TASK_STATUSES
+                             if s not in OPERATOR_RULEABLE_TASK_STATUSES]
+            extra = ""
+            if args.status in engine_forced:
+                extra = (f"; {args.status!r} is forced by the engine itself "
+                         "at a spent progress budget and is never an "
+                         "operator ruling target")
+            die(2, f"unknown status {args.status!r}; must be one of "
+                   f"{', '.join(_AMEND_STATUS_TARGETS)}{extra}")
+        return {"status": args.status}
+    if clause is not None:
+        if args.wave or args.force:
+            die(2, "--clause names a clause of one task's criteria: it takes "
+                   "no --wave and no --force")
+        if not clause.strip():
+            die(2, "--clause needs the clause as the criteria word it")
+        return {"clause": clause, "waive": bool(args.waive)}
+    return {"waive": bool(args.waive)}
+
+
+# `--status` is for a petitioned task, and these are its two outcomes.
+_AMEND_STATUS_TARGETS = OPERATOR_TASK_STATUS_EXITS["petitioned"]
+
+
+def _amend_command(args, petition: str) -> str:
+    """This very command, with the petition's id."""
+    words = ["ralphctl", *(["--json"] if args.json else []), "amend",
+             args.run_id, args.task_id]
+    for name in ("clause", "status", "approach"):
+        value = getattr(args, name, None)
+        if value is not None:
+            words += [f"--{name}", str(value)]
+    words += [f"--{name}" for name in ("waive", "reopen", "force")
+              if getattr(args, name, False)]
+    words += ["--petition", petition]
+    if args.file:
+        words += ["--file", args.file]
+    elif args.text:
+        words.append(args.text)
+    return shlex.join(words)
+
+
+def _amend_petition(args, basis: _AmendBasis) -> dict | None:
+    """The petition this ruling answers. A task with an open one is ruled on
+    by naming it, so that no ruling answers a petition its author never saw."""
+    of_task = [p for p in basis.petitions
+               if str(p.get("task")) == str(args.task_id)]
+    named = getattr(args, "petition", None)
+    if named is not None:
+        found = next((p for p in of_task if p.get("id") == named), None)
+        if found is None:
+            other = next((p.get("task") for p in basis.petitions
+                          if p.get("id") == named), None)
+            die(2, f"petition {named!r} "
+                   + (f"is about task {other}" if other else
+                      "is not one of this run's")
+                   + f", not about task {args.task_id} ({basis.where}); "
+                     "nothing was recorded")
+        return found
+    waiting = [p for p in of_task if p.get("state") == petitions.PETITION_OPEN]
+    if waiting:
+        on_stdin = ("" if args.text or args.file or args.status
+                    else " (with the text on stdin)")
+        die(2, f"task {args.task_id} has an open petition, and the ruling "
+               "must name it; nothing was recorded. Run:\n" + "\n".join(
+                   f"  {_amend_command(args, p['id'])}{on_stdin}\n"
+                   f"      answers {p['id']}: {p.get('obligation')}"
+                   for p in waiting))
+    return None
+
+
+def _amend_repeat(args, entries: list[dict], ruling: dict, text: str,
+                  basis: _AmendBasis, applied: set) -> dict | None:
+    """The ruling on record that this command only repeats, or None. What the
+    engine refused is no ruling. Without a petition to tell two rulings apart,
+    the same words are a new one when the task has failed again since they were
+    applied, or when another ruling came between."""
+    refused = refused_amendment_rulings(run_root(args.run_id))
+    target, approach = ruling["task_id"], ruling["approach"]
+    about = [e for e in entries
+             if str(e["taskId"]) == str(target) and e["file"] not in refused
+             and (e["scope"] == "wave" or approach is None
+                  or e["approach"] in (None, approach))]
+    clause = ruling.get("clause")
+    wanted = (ruling_mode(**{k: ruling.get(k) for k in (
+                  "waive", "status", "reopen", "as_written", "clause")}),
+              ruling.get("status"), ruling.get("petition"),
+              clause and plan_ingestion.same_clause_key(clause), text.strip())
+    same = [e for e in about if wanted == (
+        e["mode"], e["status"], e.get("petition"),
+        e.get("clause") and plan_ingestion.same_clause_key(e["clause"]),
+        e["text"])]
+    if not same:
+        return None
+    if ruling.get("petition"):
+        waits = any(p.get("id") == ruling["petition"]
+                    and p.get("state") == petitions.PETITION_OPEN
+                    for p in basis.petitions)
+        return next((e for e in same if waits or e["file"] in applied), None)
+    task = basis.task or {}
+    if same[-1] is about[-1]:
+        again = (same[-1]["file"] in applied
+                 and wanted[0] not in (AMENDMENT_MODE_WAIVE,
+                                       AMENDMENT_MODE_STATUS)
+                 and reopen_refusal(task.get("status")) is None)
+        return None if again else same[-1]
+    if clause and not plan_ingestion.clause_positions(
+            task.get("successCriteria") or "", clause):
+        return same[-1]
+    return None
+
+
+def _amend_refuse(args, ruling: dict, text: str, basis: _AmendBasis,
+                  petition: dict | None) -> None:
+    """End the command when the engine would refuse this ruling, or when its
+    clause is not in the criteria. Nothing is written before this."""
+    said = "; nothing was recorded"
+    if petition is not None and petition.get("state") != petitions.PETITION_OPEN:
+        by = petition.get("ruling")
+        die(2, f"petition {petition['id']} of task {args.task_id} is closed "
+               f"already: {petition.get('state')}"
+               + (f", by {by}" if by else "") + said)
+    task = basis.task
+    if task is None:
         return
-    if state == "unreadable":
-        found, current, _ = _amend_engine_decision(args, "", status="pending")
-        where = "the engine's record"
-    else:
-        found = task is not None
-        current = task.get("status", "pending") if found else None
-        where = "record/tasks.json"
-    if not found:
-        if args.force:
-            return
-        die(2, f"task {args.task_id!r} is not in the authoritative task "
-               f"record ({where}); pass --force to record the ruling anyway; "
-               "nothing was recorded")
-    refusal = reopen_refusal(current)
-    if refusal:
-        die(2, f"reopen refused: task {args.task_id} is {current!r} "
-               f"({where}); {refusal}; nothing was recorded")
+    current = task.get("status", "pending")
+    at = f"task {args.task_id} is {current!r} ({basis.where})"
+    if ruling.get("status"):
+        why = [basis.refusal] if basis.refusal else []
+        if (current != TASK_STATUS_PETITIONED
+                or args.status not in _AMEND_STATUS_TARGETS):
+            why.append("--status takes a petitioned task to "
+                       f"{' or '.join(_AMEND_STATUS_TARGETS)} and does "
+                       "nothing else")
+        if why:
+            die(2, f"status ruling refused: {at}; {current!r} -> "
+                   f"{args.status!r} is not allowed: {'; '.join(why)}{said}")
+    elif ruling.get("reopen") or ruling.get("as_written"):
+        refusal = reopen_refusal(current)
+        if refusal:
+            die(2, f"reopen refused: {at}; {refusal}{said}")
+    elif ruling.get("clause") is not None:
+        criteria = task.get("successCriteria")
+        criteria = criteria if isinstance(criteria, str) else ""
+        times = len(plan_ingestion.clause_positions(
+            criteria, ruling["clause"]))
+        if times != 1:
+            die(2, f"clause refused: {ruling['clause']!r} "
+                   + (f"stands {times} times in" if times else
+                      "is not one whole clause of")
+                   + f" the criteria of task {args.task_id} ({basis.where})"
+                   + said + ". Its clauses are:\n" + "\n".join(
+                       f"  {n}. {c}" for n, c in enumerate(
+                           plan_ingestion.clauses_of(criteria), 1)))
+        if not ruling["waive"] and plan_ingestion.same_clause_key(
+                text) == plan_ingestion.same_clause_key(ruling["clause"]):
+            die(2, "clause refused: the new clause is the old one; to have "
+                   'the task done as it is written, use --reopen "<reason>"'
+                   + said)
 
 
-def _amend_reopen(args) -> None:
-    """v0.42 B.3: `ralphctl amend <run> <task> --reopen --file <ruling>`.
+def _amend_lint(args, ruling: dict, text: str, basis: _AmendBasis) -> list[str]:
+    """The rules of the plan's lint that new criteria text breaks, for a note:
+    the supervisor's text is never refused for them."""
+    if ruling.get("waive") or ruling.get("status") or ruling.get("as_written"):
+        return []
+    old: list[str] = []
+    if ruling.get("clause") is not None:
+        criteria = basis.task["successCriteria"]
+        old = plan_ingestion.criteria_lint(args.task_id, criteria)
+        text = plan_ingestion.replace_clause(criteria, ruling["clause"], text)
+    found = [f for f in plan_ingestion.criteria_lint(args.task_id, text)
+             if f not in old]
+    if found:
+        print("ralphctl: note: the new text breaks a rule of the plan's lint; "
+              "the ruling is recorded as you wrote it:\n"
+              + "\n".join(f"  - {f}" for f in found), file=sys.stderr)
+    return found
 
-    The ruling file is the task's replacement criteria. It is recorded as a
-    `mode: reopen` amendment (the same host-side writer every ruling goes
-    through); the engine applies it -- a `failed` or `petitioned` task goes
-    back to `pending` with its attempts reset and a fresh criteria
-    fingerprint, and a dead-end or `petition_hold` park the task caused is
-    released, with no bare `answer`. The engine is rung once, best effort
-    (`POST /reopen`), so a parked run wakes at once; an engine that cannot
-    be reached applies the ruling at its next step boundary or start.
 
-    `--reopen` takes exactly a task id and `--file`: the replacement
-    criteria are never an inline argument or stdin, and it combines with
-    nothing but `--approach` and `--force`."""
-    if not args.file:
-        die(2, "--reopen needs --file <ruling>: the ruling file is the "
-               "task's replacement criteria")
-    if (args.text or args.waive or args.status or args.wave or args.list
-            or args.repoint is not None or args.to):
-        die(2, "--reopen takes a task id and --file only; drop the text/"
-               "--waive/--status/--wave/--list/--repoint/--to")
-    if not args.task_id:
-        die(2, "--reopen needs a task id")
-    _require_run(args.run_id)
+def _amend_ring(run_id: str) -> bool:
+    """Tell the engine of a `--reopen` ruling once, best effort: a parked run
+    wakes at once. One that cannot be reached applies it at its next step
+    boundary or start."""
     try:
-        text = Path(args.file).read_text()
-    except OSError as e:
-        die(2, f"cannot read --file {args.file!r}: {e}")
-    if not text.strip():
-        die(2, "empty ruling text")
-    _amend_reopen_door_check(args)
-    cdir = config_root(args.run_id)
-    cdir.mkdir(parents=True, exist_ok=True)
-    approach = _amend_resolve_approach(args)
-    fname = write_amendment(cdir, args.task_id, text, reopen=True,
-                            approach=approach, principal=_principal())
-    woke = None
-    try:
-        woke = api(args.run_id, "POST", "/reopen", timeout=10)
+        api(run_id, "POST", "/reopen", timeout=10)
     except SystemExit:
-        woke = None
-    note = ("the engine applied it now" if woke is not None else
-            "the engine could not be reached; it applies the ruling at its "
-            "next step boundary or start")
-    out(args, {"file": fname, "taskId": args.task_id, "reopen": True,
-               "engineNotified": woke is not None},
-        f"operator reopen ruling recorded: {fname} (task {args.task_id} "
-        f"-> pending with the ruling as its replacement criteria; {note})")
+        return False
+    return True
 
 
 def _amend_resolve_approach(args) -> int | None:
@@ -9378,18 +9480,227 @@ def _amend_resolve_approach(args) -> int | None:
     `status.json` (never a value this command invents), else `None` when
     neither is available (a run with no `status.json` yet, or one whose
     engine has not committed an approach yet -- see `LoopSupervisor.
-    _approach_progress_context`'s identical silence rule).
+    _approach_progress_context`'s identical silence rule). For a task's
+    ruling an approach that is over is refused.
     """
-    if args.approach is not None:
-        return args.approach
     status = read_run_json(run_root(args.run_id), "status.json", {}) or {}
     value = status.get("approach")
-    return value if isinstance(value, int) else None
+    current = value if isinstance(value, int) else None
+    if args.approach is None:
+        return current
+    if not args.wave and current is not None and args.approach < current:
+        die(2, f"approach {args.approach} is over: this run is on approach "
+               f"{current}, and a ruling binds a task of the plan in force; "
+               "nothing was recorded")
+    return args.approach
+
+
+def _amend_task(args, form: dict) -> None:
+    """Record one ruling about the task `args.task_id`."""
+    told = ((args.text or _amend_file_text(args.file))
+            if form.get("status") else "")
+    basis = _amend_basis(args.run_id, args.task_id, args.status, told)
+    task, plain = basis.task, set(form) == {"waive"}
+    if task is not None:
+        print(f"ralphctl: task {args.task_id} is currently "
+              f"{task.get('status', '?')!r}: {task.get('title', '(no title)')}",
+              file=sys.stderr)
+    elif not plain or getattr(args, "petition", None) or (basis.planned and not args.force):
+        die(2, f"task {args.task_id!r} is not in this run's current plan "
+               f"({basis.where}); nothing was recorded. Pass --force to "
+               "record new criteria or a --waive for the judges anyway; it "
+               "goes with no other form")
+    elif basis.planned:
+        print(f"ralphctl: task {args.task_id!r} is not in this run's "
+              "current plan; recording the ruling anyway (--force)",
+              file=sys.stderr)
+    approach = _amend_resolve_approach(args)
+    petition = _amend_petition(args, basis)
+    text = told if form.get("status") else _amend_text(args, args.text)
+    ruling = {"task_id": args.task_id, "approach": approach,
+              "petition": petition and petition["id"], **form}
+    cdir = config_root(args.run_id)
+    applied = applied_amendment_files(run_root(args.run_id)) | {
+        p["ruling"] for p in basis.petitions if p.get("ruling")}
+
+    def repeated() -> dict | None:
+        return _amend_repeat(args, amendment_entries(cdir), ruling, text,
+                             basis, applied)
+
+    before, lint = repeated(), []
+    if before is None:
+        _amend_refuse(args, ruling, text, basis, petition)
+        lint = _amend_lint(args, ruling, text, basis)
+        with amendments_lock(cdir):
+            before = repeated()
+            if before is None:
+                fname = add_amendment(cdir, text=text, principal=_principal(),
+                                      **ruling)
+    reopens = bool(form.get("reopen") or form.get("as_written"))
+    done = before is not None and before["file"] in applied
+    rung = reopens and not done and _amend_ring(args.run_id)
+    about = f"task {args.task_id}" + (
+        f", petition {petition['id']}" if petition else "")
+    note = ("" if not reopens or done else
+            "; the engine applied it now" if rung else
+            "; the engine could not be reached; it applies the ruling at its "
+            "next step boundary or start")
+    told_back = {"file": before["file"] if before else fname,
+                 "taskId": args.task_id, "approach": approach,
+                 "petition": ruling["petition"],
+                 "clause": form.get("clause"), "lint": lint,
+                 "alreadyRecorded": before is not None,
+                 "alreadyApplied": done}
+    if reopens:
+        told_back.update(reopen=True, engineNotified=rung)
+    elif form.get("status"):
+        told_back.update(status=form["status"])
+    else:
+        told_back.update(waive=form["waive"], scope="task")
+    if before is not None:
+        out(args, told_back,
+            f"this ruling was already {'applied' if done else 'recorded'}: "
+            f"{before['file']} ({about}); nothing new was recorded{note}")
+    elif reopens:
+        out(args, told_back,
+            f"operator reopen ruling recorded: {fname} ({about} -> pending "
+            + ("with the ruling as its new criteria" if form.get("reopen")
+               else "with its criteria as they are written") + f"{note})")
+    elif form.get("status"):
+        out(args, told_back,
+            f"operator status ruling recorded: {fname} ({about} -> "
+            f"{args.status}, applied by the engine at the LIVE run's next "
+            "worker/review step boundary -- no restart needed -- and again "
+            "at the top of every later episode)")
+    else:
+        out(args, told_back,
+            "operator ruling recorded "
+            f"({'waiver' if form['waive'] else 'replacement'}"
+            + (" of one clause" if form.get("clause") is not None else "")
+            + f"): {fname} (applies to {about} at review time)")
+
+
+def _amend_file_text(path: str | None) -> str:
+    if not path:
+        return ""
+    try:
+        return Path(path).read_text()
+    except (OSError, UnicodeDecodeError) as e:
+        die(2, f"cannot read --file {path!r}: {e}")
+
+
+def _amend_text(args, given: str | None) -> str:
+    """The ruling's text: the argument, or `--file`, or stdin."""
+    text = given or (_amend_file_text(args.file) if args.file
+                     else sys.stdin.read())
+    if not text.strip():
+        die(2, "empty ruling text")
+    return text
+
+
+def _amend_wave(args) -> None:
+    """Record a wave-scoped ruling: the reserved target `AMENDMENT_WAVE_TARGET`
+    stands in place of a task id, so no replan can orphan it (#196). argparse
+    fills the positional slots in written order, so what landed in `task_id`
+    is the text."""
+    if args.text is not None:
+        die(2, "--wave carries no task id, so at most one trailing "
+               "positional argument (the ruling text) is legal; found "
+               "a second one -- drop whichever was meant as a task id")
+    if args.force:
+        die(2, "--wave already has no task id for a plan-membership "
+               "check to override; drop --force")
+    if args.status:
+        die(2, "--wave is a criteria-ruling target; --status names "
+               "one task's status field and needs a task id, drop one")
+    if getattr(args, "petition", None) is not None:
+        die(2, "--petition names a petition of one task; --wave has none")
+    print("ralphctl: recording a WAVE-SCOPED ruling (target "
+          f"{AMENDMENT_WAVE_TARGET!r}, no task id) -- no replan can "
+          "orphan it", file=sys.stderr)
+    text = _amend_text(args, args.task_id)
+    cdir = config_root(args.run_id)
+    ruling = {"task_id": AMENDMENT_WAVE_TARGET, "waive": args.waive,
+              "approach": _amend_resolve_approach(args)}
+    with amendments_lock(cdir):
+        before = _amend_repeat(args, amendment_entries(cdir), ruling, text,
+                               _AmendBasis(False, "", None, []), set())
+        fname = before["file"] if before else add_amendment(
+            cdir, text=text, principal=_principal(), **ruling)
+    kind = "waiver" if args.waive else "replacement"
+    out(args, {"file": fname, "taskId": AMENDMENT_WAVE_TARGET,
+               "waive": args.waive, "scope": "wave",
+               "alreadyRecorded": before is not None},
+        (f"this ruling was already recorded: {fname}; nothing new was "
+         "recorded" if before else
+         f"operator ruling recorded ({kind}): {fname} (applies to the wave "
+         "at review time)"))
+
+
+def _amend_repoint(args) -> None:
+    """Give a recorded ruling (the `SEQ` of `--list`) another target: a task
+    of the current plan, or the wave. One that was applied stays where it is,
+    and the checks of a new ruling hold for the new target."""
+    if (args.task_id or args.text or args.file or args.waive
+            or args.status or args.force or args.list
+            or getattr(args, "petition", None) is not None
+            or getattr(args, "clause", None) is not None):
+        die(2, "--repoint only re-points an already-recorded ruling; "
+               "drop the task id/text/--file/--waive/--status/--force/"
+               "--list/--petition/--clause")
+    if args.to and args.wave:
+        die(2, "--repoint takes exactly one new target: --to <task-id> "
+               "or --wave, not both")
+    if not args.to and not args.wave:
+        die(2, "--repoint needs a new target: --to <task-id> or --wave")
+    new_target = AMENDMENT_WAVE_TARGET if args.wave else args.to
+    cdir = config_root(args.run_id)
+    entry = next((e for e in amendment_entries(cdir)
+                  if e["seq"] == args.repoint), None)
+    basis = None if args.wave else _amend_basis(args.run_id, new_target)
+    if basis is not None and basis.planned and basis.task is None:
+        die(2, f"task {new_target!r} is not in this run's current "
+               f"plan ({basis.where}); cannot re-point onto it")
+    if entry is not None:
+        recorded = f"ruling {entry['file']}"
+        if entry["file"] in applied_amendment_files(run_root(args.run_id)) | {
+                p.get("ruling") for p in (basis.petitions if basis else [])}:
+            die(2, f"{recorded} was already applied to task "
+                   f"{entry['taskId']} and cannot be re-pointed; record a "
+                   "new one")
+        if entry.get("petition"):
+            die(2, f"{recorded} answers petition {entry['petition']} of task "
+                   f"{entry['taskId']} and cannot be re-pointed; record a "
+                   "new one")
+        if entry.get("clause") and (basis is None or len(
+                plan_ingestion.clause_positions(
+                    (basis.task or {}).get("successCriteria") or "",
+                    entry["clause"])) != 1):
+            die(2, f"{recorded} is about the clause {entry['clause']!r}, "
+                   "which is not one whole clause of the new target's "
+                   "criteria; record a new one")
+    if basis is not None:
+        waiting = [p["id"] for p in basis.petitions
+                   if str(p.get("task")) == str(new_target)
+                   and p.get("state") == petitions.PETITION_OPEN]
+        if waiting:
+            die(2, f"task {new_target} has an open petition "
+                   f"({', '.join(waiting)}), which a ruling must name; "
+                   "record a new one with --petition")
+    try:
+        with amendments_lock(cdir):
+            fname = repoint_amendment(cdir, args.repoint, new_target)
+    except FileNotFoundError as e:
+        die(2, str(e))
+    target_desc = "the wave" if args.wave else f"task {new_target}"
+    out(args, {"file": fname, "taskId": new_target, "seq": args.repoint},
+        f"operator ruling seq {args.repoint} re-pointed to "
+        f"{target_desc}: {fname}")
 
 
 def _amend_orphaned_task_ids(args) -> set[str] | None:
     """Task 020 (D.11, #196): the taskIds currently IN this run's plan,
-    read the exact same way `_amend_echo_target_or_die` reads it
+    read from the run dir's own copy
     (`read_tasks_doc(persist=False)` against `run_root(args.run_id)/
     tasks.json`, host-side, never the API or docker), so `--list` and
     `_operator_amendment_review_context`'s own plan-membership check can
@@ -9414,6 +9725,11 @@ def _amend_entry_is_orphaned(e: dict, plan_ids: set[str] | None) -> bool:
     if plan_ids is None or e.get("scope") == "wave":
         return False
     return str(e.get("taskId")) not in plan_ids
+
+
+_AMEND_LISTED_AS = {
+    AMENDMENT_MODE_REOPEN: "reopen", AMENDMENT_MODE_AS_WRITTEN: "reopen",
+    AMENDMENT_MODE_WAIVE: "waive", AMENDMENT_MODE_CLAUSE_WAIVE: "waive"}
 
 
 def cmd_amend_list(args) -> None:
@@ -9470,9 +9786,12 @@ def cmd_amend_list(args) -> None:
             if reason:
                 preview += f" ({reason})"
         else:
-            mode = ("reopen" if e.get("mode") == AMENDMENT_MODE_REOPEN
-                    else "waive" if e.get("waive") else "replace")
+            mode = _AMEND_LISTED_AS.get(e.get("mode"), "replace")
             preview = " ".join(str(e.get("text") or "").split())
+            if e.get("clause"):
+                preview = f'"{e["clause"]}" -> {preview}'
+        if e.get("petition"):
+            preview = f"{e['petition']}: {preview}"
         if len(preview) > 60:
             preview = preview[:59] + "\u2026"
         seq = e.get("seq")
@@ -9491,210 +9810,38 @@ def cmd_amend_list(args) -> None:
 
 
 def cmd_amend(args):
-    """`ralphctl amend <run> <task-id> [text]` (task 028, #26): record an
-    operator ruling review must honour -- a waiver or a replacement of one
-    task's `successCriteria` -- for a PRD requirement that turned out to be
-    impossible, or a scope call only the operator can make.
+    """`ralphctl amend <run> <task-id> [text]`: record an operator ruling
+    about one task, or, with `--wave`, about the whole wave. `--list` shows
+    what is recorded, and `--repoint` gives a recorded ruling another target.
 
-    Deliberately HOST-ONLY: this never opens a socket, never calls the
-    engine's HTTP API, and only ever WRITES into `config_root(run_id)`
-    (`registry()/configs/<id>`), the SAME directory `ralphctl start`/
-    `resume` bind-mount `:ro` as `/config` into the job container. That is
-    what makes the ruling unforgeable from inside: no process the
-    container ever runs -- worker shell, the API's config-CRUD routes, the
-    writable config overlay -- can write there. See
-    artifacts/reports/task-027-operator-ruling-design.md for the full
-    reasoning and docs/cli.md's `ralphctl amend` section for the surface.
-
-    Task 036 (#168): before any file is written, this reads (never
-    writes) two small documents under `registry()/runs/<id>` -- `tasks.json`
-    (to echo the target task's current title/status, and to refuse an id
-    absent from the current plan unless `--force` is given -- see
-    `_amend_echo_target_or_die`) and `status.json` (to default `--approach`
-    to the run's own current approach when the flag is omitted -- see
-    `_amend_resolve_approach`). Reading those two files is not a boundary
-    violation: the unforgeability property this command exists for is
-    entirely about where a RULING gets WRITTEN (`config_root`, never
-    `run_root`), not about what this host-side process is allowed to look
-    at while composing one.
-
-    `--list` shows what has been recorded instead of writing a new one (see
-    `cmd_amend_list`); combining it with a task id / text / `--file` /
-    `--waive` / `--status` / `--approach` / `--force` / `--wave` is a usage
-    error, mirroring `steer --list`.
-
-    `--status <status>` (task 006/029, #26 requirement E) records a THIRD
-    ruling kind instead of a criteria waiver/replacement: a typed status
-    ruling the engine itself applies to that task's `status` field at load
-    time and -- since GH #209 defect 6 -- at every later worker/review step
-    boundary of a LIVE run, so it needs no container restart
-    (`LoopSupervisor._apply_operator_status_rulings` ->
-    `engine.state.apply_amendment_status_rulings`), never a claim about
-    successCriteria. Goes through the SAME `write_amendment` writer as
-    every other ruling (`status=` kwarg instead of `waive=`) -- there is no
-    second writer. `<status>` must be one of `engine.transitions.
-    OPERATOR_RULEABLE_TASK_STATUSES` -- every declared task status EXCEPT
-    the engine-forced ones (`superseded`, which `state.supersede_task()`
-    writes itself at a spent progress budget; v0.20 requirement B.1, #156)
-    -- and anything else is rejected here, on the host, before a
-    file is ever written, so a typo never reaches the run dir as an inert
-    file the engine silently ignores. The trailing text/`--file`/stdin
-    argument becomes the operator's OPTIONAL reason (never required, never
-    read from stdin when omitted) -- combining `--status` with `--waive`
-    is a usage error.
-
-    `--wave` (task 017, D.7, #196) records a **wave-scoped** ruling instead
-    of a task-scoped one -- the reserved target `state.AMENDMENT_WAVE_
-    TARGET` (`"WAVE"`) is written as the ruling's `task:` header in place
-    of a real task id, so it can never be orphaned by a replan (a replan
-    restarts task ids at `001`; there is no task id here for one to make
-    disappear -- the #196 incident this exists to close). It is a
-    criteria-ruling target only: combining it with a task id, `--force`
-    (there is no plan-membership check to override) or `--status` (a
-    status ruling names one task's `status` field, which a wave has none
-    of) is a usage error. `_amend_echo_target_or_die`'s plan-membership
-    echo/refusal is skipped entirely for a wave-scoped ruling, replaced
-    with a one-line notice on stderr, since there is no task id to look up
-    or refuse. `--approach` still resolves and stamps exactly as it does
-    for a task-scoped ruling (D.8, task 018, is what teaches the
-    ruling-context builder to bind this scope unconditionally regardless of
-    the stamped approach; recording the approach here is unaffected by
-    that).
-
-    `--repoint SEQ --to <task-id>` / `--repoint SEQ --wave` (task 021, D.12,
-    #196): re-address an ALREADY-RECORDED ruling -- found by the `SEQ`
-    number `--list` already shows -- to a live task id or to the wave
-    scope, with no hand-edit of any file under `config_root/amendments/`.
-    The amendment-analogue of `steer task-update`'s `dependsOn` rewrite, so
-    D.11's escalation (an orphaning notified to the operator) has a
-    one-command fix rather than a hand-edit of the ruling file. Goes
-    through `engine.state.repoint_amendment`, the one function that
-    rewrites the header's `task:` line and renames the file in place --
-    never a second writer alongside `write_amendment`. A distinct mode
-    from writing a new ruling: combining `--repoint` with a task id/text/
-    `--file`/`--waive`/`--status`/`--force`/`--list` is a usage error, and
-    it needs EXACTLY one of `--to`/`--wave` as its new target. `--to
-    <task-id>` is refused, before any file is touched, when that id is not
-    in this run's CURRENT plan (`tasks.json`, read the same way
-    `_amend_echo_target_or_die` reads it) -- the whole point being that a
-    re-point cannot itself create a second orphaning; `--wave` carries no
-    such check, mirroring the ordinary write path.
-    """
-    if getattr(args, "reopen", False):
-        _amend_reopen(args)
-        return
-    if args.repoint is not None:
-        if (args.task_id or args.text or args.file or args.waive
-                or args.status or args.force or args.list):
-            die(2, "--repoint only re-points an already-recorded ruling; "
-                   "drop the task id/text/--file/--waive/--status/--force/"
-                   "--list")
-        if args.to and args.wave:
-            die(2, "--repoint takes exactly one new target: --to <task-id> "
-                   "or --wave, not both")
-        if not args.to and not args.wave:
-            die(2, "--repoint needs a new target: --to <task-id> or --wave")
-        _require_run(args.run_id)
-        new_target = AMENDMENT_WAVE_TARGET if args.wave else args.to
-        if not args.wave:
-            res = read_tasks_doc(run_root(args.run_id), persist=False)
-            if res.present and not any(str(t.get("id")) == str(new_target)
-                                        for t in res.tasks):
-                die(2, f"task {new_target!r} is not in this run's current "
-                       f"plan (tasks.json); cannot re-point onto it")
-        cdir = config_root(args.run_id)
-        try:
-            fname = repoint_amendment(cdir, args.repoint, new_target)
-        except FileNotFoundError as e:
-            die(2, str(e))
-        target_desc = "the wave" if args.wave else f"task {new_target}"
-        out(args, {"file": fname, "taskId": new_target, "seq": args.repoint},
-            f"operator ruling seq {args.repoint} re-pointed to "
-            f"{target_desc}: {fname}")
-        return
+    Deliberately HOST-ONLY: it only ever WRITES into `config_root(run_id)`
+    (`registry()/configs/<id>`), the SAME directory `ralphctl start`/`resume`
+    bind-mount `:ro` as `/config` into the job's container. That is what makes
+    a ruling unforgeable from inside: no process the container ever runs can
+    write there. What it reads first, the run's plan and petitions, only
+    decides whether the ruling is refused here; the engine checks the binding
+    again when it applies it."""
+    form = _amend_form(args)
     if args.list:
         if (args.task_id or args.text or args.file or args.waive
                 or args.status or args.approach is not None or args.force
-                or args.wave):
+                or args.wave or args.repoint is not None or "clause" in form
+                or getattr(args, "petition", None) is not None):
             die(2, "--list only shows this run's recorded operator rulings; "
-                   "drop the task id/text/--file/--waive/--status/"
-                   "--approach/--force/--wave")
+                   "drop the task id/text/--file/--waive/--status/--clause/"
+                   "--petition/--approach/--force/--wave/--repoint")
         cmd_amend_list(args)
         return
     _require_run(args.run_id)
-    # Task 017 (D.7, #196): argparse fills `task_id`/`text`'s two `nargs=
-    # "?"` positional SLOTS in written order, oblivious to `--wave` -- a
-    # wave-scoped call gives no task id at all, so whatever landed in the
-    # `task_id` slot is actually the ruling text (or nothing, if the
-    # operator means to use --file/stdin instead), and the `text` slot
-    # must be empty (a second positional there means the caller wrote TWO
-    # trailing arguments, which is only legal for a task-scoped ruling).
-    if args.wave:
-        if args.text is not None:
-            die(2, "--wave carries no task id, so at most one trailing "
-                   "positional argument (the ruling text) is legal; found "
-                   "a second one -- drop whichever was meant as a task id")
-        if args.force:
-            die(2, "--wave already has no task id for a plan-membership "
-                   "check to override; drop --force")
-        if args.status:
-            die(2, "--wave is a criteria-ruling target; --status names "
-                   "one task's status field and needs a task id, drop one")
-        target = AMENDMENT_WAVE_TARGET
-        wave_text = args.task_id
+    if args.repoint is not None:
+        _amend_repoint(args)
+    elif args.wave:
+        _amend_wave(args)
+    elif not args.task_id:
+        die(2, "a task id is required (or --list to show recorded "
+               "rulings, or --wave for a wave-scoped ruling)")
     else:
-        if not args.task_id:
-            die(2, "a task id is required (or --list to show recorded "
-                   "rulings, or --wave for a wave-scoped ruling)")
-        target = args.task_id
-        wave_text = None
-    cdir = config_root(args.run_id)
-    cdir.mkdir(parents=True, exist_ok=True)
-    if args.wave:
-        print("ralphctl: recording a WAVE-SCOPED ruling (target "
-              f"{AMENDMENT_WAVE_TARGET!r}, no task id) -- no replan can "
-              "orphan it", file=sys.stderr)
-    else:
-        _amend_echo_target_or_die(args)
-    approach = _amend_resolve_approach(args)
-    if args.status:
-        if args.waive:
-            die(2, "--status and --waive are two different ruling kinds; "
-                   "drop one")
-        if args.status not in OPERATOR_RULEABLE_TASK_STATUSES:
-            engine_forced = [s for s in TASK_STATUSES
-                             if s not in OPERATOR_RULEABLE_TASK_STATUSES]
-            extra = ""
-            if args.status in engine_forced:
-                extra = (f"; {args.status!r} is forced by the engine itself "
-                         "at a spent progress budget and is never an "
-                         "operator ruling target")
-            die(2, f"unknown status {args.status!r}; must be one of "
-                   f"{', '.join(OPERATOR_RULEABLE_TASK_STATUSES)}{extra}")
-        reason = args.text or (Path(args.file).read_text() if args.file else "")
-        _amend_status_door_check(args, reason)
-        fname = write_amendment(cdir, target, reason, status=args.status,
-                                approach=approach, principal=_principal())
-        out(args, {"file": fname, "taskId": target,
-                   "status": args.status},
-            f"operator status ruling recorded: {fname} (task {target} "
-            f"-> {args.status}, applied by the engine at the LIVE run's next "
-            "worker/review step boundary -- no restart needed -- and again at "
-            "the top of every later episode)")
-        return
-    text = wave_text if args.wave else args.text
-    text = text or (Path(args.file).read_text() if args.file
-                    else sys.stdin.read())
-    if not text.strip():
-        die(2, "empty ruling text")
-    fname = write_amendment(cdir, target, text, waive=args.waive,
-                            approach=approach, principal=_principal())
-    kind = "waiver" if args.waive else "replacement"
-    scope_desc = "the wave" if args.wave else f"task {target}"
-    out(args, {"file": fname, "taskId": target, "waive": args.waive,
-              "scope": "wave" if args.wave else "task"},
-        f"operator ruling recorded ({kind}): {fname} "
-        f"(applies to {scope_desc} at review time)")
+        _amend_task(args, form)
 
 
 def cmd_interrupt(args):
@@ -13258,24 +13405,39 @@ def build_parser() -> argparse.ArgumentParser:
                         "the worker carries on (v0.36 C.5)")
     s.set_defaults(func=cmd_answer)
 
-    s = sub.add_parser("amend", help="record an operator ruling review must "
-                       "honour (waiver/replacement of a task's criteria), or "
-                       "--list what's recorded (#26)")
+    s = sub.add_parser(
+        "amend", help="rule on a task: new criteria, one clause changed or "
+                      "waived, the task waived, or do it as written; --list "
+                      "shows what is recorded",
+        description="Record your ruling on a task. It is the one channel for "
+                    "rulings about tasks, and it answers a petition. With "
+                    "text, --file or stdin and no other option the text is "
+                    "the task's new criteria.")
     s.add_argument("run_id")
     s.add_argument("task_id", nargs="?", help="the task id the ruling applies to")
-    s.add_argument("text", nargs="?", help="the ruling text; or --file, or stdin")
+    s.add_argument("text", nargs="?",
+                   help="the new criteria, the new clause (--clause) or the "
+                        "reason (--waive, --reopen, --status); or --file, or "
+                        "stdin")
     s.add_argument("--file")
+    s.add_argument("--petition", metavar="ID",
+                   help="the petition this ruling answers (`P3`); required "
+                        "for a task that has an open one, and without it the "
+                        "command is refused and prints itself with the id")
+    s.add_argument("--clause", metavar="OLD",
+                   help="change this one clause into the text, or waive it "
+                        "with --waive; the others stay. It must be one whole "
+                        "clause of the task's criteria, white space aside, "
+                        "that occurs there once; otherwise the command "
+                        "prints the clauses and records nothing")
     s.add_argument("--waive", action="store_true",
-                   help="a full waiver (the task's successCriteria is "
-                        "satisfied by operator decision) rather than a "
-                        "replacement of its criteria text")
+                   help="waive the whole task (its criteria hold by your "
+                        "decision), or with --clause that clause alone; the "
+                        "text is the reason")
     s.add_argument("--status", metavar="STATUS",
-                   help="record a status ruling instead (must be one of "
-                        "engine.transitions.OPERATOR_RULEABLE_TASK_STATUSES "
-                        "-- every declared status except the engine-forced "
-                        "`superseded`); the trailing "
-                        "text/--file/stdin argument becomes an optional "
-                        "reason, never required")
+                   help="for a `petitioned` task only: move it to "
+                        "`validated` or `skipped`; the text or --file is an "
+                        "optional reason")
     s.add_argument("--list", action="store_true",
                    help="list this run's recorded operator rulings instead "
                         "of recording one; always reads the run's /config "
@@ -13284,12 +13446,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="record this ruling against approach N explicitly "
                         "(task 036, #168) instead of the run's own current "
                         "approach (read from status.json); stamped as "
-                        "`approach:` in the amendment file's fixed header")
+                        "`approach:` in the amendment file's fixed header. "
+                        "An approach that is over is refused for a task")
     s.add_argument("--force", action="store_true",
-                   help="record the ruling even though the task id is not "
-                        "in this run's current plan (task 036, #168); "
-                        "without it, an id absent from tasks.json refuses "
-                        "before any file is written")
+                   help="record new criteria or a --waive for the judges even "
+                        "though the task id is not in this run's current plan; "
+                        "it overrides no other check")
     s.add_argument("--wave", action="store_true",
                    help="record a WAVE-SCOPED ruling instead -- the "
                         "reserved target `AMENDMENT_WAVE_TARGET` (\"WAVE\"), "
@@ -13297,21 +13459,20 @@ def build_parser() -> argparse.ArgumentParser:
                         "orphan it (task 017, D.7, #196); combining it with "
                         "a task id, --force or --status is a usage error")
     s.add_argument("--reopen", action="store_true",
-                   help="reopen a `failed` or `petitioned` task: --file is "
-                        "its replacement criteria; the task goes back to "
-                        "`pending` with its attempts reset and a fresh "
-                        "criteria fingerprint, and a dead-end or "
+                   help="do a `failed`, `petitioned` or `skipped` task again: "
+                        "with a reason as it is written, with --file by the "
+                        "new criteria in it. The task goes back to `pending` "
+                        "with its attempts reset, and a dead-end or "
                         "`petition_hold` park it caused is released with no "
-                        "bare `answer` (v0.42 B.3). Needs a task id and "
-                        "--file, and nothing else; refused, naming the "
-                        "status, for a task in any other status")
+                        "bare `answer`")
     s.add_argument("--repoint", type=int, metavar="SEQ",
                    help="re-point an already-recorded ruling (its SEQ "
                         "number, as shown by --list) to a new target "
                         "instead of recording a new ruling (task 021, "
                         "D.12, #196); needs exactly one of --to/--wave, "
                         "and no task id/text/--file/--waive/--status/"
-                        "--force/--list")
+                        "--force/--list. A ruling that was applied, or that "
+                        "names a petition, stays where it is")
     s.add_argument("--to", metavar="TASK_ID",
                    help="the new task id target for --repoint; refused "
                         "when the id is not in this run's current plan")

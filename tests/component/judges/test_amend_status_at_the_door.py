@@ -34,6 +34,7 @@ from tests.event_wait import scaled
 
 RUN = "tst-door"
 ILLEGAL_REASON = "illegal transition"
+ONLY_PETITIONED = "takes a petitioned task to validated or skipped"
 
 
 def _seed(ctl, tasks, *, vigilant=False, pre_cure=None, mirror=None):
@@ -235,14 +236,15 @@ def test_a_denied_record_never_lets_a_stale_mirror_refuse_a_legal_ruling(
 
 
 @pytest.mark.parametrize("vigilant", [False, True])
-def test_a_denied_record_records_the_legal_a3_ruling_on_a_cure_reopened_task(
+def test_a_denied_record_refuses_a_status_for_a_cure_reopened_task(
         ctl, live_engine, vigilant):
-    # The engine holds the pre-cure map, the mirror's status.json does not.
+    # The engine would take the move; `--status` is for a petitioned task only.
     cdir = live_engine([_task("pending")], [_task("completed")],
                        vigilant=vigilant, pre_cure={"001": "validated"})
     res = ctl.run("amend", RUN, "001", "--status", "validated", "restore it")
-    assert res.returncode == 0, (res.stdout, res.stderr)
-    assert len(_ruling_files(cdir)) == 1
+    assert res.returncode == 2, (res.stdout, res.stderr)
+    assert ONLY_PETITIONED in res.stderr
+    assert _ruling_files(cdir) == []
 
 
 def test_a_denied_record_refuses_the_same_ruling_without_the_cure_reopen(
@@ -506,6 +508,29 @@ def test_the_engines_status_ruling_route_decides_and_writes_nothing(tmp_path):
         eng.stop()
 
 
+def test_the_route_tells_what_every_ruling_is_checked_against(tmp_path):
+    """v0.46: the task's criteria and the run's petitions, for a host that
+    cannot read the record."""
+    import urllib.request
+    eng = _RealEngine(tmp_path, [_task("petitioned")])
+    filed = {"id": "P1", "task": "001", "state": "open", "obligation": "o"}
+    try:
+        atomic_write_json(eng.run.tasks_file, {
+            "version": 1, "tasks": [_task("petitioned")],
+            "petitions": [{**filed, "evidence": "long"}]})
+        for tid, task in (("001", {"id": "001", "title": "t",
+                                   "status": "petitioned",
+                                   "successCriteria": "c"}), ("404", None)):
+            url = (f"http://127.0.0.1:{eng.port}/tasks/{tid}/status-ruling"
+                   "?status=pending")
+            with urllib.request.urlopen(url, timeout=scaled(5)) as r:
+                got = json.loads(r.read())
+            assert (got["planned"], got["petitions"], got.get("task")) == (
+                True, [filed], task)
+    finally:
+        eng.stop()
+
+
 # -- A task whose status is not a status string is a task, not an unknown id --
 
 def _odd(status, tid="017"):
@@ -576,9 +601,13 @@ def test_an_id_only_the_stale_mirror_names_is_refused_without_force_on_the_engin
     assert res.returncode == 2, (res.stdout, res.stderr)
     assert "--force" in res.stderr and "nothing was recorded" in res.stderr
     assert _ruling_files(cdir) == []
-    # --force records it: the engine KNOWS its record does not hold 017.
+    # --force records text for the judges, and no status: what is not in the
+    # plan is not petitioned.
     res = ctl.run("amend", RUN, "017", "--status", "skipped", "moot",
                   "--force")
+    assert res.returncode == 2, (res.stdout, res.stderr)
+    assert _ruling_files(cdir) == []
+    res = ctl.run("amend", RUN, "017", "--waive", "moot", "--force")
     assert res.returncode == 0, (res.stdout, res.stderr)
     assert len(_ruling_files(cdir)) == 1
 
@@ -697,20 +726,25 @@ def test_control_a_petitioned_task_ruling_exit_is_recorded(
 
 
 @pytest.mark.parametrize("vigilant", [False, True])
-def test_control_a_ruling_on_a_cure_reopened_task_is_recorded(ctl, vigilant):
-    """A.3: `pending -> validated` on a task a cure pass re-opened."""
+def test_a_status_for_a_cure_reopened_task_is_refused(ctl, vigilant):
     cdir, _ = _seed(ctl, [_task("pending")], vigilant=vigilant,
                     pre_cure={"001": "validated"})
     res = ctl.run("amend", RUN, "001", "--status", "validated", "restore it")
-    assert res.returncode == 0, res.stderr
-    assert len(_ruling_files(cdir)) == 1
+    assert res.returncode == 2, res.stderr
+    assert ONLY_PETITIONED in res.stderr
+    assert _ruling_files(cdir) == []
 
 
-def test_control_a_ruling_to_the_status_the_task_holds_is_recorded(ctl):
-    cdir, _ = _seed(ctl, [_task("skipped")])
-    res = ctl.run("amend", RUN, "001", "--status", "skipped", "already so")
-    assert res.returncode == 0, res.stderr
-    assert len(_ruling_files(cdir)) == 1
+@pytest.mark.parametrize("current,target", [
+    ("skipped", "skipped"), ("petitioned", "petitioned"),
+    ("failed", "skipped"), ("pending", "in-progress")])
+def test_a_status_is_for_a_petitioned_task_and_two_outcomes_only(
+        ctl, current, target):
+    cdir, _ = _seed(ctl, [_task(current)])
+    res = ctl.run("amend", RUN, "001", "--status", target, "because")
+    assert res.returncode == 2, res.stderr
+    assert ONLY_PETITIONED in res.stderr
+    assert _ruling_files(cdir) == []
 
 
 # -- C.2: a refusal the engine makes later is visible --------------------------

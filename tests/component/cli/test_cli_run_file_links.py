@@ -230,11 +230,11 @@ def test_an_amendment_reads_a_linked_task_file_as_unreadable(run, monkeypatch, n
     monkeypatch.setenv("RALPHD_REGISTRY", str(run.registry))
     (run.dir / name).parent.mkdir(exist_ok=True)
     (run.dir / name).write_text(FILES["tasks.json"][0])
-    assert cli_main._amend_authoritative_task(RUN, "001")[0] == "ok"
+    assert cli_main._amend_authoritative_record(RUN)[0] == "ok"
     link_outside(run.tmp, run.dir, name, FILES["tasks.json"][1])
     opened = outside_opens(monkeypatch, run.tmp / "outside")
 
-    assert cli_main._amend_authoritative_task(RUN, "001") == ("unreadable", None)
+    assert cli_main._amend_authoritative_record(RUN) == ("unreadable", None)
     assert opened == []
 
 

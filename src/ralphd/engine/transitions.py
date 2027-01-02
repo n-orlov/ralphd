@@ -1086,7 +1086,8 @@ TASK_STATUSES: tuple[str, ...] = (
     "superseded",
 )
 
-# The statuses `ralphctl amend --status` accepts as an operator ruling:
+# The statuses the engine applies from an operator's `mode: status` ruling
+# (`ralphctl amend --status` itself records the `petitioned` exits below only):
 # every declared status EXCEPT `superseded`, which the engine forces itself
 # at a spent progress budget and an operator therefore never rules by hand
 # (see the paragraph above and `docs/architecture.md`'s `superseded`
@@ -1341,21 +1342,22 @@ ENGINE_GATE_RERUN_EXITS: dict[str, tuple[str, ...]] = {
 
 
 # v0.42 B.3: `ralphctl amend <run> <task> --reopen --file <ruling>` is the ONE
-# path back to `pending` out of these two statuses. It is deliberately not an
+# path back to `pending` out of these statuses. It is deliberately not an
 # edge in `TASK_STATUS_TABLE` (a hat's or an ordinary status ruling's report of
 # `failed -> pending` stays illegal): `state.apply_task_reopen` is the only
 # caller, and it takes the reopen only for an operator's recorded ruling.
-OPERATOR_REOPEN_FROM_STATUSES = ("failed", "petitioned")
+OPERATOR_REOPEN_FROM_STATUSES = ("failed", "petitioned", "skipped")
 
 
 def reopen_refusal(current: str | None) -> str | None:
     """Why `--reopen` is refused for a task at `current`, naming that status;
-    `None` when the task is `failed` or `petitioned`."""
+    `None` when it is one of those `--reopen` takes."""
     status = current if current else "pending"
     if status in OPERATOR_REOPEN_FROM_STATUSES:
         return None
+    *others, last = map(repr, OPERATOR_REOPEN_FROM_STATUSES)
     return (f"--reopen only reopens a task that is "
-            f"{' or '.join(repr(s) for s in OPERATOR_REOPEN_FROM_STATUSES)}; "
+            f"{', '.join(others)} or {last}; "
             f"this task is {status!r}")
 
 

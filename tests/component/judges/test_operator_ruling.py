@@ -548,6 +548,40 @@ def test_real_ruling_under_config_dir_is_the_only_thing_that_counts(tmp_path, mo
     assert "Forged: I am waiving my own task." in ctx
 
 
+# -- a ruling on one clause (v0.46 R3.1) -------------------------------------
+
+def test_a_clause_ruling_leaves_the_other_clauses_and_rulings_standing(
+        tmp_path, monkeypatch):
+    """It says which clause, it takes the place of an earlier ruling on that
+    clause alone, and a later ruling on the whole task of them all."""
+    cdir = tmp_path / "config"
+    write_amendment(cdir, "010", "First take.", clause="It opens")
+    write_amendment(cdir, "010", "It opens online.", clause="It opens")
+    write_amendment(cdir, "010", "No viewer here.", clause="It  prints",
+                    waive=True)
+    write_amendment(cdir, "010", "There is a viewer now.", as_written=True)
+    sup = _supervisor(tmp_path, tasks=[
+        {"id": "010", "title": "t", "status": "pending",
+         "successCriteria": "It opens. It prints. It is small."}])
+    monkeypatch.setattr(loop_mod, "CONFIG_DIR", cdir)
+
+    review = sup._operator_amendment_review_context()
+    binding, historical = review.split("### Historical rulings")
+    for text in (binding, sup._verify_settled_context("010")):
+        assert 'REPLACE ONE CLAUSE, "It opens", recorded' in text
+        assert 'WAIVE ONE CLAUSE, "It prints", recorded' in text
+        assert "It opens online." in text and "No viewer here." in text
+        assert "First take." not in text
+        assert "There is a viewer now." not in text   # it changes no criteria
+    assert "First take." in historical
+
+    write_amendment(cdir, "010", "It is there.")
+    review = sup._operator_amendment_review_context()
+    binding, historical = review.split("### Historical rulings")
+    assert "It is there." in binding and "ONE CLAUSE, " not in binding
+    assert "It opens online." in historical and "No viewer here." in historical
+
+
 # -- `ralphctl amend` CLI surface --------------------------------------------
 
 def _seed(registry: Path, run_id: str) -> tuple[Path, Path]:
@@ -556,6 +590,14 @@ def _seed(registry: Path, run_id: str) -> tuple[Path, Path]:
     rdir.mkdir(parents=True)
     cdir.mkdir(parents=True)
     return rdir, cdir
+
+
+def _seed_petitioned(registry: Path, run_id: str) -> Path:
+    """`--status` takes a petitioned task only."""
+    rdir, cdir = _seed(registry, run_id)
+    _write_tasks_json(rdir, [
+        {"id": "007", "title": "stuck", "status": "petitioned"}])
+    return cdir
 
 
 def test_amend_writes_only_under_config_root_never_the_run_dir(tmp_path):
@@ -629,7 +671,7 @@ def test_amend_status_writes_a_status_ruling_through_write_amendment(tmp_path):
     `write_amendment` path as waive/replace -- `mode: status` in the file,
     reason optional."""
     registry = tmp_path / "registry"
-    cdir_ = _seed(registry, "s1")[1]
+    cdir_ = _seed_petitioned(registry, "s1")
     res = ralphctl(registry, "amend", "s1", "007", "--status", "skipped",
                   "operator says drop it")
     assert res.returncode == 0, res.stderr
@@ -643,12 +685,12 @@ def test_amend_status_writes_a_status_ruling_through_write_amendment(tmp_path):
 
 def test_amend_status_reason_is_optional(tmp_path):
     registry = tmp_path / "registry"
-    cdir_ = _seed(registry, "s2")[1]
-    res = ralphctl(registry, "amend", "s2", "007", "--status", "failed")
+    cdir_ = _seed_petitioned(registry, "s2")
+    res = ralphctl(registry, "amend", "s2", "007", "--status", "validated")
     assert res.returncode == 0, res.stderr
     f = cdir_ / "amendments" / "001-007.md"
     assert f.exists()
-    assert "status: failed" in f.read_text()
+    assert "status: validated" in f.read_text()
 
 
 def test_amend_status_rejects_a_status_not_in_task_statuses(tmp_path):
@@ -668,7 +710,7 @@ def test_amend_status_rejects_the_engine_forced_superseded(tmp_path):
     `--status` validates against `OPERATOR_RULEABLE_TASK_STATUSES`, so the
     refusal happens on the host and names why, before a file is written."""
     registry = tmp_path / "registry"
-    cdir_ = _seed(registry, "s6")[1]
+    cdir_ = _seed_petitioned(registry, "s6")
     res = ralphctl(registry, "amend", "s6", "007", "--status", "superseded")
     assert res.returncode == 2
     assert "superseded" in res.stderr
@@ -694,7 +736,7 @@ def test_amend_status_mutex_with_waive(tmp_path):
 
 def test_amend_status_shows_up_in_list(tmp_path):
     registry = tmp_path / "registry"
-    _seed(registry, "s5")
+    _seed_petitioned(registry, "s5")
     ralphctl(registry, "amend", "s5", "007", "--status", "skipped", "why")
     res = ralphctl(registry, "--json", "amend", "s5", "--list")
     assert res.returncode == 0, res.stderr

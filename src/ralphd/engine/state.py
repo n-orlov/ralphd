@@ -3413,6 +3413,16 @@ AMENDMENT_MODE_STATUS = "status"
 # a `failed` or `petitioned` task goes back to `pending` with its attempts
 # reset and its criteria replaced.
 AMENDMENT_MODE_REOPEN = "reopen"
+# `ralphctl amend <run> <task> --reopen "<reason>"`: do the task again as it is
+# written. The text is the reason, never criteria.
+AMENDMENT_MODE_AS_WRITTEN = "as-written"
+# `amend --clause "<old>"`: the `clause:` header line names one whole clause of
+# the criteria; the text is the clause that takes its place, or, with
+# `--waive`, the reason why it falls away. The other clauses stand. They are
+# modes of their own, so that no reader takes the text for all the criteria or
+# the waiver for one of the whole task.
+AMENDMENT_MODE_CLAUSE = "clause"
+AMENDMENT_MODE_CLAUSE_WAIVE = "clause-waive"
 
 # Task 017 (D.7, #196): the reserved `taskId` spelling a WAVE-SCOPED ruling
 # is written under -- `ralphctl amend --wave` (never a bare positional, so a
@@ -3420,7 +3430,7 @@ AMENDMENT_MODE_REOPEN = "reopen"
 # real task id. It can never collide with a genuine task id (those are
 # always the zero-padded digit strings `plan_ingestion` assigns, `"001"`,
 # `"002"`, ...), so a wave-scoped entry is NEVER subject to the
-# plan-membership check `_amend_echo_target_or_die`/`_operator_amendment_
+# plan-membership check `_amend_task`/`_operator_amendment_
 # review_context` run for a task-scoped one -- there is no task id for a
 # replan to make disappear, which is the whole point (D.7: "recorded so
 # that no replan can orphan it"). D.8 (task 018) is what actually teaches
@@ -3441,11 +3451,51 @@ def amendments_dir(config_root: Path) -> Path:
     return Path(config_root) / AMENDMENT_DIRNAME
 
 
-def write_amendment(config_root: Path, task_id: str, text: str, *,
-                    waive: bool = False, status: str | None = None,
-                    approach: int | None = None, reopen: bool = False,
-                    principal: str | None = None) -> str:
-    """Record one operator ruling as the next numbered file under
+def ruling_mode(*, waive: bool = False, status: str | None = None,
+                reopen: bool = False, as_written: bool = False,
+                clause: str | None = None) -> str:
+    """The `mode:` of a ruling that is given this way."""
+    if status:
+        return AMENDMENT_MODE_STATUS
+    if reopen:
+        return AMENDMENT_MODE_REOPEN
+    if as_written:
+        return AMENDMENT_MODE_AS_WRITTEN
+    if clause is not None:
+        return AMENDMENT_MODE_CLAUSE_WAIVE if waive else AMENDMENT_MODE_CLAUSE
+    return AMENDMENT_MODE_WAIVE if waive else AMENDMENT_MODE_REPLACE
+
+
+@contextlib.contextmanager
+def amendments_lock(config_root: Path):
+    """Held by whoever adds or re-points a ruling, so that two writers never
+    take the same number. HOST-SIDE ONLY, like every writer below. Not
+    reentrant."""
+    adir = amendments_dir(config_root)
+    adir.mkdir(parents=True, exist_ok=True)
+    fd = os.open(adir, os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def write_amendment(config_root: Path, task_id: str, text: str, **ruling) -> str:
+    """`add_amendment` under the lock; what `ruling` holds, it says."""
+    with amendments_lock(config_root):
+        return add_amendment(config_root, task_id, text, **ruling)
+
+
+def add_amendment(config_root: Path, task_id: str, text: str, *,
+                  waive: bool = False, status: str | None = None,
+                  approach: int | None = None, reopen: bool = False,
+                  as_written: bool = False, petition: str | None = None,
+                  clause: str | None = None,
+                  principal: str | None = None) -> str:
+    """The caller holds `amendments_lock`.
+
+    Record one operator ruling as the next numbered file under
     `<config_root>/amendments/`. HOST-SIDE ONLY -- `config_root` here is
     `cli.main.config_root(run_id)`, the directory bind-mounted `:ro` into
     the job container; calling this from inside a container would be
@@ -3479,6 +3529,10 @@ def write_amendment(config_root: Path, task_id: str, text: str, *,
     entirely in `amendment_entries`'s `scope` field and in the CLI's own
     argument validation.
 
+    `petition` (the id of the petition it answers, `P3`) and `clause` (the one
+    clause it changes or, with `waive`, waives) are header lines, absent when
+    not given. `as_written` says that the task is done again as it stands.
+
     `principal` (who recorded it, PRD v0.44 D) is a header line, absent when
     nobody was named. `amendment_entries` does not return it, so no prompt is
     built from it; `repoint_amendment` keeps it with the other lines.
@@ -3488,17 +3542,17 @@ def write_amendment(config_root: Path, task_id: str, text: str, *,
     existing = sorted(adir.glob(AMENDMENT_GLOB))
     seq = int(existing[-1].name[:3]) + 1 if existing else 1
     fname = f"{seq:03d}-{task_id}.md"
-    if status:
-        mode = AMENDMENT_MODE_STATUS
-    elif reopen:
-        mode = AMENDMENT_MODE_REOPEN
-    else:
-        mode = AMENDMENT_MODE_WAIVE if waive else AMENDMENT_MODE_REPLACE
+    mode = ruling_mode(waive=waive, status=status, reopen=reopen,
+                       as_written=as_written, clause=clause)
     header = f"task: {task_id}\nmode: {mode}\n"
     if status:
         header += f"status: {status}\n"
     if approach is not None:
         header += f"approach: {approach}\n"
+    if petition is not None:
+        header += f"petition: {petition}\n"
+    if clause is not None:
+        header += f"clause: {' '.join(clause.split())}\n"
     header += f"ts: {utcnow()}\ntsEpoch: {epoch_now()!r}\n"
     if principal is not None:
         header += f"principal: {principal}\n"
@@ -3507,7 +3561,9 @@ def write_amendment(config_root: Path, task_id: str, text: str, *,
 
 
 def repoint_amendment(config_root: Path, seq: int, new_target: str) -> str:
-    """Task 021 (D.12, #196): re-address an ALREADY-RECORDED ruling (found
+    """The caller holds `amendments_lock`.
+
+    Task 021 (D.12, #196): re-address an ALREADY-RECORDED ruling (found
     by its `seq` -- the same number `amend --list`'s `SEQ` column and
     `amendment_entries()['seq']` show) to `new_target`, a live task id or
     `AMENDMENT_WAVE_TARGET` -- the amendment-analogue of `steer
@@ -3523,7 +3579,7 @@ def repoint_amendment(config_root: Path, seq: int, new_target: str) -> str:
     `seq` when no amendment file with that sequence number exists (the
     CLI turns that into a `die()` before writing anything); this function
     does not itself check `new_target` against any plan -- that
-    plan-membership refusal is the CLI's job (`_amend_echo_target_or_die`
+    plan-membership refusal is the CLI's job (`_amend_basis`
     reads `run_root`, this function only ever touches `config_root`, the
     same host/container boundary every other writer here keeps).
     """
@@ -3615,6 +3671,9 @@ def amendment_entries(config_root: Path) -> list[dict]:
             # entry never carries a `status:` header line at all.
             "status": fields.get("status") if mode == AMENDMENT_MODE_STATUS else None,
             "approach": approach,
+            # The petition the ruling answers and the one clause it is about,
+            # where the header names them.
+            **{k: fields[k] for k in ("petition", "clause") if fields.get(k)},
             "ts": ts,
             # v0.42 B.6: the sub-second stamp beside `ts`, None when the header
             # has none or it disagrees with `ts` (`precise_epoch`).
@@ -3622,6 +3681,16 @@ def amendment_entries(config_root: Path) -> list[dict]:
             "text": body.strip(),
         })
     return out
+
+
+def amendment_effect(entry: dict) -> str:
+    """What a ruling does to the criteria, as the prompts name it."""
+    word = ("WAIVE" if entry.get("mode") in (AMENDMENT_MODE_WAIVE,
+                                             AMENDMENT_MODE_CLAUSE_WAIVE)
+            else "REPLACE")
+    if entry.get("clause"):
+        return f"{word} ONE CLAUSE, \"{entry.get('clause')}\""
+    return word
 
 
 # v0.23 requirement B.3 (#221, task 007): the un-reopen edge's own
@@ -3659,6 +3728,13 @@ RULING_APPLIED_EVENTS = ("amendment_status_applied", UN_REOPEN_EVENT,
 def _operator_ruling_applied(ev: dict) -> bool:
     return (ev.get("type") in RULING_APPLIED_EVENTS
             and ev.get("source") == "operator")
+
+
+def applied_amendment_files(run_root: Path) -> set[str]:
+    """The ruling files whose effect on the plan is on the event log. A ruling
+    on a petition is named by the petition's own record too."""
+    return {str(ev["file"]) for ev in read_events(
+        run_root, types=RULING_APPLIED_EVENTS) if ev.get("file")}
 
 
 def refused_amendment_rulings(run_root: Path) -> dict[str, dict]:
@@ -3773,7 +3849,11 @@ def operator_status_ruling_decision(run: "RunDir", task_id: str,
     held root-owned and unreadable from the host.
 
     Returns `{"taskId", "status", "authoritative", "found", "current",
-    "allowed", "reason"}`. `authoritative` is True only when the record was
+    "allowed", "reason", "petitions", "planned"}` (`planned`: there is a
+    plan), and for a task it holds `task`, its
+    `id`, `title`, `status` and `successCriteria`: what every form of
+    `ralphctl amend` is checked against. `petitions` are the run's own, each
+    without its evidence. `authoritative` is True only when the record was
     read current off disk (`TasksRead.source == "file"`, holding a task
     list) or genuinely does not exist yet (`"absent"`: no plan). A record
     that would not parse or could not be read -- whether the reader fell
@@ -3789,6 +3869,7 @@ def operator_status_ruling_decision(run: "RunDir", task_id: str,
     the row carries `"status": null`, which is why "unknown id" is `found`,
     never `current is None`. A ruling to the status the task already holds
     is allowed (the applier's silent no-op)."""
+    from .petitions import PETITIONS_KEY
     out = {"taskId": task_id, "status": target_status}
 
     def _no_decision(detail: str) -> dict:
@@ -3808,11 +3889,17 @@ def operator_status_ruling_decision(run: "RunDir", task_id: str,
     task = next((t for t in rows or [] if isinstance(t, dict)
                  and str(t.get("id")) == str(task_id)), None)
     out["authoritative"] = True
+    out["planned"] = res.source != "absent"
+    out["petitions"] = [
+        {k: v for k, v in p.items() if k != "evidence"}
+        for p in res.doc.get(PETITIONS_KEY) or [] if isinstance(p, dict)]
     if task is None:
         return {**out, "found": False, "current": None, "allowed": False,
                 "reason": "no matching task"}
     out["found"] = True
     current = task.get("status", "pending")
+    out["task"] = {k: task[k] for k in (
+        "id", "title", "status", "successCriteria") if k in task}
     refusal = task_status_change_refusal(
         current, target_status, vigilant, source="operator",
         justification=justification,
@@ -4112,7 +4199,7 @@ def apply_amendment_reopen_rulings(run: "RunDir", config_root: Path, *,
     not in `handled` and whose recorded approach is this one (or unrecorded)
     is applied once, oldest first, then added to `handled`:
 
-    - a `failed` or `petitioned` task goes to `pending` in one
+    - a `failed`, `petitioned` or `skipped` task goes to `pending` in one
       `run.write_tasks`: `validationAttempts` back to 0 (the spent count kept
       as `priorValidationAttempts`), `failureKind`/`tierLadderExhausted`
       dropped, `successCriteria` replaced by the ruling text with
@@ -4123,12 +4210,16 @@ def apply_amendment_reopen_rulings(run: "RunDir", config_root: Path, *,
       event whose reason names that status, and nothing is written;
     - an entry naming a task the plan does not hold is refused the same way.
 
+    A `mode: as-written` entry (`--reopen "<reason>"`) is applied the same
+    way, except that the criteria stay.
+
     `pending` is not an edge of `transitions.TASK_STATUS_TABLE` out of either
     status; this function, called only for a recorded operator ruling, is the
     one path back. Returns one record per entry decided on this call:
     `{"file", "taskId", "applied", "previous", "reason"}`."""
     entries = [e for e in amendment_entries(config_root)
-               if e.get("mode") == AMENDMENT_MODE_REOPEN
+               if e.get("mode") in (AMENDMENT_MODE_REOPEN,
+                                    AMENDMENT_MODE_AS_WRITTEN)
                and e.get("scope") == "task"
                and e.get("file") not in handled
                and (e.get("approach") is None or approach is None
@@ -4156,17 +4247,18 @@ def apply_amendment_reopen_rulings(run: "RunDir", config_root: Path, *,
             handled.add(str(e.get("file")))
             results.append(record)
             continue
-        old = task.get("successCriteria")
-        new = (e.get("text") or "").strip()
+        old = new = task.get("successCriteria")
         reset_validation_attempts_for_reopen(task)
         task["validationAttempts"] = 0
         task["status"] = "pending"
         task.pop("failureKind", None)
         task.pop(TASK_TIER_LADDER_EXHAUSTED_FIELD, None)
-        task["successCriteria"] = new
-        task["criteriaFingerprint"] = hashlib.sha256(
-            new.encode("utf-8")).hexdigest()
-        task["criteriaOfRecord"] = new
+        if e.get("mode") == AMENDMENT_MODE_REOPEN:
+            new = (e.get("text") or "").strip()
+            task["successCriteria"] = new
+            task["criteriaFingerprint"] = hashlib.sha256(
+                new.encode("utf-8")).hexdigest()
+            task["criteriaOfRecord"] = new
         run.write_tasks(data)
         run.emit(TASK_REOPENED_EVENT, taskId=task_id,
                  previous=record["previous"], status="pending",

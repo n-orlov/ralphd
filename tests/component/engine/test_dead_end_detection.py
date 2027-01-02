@@ -584,6 +584,26 @@ def test_a_reopened_failed_task_is_pending_and_the_dead_end_park_is_released(
         "dead_end_released"]
 
 
+@pytest.mark.parametrize("status", ["failed", "petitioned", "skipped"])
+def test_a_reopen_with_a_reason_does_the_task_again_as_written(tmp_path, status):
+    """`amend --reopen "<reason>"`: the text is no criteria."""
+    from ralphd.engine import loop as loop_mod
+    from ralphd.engine import state
+
+    sup = _supervisor(tmp_path, [_task("001", status, validationAttempts=3,
+                                       criteriaFingerprint="kept")])
+    fname = state.write_amendment(loop_mod.CONFIG_DIR, "001", "there is one",
+                                  as_written=True, approach=1)
+    [decided] = sup.apply_operator_reopen_rulings()
+
+    assert (decided["file"], decided["applied"]) == (fname, True)
+    row = _task_row(sup, "001")
+    assert (row["status"], row["validationAttempts"]) == ("pending", 0)
+    assert row["successCriteria"] == "task 001 works"
+    assert row["criteriaFingerprint"] == "kept"
+    assert sup.apply_operator_reopen_rulings() == []
+
+
 def test_a_reopen_is_refused_on_a_validated_task_and_names_the_status(tmp_path):
     sup = _supervisor(tmp_path, [_task("001", "validated"),
                                  _task("002", "pending")])
