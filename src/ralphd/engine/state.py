@@ -7499,17 +7499,42 @@ def plan_as_ruled(run: "RunDir", config_root: Path, approach: int | None
     return doc
 
 
+def _last_rulings(doc: dict) -> dict[tuple, dict]:
+    """The record of the last applied ruling on each (task, approach)."""
+    return {(r["task"], r["approach"]): r for r in doc.get(RULINGS_KEY) or []}
+
+
+def _waived_whole(record: dict) -> bool:
+    """Whether the applied ruling `record` waived its whole task."""
+    mode = record["mode"]
+    return (record["status"] == "skipped" and mode != AMENDMENT_MODE_STATUS
+            or mode == AMENDMENT_MODE_WAIVE
+            or mode == AMENDMENT_MODE_CLAUSE_WAIVE
+            and "newCriteria" not in record)
+
+
 def lifted_waivers(doc: dict) -> set[str]:
     """The files of the rulings that waived a whole task to which a later
     ruling gave its work back."""
-    last = {(r["task"], r["approach"]): r["file"]
-            for r in doc.get(RULINGS_KEY) or []}
-    return {r["file"] for r in doc.get(RULINGS_KEY) or []
-            if (r["status"] == "skipped" and r["mode"] != AMENDMENT_MODE_STATUS
-                or r["mode"] == AMENDMENT_MODE_WAIVE
-                or r["mode"] == AMENDMENT_MODE_CLAUSE_WAIVE
-                and "newCriteria" not in r)
-            and last[r["task"], r["approach"]] != r["file"]}
+    last = _last_rulings(doc)
+    return {r["file"] for r in doc.get(RULINGS_KEY) or [] if _waived_whole(r)
+            and last[r["task"], r["approach"]]["file"] != r["file"]}
+
+
+def ruled_criteria_text(entries: list[dict], doc: dict, approach: int | None
+                        ) -> str:
+    """The whole criteria of each task of `doc` that the rulings `entries` name,
+    as the worker and the verifier of the task read them (PRD v0.46 R3.2): the
+    text of a ruling can be one clause of them. A task that is waived as a whole
+    is left out, for it is held to none."""
+    named = {str(e.get("taskId")) for e in entries if e.get("scope") == "task"}
+    waived = {tid for (tid, number), r in _last_rulings(doc).items()
+              if number == approach and _waived_whole(r)}
+    return "".join(
+        f"\n- **task {t['id']}**\n"
+        f"  - **successCriteria**: {t.get('successCriteria', '')}\n"
+        for t in doc.get("tasks") or []
+        if isinstance(t, dict) and str(t.get("id")) in named - waived)
 
 
 def standing_criteria_rulings(run: "RunDir", config_root: Path,

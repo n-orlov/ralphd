@@ -26237,6 +26237,14 @@ class LoopSupervisor:
                 "status, which does not say that its criteria are met. The "
                 "petitions they answer are closed: do not rule on them.\n")
             lines.extend(map(render, kept))
+        criteria = state.ruled_criteria_text(
+            binding + kept, doc, current_approach)
+        if criteria:
+            lines.append(
+                "\n### The criteria of these tasks as they stand now\n"
+                "In full, with every ruling above worked in: the same text that "
+                "the task's worker and verifier are given. A clause that no "
+                "ruling names binds as before.\n" + criteria)
         return "".join(lines)
 
     def _plan_as_ruled(self) -> dict:

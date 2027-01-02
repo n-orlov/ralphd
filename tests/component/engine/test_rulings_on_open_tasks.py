@@ -11,6 +11,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import re
 import subprocess
 
 import pytest
@@ -595,22 +596,67 @@ STATUSES = ("pending", "in-progress", "awaiting-validation", "validated",
             "petitioned")
 
 
+ONLINE = ["--clause", "The export opens offline", "It opens online"]
+LISTED = "Done when:\n1. The export opens offline.\n2. It holds ten rows."
+# the criteria, the rulings on them in their order, and what these leave
+MADE = {
+    "text": (CRITERIA, [[NEW]], NEW),
+    "a clause": (CRITERIA, [ONLINE], "It opens online. " + ONE_LEFT),
+    "a clause waived": (CRITERIA, [["--clause", "The export opens offline",
+                                    "--waive", "no viewer"]], ONE_LEFT),
+    "each clause": (CRITERIA, [ONLINE, ["--clause", ONE_LEFT, "It is short."]],
+                    "It opens online. It is short."),
+    "a clause of a list": (LISTED, [ONLINE], LISTED.replace(
+        "The export opens offline", "It opens online")),
+}
+
+
+def criteria_in(prompt: str, tid="001") -> list[str]:
+    """What `prompt` holds up as the whole criteria of `tid`."""
+    found = re.findall(
+        r"^(?:- \*\*id\*\*: |- \*\*task )([\w-]+)(?:\*\*)?\n"
+        r"(?:- \*\*(?:title|status)\*\*: .*\n)*"
+        r" *- \*\*successCriteria\*\*: (.*?)\n(?=\n|- \*\*|#|\Z)",
+        prompt, re.M | re.S)
+    return [text for owner, text in found if owner == tid]
+
+
+@pytest.mark.parametrize("before,rulings,after", MADE.values(), ids=MADE)
 @pytest.mark.parametrize("status", STATUSES)
 def test_the_record_and_all_four_prompts_hold_one_text(
-        tmp_path, monkeypatch, capsys, status):
+        tmp_path, monkeypatch, capsys, status, before, rulings, after):
+    """The whole of it: a clause that no ruling names is in each of them."""
     run = Ruled(tmp_path, monkeypatch, capsys, status,
-                *([petition()] if status == "petitioned" else []), **judged())
-    run.amend("--clause", "The export opens offline", "It opens online")
+                *([petition()] if status == "petitioned" else []),
+                criteria=before, **judged())
+    for number, argv in enumerate(rulings):
+        if number:
+            run.boundary()
+        run.amend(*argv, petition=None if number else "P1")
     assert run.drive() == "succeeded"
-    text = run.row["successCriteria"]
-    assert text == run.row["criteriaOfRecord"] == "It opens online. " + ONE_LEFT
+    assert run.row["successCriteria"] == run.row["criteriaOfRecord"] == after
     prompts = built(run)
     for hat in HATS if status != "validated" else ("review", "verdict_gate"):
-        assert "It opens online" in prompts[hat], hat
-        assert CRITERIA not in prompts[hat], hat
-    if status != "validated":
-        for hat in ("worker", "verify"):
-            assert f"**successCriteria**: {text}" in prompts[hat]
+        assert criteria_in(prompts[hat]) == [after], hat
+        assert before not in prompts[hat], hat
+
+
+@pytest.mark.parametrize("argv,held", [
+    (["--waive", "not needed"], []),
+    (["--clause", ONE_LEFT, "--waive", "no rows"], []),
+    (["--reopen", "there are rows"], [ONE_LEFT])],
+    ids=["waived", "its last clause waived", "as written"])
+def test_the_judges_get_the_criteria_of_a_ruled_task_unless_it_is_waived(
+        tmp_path, monkeypatch, capsys, argv, held):
+    run = Ruled(tmp_path, monkeypatch, capsys, "petitioned", petition(),
+                criteria=ONE_LEFT, **judged())
+    run.amend(*argv)
+    assert run.drive() == "succeeded"
+    prompts = built(run)
+    for hat in ("review", "verdict_gate"):
+        assert criteria_in(prompts[hat]) == held
+        # no ruling names task 002
+        assert criteria_in(prompts[hat], "002") == []
 
 
 # -- a cure pass's restoration ------------------------------------------------

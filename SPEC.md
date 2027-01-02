@@ -5605,10 +5605,14 @@ rulings`): the form, the text as recorded, what that text is, a note when a
 later ruling changed the criteria again, and each petition that the ruling
 answers with its obligation and evidence. An applied `as-written` ruling, and a
 `status` ruling that answered a petition, are shown too, as rulings that keep
-the criteria. The worker is shown the rulings on its task, one that still
-waits among them, and the wave-wide ones. A confirmation review shows a
-cure's `cured_when` as a ruling replaced or waived it, also a ruling on a task
-that took the cure over, by `supersedes` or as a part of its split.
+the criteria. Review and the verdict gate also get the whole `successCriteria`
+of each task that a ruling shown to them binds, unless it is waived as a whole
+(`state.ruled_criteria_text`): the text of a clause ruling is only a part of
+what `tasks.json`, the worker and the verifier hold. The worker is shown the
+rulings on its task, one that still waits among them, and the wave-wide ones. A
+confirmation review shows a cure's `cured_when` as a ruling replaced or waived
+it, also a ruling on a task that took the cure over, by `supersedes` or as a
+part of its split.
 Between two step boundaries a ruling can wait, so the
 prompts read the plan through `state.plan_as_ruled`: `tasks.json` with the
 rulings that still wait in its criteria (the phase review's list of tasks, a
