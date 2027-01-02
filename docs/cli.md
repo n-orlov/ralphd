@@ -2715,9 +2715,11 @@ form does not take. The engine checks the ruling again when it applies it.
 
 **A repeated command** records nothing new and exits `0`: it says that the ruling
 was already applied, or already recorded while the engine has not applied it yet,
-and names its file. The same words are a new ruling when they answer another
-petition, when the task has failed again since they were applied, or when another
-ruling on the task came between. Two commands at the same time get a file each.
+and names its file. One that was not applied yet is checked again against the
+task as it is now, and refused when it no longer fits. The same words are a new
+ruling when they answer another petition, when the task has failed again since
+they were applied, or when another ruling on the task came between. Two commands
+at the same time get a file each.
 
 **Your text is never refused for how it is worded.** If new criteria break a rule
 of the plan's lint, the command prints a note and records them as they are.

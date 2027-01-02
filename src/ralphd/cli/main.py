@@ -9417,7 +9417,8 @@ def _amend_repeat(args, entries: list[dict], ruling: dict, text: str,
                  and wanted[0] not in (AMENDMENT_MODE_WAIVE,
                                        AMENDMENT_MODE_STATUS)
                  and reopen_refusal(task.get("status")) is None)
-        return None if again else same[-1]
+        if not again:
+            return same[-1]
     if clause and not plan_ingestion.clause_positions(
             task.get("successCriteria") or "", clause):
         return same[-1]
@@ -9427,7 +9428,8 @@ def _amend_repeat(args, entries: list[dict], ruling: dict, text: str,
 def _amend_refuse(args, ruling: dict, text: str, basis: _AmendBasis,
                   petition: dict | None) -> None:
     """End the command when the engine would refuse this ruling, or when its
-    clause is not in the criteria. Nothing is written before this."""
+    clause is not in the criteria. Nothing is written before this. A ruling
+    that is on record and waits is checked too, only an applied one is not."""
     said = "; nothing was recorded"
     _amend_closed_petition(petition)
     task = basis.task
@@ -9543,8 +9545,12 @@ def _amend_task(args, form: dict) -> None:
                              basis, applied)
 
     before, lint = repeated(), []
-    if before is None:
+    done = before is not None and before["file"] in applied
+    if not done:
+        # A ruling that waits is checked as a new one is: the task may have
+        # moved on since it was recorded, and the engine would refuse it.
         _amend_refuse(args, ruling, text, basis, petition)
+    if before is None:
         lint = _amend_lint(args, ruling, text, basis)
         with amendments_lock(cdir):
             before = repeated()
@@ -9552,7 +9558,6 @@ def _amend_task(args, form: dict) -> None:
                 fname = add_amendment(cdir, text=text, principal=_principal(),
                                       **ruling)
     reopens = bool(form.get("reopen") or form.get("as_written"))
-    done = before is not None and before["file"] in applied
     rung = reopens and not done and _amend_ring(args.run_id)
     about = f"task {args.task_id}" + (
         f", petition {petition['id']}" if petition else "")

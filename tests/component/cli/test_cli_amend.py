@@ -335,10 +335,53 @@ def test_an_earlier_change_of_a_clause_is_a_repeat_after_a_later_one(run_of):
     first = ["--clause", CLAUSES[1], "It opens."]
     run.recorded(*first)
     run.recorded("--clause", CLAUSES[2], "The file is small.")
+    run.event(type="task.reopened", taskId="001", file="001-001.md")
     run.record("pending", criteria="It opens. The file is small.")
     res = run.amend(*first)
     assert res.returncode == 0, res.stderr
-    assert "001-001.md" in res.stdout and len(run.files()) == 2
+    assert "already applied: 001-001.md" in res.stdout and len(run.files()) == 2
+
+
+@pytest.mark.parametrize("status", ["pending", "failed"])
+@pytest.mark.parametrize("new", [["It opens."], ["--waive", "why"]], ids=" ".join)
+def test_an_applied_change_of_a_clause_stays_a_repeat_once_the_clause_is_gone(
+        run_of, new, status):
+    run = run_of("failed")
+    change = ["--clause", CLAUSES[1], *new]
+    run.recorded(*change)
+    run.event(type="task.reopened", taskId="001", file="001-001.md")
+    run.record(status, criteria="It opens. The file is small.")
+    res = run.amend(*change)
+    assert res.returncode == 0, res.stderr
+    assert "already applied: 001-001.md" in res.stdout and len(run.files()) == 1
+
+
+@pytest.mark.parametrize("named", [[], ["--petition", "P1"]], ids=["plain", "petition"])
+@pytest.mark.parametrize("argv,left,says", [
+    (["--clause", CLAUSES[1], "It opens."], ("petitioned", "It is there."),
+     "1. It is there"),
+    (["--clause", CLAUSES[1], "--waive", "why"], ("failed", "It is there."),
+     "1. It is there"),
+    (["--clause", CLAUSES[1], "It opens."],
+     ("petitioned", "It opens offline. It opens offline."), "stands 2 times"),
+    (["--status", "skipped", "as agreed"], ("failed", CRITERIA),
+     "task 001 is 'failed'"),
+    (["--status", "validated", "as agreed"], ("pending", CRITERIA),
+     "task 001 is 'pending'"),
+    (["--reopen", "why"], ("running", CRITERIA), "task 001 is 'running'"),
+    (["--reopen", "--file", __file__], ("validated", CRITERIA),
+     "task 001 is 'validated'"),
+], ids=["clause", "clause-waive", "clause-twice", "skipped", "validated",
+        "reopen", "reopen-file"])
+def test_a_repeat_that_waits_is_checked_against_the_task_as_it_is_now(
+        run_of, argv, left, says, named):
+    waits = [petition()] if named else []
+    run = run_of("petitioned", *waits)
+    run.recorded(*argv, *named)
+    status, criteria = left
+    run.record(status, *waits, criteria=criteria)
+    said = run.refused(*argv, *named)
+    assert says in said and "nothing was recorded" in said
 
 
 def test_the_same_criteria_are_a_new_ruling_after_others(run_of):

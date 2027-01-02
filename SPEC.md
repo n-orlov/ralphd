@@ -9093,7 +9093,9 @@ such a task. What is checked is the authoritative record, or the live engine's
 word on it; with the record unreadable and no engine up, the run dir's copy, which
 grants nothing, since the engine checks a ruling again when it applies it. The
 same ruling given twice writes no second file: the command says that it was
-already applied, or already recorded, and exits `0`. Writers hold a lock on the
+already applied, or already recorded, and exits `0`. A recorded one that was not
+applied yet passes the same checks as a new one first, against the task as it is
+now, and is refused when it no longer fits. Writers hold a lock on the
 directory, so two at a time get two files. Text that breaks a rule of the plan's
 lint is recorded, with a printed note. `--repoint` moves any ruling but one that was
 applied. At its new target it answers that task's open petition, which
