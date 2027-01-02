@@ -5051,11 +5051,13 @@ def steer_task_insert(run: "RunDir", task: dict) -> dict:
 
 
 def steer_task_delete(run: "RunDir", task_id: str) -> dict:
-    """Remove one task by id. Refuses (writes nothing) while some OTHER
-    task's `dependsOn` still names it -- the steer hat's own prompt already
-    asks it to re-point or drop those first; this only stops the tool from
-    silently orphaning a dependency if it doesn't. Refuses too when the plan
-    would lose a petition, a ruling or an open cure (`plan_guard`).
+    """Remove one task by id. Refuses (writes nothing) when the plan would
+    lose a petition, a ruling or an open cure (`plan_guard`), and while some
+    OTHER task's `dependsOn` still names it -- the steer hat's own prompt
+    already asks it to re-point or drop those first; this only stops the tool
+    from silently orphaning a dependency if it doesn't. A delete that both
+    rules refuse answers with what would be lost: re-pointing the dependents
+    would not free it.
 
     A task whose `supersedes` names the deleted one then also names what that
     one replaced, and the superseded parent of the split it was a part of: otherwise the
@@ -5065,11 +5067,6 @@ def steer_task_delete(run: "RunDir", task_id: str) -> dict:
     tasks = data.get("tasks", [])
     if not any(isinstance(t, dict) and t.get("id") == task_id for t in tasks):
         return {"deleted": False, "reason": "no matching task", "taskId": task_id}
-    referrers = [t.get("id") for t in tasks
-                if isinstance(t, dict) and task_id in (t.get("dependsOn") or [])]
-    if referrers:
-        return {"deleted": False, "taskId": task_id,
-                "reason": f"still depended on by {referrers}"}
     from .plan_guard import PlanGuard
     guard = PlanGuard(run, data)
     rows = {t.get("id"): t for t in tasks if isinstance(t, dict)}
@@ -5091,6 +5088,12 @@ def steer_task_delete(run: "RunDir", task_id: str) -> dict:
     if lost:
         return {"deleted": False, "taskId": task_id, "kept": True,
                 "reason": "; ".join(lost)}
+    referrers = [t.get("id") for t in data["tasks"]
+                 if isinstance(t, dict)
+                 and task_id in (t.get("dependsOn") or [])]
+    if referrers:
+        return {"deleted": False, "taskId": task_id,
+                "reason": f"still depended on by {referrers}"}
     run.write_tasks(data)
     return {"deleted": True, "taskId": task_id}
 

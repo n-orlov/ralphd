@@ -2759,8 +2759,10 @@ Every writer of the plan but a ruling keeps to this (`PlanGuard`), and a refusal
 petition, the ruling or the finding and the `ralphctl amend` command that settles it:
 
 - *a steer's edit*: a `task-delete`, `task-update` or `task-insert` that would lose one of them is
-  refused whole, and the refusal goes into the steering ledger's notes. A title, a note, a priority
-  and `dependsOn` may change;
+  refused whole, and the refusal goes into the steering ledger's notes. This also holds for a
+  `task-delete` of a task that others depend on: only a delete that would lose nothing is refused
+  for the dependency, and that refusal names the dependents. A title, a note, a priority and
+  `dependsOn` may change;
 - *a forced split* is refused for a petitioned task. One of a task with ruled criteria must
   keep each clause of them word for word in one of its parts, which the prompt says; from then
   on the parts hold those clauses. The refusal comes back through the contract ladder;

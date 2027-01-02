@@ -397,6 +397,110 @@ def test_an_insert_cannot_end_an_open_cure(held):
     assert run.sup.run.tasks_file.read_bytes() == before
 
 
+# -- a delete of a task that another depends on ---------------------------------
+
+async def live_delete(run: Held, tid: str) -> tuple[dict, str]:
+    """A steer iteration that calls `task-delete`: the tool's reply and the
+    notes of the steering ledger's entry."""
+    from tests.component.engine.test_steer_hat_tools_live import (
+        _hat_that_calls_tools, _ThreadedAgent)
+    answers: list[dict] = []
+    agent = _ThreadedAgent(_hat_that_calls_tools(
+        [("task-delete", {"taskId": tid})], answers))
+    agent.sup = run.sup
+    run.sup.runner = agent
+    run.sup.run.add_steering("drop that task", "drop")
+
+    await run.sup._step_generic_hat(
+        "steer", transitions.successors("steer", vigilant=False))
+
+    [answer] = answers
+    [entry] = state.steering_ledger(run.root)
+    return answer, str(entry.get("notes") or "")
+
+
+def depend(run: Held, tid: str) -> None:
+    """Let the task that holds nothing, 009, depend on `tid`."""
+    doc = run.doc
+    next(t for t in doc["tasks"] if t["id"] == "009")["dependsOn"] = [tid]
+    run.sup.run.write_tasks(doc)
+
+
+def replaced_cure(held) -> tuple[Held, str]:
+    run = held()
+    assert run.steer("task-insert", task={
+        "id": "010", "title": "another way", "supersedes": [CURE],
+        "successCriteria": "B works"})["ok"]
+    assert run.steer("task-update", taskId=CURE,
+                     changes=UPDATES["status"])["ok"]
+    return run, "010"
+
+
+def split_ruled(held) -> tuple[Held, str]:
+    run = held(worker_split_budget_per_approach=4)
+    assert split(run, "002", "The export opens offline.",
+                 "It holds every row of `data.csv`.") == []
+    return run, "002-0"
+
+
+NEEDED = {
+    "petition": (lambda held: (held(), "001"),
+                 ("open petition P1 (it opens offline)", PETITION)),
+    "ruling": (lambda held: (held(), "002"),
+               ("the ruling 001-002.md", RULING)),
+    "cure": (lambda held: (held(), CURE),
+             ("open cure of a blocking finding (requirement A)",
+              f"ralphctl amend parked-run {CURE} --waive \"<reason>\"")),
+    "waiver": (lambda held: (held(), "003"),
+               ("the ruling 002-003.md", WAIVER)),
+    "part of a ruled split": (split_ruled,
+                              ("the ruling 001-002.md", RULING)),
+    "part of a split cure": (lambda held: (split_cure(held), PARTS[1]), (
+        f"carries on the open cure {CURE} of a blocking finding "
+        "(requirement A)",
+        f"ralphctl amend parked-run {PARTS[1]} --waive \"<reason>\"")),
+    "replacement of a cure": (replaced_cure, (
+        f"task 010 carries on the open cure {CURE} of a blocking finding "
+        "(requirement A)",
+        "ralphctl amend parked-run 010 --waive \"<reason>\""))}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("what", NEEDED)
+async def test_a_delete_of_what_is_held_and_needed_names_what_holds_it(
+        held, what):
+    """The dependents would not free it, so they are not what the steer is
+    told about."""
+    make, said = NEEDED[what]
+    run, tid = make(held)
+    depend(run, tid)
+    before = run.sup.run.tasks_file.read_bytes()
+
+    answer, notes = await live_delete(run, tid)
+
+    assert answer["ok"] is False
+    for part in said:
+        assert part in answer["error"]
+        assert part in notes
+    assert "still depended on" not in answer["error"]
+    assert run.sup.run.tasks_file.read_bytes() == before
+
+
+@pytest.mark.asyncio
+async def test_a_delete_of_a_needed_task_that_nothing_holds_names_who_needs_it(
+        held):
+    run = held(held_plan() + [task("011")])
+    depend(run, "011")
+    before = run.sup.run.tasks_file.read_bytes()
+
+    answer, notes = await live_delete(run, "011")
+
+    assert answer["ok"] is False
+    assert answer["error"] == "still depended on by ['009']"
+    assert "amend" not in notes
+    assert run.sup.run.tasks_file.read_bytes() == before
+
+
 def in_phases(**gates) -> dict:
     """The held tasks in phase one of a plan with the phases one and two."""
     return {"tasks": [{**t, "phase": "two" if t["id"] == "009" else "one"}
