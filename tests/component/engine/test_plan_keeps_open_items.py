@@ -19,6 +19,7 @@ import pytest
 from ralphd.engine import hat_tools, pre_review_gate, state, transitions
 from ralphd.engine.plan_guard import CHANGE_REFUSED_EVENT, PlanGuard
 from ralphd.engine.state import atomic_write_json
+from tests.component.engine.test_answer_replan import FINDING, rejecting
 from tests.component.engine.test_petition_filing import Died, _dies, left
 from tests.covers import covers
 from tests.parklib import LeftParked, ParkedRun, ok, task
@@ -678,3 +679,29 @@ def test_an_answered_replan_closes_the_open_petitions_and_names_them(held, dies)
     assert asked_to_plan == [""]       # the next plan is free of them
     assert asked_of_the_judge
     assert all("it opens offline" not in p for p in asked_of_the_judge)
+
+
+def test_a_replan_at_a_findings_park_names_the_petitions_beside_the_findings(held):
+    run = held([task("001", "petitioned"), task("002")],
+               {"review": [rejecting("review", FINDING)],
+                "planning": [fresh_plan]},
+               cure_pass_ceiling=0, max_approaches=1)
+    doc = run.doc
+    doc["rulings"] = []
+    run.sup.run.write_tasks(doc)
+    state.cure_lineage_path(run.root).unlink()
+    said: list[str] = []
+
+    def supervisor(status):
+        question = status["inputQuestion"]
+        assert question["trigger"] == "cure_rounds_spent"
+        said.append(question["commands"][-1]["effect"])
+        said.append(run.cli("answer", run.id, "--replan"))
+
+    assert run.drive(supervisor) == "succeeded"
+
+    for text in said:
+        assert ("closes the open petitions P1 (task 001: it opens offline) and "
+                "the open findings F1 (requirement A)") in text
+    assert [p["state"] for p in run.doc["petitions"]] == ["replanned"]
+    assert run.sup.run.read_status()["approach"] == 2
