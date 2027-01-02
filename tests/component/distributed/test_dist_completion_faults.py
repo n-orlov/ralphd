@@ -6,17 +6,19 @@ fault makes it.
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from ralphd.testing.distfake import needs
+from ralphd.testing.distfake import manifests, needs
 
 needs.require_websockets()
 
 from ralphd.dist.protocol.durable import UnreadableRecord
+from ralphd.dist.worker.records import ScanFailed
 from tests.component.distributed.test_dist_worker_pace import syncs_not_made
 from tests.component.distributed.test_refusal import (
     BINDING,
@@ -24,8 +26,10 @@ from tests.component.distributed.test_refusal import (
     NEW,
     RUN,
     Node,
+    _refused,
     assert_abort_answered,
     entry_of,
+    give_abort,
     inventory,
     node_of,
     start,
@@ -151,3 +155,36 @@ async def test_a_completion_whose_write_fails_fails_the_inventory_and_is_made_la
     node.fs.power_loss()
     node.restart()
     assert_abort_answered(node, (await inventory(node))[1])
+
+
+@pytest.mark.parametrize("lasting", [False, True], ids=["once", "lasting"])
+async def test_no_failed_step_of_an_abort_loses_its_answer_once_its_stop_ended_the_record(
+    tmp_path, lasting: bool
+) -> None:
+    """Each step of taking an abort fails, and the launcher's `cancelled` ends the record before the next
+    completion: whatever was left unwritten, the stored refusal is answered by the next inventory."""
+    taken = []
+    for number in range(400):
+        node = await node_of(tmp_path / str(number))
+        fail_at(node, number, lasting)
+        with contextlib.suppress(OSError, UnreadableRecord, ScanFailed):
+            await give_abort(node)
+        reached = len(node.fs.tried) > number
+        node.fs.live()
+        if not reached:
+            break
+        taken.append(_refused("abort")(node))
+        if not taken[-1]:
+            continue  # not received: the command is given again
+        cancelled = manifests.completion(1, outcome="aborted", evidence="cancelled", final=0)
+        await node.records.never_start(ID, cancelled)
+        node.restart()
+        await start(node)
+        reason, hello = await inventory(node)
+        assert reason is None
+        assert entry_of(hello, ID)["state"] == "never_started"
+        assert_abort_answered(node, hello)
+    else:
+        pytest.fail("the abort never ran to its end")
+
+    assert True in taken and False in taken

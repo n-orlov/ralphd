@@ -57,8 +57,8 @@ class Needs:
         `unfinished` holds the run, epoch and assignment of each unfinished record, under the name its
         files have, and `pending` the runs of those whose start is still to be decided.
         `finished(name)` says that the record of that name is finished: nothing is needed of it, and its
-        files are read only where another's start rests on them. What the directory stores without a
-        finished record is unfinished, and pending, as well."""
+        files fail nothing and are read only for its aborts and where another's start rests on them. What
+        the directory stores without a finished record is unfinished, and pending, as well."""
         ended = finished if seam.enabled("need_ends") else lambda name: False
         stored = held.survey(ended)
         failed = list(stored.unread)

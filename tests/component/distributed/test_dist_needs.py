@@ -373,6 +373,22 @@ async def test_no_listing_that_misses_a_refusal_leaves_its_abort_unanswered(tmp_
     assert await node.owed() == [ID]
 
 
+async def test_no_listing_that_misses_the_refusal_of_a_finished_record_leaves_its_abort_unanswered(tmp_path) -> None:
+    """Its command has no log, so only the listing tells of the abort."""
+    node = await node_of(tmp_path)
+    await node.records.refuse("stop", RUN, 1, ID, "copy")
+    await node.records.refuse("abort", RUN, 1, ID, "abort", command="c-1", binding=BINDING)
+    await node.records.never_start(ID, manifests.completion(1, outcome="aborted", evidence="cancelled", final=0))
+    first = Path(node.authority.path_of(authority_dir.REFUSAL, NAMES))
+    missing(node, first, first.with_name(first.stem + ".1.json"))
+
+    await refusals.start(node)
+    reason, hello = await inventory(node)
+
+    assert reason is None
+    assert_abort_answered(node, hello)
+
+
 async def test_no_listing_that_misses_a_damaged_refusal_passes_an_inventory(tmp_path) -> None:
     node = await node_of(tmp_path)
     victim = await abort_beside(node)

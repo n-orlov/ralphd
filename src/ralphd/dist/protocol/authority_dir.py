@@ -179,6 +179,7 @@ class Survey(NamedTuple):
     retirements: list[dict[str, Any]]
     unread: list[str]  # the files and directories that could not be read
     unread_retirements: list[str]  # those of the retirement among them
+    passed_refusals: list[dict[str, Any]]  # as they read, of the assignments whose files were left out
 
 
 class Permit(NamedTuple):
@@ -484,19 +485,25 @@ class Held:
 
     def survey(self, passed: Callable[[str], bool]) -> Survey:
         """Every assignment, refusal and retirement stored, each durable, and what of them cannot be
-        read. An assignment's files are left out, unread, where `passed` says so of their name, the digest
-        of the assignment id with ``.json``. The names are not all known, so they are listed, under the
-        lock; the first retirement is looked at by its name."""
+        read. An assignment's files are left out where `passed` says so of their name, the digest of the
+        assignment id with ``.json``; of its refusals, those that read well are told apart from the others,
+        and nothing may rest on one before it is read durably. The names are not all known, so they are
+        listed, under the lock; the first retirement is looked at by its name."""
         authority = self._holding()
         unread: list[str] = []
         assignments: list[dict[str, Any]] = []
         refusals: list[dict[str, Any]] = []
+        passed_refusals: list[dict[str, Any]] = []
         for kind, pattern, found in ((ASSIGNMENT, _RECORD_NAME, assignments), (REFUSAL, _REFUSAL_NAME, refusals)):
             root = os.path.join(authority.path, kind.directory)
             for run in self._listed_or(root, _DIGEST_NAME, unread):
                 directory = os.path.join(root, run)
                 for name in self._listed_or(directory, pattern, unread):
                     if passed(_BESIDE.sub("", name)):
+                        if kind == REFUSAL:
+                            with contextlib.suppress(UnreadableRecord, codec.CodecError):
+                                read = read_record(os.path.join(directory, name), None, authority.fs)
+                                passed_refusals += [] if read is None else [kind.judged(read)]
                         continue
                     record = self._read_or(kind, os.path.join(directory, name), unread)
                     if record is not None:
@@ -509,7 +516,7 @@ class Held:
             record = self._read_or(RETIREMENT, os.path.join(authority.path, name), unread_retirements)
             if record is not None:
                 retirements.append(record)
-        return Survey(assignments, refusals, retirements, unread, unread_retirements)
+        return Survey(assignments, refusals, retirements, unread, unread_retirements, passed_refusals)
 
     def _listed_or(self, directory: str, pattern: re.Pattern[str], unread: list[str]) -> list[str]:
         """`_matching`; a listing that fails is noted in `unread`."""

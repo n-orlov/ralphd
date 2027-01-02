@@ -1299,15 +1299,22 @@ class WorkerRecords:
             except (ScanFailed, UnreadableRecord, OSError) as exc:
                 failed.append(f"{path} ({exc})")
         aborts = {one["command"]: one["binding"] for one in looked.stored.refusals if one["kind"] == "abort"}
-        try:  # one whose record is finished already has no refusal read for it, and its log says it
+        # of a finished record, whose stop may have ended it before the command had its log
+        past = {one["command"]: one["binding"] for one in looked.stored.passed_refusals if one["kind"] == "abort"}
+        try:
             for record in self._command_logs():
+                past.pop(record["command"], None)
                 if record["state"] == "begin" and record["binding"]["kind"] == frames.ABORT_KIND:
                     aborts.setdefault(record["command"], record["binding"])
         except (ScanFailed, OSError) as exc:
             failed.append(f"{self._path(COMMANDS_DIR)} ({exc})")
+        aborts = {**past, **aborts}
         for command, binding in aborts.items():
             try:
-                if not self._answer_abort(command, binding):
+                # no file of a finished record fails an inventory: its abort is answered once they can be read
+                if not self._answer_abort(command, binding) and not self._known_finished(
+                    self._assignment_path(binding["assignment"])
+                ):
                     failed.append(f"{self._command_path(command)} (what decides it cannot be read)")
             except (ScanFailed, UnreadableRecord, OSError) as exc:
                 if not self._says_unreadable(command):

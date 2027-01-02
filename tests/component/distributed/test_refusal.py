@@ -1297,3 +1297,85 @@ async def test_an_abort_left_begun_beside_a_record_that_never_started_is_answere
 
     assert failed is None
     assert_abort_answered(node, hello)
+
+
+# the record finished by the stop that the refusal owes, before the command has its log
+
+
+async def cancelled_without_a_log(node: Node) -> None:
+    """The refusal of an abort is stored, its ``begin`` is not, and the launcher's `cancelled` ends the record."""
+    place = str(node.tmp_path / "state" / "commands")
+    node.fs.failing = lambda step, path: step == "rename" and path.startswith(place)
+    with pytest.raises(OSError, match="no rename"):
+        await give_abort(node)
+    assert await node.launches.send_stops()
+    assert node.launcher.told() == [("cancel", ID, "c-1")]
+    await node.records.never_start(ID, manifests.completion(1, outcome="aborted", evidence="cancelled", final=0))
+    node.fs.live()
+    assert node.records.command("c-1") is None and node.permit(RUN, ID)[0] == "revoked"
+
+
+@pytest.mark.parametrize("order", [*AT_START, "neither"])
+async def test_an_abort_whose_begin_was_lost_is_answered_though_its_stop_ended_the_record(
+    tmp_path, order: str
+) -> None:
+    node = await node_of(tmp_path)
+    await cancelled_without_a_log(node)
+    if order == "worker_first":
+        node.restart()
+        await start(node)
+        node.launcher.restart()
+    elif order == "launcher_first":
+        node.launcher.restart()
+        node.restart()
+        await start(node)
+
+    failed, hello = await inventory(node)
+
+    assert failed is None
+    assert entry_of(hello, ID)["state"] == "never_started"
+    assert_abort_answered(node, hello)
+    await assert_twice_changes_nothing(node)
+
+
+@pytest.mark.parametrize("begun", [False, True], ids=["no_log", "begun"])
+@pytest.mark.parametrize("unread", ["refusal", "permit"])
+async def test_an_unreadable_file_of_a_finished_record_only_delays_the_answer_of_its_abort(
+    tmp_path, unread: str, begun: bool
+) -> None:
+    """It fails no inventory, as no file of a finished record does, and it decides nothing."""
+    node = await node_of(tmp_path)
+    await cancelled_without_a_log(node)
+    if begun:
+        await node.records.begin_command("c-1", BINDING)
+    kind = authority_dir.REFUSAL if unread == "refusal" else authority_dir.PERMIT
+    victim = node.authority.path_of(kind, NAMES)
+    node.fs.failing = lambda step, path: step == "open_read" and path == victim
+    node.restart()
+
+    await start(node)
+    commands, _ = commands_of(node)
+    assert await commands.receive("lookup", "c-1", BINDING, 6) is None
+    failed, hello = await inventory(node)
+
+    assert failed is None
+    assert [one["state"] for one in entry_of(hello, ID)["commands"]] == (["begin"] if begun else [])
+    commands.close()
+    node.fs.live()
+    failed, hello = await inventory(node)
+    assert failed is None
+    assert_abort_answered(node, hello)
+
+
+async def test_an_abort_after_a_consumed_permit_gets_no_answer_from_a_finished_record(tmp_path) -> None:
+    node = await node_of(tmp_path)
+    permits.consume(1)(node.authority)
+    await node.records.refuse("abort", RUN, 1, ID, "abort", command="c-1", binding=BINDING)
+    await node.records.finish(ID, manifests.completion(1))
+    node.restart()
+
+    await start(node)
+    failed, hello = await inventory(node)
+
+    assert failed is None
+    assert (node.records.command("c-1"), entry_of(hello, ID)["commands"]) == (None, [])

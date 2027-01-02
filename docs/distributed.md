@@ -1484,11 +1484,12 @@ nothing. An assignment stored there without a record of the worker's gets its `p
 payload, digest, issue stamp and identity that the one write holds. An abort's refusal whose permit was
 never consumed (the permit was read or is really absent, and is not `consumed`) is answered `aborted`: the
 command's log becomes `done` with that answer, its `begin` written or not, also of an assignment that the
-worker never received, and no `begin` of it is marked `unfinished`. The running worker answers such an
-abort `aborted` too, whatever the launcher says of it. Where the permit is `consumed`, which a damaged one
-counts as, or the record says that an engine ran, the abort is decided as any other. A read error decides
-nothing: the command is neither answered nor marked `unfinished`. What a refusal still owes is then taken
-up again: its permit is marked and its stop told, also to the launcher that had it.
+worker never received or whose record the refusal's own stop has finished, and no `begin` of it is marked
+`unfinished`. The running worker answers such an abort `aborted` too, whatever the launcher says of it.
+Where the permit is `consumed`, which a damaged one counts as, or the record says that an engine ran, the
+abort is decided as any other. A read error decides nothing: the command is neither answered nor marked
+`unfinished`. What a refusal still owes is then taken up again: its permit is marked and its stop told,
+also to the launcher that had it.
 
 The inventory fails (`scan` is `failed`) while a file of the directory that it **needs** cannot be read, and
 names that file in the worker's log [`needed_file_fails_scan`]:
@@ -1500,10 +1501,11 @@ names that file in the worker's log [`needed_file_fails_scan`]:
 * a file whose assignment cannot be told.
 
 A damaged permit alone fails no inventory. **What is needed ends** [`need_ends`]: for an unfinished record
-when the record is finished, so no file of a finished one fails an inventory. A file whose failed check
-barred the acceptance of an assignment is needed as well, also where every record is finished
-[`barred_acceptance_needs_file`], until an inventory reads it as good or finds it gone, the worker restarts
-or the installation is retired. A restart ends only the need, never the bar: the check before each
+when the record is finished, so no file of a finished one fails an inventory: an abort of it that is still
+to be answered is answered before the first inventory that can read its refusal and its permit. A file
+whose failed check barred the acceptance of an assignment is needed as well, also where every record is
+finished [`barred_acceptance_needs_file`], until an inventory reads it as good or finds it gone, the worker
+restarts or the installation is retired. A restart ends only the need, never the bar: the check before each
 acceptance is made anew. Which files are needed is kept in the worker's memory and nowhere else.
 
 No process of the product keeps this directory's assignments, permits or refusals yet: a worker still checks a
