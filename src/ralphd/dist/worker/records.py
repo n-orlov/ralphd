@@ -137,6 +137,7 @@ from ralphd.dist.protocol.durable import (
     write_record,
 )
 from ralphd.dist.protocol.frames import object_of, one_of
+from ralphd.dist.worker.needs import Looked, Needs
 from ralphd.dist.worker.serializer import ScanTurn, Serializer
 
 T = TypeVar("T")
@@ -250,6 +251,11 @@ class RecordConflict(Exception):
 
 class ScanFailed(Exception):
     """The durable state cannot all be read: no manifest entry can be built from it (P.6)."""
+
+
+# the answer of an abort that its refusal proves ended the assignment before any process of it (P.8.4)
+ABORTED = "aborted"
+ABORTED_REPLY: Mapping[str, Any] = {"answer": ABORTED, "result": None, "source": "record"}
 
 
 class OwedStop(NamedTuple):
@@ -469,6 +475,9 @@ class WorkerRecords:
         self.owed_again: Callable[[], None] | None = None
         # told when a stop may have become owed
         self.stop_due: Callable[[], None] | None = None
+        # told when what a refusal owes is taken up again, also with a launcher that was told it
+        self.tell_again: Callable[[], None] | None = None
+        self._needs = Needs()  # the files of the authority directory that a scan cannot do without
         self._owed: dict[str, OwedStop] = {}  # assignment -> the stop that is owed of it
         self._unrevoked: set[str] = set()  # those of them whose permit may not say so yet
         self._owed_lower: set[str] = set()  # the runs whose lower epochs are still to be looked up
@@ -1238,6 +1247,126 @@ class WorkerRecords:
                 held.assign(assigned)
             except authority_dir.Refused as exc:
                 raise RecordConflict(str(exc)) from None
+            except UnreadableRecord as exc:
+                self._needs.bar(exc.path)  # the check failed: nothing is accepted past this file
+                raise
+
+    # ---- completed from the authority directory ---------------------------------------------------
+
+    @_writes
+    def _complete_from_authority(self) -> None:
+        """Make the records say what the authority directory's writes said (P.6): the ``pending`` record
+        of each assignment stored there, and the answer of each abort that its refusal proves
+        [``authority_completes_records``]; then what a refusal still owes is taken up again. What cannot
+        be done leaves the rest done, and `ScanFailed` says so: as for a needed file that cannot be read
+        (`Needs`)."""
+        if self.authority is None:
+            return
+        with contextlib.suppress(ScanFailed, UnreadableRecord, OSError):  # such a record fails the scan itself
+            self._resolve(None, self._not_owed)
+        unfinished = {
+            os.path.basename(path): (held.run, held.epoch, held.assignment)
+            for path, held in self._assigned.items() if not self._known_finished(path)
+        }
+        try:
+            with self.authority.locked() as held:
+                looked = self._needs.look(
+                    held, unfinished, lambda name: self._known_finished(self._path(ASSIGNMENTS_DIR, name)),
+                    {self._assigned[path].run for path in self._pending},
+                )
+        except (UnreadableRecord, OSError) as exc:  # the lock
+            raise ScanFailed(f"the authority directory cannot be looked at: {exc}") from None
+        failed = list(looked.failed)
+        if seam.enabled("authority_completes_records"):
+            failed += self._complete_records(looked)
+        self._take_up(looked)
+        if failed:
+            raise ScanFailed(f"not completed from the authority directory: {', '.join(failed)}")
+
+    def _complete_records(self, looked: Looked) -> list[str]:
+        """Write each record that a stored write holds and that is not there; what could not be."""
+        failed = []
+        for assigned in sorted(looked.stored.assignments, key=lambda one: (one["run"], one["epoch"])):
+            path = self._assignment_path(assigned["assignment"])
+            if path in self._assigned and path not in self._void:
+                continue
+            try:
+                if self._assignment_at(path) is None:
+                    self._see_generation(assigned["generation"])
+                    record = {**assigned, "state": "pending", "completion": None, "reason": None, "history": True}
+                    self._write_assignment(path, record, None)
+                    self._note_change(self._accepted, assigned["assignment"])
+            except (ScanFailed, UnreadableRecord, OSError) as exc:
+                failed.append(f"{path} ({exc})")
+        aborts = {one["command"]: one["binding"] for one in looked.stored.refusals if one["kind"] == "abort"}
+        try:  # one whose record is finished already has no refusal read for it, and its log says it
+            for record in self._command_logs():
+                if record["state"] == "begin" and record["binding"]["kind"] == frames.ABORT_KIND:
+                    aborts.setdefault(record["command"], record["binding"])
+        except (ScanFailed, OSError) as exc:
+            failed.append(f"{self._path(COMMANDS_DIR)} ({exc})")
+        for command, binding in aborts.items():
+            try:
+                if not self._answer_abort(command, binding):
+                    failed.append(f"{self._command_path(command)} (what decides it cannot be read)")
+            except (ScanFailed, UnreadableRecord, OSError) as exc:
+                if not self._says_unreadable(command):
+                    failed.append(f"{self._command_path(command)} ({exc})")
+        return failed
+
+    def _says_unreadable(self, command: str) -> bool:
+        """Whether the command's entry reads ``unreadable``, which an inventory says (a1's case). A failure
+        after which it reads again is one of the completion."""
+        try:
+            entry = self.command(command)
+        except (ScanFailed, UnreadableRecord, OSError):
+            return False
+        return entry is not None and entry["state"] == "unreadable"
+
+    def _answer_abort(self, command: str, binding: Mapping[str, Any]) -> bool:
+        """Answer ``aborted`` for a proven abort whose log holds no answer, its ``begin`` written or not.
+        False where what says whether it is proven cannot be read, so that it may be owed its answer."""
+        held = self._log_at(command)
+        if held is not None and (held["state"] != "begin" or not equality.same_binding(held["binding"], binding)):
+            return True
+        proven = self._abort_proof(command, binding)
+        if proven:
+            self._log(command, binding, "done", ABORTED_REPLY, None)
+        return proven is not None
+
+    def _abort_proof(self, command: str, binding: Mapping[str, Any]) -> bool | None:
+        """Whether the stored refusal of the abort `command` proves that no process of its assignment was
+        made (P.8.4): its permit, read or really absent, is not ``consumed``. ``None`` where what says so
+        cannot be read: nothing is decided by it. ``False`` without an authority directory, and where the
+        abort is decided as any other: no refusal of it, an engine that the record says has run, a
+        ``consumed`` permit."""
+        if self.authority is None:
+            return False
+        run, epoch, assignment = binding["run"], binding["epoch"], binding["assignment"]
+        try:
+            record = self.durable_assignment(assignment)
+            if record is not None and record["state"] in ("live", "finished"):
+                return False
+            with self.authority.locked() as held:
+                refusals, complete = held.stored_refusals(run, assignment)
+                if not any(
+                    one["kind"] == "abort" and one["command"] == command and one["epoch"] == epoch
+                    for one in refusals
+                ):
+                    return False if complete else None
+                permit = held.permit(run, epoch, assignment)
+        except (ScanFailed, UnreadableRecord, OSError):
+            return None
+        return permit is None or permit.state != "consumed"
+
+    async def abort_proven(self, command: str, binding: Mapping[str, Any]) -> bool | None:
+        """`_abort_proof`: whether the abort `command` is answered ``aborted``."""
+        return await self.serializer.write(lambda: self._abort_proof(command, binding))
+
+    async def complete_from_authority(self) -> None:
+        """At a worker's start, before a1's handling of unfinished commands: `_complete_from_authority`,
+        which every scan does too (`Scan.complete`). Doing it again changes nothing."""
+        await self.serializer.write(self._complete_from_authority)
 
     # ---- refusals -------------------------------------------------------------------------------
 
@@ -1296,6 +1425,7 @@ class WorkerRecords:
                         self._revoke(held, stop)
                 found, self._owed_found = self._owed_found, False  # as in `_refuse`
                 held.retire(retirement)
+                self._needs.retired()
                 self._owed_found = found
                 for stop in named:
                     self._owe(stop)
@@ -1361,6 +1491,25 @@ class WorkerRecords:
                     refusals += held.refusals(record.run, record.assignment)
                 except UnreadableRecord:
                     complete = False
+        self._owe_stored(refusals, retirements)
+        self._owed_found = complete and records_read
+
+    def _take_up(self, looked: Looked) -> None:
+        """What a stored refusal still owes is taken up again (P.6): its permit revoked, and its stop told
+        anew, also to the launcher that had it."""
+        self._owe_stored(looked.stored.refusals, looked.stored.retirements)
+        if self._unrevoked:
+            with contextlib.suppress(OSError):  # the lock: `owed_stops` tries again
+                with self.authority.locked() as held:
+                    for assignment in sorted(self._unrevoked):
+                        self._revoke(held, self._owed[assignment])
+        if self._owed and self.tell_again is not None:
+            self.tell_again()
+
+    def _owe_stored(
+        self, refusals: Iterable[Mapping[str, Any]], retirements: Iterable[Mapping[str, Any]]
+    ) -> None:
+        """Owe the stops that stored refusals and retirements name."""
         for one in refusals:
             if one["kind"] == "verdict" and one["owes"] == "finished":
                 continue
@@ -1372,7 +1521,6 @@ class WorkerRecords:
                     one["run"], one["epoch"], one["assignment"], _own_command(one["assignment"]),
                     retirement["reason"],
                 ))
-        self._owed_found = complete and records_read
 
     @_writes
     def _stops(self) -> list[OwedStop]:
@@ -1714,6 +1862,9 @@ class WorkerRecords:
         for record in self._command_logs():
             if record["state"] != "begin":
                 continue
+            binding = record["binding"]
+            if binding["kind"] == frames.ABORT_KIND and self._abort_proof(record["command"], binding) is not False:
+                continue  # what proves it is answered from there, and what cannot be read decides nothing
             with contextlib.suppress(UnreadableRecord):
                 if seam.enabled("unfinished_is_final"):
                     self._unfinish(record["command"])
@@ -2795,6 +2946,11 @@ class Scan:
     def __init__(self, records: WorkerRecords, turn: ScanTurn) -> None:
         self._records = records
         self._turn = turn
+
+    def complete(self) -> None:
+        """Complete the records from the authority directory before they are read
+        (`WorkerRecords.complete_from_authority`); `ScanFailed` where that cannot all be done."""
+        self._turn.write(self._records._complete_from_authority)
 
     def snapshot(self) -> Snapshot:
         """`ScanFailed` when any of it cannot be read, a command's log excepted."""

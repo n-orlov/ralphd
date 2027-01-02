@@ -171,6 +171,16 @@ class Refused(Exception):
     """An assignment that may not be stored, or a permit that may not be changed: nothing was written."""
 
 
+class Survey(NamedTuple):
+    """What is stored of assignments and refusals (`Held.survey`)."""
+
+    assignments: list[dict[str, Any]]
+    refusals: list[dict[str, Any]]
+    retirements: list[dict[str, Any]]
+    unread: list[str]  # the files and directories that could not be read
+    unread_retirements: list[str]  # those of the retirement among them
+
+
 class Permit(NamedTuple):
     """What a permit says (`Held.permit`). A damaged one is ``consumed`` and has no number."""
 
@@ -471,6 +481,78 @@ class Held:
         authority = self._holding()
         directory = os.path.dirname(authority.path_of(ASSIGNMENT, {"run": run, "assignment": ""}))
         return self._readable(ASSIGNMENT, directory, _RECORD_NAME)
+
+    def survey(self, passed: Callable[[str], bool]) -> Survey:
+        """Every assignment, refusal and retirement stored, each durable, and what of them cannot be
+        read. An assignment's files are left out, unread, where `passed` says so of their name, the digest
+        of the assignment id with ``.json``. The names are not all known, so they are listed, under the
+        lock; the first retirement is looked at by its name."""
+        authority = self._holding()
+        unread: list[str] = []
+        assignments: list[dict[str, Any]] = []
+        refusals: list[dict[str, Any]] = []
+        for kind, pattern, found in ((ASSIGNMENT, _RECORD_NAME, assignments), (REFUSAL, _REFUSAL_NAME, refusals)):
+            root = os.path.join(authority.path, kind.directory)
+            for run in self._listed_or(root, _DIGEST_NAME, unread):
+                directory = os.path.join(root, run)
+                for name in self._listed_or(directory, pattern, unread):
+                    if passed(_BESIDE.sub("", name)):
+                        continue
+                    record = self._read_or(kind, os.path.join(directory, name), unread)
+                    if record is not None:
+                        found.append(record)
+        retirements: list[dict[str, Any]] = []
+        unread_retirements: list[str] = []
+        names = [RETIREMENT.directory + ".json"]  # known, so it is looked at whatever the listing says
+        listed = self._listed_or(authority.path, _RETIREMENT_BESIDE, unread_retirements)
+        for name in [*names, *listed]:
+            record = self._read_or(RETIREMENT, os.path.join(authority.path, name), unread_retirements)
+            if record is not None:
+                retirements.append(record)
+        return Survey(assignments, refusals, retirements, unread, unread_retirements)
+
+    def _listed_or(self, directory: str, pattern: re.Pattern[str], unread: list[str]) -> list[str]:
+        """`_matching`; a listing that fails is noted in `unread`."""
+        try:
+            return self._matching(directory, pattern)
+        except UnreadableRecord:
+            unread.append(directory)
+            return []
+
+    def _read_or(self, kind: Kind, path: str, unread: list[str]) -> dict[str, Any] | None:
+        """The record at `path`, durable; a file that cannot be read is noted in `unread`."""
+        try:
+            return self._holding()._durable(kind, path)
+        except UnreadableRecord:
+            unread.append(path)
+            return None
+
+    def stored_refusals(self, run: str, assignment: str) -> tuple[list[dict[str, Any]], bool]:
+        """The refusals of the assignment that can be read, and whether all that could be one of it were:
+        for what a readable one proves, whatever else stands beside it."""
+        authority = self._holding()
+        directory = os.path.dirname(authority.path_of(REFUSAL, {"run": run, "assignment": assignment}))
+        listed, complete = self._readable(REFUSAL, directory, _REFUSAL_NAME)
+        found = [one for one in listed if one["assignment"] == assignment]
+        try:
+            first = self.read(REFUSAL, run=run, assignment=assignment)
+        except UnreadableRecord:
+            first, complete = None, False
+        if first is not None and first not in found:
+            found.insert(0, first)
+        return found, complete
+
+    def look(self, path: str) -> None:
+        """Look anew at a file or a directory here that could not be read. It returns where that reads
+        well and is durable, or is really absent, and raises `UnreadableRecord` otherwise."""
+        authority = self._holding()
+        if not path.endswith(".json"):
+            self._matching(path, _RECORD_NAME)
+            authority._confirm(os.path.join(path, ""))
+            return
+        top = os.path.relpath(path, authority.path).split(os.sep)[0]
+        kinds = (ASSIGNMENT, PERMIT, REFUSAL, FENCE, FLOOR)
+        authority._durable(next((kind for kind in kinds if kind.directory == top), RETIREMENT), path)
 
     def followed(self, finished: Callable[[str], bool]) -> tuple[set[str], bool]:
         """The runs with more than one assignment stored, so that one is of a lower epoch, and whether

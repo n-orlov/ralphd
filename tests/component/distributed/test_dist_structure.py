@@ -859,7 +859,7 @@ CALLS: dict[str, str] = {
     "worker.start.sole_worker": "!worker_locked",
     "worker.start.make_ready": "require_format",
     "worker.start.serve_forever": "make_ready &serve_forever.session worker.link.stay_linked"
-    " worker.records.WorkerRecords.unfinish_begun"
+    " worker.records.WorkerRecords.complete_from_authority worker.records.WorkerRecords.unfinish_begun"
     " &worker.launcher_client.LauncherClient.bind worker.commands.Commands.reissue worker.ingest.Ingestor.run"
     " worker.launch.Launches.run &worker.keys.promote",
     "worker.keys.promote": "!promote_only_proven",
@@ -870,7 +870,7 @@ CALLS: dict[str, str] = {
     "worker.link.SocketLink.serve": ".handle SocketLink._read SocketLink._serve_call SocketLink._start_writer",
     "worker.scan.greet": "Scanner.hello",
     "worker.scan.Scanner.hello": "Scanner._scan",
-    "worker.scan.Scanner._scan": ".bind Scanner._until_stable Scanner._entries !failed_scan_header_only"
+    "worker.scan.Scanner._scan": ".bind worker.records.Scan.complete Scanner._until_stable Scanner._entries !failed_scan_header_only"
     " !oversize_evidence_kept Scanner._fitted",
     "worker.scan.Scanner._until_stable": "Scanner._read*2 !scan_until_stable",
     "worker.scan.Scanner._read": "Scanner._observe",
@@ -895,7 +895,7 @@ CALLS: dict[str, str] = {
     "worker.records.WorkerRecords._accept": "superseded protocol.equality.same_assignment"
     " WorkerRecords._store_authority WorkerRecords._stop_due",
     # the authority directory, of a worker that keeps one
-    "worker.records.WorkerRecords._store_authority": "protocol.authority_dir.Held.assign",
+    "worker.records.WorkerRecords._store_authority": "protocol.authority_dir.Held.assign worker.needs.Needs.bar",
     "protocol.authority_dir.Held.assign":
         "Held.fence Held.read Held.refusals Held.retirements protocol.equality.same_assignment !epoch_floor",
     "protocol.authority_dir.Held.fence": "Held.read Held.listed",
@@ -931,7 +931,7 @@ CALLS: dict[str, str] = {
     "worker.records.WorkerRecords.retire": "WorkerRecords._retire worker.serializer.Serializer.write",
     "worker.records.WorkerRecords._retire":
         "protocol.authority_dir.AuthorityDir.locked protocol.authority_dir.Held.retire WorkerRecords._revoke*2"
-        " WorkerRecords._owe WorkerRecords._stop_due !refusal_one_write",
+        " WorkerRecords._owe WorkerRecords._stop_due worker.needs.Needs.retired !refusal_one_write",
     "worker.records.WorkerRecords._revoke": "protocol.authority_dir.Held.revoke",
     "worker.records.WorkerRecords.owed_stops": "&WorkerRecords._stops worker.serializer.Serializer.write",
     "worker.records.WorkerRecords._stops":
@@ -939,7 +939,34 @@ CALLS: dict[str, str] = {
         " protocol.authority_dir.AuthorityDir.locked",
     "worker.records.WorkerRecords._find_owed":
         "protocol.authority_dir.AuthorityDir.locked protocol.authority_dir.Held.refused"
-        " protocol.authority_dir.Held.followed protocol.authority_dir.Held.refusals WorkerRecords._owe*2",
+        " protocol.authority_dir.Held.followed protocol.authority_dir.Held.refusals WorkerRecords._owe_stored",
+    "worker.records.WorkerRecords._owe_stored": "WorkerRecords._owe*2",
+    # the records completed from the authority directory, of a worker that keeps one
+    "worker.records.WorkerRecords.complete_from_authority":
+        "&WorkerRecords._complete_from_authority worker.serializer.Serializer.write",
+    "worker.records.Scan.complete": "&WorkerRecords._complete_from_authority worker.serializer.ScanTurn.write",
+    "worker.records.WorkerRecords._complete_from_authority":
+        "protocol.authority_dir.AuthorityDir.locked worker.needs.Needs.look WorkerRecords._complete_records"
+        " WorkerRecords._take_up !authority_completes_records",
+    "worker.records.WorkerRecords._complete_records":
+        "WorkerRecords._command_logs WorkerRecords._answer_abort WorkerRecords._says_unreadable",
+    "worker.records.WorkerRecords._answer_abort": "WorkerRecords._abort_proof",
+    "worker.records.WorkerRecords._abort_proof":
+        "protocol.authority_dir.AuthorityDir.locked protocol.authority_dir.Held.stored_refusals"
+        " protocol.authority_dir.Held.permit",
+    "worker.records.WorkerRecords._take_up":
+        "WorkerRecords._owe_stored protocol.authority_dir.AuthorityDir.locked WorkerRecords._revoke",
+    "worker.records.WorkerRecords.abort_proven": "WorkerRecords._abort_proof worker.serializer.Serializer.write",
+    "worker.needs.Needs.bar": "!barred_acceptance_needs_file",
+    "worker.needs.Needs.retired": "!need_ends",
+    "worker.needs.Needs.look":
+        "protocol.authority_dir.Held.survey protocol.authority_dir.Held.read protocol.authority_dir.Held.fence"
+        " protocol.authority_dir.Held.permit protocol.authority_dir.Held.look Needs.retired !need_ends*2"
+        " !needed_file_fails_scan",
+    "protocol.authority_dir.Held.survey": "Held._listed_or*3 Held._read_or*2",
+    "protocol.authority_dir.Held._listed_or": "Held._matching",
+    "protocol.authority_dir.Held.stored_refusals": "Held.read Held._readable",
+    "protocol.authority_dir.Held.look": "Held._matching",
     "worker.records.WorkerRecords._lower_owed":
         "protocol.authority_dir.AuthorityDir.locked protocol.authority_dir.Held.assignments",
     "protocol.authority_dir.Held.refuse": "Held._beside",
@@ -963,13 +990,16 @@ CALLS: dict[str, str] = {
     # -- the worker: commands, ingestion and launches --
     "worker.session.Session._commanded": "worker.commands.Commands.receive",
     "worker.commands.Commands.receive": "Commands._received",
-    "worker.commands.Commands._received": "Commands._unlogged Commands._start protocol.equality.same_binding"
+    "worker.commands.Commands._received": "Commands._unlogged Commands._start Commands._proven"
+    " protocol.equality.same_binding"
     " !unfinished_is_final",
-    "worker.commands.Commands._unlogged": "Commands._start _negative worker.records.superseded !command_admission"
+    "worker.commands.Commands._unlogged": "Commands._start Commands._proven _negative worker.records.superseded"
+    " !command_admission"
     " !durable_negative_answer",
     "worker.commands._negative": "!finished_record_answer",
     "worker.commands.Commands._start": "Commands._execute worker.records.WorkerRecords.refuse",
-    "worker.commands.Commands._execute": "Commands._end Commands._apply",
+    "worker.commands.Commands._execute": "Commands._end Commands._apply Commands._proven",
+    "worker.commands.Commands._proven": "worker.records.WorkerRecords.abort_proven",
     "worker.commands.Commands._end": "Commands._ask_end*2 !answer_from_evidence",
     "worker.commands.Commands._apply": "!answer_from_evidence",
     "worker.commands.Commands.reissue": "Commands._reissue !abort_reissued_at_start !reissue_every_start",
@@ -1329,11 +1359,13 @@ ENTRIES: dict[str, str] = {
         "unfinished_is_final welcome_binding welcome_catalogue_check worker_locked worker_refuses_live_predecessor",
     # a dial
     "worker.scan.Scanner.hello":
+        "authority_completes_records need_ends needed_file_fails_scan "
         "evidence_logged_before_send failed_scan_header_only log_every_foreign_lock orphan_command_entries "
         "oversize_evidence_kept oversize_notice_is_fixed_size payload_digest_check scan_until_stable",
     # a controller's frame
     "worker.session.Session.handle":
         "abort_request_retried ack_range_check ack_refusal_reported answer_from_evidence authority_outside_run "
+        "barred_acceptance_needs_file "
         "codec_before_compare epoch_floor "
         "command_admission current_connection_only durable_negative_answer epoch_check event_ack_recovery finished_record_answer link_order "
         "payload_digest_check record_equality unfinished_is_final welcome_binding welcome_catalogue_check "
@@ -1350,7 +1382,7 @@ ENTRIES: dict[str, str] = {
         "authority_lock epoch_check listing_never_proves_absence no_start_without_frame request_number "
         "stop_owed unread_authority_bars unread_permit_never_unconsumed",
     # the installation's retirement at a worker, which no frame brings yet
-    "worker.records.WorkerRecords.retire": "refusal_one_write",
+    "worker.records.WorkerRecords.retire": "need_ends refusal_one_write",
     # the launcher process
     "launcher.server.main":
         "abort_effect_per_id format_value_read launcher_probe_serialized launcher_scoped launcher_start_reconcile "

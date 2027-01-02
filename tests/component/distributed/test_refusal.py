@@ -4,12 +4,15 @@ A verdict, an abort, a stop and the installation's retirement are each taken by 
 authority directory; so is the assignment of a later epoch, which owes the epoch below it a stop. The
 worker is killed after every step of each of these and loses power inside the write: before the write the
 refusal is not received and is given again, after it no permit of the named assignment counts and the stop
-is owed. No process of the product keeps an authority directory yet: here the worker's records do.
+is owed. At a worker's start and before each inventory its records are completed from those writes (P.6):
+the assignment's record, and the answer ``aborted`` of an abort whose permit was never consumed (P.8.4).
+No process of the product keeps an authority directory yet: here the worker's records do.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import errno
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
@@ -21,15 +24,18 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
-from ralphd.dist.protocol import authority_dir
+from ralphd.dist.protocol import authority_dir, codec
 from ralphd.dist.protocol.authority_dir import AuthorityDir
+from ralphd.dist.worker import start as worker_start
 from ralphd.dist.worker.commands import Commands
 from ralphd.dist.worker.launch import Launches
-from ralphd.dist.worker.records import ScanFailed, WorkerRecords
+from ralphd.dist.worker.records import ABORTED_REPLY, ScanFailed, WorkerRecords
+from ralphd.dist.worker.scan import Scanner
 from ralphd.testing.distfake import manifests
 from ralphd.testing.distfake.clock import FakeClock
 from ralphd.testing.distfake.faults import FaultingFilesystem
 from ralphd.testing.distfake.fs import PowerLossFilesystem
+from ralphd.testing.distfake.launcher_answers import ScriptedLauncher
 from tests.component.distributed import journalled
 from tests.component.distributed import test_permit as permits
 from tests.component.distributed.test_dist_worker_pace import syncs_not_made
@@ -66,6 +72,29 @@ class Dying(FaultingFilesystem, PowerLossFilesystem):
 
         def dead(step: str, path: str) -> bool:
             if len(self.tried) > steps:
+                raise Killed
+            return False
+
+        self.failing = dead
+
+    def die_at_change(self, points: int) -> None:
+        """Pass `points` of the steps that can change what a restart or a power loss finds, and then no
+        step: each write and rename, and each sync up to the first directory's after one. A run of looks
+        and of syncs with nothing new to make durable leaves what the step before it left."""
+        passed, dirty, gone = 0, False, False
+
+        def dead(step: str, path: str) -> bool:
+            nonlocal passed, dirty, gone
+            if step in ("make_dir", "create_temp", "write", "rename", "rename_new"):
+                dirty = True
+            elif step not in ("fsync", "fsync_dir") or not dirty:
+                if gone:
+                    raise Killed
+                return False
+            dirty = dirty and step != "fsync_dir"
+            passed += 1
+            gone = gone or passed > points
+            if gone:
                 raise Killed
             return False
 
@@ -800,3 +829,464 @@ async def test_no_lower_epoch_loses_its_stop_for_an_assignment_that_a_listing_mi
     node.restart()
 
     assert await node.owed() == [ID]
+
+
+# ---- completed from the authority directory ----------------------------------------------------------
+
+
+NEW = manifests.assignment_frame(9)  # an assignment that the worker has no record of
+AT_START = ("worker_first", "launcher_first")
+ABORTED = dict(ABORTED_REPLY)
+
+
+async def inventory(node: Node) -> tuple[str | None, dict]:
+    """Why the scan of a new `hello` failed, and the `hello`."""
+    launcher = ScriptedLauncher()
+    sent: list[str] = []
+
+    async def keep(message: str) -> None:
+        sent.append(message)
+
+    scanner = Scanner(
+        store=node.records, bind=launcher.bind, query=launcher.query, run_root=node.tmp_path / "runs",
+        node="node-a", identity="inst-a", clock=node.clock,
+    )
+    failed = (await scanner.hello(1, keep)).failed
+    return failed, codec.decode(sent[0])
+
+
+def entry_of(hello: Mapping[str, Any], assignment: str) -> dict:
+    (found,) = [
+        one for one in hello["entries"] if one["entry"] == "assignment" and one["assignment"] == assignment
+    ]
+    return found
+
+
+async def start(node: Node) -> None:
+    """What a worker's start does with the records before it serves, in its order."""
+    with contextlib.suppress(ScanFailed):
+        await node.records.complete_from_authority()
+    await node.records.unfinish_begun()
+
+
+def restart_both(node: Node, order: str) -> None:
+    steps = [node.restart, node.launcher.restart]
+    for step in steps if order == "worker_first" else steps[::-1]:
+        step()
+
+
+def commands_of(node: Node, **launcher: Any) -> tuple[Commands, list[tuple[str, dict]]]:
+    """A `Commands` over the node's records whose launcher answers as `Launcher` does, and what it sent."""
+    sent: list[tuple[str, dict]] = []
+
+    async def query(run: str, assignment: str) -> Any:
+        raise OSError(errno.ECONNREFUSED, "no launcher")
+
+    async def answered(command: str, binding: Mapping[str, Any], reply: Mapping[str, Any]) -> None:
+        sent.append((command, dict(reply)))
+
+    made = Commands(
+        store=node.records, run_root=node.tmp_path / "runs", query=query,
+        request=launcher.get("request", node.launcher.request), clock=node.clock, answered=answered,
+    )
+    return made, sent
+
+
+def assert_abort_answered(node: Node, hello: Mapping[str, Any]) -> None:
+    held = node.records.command("c-1")
+    assert (held["state"], held["reply"], held["binding"]) == ("done", ABORTED, BINDING)
+    assert entry_of(hello, ID)["commands"] == [held]
+    assert node.records.unfinished_commands() == []
+
+
+def files_of(node: Node) -> dict[str, tuple[int, bytes]]:
+    return {
+        str(path): (path.stat().st_mtime_ns, path.read_bytes())
+        for path in sorted(node.tmp_path.rglob("*")) if path.is_file()
+    }
+
+
+async def assert_twice_changes_nothing(node: Node) -> None:
+    before = files_of(node)
+    await start(node)
+    assert (await inventory(node))[0] is None
+    assert files_of(node) == before
+
+
+async def give_abort(node: Node) -> None:
+    commands, _ = commands_of(node)
+    try:
+        await commands.receive("command", "c-1", BINDING, 6)
+    finally:
+        commands.close()
+
+
+def stored_assignment(node: Node) -> bool:
+    return node.authority.read(authority_dir.ASSIGNMENT, run=NEW["run"], assignment=NEW["assignment"]) is not None
+
+
+@pytest.mark.parametrize("order", AT_START)
+@pytest.mark.parametrize("names", ["kept", "lost"])
+async def test_after_a_kill_at_any_step_of_an_abort_the_start_completes_it(tmp_path, names: str, order: str) -> None:
+    found: list[bool] = []
+    for steps in range(400):
+        node = await node_of(tmp_path / str(steps))
+        node.fs.die_at_change(steps)
+        try:
+            await give_abort(node)
+        except Killed:
+            pass
+        else:
+            break
+        node.fs.live()
+        if names == "lost":
+            node.fs.power_loss()
+        restart_both(node, order)
+        await start(node)
+        failed, hello = await inventory(node)
+
+        assert failed is None
+        found.append(_refused("abort")(node))
+        if found[-1]:
+            assert_abort_answered(node, hello)
+            await assert_taken(node, CASES["abort"])
+            await assert_twice_changes_nothing(node)
+        else:  # not received: the command is given again
+            assert (node.records.command("c-1"), entry_of(hello, ID)["commands"]) == (None, [])
+    else:
+        pytest.fail("the abort never ran to its end")
+
+    assert found == sorted(found) and found[0] is False and found[-1] is True
+
+
+@pytest.mark.parametrize("order", AT_START)
+@pytest.mark.parametrize("names", ["kept", "lost"])
+async def test_after_a_kill_at_any_step_of_an_acceptance_the_start_completes_it(
+    tmp_path, names: str, order: str
+) -> None:
+    found: list[bool] = []
+    for steps in range(400):
+        node = await node_of(tmp_path / str(steps))
+        node.fs.die_at_change(steps)
+        try:
+            await node.records.accept(NEW)
+        except Killed:
+            pass
+        else:
+            break
+        node.fs.live()
+        if names == "lost":
+            node.fs.power_loss()
+        restart_both(node, order)
+        await start(node)
+        failed, hello = await inventory(node)
+
+        assert failed is None
+        found.append(stored_assignment(node))
+        record = node.records.assignment(NEW["assignment"])
+        if not found[-1]:
+            assert record is None
+            continue
+        assert {name: record[name] for name in authority_dir.ASSIGNED_FIELDS} == {
+            name: NEW[name] for name in authority_dir.ASSIGNED_FIELDS
+        }
+        assert (record["state"], record["completion"], record["history"]) == ("pending", None, True)
+        assert entry_of(hello, NEW["assignment"])["state"] == "pending"
+        assert node.records.binding()["generation"] >= NEW["generation"]
+        await assert_twice_changes_nothing(node)
+    else:
+        pytest.fail("the acceptance never ran to its end")
+
+    assert found == sorted(found) and found[0] is False and found[-1] is True
+
+
+@pytest.mark.parametrize("names", ["kept", "lost"])
+async def test_a_kill_at_any_step_of_the_completion_is_taken_up_by_the_next(tmp_path, names: str) -> None:
+    for steps in range(400):
+        node = await node_of(tmp_path / str(steps))
+        node.held(lambda held: held.assign(NEW))
+        await node.records.refuse("abort", RUN, 1, ID, "abort", command="c-1", binding=BINDING)
+        node.restart()
+        node.fs.die_at_change(steps)
+        try:
+            await node.records.complete_from_authority()
+        except Killed:
+            pass
+        else:
+            break
+        node.fs.live()
+        if names == "lost":
+            node.fs.power_loss()
+        node.restart()
+        await start(node)
+        failed, hello = await inventory(node)
+
+        assert failed is None
+        assert_abort_answered(node, hello)
+        assert entry_of(hello, NEW["assignment"])["state"] == "pending"
+    else:
+        pytest.fail("the completion never ran to its end")
+
+
+@pytest.mark.parametrize("name", ["verdict", "stop", "retirement"])
+@pytest.mark.parametrize("order", AT_START)
+async def test_the_records_and_the_inventory_say_what_another_refusal_said(tmp_path, order: str, name: str) -> None:
+    case = CASES[name]
+    node = await node_of(tmp_path)
+    await case.give(node)
+    restart_both(node, order)
+
+    await start(node)
+    failed, hello = await inventory(node)
+
+    assert failed is None
+    assert [(one["assignment"], one["state"], one["commands"]) for one in hello["entries"]] == [
+        (ID, "pending", []), (OTHER[1], "pending", []),
+    ]
+    await assert_taken(node, case)
+    await assert_twice_changes_nothing(node)
+
+
+async def test_a_start_completes_the_records_before_unfinished_commands_are_marked(tmp_path, monkeypatch) -> None:
+    node = await node_of(tmp_path)
+    await node.records.begin_command("c-1", BINDING)
+    await node.records.refuse("abort", RUN, 1, ID, "abort", command="c-1", binding=BINDING)
+    node.held(lambda held: held.assign(NEW))
+    node.restart()
+    seen: list[tuple] = []
+
+    async def linked(*args: Any, **kwargs: Any) -> None:
+        seen.append((node.records.command("c-1")["reply"], node.records.assignment(NEW["assignment"])["state"]))
+        raise EOFError
+
+    monkeypatch.setattr(worker_start, "stay_linked", linked)
+    state, runs = str(node.tmp_path / "state"), str(node.tmp_path / "runs")
+    config = {
+        "node": "node-a", "controller_url": "ws://127.0.0.1:9", "state_dir": state, "run_root": runs,
+        "launcher_socket": str(tmp_path / "l"), "ca_file": None, "heartbeat_interval": 5, "heartbeat_deadline": 15,
+        "backoff_base": 1, "backoff_ceiling": 30, "retransmit_interval": 2,
+    }
+    worker = worker_start.Worker(clock=node.clock, store=node.records)
+
+    with pytest.raises(ExceptionGroup):
+        await worker_start.serve_forever(worker, config, worker_start.Installation("inst-a", None, None))
+
+    assert seen == [(ABORTED, "pending")]
+
+
+# an unreadable store
+
+
+def _damaged(path: Path) -> Callable[[], None]:
+    """Damage the file, and what repairs it."""
+    whole = path.read_bytes()
+    path.write_bytes(whole[:-2])
+    return lambda: path.write_bytes(whole) and None
+
+
+@pytest.mark.parametrize("of", [ID, OTHER[1]], ids=["the_aborted", "another"])
+async def test_an_unreadable_record_fails_the_inventory_and_unfinishes_no_proven_abort(tmp_path, of: str) -> None:
+    node = await node_of(tmp_path)
+    await node.records.begin_command("c-1", BINDING)
+    await node.records.refuse("abort", RUN, 1, ID, "abort", command="c-1", binding=BINDING)
+    node.held(lambda held: held.assign(NEW))
+    repair = _damaged(Path(node.records._assignment_path(of)))
+    node.restart()
+
+    await start(node)
+    failed, hello = await inventory(node)
+
+    assert failed is not None and hello["entries"] == []
+    # what does not rest on the unreadable record is done all the same
+    assert node.records.command("c-1")["state"] == ("begin" if of == ID else "done")
+    assert node.records.assignment(NEW["assignment"])["state"] == "pending"
+    assert node.records.unfinished_commands() == []
+    repair()
+    failed, hello = await inventory(node)
+    assert failed is None
+    assert_abort_answered(node, hello)
+
+
+@pytest.mark.parametrize("failing", ["begin", "record"])
+async def test_one_bad_write_after_the_authority_write_is_made_good_by_the_next_inventory(
+    tmp_path, failing: str
+) -> None:
+    """Neither process restarted."""
+    node = await node_of(tmp_path)
+    place = str(node.tmp_path / "state" / ("commands" if failing == "begin" else "assignments"))
+    node.fs.failing = lambda step, path: step == "rename" and path.startswith(place)
+    with pytest.raises(OSError, match="no rename"):
+        await (give_abort(node) if failing == "begin" else node.records.accept(NEW))
+    node.fs.live()
+
+    failed, hello = await inventory(node)
+
+    assert failed is None
+    if failing == "begin":
+        assert_abort_answered(node, hello)
+    else:
+        assert entry_of(hello, NEW["assignment"])["state"] == "pending"
+
+
+# what the permit says
+
+
+async def test_a_permit_that_cannot_be_read_decides_no_answer_of_an_abort(tmp_path) -> None:
+    node = await node_of(tmp_path)
+    await node.records.begin_command("c-1", BINDING)
+    await node.records.refuse("abort", RUN, 1, ID, "abort", command="c-1", binding=BINDING)
+    permit = node.authority.path_of(authority_dir.PERMIT, NAMES)
+    node.fs.failing = lambda step, path: step == "open_read" and path == permit
+    node.restart()
+
+    await start(node)
+    commands, _ = commands_of(node)
+    assert await commands.receive("lookup", "c-1", BINDING, 6) is None
+    failed, _ = await inventory(node)
+
+    assert failed is not None and permit in failed
+    assert node.records.command("c-1")["state"] == "begin"
+    node.fs.live()
+    assert await commands.receive("lookup", "c-1", BINDING, 6) == ABORTED
+    commands.close()
+    assert_abort_answered(node, (await inventory(node))[1])
+
+
+@pytest.mark.parametrize("permit", ["consumed", "damaged"])
+async def test_an_abort_whose_permit_counts_as_consumed_is_unfinished_as_any(tmp_path, permit: str) -> None:
+    node = await node_of(tmp_path)
+    await node.records.begin_command("c-1", BINDING)
+    if permit == "consumed":
+        permits.consume(1)(node.authority)
+    else:
+        _damaged(Path(node.authority.path_of(authority_dir.PERMIT, NAMES)))
+    await node.records.refuse("abort", RUN, 1, ID, "abort", command="c-1", binding=BINDING)
+    node.restart()
+
+    await start(node)
+    failed, hello = await inventory(node)
+
+    assert failed is None
+    assert [one["state"] for one in entry_of(hello, ID)["commands"]] == ["unfinished"]
+
+
+@pytest.mark.parametrize("state", ["absent", "asked", "committed", "revoked"])
+async def test_an_abort_whose_permit_was_never_consumed_is_answered_aborted(tmp_path, state: str) -> None:
+    node = await node_of(tmp_path)
+    path = Path(node.authority.path_of(authority_dir.PERMIT, NAMES))
+    if state == "absent":
+        path.unlink()
+    elif state == "committed":
+        node.held(lambda held: held.write(authority_dir.PERMIT, {
+            **NAMES, "number": 1, "state": "committed", "reason": None,
+        }))
+    await node.records.refuse("abort", RUN, 1, ID, "abort", command="c-1", binding=BINDING)
+    if state == "asked":  # the revocation is not made yet
+        node.held(lambda held: held._holding()._write(authority_dir.PERMIT, {
+            **NAMES, "number": 1, "state": "asked", "reason": None,
+        }))
+    node.restart()
+
+    await start(node)
+    failed, hello = await inventory(node)
+
+    assert failed is None
+    assert_abort_answered(node, hello)
+
+
+# the running worker's own answer
+
+
+async def answer_of(node: Node, effect: str, state: str, **exit: Any) -> dict:
+    """The answer a running worker gives an abort whose launcher says this of it."""
+
+    async def request(message: Mapping[str, Any]) -> Any:
+        return {"ok": True, "state": state, "reason": None, "effect": effect, "acting": None, **exit}
+
+    commands, sent = commands_of(node, request=request)
+    assert await commands.receive("command", "c-1", BINDING, 6) is None
+    await wait_for_event_async(lambda: sent or None, what="the answer")
+    commands.close()
+    return sent[0][1]
+
+
+@pytest.mark.parametrize(
+    ("effect", "state"), [("cancelled", "cancelled"), ("none", "ambiguous"), ("none", "refused")]
+)
+async def test_the_running_worker_answers_a_proven_abort_aborted_whatever_the_launcher_says(
+    tmp_path, effect: str, state: str
+) -> None:
+    node = await node_of(tmp_path)
+
+    assert await answer_of(node, effect, state) == ABORTED
+
+    failed, hello = await inventory(node)
+    assert failed is None
+    assert_abort_answered(node, hello)
+    assert await node.owed() == [ID]  # and the stop goes on
+
+
+async def test_the_running_worker_answers_by_the_launcher_after_a_consumed_permit(tmp_path) -> None:
+    node = await node_of(tmp_path)
+    permits.consume(1)(node.authority)
+
+    reply = await answer_of(node, "signalled", "exited", outcome="aborted", evidence="child", mark=None)
+
+    assert reply["answer"] == "stopped"
+
+
+async def test_an_abort_of_a_record_that_never_started_is_answered_aborted(tmp_path) -> None:
+    node = await node_of(tmp_path)
+    await node.records.refuse("abort", RUN, 1, ID, "abort", command="c-1", binding=BINDING)
+    await node.records.never_start(ID, manifests.completion(1, outcome="failed", evidence="refused", final=0))
+    commands, _ = commands_of(node)
+
+    assert await commands.receive("command", "c-1", BINDING, 6) == ABORTED
+    commands.close()
+
+
+async def test_an_abort_of_an_assignment_never_received_is_answered_from_its_refusal(tmp_path) -> None:
+    node = await node_of(tmp_path)
+    binding = {**BINDING, "run": NEW["run"], "assignment": NEW["assignment"]}
+    await node.records.refuse(
+        "abort", NEW["run"], 1, NEW["assignment"], "abort", command="c-1", binding=binding
+    )
+    node.restart()
+
+    await start(node)
+    failed, hello = await inventory(node)
+
+    assert failed is None
+    held = node.records.command("c-1")
+    assert (held["state"], held["reply"]) == ("done", ABORTED)
+    assert [one["command"] for one in hello["entries"] if one["entry"] == "orphan_command"] == [held]
+    assert node.records.assignment(NEW["assignment"]) is None
+
+
+async def test_what_a_refusal_owes_is_taken_up_again_before_an_inventory(tmp_path) -> None:
+    """Also with the launcher that had it."""
+    node = await node_of(tmp_path)
+    task = await running(node)
+    await node.records.refuse("stop", RUN, 1, ID, "copy")
+    await told(node, 1)
+
+    assert (await inventory(node))[0] is None
+
+    await told(node, 2)
+    assert node.launcher.told() == [("cancel", ID, f"refusal:{ID}")] * 2
+    await ended(task)
+
+
+async def test_an_abort_left_begun_beside_a_record_that_never_started_is_answered_at_the_start(tmp_path) -> None:
+    """The launcher's `cancelled` reached the record before the command had its answer."""
+    node = await node_of(tmp_path)
+    await node.records.begin_command("c-1", BINDING)
+    await node.records.refuse("abort", RUN, 1, ID, "abort", command="c-1", binding=BINDING)
+    await node.records.never_start(ID, manifests.completion(1, outcome="aborted", evidence="cancelled", final=0))
+    node.restart()
+
+    await start(node)
+    failed, hello = await inventory(node)
+
+    assert failed is None
+    assert_abort_answered(node, hello)

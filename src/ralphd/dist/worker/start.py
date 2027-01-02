@@ -395,6 +395,10 @@ async def serve_forever(worker: Worker, config: dict[str, Any], installation: In
     await worker.store.drop_trim_leftovers()  # the lock is held, and nothing else has begun
     print(f"worker: installation {installation.identity} checked", flush=True)
     try:
+        await worker.store.complete_from_authority()  # before a1's handling of unfinished commands
+    except ScanFailed as exc:  # the scan of each dial does it again, and fails while it cannot
+        print(f"worker: {exc}", file=sys.stderr, flush=True)
+    try:
         marked = await worker.store.unfinish_begun()
     except ScanFailed as exc:
         raise StartRefused(INCONSISTENT, f"the command log cannot be read: {exc}") from None

@@ -301,6 +301,14 @@ NOMINATED_WAVE: dict[tuple[str, str], str] = {
 
 # the guards of the journal and of fencing, in the same columns
 NOMINATED_FENCING: dict[tuple[str, str], str] = {
+    ("authority_completes_records", "an_acceptance_whose_record_was_never_written"):
+        "J1: an inventory lacked what a write of the authority directory said",
+    ("needed_file_fails_scan", "a_damaged_fence_of_a_pending_record"):
+        "J1: an inventory passed although a needed file could not be read",
+    ("need_ends", "a_damaged_fence_of_finished_records"):
+        "J1: a file of a finished record failed an inventory",
+    ("barred_acceptance_needs_file", "a_damaged_fence_that_barred_a_resume"):
+        "J1: an inventory passed although a file had barred an acceptance",
     ("authority_lock", "a_permit_consumed_during_a_request"):
         "J1: a consumed permit was overwritten",
     ("refusal_one_write", "a_retirement_cut_at_its_first_durable_change"):

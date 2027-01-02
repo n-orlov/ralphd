@@ -386,6 +386,8 @@ WRITES = {
     "number_request": lambda r: _number_a_request(r),
     "refuse": lambda r: _keeping_an_authority_directory(r).refuse("stop", "run-1", 1, "a-1", "copy"),
     "retire": lambda r: _keeping_an_authority_directory(r).retire("removed", []),
+    "abort_proven": lambda r: _keeping_an_authority_directory(r).abort_proven("c-1", BINDING),
+    "complete_from_authority": lambda r: _keeping_an_authority_directory(r).complete_from_authority(),
     "owed_stops": lambda r: _keeping_an_authority_directory(r).owed_stops(),
 }
 READS = {

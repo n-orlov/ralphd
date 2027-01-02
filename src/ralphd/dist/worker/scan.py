@@ -2,7 +2,8 @@
 
 A scan holds the worker's serializer from its first query until its hello is sent. Before anything
 else it binds the launcher (``ralphd.dist.worker.launcher_client``): a launcher on another run root is
-asked nothing, and the scan fails as ``launcher_mismatch``. It then asks the
+asked nothing, and the scan fails as ``launcher_mismatch``. Then the records are completed from the
+authority directory (PRD P.6), whose lock is let go before the launcher is asked anything. It then asks the
 launcher for every assignment record's state with the run's lock, and for the lock of every run dir
 it has no record of, then asks again, until two successive reads agree. It reads again however well
 they agree while a `live` state meets a free lock, or a `starting` one a holder nothing identifies
@@ -127,6 +128,7 @@ class Scanner:
         result = "failed"
         try:
             await self.bind()
+            scan.complete()  # first: the records say what the authority directory's writes said
             snapshot = scan.snapshot()
             read, failed = await self._until_stable(scan, snapshot)
         except LauncherMismatch as exc:

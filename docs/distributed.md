@@ -1476,6 +1476,36 @@ the launcher is told. Once is enough where all of it, and every record, could be
 cannot, what was read is owed all the same, and the worker looks again once per stop timeout, also when
 nothing it knows of is owed.
 
+#### Records completed from the directory
+
+At a worker's start, before its handling of unfinished commands, and again before each inventory, its
+records are completed from the directory [`authority_completes_records`], and doing it again changes
+nothing. An assignment stored there without a record of the worker's gets its `pending` record, from the
+payload, digest, issue stamp and identity that the one write holds. An abort's refusal whose permit was
+never consumed (the permit was read or is really absent, and is not `consumed`) is answered `aborted`: the
+command's log becomes `done` with that answer, its `begin` written or not, also of an assignment that the
+worker never received, and no `begin` of it is marked `unfinished`. The running worker answers such an
+abort `aborted` too, whatever the launcher says of it. Where the permit is `consumed`, which a damaged one
+counts as, or the record says that an engine ran, the abort is decided as any other. A read error decides
+nothing: the command is neither answered nor marked `unfinished`. What a refusal still owes is then taken
+up again: its permit is marked and its stop told, also to the launcher that had it.
+
+The inventory fails (`scan` is `failed`) while a file of the directory that it **needs** cannot be read, and
+names that file in the worker's log [`needed_file_fails_scan`]:
+
+* a permit with a read error, of an unfinished assignment;
+* a file, or a directory, that cannot be read or is damaged, and that is needed to complete a record, to
+  decide a start or to take a refusal's stop: an assignment, its refusals, the fence and floor of its run,
+  the retirement, and for a start that is still to be decided every assignment and refusal of the run;
+* a file whose assignment cannot be told.
+
+A damaged permit alone fails no inventory. **What is needed ends** [`need_ends`]: for an unfinished record
+when the record is finished, so no file of a finished one fails an inventory. A file whose failed check
+barred the acceptance of an assignment is needed as well, also where every record is finished
+[`barred_acceptance_needs_file`], until an inventory reads it as good or finds it gone, the worker restarts
+or the installation is retired. A restart ends only the need, never the bar: the check before each
+acceptance is made anew. Which files are needed is kept in the worker's memory and nowhere else.
+
 No process of the product keeps this directory's assignments, permits or refusals yet: a worker still checks a
 resumed assignment's predecessor as [below](#the-workers-records), starts an engine without a request,
 and nothing is launched by these files. The launcher's start, the worker's start and its `--init` each make
@@ -3646,6 +3676,9 @@ The guards of the journal and of the fencing of launches are a third inventory:
 | (J1) one launch: a request followed from a file that a listing missed | [`listing_never_proves_absence`] |
 | (J1) one launch: a permit of a refused assignment still counted after a part of the refusal was durable | [`refusal_one_write`] |
 | (J1) one launch: a launcher that is new was not told a stop that is owed | [`stop_owed`] |
+| (J1) one launch: an inventory lacked what a write of the authority directory said | [`authority_completes_records`] |
+| (J1) one launch: an inventory passed although a file that it needs could not be read | [`needed_file_fails_scan`], [`barred_acceptance_needs_file`] |
+| (J1) one launch: a file that nothing needs any more failed an inventory | [`need_ends`] |
 | service: a data frame of an earlier connection reached a call of the current one | [`current_connection_only`] |
 | leak: a credential was written into the journal | [`no_credential_journalled`] |
 

@@ -56,7 +56,14 @@ from ralphd.dist.protocol import (
 from ralphd.dist.protocol.clock import Clock
 from ralphd.dist.protocol.durable import REAL, Filesystem, UnreadableRecord, read_record
 from ralphd.dist.worker.launcher_client import LauncherMismatch
-from ralphd.dist.worker.records import RecordConflict, ScanFailed, WorkerRecords, superseded
+from ralphd.dist.worker.records import (
+    ABORTED,
+    ABORTED_REPLY,
+    RecordConflict,
+    ScanFailed,
+    WorkerRecords,
+    superseded,
+)
 
 # the seconds between two looks for what became of an execution
 REPLY_PAUSE = 0.1
@@ -70,7 +77,7 @@ ALREADY_EXITED = "already_exited"
 CANCELLED = "cancelled"
 STOPPED = "stopped"
 ANSWERS: tuple[str, ...] = (
-    OK, REFUSED, ENGINE_GONE, INDETERMINATE, SUPERSEDED, ALREADY_EXITED, CANCELLED, STOPPED,
+    OK, REFUSED, ENGINE_GONE, INDETERMINATE, SUPERSEDED, ALREADY_EXITED, CANCELLED, STOPPED, ABORTED,
 )
 
 # the evidence an answer was read from
@@ -252,6 +259,12 @@ class Commands:
                 if not seam.enabled("unfinished_is_final"):
                     await self._start(command, held["binding"], generation)
                     return None
+                proven = await self._proven(command, held["binding"])
+                if proven is None:
+                    return None
+                if proven:
+                    logged = await self.store.answer_command(command, held["binding"], ABORTED_REPLY, generation)
+                    return logged["reply"]
             await self.store.mark_unfinished(command)
             await self.store.see_generation(generation)
             return _reply(INDETERMINATE, LOG)
@@ -269,7 +282,10 @@ class Commands:
             if admitted or not seam.enabled("command_admission"):
                 await self._start(command, binding, generation)
                 return None
-        reply = _negative(frame_type, binding["kind"], record)
+        proven = await self._proven(command, binding)
+        if proven is None:
+            return None
+        reply = dict(ABORTED_REPLY) if proven else _negative(frame_type, binding["kind"], record)
         if seam.enabled("durable_negative_answer"):
             logged = await self.store.answer_command(command, binding, reply, generation)
             return logged["reply"]
@@ -290,6 +306,13 @@ class Commands:
             await self.store.log_evidence(kind, body)
         else:
             await self.store.settle_evidence()
+
+    async def _proven(self, command: str, binding: Mapping[str, Any]) -> bool | None:
+        """`WorkerRecords.abort_proven`, of an abort where there is an authority directory; ``False`` otherwise,
+        without a wait for a turn."""
+        if binding["kind"] != frames.ABORT_KIND or self.store.authority is None:
+            return False
+        return await self.store.abort_proven(command, binding)
 
     # ---- execution -------------------------------------------------------------------------------
 
@@ -319,6 +342,9 @@ class Commands:
             try:
                 if found is None and binding["kind"] == frames.ABORT_KIND:
                     found = await self._end(command, binding)
+                    if found is not None:  # what the refusal proves goes before the launcher's reading
+                        proven = await self._proven(command, binding)
+                        found = None if proven is None else dict(ABORTED_REPLY) if proven else found
                 elif found is None:
                     found = await self._apply(command, binding, forward)
                 if found is not None:

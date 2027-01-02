@@ -423,9 +423,15 @@ WAVE_GUARDS: dict[str, tuple[Witness, ...]] = {
 }
 
 FENCING_GUARDS: dict[str, tuple[Witness, ...]] = {
+    "authority_completes_records": (
+        _row("needs", "authority_completes_records", "an_acceptance_whose_record_was_never_written", "J1"),
+    ),
     "authority_lock": (_row("permit", "authority_lock", "a_permit_consumed_during_a_request", "J1"),),
     "authority_outside_run": (
         _row("authority_dir", "authority_outside_run", "a_run_that_empties_its_directory", "J1"),
+    ),
+    "barred_acceptance_needs_file": (
+        _row("needs", "barred_acceptance_needs_file", "a_damaged_fence_that_barred_a_resume", "J1"),
     ),
     "classify_before_write": (
         _row("table", "classify_before_write", "a_torn_tail_beside_a_missing_catalogue", REFUSAL)._replace(
@@ -470,6 +476,10 @@ FENCING_GUARDS: dict[str, tuple[Witness, ...]] = {
         _row("table", "predecessor_fits", "a_catalogue_the_last_entry_does_not_fit", REFUSAL)._replace(
             codes=("catalogue_old",)
         ),
+    ),
+    "need_ends": (_row("needs", "need_ends", "a_damaged_fence_of_finished_records", "J1"),),
+    "needed_file_fails_scan": (
+        _row("needs", "needed_file_fails_scan", "a_damaged_fence_of_a_pending_record", "J1"),
     ),
     "second_change_fatal": (_row("ledger", "second_change_fatal", "a_second_decision_that_raises", DRAIN),),
     "stop_owed": (_row("refusal", "stop_owed", "a_new_launcher_after_the_stop_was_sent", "J1"),),

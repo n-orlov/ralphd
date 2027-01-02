@@ -245,6 +245,10 @@ no_token_per_restart mint writes a_restart_after_the_mark
 # the guards of the journal and of fencing, in OUTSIDE's columns
 FENCING = """
 authority_lock J1 permit a_permit_consumed_during_a_request
+authority_completes_records J1 needs an_acceptance_whose_record_was_never_written
+barred_acceptance_needs_file J1 needs a_damaged_fence_that_barred_a_resume
+need_ends J1 needs a_damaged_fence_of_finished_records
+needed_file_fails_scan J1 needs a_damaged_fence_of_a_pending_record
 authority_outside_run J1 authority_dir a_run_that_empties_its_directory
 classify_before_write catalogue_missing table a_torn_tail_beside_a_missing_catalogue
 controller_time drain time a_wall_clock_set_back

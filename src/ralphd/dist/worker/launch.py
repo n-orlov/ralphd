@@ -72,6 +72,12 @@ class Launches:
         # assignment -> how many stops the launcher did not act on, each with an id of its own
         self._unacted: dict[str, int] = {}
         store.stop_due = self._wake.set
+        store.tell_again = self._take_up
+
+    def _take_up(self) -> None:
+        """What is owed a stop is told anew, also to the launcher that had it."""
+        self._told.clear()
+        self._wake.set()
 
     def grant(self, assignment: str) -> None:
         """Launch authority for `assignment`, from a frame of the current welcomed link."""
