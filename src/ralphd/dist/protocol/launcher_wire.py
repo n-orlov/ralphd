@@ -22,7 +22,8 @@ also says the request ``number`` and ``stop_timeout_seconds``; it arms the reque
 request of that number waits for its ``commit``, and ``reason`` is ``predecessor_alive`` while an engine
 of a lower epoch is not gone. The same ``start`` sent again says how far its request is. A request
 that is not the current one of the assignment's permit, as it arrives or at a later step, ends there:
-no step, no record and no answer. The connection goes on, and the ``number`` of an answer says which
+no step, no record and no answer; so does a ``commit`` of an assignment that the authority directory
+bars. The connection goes on, and the ``number`` of an answer says which
 request it is to; whoever replaces a request waits no longer for the older one. ``cancel`` and
 ``stop`` may say ``stop_timeout_seconds``.
 

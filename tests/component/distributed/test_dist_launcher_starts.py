@@ -330,8 +330,9 @@ class Watched(Filesystem):
         if self.nth is not None and not self.locked and not self.replaced:
             self.nth -= 1
             if self.nth == 0:
-                self.replaced = True
-                self.replace()
+                with contextlib.suppress(authority_dir.Refused):  # a consumed permit is nobody's to replace
+                    self.replace()
+                    self.replaced = True
 
     def step(self, name: str) -> None:
         if self.replaced:

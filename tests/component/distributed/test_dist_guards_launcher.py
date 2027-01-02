@@ -11,7 +11,7 @@ from ralphd.dist.launcher.launcher import Launcher
 from ralphd.dist.protocol import authority_dir, engine_records, seam
 from ralphd.dist.protocol.authority_dir import AuthorityDir
 from ralphd.dist.protocol.durable import write_record
-from ralphd.testing.distfake import nominated
+from ralphd.testing.distfake import manifests, nominated
 from ralphd.testing.distfake.clock import FakeClock
 
 pytestmark = pytest.mark.component
@@ -115,3 +115,54 @@ def test_guard_request_bound(tmp_path, variant: str) -> None:
 
     assert spawned == [], "J1: an engine was started for a request that had been replaced"
     assert seam.hits()["request_bound"] > 0
+
+
+def armed_and_committed(tmp_path, spawned: list) -> tuple[Launcher, dict]:
+    """A launcher with request 1 armed and its permit ``committed``, and what names the assignment."""
+    write_record(engine_records.run_root_marker_path(tmp_path), {"identity": "install-1"})
+    launcher = Launcher(
+        run_root=tmp_path, engine_command=["engine"], launch_timeout=10, clock=FakeClock(),
+        spawn=lambda argv: spawned.append(argv) or Child(), numbered_starts=True,
+    )
+    launcher.open()
+    about = {"run": "run-1", "assignment": "a-1", "epoch": 1}
+    with AuthorityDir(tmp_path).locked() as held:
+        held.assign(manifests.assignment_frame(1))
+        number = held.request("run-1", "a-1")["number"]
+    start = {"verb": "start", **about, "payload": '{"events":1}', "number": number, "stop_timeout_seconds": 30}
+    assert launcher.handle(start)["armed"]
+    with AuthorityDir(tmp_path).locked() as held:
+        held.write(authority_dir.PERMIT, {**about, "number": number, "state": "committed", "reason": None})
+    return launcher, {**about, "number": number}
+
+
+@pytest.mark.parametrize("variant", ["a_new_request_after_the_engine_was_started"])
+def test_guard_permit_consumed_once(tmp_path, variant: str) -> None:
+    """J1: an engine was started; whatever becomes of the launcher, its permit starts nothing more."""
+    spawned: list = []
+    launcher, about = armed_and_committed(tmp_path, spawned)
+
+    with nominated.transition():
+        launcher.handle({"verb": "commit", **about})
+    with AuthorityDir(tmp_path).locked() as held:
+        anew = held.request("run-1", "a-1")
+
+    assert len(spawned) == 1 and anew is None, \
+        "J1: a new request was made for an assignment whose engine had been started"
+    assert seam.hits()["permit_consumed_once"] > 0
+
+
+@pytest.mark.parametrize("variant", ["an_abort_stored_before_the_commit"])
+def test_guard_spawn_checks_refusals(tmp_path, variant: str) -> None:
+    """J1: an abort is stored while the request is armed, its permit not yet marked; the `commit`
+    arrives."""
+    spawned: list = []
+    launcher, about = armed_and_committed(tmp_path, spawned)
+    with AuthorityDir(tmp_path).locked() as held:
+        held.refuse(manifests.refusal("abort"))
+
+    with nominated.transition():
+        launcher.handle({"verb": "commit", **about})
+
+    assert spawned == [], "J1: an engine was started for a refused assignment"
+    assert seam.hits()["spawn_checks_refusals"] > 0

@@ -1041,7 +1041,7 @@ CALLS: dict[str, str] = {
     "launcher.launcher.Launcher._settle_row": "Launcher._observe_adopted",
     "launcher.launcher.Launcher._finish_begin": "Launcher._never_start",
     "launcher.launcher.Launcher.handle": "Launcher._handle*2 !launcher_probe_serialized",
-    "launcher.launcher.Launcher.poll": "Launcher._observe Launcher._go_on",
+    "launcher.launcher.Launcher.poll": "Launcher._observe Launcher._go_on Launcher._settle_consuming",
     "launcher.launcher.Launcher._handle":
         "Launcher._root Launcher._numbered Launcher._observe Launcher._start Launcher._end",
     # a numbered start (P.5.7, P.5.9), of a launcher that takes them
@@ -1055,7 +1055,11 @@ CALLS: dict[str, str] = {
     "launcher.launcher.Launcher._go_on": "Launcher._ready Launcher._kill_lower",
     "launcher.launcher.Launcher._kill_lower": "Launcher._require_current Launcher._send Launcher._while_current",
     "launcher.launcher.Launcher._ready": "Launcher._require_current*2 Launcher._decide_never_started",
-    "launcher.launcher.Launcher._commit": "Launcher._require_current",
+    "launcher.launcher.Launcher._commit":
+        "Launcher._settle_consuming Launcher._while_current Launcher._end_failed protocol.authority_dir.Held.bar"
+        " protocol.authority_dir.Held.write !spawn_checks_refusals !permit_consumed_once",
+    "launcher.launcher.Launcher._settle_consuming": "Launcher._require_current Launcher._end_failed",
+    "launcher.launcher.Launcher._end_failed": "Launcher._decide_never_started",
     "launcher.launcher.Launcher._root": "!run_root_binding",
     "launcher.launcher.Launcher._observe": "Launcher._child_exit Launcher._unmatched_exit Launcher._observe_adopted"
     " !unmatched_exit_ambiguous",
@@ -1400,16 +1404,17 @@ ENTRIES: dict[str, str] = {
     # the launcher process
     "launcher.server.main":
         "abort_effect_per_id format_value_read launcher_probe_serialized launcher_scoped launcher_start_reconcile "
-        "lock_held_across_decision pidfd_signal private_directories probe_before_never_started request_bound retry_keeps_command_id "
-        "run_root_binding signal_proves_abort starting_before_spawn unmatched_exit_ambiguous",
+        "lock_held_across_decision permit_consumed_once pidfd_signal private_directories probe_before_never_started request_bound "
+        "retry_keeps_command_id run_root_binding signal_proves_abort spawn_checks_refusals starting_before_spawn "
+        "unmatched_exit_ambiguous",
     # a launcher start
     "launcher.launcher.Launcher.open":
         "format_value_read launcher_scoped launcher_start_reconcile lock_held_across_decision probe_before_never_started",
     # a worker's request
     "launcher.launcher.Launcher.handle":
-        "abort_effect_per_id launcher_probe_serialized lock_held_across_decision pidfd_signal "
+        "abort_effect_per_id launcher_probe_serialized lock_held_across_decision permit_consumed_once pidfd_signal "
         "probe_before_never_started request_bound retry_keeps_command_id run_root_binding signal_proves_abort "
-        "starting_before_spawn unmatched_exit_ambiguous",
+        "spawn_checks_refusals starting_before_spawn unmatched_exit_ambiguous",
     # a look at the launcher's children
     "launcher.launcher.Launcher.poll":
         "request_bound signal_proves_abort unmatched_exit_ambiguous",

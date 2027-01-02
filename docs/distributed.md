@@ -2236,7 +2236,8 @@ unconfirmed, then, only once that write is durable, confirmed. An unconfirmed re
 reads as `none`, also to a launcher that starts later and finds it, and the next request decides
 again, taking the lock first (`ambiguous`, `lock_held`, when another holds it). A payload is usable when it is one JSON object the
 codec decodes and its launch argument fits in one argument of a process. A spawn that fails is
-`ambiguous` (`spawn_failed`).
+`ambiguous` (`spawn_failed`); of a numbered start it is `refused` (`spawn_failed`), see
+[numbered starts](#numbered-starts).
 
 #### Numbered starts
 
@@ -2248,7 +2249,7 @@ such a launcher refuses a `start` without a number the same way.
 * `start` also says the request `number` and `stop_timeout_seconds`. It **arms** the request and starts no
   engine.
 * `commit` says the epoch and the number. It starts the engine of an armed request whose permit is
-  `committed`; a second `commit` starts nothing.
+  `committed` and that nothing bars (the spawn, below); a second `commit` starts nothing.
 
 The reply to either is `ok`, `state`, `reason`, `number` and `armed`, which is `true` while the request of
 that number waits for its `commit`; an `exited` state also carries its outcome, evidence and mark. The
@@ -2285,6 +2286,32 @@ waiting while the lock is still held.
 
 What is armed or waiting is kept in the launcher's memory only. A launcher that starts again has none of
 it: a `commit` starts nothing, and the `starting` record is settled like any other.
+
+**The spawn.** The launcher holds the [authority lock](#the-authority-directory) from its last check until process
+creation has returned. A refusal is therefore either stored before the check, and nothing starts, or it is
+stored after the process exists, and then there is a process to stop. Under the lock it looks, in this
+order:
+
+1. at the permit, which has to be the request's and `committed`;
+2. at everything in the authority directory that can bar the assignment [`spawn_checks_refusals`]: the
+   retirement, its refusals (also one written beside another), the run's fence and the floor, each stored
+   or really absent. A name that is known is looked at by its name; the others are listed under the lock,
+   so a listing that misses a file that is being replaced proves nothing.
+
+Then it writes the permit `consumed`, durably, and only then creates the process
+[`permit_consumed_once`]. It waits for no run's lock and no answer while it holds the authority lock.
+
+| At the `commit` | What follows |
+|---|---|
+| something bars the assignment | as for a `revoked` permit: no process, no record, no answer |
+| a file that could bar it cannot be read, or is damaged | `io_error`: no process, the file stays, the start stays armed |
+| the permit cannot be written | `io_error`: no process. Where the permit reads as before, the start stays armed and a later `commit` starts it |
+| the new permit can be read but its directory not synced | `io_error`: no process, and nothing rests on the new state until it is durable. The next look that can sync it (a `commit`, or the launcher's own once per stop timeout) ends the assignment `refused` (`spawn_failed`): no process was made, and none can be |
+| the process cannot be created | the assignment ends `refused` (`spawn_failed`) |
+
+The `refused` end is a never-started decision like any other, made under the run's lock; while another
+holds that lock, or the record cannot be written, the launcher tries again. After a launcher's death a
+`consumed` permit does not tell whether a process was made, and no later launcher makes one of it.
 
 A `starting` assignment is `live` once the run dir's identity record matches the spawn: the child's
 pid and start time, the assignment id, epoch and run-root marker it was handed, and its launch
@@ -3727,6 +3754,8 @@ The guards of the journal and of the fencing of launches are a third inventory:
 | (J1) one launch: a permit that had become `consumed` was overwritten by a new request | [`authority_lock`] |
 | (J1) one launch: a request number was used twice | [`request_number`] |
 | (J1) one launch: an engine was started for a request that a newer one had replaced | [`request_bound`] |
+| (J1) one launch: a permit could be used again after its engine was started | [`permit_consumed_once`] |
+| (J1) one launch: an engine was started for a refused assignment | [`spawn_checks_refusals`] |
 | (J1) one launch: a request was made over a permit that could not be read | [`unread_permit_never_unconsumed`] |
 | (J1) one launch: a request was made beside a file that could not be read | [`unread_authority_bars`] |
 | (J1) one launch: a request followed from a file that a listing missed | [`listing_never_proves_absence`] |

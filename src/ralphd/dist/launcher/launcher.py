@@ -43,6 +43,14 @@ again, the signal included, once per stop timeout. ``commit`` starts the engine 
 ``start`` with a newer number takes over a ``starting`` record that has no engine of this launcher.
 What is armed or waited for is kept in memory alone.
 
+The spawn of a numbered start holds the authority lock from its last check until process creation has
+returned, so a refusal is stored before the check, or after the process exists (P.5.11, P.6). The permit is
+the request's and ``committed``, and nothing in the authority directory bars the assignment
+[``spawn_checks_refusals``]; the permit is written ``consumed``, and only then is the process created
+[``permit_consumed_once``]. One that bars ends the request as a replaced one ends. A creation that fails
+ends the assignment ``refused`` (``spawn_failed``), and so does a consumed permit whose write failed, once
+it reads as written: this launcher made no process of it.
+
 A request for an assignment that already has a record answers with it: nothing spawns twice and a
 recorded state is not decided again. From ``none``:
 
@@ -119,8 +127,8 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any, NamedTuple
 
 from ralphd.dist.lock import LockState, RunLock, process_holds_lock, read_lock, try_lock_file
-from ralphd.dist.protocol import codec, engine_records, launcher_wire, private, seam, upgrade
-from ralphd.dist.protocol.authority_dir import AUTHORITY_DIR, AuthorityDir, Permit
+from ralphd.dist.protocol import authority_dir, codec, engine_records, launcher_wire, private, seam, upgrade
+from ralphd.dist.protocol.authority_dir import AUTHORITY_DIR, AuthorityDir, Held, Permit
 from ralphd.dist.protocol.clock import Clock
 from ralphd.dist.protocol.durable import (
     REAL,
@@ -266,6 +274,8 @@ class Start:
     look: bool = False  # the next `poll` looks, after a signal
     alive: bool = False  # ``predecessor_alive``
     armed: bool = False
+    consuming: bool = False  # the launcher set out to write the permit ``consumed`` and made no process
+    failed: bool = False  # it will make none: the end ``refused`` is still to be recorded
 
 
 def _digest(text: str) -> str:
@@ -422,7 +432,8 @@ class Launcher:
 
     def poll(self) -> None:
         """Look at every child once: match its identity, apply the launch timeout, reap it. Then go on
-        with each numbered start that waits for a lower epoch.
+        with each numbered start that waits for a lower epoch, or for its end after a spawn that made no
+        process.
 
         One whose record cannot be read or written now is left for the next look; such a start is looked
         at again once per stop timeout.
@@ -437,7 +448,10 @@ class Launcher:
                     continue
             for assignment, start in list(self.starts.items()):
                 try:
-                    if not start.armed:
+                    if start.consuming:
+                        if self.clock.monotonic() >= start.not_before:
+                            self._settle_consuming(start)
+                    elif not start.armed:
                         self._go_on(start)
                 except NotCurrent:  # let go
                     continue
@@ -1068,13 +1082,16 @@ class Launcher:
             process = self.spawn([*self.engine_command, argument])
         except OSError:
             return self._write(about, "ambiguous", "spawn_failed", former=former)
+        self._keep_child(about, process, argument, marker)
+        return None
+
+    def _keep_child(self, about: Mapping[str, Any], process: Any, argument: str, marker: str) -> None:
         # unreaped, so the pid is still this child's
         start_time = engine_records.proc_start_time(process.pid)
         deadline = self.clock.monotonic() + self.launch_timeout
         self.children[about["assignment"]] = Child(
             process, start_time, marker, argument, deadline, about["run"], about["epoch"]
         )
-        return None
 
     # ---- numbered starts (P.5.7, P.5.9) ----------------------------------------------------------
 
@@ -1121,14 +1138,14 @@ class Launcher:
     def _require_current(self, about: Mapping[str, Any]) -> Permit:
         """Immediately before a step of a request, with nothing left to read for it: the assignment's
         permit, where the request of `about` is the current one (`_while_current`)."""
-        with self._while_current(about) as permit:
+        with self._while_current(about) as (_, permit):
             return permit
 
     @contextlib.contextmanager
-    def _while_current(self, about: Mapping[str, Any]) -> Iterator[Permit]:
-        """The assignment's permit, where the request of `about` is the current one (P.5.7)
-        [``request_bound``], with the authority lock held while the block runs: no worker replaces the
-        permit meanwhile. Else `NotCurrent`: the request ends there, and what waited for it is let go.
+    def _while_current(self, about: Mapping[str, Any]) -> Iterator[tuple[Held, Permit]]:
+        """The authority directory and the assignment's permit, where the request of `about` is the current
+        one (P.5.7) [``request_bound``], with the authority lock held while the block runs: no worker
+        replaces the permit or stores a refusal meanwhile. Else `NotCurrent`: the request ends there, and what waited for it is let go.
         `UnreadableRecord` where the permit was not read."""
         with self.authority.locked() as held:
             permit = held.permit(about["run"], about["epoch"], about["assignment"])
@@ -1137,7 +1154,7 @@ class Launcher:
                 and permit.state != "revoked"
                 and (permit.number == about["number"] or not seam.enabled("request_bound"))
             ):
-                yield permit
+                yield held, permit
                 return
         start = self.starts.get(about["assignment"])
         if start is not None and start.about["number"] == about["number"]:
@@ -1242,19 +1259,75 @@ class Launcher:
             self.fs.unlock(lock)
 
     def _commit(self, record: dict[str, Any] | None, about: Mapping[str, Any]) -> dict[str, Any] | None:
-        """A `commit`: start the engine of the request, if it is armed and its permit committed."""
+        """A `commit`: start the engine of the request, if it is armed and its permit committed (P.5.11).
+
+        The authority lock is held from the last check until process creation has returned. `NotCurrent`
+        where something bars the assignment, as for a revoked permit: the one write that took a refusal
+        says so before the permit does. `UnreadableRecord` where what could bar it was not read, and
+        `OSError` where the permit was not written: nothing is started, and the start stays armed.
+        """
         assignment = about["assignment"]
         start = self.starts.get(assignment)
         if start is None or start.about["number"] != about["number"] or not start.armed:
             return record
+        if start.consuming:  # a write of the permit failed: what it left comes first
+            record = self._settle_consuming(start)
+            if not start.armed:
+                return record
         if record is None or not self._waits(record):
             return record
         marker = self._marker()
         argument = self._argument(record, marker, start.payload, start.history)
-        if self._require_current(about).state != "committed":  # at the spawn
+        # no run's lock and no answer is waited for inside
+        with self._while_current(about) as (held, permit):  # at the spawn
+            if permit.state != "committed":
+                return record
+            if seam.enabled("spawn_checks_refusals") and held.bar(about["run"], about["epoch"], assignment):
+                del self.starts[assignment]
+                raise NotCurrent(assignment)
+            start.consuming = True
+            if seam.enabled("permit_consumed_once"):  # durable before there is a process
+                consumed = {name: about[name] for name in (*_ABOUT, "number")}
+                held.write(authority_dir.PERMIT, {**consumed, "state": "consumed", "reason": None})
+            try:
+                process = self.spawn([*self.engine_command, argument])
+            except OSError:
+                start.armed, start.failed = False, True
+            else:
+                del self.starts[assignment]  # a second `commit` finds nothing armed
+                self._keep_child(record, process, argument, marker)
+                return record
+        return self._end_failed(start)
+
+    def _settle_consuming(self, start: Start) -> dict[str, Any] | None:
+        """The record of a start whose permit this launcher set out to write ``consumed`` and for which it
+        made no process. Where the permit reads as it was, the write never happened and the start stays as
+        it is. Where it reads ``consumed``, which the reading has made durable, no process can be made of it
+        any more and the assignment ends."""
+        if not start.failed:
+            if self._require_current(start.about).state != "consumed":
+                start.consuming = False
+                return self._read(start.about["assignment"])
+            start.armed, start.failed = False, True
+        return self._end_failed(start)
+
+    def _end_failed(self, start: Start) -> dict[str, Any] | None:
+        """Record a1's ``refused`` end of an assignment whose process was not created (P.5.11), under the
+        run's lock, which is not waited for: while another holds it, a later look tries again."""
+        assignment = start.about["assignment"]
+        record = self._read(assignment)
+        if record is None or not self._waits(record):  # decided meanwhile
+            del self.starts[assignment]
             return record
-        del self.starts[assignment]  # a second `commit` finds nothing armed
-        return self._spawn(record, argument, marker, record) or record
+        lock = self.fs.lock(self._run_dir(record["run"]))
+        if lock is None:
+            return record
+        try:
+            record = self._decide_never_started(lock, record, "refused", "spawn_failed", former=record)
+        finally:
+            self.fs.unlock(lock)
+        del self.starts[assignment]
+        return record
 
     def _argument(self, about: Mapping[str, Any], marker: str, payload: str, history: bool) -> str:
         return engine_records.launch_argument(
@@ -1286,12 +1359,15 @@ class Launcher:
         reason: str | None = None,
         *,
         before: Callable[[], Any] = lambda: None,
+        former: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Record that no engine of the assignment will ever start, under the run's lock. `before` is
-        called before each of the two writes, and what it raises leaves the decision unmade."""
+        called before each of the two writes, and what it raises leaves the decision unmade. `former` is
+        the record that stands when a write fails."""
         if not seam.enabled("lock_held_across_decision"):
             self.fs.unlock(lock)
         before()
-        self._write(about, state, reason, confirmed=False)  # durable before it can be taken for one
+        # durable before it can be taken for one
+        self._write(about, state, reason, confirmed=False, former=former)
         before()
-        return self._write(about, state, reason)
+        return self._write(about, state, reason, former=former)
