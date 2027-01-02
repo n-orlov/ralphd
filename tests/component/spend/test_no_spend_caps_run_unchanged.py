@@ -469,6 +469,14 @@ def _without_brief_line(text: str) -> str:
     return text
 
 
+def _without_planning_death(doc: dict) -> dict:
+    """0.39's `doc` without the two fields 0.46 deleted with the end of a run
+    after two equal planning failures; both were empty in these runs."""
+    for key in ("planningDeathSignature", "planningDeathDetail"):
+        assert doc[key] is None
+    return {k: v for k, v in doc.items() if not k.startswith("planningDeath")}
+
+
 def capture(name, tmp_path, monkeypatch, capsys) -> dict:
     """The normalised record of scripted run `name`, as its golden holds it."""
     from ralphd import __version__
@@ -507,6 +515,8 @@ def capture(name, tmp_path, monkeypatch, capsys) -> dict:
 def test_every_event_dispatch_and_status_line_is_the_one_0_39_produced(
         name, tmp_path, monkeypatch, capsys):
     golden = json.loads(GOLDEN_039.read_text())[name]
+    golden["status"] = _without_planning_death(golden["status"])
+    golden["statusJson"][1] = _without_planning_death(golden["statusJson"][1])
     got = capture(name, tmp_path, monkeypatch, capsys)
     for key in ("final", "order", "dispatched", "statusText", "statusJson",
                 "status"):

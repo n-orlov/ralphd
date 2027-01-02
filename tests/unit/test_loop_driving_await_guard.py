@@ -121,7 +121,7 @@ _GRANDFATHER_REASON = (
 LOOP_DRIVING_AWAIT_ALLOWLIST: list[dict[str, object]] = [
     {"path": "component/judges/test_amendment_status_load_time.py", "count": 1, "reason": _GRANDFATHER_REASON},
     {"path": "component/judges/test_confirmed_petition_incurable_remainder.py", "count": 2, "reason": _GRANDFATHER_REASON},
-    {"path": "component/engine/test_contract_events.py", "count": 3, "reason": _GRANDFATHER_REASON},
+    {"path": "component/engine/test_contract_events.py", "count": 1, "reason": _GRANDFATHER_REASON},
     {"path": "component/engine/test_contract_ladder.py", "count": 4, "reason": _GRANDFATHER_REASON},
     {"path": "component/judges/test_criteria_amendment_authority.py", "count": 4, "reason": _GRANDFATHER_REASON},
     {"path": "component/engine/test_cure_pass.py", "count": 15, "reason": _GRANDFATHER_REASON},
@@ -144,7 +144,6 @@ LOOP_DRIVING_AWAIT_ALLOWLIST: list[dict[str, object]] = [
     {"path": "component/engine/test_iteration_cancellation_contained.py", "count": 1, "reason": _GRANDFATHER_REASON},
     {"path": "component/engine/test_last_approach.py", "count": 13, "reason": _GRANDFATHER_REASON},
     {"path": "component/judges/test_operator_ruling_review_verdict.py", "count": 3, "reason": _GRANDFATHER_REASON},
-    {"path": "component/engine/test_plan_ingestion_rejection.py", "count": 2, "reason": _GRANDFATHER_REASON},
     {"path": "component/engine/test_promise_marker_last_line.py", "count": 3, "reason": _GRANDFATHER_REASON},
     {"path": "component/engine/test_reflect_deadline_boundary.py", "count": 1, "reason": _GRANDFATHER_REASON},
     {"path": "component/engine/test_reflect_tail_budget.py", "count": 1, "reason": _GRANDFATHER_REASON},
