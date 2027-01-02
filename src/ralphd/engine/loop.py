@@ -983,11 +983,6 @@ class LoopSupervisor:
         # The tasks whose verifier ended without a verdict after all its
         # retries, in this process.
         self._unverified: set[str] = set()
-        # PRD v0.37 C.5: phase ids whose gate was persisted `reviewing` when
-        # this process resumed (-> the `edge` the crashed dispatch carried,
-        # or None). The next worker pass re-dispatches each as a fresh first
-        # attempt, whatever the state of the phase's tasks.
-        self._phase_review_resume: dict[str, str | None] = {}
         # v0.42 B.6: a resumed process starts from what the log last
         # recorded, so its first diff logs real moves only, never every task
         # again as a creation (`state.logged_task_statuses`).
@@ -4950,8 +4945,6 @@ class LoopSupervisor:
             # the meta says which phase and that scope.
             meta["planPhase"] = self._phase_review_scope["planPhase"]
             meta["scope"] = "phase"
-            if self._phase_review_scope.get("edge"):
-                meta["edge"] = self._phase_review_scope["edge"]
         atomic_write_json(itdir / "meta.json", meta)
         self.run.emit("iteration.start", number=n, phase=phase, model=model)
         log.info("iteration %d start: phase=%s model=%s", n, phase, model)
@@ -5762,52 +5755,24 @@ class LoopSupervisor:
         the two can never disagree about what a resume is."""
         return bool(self.iterations_used and self.run.read_tasks().get("tasks"))
 
-    def _reset_reviewing_phase_gates(self) -> list[str]:
-        """PRD v0.37 requirement C.5: a gate still `reviewing` on disk means
-        the prior process died between a phase review's dispatch and its
-        verdict being applied. Each such phase is marked for a re-dispatch
-        (`_phase_review_resume`, with the `edge` the crashed dispatch's
-        iteration meta carried, if any) that the worker pass takes before any
-        task is selected, and the review channel files the dead attempt may
-        have left are removed, so the re-dispatch is a fresh first attempt
-        that never reads the crashed one's checkpoint. The marker does not
-        depend on the phase's tasks being terminal: a review reached through
-        a B.7 worker-exit backstop ran over a phase with nonterminal tasks.
-        The gate itself stays `reviewing` on disk until the dispatch, so a
-        second crash before it resumes the same way. Returns the phase ids in
-        plan order; nothing is written when there are none. The caller lands
-        at `worker`; landing at `review` would run the FINAL review over a
-        phase that never got its gate."""
+    def _interrupted_phase_reviews(self) -> list[str]:
+        """PRD v0.37 requirement C.5: the phases whose gate is still
+        `reviewing` on disk, in plan order: the prior process died between the
+        phase review's dispatch and its verdict being applied. The review
+        channel files that the dead attempt may have left are removed, so that
+        the next dispatch never reads its checkpoint. Such a gate is as open as
+        a `closed` one, so `_next_step` offers the review again when its turn
+        comes (v0.46 R4.1). The caller lands at `worker`; landing at `review`
+        would run the FINAL review over a phase that never got its gate."""
         data = self.run.read_tasks()
         last = state.last_phase_id(data)
-        reset = [str(ph["id"]) for ph in data.get("phases") or []
-                 if isinstance(ph, dict)
-                 and ph.get("gate") == state.PHASE_GATE_REVIEWING
-                 and ph.get("id") != last]
-        if not reset:
-            return []
-        crashed = self._crashed_dispatch_meta()
-        for pid in reset:
-            edge = None
-            if crashed.get("scope") == "phase" and crashed.get(
-                    "planPhase") == pid:
-                edge = crashed.get("edge") or None
-            self._phase_review_resume[pid] = edge
-        self._clear_review_channel_files()
-        return reset
-
-    def _crashed_dispatch_meta(self) -> dict:
-        """The `meta.json` of the next iteration slot when it was started and
-        never ended (the dispatch a crash interrupted), else `{}`."""
-        meta_path = (self.run.root / "iterations"
-                     / f"{self.iterations_used + 1:04d}" / "meta.json")
-        try:
-            meta = json.loads(meta_path.read_text())
-        except (OSError, json.JSONDecodeError):
-            return {}
-        if not isinstance(meta, dict) or "endedAt" in meta:
-            return {}
-        return meta
+        reviewing = [str(ph["id"]) for ph in data.get("phases") or []
+                     if isinstance(ph, dict)
+                     and ph.get("gate") == state.PHASE_GATE_REVIEWING
+                     and ph.get("id") != last]
+        if reviewing:
+            self._clear_review_channel_files()
+        return reviewing
 
     def _crashed_mid_review(self) -> bool:
         """True iff the NEXT iteration slot (`iterations_used + 1` -- the
@@ -6038,6 +6003,10 @@ class LoopSupervisor:
         throwaway worker iteration re-confirming there is nothing left to
         do before ever reaching review again.
 
+        This case and the later ones that start at `review` hold only while
+        the review is what runs next (v0.46 R4.1): a task that can run, a
+        verification that is due or an open petition is the worker step's.
+
         A fifth case (task 007): the prior episode paused `review` on the
         `rejected_incurable` self-loop and died before an operator's
         `ralphctl resume` ever woke it back up in-process (see
@@ -6133,25 +6102,37 @@ class LoopSupervisor:
                     "was being planned, and no plan was accepted since; "
                     "planning goes on with what it used of its bound"))
             return approach, False, "planning"
-        reviewing = self._reset_reviewing_phase_gates()
+        reviewing = self._interrupted_phase_reviews()
         if reviewing:
             self.run.emit(
                 "log",
                 message=(
                     f"resuming existing run-dir state: approach {approach} "
                     f"crashed while the gate of plan phase {reviewing[0]} "
-                    "was reviewing; re-dispatching that phase review as a "
-                    "fresh first attempt (never the final review)"))
+                    "was reviewing; that phase review is dispatched again "
+                    "as a fresh first attempt when its turn comes (never the "
+                    "final review)"))
             return approach, True, "worker"
+        # v0.46 R4.1: the cases below that lead straight into the review hold
+        # only while the review is what runs next. A task that can run, a
+        # verification that is due or an open petition comes before it, after
+        # a restart as at any other time, and the worker step takes those.
+        def review_is_next() -> bool:
+            return self._next_step(self.run.read_tasks()).final_review
+
         if self._crashed_mid_review():
-            self.run.emit(
-                "log",
-                message=(
-                    f"resuming existing run-dir state: approach {approach} "
-                    "was mid-review with no verdict recorded when the prior "
-                    "episode was killed; resuming directly into review "
-                    "instead of re-entering worker over already-completed work"))
-            return approach, False, "review"
+            if review_is_next():
+                self.run.emit(
+                    "log",
+                    message=(
+                        f"resuming existing run-dir state: approach {approach} "
+                        "was mid-review with no verdict recorded when the prior "
+                        "episode was killed; resuming directly into review "
+                        "instead of re-entering worker over already-completed "
+                        "work"))
+                return approach, False, "review"
+            # what runs first can change what the dead review had judged
+            self.run.review_early_verdict_file.unlink(missing_ok=True)
         if self._answer_left_work():
             self.run.emit(
                 "log",
@@ -6160,7 +6141,7 @@ class LoopSupervisor:
                     "has open work from an accepted answer; re-entering "
                     "the worker"))
             return approach, True, "worker"
-        if self._paused_awaiting_incurable_ruling(approach):
+        if self._paused_awaiting_incurable_ruling(approach) and review_is_next():
             self.run.emit(
                 "log",
                 message=(
@@ -6171,7 +6152,7 @@ class LoopSupervisor:
                     "ruling recorded while paused is seen by the next review "
                     "iteration"))
             return approach, False, "review"
-        if self._paused_awaiting_last_approach_ruling(approach):
+        if self._paused_awaiting_last_approach_ruling(approach) and review_is_next():
             self.run.emit(
                 "log",
                 message=(
@@ -6182,7 +6163,8 @@ class LoopSupervisor:
                     "approach) so any ruling recorded while paused is seen "
                     "by the next review iteration"))
             return approach, False, "review"
-        if self._paused_awaiting_operator_input_needed_ruling(approach):
+        if (self._paused_awaiting_operator_input_needed_ruling(approach)
+                and review_is_next()):
             self.run.emit(
                 "log",
                 message=(
@@ -6204,7 +6186,7 @@ class LoopSupervisor:
                     "approach) over the same unarchived approach the "
                     "stagnation guard parked instead of failing"))
             return approach, False, "worker"
-        if self._unreviewed_awaiting_resume(approach):
+        if self._unreviewed_awaiting_resume(approach) and review_is_next():
             self.run.emit(
                 "log",
                 message=(
@@ -16281,7 +16263,6 @@ class LoopSupervisor:
             tasks_doc, settled=self._settled_petitioned_ids(tasks_doc),
             exhausted=self._exhausted_to_ask(tasks_doc),
             gates=self._open_pre_review_gates(tasks_doc),
-            reviewing=self._phase_review_to_resume(tasks_doc),
             unverified=self._unverified)
 
     def _final_review_guard(self) -> str | None:
@@ -19203,18 +19184,6 @@ class LoopSupervisor:
                 "verdicts:\n\n" + "".join(entries) +
                 "### Rules\n\n" + self.EARLIER_PHASE_REVIEWS_RULES)
 
-    def _phase_review_to_resume(self, tasks_doc: dict) -> str | None:
-        """C.5: a phase before the last whose gate was `reviewing` when this
-        process resumed, `None` once its review was dispatched again."""
-        for resumed in list(self._phase_review_resume):
-            entry = state.phase_entry(tasks_doc, resumed)
-            if (entry is not None
-                    and entry.get("gate") == state.PHASE_GATE_REVIEWING
-                    and resumed != state.last_phase_id(tasks_doc)):
-                return resumed
-            del self._phase_review_resume[resumed]
-        return None
-
     def _phase_records_dir(self) -> Path:
         return self.run.artifacts_dir / "phase-reviews"
 
@@ -19286,7 +19255,6 @@ class LoopSupervisor:
                 pass
 
     async def _run_phase_review(self, pid: str, *,
-                                edge: str | None = None,
                                 after: str | None = None) -> tuple | None:
         """PRD v0.37 requirement C.1/C.3/C.4/C.5 and D: the `review` hat in
         phase-scoped mode over the due phase `pid`, climbing the phase
@@ -19317,17 +19285,11 @@ class LoopSupervisor:
         outcome the caller returns (`("tail",)`, or the advance to `paused`
         a park takes).
 
-        `edge` is the `worker -> review` edge reason (B.7) that sent a worker
-        exit here instead of to the final review; it rides on
-        `phase_gate.due` and the iteration meta. `after` re-enters the review
-        once a park's answer waived every blocking finding of that judge
-        (`"review"`: the review stage is settled, the peer gate still runs
-        when on; `"verdict_gate"`: both are)."""
+        `after` re-enters the review once a park's answer waived every
+        blocking finding of that judge (`"review"`: the review stage is
+        settled, the peer gate still runs when on; `"verdict_gate"`: both
+        are)."""
         approach = self._approach
-        if pid in self._phase_review_resume:
-            resumed_edge = self._phase_review_resume.pop(pid)
-            if edge is None:
-                edge = resumed_edge
         data = self.run.read_tasks()
         phase = state.phase_entry(data, pid) or {}
         start_head = phase.get("startHead")
@@ -19337,14 +19299,12 @@ class LoopSupervisor:
         round_ = 1 + done_rounds if after is None else max(1, done_rounds)
         state.set_phase_gate(data, pid, state.PHASE_GATE_REVIEWING)
         self.run.write_tasks(data)
-        due_extra = {"edge": edge} if edge else {}
         if after is None:
             self.run.emit("phase_gate.due", planPhase=pid, approach=approach,
-                          round=round_, startHead=start_head, **due_extra)
+                          round=round_, startHead=start_head)
         self._phase_review_scope = {"planPhase": pid, "round": round_,
                                     "startHead": start_head,
-                                    "startRepoHeads": start_repo_heads,
-                                    **due_extra}
+                                    "startRepoHeads": start_repo_heads}
         passed = after is not None
         held: list[str] = []
         paths: list[str] = []
@@ -19475,11 +19435,10 @@ class LoopSupervisor:
             self._budget_exhausted_tail = True
             return ("tail",)
         if decision.step == ladder.STEP_CURE:
-            self._take_phase_cure_pass(
-                pid, judge, round_, blocking, edge=edge)
+            self._take_phase_cure_pass(pid, judge, round_, blocking)
             return None
         return await self._park_phase_gate(
-            pid, judge, round_, decision, blocking, edge=edge)
+            pid, judge, round_, decision, blocking)
 
     def _phase_stop(self, pid: str) -> tuple:
         """A phase's judge ended the step with no verdict (an infra fault
@@ -19546,8 +19505,7 @@ class LoopSupervisor:
         return blocking if decision.step == ladder.STEP_CURE else None
 
     def _take_phase_cure_pass(self, pid: str, judge: str, round_: int,
-                              blocking: list[dict], *,
-                              edge: str | None = None) -> list[str]:
+                              blocking: list[dict]) -> list[str]:
         """PRD v0.37 D.4: the cure rung for a rejected phase. The blocking
         findings become cure tasks through `state.insert_cure_tasks` IN phase
         `pid` (`phase=pid`); the pass's `cure-lineage.json` entry carries
@@ -19597,11 +19555,9 @@ class LoopSupervisor:
             else "approach.gate_cure_pass",
             approach=approach, curePasses=new_count, taskIds=inserted,
             findings=blocking, planPhase=pid)
-        extra = {"edge": edge} if edge else {}
         self._emit_cure("phase_gate.rejected", planPhase=pid,
                         approach=approach, round=round_, judge=judge,
-                        blockingFindings=len(blocking), taskIds=inserted,
-                        **extra)
+                        blockingFindings=len(blocking), taskIds=inserted)
         self._register_pre_review_gate(
             approach, judge, inserted, plan_phase=pid)
         return inserted
@@ -19735,8 +19691,7 @@ class LoopSupervisor:
             parked_at_epoch=parked_at, plan_phase=pid)
 
     async def _park_phase_gate(self, pid: str, judge: str, round_: int,
-                         decision: ladder.Decision, blocking: list[dict], *,
-                         edge: str | None = None) -> tuple:
+                         decision: ladder.Decision, blocking: list[dict]) -> tuple:
         """D.3: a rejected phase parks the run in `awaiting_input` when a
         blocking finding is `curable: false`, the reviewer set
         `raise_operator_gate`, or the approach's cure rounds are spent.

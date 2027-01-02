@@ -416,7 +416,7 @@ def test_resume_point_over_a_reviewing_gate_redispatches_that_phase_review_not_t
     assert step == "worker" and step != "review"
     data = fresh.run.read_tasks()
     # the gate stays `reviewing` on disk until the re-dispatch (a second crash
-    # before it must resume the same way); the dispatch is marked in memory.
+    # before it must resume the same way)
     assert data["phases"][0]["gate"] == "reviewing"
     assert not fresh.run.review_early_verdict_file.exists()
     # the worker pass re-dispatches the PHASE review as a fresh first attempt
@@ -428,10 +428,9 @@ def test_resume_point_over_a_reviewing_gate_redispatches_that_phase_review_not_t
     assert [e["round"] for e in _events(fresh, "phase_gate.due")] == [1]
 
 
-# -- C.5 with the B.7 worker-exit backstops: nonterminal tasks ---------------
+# -- C.5 over tasks that are not done: R4.1 puts them first ------------------
 
-def _crashed_phase_review(tmp_path, tasks, *, edge=None, scoped=True,
-                          hats=None, **cfg):
+def _crashed_phase_review(tmp_path, tasks, *, hats=None, **cfg):
     """A run dir whose last process died inside a phase review (iteration 2,
     never ended) with the first gate persisted `reviewing`; returns a fresh
     supervisor over it, before `_resume_point`."""
@@ -443,10 +442,8 @@ def _crashed_phase_review(tmp_path, tasks, *, edge=None, scoped=True,
                 "startedAt": "2026-01-01T00:00:00Z"}
         if ended:
             meta["endedAt"] = "2026-01-01T00:01:00Z"
-        elif scoped:
+        else:
             meta.update(planPhase="one", scope="phase")
-            if edge:
-                meta["edge"] = edge
         (run.iteration_dir(n) / "meta.json").write_text(json.dumps(meta))
     first = _supervisor(tmp_path, hats or {})
     first._approach = 1
@@ -457,56 +454,52 @@ def _crashed_phase_review(tmp_path, tasks, *, edge=None, scoped=True,
     return fresh
 
 
+def _task_verified(sup, prompt=""):
+    return _ok(json.dumps({"task_id": "001", "verdict": "verified"}))
+
+
 def _stop_after_first_worker(sup, prompt=""):
     sup.abort("end observation after the first worker")
     return _ok(json.dumps({"verdict": "no_verdict"}))
 
 
-@pytest.mark.parametrize("tasks", [
-    [("001", "one", "pending"), ("002", "two", "pending")],
-    [("001", "one", "completed"), ("002", "one", "in-progress"),
-     ("003", "two", "pending")],
-    [("001", "one", "validation-failed"), ("002", "two", "pending")],
-    [("001", "one", "completed"), ("002", "one", "pending", "review-cure"),
-     ("003", "two", "pending")],
-])
-def test_a_reviewing_gate_over_nonterminal_tasks_is_re_reviewed_before_any_worker(tmp_path, tasks):
+@pytest.mark.parametrize("tasks,first", [
+    ([("001", "one", "pending"), ("002", "two", "pending")], "worker"),
+    ([("001", "one", "completed"), ("002", "one", "in-progress"),
+      ("003", "two", "pending")], "worker"),
+    ([("001", "one", "validation-failed"), ("002", "two", "pending")],
+     "worker"),
+    ([("001", "one", "completed"), ("002", "one", "pending", "review-cure"),
+      ("003", "two", "pending")], "worker"),
+    ([("001", "one", "awaiting-validation"), ("002", "two", "pending")],
+     "verify"),
+], ids=["pending", "in progress", "a retry", "a cure", "a verification"])
+def test_a_reviewing_gate_waits_for_what_can_run_and_its_review_follows(
+        tmp_path, tasks, first):
+    """v0.46 R4.1: a restart is no exception to the order. The phase review
+    that the crash cut short comes after the task or the verification, and
+    before any task of the next phase."""
     judges = _Judges()
     fresh = _crashed_phase_review(
-        tmp_path, tasks, edge="verdict_ready",
-        hats={"review": [judges.review], "worker": [_stop_after_first_worker]})
+        tmp_path, tasks, vigilant=first == "verify",
+        hats={"review": [judges.review], "verify": [_task_verified],
+              "worker": [_worker, _stop_after_first_worker]
+              if first == "worker" else [_stop_after_first_worker]})
     assert fresh._resume_point() == (1, True, "worker")
-    # not due by the ordinary terminal-task predicate ...
-    assert not state.phase_is_due(fresh.run.read_tasks(), "one")
-    # ... but marked for re-dispatch by the resume
-    assert _phase_due(fresh) == "one"
+    assert not fresh.run.review_early_verdict_file.exists()
+    assert _phase_due(fresh) is None
     asyncio.run(fresh._step_worker())
-    assert fresh.runner.phases_seen[:2] == ["review", "worker"], \
-        fresh.runner.phases_seen
+    assert fresh.runner.phases_seen == [first, "review", "worker"]
     assert [r["scoped"] for r in judges.reviews] == [True]  # never the final
     due = _events(fresh, "phase_gate.due")
-    assert [(e["planPhase"], e["round"], e.get("edge")) for e in due] == [
-        ("one", 1, "verdict_ready")]
-    assert not fresh.run.review_early_verdict_file.exists()
-
-
-def test_the_resumed_dispatch_without_an_edge_in_the_crashed_meta_carries_none(tmp_path):
-    judges = _Judges()
-    fresh = _crashed_phase_review(
-        tmp_path, [("001", "one", "pending"), ("002", "two", "pending")],
-        scoped=False,
-        hats={"review": [judges.review], "worker": [_stop_after_first_worker]})
-    assert fresh._resume_point() == (1, True, "worker")
-    asyncio.run(fresh._step_worker())
-    assert fresh.runner.phases_seen[0] == "review"
-    due = _events(fresh, "phase_gate.due")
-    assert [(e["planPhase"], "edge" in e) for e in due] == [("one", False)]
+    assert [(e["planPhase"], e["round"]) for e in due] == [("one", 1)]
+    assert fresh.run.read_tasks()["phases"][0]["gate"] == "passed"
 
 
 def test_a_second_crash_before_the_re_dispatch_resumes_the_same_way(tmp_path):
     judges = _Judges()
-    tasks = [("001", "one", "pending"), ("002", "two", "pending")]
-    first = _crashed_phase_review(tmp_path, tasks, edge="blocked_with_failures",
+    tasks = [("001", "one", "completed"), ("002", "two", "pending")]
+    first = _crashed_phase_review(tmp_path, tasks,
                                   hats={"review": [judges.review]})
     assert first._resume_point() == (1, True, "worker")
     # the process dies again before the worker pass dispatches the review
@@ -539,12 +532,12 @@ def test_a_non_reviewing_gate_leaves_nothing_to_re_dispatch(tmp_path):
     data = fresh.run.read_tasks()
     state.set_phase_gate(data, "one", "closed")
     fresh.run.write_tasks(data)
-    fresh._resume_point()
-    assert fresh._phase_review_resume == {}
+    assert fresh._resume_point()[:2] == (1, True)
+    assert fresh._interrupted_phase_reviews() == []
     assert _phase_due(fresh) is None
 
 
-def test_a_crash_after_a_remedy_insertion_re_reviews_the_phase_before_any_worker(tmp_path):
+def test_a_crash_after_a_remedy_insertion_re_reviews_the_phase_after_the_remedy(tmp_path):
     obligation = "Task 001: thing 001"
 
     def review(sup, prompt=""):
@@ -575,10 +568,10 @@ def test_a_crash_after_a_remedy_insertion_re_reviews_the_phase_before_any_worker
                for t in data["tasks"])
     sup.run.update_status(state="running", phase="review", approach=1)
     judges = _Judges()
-    fresh = _supervisor(tmp_path, {"review": [judges.review],
-                                   "worker": [_stop_after_first_worker]})
+    fresh = _supervisor(tmp_path, {
+        "review": [judges.review], "worker": [_worker, _stop_after_first_worker]})
     fresh._approach = 1
     assert fresh._resume_point() == (1, True, "worker")
     asyncio.run(fresh._step_worker())
-    assert fresh.runner.phases_seen[0] == "review", fresh.runner.phases_seen
+    assert fresh.runner.phases_seen == ["worker", "review", "worker"]
     assert [r["scoped"] for r in judges.reviews] == [True]

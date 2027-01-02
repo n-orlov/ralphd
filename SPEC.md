@@ -1514,7 +1514,8 @@ signals completion; `reflect` runs after the run is already terminal and cannot
 change how it ended. What runs next is decided from disk state, not from agent
 narration: `_resume_point()` skips `planning` when the run dir already holds a
 `tasks.json` with tasks and at least one completed iteration, continuing the
-existing approach's worker loop; `planning` that produces no tasks abandons the
+existing approach's worker loop (or its final review, when the run stopped there
+and nothing comes before it, §4.6); `planning` that produces no tasks abandons the
 approach; the `worker` loop runs while budget remains, ending on an honoured
 `"plan_complete"` verdict (§4.3), on a plan with nothing actionable left and at
 least one `failed` task (§5.3), on three consecutive iterations that changed
@@ -2136,17 +2137,15 @@ renders neither section.
 **Resuming a phase review (PRD v0.37 requirement C.5, #313).** A gate still
 `reviewing` on disk means the process died between dispatch and verdict.
 `_resume_point` (ahead of the mid-review case, which would run the final
-review) marks each such phase (any phase before the last) for re-dispatch,
-carrying the `edge` the interrupted dispatch's `meta.json` named, removes the
-review channel files the dead attempt may have left, and resumes in `worker`.
-The worker pass (`_phase_review_to_resume`) takes a marked
-phase first, **whether or not its tasks are all terminal**, unless one of them holds an
-open petition: a review that an engine before 0.46 had begun can have run over a phase
-with nonterminal tasks, and the ordinary due rule would not offer it again. The phase review
-is then a fresh first attempt (same round number, since no record was written;
-the review and, when on, the peer gate both run again) before any worker
-iteration. The gate stays `reviewing` on disk until that dispatch, so a second
-crash resumes the same way. It never resumes into the final review.
+review) removes the review channel files the dead attempt may have left and
+resumes in `worker`. A restart is no exception to the order of §4.6 ("What runs
+next"): a `reviewing` gate is as open as a `closed` one, so a task of the phase
+that can run, or a verification that is due, comes first, an open petition on one
+of its tasks holds the review, and the phase review follows before any task of a
+later phase. It is then a fresh first attempt (same round number, since no record
+was written; the review and, when on, the peer gate both run again). The gate
+stays `reviewing` on disk until that dispatch, so a second crash resumes the same
+way. It never resumes into the final review.
 
 **No worker exit reaches the final review past a closed gate (PRD v0.37
 requirement B.7, #313).** The final review waits for the gate of every phase
@@ -3076,19 +3075,18 @@ none of its entries although `completed` tasks were there. The
 writes the file again.
 
 **A plan phase is due when all its tasks are terminal (PRD v0.37 requirement
-B.4, #313).** On a phased plan `state.phase_is_due(data, phase_id)` is true when
-the phase's gate is `closed` and every one of its tasks has a status in
-`TASK_TERMINAL_STATUSES` (`validated`, `completed`, `failed`, `skipped`,
-`petitioned`, `superseded`); `state.due_phase_id` names the open phase when it
-is due. The rule reads the status vigilant mode leaves behind, so it holds in
-both variants: with `vigilant: true` a finished task is `validated`, and a task
-still `awaiting-validation` or `validation-failed` is not terminal, so a task
-whose verify reached no verdict (#45) holds the gate closed until it is
-re-verified; with vigilant off (the default) a finished task is `completed` and
-the phase is due as soon as every task is. A phase whose tasks `failed`, were
-`skipped` or `petitioned` is still due: the phase review judges the phase, and a
-failed task does not reject it automatically. A phase whose gate is `reviewing`
-or `passed`, a phase with no task, and an unphased plan are never due.
+B.4, #313).** On a phased plan the open phase is due when its gate has not passed
+and every one of its tasks has a status in `TASK_TERMINAL_STATUSES` (`validated`,
+`completed`, `failed`, `skipped`, `petitioned`, `superseded`), and none is
+`petitioned` without a ruling (`state.plan_waits`, §4.6). The rule reads the status
+vigilant mode leaves behind, so it holds in both variants: with `vigilant: true` a
+finished task is `validated`, and a task still `awaiting-validation` or
+`validation-failed` is not terminal, so a task whose verify reached no verdict
+(#45) holds the gate closed until it is re-verified; with vigilant off (the
+default) a finished task is `completed` and the phase is due as soon as every task
+is. A phase whose tasks `failed` or were `skipped` is still due: the phase review
+judges the phase, and a failed task does not reject it automatically. A phase
+whose gate has `passed` and an unphased plan are never due.
 
 Task-failure bookkeeping, all in `_verify_task()`:
 
@@ -3981,6 +3979,11 @@ while the deferral has a time or a condition of its own), the gate of a phase fo
 `pending` tasks of the next one, and an open pre-review gate for the work it holds back.
 So a circle can run through a gate (a task deferred behind one of a later phase), and the
 fault then names the gate (`the gate of phase <id>`) as one end of an edge.
+
+A restart keeps this order. A run that stopped in a phase review, in the final review, or
+at one of its stops (the deadline, a question of an older engine) goes back to that review
+only when nothing above comes first; otherwise it resumes in `worker`, which does that and
+reaches the review when it is due.
 
 **Waiting is no fault (v0.46 R4.3).** Waiting for a deferral, a ruling or an answer
 starts no iteration, and counts neither as an iteration without progress nor as a graph
@@ -5872,8 +5875,8 @@ The three `phase_gate.*` events (PRD v0.37 requirement F.1, #313) each carry `pl
 | `notification.escalation_undelivered` | `reason` (the escalating pause's own `reason` string, same vocabulary as `operator_escalation` above) | v0.26 requirement A.4 (task 004, #269): an operator-escalation notification (never a `petition_hold` or `verified_unchanged` park's single best-effort one) never reached the notifier after `LoopSupervisor._ESCALATION_DELIVERY_MAX_ATTEMPTS` (3) delivery attempts with bounded backoff between them (§4.6). Each attempt still emits its own honest `notification.sent`/`notification.failed` event (task 009, requirement B.1, #197, unchanged); this is the ADDITIONAL, distinct signal that the escalation itself was never delivered at all, so a reader watching only `notification.failed` cannot mistake a transient blip for a pause nobody was ever told about |
 | `diff_range.unknown` | `workspace`, `message` | PRD v0.42 A.3 (warning level): a confirmation review or phase review was built over a workspace in which no git checkout resolved a head, so its `### Diff range` says the range is unknown rather than printing `None..None`. `workspace` names the workspace |
 | `git.timeout` | `level`, `subcommand`, `command`, `timeoutS`, `ref` | PRD v0.42 C.4 (warning level): A git read the engine takes (the task-boundary commit scan, the head, diff and fingerprint readers of the progress witness, the clean-tree check) outlived its bound (`timeoutS`: 30 s for the commit scan and the changed-paths diff, 10 s for `rev-parse HEAD`, `ls-files` and `status --porcelain`) and failed open exactly as an unavailable `git` does: `level: "warning"`, `subcommand` (the git subcommand), `command` (`["git", <subcommand>, <its arguments>]` -- the engine's own `-C <workspace>` and `-c safe.directory=` prefixes are not included -- with every URL's userinfo replaced by `***` and every known secret value masked, so a credential-bearing `workspace_push_remote` is never recorded), `timeoutS`, and `ref` (the sha or `base..head` range when the read was about one, else `null`). One event per timed-out read; the run carries on |
-| `phase_gate.due` | `planPhase`, `approach`, `round`, `startHead`, `edge` (only when a `worker -> review` edge sent the exit here, §4.2) | PRD v0.37 requirement B.5/C.1 (#313): a phase before the last became due and its phase review is dispatched; the phase's gate reads `reviewing` from this event until the verdict is applied. Never emitted for the last phase or on a plan without phases |
-| `phase_gate.rejected` | `planPhase`, `approach`, `round`, `judge` (`review` or `verdict_gate`), `blockingFindings` (the blocking-finding count), `taskIds` (the cure tasks inserted), `edge` (only when a `worker -> review` edge sent the exit here) | PRD v0.37 requirement D.4 (#313): a phase review or phase peer rejection took the cure rung -- cure tasks were inserted in that phase, `phases[].rounds` went up by one, one round was counted against the approach, and the gate stays `closed`. A rejection that parks, exhausts the budget or reaches no verdict is not this event |
+| `phase_gate.due` | `planPhase`, `approach`, `round`, `startHead` (and, in a log an engine before 0.46 wrote, `edge`) | PRD v0.37 requirement B.5/C.1 (#313): a phase before the last became due and its phase review is dispatched; the phase's gate reads `reviewing` from this event until the verdict is applied. Never emitted for the last phase or on a plan without phases |
+| `phase_gate.rejected` | `planPhase`, `approach`, `round`, `judge` (`review` or `verdict_gate`), `blockingFindings` (the blocking-finding count), `taskIds` (the cure tasks inserted; and, in a log an engine before 0.46 wrote, `edge`) | PRD v0.37 requirement D.4 (#313): a phase review or phase peer rejection took the cure rung -- cure tasks were inserted in that phase, `phases[].rounds` went up by one, one round was counted against the approach, and the gate stays `closed`. A rejection that parks, exhausts the budget or reaches no verdict is not this event |
 | `phase_gate.passed` | `planPhase`, `approach`, `round`, `records`, `nextPhase` | PRD v0.37 requirement C.4 (#313): a `verified` phase review (and, with `peer_verdict_gate` on, a peer approval) set the gate `passed`; `records` are the `artifacts/phase-reviews/` paths just written (the review's two, plus the peer's two) and `nextPhase` is the phase that is now the open one. Never emitted for the last phase |
 | `approach.cure_pass` | `approach`, `curePasses`, `taskIds`, `findings`, `blockingBefore`, `blockingAfter`, `passNumber` | a `rejected` review whose blocking findings are all curable took the cure-pass edge (v0.18 requirement C.1, #141) rather than an ordinary replan -- `taskIds` is `state.insert_cure_tasks`'s own return value verbatim: the appended cure tasks, plus (v0.20 requirement E.3, #167, task 032) one re-take task id per `invalidates` path with no existing record task and no re-take task already appended for that path in this approach (#209 defect 3: a path that already has one names that SAME id again, re-opened at the new cure's tree, never a duplicate row), plus the ids of any lane-verification/lane-record task pair `insert_cure_tasks` re-opened instead (a path that IS the plan's own final lane-evidence record -- and, since the same defect, a task the engine itself authored, `origin: "review-cure"`, is never recognised as that record nor as its verification step, so a later pass no longer re-opens an earlier pass's landed cure task; #209 defect 3's RESIDUAL makes it not always a pair -- a lane-record id can be named with NO verification id beside it, when every one of that record's own evidence steps is declared `tasks[].orderingOnly`, and then the cure task joins the RECORD's `dependsOn` rather than a verification step's while the declared step keeps its terminal status and is not named at all) -- `findings` the blocking findings they were appended for, `curePasses`/`passNumber` are the same new per-approach count (`passNumber` added by v0.20 requirement E.1, #167, task 030, naming which of the approach's own cure rounds this is — bounded by `JobConfig.cure_pass_ceiling`, job.yaml key `cure_pass_ceiling`, default 3, plus the approach's `cureRoundTopUps` entry, one count both cure channels draw on since v0.36 requirement C.2 (a run-wide budget across both channels from v0.21 requirement A.2, #192, task 002, the module-level `CURE_PASS_CEILING` (3) literal before it)), and `blockingBefore`/`blockingAfter` (also task 030) are the blocking clause sets (sorted, by `clause`) the immediately preceding granted pass recorded and this pass itself recorded -- `blockingBefore` is `[]` on an approach's first pass. **Since v0.23 requirement B.4 (task 008, #221), this snapshot is no longer everything this pass put into motion, permanently**: a record/verification pair named here because the walk re-opened it on the finding's `invalidates` prediction can be un-reopened AFTER this event was written, once every cure task that shared its `preCureHeads` baseline reaches `completed`/`validated` and their combined diff never touches the record's cited path (`task.un_reopened`, `source: "cure-reconciliation"`) -- so a reader reconstructing "what is still pending because of this pass" from `taskIds` alone, without also reading the later event stream for a matching `task.un_reopened`, can overcount |
 | `task.criteria_repaired` | `taskId`, `oldCriteria`, `newCriteria`, `lints`, `source`, plus `hat`/`attempt` on a plan | Written by engines before v0.46 only, when the engine rewrote a criterion with too many clauses. No engine writes it now (R8.1: no criterion is changed to satisfy a lint); readers of old event logs still accept it. |

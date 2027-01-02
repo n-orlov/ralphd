@@ -94,9 +94,27 @@ CASES = {
          deferred("b", until=LATER) | {"phase": "p2"}], {"phases": CLOSED},
         {"kind": scheduler.STEP_REVIEW, "phase": "p1"}),
     "a phase review that a stopped engine had begun": (
-        [row("a", phase="p1"), row("b", phase="p2")],
-        {"phases": phases("reviewing", "closed"), "reviewing": "p1"},
+        [row("a", "validated", phase="p1"), row("b", phase="p2")],
+        {"phases": phases("reviewing", "closed")},
         {"kind": scheduler.STEP_REVIEW, "phase": "p1"}),
+    "a begun phase review, and a task of its phase can run": (
+        [row("a", phase="p1"), row("b", phase="p2")],
+        {"phases": phases("reviewing", "closed")},
+        {"kind": scheduler.STEP_TASK, "task": "a"}),
+    "a begun phase review that is due, and another task can run": (
+        [row("old", phase="p1"), row("a", "validated", phase="p2"),
+         row("b", phase="p3")],
+        {"phases": phases("passed", "reviewing", "closed")},
+        {"kind": scheduler.STEP_TASK, "task": "old"}),
+    "a begun phase review that is due, and a verification is": (
+        [row("old", "awaiting-validation", phase="p1"),
+         row("a", "validated", phase="p2"), row("b", phase="p3")],
+        {"phases": phases("passed", "reviewing", "closed")},
+        {"kind": scheduler.STEP_VERIFY, "tasks": ("old",)}),
+    "a begun phase review over an open petition": (
+        [row("p", "petitioned", phase="p1"), row("b", phase="p2")],
+        {"phases": phases("reviewing", "closed")},
+        {"kind": scheduler.STEP_PARK, "petitioned": ("p",)}),
     "the last phase has no gate of its own": (
         [row("a", "validated", phase="p1"), row("b", "validated", phase="p2")],
         {"phases": phases("passed", "closed")},

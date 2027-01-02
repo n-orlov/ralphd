@@ -219,7 +219,7 @@ class Step:
 
 
 def next_step(tasks_doc: dict, *, settled=(), exhausted=(), gates=(),
-              reviewing: str | None = None, unverified=()) -> Step:
+              unverified=()) -> Step:
     """What runs next, in the one order of v0.46 R4.1:
 
     1. a task that has just used up its validation attempts (`exhausted`);
@@ -232,22 +232,15 @@ def next_step(tasks_doc: dict, *, settled=(), exhausted=(), gates=(),
     6. otherwise the task graph is at fault.
 
     Pure: `settled` are the settled `petitioned` tasks, `gates` the open
-    pre-review gates as `state.plan_waits` reads them, `reviewing` a phase
-    whose review a stopped engine had begun (it is begun again first),
-    `unverified` the tasks whose verifier ended without a verdict after its
-    retries: they hold up no final review, and are verified again when something
-    else waits for them."""
+    pre-review gates as `state.plan_waits` reads them, `unverified` the tasks
+    whose verifier ended without a verdict after its retries: they hold up no
+    final review, and are verified again when something else waits for them."""
     tasks = [t for t in tasks_doc.get("tasks") or [] if isinstance(t, dict)]
     phases = tasks_doc.get("phases")
     if exhausted:
         return Step(STEP_EXHAUSTED, tasks=tuple(sorted(exhausted)))
     if any(not gate["waits"] for gate in gates):
         return Step(STEP_GATE)
-    petitioned, dead = state.blocking_task_ids(tasks, settled)
-    if reviewing is not None and not gates and not any(
-            t.get("phase") == reviewing and str(t.get("id")) in petitioned
-            for t in tasks):
-        return Step(STEP_REVIEW, phase=reviewing)
     task = select_next_task(held_back(tasks, gates), phases, settled=settled)
     if task is not None:
         return Step(STEP_TASK, task=task)
@@ -270,6 +263,7 @@ def next_step(tasks_doc: dict, *, settled=(), exhausted=(), gates=(),
     if polled:
         return Step(STEP_POLL, tasks=polled)
 
+    petitioned, dead = state.blocking_task_ids(tasks, settled)
     # a status the engine does not know: no hat moves the task
     dead += [str(t["id"]) for t in tasks if t.get("id") not in (None, "")
              and not state.task_is_terminal(t)

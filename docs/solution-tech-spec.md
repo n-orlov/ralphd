@@ -1989,7 +1989,7 @@ flowchart TD
     Finishing -->|no| Seed["Restore budgets, refunds, firstStartedAt and approach context; clear an operator pause"]
     Seed --> Archived{"Recorded --replan not carried out?"}
     Archived -->|yes| Replan["Resume at replan"]
-    Archived -->|no| Judge{"Crashed mid-review, deadline-unreviewed, or held in awaiting_input?"}
+    Archived -->|no| Judge{"Held in awaiting_input, or stopped at the final review with nothing that runs before it?"}
     Judge -->|yes| Review["Resume same approach at review"]
         Judge -->|no| Existing["Reuse existing plan; skip redundant planning"]
 
@@ -2008,7 +2008,8 @@ from `status.json` and `events.jsonl` rather than restored from memory. Only the
 cases in the diagram have a dedicated entry; everything else takes the default
 existing-plan entry. A 0.35 run directory is migrated once at load: its deadline hold becomes `exhausted` and an engine pause becomes `awaiting_input`
 (SPEC.md section 5.2). An interrupted review is retried as
-review rather than interpreted as a rejection. An answer on record that
+review rather than interpreted as a rejection, in its turn: a task that can run, a
+verification that is due or an open petition comes first, as `scheduler.next_step` says. An answer on record that
 chose a replan is finished; an archive directory without one decides nothing. A recorded finalization outcome can be promoted
 without rerunning implementation or duplicating reflection work. `firstStartedAt`
 keeps the run's earliest recorded start across episodes, while `startedAt` and

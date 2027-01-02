@@ -11,7 +11,7 @@ import itertools
 import pytest
 
 from ralphd.engine import deferral_poll
-from ralphd.engine.state import atomic_write_json, utc_from_epoch
+from ralphd.engine.state import atomic_write_json, utc_from_epoch, utcnow
 from tests.parklib import FAKE_NOW, ParkedRun, ok, task
 
 LATER = utc_from_epoch(FAKE_NOW + 3600)
@@ -195,6 +195,54 @@ def test_the_gate_reruns_once_a_failed_repair_task_is_replaced(parked_run):
     assert gate_runs == [["cure", "instead"]] and not run.parks
     [record] = run.sup.run.read_status()["preReviewGate"].values()
     assert record["state"] == "passed"
+
+
+# -- a restart is no exception to the order --------------------------------------------
+
+def killed_in_review(run) -> None:
+    for n, meta in ((1, {"phase": "worker", "endedAt": utcnow()}),
+                    (2, {"phase": "review"})):
+        atomic_write_json(run.sup.run.iteration_dir(n) / "meta.json",
+                          {"number": n, "startedAt": utcnow(), **meta})
+    atomic_write_json(run.sup.run.review_early_verdict_file,
+                      {"approach": 1, "verdict": "verified", "reason": "early"})
+
+
+def asked(reason):
+    return lambda run: run.sup.run.emit(
+        "operator_escalation", reason=reason, approach=1)
+
+
+STOPPED = {
+    "killed in the review": killed_in_review,
+    "an incurable finding": asked("rejected_incurable"),
+    "the last approach": asked("rejected_last_approach"),
+    "a judge's finding": asked("operator_input_needed"),
+    "the deadline": lambda run: run.sup.run.emit(
+        "review_deadline_unreviewed", approach=1)}
+
+
+@pytest.mark.parametrize("stopped", STOPPED)
+@pytest.mark.parametrize("status,hats,parks", [
+    ("completed", ["review"], 0),
+    ("pending", ["worker", "review"], 0),
+    # a finished plan asks the worker once, and is then reviewed
+    ("awaiting-validation", ["verify", "worker", "review"], 0),
+    ("petitioned", [], 1)])
+def test_a_run_stopped_at_the_final_review_goes_on_with_what_runs_first(
+        parked_run, stopped, status, hats, parks):
+    run = parked_run(task("001", "validated"), task("002", status),
+                     vigilant=status == "awaiting-validation",
+                     script={"verify": [lambda sup, prompt="": ok(
+                         {"task_id": "002", "verdict": "verified"})]})
+    STOPPED[stopped](run)
+    assert run.drive() == (None if parks else "succeeded")
+    assert run.hats.phases_seen == hats
+    assert [p["inputQuestion"]["kind"] for p in run.parks] == (
+        ["petition_hold"] * parks)
+    # no later review may conclude on what the dead one had noted
+    if stopped == "killed in the review" and status != "completed":
+        assert not run.sup.run.review_early_verdict_file.exists()
 
 
 # -- a circle through a gate (rows 5 and 6) -------------------------------------------
