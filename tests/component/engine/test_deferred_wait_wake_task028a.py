@@ -67,7 +67,7 @@ from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json, utc_from_epoch
 from tests.conftest import scripted_supervisor
-from tests.event_wait import scaled
+from tests.event_wait import scaled, wait_bound
 
 TASK_1 = "001"
 
@@ -147,6 +147,21 @@ def _install_sleep_counter(monkeypatch) -> list[float]:
     return calls
 
 
+def _time_sleeps(monkeypatch) -> list[float]:
+    """When the engine asked for each of its sleeps: what it sleeps and
+    reports counts from there, not from before what a slow host does ahead
+    of it."""
+    asked_at: list[float] = []
+    counted = asyncio.sleep
+
+    async def timed(delay, result=None):
+        asked_at.append(time.time())
+        return await counted(delay, result)
+
+    monkeypatch.setattr(asyncio, "sleep", timed)
+    return asked_at
+
+
 # ---------------------------------------------------------------------------
 # 1. The timer alone still fires -- the ORIGINAL two outcomes, now also
 #    pinning `waitedS` as the REAL elapsed time (never the planned bound).
@@ -162,9 +177,7 @@ def test_the_earliest_until_wakes_the_task_with_one_timer_sleep_for_the_whole_bo
     sup = _build(root, {"worker": [], "review": []}, tasks,
                 job_timeout_s=3600)
     sleep_calls = _install_sleep_counter(monkeypatch)
-    # `until` is published at whole-second resolution, so the planned bound is
-    # measured from the published instant, not from the 50 s it was built from.
-    expected_wait_s = sup._parse_iso_epoch(until) - time.time()
+    asked_at = _time_sleeps(monkeypatch)
 
     woken = asyncio.run(sup._sleep_until_earliest_deferred(
         sup.run.read_tasks()))
@@ -172,6 +185,9 @@ def test_the_earliest_until_wakes_the_task_with_one_timer_sleep_for_the_whole_bo
     assert woken is True
     # exactly one timer sleep, for the WHOLE planned bound -- never sliced.
     assert len(sleep_calls) == 1, sleep_calls
+    # `until` is published at whole-second resolution, so the planned bound is
+    # measured from the published instant, not from the 50 s it was built from
+    expected_wait_s = sup._parse_iso_epoch(until) - asked_at[0]
     assert sleep_calls[0] == pytest.approx(expected_wait_s, abs=scaled(0.5)), sleep_calls
 
     task = sup.run.read_tasks()["tasks"][0]
@@ -260,16 +276,7 @@ def _woken_case(tmp_path, monkeypatch, action_name: str, action_of):
                 job_timeout_s=3600, real_sleep=True)
     real_sleep_fn = asyncio.sleep    # captured BEFORE the counter wraps it
     sleep_calls = _install_sleep_counter(monkeypatch)
-    # when the engine asked for its sleep: what it sleeps and reports counts
-    # from there, not from before what a slow host does ahead of it
-    asked_at: list[float] = []
-    counted = asyncio.sleep
-
-    async def timed(delay, result=None):
-        asked_at.append(time.time())
-        return await counted(delay, result)
-
-    monkeypatch.setattr(asyncio, "sleep", timed)
+    asked_at = _time_sleeps(monkeypatch)
 
     wake_delay = 0.15
     started = time.time()
@@ -349,17 +356,38 @@ def test_an_abort_wake_is_named_distinctly_from_a_steering_wake(
 # ---------------------------------------------------------------------------
 
 
-async def _drive_with_waker(sleep_fn, sup, delay: float, action):
-    waker = asyncio.ensure_future(_wake_after(sleep_fn, delay, action))
-    result = await sup._run_job_core()
-    await waker
-    return result
+def _wake_at_the_first_wait(sup, action) -> list[str]:
+    """`action` once the engine waits on the deferral, and a deferral whose
+    end is counted from its second wait: nothing a slow host does before a
+    wait uses the deferral up. Returns the `until` each wait began under, and
+    last the one the second wait was then given."""
+    seen: list[str] = []
+    wait = sup._sleep_until_earliest_deferred
+
+    async def waited(tasks_doc):
+        seen.append(tasks_doc["tasks"][0]["deferredUntil"])
+        if len(seen) == 1:
+            # runs once the wait below is on its race, its bell cleared
+            asyncio.get_running_loop().call_soon(action)
+        elif len(seen) == 2:
+            tasks_doc["tasks"][0]["deferredUntil"] = utc_from_epoch(
+                time.time() + scaled(2.0))
+            atomic_write_json(sup.run.tasks_file, tasks_doc)
+            seen.append(tasks_doc["tasks"][0]["deferredUntil"])
+        # an engine deaf to the bell fails here, not at the test's own limit
+        async with asyncio.timeout(wait_bound()):
+            return await wait(tasks_doc)
+
+    sup._sleep_until_earliest_deferred = waited
+    return seen
 
 
 def test_a_steering_wake_routes_the_very_next_pass_to_the_steer_hat(tmp_path):
     root = tmp_path / "run"
-    until = ""  # set below, when the supervisor is built
-    tasks = [_task(deferredUntil="2000-01-01T00:00:00Z",
+    # far enough off that no host uses it up before the engine waits on it,
+    # and inside the job's own deadline
+    until = utc_from_epoch(time.time() + 1800)
+    tasks = [_task(deferredUntil=until,
                   deferredReason="waiting on a gated window to open")]
 
     snapshots: list[dict] = []
@@ -376,16 +404,10 @@ def test_a_steering_wake_routes_the_very_next_pass_to_the_steer_hat(tmp_path):
         "worker": [lambda s, p: _complete(TASK_1)],
         "review": [_review_verifies],
     }, tasks, job_timeout_s=3600, real_sleep=True)
-    # the deferral begins here: building the supervisor, which writes to disk,
-    # is no part of it, so a slow host does not use it up before the drive
-    until = utc_from_epoch(time.time() + scaled(2.0))
-    tasks[0]["deferredUntil"] = until
-    atomic_write_json(sup.run.tasks_file, {"version": 1, "tasks": tasks})
+    waits_began = _wake_at_the_first_wait(sup, lambda: sup.run.add_steering(
+        "do not defer -- proceed", "opK"))
 
-    real_sleep_fn = asyncio.sleep
-    final_state = asyncio.run(_drive_with_waker(
-        real_sleep_fn, sup, 0.1, lambda: sup.run.add_steering(
-            "do not defer -- proceed", "opK")))
+    final_state = asyncio.run(sup._run_job_core())
 
     agent = sup.runner
     assert "steer" in agent.phases_seen, agent.phases_seen
@@ -405,10 +427,13 @@ def test_a_steering_wake_routes_the_very_next_pass_to_the_steer_hat(tmp_path):
     waits = _deferred_waits(root)
     assert waits, "no deferred_wait event recorded at all"
     assert waits[0]["boundedBy"] == "steering"
-    # the task's own `until` still elapses normally afterwards (this run
-    # never told the engine to cancel the deferral, only to look at the
-    # operator's words) and the very next dispatch completes it.
-    assert any(w["boundedBy"] == "until" for w in waits[1:]), waits
+    # the deferral still holds at the next wait, under its own `until` (this
+    # run never told the engine to cancel it, only to look at the operator's
+    # words); that `until` then elapses normally and the very next dispatch
+    # completes the task.
+    assert waits_began[:2] == [until, until], waits_began
+    assert any(w["boundedBy"] == "until" and w["until"] == waits_began[2]
+               for w in waits[1:]), waits
 
     task = sup.run.read_tasks()["tasks"][0]
     assert task["status"] == "completed", task
