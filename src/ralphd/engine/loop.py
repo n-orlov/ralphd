@@ -8542,7 +8542,7 @@ class LoopSupervisor:
             return ""
         reasons = []
         for call in broker.served:
-            if call.get("tool") not in ("task-update", "task-delete"):
+            if call.get("tool") not in state.STEER_HAT_TOOLS:
                 continue
             detail = (call.get("response") or {}).get("detail") or {}
             depends_on_result = (detail if detail.get("kept")

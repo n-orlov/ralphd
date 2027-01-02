@@ -2761,6 +2761,10 @@ in `tasks.json` stay until the supervisor or a judge disposes of them:
   task is deleted, its replacement also names what that one replaced and the superseded parent
   of its split.
 
+In a plan with phases each of these tasks also stays in its phase, so that no gate passes before
+the work that it waits for. A task of a later phase can take the place of an open cure only when
+the gate of the cure's phase has passed.
+
 Every writer of the plan but a ruling keeps to this (`PlanGuard`), and a refusal names the
 petition, the ruling or the finding and the `ralphctl amend` command that settles it:
 
@@ -2781,8 +2785,12 @@ petition, the ruling or the finding and the `ralphctl amend` command that settle
   linted. In the one write of the new plan the engine puts the old record of each of them
   back, whatever its status; only `dependsOn` is the new plan's. It keeps the finished links of
   a lineage itself (the parent of a split, a cure that was replaced). A phase that holds a kept
-  task keeps its gate, rounds, start and records, but a `passed` gate closes again when the new
-  plan puts other work into that phase. The peer plan review is told not to object to them.
+  task keeps its gate, rounds, start, records and review focus (the new plan's focus is added to
+  it), but a `passed` gate closes again when the new plan puts other work into that phase. It
+  also keeps its place, since the gate holds back only what follows it: a proposal is sent back
+  when it puts a phase ahead of it that was not ahead of it, or makes it the last phase, which
+  has no gate (the last phase of the old plan had none to keep). The peer plan review is told not
+  to object to any of this.
 
 The plan of the next approach keeps none of this: `answer --replan` closes the open petitions,
 and a ruling binds the approach it was made for.

@@ -172,25 +172,34 @@ def test_a_petition_or_ruling_of_an_earlier_approach_holds_nothing(held):
         assert run.steer("task-delete", taskId=tid)["ok"], tid
 
 
+LEDGER = [
+    ("task-delete", {"taskId": "001"}, "--petition P1"),
+    ("task-update", {"taskId": "001", "changes": {"successCriteria": "no"}},
+     "--petition P1"),
+    ("task-insert", {"task": {
+        "id": "010", "title": "another way", "supersedes": [CURE, "010"],
+        "successCriteria": "B works"}}, f"amend parked-run {CURE} --waive")]
+
+
 @pytest.mark.asyncio
-async def test_the_steering_ledger_says_what_was_refused(held):
+@pytest.mark.parametrize("tool,args,said", LEDGER, ids=[c[0] for c in LEDGER])
+async def test_the_steering_ledger_says_what_was_refused(held, tool, args, said):
     from tests.component.engine.test_steer_hat_tools_live import (
         _hat_that_calls_tools, _ThreadedAgent)
     run = held()
     answers: list[dict] = []
     agent = _ThreadedAgent(_hat_that_calls_tools(
-        [("task-delete", {"taskId": "001"})], answers))
+        [(tool, args)], answers))
     agent.sup = run.sup
     run.sup.runner = agent
-    run.sup.run.add_steering("drop task 001", "drop")
+    run.sup.run.add_steering("change the plan", "change")
 
     await run.sup._step_generic_hat(
         "steer", transitions.successors("steer", vigilant=False))
 
     assert [a["ok"] for a in answers] == [False]
     [entry] = state.steering_ledger(run.root)
-    assert "open petition P1" in json.dumps(entry) and "--petition P1" in (
-        json.dumps(entry))
+    assert said in json.dumps(entry)
 
 
 # -- the two replacements of a cure ---------------------------------------------
@@ -386,6 +395,46 @@ def test_an_insert_cannot_end_an_open_cure(held):
         "successCriteria": "B works"})
     assert refused["ok"] is False and "requirement A" in refused["error"]
     assert run.sup.run.tasks_file.read_bytes() == before
+
+
+def in_phases(**gates) -> dict:
+    """The held tasks in phase one of a plan with the phases one and two."""
+    return {"tasks": [{**t, "phase": "two" if t["id"] == "009" else "one"}
+                      for t in held_plan()],
+            "phases": [phase("one", **gates), phase("two")]}
+
+
+@pytest.mark.parametrize("tid,said", [
+    ("001", PETITION), ("002", RULING), ("003", WAIVER),
+    (CURE, f"ralphctl amend parked-run {CURE} --waive")])
+def test_a_steer_cannot_move_what_is_held_past_its_gate(held, tid, said):
+    run = held(**in_phases())
+    before = run.sup.run.tasks_file.read_bytes()
+    refused = run.steer("task-update", taskId=tid, changes={"phase": "two"})
+    assert refused["ok"] is False and said in refused["error"]
+    assert "stays in its phase 'one'" in refused["error"]
+    assert run.sup.run.tasks_file.read_bytes() == before
+    assert run.steer("task-update", taskId="009", changes={"phase": "one"})["ok"]
+
+
+@pytest.mark.parametrize("gate,named,fine", [
+    ("closed", "two", False), ("closed", "one", True), ("closed", None, True),
+    ("passed", "two", True)])
+def test_the_replacement_of_a_cure_stays_behind_the_same_gate(
+        held, gate, named, fine):
+    run = held(**in_phases(gate=gate))
+    new = {"id": "010", "title": "another way", "supersedes": [CURE],
+           "successCriteria": "A works"}
+    done = run.steer("task-insert", task={
+        **new, **({"phase": named} if named else {})})
+    assert done["ok"] is fine, done
+    if fine:
+        assert run.row("010")["phase"] == (named or "one")
+        return
+    assert "the gate of phase 'one' waits" in done["error"]
+    # nor by a task that is there already
+    done = run.steer("task-update", taskId="009", changes={"supersedes": [CURE]})
+    assert done["ok"] is False and run.finding_open()
 
 
 def test_the_notice_of_a_spent_budget_says_what_a_split_must_keep(held):
@@ -670,6 +719,89 @@ def test_the_replan_after_a_second_graph_fault_keeps_them_too(held):
     assert "must keep" in first and "task '001' is not in the proposal" in second
     assert run.row("001")["status"] == "petitioned"
     assert [p["state"] for p in run.doc["petitions"]] == ["open"]
+
+
+def order(*ids, **work):
+    """The phases `ids`, in this order; `work` puts one more task into each
+    phase that it names. The held tasks stay in phase one, and no task waits
+    for another."""
+    def change(doc):
+        doc["tasks"][-1].pop("dependsOn")
+        doc["phases"] = [{"id": p, "title": f"new {p}"} for p in ids]
+        doc["tasks"] += [{"id": tid, "title": "more", "phase": p,
+                          "successCriteria": "it works"}
+                         for p, tid in work.items()]
+        if "two" not in ids:
+            doc["tasks"] = [t for t in doc["tasks"] if t.get("phase") in ids]
+    return change
+
+
+@pytest.mark.parametrize("gate", ["closed", "passed"])
+@pytest.mark.parametrize("bad,said", [
+    (order("two", "one"), ["comes after 'two'", "is the last phase"]),
+    (order("two", "one", "three", three="021"), ["comes after 'two'"]),
+    (order("new", "one", "two", new="021"), ["comes after 'new'"]),
+    (order("new", "one", new="021"), ["comes after 'new'", "is the last phase"])],
+    ids=["reversed", "moved", "new first", "renamed first"])
+def test_a_new_plan_keeps_the_place_of_a_gate_that_holds_work_back(
+        held, bad, said, gate):
+    """R2.5, "with their phase gates": a gate that stands after the work that
+    it held back, or nowhere, is no gate."""
+    run, planner = replan(held, bad, sound, phases=[
+        {**REVIEWED, "gate": gate}, phase("two")])
+    left(run)
+    first, second = planner.prompts
+    assert "The phases now, in order: one, two." in first
+    [violation] = run.events("contract.violation")
+    [found] = violation["errors"]
+    assert found.startswith("phase 'one' ") and found in second
+    for part in [*said, PETITION]:
+        assert part in found
+    assert [p["id"] for p in run.doc["phases"]] == ["one", "two"]
+
+
+def test_no_work_of_a_later_phase_starts_before_the_kept_gate(held):
+    """Whatever follows phase one in the new plan waits for it, and the gate
+    asks what it asked before, with what the new plan adds."""
+    focused = order("one", "three", "two", three="021")
+
+    def change(doc):
+        focused(doc)
+        doc["phases"][0]["reviewFocus"] = "and the import"
+    run, _ = replan(held, change, phases=[
+        {**REVIEWED, "reviewFocus": "the export"}, phase("two")])
+    left(run)
+    one, *later = run.doc["phases"]
+    assert one["reviewFocus"] == "the export\nand the import"
+    assert (one["gate"], [p["id"] for p in later]) == ("closed", ["three", "two"])
+    assert state.later_phase_ids(run.doc["phases"]) == {"two", "three"}
+    assert state.phase_review_dispatchable(
+        {**run.doc, "tasks": [{**t, "status": "validated"}
+                              for t in run.doc["tasks"]]}, "one")
+    [started] = [t for t in run.doc["tasks"] if t["status"] == "in-progress"]
+    assert started["phase"] == "one"
+
+
+def test_phases_ahead_of_a_kept_gate_may_go_and_the_last_has_none(held):
+    """Only a gate is kept in its place: the last phase has none."""
+    rows = [{**t, "phase": "two"} for t in faulty()]
+    rows += [task("zero-1", "validated", phase="zero"),
+             task("one-1", "validated", phase="one")]
+    run = held(rows, phases=[phase("zero"), phase("one"), phase("two")])
+    guard = PlanGuard(run.sup.run)
+
+    def lost(*ids):
+        return [f for f in guard.proposal_findings(
+            {"tasks": [], "phases": [{"id": p} for p in ids]})
+            if f.startswith("phase")]
+    assert lost("one", "two") == lost("new", "two") == lost("two", "new") == []
+    doc = run.doc
+    for t in doc["tasks"]:
+        t["phase"] = "one"
+    guard = PlanGuard(run.sup.run, doc)
+    assert lost("zero", "one", "two") == lost("one", "new") == lost(
+        "one", "zero") == []
+    assert len(lost("two", "zero", "one")) == 1
 
 
 @pytest.mark.parametrize("new_work,gate", [(False, "passed"), (True, "closed")])

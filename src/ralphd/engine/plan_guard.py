@@ -11,6 +11,9 @@ writer of the plan may drop or change them on the way:
   `supersedes` names it, and a split of it, may take its place; then each
   unfinished part of the split is held in the same way.
 
+Each of them also stays behind the gate of its plan phase, and that gate keeps
+what it holds back.
+
 `PlanGuard` reads them from the plan as it is. The steer tools and the forced
 split ask it for the `losses` of the plan that they would write, a cure pass
 asks it about each task that it would reopen, and planning is told what to keep
@@ -198,6 +201,34 @@ class PlanGuard:
                                 replaced_by(tid) - names(rows[tid])))
                  or not (tid in linked or stands_again(tid)))]
 
+    def _escapes(self, rows: dict[str, dict]) -> list[str]:
+        """Why work that is held may not get past its phase gate in `rows`:
+        a held task in another phase, or an open cure handed on to a task of a
+        later phase while the gate of its own has not passed."""
+        ids, found = state.plan_phase_ids(self._before), []
+        carriers = {tid for cid in self._open_cures()
+                    for tid in self._unfinished(self._tasks, cid)}
+        for held in self._kept()[0]:
+            tid, phase = str(held["id"]), held.get("phase")
+            if phase not in ids:
+                continue
+            if tid in rows and rows[tid].get("phase") != phase:
+                found.append(f"{self._reason(tid)}. It stays in its phase "
+                             f"{phase!r} too")
+            gate = (state.phase_entry(self._before, phase) or {}).get("gate")
+            if tid not in carriers or gate == state.PHASE_GATE_PASSED:
+                continue
+            later = ids[ids.index(phase) + 1:]
+            found += [
+                f"{self._reason(tid)}. Task {new} cannot take its place from "
+                f"the later phase {row['phase']!r}: the gate of phase "
+                f"{phase!r} waits for this work"
+                for new, row in rows.items()
+                if new != tid and row.get("phase") in later
+                and isinstance(row.get("supersedes"), list)
+                and tid in map(str, row["supersedes"])]
+        return found
+
     # -- what a refusal says ---------------------------------------------------
     def _amend(self, task_id: str, words: str) -> str:
         named = "".join(f" --petition {p['id']}"
@@ -261,7 +292,7 @@ class PlanGuard:
         return found + [
             self._why_cure(cid, clause, tid)
             for cid, clause in self._open_cures().items()
-            for tid in self._lost_carriers(rows, cid)]
+            for tid in self._lost_carriers(rows, cid)] + self._escapes(rows)
 
     # -- a new plan for the same approach --------------------------------------
     def _kept(self) -> tuple[list[dict], list[dict]]:
@@ -316,11 +347,18 @@ class PlanGuard:
             "You plan this approach again, and these tasks are not yours to "
             "change. List each of them in your proposal with the same `id` "
             "and the same `successCriteria`"
-            + (" in the same `phase`, which keeps its id too" if phased else "")
+            + (" in the same `phase`" if phased else "")
             + ", and without a `status`: the engine keeps that, with "
             "everything else it recorded about them. Their `dependsOn` is "
             "yours to set. A proposal that leaves one out or changes it is "
-            "sent back.\n\n```json\n"
+            "sent back.\n\n"
+            + ("Such a phase keeps its id, its gate and its place. Every phase "
+               "but the last has a gate now, so put no phase ahead of it that "
+               "is not ahead of it now, and do not make it the last one. The "
+               "phases now, in order: "
+               + ", ".join(state.plan_phase_ids(self._before)) + ".\n\n"
+               if phased else "")
+            + "```json\n"
             + json.dumps(shown, indent=2, ensure_ascii=False) + "\n```\n\n"
             + "".join(f"- {self._reason(str(t['id']))}\n" for t in listed))
 
@@ -332,8 +370,8 @@ class PlanGuard:
         return (
             "\n## Tasks that this plan had to keep\n\nThe supervisor's "
             "rulings, open petitions and open cures fix the id, the criteria, "
-            "the phase and the status of these tasks: "
-            + ", ".join(str(t["id"]) for t in listed)
+            "the phase (with its gate and its place) and the status of these "
+            "tasks: " + ", ".join(str(t["id"]) for t in listed)
             + ". Planning cannot change them, so do not object to them.\n")
 
     def lintable(self, payload: object) -> object:
@@ -374,14 +412,39 @@ class PlanGuard:
             else:
                 continue
             found.append(f"task {tid!r} {wrong} -- {self._reason(tid)}")
+        return found + self._gates_lost(listed, state.plan_phase_ids(payload))
+
+    def _gates_lost(self, listed: list[dict], new: list[str]) -> list[str]:
+        """The phases of kept tasks whose gate would hold back less in the
+        order `new` than it does now. Each phase but the last has a gate, and
+        it holds back what follows it: so no other phase moves ahead of it,
+        under an id of its own either, and it does not become the last."""
+        old, found = state.plan_phase_ids(self._before), []
+        for at, pid in enumerate(old[:-1]):
+            kept = [str(t["id"]) for t in listed if t.get("phase") == pid]
+            if not kept or pid not in new:
+                continue        # a phase that is gone: see its tasks
+            ahead = [p for p in new[:new.index(pid)] if p not in old[:at]]
+            wrong = [f"comes after {', '.join(map(repr, ahead))}"
+                     ] if ahead else []
+            if pid == new[-1]:
+                wrong.append("is the last phase, which has no gate")
+            if wrong:
+                found.append(
+                    f"phase {pid!r} {' and '.join(wrong)} in the proposal. Its "
+                    "gate stays in front of all work but that of "
+                    + (f"the earlier phases {', '.join(map(repr, old[:at]))}"
+                       if at else "its own phase")
+                    + f", because it holds task {kept[0]!r} -- "
+                    + self._reason(kept[0]))
         return found
 
     def carry_into(self, doc: dict) -> bool:
         """Put the kept tasks into `doc`, the new plan of this approach, as
         they were; only what they depend on is the new plan's. Their phases
-        keep their gate, rounds, records and start. A passed gate is closed
-        again when the new plan puts other work behind it. False when there
-        was nothing to keep."""
+        keep their gate, rounds, records, start and review focus (the new
+        plan can add to it). A passed gate is closed again when the new plan
+        puts other work behind it. False when there was nothing to keep."""
         listed, links = self._kept()
         kept = {str(t["id"]): copy.deepcopy(t) for t in listed + links}
         if not kept:
@@ -418,9 +481,12 @@ class PlanGuard:
                 continue
             others = any(t.get("phase") == new["id"]
                          and str(t["id"]) not in kept for t in rows)
+            focus = str(old.get("reviewFocus") or "")
+            if new["reviewFocus"] not in focus:
+                focus = f"{focus}\n{new['reviewFocus']}".strip()
             doc["phases"][i] = {
                 **copy.deepcopy(old), "title": new["title"],
-                "reviewFocus": new["reviewFocus"],
+                "reviewFocus": focus,
                 "gate": (state.PHASE_GATE_PASSED
                          if old.get("gate") == state.PHASE_GATE_PASSED
                          and not others else state.PHASE_GATE_CLOSED)}

@@ -1555,9 +1555,11 @@ is the one place that knows them, and each writer of the plan asks it:
 
 Each refusal names the petition, the ruling or the finding and the `ralphctl amend` command
 that settles it. Each unfinished part of a split cure is held on its own: a sibling does not
-stand for it. `carry_into` puts the old record of a kept task into the new plan, so its
-status, its attempts and its lineage are as before, and keeps the gate, rounds, start and
-records of its phase. The ruling's own writer (`state.apply_amendment_rulings`) asks nobody.
+stand for it. In a phased plan a held task also stays in its phase, and a new plan keeps the
+place of that phase's gate: no phase moves ahead of it, and it does not become the last one.
+`carry_into` puts the old record of a kept task into the new plan, so its status, its attempts
+and its lineage are as before, and keeps the gate, rounds, start, records and review focus of
+its phase. The ruling's own writer (`state.apply_amendment_rulings`) asks nobody.
 
 ### The adjudication MAC and its run-secrets mount (v0.19 requirement E.4, #150/#152, task 020)
 
