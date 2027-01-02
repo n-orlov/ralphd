@@ -62,7 +62,8 @@ recorded state is not decided again. From ``none``:
 
 A ``cancel`` or ``stop`` has one effect per command id, durable before the reply
 [`abort_effect_per_id`]; the one exception is a signal that was sent and could not be recorded, which is
-kept in memory as sent and written as soon as it can be. An id that acts writes ``begin`` before it does and its effect after:
+kept in memory as sent and written as soon as it can be. An id that acts writes ``begin`` before it does
+and its effect after:
 ``cancelled`` for a never-started decision, ``signalled`` for a signal sent, ``uncertain`` when
 neither is shown. The first such id is the assignment's only acting id. Every later id is ``none``,
 naming it, as is an id that finds the assignment already ended (naming nobody). At ``starting``
@@ -784,14 +785,13 @@ class Launcher:
         """Take up what an earlier launcher left to be stopped, and go on with each stop that has something
         left to do. What cannot be read stays to be taken up, and is looked at again once per default stop
         timeout; a stop that cannot be looked at now is left for the next look."""
-        now = self.clock.monotonic()
         for directory, since in list(self._untaken.items()):
-            if now < since:
+            if since > -math.inf and self.clock.monotonic() < since:
                 continue
             try:
                 self._take_up_stop(directory)
             except (OSError, UnreadableRecord):
-                self._untaken[directory] = now + launcher_wire.STOP_TIMEOUT_DEFAULT
+                self._untaken[directory] = self.clock.monotonic() + launcher_wire.STOP_TIMEOUT_DEFAULT
             else:
                 del self._untaken[directory]
         for assignment, stopping in list(self.stopping.items()):
@@ -959,7 +959,9 @@ class Launcher:
     def _signalled(self, assignment: str) -> bool:
         """Whether the launcher signalled the assignment's engine: it did, or an effect record shows that
         one did."""
-        return assignment in self._sent or any(one["effect"] == "signalled" or one.get("killed") for one in self._effects(assignment).values())
+        return assignment in self._sent or any(
+            one["effect"] == "signalled" or one.get("killed") for one in self._effects(assignment).values()
+        )
 
     # ---- cancel and stop -----------------------------------------------------------------------
 

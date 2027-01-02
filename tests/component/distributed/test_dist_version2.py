@@ -524,6 +524,7 @@ async def test_an_a1_assignment_record_keeps_saying_it_records_no_history(tmp_pa
     records = WorkerRecords(tmp_path)
     frame = manifests.assignment_frame(1)
     frame = {**frame, "payload": "{}", "sha256": manifests.SHA}
+    del frame["stop_timeout_seconds"]  # the frame's, which no record takes
     (tmp_path / "assignments").mkdir()
     path = tmp_path / "assignments" / f"{hashlib.sha256(frame['assignment'].encode()).hexdigest()}.json"
     a1 = {**frame, "state": "pending", "completion": None, "reason": None}

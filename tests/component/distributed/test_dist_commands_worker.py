@@ -734,7 +734,7 @@ async def test_an_abort_that_comes_after_another_ones_stop_says_what_it_did_itse
 
 
 @pytest.mark.parametrize("ended", [False, True])
-async def test_an_abort_whose_acting_id_is_uncertain_is_indeterminate(aborting, ended: bool) -> None:
+async def test_an_abort_whose_acting_id_s_begin_stands_alone(aborting, ended: bool) -> None:
     await aborting.take("live")
     _, child = aborting.node.live()
     write_effect(aborting.node, "begin", command="c-0")  # its launcher died around the signal
@@ -743,18 +743,34 @@ async def test_an_abort_whose_acting_id_is_uncertain_is_indeterminate(aborting, 
 
     await aborting.abort()
 
-    assert aborting.answers() == [("c-1", "indeterminate", None)]
-    assert (aborting.effect("c-0"), aborting.effect("c-1")) == ("uncertain", "none")
+    if ended:  # nothing shows what c-0 did
+        assert aborting.answers() == [("c-1", "indeterminate", None)]
+        assert (aborting.effect("c-0"), aborting.effect("c-1")) == ("uncertain", "none")
+        return
+    # no stop yet, and its engine lives: it is signalled under the acting id (P.7.3)
+    assert aborting.answers() == [] and (aborting.effect("c-0"), aborting.effect("c-1")) == ("signalled", "none")
+    terminated(child)
+    await aborting.run()
+    assert aborting.answers() == [("c-1", "already_exited", None)]
 
 
-async def test_an_abort_whose_own_effect_is_uncertain_is_indeterminate(aborting) -> None:
+@pytest.mark.parametrize("lives", [False, True])
+async def test_an_abort_whose_own_begin_stands_alone(aborting, lives: bool) -> None:
     await aborting.take("live")
-    aborting.node.live()
+    _, child = aborting.node.live()
     write_effect(aborting.node, "begin")
+    if not lives:
+        child.die(1)
 
     await aborting.abort()
 
-    assert (aborting.answers(), aborting.effect()) == ([("c-1", "indeterminate", None)], "uncertain")
+    if not lives:
+        assert (aborting.answers(), aborting.effect()) == ([("c-1", "indeterminate", None)], "uncertain")
+        return
+    assert (aborting.answers(), aborting.effect()) == ([], "signalled")  # again, under its id
+    terminated(child)
+    await aborting.run()
+    assert aborting.answers() == [("c-1", "stopped", None)]
 
 
 async def test_an_abort_of_a_pending_assignment_whose_lock_is_held_is_indeterminate(aborting) -> None:

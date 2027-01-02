@@ -97,7 +97,8 @@ class Controller:
         `max_unwelcomed` bounds the worker connections that have no welcome yet. `link_max_calls`,
         `link_credit_frames` and `max_clients` are the run service's limits, and `call_limit` the seconds of each
         deadline of its calls. `stop_timeout` is the seconds an engine is given to end before it is killed,
-        which every assignment a worker is sent says. A download whose client takes nothing for `download_stall` seconds is cut, and a stream's viewer
+        which every assignment a worker is sent says. A download whose client takes nothing for
+        `download_stall` seconds is cut, and a stream's viewer
         whose socket takes none of what waits for it for `viewer_stall` seconds is dropped."""
         self.clock = clock
         self.stop_timeout = stop_timeout

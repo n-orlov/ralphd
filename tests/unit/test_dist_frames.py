@@ -58,6 +58,7 @@ ASSIGNMENT = {
     "generation": 4,
     "payload": "{}",
     "sha256": "0" * 64,
+    "stop_timeout_seconds": 30,
 }
 COMMAND = {
     "command": "c-1",

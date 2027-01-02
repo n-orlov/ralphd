@@ -563,9 +563,9 @@ async def test_each_effects_answer_in_either_order_of_the_requests(first: str, s
             assert one.state()["state"] == "ambiguous" and one.verdicts() == []
 
 
-async def test_an_abort_whose_effect_is_uncertain_is_indeterminate() -> None:
-    """``uncertain``: the launcher dies with the `begin` durable and nothing done, and the next one
-    reads the worker's retry of it."""
+async def test_an_abort_whose_launcher_died_with_its_begin_alone_is_signalled_again() -> None:
+    """The launcher dies with the `begin` durable and nothing done: that is no stop, and the next one
+    signals the engine under the same id. An adopted engine's end by it proves no outcome."""
     async with installed() as (one, _):
         await one.submitted()
         await one.at_hold(FAULTED)
@@ -576,10 +576,9 @@ async def test_an_abort_whose_effect_is_uncertain_is_indeterminate() -> None:
         await one.start_launcher()
 
         assert await one.answers("c-1") == ["indeterminate"]
-        assert one.effects() == {"c-1": ("uncertain", None)}
-        assert (one.signals(), one.kills()) == (0, 0)
-        await one.finish(FAULTED)
-        assert one.spawned(FAULTED) == 1
+        assert one.effects() == {"c-1": ("signalled", None)}
+        assert (one.signals(), one.kills()) == (1, 1)
+        assert one.state()["state"] == "ambiguous" and one.spawned(FAULTED) == 1
 
 
 @pytest.mark.parametrize("after", ["cancel", "signal", "natural-exit"])
@@ -629,11 +628,12 @@ async def test_a_second_abort_is_already_exited(after: str) -> None:
 # --- (2) the launcher killed around an effect -------------------------------------------------------
 
 # where the launcher is killed with c-1's abort in hand -> (signals sent, c-1's effect record after)
+# the signals sent before the launcher is killed, c-1's effect after the next one, and the signals then
 LAUNCHER_KILLS = {
-    "effect:begin:c-1": (0, "uncertain"),  # between `begin` and the effect
-    "before_signal": (0, "uncertain"),
-    "after_signal": (1, "uncertain"),
-    "effect:signalled:c-1": (1, "signalled"),  # between the effect and the reply: the retry repeats it
+    "effect:begin:c-1": (0, "signalled", 1),  # between `begin` and the effect: no stop, signalled again
+    "before_signal": (0, "signalled", 1),
+    "after_signal": (1, "uncertain", 1),  # the engine is gone: nothing shows the signal
+    "effect:signalled:c-1": (1, "signalled", 1),  # between the effect and the reply: the retry repeats it
 }
 
 
@@ -641,8 +641,8 @@ LAUNCHER_KILLS = {
 @pytest.mark.parametrize("point", LAUNCHER_KILLS)
 async def test_the_launcher_killed_around_an_effect_never_acts_twice(point: str, engine: str) -> None:
     """A competing id is bound while the launcher holds c-1. Whatever is left, both are sent to the
-    next launcher: one id acted, and there is one signal or none."""
-    signals, effect = LAUNCHER_KILLS[point]
+    next launcher: one id acted, and there is one signal."""
+    signals, effect, sent = LAUNCHER_KILLS[point]
     async with installed() as (one, _):
         await one.running(adopted=engine == "adopted")
         one.arm("launcher", point)
@@ -658,13 +658,9 @@ async def test_the_launcher_killed_around_an_effect_never_acts_twice(point: str,
 
         assert await one.answers("c-1", "c-2") == ["indeterminate", "indeterminate"]
         assert one.effects() == {"c-1": (effect, None), "c-2": ("none", "c-1")}
-        assert (one.signals(), one.kills()) == (signals, signals)
+        assert (one.signals(), one.kills()) == (sent, sent)
         assert one.ends().count("stop c-1") >= 2  # sent again with its id
-        if signals:
-            assert one.state()["state"] == "ambiguous"  # no exit record, and nobody's child
-        else:
-            await one.finish(FAULTED)
-            assert (one.signals(), one.kills()) == (0, 0)
+        assert one.state()["state"] == "ambiguous"  # no exit record, and nobody's child
         assert one.spawned(FAULTED) == 1
 
 

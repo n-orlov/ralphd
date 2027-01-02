@@ -2226,7 +2226,7 @@ A recorded state is not decided again, and nothing spawns twice. What a request 
 | State | `start` | `cancel` or `stop` |
 |---|---|---|
 | `none` | lock taken → `starting`, lock released, engine spawned; unusable payload → `refused` (`invalid_payload`); not taken → `ambiguous` (`lock_held`) | lock taken → `cancelled`; not taken → `ambiguous` (`lock_held`) |
-| `starting` | no second spawn | not acted on: `not_acted`, with no `begin`; a numbered start with no process → `cancelled` |
+| `starting` | no second spawn | not acted on: `not_acted`, with no `begin`; a numbered start with no process is cancelled |
 | `live` | the state; nothing spawns | the engine is signalled |
 | `exited` | its outcome | its outcome |
 | `cancelled` | the state; nothing spawns | the state |

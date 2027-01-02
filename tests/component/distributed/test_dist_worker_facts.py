@@ -18,6 +18,7 @@ from ralphd.testing.distfake import needs
 needs.require_websockets()
 
 from ralphd.dist.protocol import frames
+from ralphd.dist.protocol.authority_dir import ASSIGNED_FIELDS
 from ralphd.dist.protocol.durable import Filesystem, write_record
 from ralphd.dist.worker.commands import Commands
 from ralphd.dist.worker.launch import Launches
@@ -59,7 +60,8 @@ async def state_with(directory: Path, finished: int) -> WorkerRecords:
         write_record(
             records._assignment_path(assignment),
             {
-                **assigned(f"fin-{n:05d}", assignment),
+                # what a record takes of its frame
+                **{k: v for k, v in assigned(f"fin-{n:05d}", assignment).items() if k in ASSIGNED_FIELDS},
                 "state": "finished",
                 "completion": {**manifests.completion(1), "assignment": assignment},
                 "reason": None,

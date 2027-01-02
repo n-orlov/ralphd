@@ -55,6 +55,7 @@ FRAME = {
     "generation": 2,
     "payload": PAYLOAD,
     "sha256": hashlib.sha256(PAYLOAD.encode()).hexdigest(),
+    "stop_timeout_seconds": 30,
 }
 BINDING = {"run": "run-1", "epoch": 1, "assignment": "a-1", "kind": "note", "arguments": "{}", "principal": {"id": "local", "name": "local"}}
 REPLY = {"answer": "ok", "result": 1, "source": "engine"}
