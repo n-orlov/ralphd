@@ -374,9 +374,7 @@ def _wake_at_the_first_wait(sup, action) -> list[str]:
                 time.time() + scaled(2.0))
             atomic_write_json(sup.run.tasks_file, tasks_doc)
             seen.append(tasks_doc["tasks"][0]["deferredUntil"])
-        # an engine deaf to the bell fails here, not at the test's own limit
-        async with asyncio.timeout(wait_bound()):
-            return await wait(tasks_doc)
+        return await wait(tasks_doc)
 
     sup._sleep_until_earliest_deferred = waited
     return seen
@@ -407,7 +405,9 @@ def test_a_steering_wake_routes_the_very_next_pass_to_the_steer_hat(tmp_path):
     waits_began = _wake_at_the_first_wait(sup, lambda: sup.run.add_steering(
         "do not defer -- proceed", "opK"))
 
-    final_state = asyncio.run(sup._run_job_core())
+    # an engine deaf to the bell fails here, not at the test's own limit
+    final_state = asyncio.run(asyncio.wait_for(sup._run_job_core(),
+                                               wait_bound()))
 
     agent = sup.runner
     assert "steer" in agent.phases_seen, agent.phases_seen
