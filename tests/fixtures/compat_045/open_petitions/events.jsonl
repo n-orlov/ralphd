@@ -1,0 +1,24 @@
+{"id": 1, "ts": "2026-12-01T01:09:25Z", "type": "notifier.unconfigured"}
+{"id": 2, "ts": "2026-12-01T01:09:25Z", "type": "engine.started", "engineVersion": "0.45.0"}
+{"id": 3, "ts": "2026-12-01T01:09:25Z", "type": "state", "state": "running", "resumed": true}
+{"id": 4, "ts": "2026-12-01T01:09:25Z", "type": "log", "message": "resuming existing run-dir state: approach 1, 1 iteration(s) already recorded; skipping planning"}
+{"id": 5, "ts": "2026-12-01T01:09:25Z", "type": "task", "taskId": "002", "oldStatus": "validation-failed", "newStatus": "in-progress", "approach": 1, "tsEpoch": 1796173765.7264001}
+{"id": 6, "ts": "2026-12-01T01:09:25Z", "type": "iteration.start", "number": 2, "phase": "worker", "model": null}
+{"id": 7, "ts": "2026-12-01T01:09:25Z", "type": "iteration.end", "number": 2, "phase": "worker", "exitCode": 0, "interrupted": false, "sawComplete": false, "sawVerified": false, "error": null, "faultClass": null}
+{"id": 8, "ts": "2026-12-01T01:09:25Z", "type": "task", "taskId": "001", "oldStatus": null, "newStatus": "pending", "approach": 1, "tsEpoch": 1796173765.734797}
+{"id": 9, "ts": "2026-12-01T01:09:25Z", "type": "task", "taskId": "003", "oldStatus": null, "newStatus": "pending", "approach": 1, "tsEpoch": 1796173765.7348332}
+{"id": 10, "ts": "2026-12-01T01:09:25Z", "type": "task", "taskId": "002", "oldStatus": "in-progress", "newStatus": "awaiting-validation", "approach": 1, "tsEpoch": 1796173765.7397249}
+{"id": 11, "ts": "2026-12-01T01:09:25Z", "type": "petitions_paths_read", "workspacePath": "/workspace/artifacts/reports/run-petitions.md", "workspaceOpened": false, "workspaceEmpty": false, "runPath": "/run/ralphd/petitions.md", "runOpened": false, "runEmpty": false}
+{"id": 12, "ts": "2026-12-01T01:09:25Z", "type": "iteration.start", "number": 3, "phase": "verify", "model": null}
+{"id": 13, "ts": "2026-12-01T01:09:25Z", "type": "iteration.end", "number": 3, "phase": "verify", "exitCode": 0, "interrupted": false, "sawComplete": false, "sawVerified": false, "error": null, "faultClass": null}
+{"id": 14, "ts": "2026-12-01T01:09:25Z", "type": "signal", "signal": "tierLadderExhausted", "taskId": "002", "tier": "hard"}
+{"id": 15, "ts": "2026-12-01T01:09:25Z", "type": "task", "taskId": "002", "oldStatus": "awaiting-validation", "newStatus": "petitioned", "approach": 1, "tsEpoch": 1796173765.7499423}
+{"id": 16, "ts": "2026-12-01T01:09:25Z", "type": "task.verify_rejected", "taskId": "002", "attempt": 3, "reason": "criterion 2 is not met"}
+{"id": 17, "ts": "2026-12-01T01:09:25Z", "type": "petitions_paths_read", "workspacePath": "/workspace/artifacts/reports/run-petitions.md", "workspaceOpened": false, "workspaceEmpty": false, "runPath": "/run/ralphd/petitions.md", "runOpened": true, "runEmpty": false}
+{"id": 18, "ts": "2026-12-01T01:09:25Z", "type": "phase", "phase": "review", "approach": 1, "midRunAdjudication": true}
+{"id": 19, "ts": "2026-12-01T01:09:25Z", "type": "iteration.start", "number": 4, "phase": "review", "model": null}
+{"id": 20, "ts": "2026-12-01T01:09:25Z", "type": "iteration.end", "number": 4, "phase": "review", "exitCode": 0, "interrupted": false, "sawComplete": false, "sawVerified": false, "error": null, "faultClass": null}
+{"id": 21, "ts": "2026-12-01T01:09:25Z", "type": "task", "taskId": "001", "oldStatus": "pending", "newStatus": "in-progress", "approach": 1, "tsEpoch": 1796173765.7586746}
+{"id": 22, "ts": "2026-12-01T01:09:25Z", "type": "iteration.start", "number": 5, "phase": "worker", "model": null}
+{"id": 23, "ts": "2026-12-01T01:09:25Z", "type": "iteration.end", "number": 5, "phase": "worker", "exitCode": 0, "interrupted": false, "sawComplete": false, "sawVerified": false, "error": null, "faultClass": null}
+{"id": 24, "ts": "2026-12-01T01:09:25Z", "type": "iteration.start", "number": 6, "phase": "worker", "model": null}

@@ -950,7 +950,7 @@ def _make_petitions_file(workspace: Path, wave: str = "v0.19") -> Path:
 
 def _petition_no_verdict(obligation: str) -> IterationResult:
     """Witness (c): a valid petition declaration riding on an otherwise
-    ordinary `"no_verdict"` reply -- tasks.json is untouched."""
+    ordinary `"no_verdict"` reply."""
     payload = {"verdict": "no_verdict",
                "petition": {"obligation": obligation, "type": "environmental",
                             "evidence": "no such capability in this sandbox"}}
@@ -1010,22 +1010,21 @@ def test_commits_and_tool_activity_alone_do_not_increment_the_counter_and_reset_
     assert _worker_iteration_count(root2) == 5
 
 
-def test_a_petition_riding_on_no_verdict_counts_as_progress_without_a_tasks_json_change(
-        tmp_path):
-    """The regression this task actually fixes: a valid petition
-    declaration alongside `"no_verdict"` must reset the counter (witness
-    (c)) exactly like a commit or tool activity would -- NOT have its own
-    `stagnant = 0` silently overwritten by the ordinary tasks.json-only
-    formula a few lines later, which is what the pre-fix code did (the
-    petition iteration itself would have read as the third no-progress
-    iteration and failed the approach on the spot, so the two follow-up
-    no-ops below would never even have run)."""
+def test_a_petition_riding_on_no_verdict_counts_as_progress(tmp_path):
+    """A valid petition alongside `"no_verdict"` resets the counter (witness
+    (c)) exactly like a commit or tool activity would: it is the third
+    iteration without other progress, and the two no-ops on the next task
+    after it still run."""
     root = tmp_path / "run"
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     _make_petitions_file(workspace)
+    def two_tasks(sup, prompt=""):
+        _write_proposal(sup, [_fv_task(), _fv_task(id="002")])
+        return _fv_ok("planned two tasks\n" + _plan_pointer())
+
     sup, outcome = _spw010_run(root, workspace, {
-        "planning": _spw010_plan,
+        "planning": two_tasks,
         "worker": _steps(
             _noop, _noop,
             lambda s, p="": _petition_no_verdict(

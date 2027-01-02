@@ -179,8 +179,6 @@ Generated from `src/ralphd/engine/transitions.py` by `scripts/render_transition_
 | `worker` | worker | both | `paused` | `phase_gate_operator_input_needed` |
 | `worker` | worker | both | `review` | `doomed_plan_unverifiable` |
 | `worker` | worker | both | `review` | `petition_held_no_task_bound` |
-| `worker` | worker | both | `worker` | `unsatisfiable_targeted_replan` |
-| `worker` | worker | both | `review` | `unsatisfiable_and_nothing_left` |
 | `worker` | worker | both | `worker` | `worker_deferred_reordered` |
 | `worker` | worker | both | `replan` | `unschedulable_task_graph` |
 | `worker` | worker | both | `replan` | `dead_end_answered_next_approach` |
@@ -253,8 +251,7 @@ and never taken since v0.41: a plan whose actionable remainder is blocked behind
 a `failed` or `skipped` task is an `unreachable` dead end, which parks the run
 (the dead-end routing) and is never sent to
 whole-result review. The other `worker -> review` edges (`verdict_ready`,
-`blocked_with_failures`, `petition_held_no_task_bound`,
-`unsatisfiable_and_nothing_left`) are the reviewable plans, and the loop takes
+`blocked_with_failures`, `petition_held_no_task_bound`) are the reviewable plans, and the loop takes
 one only when no task is blocked: every exit towards review first checks for a
 blocked task, and a plan that holds one (a petition-held plan with a skipped
 chain beside it included) is an `unreachable` dead end, never reviewed. Every
@@ -292,8 +289,6 @@ stateDiagram-v2
     worker --> paused : phase_gate_operator_input_needed
     worker --> review : doomed_plan_unverifiable
     worker --> review : petition_held_no_task_bound
-    worker --> worker : unsatisfiable_targeted_replan
-    worker --> review : unsatisfiable_and_nothing_left
     worker --> worker : worker_deferred_reordered
     worker --> replan : unschedulable_task_graph
     worker --> replan : dead_end_answered_next_approach
@@ -458,14 +453,17 @@ Generated from `src/ralphd/engine/transitions.py`'s task-status mini-FSM (`TASK_
 | `in-progress` | both | `failed` |
 | `in-progress` | both | `skipped` |
 | `in-progress` | both | `superseded` |
+| `in-progress` | both | `petitioned` |
 | `in-progress` | vigilant only | `awaiting-validation` |
 | `awaiting-validation` | vigilant only | `validated` |
 | `awaiting-validation` | vigilant only | `validation-failed` |
 | `awaiting-validation` | vigilant only | `failed` |
+| `awaiting-validation` | vigilant only | `petitioned` |
 | `validated` | — | `— (terminal)` |
 | `validation-failed` | both | `in-progress` |
 | `validation-failed` | both | `failed` |
 | `validation-failed` | both | `skipped` |
+| `validation-failed` | both | `petitioned` |
 | `completed` | — | `— (terminal)` |
 | `failed` | both | `skipped` |
 | `skipped` | — | `— (terminal)` |
@@ -502,12 +500,15 @@ stateDiagram-v2
     in_progress --> failed
     in_progress --> skipped
     in_progress --> superseded
+    in_progress --> petitioned
     awaiting_validation --> validated
     awaiting_validation --> validation_failed
     awaiting_validation --> failed
+    awaiting_validation --> petitioned
     validation_failed --> in_progress
     validation_failed --> failed
     validation_failed --> skipped
+    validation_failed --> petitioned
     failed --> skipped
     in_progress --> completed : non_vigilant_only
 ```
@@ -916,11 +917,9 @@ only an iteration with NONE of them still increments it:
    `head_before`/`head_after`, captured immediately around the worker
    iteration's own subprocess call. A non-git workspace reads `None` on
    both sides and is never a witness by itself.
-3. **(c) contract progress** -- a petition/`unsatisfiable`/`plan_complete`
-   payload was actually APPLIED this pass; necessary because a worker
-   petition can ride on an outer `no_verdict` reply, which would otherwise
-   fall straight through to the stale `before == after` check with no
-   other witness to catch it.
+3. **(c) contract progress** -- a petition (the `petition` field or the
+   verdict `unsatisfiable`), a `complete`, a forced split or a deferral was
+   actually APPLIED this pass.
 4. **(d) tool activity above a threshold** -- this iteration's own
    transcript recorded at least `LoopSupervisor.STAGNATION_TOOL_ACTIVITY_
    MIN_CALLS` (3) `tool_execution_start` events (`state.count_tool_calls`,
@@ -1404,10 +1403,8 @@ mid-run non-terminal value that is never written to `status.json` at all.
 
 An impossibility petition (`docs/petition-format.md`) filed against a task
 can sit OPEN for the rest of an approach with no ordinary review in sight --
-review only runs once the worker loop as a whole signals completion, and a
-petitioned task's own `validationAttempts` keep burning against a verify
-ladder that will never resolve favourably while the petition stays
-unadjudicated. `LoopSupervisor._maybe_run_midrun_adjudication_episode()`
+review only runs once the worker loop as a whole signals completion, and
+nothing works on the petitioned task until the petition is settled (v0.46). `LoopSupervisor._maybe_run_midrun_adjudication_episode()`
 runs, unconditionally, right before `_step_worker`'s own `pending_verify`
 loop hands any task back to `verify` -- a no-op in the overwhelming common
 case (no petition open at all), and otherwise exactly ONE bounded, review-

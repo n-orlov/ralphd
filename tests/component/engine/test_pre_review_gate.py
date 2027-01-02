@@ -1968,8 +1968,7 @@ def _repaired_pass_deferring(tmp_path, *, via, release):
     deferring = w.r1 if via == "direct" else "mid"
     w.worker_script = {
         deferring: [_defer_behind_helper(release)],
-        "005": [{"verdict": "unsatisfiable", "task_id": "005",
-                 "reason": "the helper's criteria cannot be met here"}]}
+        "005": [lambda sup: _skip_claimed(sup, "005")]}
     return w, held, deferring, parks, waits, polls
 
 

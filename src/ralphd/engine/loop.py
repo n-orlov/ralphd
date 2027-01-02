@@ -814,6 +814,9 @@ class LoopSupervisor:
         # safe direction (at worst one extra bounded episode after a
         # restart, never a missed one).
         self._petition_adjudication_seen: set[str] = set()
+        # The id of the petition that the report of the worker iteration in
+        # hand filed (`_apply_worker_petition_declaration`).
+        self._petition_filed: str | None = None
         # Descriptive note for the terminal `reason` some tail exits set
         # when they have something more specific to say than the ordinary
         # failed/unverified outcome -- kept separate from
@@ -7685,6 +7688,7 @@ class LoopSupervisor:
         # mid-flight still holds the review findings files; put them back
         # before anything this episode does reads them.
         self._release_review_channel()
+        self._adopt_older_petitions()
         start_approach, skip_planning, step = self._resume_point()
         self._approach = start_approach
         try:
@@ -8902,63 +8906,6 @@ class LoopSupervisor:
                     "resolving a different, already-failed task"]
         return self._apply_reported_task_status(payload)
 
-    def _apply_unsatisfiable_report(self, payload: dict) -> list[str]:
-        """Task 025 (requirement H, #63): apply a worker's `verdict:
-        "unsatisfiable"` report -- a task's criteria cannot be satisfied as
-        written, with a reason -- the moment its own subprocess has
-        already exited, same discipline as `_apply_reported_task_status`
-        just above (only one write reaches disk, through `RunState.
-        write_tasks`, task 013's sole writer, and it happens strictly
-        after the hat's own subprocess has exited).
-
-        Schema validation (`contracts.validate_payload`) is the caller's
-        job; this is the semantic half: `transitions.
-        worker_unsatisfiable_report_errors` checks `task_id`/`reason` are
-        both non-empty, `task_id` must resolve against tasks.json, and the
-        move to `skipped` must be LEGAL from the task's current status in
-        this run's variant -- the exact same declared task-status table
-        task 019's plain status reports are checked against
-        (`transitions.task_status_report_errors`), not a second one. The
-        move IS the state change this task's acceptance asks for: it lands
-        in the SAME tasks.json write this method already has to make for
-        the reason text, so `_step_worker`'s existing before/after diff
-        sees genuine progress with no further plumbing.
-        """
-        errors = transitions.worker_unsatisfiable_report_errors(payload)
-        if errors:
-            return errors
-        task_id = payload.get("task_id")
-        reason = payload.get("reason")
-        tasks_data = self.run.read_tasks()
-        current = None
-        for t in tasks_data.get("tasks", []):
-            if t.get("id") == task_id:
-                current = t.get("status", "pending")
-                break
-        if current is None:
-            return [f"task_status: task_id {task_id!r} not found in tasks.json"]
-        status_errors = transitions.task_status_report_errors(
-            {"task_status": "skipped"}, current, self.cfg.vigilant)
-        if status_errors:
-            return status_errors
-        for t in tasks_data.get("tasks", []):
-            if t.get("id") == task_id:
-                t["status"] = "skipped"
-                t["unsatisfiableReason"] = reason
-                break
-        self.run.write_tasks(tasks_data)
-        self._emit_task_status(task_id, current, "skipped",
-                               unsatisfiableReason=reason)
-        # Fact 19's hazard: log the violation-shaped moment LOUDLY, at the
-        # instant it happens, not just as a quiet status flip an operator
-        # would have to notice by diffing tasks.json.
-        self.run.emit(
-            "log", level="warning",
-            message=(f"worker reported task {task_id!r}'s criteria cannot "
-                      f"be satisfied as written: {reason} (task 025, #63); "
-                      "marked skipped"))
-        return []
-
     def _apply_worker_deferred_report(
             self, payload: dict, assigned_task_id: str | None) -> list[str]:
         """v0.20 task 021 (PRD requirement C.1, #156): apply a worker's
@@ -8966,9 +8913,8 @@ class LoopSupervisor:
         must wait until `payload["until"]`, so it moves BEHIND every
         runnable task (back to `pending`, never a terminal status) with
         `deferredUntil` (and `deferredReason`) recorded on its own record,
-        the same single-write discipline `_apply_unsatisfiable_report`
-        just above already uses (one write, through `RunState.
-        write_tasks`, strictly after the hat's own subprocess has exited).
+        in one write, through `RunState.write_tasks`, strictly after the
+        hat's own subprocess has exited.
 
         Schema validation (`contracts.validate_payload`) is the caller's
         job; `transitions.worker_deferred_report_errors` is the semantic
@@ -10526,53 +10472,112 @@ class LoopSupervisor:
                       "(task 022, requirement C.1, #156)"))
         return True
 
+    def _petition_or(self, payload: dict, task_id: str | None,
+                     otherwise: Callable[[dict], list[str]]) -> list[str]:
+        """What a contract ladder checks a worker's reply with: a petition,
+        whatever the ladder had asked for, is filed, and any other reply is
+        `otherwise`'s. One report files one petition."""
+        if (self._petition_filed is None
+                and transitions.is_petition_report(payload)):
+            return self._apply_worker_petition_declaration(payload, task_id)
+        return otherwise(payload)
+
     def _apply_worker_petition_declaration(
-            self, payload: dict, task_id: str | None = None) -> list[str]:
-        """Task 005 PART 1 (#114, closes task 004's residual gap -- see
-        004's `validationNotes`, operator steer 001): the production write
-        path for a worker's OPTIONAL structured impossibility declaration
-        (`payload["petition"]`), independently of `payload["verdict"]`'s
-        own value -- a worker may declare a petition alongside
-        `"no_verdict"`, `"unsatisfiable"`, `"complete"` or
-        `"plan_complete"` alike (`HAT_SCHEMAS["worker"]`'s own docstring).
-
-        Same two-layer split every sibling `_apply_*` method in this class
-        already uses: the SEMANTIC check first
-        (`transitions.worker_petition_report_errors` -- schema shape is
-        `contracts.validate_payload`'s job, already run by
-        `contract_enforcement.parse_response` before this hook is ever
-        called), then the engine's own write path
-        (`petitions.file_worker_petition`, never the worker itself) --
-        which is also where a duplicate declaration against an obligation
-        already filed is refused rather than filed (docs/petition-
-        format.md's one-petition-per-obligation rule). A payload carrying
-        no `petition` key at all is never in violation here, matching
-        every sibling check's "nothing declared, nothing to check" shape.
-
-        Called from `_step_worker` through `contract_enforcement.
-        enforce_contract`'s re-ask ladder exactly like
-        `_apply_unsatisfiable_report`/`_apply_worker_completion_report`:
-        a malformed declaration is carried back to the SAME worker and
-        re-asked rather than silently dropped or filed, and a duplicate
-        is refused the same way -- neither ever reaches
-        `petitions.file_worker_petition`'s write in that case, so nothing
-        new lands in the wave's `<wave>-petitions.md` for either failure
-        mode. A valid declaration is filed EXACTLY ONCE: this method is
-        the ONLY call site `_step_worker` gives `petitions.
-        file_worker_petition` for a worker's own declaration, and `enforce_
-        contract` calls its `extra_validate` hook at most once per
-        attempt, succeeding (and stopping) the first time it returns no
-        errors.
-        """
-        errors = transitions.worker_petition_report_errors(payload)
+            self, payload: dict, task_id: str | None) -> list[str]:
+        """File the petition of a worker's report about `task_id`, the task it
+        was given, and park that task: `petitions.file_petition` and the move to
+        `petitioned` are one write. The verdict `unsatisfiable` petitions about
+        the whole task; a `petition` field beside it gives the type and more
+        evidence. Returns the errors to put back to the worker."""
+        errors = (transitions.worker_petition_report_errors(payload)
+                  or transitions.worker_unsatisfiable_report_errors(payload))
         if errors:
             return errors
-        petition = payload.get("petition")
-        if not isinstance(petition, dict):
-            return []
-        return petitions.file_worker_petition(
-            self.workspace, petition["obligation"], petition["type"],
-            petition["evidence"], run=self.run, task_id=task_id)
+        if not task_id:
+            return ["petition: no task is assigned to this iteration, and a "
+                    "worker petitions about its own assigned task only"]
+        declared = payload.get("petition")
+        whole = payload["verdict"] == "unsatisfiable"
+        doc = self.run.read_tasks()
+        tasks = {t.get("id"): t for t in doc.get("tasks", [])}
+        # beside another verdict, `task_id` can name the task of `task_status`
+        about = {payload.get("task_id") if whole or "task_status" not in payload
+                 else None}
+        if declared:
+            about.add(petitions.task_named_by(declared["obligation"], tasks))
+        others = sorted(about - {None, task_id})
+        if others or task_id not in tasks:
+            return [f"petition: this iteration was assigned task {task_id!r}, "
+                    "and a worker petitions about its own assigned task only, "
+                    f"not about {', '.join(map(repr, others)) or 'another'}"]
+        obligation = (petitions.task_petition_obligation(tasks[task_id])
+                      if whole else declared["obligation"].strip())
+        ptype = (declared["type"] if declared
+                 else petitions.WHOLE_TASK_PETITION_TYPE)
+        evidence = payload["reason"].strip() if whole else ""
+        if declared:
+            about_clause = (f"{declared['obligation'].strip()}: " if whole
+                            else "")
+            evidence = "\n".join(filter(None, (
+                evidence, about_clause + declared["evidence"].strip())))
+        already = petitions.petition_of(doc, self._approach, task_id, obligation)
+        if already is not None:
+            return [petitions.duplicate_petition_error(already)]
+        before = tasks[task_id].get("status", "pending")
+        if not transitions.is_legal_task_status_transition(
+                before, state.TASK_STATUS_PETITIONED, self.cfg.vigilant):
+            return [f"petition: task {task_id!r} is {before!r}, and only a task "
+                    "that is still open can be petitioned about"]
+        record = petitions.file_petition(
+            doc, approach=self._approach, task_id=task_id,
+            obligation=obligation, ptype=ptype, evidence=evidence,
+            filed_at=utcnow())
+        tasks[task_id]["status"] = state.TASK_STATUS_PETITIONED
+        self.run.write_tasks(doc)
+        self._petition_filed = record["id"]
+        self._emit_task_status(task_id, before, state.TASK_STATUS_PETITIONED,
+                               petitionId=record["id"])
+        self._announce_petitions()
+        return []
+
+    def _announce_petitions(self) -> None:
+        """Tell of each open petition on record that the event log does not
+        name yet, which wakes the supervisor: at its filing, and at the next
+        start after a death in between. Its section in the petitions file comes
+        first, so that one on the log has it."""
+        records = [r for r in self.run.read_tasks().get(
+            petitions.PETITIONS_KEY) or [] if r["state"] == petitions.PETITION_OPEN]
+        if not records:
+            return
+        told = {ev.get("petitionId") for ev in state.read_events(
+            self.run.root, (petitions.PETITION_FILED_EVENT,))}
+        for r in records:
+            if r["id"] in told:
+                continue
+            if r["filedAt"] is not None:     # else an older engine wrote it
+                petitions.file_worker_petition(
+                    self.workspace, r["obligation"], r["type"], r["evidence"],
+                    run=self.run, task_id=r["task"], petition_id=r["id"])
+            self.run.emit(petitions.PETITION_FILED_EVENT, petitionId=r["id"],
+                          taskId=r["task"], obligation=r["obligation"],
+                          petitionType=r["type"], approach=r["approach"])
+
+    def _adopt_older_petitions(self) -> None:
+        """At the start: the petitions that an engine before 0.46 left get
+        their records, once, and every petition not told of yet is told of."""
+        doc = self.run.read_tasks()
+        if doc.get("tasks") and petitions.PETITIONS_KEY not in doc:
+            before = {t["id"]: t.get("status", "pending") for t in doc["tasks"]
+                      if isinstance(t, dict) and t.get("id")}
+            if petitions.adopt_older_petitions(
+                    self.run, doc, approach=self.run.current_approach(),
+                    settled=self._settled_petitioned_ids(doc)):
+                self.run.write_tasks(doc)
+                for t in doc["tasks"]:
+                    now = t.get("status", "pending")
+                    if before.get(t.get("id"), now) != now:
+                        self._emit_task_status(t["id"], before[t["id"]], now)
+        self._announce_petitions()
 
     def _apply_worker_progress_report(
             self, payload: dict, assigned_task_id: str | None = None,
@@ -10996,7 +11001,7 @@ class LoopSupervisor:
         `splitFrom` stamping).
 
         Deliberately NOT routed through `contract_enforcement.enforce_
-        contract`'s re-ask ladder the way `_apply_unsatisfiable_report`/
+        contract`'s re-ask ladder the way a petition and
         `_apply_worker_completion_report` are: those two are the worker's
         PRIMARY verdict for the iteration and a bad one must come back to
         the same worker to fix. `proposed_tasks` is an optional side
@@ -12897,6 +12902,8 @@ class LoopSupervisor:
             if isinstance(replan, dict):
                 ingestion.tasks_doc[self.GRAPH_REPLAN_KEY] = replan.get("id")
             self._mark_answer(ingestion.tasks_doc)
+            ingestion.tasks_doc[petitions.PETITIONS_KEY] = (
+                self.run.read_tasks().get(petitions.PETITIONS_KEY) or [])
             self.run.write_tasks(ingestion.tasks_doc)
             self._forget_graph_replan()
             self._spend_answer()
@@ -14547,13 +14554,6 @@ class LoopSupervisor:
         different cause: the doomed set covers the entire actionable
         remainder, checked and routed before this pass's worker iteration
         is ever dispatched -- see `_doomed_plan_fault`'s own docstring).
-
-        Task 025 (requirement H, #63) adds `unsatisfiable_targeted_replan`
-        (self-loop, applied and audited exactly like the verify round trip
-        above, the moment a worker's `verdict: "unsatisfiable"` report
-        lands and other tasks remain actionable) and
-        `unsatisfiable_and_nothing_left` (-> review, same reasoning as
-        `blocked_with_failures` when nothing else is left to try).
         """
         approach = self._approach
         stagnant = 0
@@ -15367,7 +15367,7 @@ class LoopSupervisor:
 
             # Task 025 (requirement H, #63) / task 116: a worker's FINAL
             # line may be a JSON `verdict` report -- "unsatisfiable" (a
-            # task's criteria cannot be satisfied as written), "complete"
+            # petition about the whole task), "complete"
             # (the ASSIGNED task above is done -- task 116 folds the old
             # "agent edits tasks.json directly" channel, fact 9, into this
             # same reported-contract shape `_apply_reported_task_status`
@@ -15478,18 +15478,15 @@ class LoopSupervisor:
             }
             applied_this_iteration = False
             # Task 010 (PRD requirement B.1, #153): witness (c) -- a
-            # successfully APPLIED petition/unsatisfiable/complete contract
-            # payload counts as progress even when it moved nothing in
-            # `tasks.json` (a petition riding on "no_verdict" is exactly
-            # this shape: `_apply_worker_petition_declaration` files it and
-            # the plan itself is untouched). Set at each `enforcement.ok`
+            # successfully APPLIED petition or completion contract
+            # payload counts as progress, whatever the verdict it rides on.
+            # Set at each `enforcement.ok`
             # site below and consulted by the ordinary stagnation formula
             # further down -- never read directly as a `stagnant = 0`
             # write at the site itself, because a bare local write there
             # would otherwise be silently overwritten by that formula's own
             # unconditional reassignment for any verdict shape (like
-            # "no_verdict") that falls all the way through to it, which is
-            # exactly the gap this task closes for the petition case.
+            # "no_verdict") that falls all the way through to it.
             contract_progress = False
             # Task 013 (PRD requirement A.3, #156): the same shape as
             # `contract_progress` just above -- computed once, right after
@@ -15517,23 +15514,26 @@ class LoopSupervisor:
             # claim_corroborated`'s own read of `self._last_progress_
             # claim`, and consulted (never reassigned) by that formula.
             progress_claim_this_pass: dict | None = None
-            # Task 005 PART 1 (requirement A.1/A.2, #114, closes task 004's
-            # residual gap -- operator steer 001): route EVERY worker
-            # payload carrying a `petition` field through the declaration
-            # schema + `transitions.worker_petition_report_errors` + the
-            # SAME re-ask ladder every other worker semantic channel in
-            # this method already uses -- INDEPENDENTLY of `verdict`'s own
-            # value (a petition may ride alongside `"no_verdict"` just as
-            # well as `"unsatisfiable"`/`"complete"`/`"plan_complete"`),
-            # so a malformed declaration is re-asked and never filed, a
-            # duplicate against an obligation already filed is refused and
-            # never filed, and a valid one is filed EXACTLY ONCE, through
-            # `petitions.file_worker_petition`, AFTER this ladder's own
-            # validation succeeds -- never before. Runs BEFORE the
-            # verdict-specific branches below so a petition riding beside
-            # `"unsatisfiable"`/`"complete"`/`"plan_complete"` is filed (or
-            # refused) before that verdict's own ladder ever starts.
-            if isinstance(payload, dict) and "petition" in payload:
+            # v0.46 R2.1: a petition comes first and wins over what else the
+            # report says about its task. The same ladder as below re-asks a
+            # malformed one; a reply of a later ladder that petitions is filed
+            # there (`_petition_or`). `settle` takes over the reply a ladder
+            # accepted: of a report that petitioned, only what concerns
+            # something else is left of it.
+            self._petition_filed = None
+
+            def settle(accepted: dict | None) -> None:
+                nonlocal payload, verdict, worker_final_text, proposed_split_tasks
+                if accepted is not None:
+                    payload = accepted
+                if self._petition_filed is not None:
+                    payload = transitions.without_petitioned_task(
+                        payload, assigned_id)
+                verdict = payload.get("verdict")
+                proposed_split_tasks = payload.get("proposed_tasks")
+                worker_final_text = json.dumps(payload)
+
+            if transitions.is_petition_report(payload):
                 event_loop = asyncio.get_running_loop()
 
                 def respond(attempt: int, prior_errors: list[str] | None) -> str | None:
@@ -15550,22 +15550,16 @@ class LoopSupervisor:
                     "worker", respond,
                     max_retries=self.cfg.contract_retry_max,
                     state=self.run,
-                    extra_validate=lambda p: self._apply_worker_petition_declaration(
-                        p, assigned_id),
+                    extra_validate=lambda p: self._petition_or(
+                        p, assigned_id, lambda _: []),
                 )
-                if petition_enforcement.ok:
-                    stagnant = 0
-                    contract_progress = True
-                    if petition_enforcement.payload is not None:
-                        payload = petition_enforcement.payload
-                        verdict = payload.get("verdict")
-                        worker_final_text = json.dumps(payload)
-                # Ladder exhausted: falls through to the SAME ordinary
-                # stagnation bookkeeping every other exhausted site in this
-                # method already takes -- no `_advance` call, no
-                # `self._abort_reason`, no early `return`. `enforce_
-                # contract` already emitted the `contract.violation`/
-                # `contract.agent_fault` events for the record.
+                # Ladder exhausted: nothing of the report is applied, and the
+                # pass takes the ordinary stagnation bookkeeping, like one
+                # without a verdict. `enforce_contract` already emitted the
+                # `contract.violation`/`contract.agent_fault` events.
+                settle(petition_enforcement.payload
+                       if petition_enforcement.ok
+                       else {"verdict": "no_verdict"})
             # Task 011 (requirement C.1, #123): the worker-side half of
             # task 009's sanctioned `failed -> skipped` escape. Task 010
             # rewrote worker.md to report that move through the
@@ -15608,17 +15602,13 @@ class LoopSupervisor:
                     "worker", respond,
                     max_retries=self.cfg.contract_retry_max,
                     state=self.run,
-                    extra_validate=lambda p: self._apply_worker_task_status_report(
-                        p, assigned_id),
+                    extra_validate=lambda p: self._petition_or(
+                        p, assigned_id,
+                        lambda p: self._apply_worker_task_status_report(
+                            p, assigned_id)),
                 )
                 if status_enforcement.ok:
-                    if status_enforcement.payload is not None:
-                        payload = status_enforcement.payload
-                        verdict = payload.get("verdict")
-                        worker_final_text = json.dumps(payload)
-                        proposed_split_tasks = (
-                            payload.get("proposed_tasks")
-                            if isinstance(payload, dict) else None)
+                    settle(status_enforcement.payload)
                     # The applier may have just written tasks.json; every
                     # branch below (and this pass's own stagnation diff)
                     # must see that write rather than the pre-report
@@ -15671,11 +15661,13 @@ class LoopSupervisor:
                         "worker", respond,
                         max_retries=self.cfg.contract_retry_max,
                         state=self.run,
-                        extra_validate=lambda p: self._apply_worker_progress_report(
-                            p, assigned_task_id=assigned_id,
-                            fp_before=fp_before, fp_after=fp_after),
+                        extra_validate=lambda p: self._petition_or(
+                            p, assigned_id,
+                            lambda p: self._apply_worker_progress_report(
+                                p, assigned_task_id=assigned_id,
+                                fp_before=fp_before, fp_after=fp_after)),
                     )
-                    if progress_enforcement.ok:
+                    if progress_enforcement.ok and self._petition_filed is None:
                         # Deliberately NOT `stagnant = 0` / `contract_progress
                         # = True` here (contrast the petition site above):
                         # this call site's own job stops at accepting the
@@ -15719,10 +15711,8 @@ class LoopSupervisor:
                             progress_budget_used, progress_budget_total = \
                                 self._record_progress_budget_usage(
                                     assigned_id, claimed_task)
-                        if progress_enforcement.payload is not None:
-                            payload = progress_enforcement.payload
-                            verdict = payload.get("verdict")
-                            worker_final_text = json.dumps(payload)
+                    if progress_enforcement.ok:
+                        settle(progress_enforcement.payload)
                     # Ladder exhausted: same fall-through as the petition
                     # site above -- nothing applied, no `_advance`, no
                     # `_abort_reason`, no early `return`; `enforce_contract`
@@ -15739,7 +15729,7 @@ class LoopSupervisor:
             # valid `proposed_tasks` is refused and re-asked until one
             # arrives or the ladder is exhausted (PRD: "a report without
             # one is a contract violation on the ladder").
-            if forced_split_required:
+            if forced_split_required and self._petition_filed is None:
                 event_loop = asyncio.get_running_loop()
 
                 def respond(attempt: int, prior_errors: list[str] | None) -> str | None:
@@ -15756,16 +15746,15 @@ class LoopSupervisor:
                     "worker", respond,
                     max_retries=self.cfg.contract_retry_max,
                     state=self.run,
-                    extra_validate=lambda p: self._apply_forced_split_report(
-                        p, assigned_id, approach),
+                    extra_validate=lambda p: self._petition_or(
+                        p, assigned_id,
+                        lambda p: self._apply_forced_split_report(
+                            p, assigned_id, approach)),
                 )
                 if split_enforcement.ok:
                     stagnant = 0
                     contract_progress = True
-                    if split_enforcement.payload is not None:
-                        payload = split_enforcement.payload
-                        verdict = payload.get("verdict")
-                        worker_final_text = json.dumps(payload)
+                    settle(split_enforcement.payload)
                     # Already applied inside `_apply_forced_split_report` --
                     # clear the local copy so the voluntary `proposed_tasks`
                     # side channel further down (which still reads this
@@ -15859,67 +15848,7 @@ class LoopSupervisor:
                     if isinstance(payload, dict) else None)
                 if not schema_errors and debt_resolved:
                     self._apply_worker_debt_resolution(debt_resolved)
-                if verdict == "unsatisfiable":
-                    # v0.13 task 005 (#92 site 3): a schema violation or an
-                    # illegal `_apply_unsatisfiable_report` (bad `task_id`,
-                    # missing/blank `reason`) is no longer an immediate
-                    # abort -- it is carried back to the SAME worker
-                    # through `contract_enforcement.enforce_contract`'s
-                    # uncharged `_ask_contract_fix` re-ask ladder, exactly
-                    # like `_step_generic_hat`'s sites 1/2 (tasks 003/004).
-                    # Attempt 0 reuses THIS already-completed work
-                    # iteration's own final line -- no extra hat call, no
-                    # double-charge.
-                    event_loop = asyncio.get_running_loop()
-
-                    def respond(attempt: int, prior_errors: list[str] | None) -> str | None:
-                        if attempt == 0:
-                            return worker_final_text
-                        raw, _usage = asyncio.run_coroutine_threadsafe(
-                            self._ask_contract_fix("worker", prior_errors or [],
-                                final_text=result.final_text),
-                            event_loop).result()
-                        return last_nonblank_line(raw)
-
-                    enforcement = await asyncio.to_thread(
-                        contract_enforcement.enforce_contract,
-                        "worker", respond,
-                        max_retries=self.cfg.contract_retry_max,
-                        state=self.run,
-                        extra_validate=lambda p: self._apply_unsatisfiable_report(p),
-                    )
-                    if enforcement.ok:
-                        self._record_worker_iteration_verdict(
-                            worker_iter_n, "unsatisfiable", assigned_id)
-                        tasks_after = self.run.read_tasks()
-                        stagnant = 0
-                        contract_progress = True
-                        if any(task_is_actionable(t)
-                               for t in tasks_after.get("tasks", [])):
-                            self._advance("worker", "worker",
-                                         "unsatisfiable_targeted_replan")
-                            dispatch_outcome = "continue"
-                        else:
-                            verdict_ready = True
-                            guard_ready = "unsatisfiable_and_nothing_left"
-                            dispatch_outcome = "break"
-                    # Task 005 (requirement C, qualified as task 003 settled
-                    # it -- but here the ladder's exhaustion is NEVER read
-                    # as the reason this run ends, budget or not, because
-                    # this method's own `while self.budget_left():` loop
-                    # already owns that decision independently a few lines
-                    # below, exactly as it already does for an ordinary
-                    # `"no_verdict"` reply): an exhausted ladder here takes
-                    # the declared `T("worker", "no_verdict_yet")` self-loop
-                    # -- no `_advance` call (undeclared/no-op, same as the
-                    # ordinary no-verdict path just below), no
-                    # `self._abort_reason`, no early `return`. It simply
-                    # falls through to this pass's ordinary stagnation
-                    # bookkeeping below, exactly as a genuine `"no_verdict"`
-                    # reply would -- `enforce_contract` already emitted the
-                    # `contract.violation`/`contract.agent_fault` events for
-                    # the record.
-                elif verdict == "complete":
+                if verdict == "complete":
                     # v0.13 task 006 (#92 site 4): same shape as site 3
                     # (task 005, unsatisfiable) -- a schema violation or an
                     # illegal `_apply_worker_completion_report` (task_id
@@ -15947,12 +15876,13 @@ class LoopSupervisor:
                         "worker", respond,
                         max_retries=self.cfg.contract_retry_max,
                         state=self.run,
-                        extra_validate=lambda p: (
-                            transitions.worker_completion_report_errors(p)
-                            or self._apply_worker_completion_report(
-                                p, assigned_id)),
+                        extra_validate=lambda p: self._petition_or(
+                            p, assigned_id, lambda p: (
+                                transitions.worker_completion_report_errors(p)
+                                or self._apply_worker_completion_report(
+                                    p, assigned_id))),
                     )
-                    if enforcement.ok:
+                    if enforcement.ok and self._petition_filed is None:
                         self._record_worker_iteration_verdict(
                             worker_iter_n, "complete", assigned_id,
                             final_text=result.final_text)
@@ -15992,7 +15922,7 @@ class LoopSupervisor:
                     # done in the same breath) and nothing outstanding in
                     # the freshly re-read plan (the semantic check,
                     # `_outstanding_for_completion`). Same ladder shape as
-                    # "unsatisfiable"/"complete" above: a schema violation
+                    # "complete" above: a schema violation
                     # or an illegal claim is carried back to the SAME
                     # worker through `contract_enforcement.enforce_
                     # contract`'s uncharged `_ask_contract_fix` re-ask
@@ -16065,10 +15995,12 @@ class LoopSupervisor:
                         "worker", respond,
                         max_retries=self.cfg.contract_retry_max,
                         state=self.run,
-                        extra_validate=lambda p: self._apply_worker_plan_complete_report(
-                            p, assigned_id, tasks_after),
+                        extra_validate=lambda p: self._petition_or(
+                            p, assigned_id,
+                            lambda p: self._apply_worker_plan_complete_report(
+                                p, assigned_id, tasks_after)),
                     )
-                    if enforcement.ok:
+                    if enforcement.ok and self._petition_filed is None:
                         # Nothing was, or could be, applied to tasks.json
                         # by this verdict (unlike "complete"/"unsatisfiable"
                         # above) -- the claim IS the whole-plan conclusion,
@@ -16109,8 +16041,7 @@ class LoopSupervisor:
                             "and the forced split it owes never arrived"))
                 elif verdict == "deferred":
                     # v0.20 task 021 (PRD requirement C.1, #156): same
-                    # ladder shape as "unsatisfiable"/"complete"/
-                    # "plan_complete" above -- a schema violation or an
+                    # ladder shape as "complete"/"plan_complete" above -- a schema violation or an
                     # illegal `_apply_worker_deferred_report` (no task
                     # assigned, a blank/unparseable `until`, a blank
                     # `reason`) is carried back to the SAME worker through
@@ -16135,18 +16066,19 @@ class LoopSupervisor:
                         "worker", respond,
                         max_retries=self.cfg.contract_retry_max,
                         state=self.run,
-                        extra_validate=lambda p: self._apply_worker_deferred_report(
-                            p, assigned_id),
+                        extra_validate=lambda p: self._petition_or(
+                            p, assigned_id,
+                            lambda p: self._apply_worker_deferred_report(
+                                p, assigned_id)),
                     )
-                    if enforcement.ok:
+                    if enforcement.ok and self._petition_filed is None:
                         # The reorder just applied is a genuine `tasks.json`
                         # write -- progress, not the silence the stagnation
                         # guard exists to catch (PRD: "never counts as
                         # stagnation") -- and it never touched
                         # `progressBudget` at all (PRD: "never spends the
                         # task's budget"), so there is nothing further to
-                        # exempt beyond resetting `stagnant` here, exactly
-                        # like the unsatisfiable route's own reset.
+                        # exempt beyond resetting `stagnant` here.
                         self._record_worker_iteration_verdict(
                             worker_iter_n, "deferred", assigned_id)
                         tasks_after = self.run.read_tasks()
@@ -16167,8 +16099,7 @@ class LoopSupervisor:
                                      "worker_deferred_reordered")
                         # `continue`s the OUTER `while self.budget_left():`
                         # loop directly -- skipping this pass's ordinary
-                        # post-iteration bookkeeping entirely, the same as
-                        # `unsatisfiable_targeted_replan` above -- so the
+                        # post-iteration bookkeeping entirely, so the
                         # very next pass re-runs `scheduler.select_next_
                         # task`, which now sees this task carrying
                         # `deferredUntil` and offers whatever independent
@@ -16185,26 +16116,16 @@ class LoopSupervisor:
                 elif schema_errors:
                     # v0.13 task 007 (#92 site 5, the LAST cutover): a
                     # `verdict` the schema itself rejects -- not
-                    # "unsatisfiable" or "complete" above, and not the
+                    # "complete" above, and not the
                     # valid "no_verdict" either (an unknown enum value,
                     # an unexpected extra field, ...) -- is no longer an
                     # immediate abort; it goes through the exact same
                     # `contract_enforcement.enforce_contract` re-ask
                     # ladder as sites 1-4. Attempt 0 reuses THIS already-
                     # completed work iteration's own final line -- no
-                    # extra hat call, no double-charge. No
-                    # `extra_validate` here: this branch's only failure
-                    # mode IS the schema check `enforce_contract`'s own
-                    # `parse_response` already performs -- unlike
-                    # "unsatisfiable"/"complete" there is no semantic
-                    # task-application layered on top of it, so there is
-                    # nothing further for this branch to apply even on a
-                    # successful repair: a corrected reply is treated
-                    # exactly like an ordinary "no_verdict" reply (nothing
-                    # to apply this iteration) rather than re-dispatched
-                    # into the unsatisfiable/complete branches above,
-                    # which this generic site has no way to re-enter
-                    # without a second retry loop (fact 16/#65).
+                    # extra hat call, no double-charge. A repaired reply
+                    # that petitions is filed in the ladder; any other goes
+                    # once more through this chain (task 008, below).
                     event_loop = asyncio.get_running_loop()
 
                     def respond(attempt: int, prior_errors: list[str] | None) -> str | None:
@@ -16221,13 +16142,15 @@ class LoopSupervisor:
                         "worker", respond,
                         max_retries=self.cfg.contract_retry_max,
                         state=self.run,
+                        extra_validate=lambda p: self._petition_or(
+                            p, assigned_id, lambda _: []),
                     )
                     # Task 008 (requirement B.2, #128): a REPAIR here --
                     # `enforcement.ok` and this is still the first pass
                     # (`reentries < 1`) -- is re-dispatched into the SAME
                     # if/elif chain above, once, with the repaired
                     # payload/verdict in hand, so a repaired `"complete"`/
-                    # `"unsatisfiable"`/`"plan_complete"` is applied by the
+                    # `"plan_complete"` is applied by the
                     # branch that actually owns it (each of those branches
                     # keeps its own cross-checks -- this does not bypass
                     # any of them). `proposed_split_tasks` is re-derived
@@ -16254,12 +16177,7 @@ class LoopSupervisor:
                     if (enforcement.ok and reentries < 1
                             and enforcement.payload is not None):
                         reentries += 1
-                        payload = enforcement.payload
-                        verdict = payload.get("verdict")
-                        worker_final_text = json.dumps(payload)
-                        proposed_split_tasks = (
-                            payload.get("proposed_tasks")
-                            if isinstance(payload, dict) else None)
+                        settle(enforcement.payload)
                         continue
                 # verdict == "no_verdict": nothing to apply this iteration.
                 break
@@ -16268,6 +16186,12 @@ class LoopSupervisor:
                   continue
               if dispatch_outcome == "break":
                   break
+
+            if self._petition_filed is not None:
+                self._record_worker_iteration_verdict(
+                    worker_iter_n, "petition", assigned_id)
+                tasks_after = self.run.read_tasks()
+                contract_progress = True
 
             if self.cfg.vigilant:
                 # Task 020 (requirement F bullet 4): the vigilant claim
@@ -16630,7 +16554,8 @@ class LoopSupervisor:
                 verdict_ready = True
                 guard_ready = "blocked_with_failures"
                 break
-            leftover = self._leftover_petitions(tasks_after) if stagnant else []
+            leftover = (self._leftover_petitions(tasks_after)
+                        if stagnant or self._petition_filed is not None else [])
             if leftover:
                 # PRD v0.42 requirement B.1: a plan finished but for
                 # unsettled petitions has nothing a worker iteration can

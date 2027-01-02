@@ -463,12 +463,16 @@ def _defer_then_fix_dies(clock, **extra):
                              "successCriteria": "it is fixed"}], **extra))
 
     def worker(sup, prompt):
+        if not any(t["status"] in ("pending", "in-progress")
+                   for t in sup.run.read_tasks()["tasks"]):
+            return _ok(json.dumps({"verdict": "plan_complete"}))
         tid = _assigned(prompt)
         seen.append(tid)
         if tid == FIX:
-            return _ok(json.dumps({
-                "verdict": "unsatisfiable", "task_id": FIX,
-                "reason": "the fix cannot be made as written"}))
+            doc = sup.run.read_tasks()
+            next(t for t in doc["tasks"] if t["id"] == FIX)["status"] = "skipped"
+            sup.run.write_tasks(doc)
+            return _ok(json.dumps({"verdict": "no_verdict"}))
         return _complete(tid)
 
     return {"worker": [defer, worker, worker], "review": [_verified]}, seen

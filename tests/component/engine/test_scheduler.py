@@ -16,6 +16,7 @@ import json
 import pytest
 from tests.conftest import STUB_PI, LiveRun  # noqa: F401
 from tests.flowlib import wait_engine_exit
+from tests.parklib import ParkedRun, task
 
 
 @pytest.fixture
@@ -78,18 +79,14 @@ def test_fieldless_schema_behaves_sequentially(engine_factory):
 
 
 def test_blocked_by_failed_dependency_surfaced_as_a_named_fault_not_ground_against(
-        engine_factory):
+        tmp_path, monkeypatch, capsys):
     """A pending task whose dependsOn names a dead (failed/skipped) task can
     never become unblocked; the worker must make progress on the other,
     viable task instead of grinding against it.
 
-    Task 120 (#60): the planner's contract now rejects a task that smuggles
-    its own `status`, so "already failed at plan time" is no longer
-    reachable through STUB_TASKS_JSON -- task 001 instead becomes genuinely
-    dead via a real worker `verdict: "unsatisfiable"` report
-    (STUB_UNSATISFIABLE_TASK_IDS), which the harness applies as `skipped`,
-    itself one of `state.TASK_DEPENDENCY_DEAD_STATUSES` -- the scheduler
-    treats a `skipped` ancestor exactly as dead as a `failed` one.
+    Task 001 is dead when the run starts: `skipped`, itself one of
+    `state.TASK_DEPENDENCY_DEAD_STATUSES` -- the scheduler treats a `skipped`
+    ancestor exactly as dead as a `failed` one.
 
     Task 007 (requirement D, #99) changed what happens once 003 completes
     and 001 is skipped: task 002 is then the ENTIRE actionable remainder,
@@ -107,34 +104,22 @@ def test_blocked_by_failed_dependency_surfaced_as_a_named_fault_not_ground_again
     remainder case. The stronger, new claim is checked directly on the
     fault's own EVENT payload instead of grepping a message string.
     """
-    tasks = [
-        {"id": "001", "title": "cannot be satisfied as written",
-         "successCriteria": "c1"},
-        {"id": "002", "title": "blocked forever on 001", "successCriteria": "c2",
-         "dependsOn": ["001"]},
-        {"id": "003", "title": "viable, unblocked", "successCriteria": "c3"},
-    ]
-    e = engine_factory(job={"on_complete": "idle", "max_approaches": 1},
-                       stub_env={"STUB_TASKS_JSON": json.dumps(tasks),
-                                 "STUB_UNSATISFIABLE_TASK_IDS": "001"})
-    e.wait_api()
-    # Only 003 is workable; 002 stays pending forever (blocked), 001 ends
-    # skipped (dead in its own right). Once 003 is done, 002 is the whole
-    # actionable remainder and it is doomed: an `unreachable` dead end, which
-    # is never reviewed. With no resolver to offer anything the run parks
-    # for the operator.
-    status = e.wait_state(("awaiting_input", "failed", "succeeded", "aborted"),
-                          timeout=60)
+    run = ParkedRun(tmp_path, monkeypatch, capsys, [
+        task("001", "skipped"), task("002", "pending", "001"), task("003")])
+    # Only 003 is workable; 002 stays pending forever (blocked). Once 003 is
+    # done, 002 is the whole actionable remainder and it is doomed: an
+    # `unreachable` dead end, which is never reviewed: the run parks for the
+    # operator.
+    assert run.drive() is None
+    [status] = run.parks
     assert status["state"] == "awaiting_input", status
     assert status["inputQuestion"]["kind"] == "dead_end"
-    final_tasks = {t["id"]: t["status"]
-                   for t in json.loads((e.run_dir / "tasks.json").read_text())["tasks"]}
-    assert final_tasks["003"] == "completed"
-    assert final_tasks["002"] == "pending"  # never unblocked, never ground against
-    assert final_tasks["001"] == "skipped"
+    assert run.statuses() == {
+        "001": "skipped",
+        "002": "pending",  # never unblocked, never ground against
+        "003": "completed"}
 
-    events = [json.loads(line) for line in
-              (e.run_dir / "events.jsonl").read_text().splitlines() if line.strip()]
+    events = run.events()
     fault_events = [ev for ev in events
                     if ev.get("type") == "log" and "doomedTaskIds" in ev]
     assert len(fault_events) == 1, fault_events
@@ -145,4 +130,4 @@ def test_blocked_by_failed_dependency_surfaced_as_a_named_fault_not_ground_again
     assert "review" not in phases  # an unreachable plan is never reviewed (v0.41 A)
     # never ground through three no-progress worker iterations first -- the
     # fault fires on the very first pass with nothing selectable.
-    assert phases.count("worker") <= 2, phases  # 001's report, then 003's
+    assert phases.count("worker") <= 1, phases  # 003's

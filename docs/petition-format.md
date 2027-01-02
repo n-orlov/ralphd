@@ -7,7 +7,30 @@ against something arithmetically certain to stay red. This is requirement C
 this format is part of lands as `docs/review-economics.md` (requirement D of
 the same PRD).
 
+## What filing one does
+
+A worker files a petition in its report on the task it was assigned, in one of
+two ways: the `petition` field (`obligation`, `type`, `evidence`) beside any
+verdict, or the verdict `unsatisfiable`, which petitions about the whole task.
+Nothing else files one: text in a file is no petition. In one write the engine
+
+- gives the petition an id: `P1`, `P2` and so on, in the order of filing in the
+  run, the same after a restart and a resume, and never used again;
+- adds its record to `petitions` in the run's `tasks.json`: `id`, `approach`,
+  `task`, `obligation`, `type`, `evidence`, `state` (`open`, or what settled it)
+  and `filedAt`;
+- moves the task to `petitioned`. The petition wins over a `complete`, a split or
+  a deferral in the same report, the task's commits stay, and no task is skipped.
+
+It then wakes the run's supervisor once (`petition.filed`, a callback
+`input_needed` with the reason `petition` and the task), and the run goes on
+with every other task. Nothing works on the petitioned task until the petition
+is settled.
+
 ## Where the file lives
+
+The petitions file is written from those records, for the judges to read.
+
 
 **Task 065 (requirement N.6, #150): the run dir, not the workspace tree.**
 The engine's own writer (`engine.petitions.file_worker_petition`) and its
@@ -54,7 +77,9 @@ question); the engine files nothing in the worker's name.
 Each petition is its own section in that file, headed by the obligation it
 names — a PRD requirement letter or a Definition-of-done item, quoted or
 referenced precisely enough that a reader can find the exact clause without
-guessing. A petition may be filed **once per obligation**. Filing a second
+guessing. A task petitions **once per obligation**: a second one is put back to
+the worker, not filed. Two tasks can each petition about the same requirement.
+In a file without the engine's ids (an older run's, or one in the workspace) a second
 petition against an obligation that already has one — regardless of whether
 the first was adjudicated yet — is a duplicate, and a duplicate is a
 **blocking finding** in review's verdict, not a residual one. The same rule
@@ -70,6 +95,7 @@ Every petition section states, at minimum:
    unachievable, quoted or cited precisely. A petition about a task's own
    criteria opens it with `task <id>:`, then the clause.
 2. **Type** — exactly one of the five values below.
+   The engine writes `unsatisfiable` for a petition about a whole task.
 3. **Evidence** — concrete, checkable support for the claim (a command's
    output, a missing capability in this sandbox, a contradiction between two
    named clauses, an external fact outside the run's control). A petition

@@ -1637,7 +1637,7 @@ _REVIEW_ROUTE_DOCS = _ROUTING_DOCS + ("docs/tutorial.md",)
 _REVIEW_ROUTE = re.compile(
     r"(?:goes|go|routed|routes|routing|straight|hands the run|(?<!re-)enters|leave for) "
     r"(?:straight )?(?:to |into )?(?:`review`|review\b)"
-    r"|`(?:petition_held_no_task_bound|blocked_with_failures|unsatisfiable_and_nothing_left)`",
+    r"|`(?:petition_held_no_task_bound|blocked_with_failures)`",
     re.I)
 _BLOCKED_EXCLUSION = re.compile(
     r"blocked task|unreachable|blocked behind|waiting behind|no task blocked|"

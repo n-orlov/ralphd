@@ -2,9 +2,7 @@
 impossibility declaration -- a worker names the obligation (a requirement
 letter, a DoD item, or its own task's criterion clause), the petition TYPE
 (`petitions.PETITION_TYPES`) and the EVIDENCE, and the ENGINE -- never the
-worker -- writes/validates the filing into the wave's own
-`artifacts/reports/<wave>-petitions.md`, in `docs/petition-format.md`'s
-field shape, refusing a second declaration against an obligation already
+worker -- writes/validates the filing, refusing a second declaration against an obligation already
 filed instead of filing it.
 
 Task 005 PART 1 (requirement A.1's missing wiring, #114) closes task 004's
@@ -36,8 +34,9 @@ independent of the verdict value):
   worker semantic channel in this tree already uses (`transitions.
   worker_unsatisfiable_report_errors`'s own sibling, `transitions.
   worker_petition_report_errors`) -- re-asked, never filed;
-- a duplicate declaration against an obligation that already has one is
-  refused the same way, and the original filing is left untouched.
+- a duplicate declaration of a task against an obligation that it already
+  petitioned about is refused the same way, and the original filing is left
+  untouched.
 """
 
 from __future__ import annotations
@@ -201,10 +200,11 @@ def test_a_valid_declaration_is_filed_exactly_once_via_real_step_worker(
     # Only ONE attempt was needed -- a valid declaration is never re-asked.
     assert sup.runner.calls == 1  # type: ignore[attr-defined]
 
-    # The task this worker iteration was assigned is untouched by the
-    # petition side channel -- filing a petition is not a task-status move.
-    task = run.read_tasks()["tasks"][0]
-    assert task["status"] == "in-progress"
+    # v0.46: the petition parks the task this iteration was assigned.
+    doc = run.read_tasks()
+    assert doc["tasks"][0]["status"] == "petitioned"
+    assert [(r["id"], r["obligation"]) for r in doc["petitions"]] == [
+        ("P1", obligation)]
 
 
 # ---------------------------------------------------------------------------
@@ -257,23 +257,20 @@ def test_a_malformed_declaration_is_reasked_not_filed_via_real_step_worker(
 
 def test_a_duplicate_declaration_is_refused_not_filed_via_real_step_worker(
         tmp_path, monkeypatch):
-    """Task 008 (requirement H): the ORIGINAL filing is seeded through
-    `run=run` -- the only write path `file_worker_petition` still has --
-    rather than a bare call with no run handle, which now refuses outright
-    (requirement H, no workspace-tree fallback). The workspace's own
-    `petitions_file` stays a pure decoy here, proving the whole flow --
-    seed AND the real worker step's own duplicate refusal -- never touches
-    it (task 065, requirement N.6).
+    """The first filing of this task is on record, and the task was given
+    back to the worker. The workspace's own `petitions_file` stays a pure
+    decoy here: the refusal never touches it (task 065, requirement N.6).
     """
     sup, run, workspace = _worker_sup(tmp_path, "duplicate")
     petitions_file = _make_petitions_file(workspace)
     before = petitions_file.read_text()
     obligation = "Requirement Y: exact same obligation text every time"
 
-    first_errors = petitions.file_worker_petition(
-        workspace, obligation, "environmental", "the first filing's evidence",
-        run=run)
-    assert first_errors == []
+    doc = run.read_tasks()
+    first = petitions.file_petition(
+        doc, approach=1, task_id="1", obligation=obligation,
+        ptype="environmental", evidence="the first filing's evidence")
+    run.write_tasks(doc)
 
     dup_text = _petition_payload(obligation, "temporal",
                                  "a second attempt at the same obligation")
@@ -290,15 +287,13 @@ def test_a_duplicate_declaration_is_refused_not_filed_via_real_step_worker(
 
     asyncio.run(sup._step_worker())
 
-    # The ladder re-asked over the refusal -- every attempt reached the
-    # write path (which refused, every time) and the ladder still ran out.
+    # The ladder re-asked over the refusal, and ran out.
     assert sup.runner.calls == sup.cfg.contract_retry_max + 1  # type: ignore[attr-defined]
-    assert len(calls) == sup.cfg.contract_retry_max + 1
+    assert calls == []
 
-    parsed = petitions.parse_petitions(run.petitions_file.read_text())
     # Still exactly the one, original filing -- the duplicate never landed.
-    assert len(parsed) == 1
-    assert parsed[0]["type"] == "environmental"
-    assert parsed[0]["evidence"] == "the first filing's evidence"
+    doc = run.read_tasks()
+    assert doc["petitions"] == [first]
+    assert doc["tasks"][0]["status"] == "in-progress"
     # the workspace's tracked wave file was never touched either.
     assert petitions_file.read_text() == before

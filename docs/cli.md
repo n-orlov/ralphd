@@ -2582,8 +2582,7 @@ A **`verified_unchanged` question** (`inputQuestion.kind: verified_unchanged`,
 on when it would be dispatched on the review state key (workspace HEAD plus the
 sorted `(task id, status, settled)` triples) a deferred VERIFIED already judged,
 whichever of the `worker -> review` edges (`verdict_ready`,
-`blocked_with_failures`, `petition_held_no_task_bound`,
-`unsatisfiable_and_nothing_left`) entered it; a plan that holds a blocked task takes
+`blocked_with_failures`, `petition_held_no_task_bound`) entered it; a plan that holds a blocked task takes
 none of them (it is an `unreachable` dead end, never reviewed). The final peer verdict gate parks the
 same way (`judge: verdict_gate`) when it would be dispatched on the key its own
 earlier verdict judged, whatever the budget now allows: the key is compared
@@ -6395,6 +6394,7 @@ nothing.
 |---|---|---|---|
 | `input_needed` | from the park, below | `input.parked` | the run waits for an answer. Not when `timeoutAtPark` is true |
 | `input_needed` | `reminder` | `input.reminder` | each such event: the run is [still parked](#reminders-of-a-parked-run). `items` names what waits |
+| `input_needed` | `petition` | `petition.filed` | each such event: a worker petitioned about its task, which `task` names. The run is not parked: that task waits for your ruling and the others go on, see [below](#a-petition-wakes-you-at-once) |
 | `input_needed` | `declared`, `operator_files`, `long_wait` | `deferred_wait.operator_needed`, by `reason` (`declared`, `operator_files`, `long_wait`) | each such event. The run is not parked, see [below](#a-wait-that-is-not-a-park) |
 | `task_failed` | none; `task` names it | `task` with `newStatus: "failed"` | each such event |
 | `plan_rejected` | `peer_plan_review` | `plan_review.rejected` | each such event |
@@ -6415,6 +6415,14 @@ nothing.
   listed. The value itself is never delivered. A `state` event with a value the table does
   not name meets no row. `dead_end.detected` is not in the table: the park of a dead end
   wakes you, its detection does not.
+- <a id="a-petition-wakes-you-at-once"></a>**A petition wakes you at once.** A worker that finds its task impossible as
+  written petitions (`petition` in its report, or the verdict `unsatisfiable`). The task
+  becomes `petitioned`, no iteration works on it, and the run goes on with the others, so
+  `ralphctl answer` has nothing to answer. The petition has an id (`P1`, `P2`, ... in the
+  order of filing, never used again in the run) and stands with its obligation, type and
+  evidence under `petitions` in the run's `tasks.json`. Rule on the task with
+  [`ralphctl amend`](#ralphctl-amend-run-id-task-id): `--waive`, `--reopen --file F` with
+  new criteria, or `--status validated|skipped`.
 - <a id="a-wait-that-is-not-a-park"></a>**A wait for a deferred task is not a parked run.** The reasons `declared` (the worker
   said the task waits for a person), `operator_files` (its condition looks for a steer, a
   ruling or an amendment) and `long_wait` (idle for 6 hours, which need not mean that you

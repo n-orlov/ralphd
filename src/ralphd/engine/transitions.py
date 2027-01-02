@@ -230,32 +230,16 @@ TABLE: dict[str, tuple[Transition, ...]] = {
         # `petition_held_this_pass` in loop.py) turn into an unbounded
         # spend of the run's own iteration budget.
         T("review", "petition_held_no_task_bound"),
-        # Task 025 (requirement H, #63): a worker's `verdict: "unsatisfiable"`
-        # report is a state change (the named task moves to `skipped`,
-        # `unsatisfiableReason` recorded on its record) the moment the
-        # harness applies it -- so it is progress, not the silence the
-        # stagnation guard exists to catch. Two declared outcomes, chosen
-        # by whether anything else is still actionable once that one task is
-        # off the table: other work left keeps the SAME approach and the
-        # worker loop simply continues (a targeted replan of that one task
-        # -- worker.md's own carve-a-new-task/skip escape hatch handles the
-        # follow-up, on a LATER iteration, same as it already does for a
-        # `failed` task); nothing left routes to review for a verdict, same
-        # reasoning as `blocked_with_failures` just above.
-        T("worker", "unsatisfiable_targeted_replan"),
-        T("review", "unsatisfiable_and_nothing_left"),
         # v0.20 task 021 (PRD requirement C.1, #156): a worker's `verdict:
         # "deferred"` report -- the task moves BEHIND every runnable task
         # (back to `pending`, with `deferredUntil` recorded) rather than
         # absorbing further iterations on it right now. This is a real
         # `tasks.json` write the moment the harness applies it, so it is
         # progress, not the silence the stagnation guard exists to catch
-        # (`stagnant` resets to 0) -- but, unlike `unsatisfiable_targeted_
-        # replan` just above, it never spends the deferred task's own
+        # (`stagnant` resets to 0), and it never spends the deferred task's own
         # `progressBudget` either: deferring is a reorder, not an attempt.
-        # A worker self-loop, same shape as the unsatisfiable route just
-        # above: the SAME approach continues, the scheduler picks whatever
-        # independent task is next in line.
+        # A worker self-loop: the SAME approach continues, the scheduler picks
+        # whatever independent task is next in line.
         T("worker", "worker_deferred_reordered"),
         # v0.46: three iterations without progress, and a `superseded`
         # parent's split child spending its own progress budget, park the run
@@ -1233,12 +1217,17 @@ TASK_STATUS_TABLE: dict[str, tuple[str, ...]] = {
     # spent `progressBudget` is not a verification concern), so the
     # vigilant delta below re-states it rather than dropping it when it
     # overwrites this whole tuple.
-    "in-progress": ("completed", "failed", "skipped", "superseded"),
+    # v0.46: `petitioned` is the engine's too, when the worker's report holds
+    # a petition (`petitions.file_petition`), in every variant. The two
+    # statuses below that carry it are for a petition that an older engine
+    # left open (`petitions.adopt_older_petitions`).
+    "in-progress": ("completed", "failed", "skipped", "superseded",
+                    "petitioned"),
     # a task a worker iteration can still act on (state.TASK_ACTIONABLE_
     # STATUSES) may be judged unmeetable and relabelled `skipped`, or may
     # simply be picked back up -- same rule as `pending`/`in-progress`
     # holds for `validation-failed`.
-    "validation-failed": ("in-progress", "failed", "skipped"),
+    "validation-failed": ("in-progress", "failed", "skipped", "petitioned"),
     # Unreachable in the non-vigilant variant: nothing in the base table
     # ever targets these two, they exist only so `TASK_STATUSES`/successors
     # are enumerable for both variants from the one inventory.
@@ -1288,14 +1277,15 @@ TASK_STATUS_VIGILANT_DELTA: dict[str, tuple[str, ...]] = {
     # `progressBudget` is not a verification concern and forces the split
     # identically in both variants (v0.20 requirement B.1, #156).
     "in-progress": ("awaiting-validation", "failed", "skipped",
-                    "superseded"),
+                    "superseded", "petitioned"),
     # verify's own verdict: `validated` is the vigilant terminal, a
     # negative verdict loops to `validation-failed` for a retry, and an
     # exhausted validation budget (`state.VALIDATION_ATTEMPT_LIMIT`) may
     # force straight to `failed` from here in one disk write
     # (`_verify_task`'s own sequencing: `validation-failed` is set in memory
     # first, then overwritten before the single write lands).
-    "awaiting-validation": ("validated", "validation-failed", "failed"),
+    "awaiting-validation": ("validated", "validation-failed", "failed",
+                            "petitioned"),
     # v0.23 requirement B.3 (#221, task 007) declared the un-reopen edge's
     # vigilant target here, as a `pending` entry replacing the base
     # table's. Cure-01-05 (PRD requirement B.3/B.4, F05, #221) REMOVED
@@ -1519,6 +1509,12 @@ def task_status_report_errors(payload: Any, current_status: str, vigilant: bool,
         return ["task_status: 'superseded' is applied by the harness itself "
                 "at a forced split (a spent progressBudget); a hat never "
                 "reports it -- carry the split in `proposed_tasks` instead"]
+    if (target == "petitioned" and current_status != target
+            and not allow_un_reopen_restore
+            and not (operator_ruling and cure_reopened)):
+        return ["task_status: 'petitioned' is applied by the harness itself "
+                "when a worker petitions about its own assigned task (the "
+                "`petition` field, or the verdict `unsatisfiable`)"]
     # Cure-01-05-2 (PRD requirement B.3/B.4, F05, #221): the un-reopen
     # edge is an ENGINE reconciliation of a genuinely reopened record to
     # its own persisted pre-reopen status (`preCureStatuses`) -- never a
@@ -2214,10 +2210,8 @@ MIDRUN_REVIEW_SCHEMA: dict = {
 # validation (`contracts.validate_payload`, the only SCHEMA validator, fact
 # 16/#65), same split `task_status_report_errors` above already uses. A
 # `verdict: "unsatisfiable"` claim with no `task_id` or no `reason` names
-# nothing a reviewer or a later worker iteration could act on -- it is not a
-# report at all, and `_step_worker` treats a non-empty return here exactly
-# like a schema violation (a contract violation, ending the run loudly
-# rather than silently taking the claim anyway).
+# nothing the supervisor could rule on, and `_step_worker` puts it back to the
+# worker. An accepted one is a petition about the whole task (v0.46).
 # ---------------------------------------------------------------------------
 
 
@@ -2240,6 +2234,26 @@ def worker_unsatisfiable_report_errors(payload: Any) -> list[str]:
         errors.append(
             "verdict 'unsatisfiable' requires a non-empty reason")
     return errors
+
+
+def is_petition_report(payload: Any) -> bool:
+    """Whether a worker's report petitions about its task: in the `petition`
+    field beside any verdict, or as the verdict `unsatisfiable`, which is a
+    petition about the whole task."""
+    return isinstance(payload, dict) and (
+        "petition" in payload or payload.get("verdict") == "unsatisfiable")
+
+
+def without_petitioned_task(payload: dict, task_id: str | None) -> dict:
+    """What is left to apply of a report that petitioned about `task_id`: its
+    parts about other tasks and the debt ledger. An accepted petition wins over
+    all that it says about that task."""
+    kept = ["proposed_task_updates", "debt_resolved"]
+    if ("task_status" in payload and payload.get("verdict") != "unsatisfiable"
+            and payload.get("task_id") != task_id):
+        kept += ["task_status", "task_id", "justification"]
+    return {"verdict": "no_verdict",
+            **{key: payload[key] for key in kept if key in payload}}
 
 
 # ---------------------------------------------------------------------------

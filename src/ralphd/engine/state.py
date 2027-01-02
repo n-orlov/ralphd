@@ -12508,10 +12508,13 @@ def task_totals_zero() -> dict:
 # own call sites, `engine/loop.py`) -- spelled once here so a task detail
 # view's label can never disagree with which field on events.jsonl it read.
 # Not exhaustive of every future extra a "task" event might carry: a
-# transition whose event has none of these three keys gets no cause at all,
+# transition whose event has none of these keys gets no cause at all,
 # which is exactly what I.1 means by "where recorded" -- never an invented
 # label for a transition nothing on disk explains.
 def _task_transition_cause(event: dict) -> str | None:
+    petition = event.get("petitionId")
+    if isinstance(petition, str) and petition:
+        return f"worker: petition {petition}"
     reason = event.get("unsatisfiableReason")
     if isinstance(reason, str) and reason:
         return f"worker: unsatisfiable ({reason})"
@@ -13680,6 +13683,7 @@ class RunDir:
         `read_tasks`/`read_tasks_result` below read only the protected copy.
         """
         self._report_external_edit()
+        self._keep_petitions(data)
         self._forget_answered_tasks(data)
         at_commit = (self._tasks_write_hook(data)
                      if self._tasks_write_hook is not None else None)
@@ -13722,6 +13726,17 @@ class RunDir:
             phase = plan_phase_status(data)
             if self.read_status().get("planPhase", _MISSING) != phase:
                 self.update_status()
+
+    def _keep_petitions(self, data: dict) -> None:
+        """The run's petitions outlive every plan: a document without them
+        gets those on record. A plan that an engine before 0.46 wrote has no
+        such key, which tells the next start that they have no records yet."""
+        from . import petitions
+        if petitions.PETITIONS_KEY not in data:
+            kept = self.read_tasks_result(persist=False).doc.get(
+                petitions.PETITIONS_KEY)
+            if kept is not None:
+                data[petitions.PETITIONS_KEY] = kept
 
     def _report_external_edit(self) -> None:
         """PRD v0.42 B.3.2: immediately before `write_tasks` refreshes an

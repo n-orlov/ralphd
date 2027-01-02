@@ -7,7 +7,9 @@ The path, end to end, with the engine doing every write:
 1. a worker iteration DECLARES a structured impossibility petition on the
    contract's `petition` field alongside its ordinary `verdict: "complete"`
    (`STUB_WORKER_PETITION`) -- the worker never writes the filing itself;
-2. the engine turns those three declared strings into a tracked filing in
+2. the engine parks the task (`petitioned`: the petition wins over the
+   `complete`), goes on with the next one, and turns those three declared
+   strings into a tracked filing in
    the RUN dir's own `petitions.md` (task 065, requirement N.6, #150) --
    never a workspace file under `artifacts/reports/` -- in `docs/petition-
    format.md`'s field shape;
@@ -41,7 +43,7 @@ from tests.event_wait import scaled
 from tests.flowlib import (assert_step_sequence, events_of, flow_steps,
                                  status, wait_engine_exit)
 
-OBLIGATION = "requirement Z.9: mint a token from the sealed vault"
+OBLIGATION = "Task 001: task 1"   # the whole task: what review is put for it
 PETITION = {
     "obligation": OBLIGATION,
     "type": "environmental",
@@ -125,6 +127,17 @@ PETITION_PATH_STEPS = [
     "signal:VERIFIED",
     "state:succeeded",
 ]
+# A refutation with a `substance` remedy fails the petitioned task and inserts
+# its cure: the worker does that first, and review looks once more.
+REFUTED_PATH_STEPS = [
+    *PETITION_PATH_STEPS[:-2],
+    "iteration:worker",
+    "iteration:worker",
+    "phase:review@1",
+    "iteration:review",
+    "verdict:review:verified@1",
+    *PETITION_PATH_STEPS[-2:],
+]
 
 
 def test_a_declared_petition_is_filed_and_a_refuted_ruling_is_written_back(
@@ -134,7 +147,7 @@ def test_a_declared_petition_is_filed_and_a_refuted_ruling_is_written_back(
     assert wait_engine_exit(run, timeout=scaled(60)) == 0, (
         "flow petition REFUTED: the engine did not exit 0")
 
-    assert_step_sequence(flow_steps(run), PETITION_PATH_STEPS,
+    assert_step_sequence(flow_steps(run), REFUTED_PATH_STEPS,
                          flow="flow petition REFUTED")
 
     text = _petition_file_text(run)

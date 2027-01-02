@@ -104,7 +104,9 @@ def test_no_new_lifecycle_edge_in_the_declared_task_status_table():
         "pending", "in-progress", "awaiting-validation", "validated",
         "validation-failed", "completed", "failed", "skipped", "petitioned",
         "superseded"}
-    assert vigilant["validation-failed"] == ("in-progress", "failed", "skipped")
+    # v0.46: `petitioned` is a petition's, not the ladder's
+    assert vigilant["validation-failed"] == (
+        "in-progress", "failed", "skipped", "petitioned")
 
 
 # ---------------------------------------------------------------------------

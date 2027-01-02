@@ -1,38 +1,13 @@
-"""Task 025 (requirement H, #63): a worker can report that a task's criteria
-cannot be satisfied AS WRITTEN, with a reason, through its contract -- and the
-stagnation guard stays honest about the other direction.
+"""Task 025 (requirement H, #63): the contract of a worker's report that a
+task's criteria cannot be satisfied AS WRITTEN, with a reason -- and the
+stagnation guard stays honest about the other direction. What an accepted report
+does (v0.46: it petitions about the whole task) is in
+`tests/component/engine/test_petition_filing.py`.
 
-Two acceptance halves, from `docs/prds/v0.9-declarative-loop.md`'s requirement
-H:
-
-* A worker's `verdict: "unsatisfiable"` report (`task_id` + `reason`, on the
-  contract's final JSON line -- `transitions.HAT_SCHEMAS["worker"]`) is applied
-  by the harness (`LoopSupervisor._apply_unsatisfiable_report`): the named task
-  moves to `skipped` with `unsatisfiableReason` recorded, in ONE write through
-  `RunState.write_tasks` (task 013's sole writer). That write is a genuine
-  state change, so it is progress, not the silence the stagnation guard exists
-  to catch (`stagnant` resets to 0). The table then routes deterministically
-  (`transitions.TABLE["worker"]`): other tasks still actionable keeps the SAME
-  approach (`unsatisfiable_targeted_replan`, a worker self-loop); nothing left
-  routes to `review` for a verdict (`unsatisfiable_and_nothing_left`), same
-  reasoning as the pre-existing `blocked_with_failures` guard.
-* A genuinely silent hat -- no report, no state change at all -- still fails
-  the approach after three (the pre-existing `stagnation_exhausted` guard,
-  proven here NOT to have gained an escape hatch from the new mechanism), and
-  the approach-failure event now names the outstanding tasks and their
-  statuses directly on the event payload (`outstandingTasks`), not just baked
-  into a message string a reader has to parse.
-
-Mutation cases (recorded in the commit message): dropping the
-`unsatisfiable_targeted_replan` self-loop and always routing to `review`
-instead would still pass every OTHER test in this module but fail
-`test_other_actionable_work_keeps_the_same_approach_and_the_worker_loop_continues`
-(the approach would bump / review would be entered a run early); dropping the
-semantic check in `transitions.worker_unsatisfiable_report_errors` would let a
-`reason`-less report through, failing
-`test_a_report_with_no_reason_is_a_contract_violation_and_aborts_loudly`;
-dropping the `outstandingTasks` field would fail
-`test_the_approach_failure_event_names_the_outstanding_tasks_on_its_payload`.
+* A malformed report is put back to the worker and moves nothing.
+* A genuinely silent hat -- no report, no state change at all -- still stagnates
+  after three iterations, and the event names the outstanding tasks and their
+  statuses directly on its payload (`outstandingTasks`).
 """
 
 from __future__ import annotations
@@ -41,12 +16,10 @@ import asyncio
 import json
 from pathlib import Path
 
-import pytest
 
 from ralphd.engine import transitions
-from ralphd.engine.config import JobConfig
 from ralphd.engine.loop import LoopSupervisor
-from ralphd.engine.runner import VERIFIED, IterationResult
+from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json
 from tests.conftest import scripted_supervisor
 
@@ -157,18 +130,6 @@ def test_an_unsatisfiable_report_needs_both_task_id_and_reason():
     assert blank_reason
 
 
-def test_the_table_declares_both_routes_for_worker():
-    """Requirement H: "the table routes deterministically to review or to a
-    targeted replan of that one task, keeping the approach" -- both edges are
-    real entries beside `worker`'s other guards, not something only
-    `loop.py` knows about."""
-    guards = transitions.guard_names("worker", vigilant=False)
-    assert "unsatisfiable_targeted_replan" in guards
-    assert "unsatisfiable_and_nothing_left" in guards
-    assert transitions.is_legal("worker", "worker", vigilant=False)
-    assert transitions.is_legal("worker", "review", vigilant=False)
-
-
 # -- the schema accepts the third verdict -----------------------------------
 
 
@@ -183,7 +144,7 @@ def test_the_worker_schema_accepts_unsatisfiable_with_task_id_and_reason():
     assert contracts.validate_payload("worker", {"verdict": "give_up"}) != []
 
 
-# -- the whole run, both routes ---------------------------------------------
+# -- the whole run ------------------------------------------------------------
 
 
 def _review_verified(sup, prompt=""):
@@ -191,98 +152,6 @@ def _review_verified(sup, prompt=""):
     # JSON contract, not the retired `<promise>VERIFIED</promise>` sentinel.
     return _ok("the PRD holds for what remains\n"
                + json.dumps({"verdict": "verified"}))
-
-
-def _review_rejects(sup, prompt=""):
-    # GH #209 defect 2: this used to reply with bare prose, which reached
-    # the ordinary rejection path only because an exhausted review contract
-    # ladder was SCORED as a rejection. It no longer is (the run holds on
-    # `review_contract_unrepaired`), and this module's subject is the
-    # unsatisfiable-criteria routing, not review's contract handling -- so
-    # the reply is now the compliant `review` payload it always meant.
-    return _ok(json.dumps(
-        {"verdict": "rejected",
-         "reason": "task 001's criteria were never actually met"}))
-
-
-def test_other_actionable_work_keeps_the_same_approach_and_the_worker_loop_continues(
-        tmp_path):
-    """The "targeted replan of that one task, keeping the approach" route:
-    task 002 is still actionable, so the worker loop stays in `worker`
-    (self-loop, `unsatisfiable_targeted_replan`) instead of bumping the
-    approach or entering review early."""
-    root = tmp_path / "run"
-
-    def _complete_task_2(sup, prompt=""):
-        # Task 015 (requirement O, #100): report the harness-owned `complete`
-        # verdict instead of writing tasks.json directly and ending with the
-        # retired `<promise>COMPLETE</promise>` marker -- with task 001
-        # already `skipped` (from the unsatisfiable report above), applying
-        # this move leaves `_outstanding_for_completion` empty, so the SAME
-        # iteration's `applied_this_iteration` branch (task 116) ends the
-        # worker loop.
-        return _ok("task 002 done\n" +
-                  json.dumps({"verdict": "complete", "task_id": TASK_2}))
-
-    tasks = [_task(status="in-progress"),
-             _task(id=TASK_2, status="pending", title="the other thing",
-                   successCriteria="the other thing works")]
-
-    sup, state = _run_resumed(root, {
-        "worker": [lambda s, p: _unsatisfiable(TASK_1, "the two halves of "
-                                              "this criterion contradict"),
-                  _complete_task_2],
-        "review": [_review_verified],
-    }, tasks)
-
-    assert state == "succeeded", sup.run.read_status()
-    doc = sup.run.read_tasks()
-    by_id = {t["id"]: t for t in doc["tasks"]}
-    assert by_id[TASK_1]["status"] == "skipped"
-    assert "contradict" in by_id[TASK_1]["unsatisfiableReason"]
-    assert by_id[TASK_2]["status"] == "completed"
-
-    # the approach never bumped and was never archived -- this stayed the
-    # SAME approach throughout, exactly what "keeping the approach" means.
-    # (`approaches/` itself always exists -- part of every run dir's
-    # scaffolding, `RunDir`'s own directory setup -- so the real signal is
-    # the per-approach archive subdirectory `_archive_approach` creates.)
-    assert sup._approach == 1
-    assert not (root / "approaches" / "01").exists()
-
-    task_events = [ev for ev in _events(root) if ev.get("type") == "task"]
-    assert any(ev.get("taskId") == TASK_1 and ev.get("newStatus") == "skipped"
-              and ev.get("unsatisfiableReason") for ev in task_events)
-    # worker ran twice (the report, then the completion) before review
-    assert sup.runner.calls["worker"] == 2      # type: ignore[attr-defined]
-    assert _phases_recorded(root).count("review") >= 1
-
-
-def test_nothing_left_actionable_routes_to_review_instead_of_stagnating(
-        tmp_path):
-    """The other route: no OTHER task is actionable once this one is off the
-    table, so the harness enters review directly rather than looping the
-    worker on a plan with nothing left to do."""
-    root = tmp_path / "run"
-    tasks = [_task(status="in-progress")]
-
-    sup, state = _run_resumed(root, {
-        "worker": [lambda s, p: _unsatisfiable(
-            TASK_1, "this criterion assumes hardware this box does not have")],
-        "review": [_review_rejects],
-    }, tasks, max_approaches=1)
-
-    doc = sup.run.read_tasks()
-    task = doc["tasks"][0]
-    assert task["status"] == "skipped"
-    assert "hardware" in task["unsatisfiableReason"]
-
-    # review really was entered -- the guard routed there, not stagnation
-    assert "review" in _phases_recorded(root)
-    assert sup.runner.calls["worker"] == 1      # type: ignore[attr-defined]
-    assert sup.runner.calls.get("review", 0) >= 1  # type: ignore[attr-defined]
-    # rejected with no approach left -> the run ends, not stuck retrying
-    assert state in ("failed", "aborted")
 
 
 def test_a_report_with_no_reason_is_a_contract_violation_with_the_move_still_refused(
@@ -356,7 +225,7 @@ def test_an_unknown_task_id_exhausts_the_ladder_and_still_refuses_the_move(
         tmp_path):
     """v0.13 task 005: same cutover as the no-reason case above -- an
     unresolvable `task_id` is carried back through the SAME re-ask ladder
-    (`"not found"` on every `contract.violation` event, never a `log`
+    (the assigned task on every `contract.violation` event, never a `log`
     message the old pre-cutover assertion grepped) rather than aborting on
     the first offence. With no budget ceiling here (`_run_resumed`'s
     default `iterations=15`), the worker loop keeps self-looping on
@@ -383,7 +252,9 @@ def test_an_unknown_task_id_exhausts_the_ladder_and_still_refuses_the_move(
     events = _events(root)
     violation_events = [ev for ev in events if ev.get("type") == "contract.violation"]
     assert violation_events, "the violation must still be recorded, just not aborted over"
-    assert all("not found" in ev["errors"][0] for ev in violation_events)
+    assert all("its own assigned task only" in ev["errors"][0]
+               and "does-not-exist" in ev["errors"][0]
+               for ev in violation_events)
     task = sup.run.read_tasks()["tasks"][0]
     assert task["status"] == "in-progress", \
         "a contract violation must not silently take the move anyway"

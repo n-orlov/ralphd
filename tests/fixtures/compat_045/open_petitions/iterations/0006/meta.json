@@ -1,0 +1,12 @@
+{
+  "number": 6,
+  "phase": "worker",
+  "model": null,
+  "harness": "pi",
+  "approach": 1,
+  "startedAt": "2026-12-01T01:09:25Z",
+  "assignedTaskId": "001",
+  "effectiveTier": "normal",
+  "steeringDelivered": [],
+  "steeringConsumed": []
+}

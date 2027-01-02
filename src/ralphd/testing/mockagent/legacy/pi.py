@@ -7,17 +7,6 @@ from env vars set by the test:
 
   STUB_RUN_DIR        run dir (required)
   STUB_TASKS          number of tasks the planner creates (default 2)
-  STUB_UNSATISFIABLE_TASK_IDS  comma-separated task ids (task 120, #60): the
-                      first worker iteration assigned one of these ids
-                      reports `verdict: "unsatisfiable"` (task_id + a stub
-                      reason) through the worker contract instead of the
-                      ordinary completion payload -- the harness applies
-                      this by moving that task to `skipped`
-                      (`state.TASK_DEPENDENCY_DEAD_STATUSES`), a real,
-                      already-implemented way for a black-box test to make
-                      a task genuinely dead without smuggling a `status`
-                      through the planner's contract (which task 120's
-                      lint now refuses outright).
   STUB_HOLD_FILE      task 007 (B.1): a bounded, env-driven hold primitive
                       every phase's invocation applies. Every phase except
                       Worker applies it BEFORE its own role logic runs, at
@@ -1610,56 +1599,39 @@ elif "Role: Worker" in prompt:
             emit_final("nothing assigned this iteration and something is "
                        "blocked", tool_call=tool_call, thinking_text=thinking_text)
     else:
-        # Task 120 (#60): STUB_UNSATISFIABLE_TASK_IDS lets a test make the
-        # worker report a task's criteria as unmeetable AS WRITTEN, through
-        # the same `verdict: "unsatisfiable"` contract path task 025 (#63)
-        # implemented -- the harness moves the named task to `skipped`
-        # (dead, per `state.TASK_DEPENDENCY_DEAD_STATUSES`), a legitimate
-        # way to make a task genuinely dead for a dependency-blocking test
-        # without smuggling a `status` through the planner's contract.
-        _unsat_ids = [s for s in
-                      os.environ.get("STUB_UNSATISFIABLE_TASK_IDS", "").split(",")
-                      if s]
-        if picked["id"] in _unsat_ids:
-            text = f"task {picked['id']} cannot be satisfied as written"
-            text += "\n" + json.dumps({
-                "verdict": "unsatisfiable", "task_id": picked["id"],
-                "reason": "stub: criteria unmeetable as written"})
-            emit_final(text, tool_call=tool_call, thinking_text=thinking_text)
-        else:
-            # Task 116: report the outcome through the contract instead of
-            # writing tasks.json's `status` field directly -- the harness
-            # applies `awaiting-validation`/`completed` itself from this
-            # payload, the SAME transitions.task_status_report_errors path
-            # review/reflect already go through.
-            text = f"completed {picked['id']}"
-            # Task 123 (#60): task 116 dropped the stable human-readable closing
-            # line a completed-plan worker iteration used to emit inline (the
-            # old code mutated tasks.json itself and could see the post-write
-            # state; the new stub can no longer write status, only predict it).
-            # Predict the outcome the harness will apply to THIS payload under
-            # the default non-vigilant contract (`complete` -> `completed`,
-            # matching `_TASK_SATISFIES_DEPENDENCY`/`_PLAN_FULLY_RESOLVED_
-            # STATUSES` above): if every OTHER task is already resolved, this
-            # report finishes the plan in the same iteration that used to say
-            # so, so keep saying so -- tests/test_cli_logs.py and
-            # tests/test_cli_logs_follow_liveness.py assert on this literal
-            # line, unmodified in intent since before task 116.
-            others = [t for t in tasks if t.get("id") != picked["id"]]
-            if all(t["status"] in _PLAN_FULLY_RESOLVED_STATUSES for t in others):
-                text += "\neverything finished"
-            if echo_secrets:
-                text += " secrets: " + " ".join(echo_secrets) + " NONSECRET_SENTINEL_9f3a"
-            _payload = {"verdict": "complete", "task_id": picked["id"]}
-            # Task 005 (G.5): STUB_WORKER_PETITION rides alongside the
-            # ordinary completion verdict, exactly as worker.md allows --
-            # the engine (never this stub) is what turns the three declared
-            # strings into a tracked filing.
-            _petition = _declare_worker_petition()
-            if _petition is not None:
-                _payload["petition"] = _petition
-            text += "\n" + json.dumps(_payload)
-            emit_final(text, tool_call=tool_call, thinking_text=thinking_text)
+        # Task 116: report the outcome through the contract instead of
+        # writing tasks.json's `status` field directly -- the harness
+        # applies `awaiting-validation`/`completed` itself from this
+        # payload, the SAME transitions.task_status_report_errors path
+        # review/reflect already go through.
+        text = f"completed {picked['id']}"
+        # Task 123 (#60): task 116 dropped the stable human-readable closing
+        # line a completed-plan worker iteration used to emit inline (the
+        # old code mutated tasks.json itself and could see the post-write
+        # state; the new stub can no longer write status, only predict it).
+        # Predict the outcome the harness will apply to THIS payload under
+        # the default non-vigilant contract (`complete` -> `completed`,
+        # matching `_TASK_SATISFIES_DEPENDENCY`/`_PLAN_FULLY_RESOLVED_
+        # STATUSES` above): if every OTHER task is already resolved, this
+        # report finishes the plan in the same iteration that used to say
+        # so, so keep saying so -- tests/test_cli_logs.py and
+        # tests/test_cli_logs_follow_liveness.py assert on this literal
+        # line, unmodified in intent since before task 116.
+        others = [t for t in tasks if t.get("id") != picked["id"]]
+        if all(t["status"] in _PLAN_FULLY_RESOLVED_STATUSES for t in others):
+            text += "\neverything finished"
+        if echo_secrets:
+            text += " secrets: " + " ".join(echo_secrets) + " NONSECRET_SENTINEL_9f3a"
+        _payload = {"verdict": "complete", "task_id": picked["id"]}
+        # Task 005 (G.5): STUB_WORKER_PETITION rides alongside the
+        # ordinary completion verdict, exactly as worker.md allows --
+        # the engine (never this stub) is what turns the three declared
+        # strings into a tracked filing.
+        _petition = _declare_worker_petition()
+        if _petition is not None:
+            _payload["petition"] = _petition
+        text += "\n" + json.dumps(_payload)
+        emit_final(text, tool_call=tool_call, thinking_text=thinking_text)
 
 elif "Role: Steer" in prompt:
     # Task 012 (PRD requirement I, #98): the steer hat is REACHABLE in a

@@ -115,6 +115,10 @@ logger = logging.getLogger(__name__)
 # (which names none of them) pass through unnoticed.
 PETITION_TYPES = ("environmental", "temporal", "contradictory-clauses",
                   "external", "self-referential")
+# The type of a petition about a whole task, which a worker files with the
+# verdict `unsatisfiable` and never names in its `petition` field.
+WHOLE_TASK_PETITION_TYPE = "unsatisfiable"
+_FILED_TYPES = (*PETITION_TYPES, WHOLE_TASK_PETITION_TYPE)
 
 _HEADING_RE = re.compile(r"^#{1,6}[ \t]+\S.*$", re.MULTILINE)
 _FIELD_RE = re.compile(
@@ -126,6 +130,8 @@ _FIELD_RE = re.compile(
 # own text stands.
 _FILED_BY_RE = re.compile(r"^\*\*Filed by task\*\*:[ \t]*(\S+)[ \t]*$",
                           re.MULTILINE)
+_PETITION_ID_RE = re.compile(r"^\*\*Petition\*\*:[ \t]*(P[0-9]+)[ \t]*$",
+                             re.MULTILINE)
 
 
 def _sections(text: str) -> list[str]:
@@ -235,7 +241,7 @@ def parse_petitions(text: str, *, run=None, source: str | None = None) -> list[d
                          if heading_match else "")
         raw_type = fields.get("type")
         ptype = (raw_type or "").strip().lower()
-        if raw_type is not None and ptype not in PETITION_TYPES:
+        if raw_type is not None and ptype not in _FILED_TYPES:
             obligation = fields.get("obligation", "").strip() or heading_text
             where = f" in {source}" if source else ""
             logger.warning(
@@ -249,7 +255,7 @@ def parse_petitions(text: str, *, run=None, source: str | None = None) -> list[d
                          obligation=obligation, source=source)
             type_refused = True
             continue
-        if ptype not in PETITION_TYPES:
+        if ptype not in _FILED_TYPES:
             continue
         obligation = fields.get("obligation", "").strip() or heading_text
         adjudication_raw = fields.get("adjudication", "").strip()
@@ -274,6 +280,10 @@ def parse_petitions(text: str, *, run=None, source: str | None = None) -> list[d
             section, 0, first_field.start() if first_field else len(section))
         if filed_by:
             petitions[-1]["task"] = filed_by.group(1)
+        petition_id = _PETITION_ID_RE.search(
+            section, 0, first_field.start() if first_field else len(section))
+        if petition_id:
+            petitions[-1]["id"] = petition_id.group(1)
     if not petitions and not type_refused and _looks_like_a_petition(text):
         first_section = _first_unparsed_section_heading(text)
         where = f"{source}" if source else "<text given with no source>"
@@ -661,7 +671,8 @@ def open_petitions_in_workspace(
 
 
 def format_petition_section(obligation: str, ptype: str, evidence: str,
-                            task_id: str | None = None) -> str:
+                            task_id: str | None = None,
+                            petition_id: str | None = None) -> str:
     """Render one petition section in `docs/petition-format.md`'s exact
     field shape -- a heading naming the obligation, then bolded
     `**Obligation**`/`**Type**`/`**Evidence**` fields, one per line, the
@@ -669,10 +680,12 @@ def format_petition_section(obligation: str, ptype: str, evidence: str,
     This is the engine's own WRITER for a format this module has, until
     task 004 (requirement A.1, #114), only ever parsed.
 
-    `task_id`, when given, is the task that filed it (PRD v0.45 E.3).
+    `task_id`, when given, is the task that filed it (PRD v0.45 E.3), and
+    `petition_id` the id of its record (`file_petition`).
     """
     heading = " ".join(obligation.split()).strip() or "Untitled obligation"
-    filed_by = f"**Filed by task**: {task_id}\n" if task_id else ""
+    filed_by = (f"**Petition**: {petition_id}\n" if petition_id else "") + (
+        f"**Filed by task**: {task_id}\n" if task_id else "")
     return (
         f"\n## Petition: {heading}\n\n"
         f"{filed_by}"
@@ -729,7 +742,8 @@ def duplicate_petition_error(existing: dict) -> str:
 
 def file_worker_petition(workspace: Path, obligation: str, ptype: str,
                           evidence: str, *, run=None,
-                          task_id: str | None = None) -> list[str]:
+                          task_id: str | None = None,
+                          petition_id: str | None = None) -> list[str]:
     """The ENGINE's own write path for a worker's structured impossibility
     declaration (task 004, requirement A.1, #114) -- never the worker
     itself: a worker's final-line payload only ever carries the three
@@ -762,7 +776,10 @@ def file_worker_petition(workspace: Path, obligation: str, ptype: str,
     Every production call site already passes its own run handle (task
     065), so this only changes the return value for a caller that has none.
 
-    `task_id` is the task that files it, when a task does.
+    `task_id` is the task that files it, when a task does. `petition_id` is
+    the id of a petition that the task record already holds: its section is
+    written once, and another petition about the same obligation is no reason
+    to leave it out.
 
     Returns a list of error strings; empty means the petition was written.
     A non-empty return means nothing was written to disk -- the caller (an
@@ -771,9 +788,13 @@ def file_worker_petition(workspace: Path, obligation: str, ptype: str,
     contract re-ask ladder, so a refused declaration reaches the SAME
     worker again rather than disappearing silently.
     """
-    already = filed_petition_for_obligation(workspace, obligation, run=run)
-    if already is not None:
-        return [duplicate_petition_error(already)]
+    if petition_id is None:
+        already = filed_petition_for_obligation(workspace, obligation, run=run)
+        if already is not None:
+            return [duplicate_petition_error(already)]
+    elif any(p.get("id") == petition_id
+             for p in parse_petitions(_read_run_petitions_text(run))):
+        return []
     if run is None:
         return [
             "petition: no run handle available to file this declaration "
@@ -791,7 +812,8 @@ def file_worker_petition(workspace: Path, obligation: str, ptype: str,
         existing = write_target.read_text()
     except OSError:
         existing = ""
-    section = format_petition_section(obligation, ptype, evidence, task_id)
+    section = format_petition_section(obligation, ptype, evidence, task_id,
+                                      petition_id)
     if existing and not existing.endswith("\n"):
         section = "\n" + section
     with write_target.open("a", encoding="utf-8") as f:
@@ -808,6 +830,97 @@ def task_petition_obligation(task: dict) -> str:
     tid = task.get("id", "?")
     title = (task.get("title") or "").strip()
     return f"Task {tid}: {title}" if title else f"Task {tid}"
+
+
+# -- the record of petitions --------------------------------------------------
+#
+# The key of the run's petitions in the task record (`tasks.json`), in the
+# order of filing. They stand there, and not in a file of their own, so that
+# one write files a petition and parks its task; `RunDir.write_tasks` carries
+# them into every later plan. The petitions file above is written from them.
+PETITIONS_KEY = "petitions"
+PETITION_OPEN = "open"
+PETITION_FILED_EVENT = "petition.filed"
+# what a task can hold when an older engine's open petition about it is found
+_STILL_TO_DO = ("pending", "in-progress", "awaiting-validation",
+                "validation-failed")
+
+
+def file_petition(tasks_doc: dict, *, approach: int | None,
+                  task_id: str | None, obligation: str, ptype: str,
+                  evidence: str, state: str = PETITION_OPEN,
+                  filed_at: str | None = None) -> dict:
+    """Add one petition to `tasks_doc`, which the caller writes, and return
+    it. Ids count up over the whole run, and no record is ever removed, so
+    none is used twice."""
+    records = tasks_doc.setdefault(PETITIONS_KEY, [])
+    last = max((int(r["id"][1:]) for r in records), default=0)
+    record = {"id": f"P{last + 1}", "approach": approach, "task": task_id,
+              "obligation": obligation, "type": ptype, "evidence": evidence,
+              "state": state, "filedAt": filed_at}
+    records.append(record)
+    return record
+
+
+def petition_of(tasks_doc: dict, approach: int, task_id: str,
+                obligation: str) -> dict | None:
+    """The petition this task of this approach already filed about this
+    obligation, or None."""
+    key = _normalize_obligation(obligation)
+    return next((r for r in tasks_doc.get(PETITIONS_KEY) or []
+                 if r["approach"] == approach and r["task"] == task_id
+                 and _normalize_obligation(r["obligation"]) == key), None)
+
+
+def adopt_older_petitions(run, tasks_doc: dict, *, approach: int,
+                          settled: frozenset[str]) -> list[dict]:
+    """Give the petitions that an engine before 0.46 left their records, in
+    the order of filing, and park the tasks of those that are open. Returns
+    the records; the caller writes `tasks_doc`.
+
+    Whether one was judged, the authenticated record says, never the petitions
+    file, which the job can write. A filing names its task, but an id can be
+    used again in a later approach: it is believed in the first one, and for a
+    task that the older engine left `petitioned` under that very obligation.
+    """
+    tasks = {str(t["id"]): t for t in tasks_doc.get("tasks") or []
+             if isinstance(t, dict) and t.get("id") not in (None, "")}
+    entries, tampered = read_adjudications(run)
+    entries = [] if tampered else entries
+    waiting = {tid: _normalize_obligation(task_petition_obligation(t))
+               for tid, t in tasks.items() if t.get("status") == "petitioned"}
+
+    def adopt(obligation: str, ptype: str, evidence: str,
+              tid: str | None) -> None:
+        ruled = next(
+            (str(e["adjudication"]).lower() for e in entries
+             if isinstance(e.get("obligation"), str) and _obligation_confirmed(
+                 obligation, {_normalize_obligation(e["obligation"])})), None)
+        if ruled is None and tid in settled:
+            ruled = "waived"
+        record = file_petition(
+            tasks_doc, approach=approach if tid else None, task_id=tid,
+            obligation=obligation, ptype=ptype, evidence=evidence,
+            state=ruled or PETITION_OPEN)
+        if (record["state"] == PETITION_OPEN and tid
+                and tasks[tid].get("status", "pending") in _STILL_TO_DO):
+            tasks[tid]["status"] = "petitioned"
+
+    for filed in parse_petitions(_read_run_petitions_text(run)):
+        key = _normalize_obligation(filed["obligation"])
+        tid = next((t for t, own in waiting.items() if own == key), None)
+        if tid is not None:
+            del waiting[tid]
+        elif approach == 1 and filed.get("task") in tasks:
+            tid = filed["task"]
+        adopt(filed["obligation"], filed["type"], filed["evidence"], tid)
+    for tid in waiting:
+        if not any(r["task"] == tid and r["state"] == PETITION_OPEN
+                   for r in tasks_doc.get(PETITIONS_KEY) or []):
+            adopt(task_petition_obligation(tasks[tid]),
+                  WHOLE_TASK_PETITION_TYPE,
+                  str(tasks[tid].get("validationNotes") or "").strip(), tid)
+    return list(tasks_doc.get(PETITIONS_KEY) or [])
 
 
 def _adjudication_line(adjudication: str, remedy: str = "") -> str:
@@ -994,6 +1107,8 @@ def duplicate_petition_obligations(workspace: Path, run=None) -> list[dict]:
     run_text = _read_run_petitions_text(run)
     if run_text:
         for p in parse_petitions(run_text):
+            if "id" in p:
+                continue   # a record's own section: two tasks may share one
             key = _normalize_obligation(p["obligation"])
             grouped.setdefault(key, []).append(p)
             first_text.setdefault(key, p["obligation"])
@@ -1111,6 +1226,12 @@ def _task_named_by(norm: str) -> "str | None":
     name = re.sub(r"['\u2019]s$", "", match.group(1).rstrip(".,;)]"),
                   flags=re.IGNORECASE)
     return name.strip("`*\"'()[]") or None
+
+
+def task_named_by(obligation: str, task_ids) -> "str | None":
+    """The task of `task_ids` that an obligation opens with, or None."""
+    name = _task_named_by(_as_written(obligation))
+    return name if name in task_ids else None
 
 
 def _as_written(text: str) -> str:

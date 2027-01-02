@@ -129,6 +129,10 @@ What to do for each event type:
   since when. A steer, a ruling (`ralphctl rule`), an amendment (`ralphctl amend`) or
   taking the deferral back (`ralphctl undefer <run> <task>`) moves the run. `long_wait`
   only says that the run was idle for 6 hours; a long build raises it too.
+  With the reason `petition` it is no parked run either: a worker found its task (`task`)
+  impossible as written, the task waits for your ruling and the others go on. Read the
+  petition in `petitions` of the run's `tasks.json`, then rule on the task with
+  `ralphctl amend <run> <task>` (`--waive`, `--reopen --file F`, or `--status`).
 - `task_failed`: `ralphctl tasks <run>` (`task` names it, when given); redirect with `ralphctl steer <run>` if the run does not recover.
 - `plan_rejected`: `ralphctl docs <run>`; the planner normally revises by itself, else `ralphctl steer <run>`.
 - `review_rejected`: `ralphctl docs <run>` for the findings; the run cures them itself, and `ralphctl rule <run> --file F` records a ruling on a wrong one.
@@ -167,7 +171,7 @@ checks can cost as much as one real piece of work.
    names), act, write down what you did, and end the turn again.
    An `input_needed` with the reason `declared`, `operator_files` or
    `long_wait` is not a parked run: a deferred task waits, and `answer` does not
-   settle it.
+   settle it. The same holds for `petition`: `ralphctl amend` settles it.
 4. **Let a script, not the session, watch for what no event tells.** It looks
    every 5 minutes or so, read-only (`ralphctl --json status`), logs one line per
    look, and wakes the session only for these, once per cause:

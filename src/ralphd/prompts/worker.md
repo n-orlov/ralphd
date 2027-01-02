@@ -74,7 +74,7 @@ immediately starts the next iteration.
      harness leaves the task at `in-progress` for a future iteration to
      continue); note where you got stuck in the notes file.
    - the `verdict: "unsatisfiable"` report below, for a task whose criteria
-     cannot be met as written.
+     cannot be met as written: a petition about the whole task.
    - the `verdict: "deferred"` report below, for a task that is satisfiable
      but must wait on something outside your control right now.
    - `{"verdict": "plan_complete"}`, the separate whole-plan claim described
@@ -589,13 +589,13 @@ JSON object:
 
 {"verdict": "unsatisfiable", "task_id": "<the task's id>", "reason": "<why, specifically, the criteria cannot be met as written>"}
 
-The harness applies this itself: it moves that task to `skipped` and records
-your `reason` on the task's own record (`unsatisfiableReason`) in the same
-write — you do not separately edit the task's `status` for this one. Both
-`task_id` and `reason` are required and must be non-empty; an empty or
-missing `reason`, or a `task_id` that does not match a task in `tasks.json`,
-is a contract violation and ends the run rather than being silently
-accepted. Do not use this to avoid ordinary work you could actually do —
+This is a petition about the whole task, with your `reason` as its evidence
+(the next section says what a petition does): the harness files it, the task
+becomes `petitioned` until the run's supervisor is heard, and the run goes on
+with the other tasks. It skips nothing on your word. Both `task_id` and
+`reason` are required and must be non-empty, and `task_id` must be the task you
+were assigned; anything else is refused and asked again. Do not use this to
+avoid ordinary work you could actually do —
 it is for criteria that are wrong, not for criteria that are merely hard.
 
 ## Deferring a task that must wait
@@ -710,13 +710,12 @@ operator by itself.
 
 ## Declaring a structured impossibility petition on a single obligation
 
-`verdict: "unsatisfiable"` above ends your whole task. Sometimes only ONE
-obligation inside a task is the problem — a single requirement letter, a
+`verdict: "unsatisfiable"` above petitions about your whole task. Sometimes only
+ONE obligation inside a task is the problem — a single requirement letter, a
 single Definition-of-done item, or a single clause of your own task's
-`successCriteria` — while the rest of the task is still worth finishing. For
-that narrower case, alongside ANY `verdict` value (including `no_verdict`,
-still working the rest of the task), your reply's JSON object may carry an
-additional, optional `petition` field naming exactly three things. A fenced
+`successCriteria` — while the rest of the task is sound. For
+that narrower case, alongside ANY `verdict` value, your reply's JSON object may
+carry an additional, optional `petition` field naming exactly three things. A fenced
 code block's closing line can become the reply's own last non-blank line,
 which breaks the contract, so the object below is written bare, never
 inside a code fence:
@@ -726,6 +725,14 @@ inside a code fence:
                `task <id>:` and then your own task's criterion clause>",
               "type": "<one of the five petition types below>",
               "evidence": "<concrete, checkable support for the claim>"}}
+
+**A petition stops work on its task.** The task becomes `petitioned`, the run's
+supervisor is called at once, and no iteration works on the task until the
+petition is ruled on; the run goes on with the other tasks. The petition wins
+over everything else that the same reply says about the task: a `complete`, a
+split in `proposed_tasks` or a deferral is not applied. Finish and commit what
+is sound first: those commits stay. You can petition about the task you were
+assigned only, and one reply files one petition.
 
 A petition about your own task's criteria opens its `obligation` with
 `task <id>:` (your task's id), then the clause: `task <id>: <the clause>`. That
@@ -757,17 +764,18 @@ contract ladder, the same as any other malformed reply.
 
 **You never edit any petitions file yourself, by hand, for any reason.**
 The ENGINE — never the worker — files and validates the petition entry: it
-is the engine's own write path (`petitions.file_worker_petition`) that turns
-your three declared strings into a filing in the run's own petitions file
-(in the run dir, never the workspace tree), in the petition format's fixed
-field shape, after your declaration passes the same schema and semantic
+is the engine's own write path that turns
+your three declared strings into a record with an id (`P1`, `P2`, ...) in
+`tasks.json` and a section of the run's own petitions file
+(in the run dir, never the workspace tree), after your declaration passes the
+same schema and semantic
 checks every other channel in your reply goes through. You declare; the
 engine files.
 
-**A duplicate declaration is refused, not filed.** An obligation may carry
-at most one petition for the life of the run. If the named obligation
-already has a filed petition — whether or not it has been adjudicated yet,
-and even if that earlier one was already ruled REFUTED — your declaration
+**A duplicate declaration is refused, not filed.** A task petitions about one
+obligation once. If your task already
+filed a petition about it — even if that one was already ruled REFUTED — your
+declaration
 is refused and re-asked instead of written, and the original filing is left
 untouched. Re-declaring the same obligation with new phrasing does not
 reopen it; only new obligation text, naming something the existing filing

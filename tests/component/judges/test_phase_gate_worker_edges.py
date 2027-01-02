@@ -22,7 +22,7 @@ from tests.conftest import (ScriptedRunner, make_supervisor,
                             stub_contract_reask)
 
 EDGES = ("verdict_ready", "blocked_with_failures", "doomed_plan_unverifiable",
-         "petition_held_no_task_bound", "unsatisfiable_and_nothing_left")
+         "petition_held_no_task_bound")
 
 
 def _ok(text: str) -> IterationResult:
@@ -183,24 +183,11 @@ def test_petition_held_no_task_bound_dispatches_the_open_phase_review(tmp_path):
     _assert_redirected(sup, review, outcome, "petition_held_no_task_bound")
 
 
-def test_unsatisfiable_and_nothing_left_dispatches_the_open_phase_review(tmp_path):
-    tasks = [{"id": "001", "title": "t1", "status": "in-progress",
-              "phase": "one", "successCriteria": "c1"}]
-    sup, review = _build(tmp_path, tasks, [_reply(
-        verdict="unsatisfiable", task_id="001", reason="cannot be met")])
-    outcome = asyncio.run(sup._step_worker())
-    _assert_redirected(sup, review, outcome, "unsatisfiable_and_nothing_left")
-
-
 @pytest.mark.parametrize("edge,tasks,worker", [
     ("verdict_ready",
      [{"id": "001", "title": "t", "status": "in-progress",
        "successCriteria": "c"}],
      _reply(verdict="complete", task_id="001")),
-    ("unsatisfiable_and_nothing_left",
-     [{"id": "001", "title": "t", "status": "in-progress",
-       "successCriteria": "c"}],
-     _reply(verdict="unsatisfiable", task_id="001", reason="no")),
 ])
 def test_a_plan_without_phases_still_reaches_the_final_review(
         tmp_path, edge, tasks, worker):

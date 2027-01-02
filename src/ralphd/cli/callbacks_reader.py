@@ -85,6 +85,11 @@ def _park_reason(event: dict) -> str:
     return _listed(_OTHER_PARKS, kind)
 
 
+def _task_of(event: dict) -> str | None:
+    task = event.get("taskId")
+    return task if isinstance(task, str) and _TASK_ID.fullmatch(task) else None
+
+
 def _wakeup_of(event: dict) -> tuple[str, str | None, str | None] | None:
     """`(type, reason, task)` of the table's row the event meets, or None. The
     `state` rows are the endings of launches and are not here."""
@@ -93,14 +98,13 @@ def _wakeup_of(event: dict) -> tuple[str, str | None, str | None] | None:
             return "input_needed", _park_reason(event), None
         case "input.reminder":
             return "input_needed", "reminder", None
+        case "petition.filed":
+            return "input_needed", "petition", _task_of(event)
         case "deferred_wait.operator_needed":
             return ("input_needed",
                     _listed(_OPERATOR_WAITS, event.get("reason")), None)
         case "task" if event.get("newStatus") == "failed":
-            task = event.get("taskId")
-            if not (isinstance(task, str) and _TASK_ID.fullmatch(task)):
-                task = None
-            return "task_failed", None, task
+            return "task_failed", None, _task_of(event)
         case "plan_review.rejected":
             return "plan_rejected", "peer_plan_review", None
         case "approach.verdict_recorded" if event.get("verdict") == "rejected":

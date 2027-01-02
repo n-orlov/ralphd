@@ -54,7 +54,6 @@ from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json
 from tests.component.judges.test_replacement_criteria_reask import (
     KINDS,
-    _answer,
     _Judge,
     _review,
 )
@@ -418,26 +417,23 @@ def test_an_obligation_that_names_no_task_is_matched_by_its_text(
     assert _candidates(obligation) == expected
 
 
-@pytest.mark.parametrize("when", ["first-ruling", "answer-to-the-question"])
 @pytest.mark.parametrize("kind", KINDS)
-def test_a_workers_clause_petition_changes_the_tasks_criteria(
-        tmp_path, kind, when):
+def test_a_workers_clause_petition_changes_the_tasks_criteria(tmp_path, kind):
     sup, run, _workspace = _worker_supervisor(
         tmp_path, _task_record(successCriteria=CRITERIA))
     obligation = f"task 1: {CLAUSE}"
-    assert sup._apply_worker_petition_declaration({"petition": {
-        "obligation": obligation, "type": "self-referential",
-        "evidence": "no commit exists before the report is committed"}}) == []
-    entry = {"obligation": obligation, "adjudication": "CONFIRMED"}
-    if when == "first-ruling":
-        entry.update(task_id="1", replacement_criteria=NEW_CRITERIA)
-    judge = _Judge([entry], answer=_answer(
-        {"task_id": "1", "replacement_criteria": NEW_CRITERIA}))
+    assert sup._apply_worker_petition_declaration(
+        {"verdict": "no_verdict", "petition": {
+            "obligation": obligation, "type": "self-referential",
+            "evidence": "no commit exists before the report is committed"}},
+        "1") == []
+    judge = _Judge([{"obligation": obligation, "adjudication": "CONFIRMED",
+                     "task_id": "1", "replacement_criteria": NEW_CRITERIA}])
     sup.runner = judge  # type: ignore[assignment]
 
     _review(sup, kind)
 
-    assert len(judge.questions) == (0 if when == "first-ruling" else 1)
+    assert judge.questions == []
     assert run.read_tasks()["tasks"][0]["successCriteria"] == NEW_CRITERIA
     amended = [e for e in _events(run)
                if e.get("type") == "task.criteria_amended"]

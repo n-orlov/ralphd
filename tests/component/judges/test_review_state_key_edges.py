@@ -4,10 +4,9 @@ final judges, not only the petition-held one.
 `tests/test_review_state_key.py` covers the key itself and the board shape.
 This module covers the rest of B:
 
-* one unchanged-key park test for each of the five `worker -> review` edges
+* one unchanged-key park test for each of the four `worker -> review` edges
   in `transitions.TABLE["worker"]` (`verdict_ready`, `blocked_with_failures`,
-  `doomed_plan_unverifiable`, `petition_held_no_task_bound` and
-  `unsatisfiable_and_nothing_left`): the worker takes the edge, the final
+  `doomed_plan_unverifiable` and `petition_held_no_task_bound`): the worker takes the edge, the final
   review answers VERIFIED and defers to the worker, the same edge is taken
   again on the same HEAD and the same task statuses, and the review hat is
   not dispatched a second time -- the run parks `verified_unchanged`;
@@ -39,7 +38,7 @@ HEAD = "a" * 40
 BLOCKER = "steering task 099 is not terminal"
 
 EDGES = ("verdict_ready", "blocked_with_failures", "doomed_plan_unverifiable",
-         "petition_held_no_task_bound", "unsatisfiable_and_nothing_left")
+         "petition_held_no_task_bound")
 
 
 def _ok(payload: dict) -> IterationResult:
@@ -113,18 +112,11 @@ def _petition_held_no_task_bound():
             [_reply(verdict="no_verdict")])
 
 
-def _unsatisfiable_and_nothing_left():
-    return ([_task("001", "in-progress")],
-            [_reply(verdict="unsatisfiable", task_id="001",
-                    reason="cannot be met")])
-
-
 SHAPES = {
     "verdict_ready": _verdict_ready,
     "blocked_with_failures": _blocked_with_failures,
     "doomed_plan_unverifiable": _doomed_plan_unverifiable,
     "petition_held_no_task_bound": _petition_held_no_task_bound,
-    "unsatisfiable_and_nothing_left": _unsatisfiable_and_nothing_left,
 }
 
 
