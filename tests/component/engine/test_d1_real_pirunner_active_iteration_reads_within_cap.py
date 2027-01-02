@@ -149,13 +149,17 @@ def _run_pirunner_in_background(runner, prompt, transcript, extra_env, timeout_s
     return thread, box
 
 
-def _wait_until_exact_size(path, expected_size: int, timeout: float = 30.0) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if path.exists() and path.stat().st_size >= expected_size:
-            break
-        time.sleep(0.02)
-    return path.exists() and path.stat().st_size == expected_size
+def _wait_until_exact_size(path, expected_size: int, stall_s: float = 30.0) -> bool:
+    """Wait while the writer makes progress: a slow agent streams the fixture
+    slowly, and only a stream that stands still for `stall_s` is stuck."""
+    size, moved = -1, time.monotonic()
+    while size < expected_size and time.monotonic() - moved < stall_s:
+        now = path.stat().st_size if path.exists() else -1
+        if now != size:
+            size, moved = now, time.monotonic()
+        else:
+            time.sleep(0.02)
+    return size == expected_size
 
 
 @pytest.mark.parametrize("prelude_count", [1000, 1700])
