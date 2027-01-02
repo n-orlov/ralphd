@@ -18,7 +18,7 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
-from ralphd.dist.protocol import authority_dir, codec
+from ralphd.dist.protocol import authority_dir, codec, private
 from ralphd.dist.protocol.durable import UnreadableRecord
 from ralphd.testing.distfake.faults import FaultingFilesystem
 from ralphd.testing.distfake.fs import PowerLossFilesystem
@@ -189,7 +189,8 @@ def test_a_new_directory_that_cannot_be_made_durable_holds_nothing(tmp_path, nam
     fs.failing = lambda tried, path: tried == step and path == at
 
     for _ in range(2):  # the second use, while it still fails
-        with pytest.raises(OSError, match=f"no {step}"):
+        # a floor is looked at first, and that look rests on the same sync
+        with pytest.raises((UnreadableRecord, OSError), match=f"no {step}"):
             put(authority, kind, new)
         assert not any(op.target == authority.path_of(kind, new) for op in fs.ops)
 
@@ -197,6 +198,76 @@ def test_a_new_directory_that_cannot_be_made_durable_holds_nothing(tmp_path, nam
     put(authority, kind, new)
     fs.power_loss()
     assert authority.read(kind, **names_of(new, kind)) == new
+
+
+# a kind's directory, or where it is one per run also the one above it: the level that is made last
+LEVELS = [(name, 1) for name in CHANGES if name != "retirement"] + [("assignment", 2), ("refusal", 2)]
+
+
+@pytest.mark.parametrize(("name", "level"), LEVELS)
+def test_an_empty_directory_whose_entry_is_not_confirmed_proves_no_absence(tmp_path, name: str, level: int) -> None:
+    kind, _, new = CHANGES[name]
+    (tmp_path / "runs").mkdir(mode=0o700)
+    fs = Faulting(tmp_path)
+    authority = authority_of(tmp_path, fs)
+    with authority.locked():
+        pass  # the directory itself is there, and durable
+    made = os.path.dirname(authority.path_of(kind, new))
+    for _ in range(level - 1):
+        made = os.path.dirname(made)
+    parent = os.path.dirname(made)
+    fs.failing = lambda step, path: step == "fsync_dir" and path == parent
+    with pytest.raises(OSError, match="no fsync_dir"):
+        # a floor's own look needs the sync too: this is its directory made, and the sync failing
+        private.make_directories(made, fs=fs)
+    assert os.listdir(made) == []
+
+    looks = [lambda: authority.read(kind, **names_of(new, kind))]
+    if name == "floor":
+        looks.append(lambda: authority.floor(RUN))
+    for look in looks * 2:  # the second use and the third, while it still fails
+        del fs.tried[:]
+        with pytest.raises(UnreadableRecord, match="no fsync_dir"):
+            look()
+        assert ("fsync_dir", parent) in fs.tried
+    assert os.listdir(made) == []
+
+    fs.failing = lambda step, path: False
+    for look in looks:
+        assert look() is None
+    fs.power_loss()
+    assert os.path.isdir(made)  # what the absence rested on is durable
+    put(authority, kind, new)
+    fs.power_loss()
+    assert authority.read(kind, **names_of(new, kind)) == new
+
+
+@pytest.mark.parametrize("name", CHANGES)
+@pytest.mark.parametrize("fault", ["fsync_dir", "lstat"])
+def test_a_directory_that_cannot_be_looked_at_or_synced_proves_no_absence(tmp_path, name: str, fault: str) -> None:
+    # of a file that is not there in a directory that is, as after a removal that was not synced
+    one = Stored(tmp_path, name)
+    os.unlink(one.target)
+    home = os.path.dirname(one.target)
+    one.fs.failing = lambda step, path: step == fault and path == home
+
+    for _ in range(2):
+        with pytest.raises(UnreadableRecord, match=f"no {fault}"):
+            one.read()
+
+    one.fs.failing = lambda step, path: False
+    assert one.read() is None
+
+
+@pytest.mark.parametrize("name", CHANGES)
+def test_a_directory_that_is_a_link_to_nowhere_proves_no_absence(tmp_path, name: str) -> None:
+    one = Stored(tmp_path, name)
+    home = os.path.dirname(one.target)
+    os.rename(home, home + ".aside")
+    os.symlink(str(tmp_path / "nowhere"), home)
+
+    with pytest.raises(UnreadableRecord):
+        one.read()
 
 
 @pytest.mark.parametrize("name", [one for one in CHANGES if one != "floor"])
@@ -300,6 +371,37 @@ def test_a_listing_s_directory_that_points_nowhere_is_no_absence(tmp_path) -> No
 
     with pytest.raises(UnreadableRecord):
         fence(run.authority)
+
+
+@pytest.mark.parametrize("there", [True, False], ids=["empty", "missing"])
+def test_a_listing_that_finds_nothing_rests_on_a_directory_that_is_durable(tmp_path, there: bool) -> None:
+    (tmp_path / "runs").mkdir(mode=0o700)
+    fs = Faulting(tmp_path)
+    authority = authority_of(tmp_path, fs)
+    listed = os.path.dirname(authority.path_of(authority_dir.ASSIGNMENT, frame(1)))
+    above = os.path.dirname(listed)
+    with authority.locked():
+        pass
+    private.make_directories(above, fs=fs)
+    fs.failing = lambda step, path: step == "fsync_dir" and path == above
+    if there:
+        with pytest.raises(OSError, match="no fsync_dir"):
+            private.make_directories(listed, fs=fs)
+    assert os.path.isdir(listed) == there
+
+    for _ in range(2):  # no acceptance follows from it either
+        with pytest.raises(UnreadableRecord, match="no fsync_dir"):
+            fence(authority)
+        with pytest.raises(UnreadableRecord, match="no fsync_dir"):
+            assign(authority, frame(1))
+    assert os.path.isdir(listed) == there
+
+    fs.failing = lambda step, path: False
+    assert fence(authority) == 0
+    assign(authority, frame(1))
+    fs.power_loss()
+    with authority.locked() as held:
+        assert [one["assignment"] for one in held.listed(authority_dir.ASSIGNMENT, RUN)] == ["a-1"]
 
 
 def test_a_run_of_which_nothing_is_stored_has_no_fence(tmp_path) -> None:

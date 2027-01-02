@@ -8,6 +8,7 @@ record. No process of the product does so yet. The faults of each step are in
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import os
 import shutil
@@ -24,7 +25,7 @@ needs.require_websockets()
 from ralphd.dist.launcher import server
 from ralphd.dist.launcher.launcher import Launcher
 from ralphd.dist.lock import try_lock_file, wait_lock_file
-from ralphd.dist.protocol import authority_dir, codec, frames, private
+from ralphd.dist.protocol import authority_dir, codec, frames, private, upgrade
 from ralphd.dist.protocol.authority_dir import AuthorityDir
 from ralphd.dist.protocol.durable import REAL, Filesystem, UnreadableRecord
 from ralphd.dist.worker import start as worker_start
@@ -518,6 +519,88 @@ def test_a_launcher_s_start_makes_a_missing_authority_directory_closed(tmp_path)
         launcher.close()
 
     assert stat.S_IMODE((tmp_path / "runs" / authority_dir.AUTHORITY_DIR).stat().st_mode) == 0o700
+
+
+@pytest.mark.parametrize("missing", [authority_dir.AUTHORITY_DIR, ".launcher"])
+def test_a_worker_s_start_makes_a_missing_authority_directory_closed(short, monkeypatch, missing: str) -> None:  # noqa: F811
+    one = Processes(short, monkeypatch)
+    assert one.worker("--init") == 0
+    shutil.rmtree(one.root / "worker-runs" / missing)
+    there: list[bool] = []
+
+    async def serving(worker, config, installation) -> None:
+        there.append(authority_path(one).is_dir())
+
+    monkeypatch.setattr(one, "_worker", serving)
+    with open_umask():
+        assert one.worker() == 0
+
+    assert there == [True]
+    for part in (".launcher", authority_dir.AUTHORITY_DIR):
+        assert stat.S_IMODE((one.root / "worker-runs" / part).stat().st_mode) == 0o700
+
+
+async def test_the_serving_worker_makes_a_missing_authority_directory_before_it_dials(tmp_path, monkeypatch) -> None:
+    state, runs = tmp_path / "state", tmp_path / "runs"
+    identity = worker_start.init_installation(str(state), str(runs))
+    authority = runs / authority_dir.AUTHORITY_DIR
+    shutil.rmtree(authority)
+    there: list[bool] = []
+
+    async def linked(*args, **kwargs) -> None:
+        there.append(authority.is_dir())
+        raise EOFError
+
+    monkeypatch.setattr(worker_start, "stay_linked", linked)
+    worker = worker_start.Worker(clock=FakeClock(), store=WorkerRecords(state))
+    config = {
+        "node": "node-a", "controller_url": "ws://127.0.0.1:9", "state_dir": str(state), "run_root": str(runs),
+        "launcher_socket": str(tmp_path / "l"), "ca_file": None, "heartbeat_interval": 5, "heartbeat_deadline": 15,
+        "backoff_base": 1, "backoff_ceiling": 30, "retransmit_interval": 2,
+    }
+    with pytest.raises(ExceptionGroup):
+        await worker_start.serve_forever(worker, config, worker_start.Installation(identity, None, None))
+
+    assert there == [True]
+
+
+@pytest.mark.parametrize("why", ["undrained", "ca_file", "fsync_dir"])
+def test_a_refused_worker_s_start_makes_the_directory_only_after_its_checks(short, capsys, monkeypatch, why: str) -> None:  # noqa: F811
+    one = Processes(short, monkeypatch)
+    assert one.worker("--init") == 0
+    state = one.root / "state"
+    shutil.rmtree(authority_path(one))
+    config, expected = one.root / "worker.json", worker_start.EXIT_REFUSED
+    if why == "undrained":  # b1's, and its assignment is pending
+        records = WorkerRecords(state)
+        asyncio.run(records.bind(manifests.CATALOGUE, 2))
+        asyncio.run(records.accept(frame(1)))
+        upgrade.write_mark(str(state / upgrade.STATE_MARK), value=upgrade.B1_FORMAT)
+    elif why == "ca_file":
+        changed = codec.decode(config.read_bytes()) | {
+            "controller_url": "wss://controller.example", "ca_file": str(one.root / "none.pem"),
+        }
+        config.write_bytes(codec.canonical_dumps(changed))
+        expected = worker_start.EXIT_BAD_CONFIG
+    else:  # the directory's entry cannot be made durable: nothing is served
+        real = Filesystem.fsync_dir
+
+        def failing(self, directory: str) -> None:
+            if directory == os.path.dirname(authority_path(one)):
+                raise OSError("no fsync_dir")
+            real(self, directory)
+
+        monkeypatch.setattr(Filesystem, "fsync_dir", failing)
+    capsys.readouterr()
+
+    for _ in range(2):  # the second start finds what the first left
+        assert worker_start.main([str(config)]) == expected
+
+        said = capsys.readouterr()
+        assert "checked" not in said.out
+        reason = {"undrained": upgrade.UNDRAINED, "ca_file": "ca_file cannot be loaded", "fsync_dir": "no fsync_dir"}
+        assert reason[why] in said.err
+        assert authority_path(one).exists() == (why == "fsync_dir")
 
 
 def test_an_init_that_loses_the_marker_to_another_leaves_nothing_of_its_own(tmp_path) -> None:

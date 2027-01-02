@@ -53,6 +53,7 @@ import asyncio
 import contextlib
 import functools
 import os
+import ssl
 import sys
 import uuid
 from collections.abc import Awaitable, Callable, Iterator
@@ -371,18 +372,26 @@ async def require_format(store: WorkerRecords) -> None:
         raise StartRefused(exc.reason, exc.detail) from None
 
 
-async def serve_forever(worker: Worker, config: dict[str, Any], installation: Installation) -> None:
-    """Run the checked installation until cancelled (P.14).
-
-    ``installation_inconsistent`` when the command log cannot be listed, the refusal of the format mark
-    [`require_format`] over a state directory this process may not keep, and `BadConfig`, before anything is written, when the
-    CA file cannot be loaded.
-    """
+async def make_ready(store: WorkerRecords, config: dict[str, Any]) -> ssl.SSLContext | None:
+    """The last checks of an ordinary start, and after them the authority directory (P.6), made closed
+    where it is missing and durable in any case; the TLS context to dial with. Doing it again changes
+    nothing. `BadConfig`, before anything is written, when the CA file cannot be loaded, and the refusal
+    of the format mark [`require_format`] over a state directory this process may not keep."""
     try:
         context = transport.tls_context(config["controller_url"], config["ca_file"])
     except OSError as exc:  # an ssl.SSLError is one
         raise BadConfig(f"ca_file cannot be loaded: {exc}") from None
-    await require_format(worker.store)
+    await require_format(store)
+    private.make_directories(os.path.join(config["run_root"], AUTHORITY_DIR), fs=store.fs)
+    return context
+
+
+async def serve_forever(worker: Worker, config: dict[str, Any], installation: Installation) -> None:
+    """Run the checked installation until cancelled (P.14).
+
+    ``installation_inconsistent`` when the command log cannot be listed, and the refusals of `make_ready`.
+    """
+    context = await make_ready(worker.store, config)
     await worker.store.drop_trim_leftovers()  # the lock is held, and nothing else has begun
     print(f"worker: installation {installation.identity} checked", flush=True)
     try:
@@ -622,6 +631,8 @@ def main(argv: list[str], *, serve: Serve = serve_forever, format_mark: int = up
             with sole_worker(config["state_dir"]):
                 installation = check_installation(config["state_dir"], config["run_root"])
                 store = WorkerRecords(config["state_dir"], format_mark=format_mark)
+                with contextlib.suppress(BadConfig, StartRefused):  # `serve` refuses it, by the same checks
+                    asyncio.run(make_ready(store, config))
                 worker = Worker(clock=SystemClock(), store=store)
                 asyncio.run(serve(worker, config, installation))
     except BadConfig as exc:

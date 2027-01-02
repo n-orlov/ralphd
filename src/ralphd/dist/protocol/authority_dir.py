@@ -21,6 +21,8 @@ A record is found by the names in it, so one that says other names than its plac
 that says "not found" is an absence. Everything else that keeps a file from being read, and content that
 its fields refuse, is `UnreadableRecord`, never an absence. A file that is read is made durable before
 anything rests on it, with its directory: the writer may have died, or its sync failed, after the rename.
+So is the directory in which a file is absent, or where that is missing the nearest one above it: one
+whose own entry was never confirmed may be there, empty. While such a sync fails, no absence is given.
 
 The authority lock is held from the check that decides until the write in this directory that rests on
 it (`AuthorityDir.locked`), and every creation, replacement and removal of a file here but a floor takes
@@ -142,6 +144,7 @@ class AuthorityDir:
     def _durable(self, kind: Kind, path: str) -> dict[str, Any] | None:
         record = read_record(path, kind.fields, self.fs)
         if record is None:
+            self._confirm(path)
             return None
         if self.path_of(kind, record) != path:
             raise UnreadableRecord(path, "misnamed")
@@ -151,12 +154,17 @@ class AuthorityDir:
                 self.fs.fsync(fd)
             finally:
                 self.fs.close(fd)
-            directory = os.path.dirname(path)
-            self.fs.fsync_dir(directory)
-            private.make_directories(directory, fs=self.fs)  # it is there: its entries are made durable
         except OSError as exc:  # the file was read: whatever this says, it is no absence
             raise UnreadableRecord(path, "io_error", str(exc)) from None
+        self._confirm(path)
         return record
+
+    def _confirm(self, path: str) -> None:
+        """Make durable the directory that has the name of `path`, or lacks it, after the look at it."""
+        try:
+            private.confirm_directories(os.path.dirname(path), fs=self.fs)
+        except OSError as exc:
+            raise UnreadableRecord(path, "io_error", str(exc)) from None
 
     def _write(self, kind: Kind, record: Mapping[str, Any]) -> None:
         codec.decode_object(dict(record), kind.fields)  # what no reader takes is never written
@@ -221,7 +229,7 @@ class Held:
         except FileNotFoundError as exc:
             if is_there(directory, authority.fs):  # a link that points nowhere is no absence
                 raise UnreadableRecord(directory, "io_error", str(exc)) from None
-            return []
+            names = []
         except OSError as exc:
             raise UnreadableRecord(directory, "io_error", str(exc)) from None
         records = []
@@ -231,6 +239,8 @@ class Held:
             if record is None:  # nothing is removed without the lock
                 raise UnreadableRecord(path, "gone")
             records.append(record)
+        if not records:
+            authority._confirm(os.path.join(directory, ""))
         return records
 
     def fence(self, run: str) -> int:

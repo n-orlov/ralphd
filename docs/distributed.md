@@ -1399,7 +1399,9 @@ SHA-256 of the run id and `<a>` that of the assignment id.
 A record says the names that its place is made of, and one that says others is damaged. Only "not found"
 is an absence: a file that cannot be read, or that its fields refuse, bars what it could bar and is not
 overwritten by a reading. What is read is made durable before anything rests on it, so a file whose
-directory sync failed after the rename decides nothing until a sync succeeds.
+directory sync failed after the rename decides nothing until a sync succeeds. The same holds of an
+absence: the directory that lacks the file, or the nearest one above it that is there, is synced with each
+entry up to it, and while that fails the look fails and says no absence.
 
 The authority lock is held from the check that decides until the write in this directory that rests on
 it, and every creation and replacement of a file here but a floor takes it. Only a listing under that
@@ -1414,8 +1416,9 @@ is; another one at or below the fence is refused, with nothing written [`epoch_f
 keeps this directory stores an assignment there before its own record, needs no record of the epoch
 before, and owes a stop to every lower epoch of the run whose record holds no completion tuple, from that
 write on. No process of the product keeps it yet: a worker still checks a resumed assignment's
-predecessor as [below](#the-workers-records), and nothing is launched by these files. The launcher makes
-the directory where it starts, and `--init` of the worker where it is missing.
+predecessor as [below](#the-workers-records), and nothing is launched by these files. The launcher's
+start, the worker's start and its `--init` each make the directory where it is missing, the worker's start
+only after all its checks.
 
 ### The run-dir lock
 

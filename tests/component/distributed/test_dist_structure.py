@@ -839,7 +839,7 @@ CALLS: dict[str, str] = {
     "protocol.ordering.Inbound.next": "!link_order",
     # -- the worker: start, link and scan --
     "worker.start.main":
-        "load_config check_directories sole_worker check_installation serve_forever identify join",
+        "load_config check_directories sole_worker check_installation make_ready serve_forever identify join",
     "worker.start.identify": "sole_worker check_installation require_format worker.keys.registrable",
     "worker.start.require_format": "worker.records.WorkerRecords.require_format",
     "worker.records.WorkerRecords.require_format": "&WorkerRecords._require_format worker.serializer.Serializer.write",
@@ -857,7 +857,8 @@ CALLS: dict[str, str] = {
     "worker.start.check_installation": "_identity*2",
     "worker.start._identity": "protocol.names.too_long",
     "worker.start.sole_worker": "!worker_locked",
-    "worker.start.serve_forever": "require_format &serve_forever.session worker.link.stay_linked"
+    "worker.start.make_ready": "require_format",
+    "worker.start.serve_forever": "make_ready &serve_forever.session worker.link.stay_linked"
     " worker.records.WorkerRecords.unfinish_begun"
     " &worker.launcher_client.LauncherClient.bind worker.commands.Commands.reissue worker.ingest.Ingestor.run"
     " worker.launch.Launches.run &worker.keys.promote",

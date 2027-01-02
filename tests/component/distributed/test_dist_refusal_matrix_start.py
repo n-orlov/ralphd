@@ -19,6 +19,7 @@ import contextlib
 import errno
 import os
 import select
+import shutil
 import socket
 import signal
 import sqlite3
@@ -608,6 +609,7 @@ def _refuses_a_missing_identity(tmp_path, capsys) -> None:
     def no_run_root(node):
         node.marker.unlink()
         (node.run_root / upgrade.RUN_ROOT_MARK).unlink()
+        shutil.rmtree(node.run_root / ".launcher")  # `--init` makes the authority directory in it
         node.run_root.rmdir()
 
     def torn_identity(node):

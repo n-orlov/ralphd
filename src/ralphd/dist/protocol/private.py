@@ -74,15 +74,31 @@ def make_directories(*directories: str, fs: Filesystem = REAL) -> None:
             for new in reversed(missing):
                 fs.make_dir(new, 0o700)
                 fs.fsync_dir(os.path.dirname(new))
-        while _may_have_been_made(level, fs):
-            parent = os.path.dirname(level)
-            try:
-                fs.fsync_dir(parent)
-            except PermissionError:
-                if os.access(parent, os.W_OK):
-                    raise
-                break  # this user made no entry there
-            level = parent
+        _confirm_entry(level, fs)
+
+
+def confirm_directories(directory: str, *, fs: Filesystem = REAL) -> None:
+    """Make durable what is in `directory`, an empty one's too, and its own entry with each above it, as
+    `make_directories` does, making nothing. Of a missing one this is its nearest level that is there.
+    `OSError` where a look or a sync fails: nothing then rests on what was found there, or not found."""
+    level = directory
+    while is_absent(level, fs):
+        level = os.path.dirname(level)
+    fs.fsync_dir(level)
+    _confirm_entry(level, fs)
+
+
+def _confirm_entry(level: str, fs: Filesystem) -> None:
+    """Sync the parent of `level`, and of each level above it, that this user could have made."""
+    while _may_have_been_made(level, fs):
+        parent = os.path.dirname(level)
+        try:
+            fs.fsync_dir(parent)
+        except PermissionError:
+            if os.access(parent, os.W_OK):
+                raise
+            break  # this user made no entry there
+        level = parent
 
 
 def _may_have_been_made(path: str, fs: Filesystem) -> bool:
