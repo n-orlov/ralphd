@@ -8,7 +8,8 @@ writer of the plan may drop or change them on the way:
 - criteria that an applied ruling set, until another ruling replaces them, and
   a task that a ruling waived;
 - the open cure of a blocking finding, until the finding is cured. A task whose
-  `supersedes` names it, and a split of it, may take its place.
+  `supersedes` names it, and a split of it, may take its place; then each
+  unfinished part of the split is held in the same way.
 
 `PlanGuard` reads them from the plan as it is. The steer tools and the forced
 split ask it for the `losses` of the plan that they would write, a cure pass
@@ -31,6 +32,10 @@ CHANGE_REFUSED_EVENT = "plan.change_refused"
 
 # how much of a petition's obligation or a finding's clause a refusal quotes
 _QUOTED_CHARS = 120
+
+# What ends a cure, in both variants: a vigilant run has `completed` only from
+# an older plan.
+_DONE = ("completed", "validated")
 
 
 def _rows(doc: dict) -> dict[str, dict]:
@@ -128,12 +133,70 @@ class PlanGuard:
                 and row.get("successCriteria") == text
                 and row.get("criteriaOfRecord", text) == text)
 
-    def _open_cures(self, rows: dict[str, dict]) -> dict[str, str]:
-        # `completed` ends a cure here in both variants: a vigilant run has it
-        # only from an older plan
+    def _open_cures(self) -> dict[str, str]:
         return {f["id"]: f["clause"] for f in pre_review_gate.open_findings(
-            list(rows.values()), self._passes, approach=self._approach,
+            list(self._tasks.values()), self._passes, approach=self._approach,
             vigilant=False)}
+
+    @staticmethod
+    def _unfinished(rows: dict[str, dict], cure_id: str) -> list[str]:
+        """The tasks of `rows` that carry what is left of a cure: itself, its
+        replacement, or each part of its split that is not done."""
+        return [str(t["id"]) for t in pre_review_gate.surviving_tasks(
+            list(rows.values()), {"cureTaskIds": [cure_id]})
+            if t.get("status") not in _DONE]
+
+    def _lost_carriers(self, rows: dict[str, dict], cure_id: str) -> list[str]:
+        """The tasks of the open cure `cure_id` whose work would be lost in
+        `rows`: no unfinished task of the cure does it there. Work goes on in
+        the task itself, in one that replaces it or is split from it, or in the
+        tasks that it replaced, when every one of them stands again. A sibling
+        part is none of these: it has work of its own. Nor may a task
+        forget what it replaced or is a part of: dropping it would then look
+        harmless."""
+        standing = set(self._unfinished(rows, cure_id))
+
+        def lineage(of: dict[str, dict], tid: str) -> set[str]:
+            return {str(t["id"]) for t in pre_review_gate.pass_lineage(
+                list(of.values()), {"cureTaskIds": [tid]})}
+
+        def names(row: dict | None) -> set[str]:
+            named = (row or {}).get("supersedes")
+            return {str(r) for r in named} if isinstance(named, list) else set()
+
+        members = lineage(self._tasks, cure_id)
+
+        def replaced_by(tid: str) -> set[str]:
+            return {r for r in names(self._tasks.get(tid))
+                    if r in members or r not in self._tasks}
+
+        def stands_again(tid: str, seen: frozenset = frozenset()) -> bool:
+            # the cure itself and a part of a split have work of their own,
+            # whatever else they took over
+            own = tid == cure_id or self._tasks.get(tid, {}).get("splitFrom")
+            if tid in standing or tid in seen or own:
+                return tid in standing
+            replaced = replaced_by(tid)
+            return bool(replaced) and all(
+                stands_again(r, seen | {tid}) for r in replaced)
+
+        def goes_on(tid: str) -> bool:
+            # not through what it came from: a parent leads to the siblings
+            before = {m for m in members - {tid}
+                      if tid in lineage(self._tasks, m)}
+            return bool(standing & lineage(
+                {i: row for i, row in rows.items() if i not in before}, tid))
+
+        lost = [tid for tid in self._unfinished(self._tasks, cure_id)
+                if not goes_on(tid) and not stands_again(tid)]
+        linked = lineage(rows, cure_id)
+        return lost + [
+            tid for tid in self._tasks
+            if tid in members and tid in rows and tid not in lost
+            and (rows[tid].get("splitFrom") != self._tasks[tid].get("splitFrom")
+                 or not all(map(stands_again,
+                                replaced_by(tid) - names(rows[tid])))
+                 or not (tid in linked or stands_again(tid)))]
 
     # -- what a refusal says ---------------------------------------------------
     def _amend(self, task_id: str, words: str) -> str:
@@ -163,17 +226,15 @@ class PlanGuard:
                 f"{file}: the task stays in the plan with them until another "
                 f"ruling replaces them: {new}")
 
-    def _why_cure(self, cure_id: str, clause: object) -> str:
-        entry = {"cureTaskIds": [cure_id]}
-        carriers = [str(t["id"]) for t in pre_review_gate.surviving_tasks(
-            list(self._tasks.values()), entry)]
-        by = carriers[0] if carriers else cure_id
+    def _why_cure(self, cure_id: str, clause: object, by: str) -> str:
+        """Why the task `by`, which carries the open cure, stays."""
         what = (f"task {cure_id} is the open cure" if by == cure_id else
                 f"task {by} carries on the open cure {cure_id}")
         return (f"{what} of a blocking finding ({_quote(clause)}): it stays in "
-                "the plan until the finding is cured. A task whose "
-                f"`supersedes` names {by}, or a split of it, can take its "
-                "place, or the supervisor waives it with "
+                "the plan until its work is done, with the links that lead to "
+                f"it from {cure_id}. A task whose `supersedes` names {by}, or "
+                f"a split of it, can take its place, or the supervisor waives "
+                "it with "
                 + self._amend(by, '--waive "<reason>"'))
 
     # -- an edit, a split ------------------------------------------------------
@@ -197,10 +258,10 @@ class PlanGuard:
                         + "; ".join(repr(c) for c in
                                     self._missing_clauses(rows, tid)))
             found.append(why)
-        still = self._open_cures(rows)
-        found += [self._why_cure(cid, clause) for cid, clause in
-                  self._open_cures(self._tasks).items() if cid not in still]
-        return found
+        return found + [
+            self._why_cure(cid, clause, tid)
+            for cid, clause in self._open_cures().items()
+            for tid in self._lost_carriers(rows, cid)]
 
     # -- a new plan for the same approach --------------------------------------
     def _kept(self) -> tuple[list[dict], list[dict]]:
@@ -220,7 +281,7 @@ class PlanGuard:
                 family += [str(t["id"]) for t in rows
                            if t.get("splitFrom") == parent
                            and str(t["id"]) not in family]
-        for cid in self._open_cures(self._tasks):
+        for cid in self._open_cures():
             entry = {"cureTaskIds": [cid]}
             listed |= {str(t["id"]) for t in
                        pre_review_gate.surviving_tasks(rows, entry)}
@@ -232,10 +293,12 @@ class PlanGuard:
     def _reason(self, task_id: str) -> str:
         if task_id in self._petitions or task_id in self._ruled:
             return self.why(task_id)
-        for cid, clause in self._open_cures(self._tasks).items():
+        for cid, clause in self._open_cures().items():
             if task_id in {str(t["id"]) for t in pre_review_gate.pass_lineage(
                     list(self._tasks.values()), {"cureTaskIds": [cid]})}:
-                return self._why_cure(cid, clause)
+                carriers = self._unfinished(self._tasks, cid)
+                return self._why_cure(cid, clause, task_id if task_id in
+                                      carriers else carriers[0])
         return (f"task {task_id} is a part of a split that holds criteria set "
                 "by a ruling")
 

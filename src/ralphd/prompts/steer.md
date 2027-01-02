@@ -77,7 +77,8 @@ way the worker's own escape does.
 **Some tasks are not yours to drop or change.** While a task has an open petition, its id,
 criteria and status stay as they are. So do criteria that a ruling (`ralphctl amend`) set, and a
 task that a ruling waived. The open cure of a blocking review finding stays in the plan too, but
-a task you insert whose `supersedes` names it takes its place, and then the cure may go. A call
+a task you insert whose `supersedes` names it takes its place, and then the cure may go. When the
+cure was split, each unfinished part stays in the same way. A call
 that would break this is refused whole; the refusal names the petition, the ruling or the finding
 and the `ralphctl amend` command that settles it. Only the supervisor can run that command: put it
 into your settlement notes, and change nothing around it.

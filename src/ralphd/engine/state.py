@@ -4928,6 +4928,13 @@ def steer_task_insert(run: "RunDir", task: dict) -> dict:
             accepted = kept
         _emit_rejected_dependency_edges(run, task_id, rejected, "task-insert")
         new_task["dependsOn"] = accepted
+    # v0.46 R2.5: its `supersedes` can end an open cure that it does not carry
+    # on (a task that also names itself).
+    from .plan_guard import PlanGuard
+    lost = PlanGuard(run, data).losses({**data, "tasks": [*tasks, new_task]})
+    if lost:
+        return {"inserted": False, "taskId": task_id, "kept": True,
+                "reason": "; ".join(lost)}
     tasks.append(new_task)
     run.write_tasks(data)
     # A task id is not an identity: a steer pass may delete a task and insert
@@ -4946,6 +4953,10 @@ def steer_task_delete(run: "RunDir", task_id: str) -> dict:
     asks it to re-point or drop those first; this only stops the tool from
     silently orphaning a dependency if it doesn't. Refuses too when the plan
     would lose a petition, a ruling or an open cure (`plan_guard`).
+
+    A task whose `supersedes` names the deleted one then also names what that
+    one replaced, and the superseded parent of the split it was a part of: otherwise the
+    replacement of a cure's part would lose its way back to the cure.
     """
     data = run.read_tasks()
     tasks = data.get("tasks", [])
@@ -4958,6 +4969,19 @@ def steer_task_delete(run: "RunDir", task_id: str) -> dict:
                 "reason": f"still depended on by {referrers}"}
     from .plan_guard import PlanGuard
     guard = PlanGuard(run, data)
+    rows = {t.get("id"): t for t in tasks if isinstance(t, dict)}
+    gone = rows.pop(task_id)
+    named = gone.get("supersedes")
+    behind = list(named) if isinstance(named, list) else []
+    parent = gone.get("splitFrom")
+    if parent and (parent not in rows or rows[parent].get("status")
+                   == TASK_STATUS_SUPERSEDED):
+        behind.append(parent)
+    for t in rows.values():
+        named = t.get("supersedes")
+        if isinstance(named, list) and task_id in named:
+            t["supersedes"] = named + [
+                b for b in behind if b not in named and b != t["id"]]
     data["tasks"] = [t for t in tasks
                      if not (isinstance(t, dict) and t.get("id") == task_id)]
     lost = guard.losses(data)

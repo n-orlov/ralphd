@@ -265,13 +265,127 @@ def test_a_split_may_share_out_the_clauses_that_a_ruling_set(held):
     assert run.steer("task-delete", taskId="002-1")["ok"] is False
 
 
-def test_a_split_of_an_open_cure_keeps_its_finding_open(held):
-    run = held()
+PARTS = (f"{CURE}-0", f"{CURE}-1")
+
+
+def split_cure(held) -> Held:
+    run = held(worker_split_budget_per_approach=4)
     assert split(run, CURE, "Half of A works.", "The rest of A works.") == []
     assert run.row(CURE)["status"] == "superseded" and run.finding_open()
-    assert run.steer("task-delete", taskId=f"{CURE}-0")["ok"]
-    last = run.steer("task-delete", taskId=f"{CURE}-1")
-    assert last["ok"] is False and "requirement A" in last["error"]
+    return run
+
+
+def finish(run: Held, *ids: str) -> None:
+    doc = run.doc
+    for t in doc["tasks"]:
+        if t["id"] in ids:
+            t["status"] = "validated"
+    run.sup.run.write_tasks(doc)
+
+
+def gate_due(run: Held) -> bool:
+    return pre_review_gate.settled(
+        run.doc["tasks"], {"cureTaskIds": [CURE]}, vigilant=True)
+
+
+def edit(run: Held, tid: str, changes: dict | None) -> dict:
+    """A steer's `task-update`, or its `task-delete` for no changes."""
+    return (run.steer("task-delete", taskId=tid) if changes is None else
+            run.steer("task-update", taskId=tid, changes=changes))
+
+
+@pytest.mark.parametrize("other_done", [False, True])
+@pytest.mark.parametrize("part", PARTS)
+@pytest.mark.parametrize("changes", [
+    None, UPDATES["id"], UPDATES["status"], {"splitFrom": None}],
+    ids=["delete", "id", "skip", "unlink"])
+def test_each_unfinished_part_of_a_split_cure_stays(
+        held, part, changes, other_done):
+    """One part does not stand for the other: each has work of its own."""
+    run = split_cure(held)
+    other = PARTS[1 - PARTS.index(part)]
+    if other_done:
+        finish(run, other)
+    before = run.sup.run.tasks_file.read_bytes()
+
+    refused = edit(run, part, changes)
+
+    assert refused["ok"] is False
+    for said in (f"task {part} carries on the open cure {CURE}", "requirement A",
+                 f"ralphctl amend parked-run {part} --waive"):
+        assert said in refused["error"]
+    assert f"task {other} carries" not in refused["error"]
+    assert run.sup.run.tasks_file.read_bytes() == before
+    finish(run, other)
+    assert run.finding_open() and not gate_due(run)
+    finish(run, part)
+    assert gate_due(run) and not run.finding_open()
+
+
+@pytest.mark.parametrize("status", ["pending", "failed"])
+def test_a_part_of_a_split_cure_may_be_replaced_or_split_again(held, status):
+    run = split_cure(held)
+    first, second = PARTS
+    doc = run.doc
+    next(t for t in doc["tasks"] if t["id"] == first)["status"] = status
+    run.sup.run.write_tasks(doc)
+    for new, old in (("010", first), ("011", "010")):   # a chain of two
+        assert run.steer("task-insert", task={
+            "id": new, "title": "another way", "supersedes": [old],
+            "successCriteria": "Half of A works, another way."})["ok"]
+        gone = (edit(run, old, UPDATES["status"]) if status == "failed"
+                and old == first else edit(run, old, None))
+        assert gone["ok"], gone
+    assert split(run, second, "A third of A works.", "A sixth of A works.") == []
+
+    left = ["011", f"{second}-0", f"{second}-1"]
+    while left:
+        for tid in left:
+            for changes in (None, UPDATES["id"], UPDATES["status"]):
+                assert edit(run, tid, changes)["ok"] is False
+        assert run.finding_open() and not gate_due(run)
+        finish(run, left.pop())
+    assert gate_due(run) and not run.finding_open()
+
+
+@pytest.mark.parametrize("supersedes,changes,fine", [
+    (PARTS, None, True), (PARTS, {"supersedes": []}, True),
+    (PARTS[:1], {"supersedes": [PARTS[1]]}, True),
+    (PARTS, {"status": "skipped", "notes": "no"}, False),
+    (PARTS, {"supersedes": ["010"]}, True)],
+    ids=["delete", "unlink", "swap", "skip", "itself"])
+def test_a_replacement_may_go_when_what_it_replaced_stands_again(
+        held, supersedes, changes, fine):
+    run = split_cure(held)
+    assert run.steer("task-insert", task={
+        "id": "010", "title": "both halves", "supersedes": [*supersedes],
+        "successCriteria": "A works"})["ok"]
+    assert edit(run, "010", changes)["ok"] is fine
+    finish(run, "010")
+    assert gate_due(run) is not fine and run.finding_open() is fine
+
+
+def test_a_replacement_stays_when_only_a_part_of_it_would_stand_again(held):
+    run = split_cure(held)
+    assert run.steer("task-insert", task={
+        "id": "010", "title": "both halves", "supersedes": [*PARTS],
+        "successCriteria": "A works"})["ok"]
+    # without its link the second half would be nobody's once 010 is gone
+    assert edit(run, PARTS[1], {"splitFrom": None})["ok"] is False
+    assert edit(run, PARTS[0], None)["ok"]
+    for changes in (None, {"supersedes": [PARTS[1]]}):
+        assert edit(run, "010", changes)["ok"] is False
+    assert run.finding_open()
+
+
+def test_an_insert_cannot_end_an_open_cure(held):
+    run = held()
+    before = run.sup.run.tasks_file.read_bytes()
+    refused = run.steer("task-insert", task={
+        "id": "010", "title": "another way", "supersedes": [CURE, "010"],
+        "successCriteria": "B works"})
+    assert refused["ok"] is False and "requirement A" in refused["error"]
+    assert run.sup.run.tasks_file.read_bytes() == before
 
 
 def test_the_notice_of_a_spent_budget_says_what_a_split_must_keep(held):

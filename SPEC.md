@@ -2755,13 +2755,17 @@ in `tasks.json` stay until the supervisor or a judge disposes of them:
 - the open cure of a blocking finding of this approach (`cure-lineage.json`). A task whose
   `supersedes` names the cure, or a split of it, can take its place: the finding, and a
   pre-review gate that waits for it, then wait for that task, also when the replaced cure is
-  deleted.
+  deleted. After a split each unfinished part is held in the same way, whatever becomes of the
+  others, and so are the `supersedes` and `splitFrom` that lead from it to the cure. A
+  replacement may go again only when everything that it replaced stands again. When a replaced
+  task is deleted, its replacement also names what that one replaced and the superseded parent
+  of its split.
 
 Every writer of the plan but a ruling keeps to this (`PlanGuard`), and a refusal names the
 petition, the ruling or the finding and the `ralphctl amend` command that settles it:
 
-- *a steer's edit*: a `task-delete` or `task-update` that would lose one of them is refused
-  whole, and the refusal goes into the steering ledger's notes. A title, a note, a priority
+- *a steer's edit*: a `task-delete`, `task-update` or `task-insert` that would lose one of them is
+  refused whole, and the refusal goes into the steering ledger's notes. A title, a note, a priority
   and `dependsOn` may change;
 - *a forced split* is refused for a petitioned task. One of a task with ruled criteria must
   keep each clause of them word for word in one of its parts, which the prompt says; from then

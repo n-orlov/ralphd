@@ -1548,13 +1548,14 @@ is the one place that knows them, and each writer of the plan asks it:
 
 | Writer | What it asks | When something would be lost |
 |---|---|---|
-| a steer's `task-update` or `task-delete` (`state.steer_task_*`) | `PlanGuard.losses` of the plan as it would be | the call is refused whole and nothing is written |
+| a steer's `task-update`, `task-delete` or `task-insert` (`state.steer_task_*`) | `PlanGuard.losses` of the plan as it would be | the call is refused whole and nothing is written |
 | a forced split (`LoopSupervisor._apply_forced_split_report`) | the same | the split goes back through the contract ladder |
 | a cure pass (`state.insert_cure_tasks`) | `status_held`, `criteria_held` of each task it would reopen or restate | the task stays as it is and gets the edge to the cure; `plan.change_refused` |
 | a new plan of the same approach (`LoopSupervisor._step_planning`) | `proposal_findings`, and `carry_into` once the plan is accepted | the proposal is sent back as a rejected plan |
 
 Each refusal names the petition, the ruling or the finding and the `ralphctl amend` command
-that settles it. `carry_into` puts the old record of a kept task into the new plan, so its
+that settles it. Each unfinished part of a split cure is held on its own: a sibling does not
+stand for it. `carry_into` puts the old record of a kept task into the new plan, so its
 status, its attempts and its lineage are as before, and keeps the gate, rounds, start and
 records of its phase. The ruling's own writer (`state.apply_amendment_rulings`) asks nobody.
 
