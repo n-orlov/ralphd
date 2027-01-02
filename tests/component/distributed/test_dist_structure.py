@@ -1041,15 +1041,28 @@ CALLS: dict[str, str] = {
     "launcher.launcher.Launcher._settle_row": "Launcher._observe_adopted",
     "launcher.launcher.Launcher._finish_begin": "Launcher._never_start",
     "launcher.launcher.Launcher.handle": "Launcher._handle*2 !launcher_probe_serialized",
-    "launcher.launcher.Launcher.poll": "Launcher._observe",
-    "launcher.launcher.Launcher._handle": "Launcher._root Launcher._observe Launcher._start Launcher._end",
+    "launcher.launcher.Launcher.poll": "Launcher._observe Launcher._go_on",
+    "launcher.launcher.Launcher._handle":
+        "Launcher._root Launcher._numbered Launcher._observe Launcher._start Launcher._end",
+    # a numbered start (P.5.7, P.5.9), of a launcher that takes them
+    "launcher.launcher.Launcher._numbered":
+        "Launcher._require_current Launcher._observe Launcher._arm Launcher._commit",
+    "launcher.launcher.Launcher._require_current": "Launcher._current",
+    "launcher.launcher.Launcher._current":
+        "protocol.authority_dir.AuthorityDir.locked protocol.authority_dir.Held.permit !request_bound",
+    "launcher.launcher.Launcher._arm": "Launcher._require_current Launcher._kill_lower Launcher._ready",
+    "launcher.launcher.Launcher._go_on": "Launcher._ready Launcher._kill_lower",
+    "launcher.launcher.Launcher._kill_lower": "Launcher._current Launcher._send",
+    "launcher.launcher.Launcher._ready": "Launcher._current Launcher._decide_never_started",
+    "launcher.launcher.Launcher._commit": "Launcher._require_current",
     "launcher.launcher.Launcher._root": "!run_root_binding",
     "launcher.launcher.Launcher._observe": "Launcher._child_exit Launcher._unmatched_exit Launcher._observe_adopted"
     " !unmatched_exit_ambiguous",
     "launcher.launcher.Launcher._child_exit": "!signal_proves_abort",
     "launcher.launcher.Launcher._end": "Launcher._never_start*2 Launcher._signal !retry_keeps_command_id"
     " !abort_effect_per_id",
-    "launcher.launcher.Launcher._signal": "!pidfd_signal",
+    "launcher.launcher.Launcher._signal": "Launcher._send",
+    "launcher.launcher.Launcher._send": "!pidfd_signal",
     "launcher.launcher.Launcher._never_start": "Launcher._end_before_start",
     "launcher.launcher.Launcher._start": "Launcher._decide_never_started !starting_before_spawn",
     "launcher.launcher.Launcher._end_before_start": "Launcher._decide_never_started !probe_before_never_started",
@@ -1386,19 +1399,19 @@ ENTRIES: dict[str, str] = {
     # the launcher process
     "launcher.server.main":
         "abort_effect_per_id format_value_read launcher_probe_serialized launcher_scoped launcher_start_reconcile "
-        "lock_held_across_decision pidfd_signal private_directories probe_before_never_started retry_keeps_command_id run_root_binding "
-        "signal_proves_abort starting_before_spawn unmatched_exit_ambiguous",
+        "lock_held_across_decision pidfd_signal private_directories probe_before_never_started request_bound retry_keeps_command_id "
+        "run_root_binding signal_proves_abort starting_before_spawn unmatched_exit_ambiguous",
     # a launcher start
     "launcher.launcher.Launcher.open":
         "format_value_read launcher_scoped launcher_start_reconcile lock_held_across_decision probe_before_never_started",
     # a worker's request
     "launcher.launcher.Launcher.handle":
         "abort_effect_per_id launcher_probe_serialized lock_held_across_decision pidfd_signal "
-        "probe_before_never_started retry_keeps_command_id run_root_binding signal_proves_abort starting_before_spawn "
-        "unmatched_exit_ambiguous",
+        "probe_before_never_started request_bound retry_keeps_command_id run_root_binding signal_proves_abort "
+        "starting_before_spawn unmatched_exit_ambiguous",
     # a look at the launcher's children
     "launcher.launcher.Launcher.poll":
-        "signal_proves_abort unmatched_exit_ambiguous",
+        "request_bound signal_proves_abort unmatched_exit_ambiguous",
 }
 
 # -- the one transition a caller who was not authenticated reaches (B.7), in the module that has it --

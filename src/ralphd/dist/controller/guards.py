@@ -492,6 +492,7 @@ FENCING_GUARDS: dict[str, tuple[Witness, ...]] = {
     "refusal_one_write": (
         _row("refusal", "refusal_one_write", "a_retirement_cut_at_its_first_durable_change", "J1"),
     ),
+    "request_bound": (_row("launcher", "request_bound", "an_old_commit_after_a_new_number", "J1"),),
     "request_number": (_row("permit", "request_number", "a_restart_between_two_grants", "J1"),),
     "unread_authority_bars": (_row("permit", "unread_authority_bars", "a_damaged_refusal_at_a_grant", "J1"),),
     "unread_permit_never_unconsumed": (_row("permit", "unread_permit_never_unconsumed", "a_damaged_permit_at_a_new_grant", "J1"),),

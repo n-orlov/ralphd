@@ -15,6 +15,15 @@ Every other request names a `verb`, the run and the assignment id:
 * ``cancel`` and ``stop`` (with the epoch and the command id) end it;
 * ``query`` reads its state.
 
+A start that belongs to a request of the worker (PRD P.5.6 to P.5.10) has two steps. Its ``start``
+also says the request ``number`` and ``stop_timeout_seconds``; it arms the request and starts nothing.
+``commit`` (with the epoch and the number) releases the armed start. The reply to either is
+``{"ok": true, "state": ..., "reason": ..., "number": ..., "armed": ...}``: ``armed`` is true while the
+request of that number waits for its ``commit``, and ``reason`` is ``predecessor_alive`` while an engine
+of a lower epoch is not gone. The same ``start`` sent again says how far its request is. A request
+whose number is not the one of the assignment's permit is refused ``request_not_current``, with no
+step and no record. ``cancel`` and ``stop`` may say ``stop_timeout_seconds``.
+
 Every request is idempotent. A reply is ``{"ok": true, "state": ..., "reason": ...}``, the
 assignment's launcher state after the request, or ``{"ok": false, "reason": ...}``, a request that
 was refused and changed no state. A caller that lost a reply asks again with ``query``.
@@ -69,7 +78,12 @@ REQUEST_FIELDS: dict[str, dict[str, codec.Field]] = {
     "cancel": _EFFECT,
     "stop": _EFFECT,
     "query": _ABOUT,
+    "commit": {**_ABOUT, "epoch": codec.POS, "number": codec.POS},
 }
+
+# what an end of the wire adds to a request, by verb: all of the members, or none
+_STOPPING: dict[str, codec.Field] = {"stop_timeout_seconds": codec.POS}
+NUMBERED_START: dict[str, codec.Field] = {"number": codec.POS, **_STOPPING}
 
 
 def _accepted(value: Any) -> bool:
@@ -105,6 +119,20 @@ _END_REPLY: dict[str, codec.Field] = {
 _EXIT: dict[str, codec.Field] = {"outcome": one_of(EXIT_OUTCOMES), "evidence": JUDGED, "mark": JUDGED}
 
 
+def _flag(value: Any) -> bool:
+    if not isinstance(value, bool):
+        raise codec.CodecError("not_allowed_value", type(value).__name__)
+    return value
+
+
+_START_REPLY: dict[str, codec.Field] = {
+    "ok": codec.Field("true", _accepted),
+    "state": one_of(STATES),
+    "reason": codec.nullable(codec.STR),
+    "number": codec.POS,
+    "armed": codec.Field("bool", _flag),
+}
+
 _ROOT_REPLY: dict[str, codec.Field] = {"ok": codec.Field("true", _accepted), **_ROOT}
 
 
@@ -138,6 +166,15 @@ def decode_end_reply(value: Any) -> dict[str, Any]:
     return reply
 
 
+def decode_start_reply(value: Any) -> dict[str, Any]:
+    """The reply to a numbered `start` or a `commit`: `CodecError` for a refused request and for
+    anything else."""
+    if not isinstance(value, dict):
+        raise codec.CodecError("not_object", type(value).__name__)
+    exited = value.get("state") == "exited"
+    return codec.decode_object(value, {**_START_REPLY, **(_EXIT if exited else {})})
+
+
 def line_of(message: Mapping[str, Any]) -> bytes:
     """The line of the wire that says `message`, a request or an answer, with this version."""
     return codec.canonical_dumps({**message, "version": VERSION}) + b"\n"
@@ -166,4 +203,8 @@ def decode_request(data: Any) -> dict[str, Any]:
     fields = REQUEST_FIELDS[verb]
     if verb == "start" and "history" in value:
         fields = {**fields, **engine_records.HISTORY_FIELDS}
+    if verb == "start" and ("number" in value or "stop_timeout_seconds" in value):
+        fields = {**fields, **NUMBERED_START}
+    if verb in ("cancel", "stop") and "stop_timeout_seconds" in value:
+        fields = {**fields, **_STOPPING}
     return codec.decode_object(value, fields)

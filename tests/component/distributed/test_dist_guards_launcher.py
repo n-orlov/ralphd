@@ -8,8 +8,10 @@ from collections import Counter
 import pytest
 
 from ralphd.dist.launcher.launcher import Launcher
-from ralphd.dist.protocol import engine_records, seam
+from ralphd.dist.protocol import authority_dir, engine_records, seam
+from ralphd.dist.protocol.authority_dir import AuthorityDir
 from ralphd.dist.protocol.durable import write_record
+from ralphd.testing.distfake import nominated
 from ralphd.testing.distfake.clock import FakeClock
 
 pytestmark = pytest.mark.component
@@ -85,3 +87,31 @@ def test_guard_unmatched_exit_ambiguous(tmp_path, variant: str) -> None:
     assert (answer["state"], answer["reason"]) == ("ambiguous", "identity_unmatched"), \
         "J5: an unmatched exit was taken for an end"
     assert seam.hits()["unmatched_exit_ambiguous"] > 0
+
+
+@pytest.mark.parametrize("variant", ["an_old_commit_after_a_new_number"])
+def test_guard_request_bound(tmp_path, variant: str) -> None:
+    """J1: the worker asked anew while a request was armed; the `commit` of the old one arrives."""
+    write_record(engine_records.run_root_marker_path(tmp_path), {"identity": "install-1"})
+    spawned: list = []
+    launcher = Launcher(
+        run_root=tmp_path, engine_command=["engine"], launch_timeout=10, clock=FakeClock(),
+        spawn=lambda argv: spawned.append(argv) or Child(), numbered_starts=True,
+    )
+    launcher.open()
+    about = {"run": "run-1", "assignment": "a-1", "epoch": 1}
+
+    def permit(number: int, state: str) -> None:
+        with AuthorityDir(tmp_path).locked() as held:
+            held.write(authority_dir.PERMIT, {**about, "number": number, "state": state, "reason": None})
+
+    permit(1, "asked")
+    start = {"verb": "start", **about, "payload": '{"events":1}', "number": 1, "stop_timeout_seconds": 30}
+    assert launcher.handle(start)["armed"]
+    permit(2, "committed")
+
+    with nominated.transition():
+        launcher.handle({"verb": "commit", **about, "number": 1})
+
+    assert spawned == [], "J1: an engine was started for a request that had been replaced"
+    assert seam.hits()["request_bound"] > 0

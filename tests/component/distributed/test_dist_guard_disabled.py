@@ -315,6 +315,8 @@ NOMINATED_FENCING: dict[tuple[str, str], str] = {
         "J1: a permit of a named assignment counted after a durable change of a retirement",
     ("stop_owed", "a_new_launcher_after_the_stop_was_sent"):
         "J1: a new launcher was not told the stop that is owed",
+    ("request_bound", "an_old_commit_after_a_new_number"):
+        "J1: an engine was started for a request that had been replaced",
     ("request_number", "a_restart_between_two_grants"):
         "J1: a request number was used twice",
     ("unread_permit_never_unconsumed", "a_damaged_permit_at_a_new_grant"):

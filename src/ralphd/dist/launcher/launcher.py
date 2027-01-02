@@ -28,6 +28,18 @@ otherwise ``ambiguous``. A ``begin`` alone at ``none``, which acted on nothing, 
 decision made under the lock: taken, ``cancelled``; not taken, ``ambiguous``. A record that cannot be
 read is left as it is. A write or a lock that fails stops the start.
 
+With `numbered_starts`, which no process of the product passes yet, a start belongs to a request of
+the worker (PRD P.5.7, P.5.9) and takes two steps; a ``start`` without a number is ``bad_request``.
+Every step compares the request's number with the assignment's permit in the authority directory: a
+request that is not the current one is refused ``request_not_current``, with no step and no record, and
+what waits for it is let go [``request_bound``]. ``start`` writes ``starting``, with the number and the
+stop timeout, sends ``SIGKILL`` to each engine of a lower epoch of the run, and is armed once none is
+there: its own lower children are ended and the run's lock can be taken. Nothing waits for that. Until
+then `poll` looks; after a stop timeout the request says ``predecessor_alive`` and is tried again, the
+signal included, once per stop timeout. ``commit`` starts the engine of an armed request, once. A
+``start`` with a newer number takes over a ``starting`` record that has no engine of this launcher.
+What is armed or waited for is kept in memory alone.
+
 A request for an assignment that already has a record answers with it: nothing spawns twice and a
 recorded state is not decided again. From ``none``:
 
@@ -92,6 +104,7 @@ serialization of a run's requests, and ``query`` reads the run's lock inside it
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import fcntl
 import hashlib
 import os
@@ -103,7 +116,7 @@ from typing import Any, NamedTuple
 
 from ralphd.dist.lock import LockState, RunLock, process_holds_lock, read_lock, try_lock_file
 from ralphd.dist.protocol import codec, engine_records, launcher_wire, private, seam, upgrade
-from ralphd.dist.protocol.authority_dir import AUTHORITY_DIR
+from ralphd.dist.protocol.authority_dir import AUTHORITY_DIR, AuthorityDir, Permit
 from ralphd.dist.protocol.clock import Clock
 from ralphd.dist.protocol.durable import (
     REAL,
@@ -161,6 +174,7 @@ REFUSAL_REASONS: tuple[str, ...] = (
     "generation_unreadable",
     "io_error",
     "launcher_mismatch",
+    "request_not_current",
     upgrade.UNDRAINED,
     *upgrade.MARK_REFUSALS,
     private.NOT_PRIVATE,
@@ -184,6 +198,9 @@ RECORD_FIELDS: dict[str, codec.Field] = {
     "evidence": codec.nullable(one_of(EXIT_EVIDENCE)),
     "mark": codec.nullable(object_of(engine_records.MARK_FIELDS)),
 }
+
+# what the record of a numbered start holds beside them, in every state it goes through
+NUMBERED_FIELDS: dict[str, codec.Field] = {"number": codec.POS, "stop_timeout_seconds": codec.POS}
 
 _ABOUT = ("assignment", "run", "epoch")
 _EXIT = ("outcome", "evidence", "mark")
@@ -222,7 +239,23 @@ class Child(NamedTuple):
     marker: str
     argument: str
     deadline: float  # by which the launcher sees its match or its end, on the launcher's clock
+    run: str
+    epoch: int
     in_time: bool = False  # it did: a state whose write failed is still written after the deadline
+
+
+@dataclasses.dataclass
+class Start:
+    """A numbered start that has no engine yet: waiting for a lower epoch to be gone, or armed."""
+
+    about: dict[str, Any]  # `_ABOUT` and `NUMBERED_FIELDS`
+    payload: str
+    history: bool
+    due: float = 0.0  # of the next try, on the launcher's clock
+    eager: bool = True  # within the first stop timeout: each `poll` looks whether it is gone
+    look: bool = False  # the next `poll` looks, after a signal
+    alive: bool = False  # ``predecessor_alive``
+    armed: bool = False
 
 
 def _digest(text: str) -> str:
@@ -236,6 +269,18 @@ def state_path(run_root: str | os.PathLike[str], assignment: str) -> str:
 def effect_path(run_root: str | os.PathLike[str], assignment: str, command: str) -> str:
     name = _digest(command) + ".json"
     return os.path.join(os.fspath(run_root), EFFECTS_DIR, _digest(assignment), name)
+
+
+def _record_at(path: str, fs: Filesystem) -> dict[str, Any] | None:
+    """The state record at `path`, with the members of a numbered start where it has them."""
+    record = read_record(path, None, fs)
+    if record is None:
+        return None
+    fields = {**RECORD_FIELDS, **NUMBERED_FIELDS} if "number" in record else RECORD_FIELDS
+    try:
+        return codec.decode_object(record, fields)
+    except codec.CodecError as exc:
+        raise UnreadableRecord(path, exc.reason, exc.detail) from None
 
 
 def _is_of(identity: Mapping[str, Any], record: Mapping[str, Any], marker: str) -> bool:
@@ -278,9 +323,11 @@ class Launcher:
         fs: Filesystem = REAL,
         spawn: Callable[[Sequence[str]], Any] = spawn_engine,
         format_mark: int = upgrade.FORMAT,
+        numbered_starts: bool = False,
     ) -> None:
         """`launch_timeout` seconds on `clock` bound a spawn's wait for its engine's identity.
-        `format_mark` is the format of the run root's mark that the launcher is of."""
+        `format_mark` is the format of the run root's mark that the launcher is of. With
+        `numbered_starts` a start is armed and then committed."""
         self.run_root = os.path.abspath(run_root)
         self.engine_command = list(engine_command)
         self.launch_timeout = launch_timeout
@@ -288,6 +335,9 @@ class Launcher:
         self.fs = fs
         self.spawn = spawn
         self.format_mark = format_mark
+        self.numbered_starts = numbered_starts
+        self.authority = AuthorityDir(self.run_root, fs=fs)
+        self.starts: dict[str, Start] = {}  # by assignment id
         self.generation = 0  # of the last `open`
         self.children: dict[str, Child] = {}  # by assignment id
         self.serial = threading.Lock()  # held by each request and each `poll`, to its end
@@ -321,6 +371,7 @@ class Launcher:
                 self.fs.fsync_dir(directory)
             self._bump_generation()
             self.children.clear()
+            self.starts.clear()
             self._standing.clear()
             self._standing_effects.clear()
             if seam.enabled("launcher_start_reconcile"):
@@ -353,13 +404,15 @@ class Launcher:
             return {"ok": False, "reason": "bad_request"}
         except LauncherRefused as exc:
             return {"ok": False, "reason": exc.reason}
-        except OSError:
+        except (OSError, UnreadableRecord):  # of a permit that was not read: nothing is decided
             return {"ok": False, "reason": "io_error"}
 
     def poll(self) -> None:
-        """Look at every child once: match its identity, apply the launch timeout, reap it.
+        """Look at every child once: match its identity, apply the launch timeout, reap it. Then go on
+        with each numbered start that waits for a lower epoch.
 
-        One whose record cannot be read or written now is left for the next look.
+        One whose record cannot be read or written now is left for the next look; such a start is looked
+        at again once per stop timeout.
         """
         with self.serial:
             for assignment in list(self.children):
@@ -369,6 +422,13 @@ class Launcher:
                         self._observe(record)
                 except (OSError, UnreadableRecord):
                     continue
+            for assignment, start in list(self.starts.items()):
+                try:
+                    if not start.armed:
+                        self._go_on(start)
+                except (OSError, UnreadableRecord, LauncherRefused):
+                    start.eager = start.look = False
+                    start.due = self.clock.monotonic() + start.about["stop_timeout_seconds"]
 
     def _root(self, request: Mapping[str, Any]) -> dict[str, Any]:
         """Say which run root this is; a worker of another one is refused [``run_root_binding``]."""
@@ -383,6 +443,12 @@ class Launcher:
         verb, run, assignment = request["verb"], request["run"], request["assignment"]
         if not engine_records.is_run_id(run):
             raise LauncherRefused("bad_run", run)
+        if verb == "commit" or (verb == "start" and "number" in request):
+            if not self.numbered_starts:
+                raise LauncherRefused("bad_request", verb)
+            return self._numbered(request)
+        if verb == "start" and self.numbered_starts:
+            raise LauncherRefused("bad_request", "a start without a number")
         ends = verb in ("cancel", "stop")
         effect = acting = None
         try:
@@ -516,7 +582,7 @@ class Launcher:
         causes = []
         for one in found:
             try:
-                row = read_record(one, RECORD_FIELDS, self.fs)
+                row = _record_at(one, self.fs)
             except UnreadableRecord as exc:
                 causes.append(f"a state record cannot be read: {exc}")
                 continue
@@ -566,7 +632,7 @@ class Launcher:
 
     def _settle_row(self, path: str, *, looked_at: bool = True) -> None:
         try:
-            row = read_record(path, RECORD_FIELDS, self.fs)
+            row = _record_at(path, self.fs)
             if row is None or path != state_path(self.run_root, row["assignment"]):
                 return
             record = self._read(row["assignment"])
@@ -799,16 +865,20 @@ class Launcher:
         pid = identity["pid"]
         if child is not None and pid != child.process.pid:
             return False  # not the process this launcher started
+        return self._send(pid, identity["start_time"], END_SIGNAL)
+
+    def _send(self, pid: int, start_time: int | None, number: int) -> bool:
+        """Send the signal `number` to the process `pid`, if it is still the one of `start_time`."""
         try:
             if not seam.enabled("pidfd_signal"):
-                os.kill(pid, END_SIGNAL)
+                os.kill(pid, number)
                 return True
             handle = os.pidfd_open(pid)
             try:
                 # read after the pidfd was opened: the same start time is the same process
-                if engine_records.proc_start_time(pid) != identity["start_time"]:
+                if engine_records.proc_start_time(pid) != start_time:
                     return False
-                signal.pidfd_send_signal(handle, END_SIGNAL)
+                signal.pidfd_send_signal(handle, number)
             finally:
                 os.close(handle)
         except OSError:
@@ -881,7 +951,7 @@ class Launcher:
         if assignment in self._standing:
             return self._standing[assignment]
         path = state_path(self.run_root, assignment)
-        record = read_record(path, RECORD_FIELDS, self.fs)
+        record = _record_at(path, self.fs)
         if record is not None and record["assignment"] != assignment:
             raise UnreadableRecord(path, "other_assignment")
         if record is not None and record["state"] == "exited" and None in (record["outcome"], record["evidence"]):
@@ -906,6 +976,7 @@ class Launcher:
         assignment = about["assignment"]
         path = state_path(self.run_root, assignment)
         record = {name: about[name] for name in _ABOUT}
+        record.update({name: about[name] for name in NUMBERED_FIELDS if name in about})
         record.update(state=state, reason=reason, confirmed=confirmed)
         record.update(exit_ or dict.fromkeys(_EXIT))
         try:
@@ -947,14 +1018,7 @@ class Launcher:
         if lock is None:
             return self._write(about, "ambiguous", "lock_held")
         try:
-            argument = engine_records.launch_argument(
-                run_dir=run_dir,
-                assignment=about["assignment"],
-                epoch=about["epoch"],
-                marker=marker,
-                payload=payload,
-                history=history,
-            )
+            argument = self._argument(about, marker, payload, history)
             if not _is_payload(payload) or len(argument.encode("utf-8")) >= MAX_ARGUMENT_BYTES:
                 return self._decide_never_started(lock, about, "refused", "invalid_payload")
             if seam.enabled("starting_before_spawn"):
@@ -977,8 +1041,177 @@ class Launcher:
         # unreaped, so the pid is still this child's
         start_time = engine_records.proc_start_time(process.pid)
         deadline = self.clock.monotonic() + self.launch_timeout
-        self.children[about["assignment"]] = Child(process, start_time, marker, argument, deadline)
+        self.children[about["assignment"]] = Child(
+            process, start_time, marker, argument, deadline, about["run"], about["epoch"]
+        )
         return None
+
+    # ---- numbered starts (P.5.7, P.5.9) ----------------------------------------------------------
+
+    def _numbered(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        """A numbered `start` or a `commit`."""
+        verb, assignment = request["verb"], request["assignment"]
+        about = {name: request[name] for name in (*_ABOUT, "number")}
+        self._require_current(about)  # as it is taken from the queue
+        try:
+            record = self._read(assignment)
+        except UnreadableRecord:
+            return {"ok": True, "state": "unreadable", "reason": None, "number": about["number"], "armed": False}
+        if record is not None:
+            if (record["run"], record["epoch"]) != (about["run"], about["epoch"]):
+                raise LauncherRefused("assignment_mismatch", assignment)
+            record = self._observe(record)
+        if verb == "start":
+            about["stop_timeout_seconds"] = request["stop_timeout_seconds"]
+            record = self._arm(record, about, request["payload"], history=request.get("history", False))
+        else:
+            record = self._commit(record, about)
+        return self._start_reply(record, about)
+
+    def _start_reply(self, record: Mapping[str, Any] | None, about: Mapping[str, Any]) -> dict[str, Any]:
+        start = self.starts.get(about["assignment"])
+        mine = start is not None and start.about["number"] == about["number"]
+        reply = self._reply("start", about["run"], record)
+        waiting = mine and reply["state"] == "starting"
+        if waiting and start.alive:
+            reply["reason"] = "predecessor_alive"
+        reply.update(number=about["number"], armed=waiting and start.armed)
+        return reply
+
+    def _current(self, about: Mapping[str, Any]) -> Permit | None:
+        """The assignment's permit, while the request of `about` is the current one (P.5.7)
+        [``request_bound``]; ``None`` otherwise. `UnreadableRecord` where it was not read."""
+        with self.authority.locked() as held:
+            permit = held.permit(about["run"], about["epoch"], about["assignment"])
+        if permit is None or permit.state == "revoked":
+            return None
+        if permit.number != about["number"] and seam.enabled("request_bound"):
+            return None
+        return permit
+
+    def _require_current(self, about: Mapping[str, Any]) -> Permit:
+        """`_current`, before a step of a request: else the request ends there, and what waited for it
+        is let go."""
+        permit = self._current(about)
+        if permit is None:
+            start = self.starts.get(about["assignment"])
+            if start is not None and start.about["number"] == about["number"]:
+                del self.starts[about["assignment"]]
+            raise LauncherRefused("request_not_current", about["assignment"])
+        return permit
+
+    def _waits(self, record: Mapping[str, Any]) -> bool:
+        """Whether the record is of a numbered start that has no engine of this launcher."""
+        return record["state"] == "starting" and "number" in record and record["assignment"] not in self.children
+
+    def _arm(
+        self, record: dict[str, Any] | None, about: dict[str, Any], payload: str, *, history: bool
+    ) -> dict[str, Any] | None:
+        """A numbered `start`: the record after it."""
+        self._marker()  # refuses where no engine could be told its run root
+        if record is not None and not self._waits(record):
+            return record
+        assignment = about["assignment"]
+        if record is None or record["number"] != about["number"]:  # a new one, or one that takes over
+            self._require_current(about)  # before `starting`
+            record = self._write(about, "starting", former=record)
+            self.starts.pop(assignment, None)  # lets go whatever waited for the older
+        start = self.starts.get(assignment)
+        if start is None:
+            start = self.starts[assignment] = Start(about, payload, history)
+            start.due = self.clock.monotonic() + about["stop_timeout_seconds"]
+            if self._kill_lower(start):
+                self._ready(start)
+        return self._read(assignment)
+
+    def _go_on(self, start: Start) -> None:
+        """A look of `poll` at a start that is not armed."""
+        due = self.clock.monotonic() >= start.due
+        if not (due or start.eager or start.look):
+            return
+        start.look = False
+        if self._ready(start) or not due:
+            return
+        # not gone within the stop timeout: said, and tried again once per stop timeout
+        start.alive, start.eager = True, False
+        start.due = self.clock.monotonic() + start.about["stop_timeout_seconds"]
+        start.look = self._kill_lower(start)
+
+    def _kill_lower(self, start: Start) -> bool:
+        """Send ``SIGKILL`` to each engine of a lower epoch of the run: a child of this launcher, or
+        the identified holder of the run's lock. False where the request is not the current one any more,
+        and nothing was sent."""
+        run, epoch = start.about["run"], start.about["epoch"]
+        marker = self._marker()
+        if self._current(start.about) is None:  # before it kills a lower epoch
+            del self.starts[start.about["assignment"]]
+            return False
+        lower = {
+            child.process.pid: child.start_time
+            for child in self.children.values()
+            if child.run == run and child.epoch < epoch and child.process.poll() is None
+        }
+        holder = self._engine_on_lock(self._run_dir(run))
+        if holder is not None and holder["marker"] == marker and holder["epoch"] < epoch:
+            lower[holder["pid"]] = holder["start_time"]
+        for pid, start_time in lower.items():
+            self._send(pid, start_time, signal.SIGKILL)
+        return True
+
+    def _ready(self, start: Start) -> bool:
+        """Arm the start if no engine of a lower epoch is there: no lower child of this launcher runs,
+        and the run's lock is to be had. Whether nothing is left to wait for."""
+        about = start.about
+        assignment, run = about["assignment"], about["run"]
+        if any(
+            child.run == run and child.epoch < about["epoch"] and child.process.poll() is None
+            for child in self.children.values()
+        ):
+            return False
+        lock = self.fs.lock(self._run_dir(run))
+        if lock is None:
+            return False
+        try:
+            if self._current(about) is None:  # when it arms
+                del self.starts[assignment]
+                return True
+            record = self._read(assignment)
+            if record is None or not self._waits(record):  # decided meanwhile
+                del self.starts[assignment]
+                return True
+            argument = self._argument(about, self._marker(), start.payload, start.history)
+            if not _is_payload(start.payload) or len(argument.encode("utf-8")) >= MAX_ARGUMENT_BYTES:
+                self._decide_never_started(lock, record, "refused", "invalid_payload")
+                del self.starts[assignment]
+                return True
+            start.armed, start.alive = True, False
+            return True
+        finally:
+            self.fs.unlock(lock)
+
+    def _commit(self, record: dict[str, Any] | None, about: Mapping[str, Any]) -> dict[str, Any] | None:
+        """A `commit`: start the engine of the request, if it is armed and its permit committed."""
+        assignment = about["assignment"]
+        permit = self._require_current(about)  # at the spawn
+        start = self.starts.get(assignment)
+        if start is None or start.about["number"] != about["number"] or not start.armed:
+            return record
+        if record is None or not self._waits(record) or permit.state != "committed":
+            return record
+        marker = self._marker()
+        argument = self._argument(record, marker, start.payload, start.history)
+        del self.starts[assignment]  # a second `commit` finds nothing armed
+        return self._spawn(record, argument, marker, record) or record
+
+    def _argument(self, about: Mapping[str, Any], marker: str, payload: str, history: bool) -> str:
+        return engine_records.launch_argument(
+            run_dir=self._run_dir(about["run"]),
+            assignment=about["assignment"],
+            epoch=about["epoch"],
+            marker=marker,
+            payload=payload,
+            history=history,
+        )
 
     def _end_before_start(self, about: dict[str, Any]) -> dict[str, Any]:
         run_dir = self._run_dir(about["run"])

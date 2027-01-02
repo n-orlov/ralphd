@@ -2178,13 +2178,15 @@ The launcher refuses a line without it, or with another, as `bad_request`, and d
 a worker takes an answer without it, or with another, for none: it closes the connection, sends nothing
 more on it and says a failed scan. So neither b1's launcher under a newer worker nor b1's worker beside a
 newer launcher starts an engine. It gives no protection against b1's worker and b1's launcher started
-together. The requests are `start`, `cancel`, `stop` or `query` for one assignment id, each idempotent. A reply carries the
+together. The requests are `start`, `cancel`, `stop`, `query` or `commit` for one assignment id, each
+idempotent. A reply carries the
 assignment's state: `none` (no record), `starting`, `live`, `exited`, `cancelled`, `refused`,
 `ambiguous`, or `unreadable` for a record that cannot be read, which is never written over. A reply
 about an `exited` assignment also carries its outcome, evidence (`child` or `record`) and the exit
 record's final mark, `null` when there is none. A `cancel` or `stop` reply also carries `effect` and
-`acting` (both `null` for an `unreadable` state). The launcher handles one request at a time, each to
-its end, the spawn included.
+`acting` (both `null` for an `unreadable` state), and the request may say `stop_timeout_seconds`, the
+seconds an engine is given to end. The launcher handles one request at a time, each to its end, the
+spawn included.
 
 A `query` reply always has those three fields (`null` unless `exited`) and the run's lock: `lock`,
 `free` or `held`, and `holder`, the assignment id, epoch and run-root marker of the run dir's identity
@@ -2235,6 +2237,44 @@ reads as `none`, also to a launcher that starts later and finds it, and the next
 again, taking the lock first (`ambiguous`, `lock_held`, when another holds it). A payload is usable when it is one JSON object the
 codec decodes and its launch argument fits in one argument of a process. A spawn that fails is
 `ambiguous` (`spawn_failed`).
+
+#### Numbered starts
+
+A start that belongs to a [request](#the-authority-directory) of the worker takes two steps. Only a
+launcher made to take such starts does so (its constructor's `numbered_starts`), and no process of the
+product makes one or sends one yet: elsewhere a numbered `start` and a `commit` are `bad_request`, and
+such a launcher refuses a `start` without a number the same way.
+
+* `start` also says the request `number` and `stop_timeout_seconds`. It **arms** the request and starts no
+  engine.
+* `commit` says the epoch and the number. It starts the engine of an armed request whose permit is
+  `committed`; a second `commit` starts nothing.
+
+The reply to either is `ok`, `state`, `reason`, `number` and `armed`, which is `true` while the request of
+that number waits for its `commit`; an `exited` state also carries its outcome, evidence and mark. The
+same `start` sent again says how far its request is.
+
+The launcher compares the number with the assignment's permit before each step: as it takes the request,
+before it writes `starting`, before it signals a lower epoch, as it arms and before the spawn
+[`request_bound`]. A request that is not the current one ends there: no step, no record, and the reply is
+only the refusal `request_not_current`, so that the connection goes on. A permit that is absent, `revoked`
+or damaged makes no request current. A permit that cannot be read decides nothing: the request is
+`io_error`, and a waiting start is looked at again once per stop timeout.
+
+`start` writes `starting`, with the number and the stop timeout, which the record keeps in every later
+state, over a launcher's restart too. A `start` with a newer number takes over a `starting` record that has
+no engine of this launcher, and what waited for the older number is let go. The launcher then sends
+`SIGKILL` to every engine of a lower epoch of the run that it knows: its own children, and the process
+that holds the run's lock where the run dir's identity record names it. The request is armed once none of
+its lower children runs and it can take the run's lock. A payload that no engine can be handed is then
+`refused` (`invalid_payload`). Nothing waits for this inside a request: the reply says `armed` `false`,
+the launcher looks with its other looks, and every other request is served meanwhile. A holder of the
+lock that nothing identifies is not signalled, only waited for. When the lower epoch is not gone a stop
+timeout after the signal, the reply says `reason` `predecessor_alive`, and the request tries again, the
+signal included, once per stop timeout until it is armed or no longer current.
+
+What is armed or waiting is kept in the launcher's memory only. A launcher that starts again has none of
+it: a `commit` starts nothing, and the `starting` record is settled like any other.
 
 A `starting` assignment is `live` once the run dir's identity record matches the spawn: the child's
 pid and start time, the assignment id, epoch and run-root marker it was handed, and its launch
@@ -3676,6 +3716,7 @@ The guards of the journal and of the fencing of launches are a third inventory:
 | (J1) one launch: what a run did to its own directory decided an acceptance | [`authority_outside_run`] |
 | (J1) one launch: a permit that had become `consumed` was overwritten by a new request | [`authority_lock`] |
 | (J1) one launch: a request number was used twice | [`request_number`] |
+| (J1) one launch: an engine was started for a request that a newer one had replaced | [`request_bound`] |
 | (J1) one launch: a request was made over a permit that could not be read | [`unread_permit_never_unconsumed`] |
 | (J1) one launch: a request was made beside a file that could not be read | [`unread_authority_bars`] |
 | (J1) one launch: a request followed from a file that a listing missed | [`listing_never_proves_absence`] |
@@ -3847,7 +3888,8 @@ A refused start serves nothing. A refused request changes no state.
 | a run id that is not one directory name, or starts with a dot | `bad_run` |
 | an id whose record or effect records name another run or epoch | `assignment_mismatch` |
 | no readable run-root marker | `marker_missing` |
-| the launcher's disk fails | `io_error` |
+| a numbered start or a `commit` whose number is not the one of the assignment's permit, or whose permit is absent, `revoked` or damaged | `request_not_current` |
+| the launcher's disk fails, or it cannot read the permit of a numbered request | `io_error` |
 | the worker's run root or marker differs from the launcher's | `launcher_mismatch` |
 
 ### Wire refusals
