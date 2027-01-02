@@ -869,10 +869,20 @@ async def start(node: Node) -> None:
     await node.records.unfinish_begun()
 
 
-def restart_both(node: Node, order: str) -> None:
-    steps = [node.restart, node.launcher.restart]
-    for step in steps if order == "worker_first" else steps[::-1]:
-        step()
+async def restart_both(node: Node, order: str) -> None:
+    """Restart worker and launcher, and start the new worker. ``worker_first``: it completes its records and
+    tells the old launcher what is owed before that one restarts. ``launcher_first``: the new launcher is there
+    while the old worker still runs, which tells it what it knows is owed."""
+    if order == "worker_first":
+        node.restart()
+        await start(node)
+        assert await node.launches.send_stops()
+        node.launcher.restart()
+    else:
+        node.launcher.restart()
+        assert await node.launches.send_stops()
+        node.restart()
+        await start(node)
 
 
 def commands_of(node: Node, **launcher: Any) -> tuple[Commands, list[tuple[str, dict]]]:
@@ -941,8 +951,7 @@ async def test_after_a_kill_at_any_step_of_an_abort_the_start_completes_it(tmp_p
         node.fs.live()
         if names == "lost":
             node.fs.power_loss()
-        restart_both(node, order)
-        await start(node)
+        await restart_both(node, order)
         failed, hello = await inventory(node)
 
         assert failed is None
@@ -977,8 +986,7 @@ async def test_after_a_kill_at_any_step_of_an_acceptance_the_start_completes_it(
         node.fs.live()
         if names == "lost":
             node.fs.power_loss()
-        restart_both(node, order)
-        await start(node)
+        await restart_both(node, order)
         failed, hello = await inventory(node)
 
         assert failed is None
@@ -1034,9 +1042,8 @@ async def test_the_records_and_the_inventory_say_what_another_refusal_said(tmp_p
     case = CASES[name]
     node = await node_of(tmp_path)
     await case.give(node)
-    restart_both(node, order)
+    await restart_both(node, order)
 
-    await start(node)
     failed, hello = await inventory(node)
 
     assert failed is None
