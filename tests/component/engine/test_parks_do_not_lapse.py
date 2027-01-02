@@ -1,6 +1,6 @@
 """PRD v0.46 R5.4, R5.5: a park has no outcome of its own.
 
-Rows 3, 4, 6 to 8, 11 and 12 of R1 are each run up to their park and then left for 7
+Rows 3, 4, 6 to 9, 11 and 12 of R1 are each run up to their park and then left for 7
 days of a fake clock with a one minute input timeout: the question stays, the
 supervisor was woken once for it and then by the reminders, and nothing was
 cured, replanned or archived. The same holds with
@@ -108,6 +108,8 @@ def _row(row: int):
                 "stagnation")
     if row == 8:
         return split_plan(), {"worker": [Claims(99)]}, {}, "stagnation"
+    if row == 9:
+        return None, {"planning": [reply(done=True)]}, {}, "plan_not_accepted"
     if row == 11:
         return ([task("001")], rejection, {"cure_pass_ceiling": 0},
                 "cure_ceiling")
@@ -118,7 +120,7 @@ def _row(row: int):
 
 @pytest.mark.parametrize("pause", [True, False],
                          ids=["default", "pause-off"])
-@pytest.mark.parametrize("row", [3, 4, 6, 7, 8, 11, 12])
+@pytest.mark.parametrize("row", [3, 4, 6, 7, 8, 9, 11, 12])
 def test_a_week_changes_nothing_at_a_park(
         tmp_path, monkeypatch, capsys, row, pause):
     plan, script, cfg, reason = _row(row)
@@ -147,7 +149,7 @@ def test_a_week_changes_nothing_at_a_park(
     assert status.get("curePasses") in (None, {})
     assert not any((run.root / "approaches").rglob("*"))
     assert not run.events("input.timed_out")
-    assert run.hats.phases_seen.count("planning") == (1 if row == 6 else 0)
+    assert run.hats.phases_seen.count("planning") == {6: 1, 9: 3}.get(row, 0)
 
 
 # -- a park of a 0.45 run ---------------------------------------------------------

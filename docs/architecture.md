@@ -168,7 +168,6 @@ Generated from `src/ralphd/engine/transitions.py` by `scripts/render_transition_
 | State | Hat | Variant | Target | Guard |
 |---|---|---|---|---|
 | `planning` | planning | both | `planning` | `instant_failure_streak` |
-| `planning` | planning | both | `replan` | `empty_plan` |
 | `planning` | planning | both | `worker` | `planning_produced_tasks` |
 | `planning` | planning | peer plan review only | `plan_review` | `planning_produced_tasks_peer_review_enabled` |
 | `planning` | planning | peer plan review only | `worker` | `planning_skipped_plan_already_reviewed` |
@@ -227,6 +226,7 @@ Generated from `src/ralphd/engine/transitions.py` by `scripts/render_transition_
 | `paused` | — | both | `worker` | `paused_resumed_phase_gate` |
 | `paused` | — | both | `worker` | `paused_resumed_petition_hold` |
 | `paused` | — | both | `worker` | `paused_resumed_dead_end` |
+| `paused` | — | both | `planning` | `paused_resumed_plan_not_accepted` |
 | `paused` | — | both | `cure` | `paused_answered_cure` |
 | `paused` | — | both | `replan` | `paused_answered_next_approach` |
 | `paused` | — | peer verdict gate only | `verdict_gate` | `paused_resumed_verdict_gate` |
@@ -280,7 +280,6 @@ stateDiagram-v2
     state plan_review
     state verdict_gate
     planning --> planning : instant_failure_streak
-    planning --> replan : empty_plan
     planning --> worker : planning_produced_tasks
     worker --> steer : steering_pending
     worker --> worker : no_verdict_yet
@@ -322,6 +321,7 @@ stateDiagram-v2
     paused --> worker : paused_resumed_phase_gate
     paused --> worker : paused_resumed_petition_hold
     paused --> worker : paused_resumed_dead_end
+    paused --> planning : paused_resumed_plan_not_accepted
     paused --> cure : paused_answered_cure
     paused --> replan : paused_answered_next_approach
     finishing --> reflect : reflect_enabled
@@ -538,9 +538,13 @@ directory parked on it still resumes.
 `dependsOn` cycle, or an edge naming an id that is not in the plan, takes
 `worker --> replan : unschedulable_task_graph`; `replan` then takes
 `replan --> planning : graph_fault_excluded_from_charge` without bumping the
-approach number (the `empty_plan` shape), and the planning prompt names the
-offending edges. A second graph fault on the same approach parks the run (the
+approach number, and the planning prompt names the offending edges. A second graph fault on the same approach parks the run (the
 `no_selectable` dead end), and the answer to that park takes the same edge again.
+
+**Planning waits out its own park (v0.46 R8.5).** A planning step that spent its
+bound parks without a state change (the `plan_not_accepted` dead end, SPEC.md §4.6),
+and its answer goes on in the same step. Only an engine restarted over that park
+takes an edge: `paused --> planning : paused_resumed_plan_not_accepted`.
 
 ### The router: one constrained question, deterministic-first (task 018, requirement E)
 

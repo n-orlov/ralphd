@@ -2332,13 +2332,15 @@ def test_dead_end_kind_docs_cover_every_kind_that_parks():
     from ralphd.engine import dead_end
 
     assert set(dead_end.DEAD_END_KINDS) == {
-        "unreachable", "no_selectable", "stagnation", "validation_exhausted"}
+        "unreachable", "no_selectable", "stagnation", "validation_exhausted",
+        "plan_not_accepted"}
     api = _doc("docs/api.md")
     assert "`inputQuestion.deadEndKind` is `unreachable` or `validation_exhausted`," not in api
     assert ("`inputQuestion.deadEndKind` is the dead end's kind: `unreachable`, `validation_exhausted`, "
-            "`no_selectable` or `stagnation`") in api
+            "`no_selectable`, `stagnation` or `plan_not_accepted`") in api
     assert ("and for a task that used up its validation attempts (`validation_exhausted`), for no progress "
-            "(`stagnation`), and for a task graph that faults a second time in one approach (`no_selectable`)") in _doc("docs/cli.md")
+            "(`stagnation`), for a task graph that faults a second time in one approach (`no_selectable`), and "
+            "for planning that brings no acceptable plan (`plan_not_accepted`)") in _doc("docs/cli.md")
     assert "The `dead_end` setting of 0.41 is gone (§10.2): every kind parks." in _doc("SPEC.md")
 
 

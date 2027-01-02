@@ -48,7 +48,7 @@ GENERATED_FIELDS = {
     # pi's own model-config keys, quoted in docs/llm-profiles.md's shape
     "baseUrl", "apiKey",
     # written by engines before 0.46 only, and served as their status.json has it
-    "deadEndResolutions",
+    "deadEndResolutions", "planningDeathSignature", "planningDeathDetail",
 }
 TEST_PATH_RE = re.compile(
     r"tests/((?:(?:unit|e2e|component(?:/[a-z_]+)+)/)?test_[a-z0-9_]+\.py)")

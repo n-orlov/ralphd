@@ -2119,7 +2119,7 @@ def test_a_revision_over_a_worked_plan_is_refused_and_wipes_nothing(
     warnings = [e for e in read_events(sup.run.root)
                 if e.get("type") == "log" and "refused" in (e.get("message") or "")]
     assert warnings, "the refusal is logged with the peer's objection"
-    assert sup._pending_plan_review_objection is None
+    assert "planningStep" not in sup.run.read_answers()
 
 
 # ---------------------------------------------------------------------------

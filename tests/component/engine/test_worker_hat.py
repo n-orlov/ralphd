@@ -1997,8 +1997,7 @@ def test_6b_step_planning_interrupted_at_budget_end_does_not_cost_the_approach(
         tmp_path):
     """End-to-end at the `_step_planning` level: budget exhausted while
     planning kept getting cut short by the engine must not read as
-    "planning produced no usable plan proposal" (the `empty_plan` edge,
-    which advances to `replan` and would consume this approach) -- it
+    "planning produced no usable plan proposal" (a rejected plan) -- it
     must fall straight to the ordinary tail, exactly like `_step_planning`
     already does for the pre-existing "budget ran out mid-ingestion"
     case, and the approach counter must not move."""

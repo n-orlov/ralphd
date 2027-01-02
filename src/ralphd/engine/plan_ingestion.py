@@ -3570,6 +3570,9 @@ def enforce_plan_ingestion(
     max_retries: int,
     read_proposal: Callable[[str], str | None],
     state: EventSink | None = None,
+    sent_back: int = 0,
+    prior_errors: list[str] | None = None,
+    on_rejected: Callable[[list[str]], None] | None = None,
 ) -> PlanIngestionResult:
     """Validate a planning hat's response end to end -- pointer schema,
     then the proposal file's shape and lint -- re-prompting on any failure.
@@ -3579,13 +3582,17 @@ def enforce_plan_ingestion(
     specific error carried into the next call, every failed attempt
     `emit()`ed as `EVENT_VIOLATION` the moment it is discovered, and one
     `EVENT_AGENT_FAULT` if every attempt fails. The same function serves an
-    approach-boundary replan -- nothing here is first-plan-only."""
+    approach-boundary replan -- nothing here is first-plan-only.
+
+    A step that goes on after a restart or a cut session names how many plans
+    it already rejected (`sent_back`, which count against `max_retries`) and
+    the last one's `prior_errors`. `on_rejected` is told each rejection before
+    anything else happens."""
     if max_retries < 0:
         raise ValueError("max_retries must be >= 0")
 
-    prior_errors: list[str] | None = None
-    errors: list[str] = []
-    for attempt in range(max_retries + 1):
+    errors: list[str] = list(prior_errors or [])
+    for attempt in range(sent_back, max_retries + 1):
         raw = respond(attempt, prior_errors)
         pointer, pointer_errors = parse_response("planning", raw)
         if pointer_errors:
@@ -3600,6 +3607,8 @@ def enforce_plan_ingestion(
                     standing_rules=pointer.get("standing_rules") or "",
                     warnings=warnings,
                 )
+        if on_rejected is not None:
+            on_rejected(errors)
         if state is not None:
             state.emit(EVENT_VIOLATION, hat="planning", attempt=attempt + 1,
                         maxAttempts=max_retries + 1, errors=list(errors))

@@ -176,6 +176,11 @@ _REVIEW_REASK_WINDOW: contextvars.ContextVar = contextvars.ContextVar(
     "ralphd_review_reask_window", default=None)
 
 
+class _PlanningStopped(Exception):
+    """A planning attempt that has no plan to judge: its session was cut, or
+    the run is out of budget or aborted."""
+
+
 class _SpendCapSpent(BaseException):
     """v0.39 (#321): raised by `LoopSupervisor.run_iteration` BEFORE it
     dispatches a hat whose own cap (or `total`'s) is spent; the run holds
@@ -637,13 +642,6 @@ class LoopSupervisor:
         # the once-per-episode behaviour this defect's fix inherits and
         # must not lose.
         self._status_ruling_refusals_reported: set[tuple] = set()
-        # Task 018 (requirement K, #101): the peer plan-review hat's most
-        # recent objection reason, set by `_step_plan_review` when it
-        # routes back to `planning` for a revision, consumed (and cleared)
-        # by `_step_planning`'s very next attempt so the model actually
-        # sees what the peer objected to, exactly the way an ingestion
-        # rejection's `prior_errors` already reach the same attempt.
-        self._pending_plan_review_objection: str | None = None
         # Task 010 (#5): the error signature the current instant-failure
         # streak is made of, plus the memoised verdict for the attempt
         # _check_instant_failure() scored last (the infra-retry wrapper
@@ -2373,6 +2371,16 @@ class LoopSupervisor:
             for v in (waive, accept, cure_rounds, approaches))
         replanned = answering.asks_replan(
             replan, waive=waive, accept=accept, cure_rounds=cure_rounds)
+        if (question.get("deadEndKind") == dead_end_mod.KIND_PLAN_NOT_ACCEPTED
+                and (secret_handled or replanned or any(
+                    v is not None
+                    for v in (waive, accept, cure_rounds, approaches)))):
+            raise answering.AnswerRefused(
+                "this run is parked because planning brought no acceptable "
+                "plan, so there is no plan to archive and no finding to "
+                f"rule on; run `ralphctl answer {self.cfg.run_id}` with no "
+                "options (or with `--note-file`) to plan again with a fresh "
+                "bound")
         if (secret_handled or waive is not None or accept is not None
                 or not replanned and (cure_rounds is not None
                                       or approaches is not None)):
@@ -2409,7 +2417,8 @@ class LoopSupervisor:
         else:
             # a release by `amend --reopen` is a ruling, not an answer: it
             # decides nothing further, and the worker re-reads the plan
-            decided = {} if by_reopen else self._dead_end_decision(question)
+            decided = {} if by_reopen else self._dead_end_decision(
+                question, note_text)
             if self.PROGRESS_GRANTS_KEY in decided:
                 record["progressGranted"] = decided[
                     self.PROGRESS_GRANTS_KEY][-1][1]
@@ -2555,11 +2564,13 @@ class LoopSupervisor:
             self.set_max_approaches(
                 max(approaches, int(self.cfg.max_approaches)))
 
-    def _dead_end_decision(self, question: dict) -> dict:
+    def _dead_end_decision(self, question: dict,
+                           note: str | None = None) -> dict:
         """What a bare answer to a `dead_end` park decides beyond the release:
         a second graph fault is replanned once more, a task with spent
-        validation attempts is not parked on again, and a split child that
-        spent its own progress budget gets one more of the same size."""
+        validation attempts is not parked on again, a split child that
+        spent its own progress budget gets one more of the same size, and
+        planning gets a fresh bound and the answer's `note`."""
         answers = self.run.read_answers()
         kind = question.get("deadEndKind")
         approach = question.get("approach")
@@ -2572,6 +2583,12 @@ class LoopSupervisor:
         if kind == dead_end_mod.KIND_VALIDATION_EXHAUSTED:
             return {"exhausted": list(answers.get("exhausted") or []) + [
                 [approach, str(tid)] for tid in question.get("tasks") or []]}
+        if kind == dead_end_mod.KIND_PLAN_NOT_ACCEPTED:
+            step = self._planning_step(approach)
+            # none: a plan was accepted since, and the question was put back
+            return {} if step is None else {self.PLANNING_STEP_KEY: {
+                **step, "rejected": 0, "cut": 0,
+                "notes": step["notes"] + ([note] if note else [])}}
         child = question.get("splitChild")
         if kind == dead_end_mod.KIND_STAGNATION and isinstance(child, dict):
             return {self.PROGRESS_GRANTS_KEY: list(
@@ -5918,7 +5935,8 @@ class LoopSupervisor:
         """Where run_job() should start on this engine invocation (PRD req
         16). A fresh run dir (no tasks.json yet, or no completed
         iterations recorded) starts at approach 1 with planning, exactly
-        as before. A run dir that already has a completed planning
+        as before, unless it is parked: planning can park before any plan
+        exists. A run dir that already has a completed planning
         iteration's tasks.json -- e.g. the engine restarted over a stale
         'running' status left by a killed prior process, or over a
         terminal failed/aborted run dir after the operator bumped the
@@ -5975,7 +5993,9 @@ class LoopSupervisor:
         Returns (start_approach, skip_planning_for_start_approach,
         start_step).
         """
-        if not self._resuming_existing_run_dir():
+        if (not self._resuming_existing_run_dir()
+                and self._opening_parked_question is None
+                and self._opening_answer is None):
             return 1, False, transitions.ENTRY_STATE
         approach = self.run.read_status().get("approach") or 1
         if self._opening_exhausted_budget == "approaches":
@@ -6024,6 +6044,14 @@ class LoopSupervisor:
                     "is parked in awaiting_input; keeping the question and "
                     "waiting for an answer"))
             return approach, False, "paused"
+        if self._planning_step(approach) is not None:
+            self.run.emit(
+                "log",
+                message=(
+                    f"resuming existing run-dir state: approach {approach} "
+                    "was being planned, and no plan was accepted since; "
+                    "planning goes on with what it used of its bound"))
+            return approach, False, "planning"
         reviewing = self._reset_reviewing_phase_gates()
         if reviewing:
             self.run.emit(
@@ -7994,11 +8022,9 @@ class LoopSupervisor:
 
         Task 003 (requirement C): the one call site every step handler
         already uses to move ONTO `replan` -- records the guard that got
-        us there so `_step_replan` (called next) can tell a zero-
-        deliverable planning death (`empty_plan`) from a real, charged
-        rejection (`rejected_approach_left`, `verdict_gate_rejected_
-        approach_left`, `paused_answered_next_approach`) without re-deriving
-        it.
+        us there so `_step_replan` (called next) can tell an uncharged
+        graph-fault replan from a charged one (`paused_answered_next_approach`
+        and its like) without re-deriving it.
         """
         result = self._executor.advance(state, target, guard)
         if target == "replan":
@@ -12676,11 +12702,10 @@ class LoopSupervisor:
         engine interrupted was handed to `respond()` and from there to
         `plan_ingestion.enforce_plan_ingestion` as an ordinary attempt,
         burning one of its `contract_retry_max` retries on something the
-        model never got a fair shot at -- enough consecutive interrupts
-        exhausts that budget and costs the WHOLE approach via the
-        `empty_plan` edge, for a reason that was never the plan's own
-        fault. Retried in place here instead, for as long as budget
-        remains, before ever reaching `respond()`.
+        model never got a fair shot at. Retried in place here instead, for
+        as long as budget remains, and at most `PLANNING_CUT_RETRIES` times
+        in a row (R8.5); past either the cut result is handed back, and
+        `_step_planning` parks or ends on it.
         """
         while True:
             await self._gate()
@@ -12693,19 +12718,76 @@ class LoopSupervisor:
                 return None  # abort_reason set; budget_left() now False
             if self._instant_failure_streak and self.budget_left():
                 continue
-            if (self._iteration_cut_short_by_engine(presult)
-                    and self.budget_left()):
-                continue
+            if self._iteration_cut_short_by_engine(presult):
+                if (self._abort_reason is None
+                        and not self._instant_failure_streak):
+                    self._count_cut_planning(presult)
+                if (self.budget_left()
+                        and not self._planning_bound_spent(self._approach)):
+                    continue
             return presult
+
+    # In `answers.json`, beside the answer that renews it: what the planning
+    # step under way has used of its bound (v0.46 R8.5). `rejected` plans were
+    # sent back, the last one for `findings`; the last `cut` sessions were cut
+    # short or died, the newest as `lastCut` says. Planning is told the peer
+    # plan review's `objection`, when the step is a revision, and the `notes`
+    # of the answers to its parks. `tasks.json` names the `id` of the step its
+    # plan ended, so a step is over with the one write of its plan.
+    PLANNING_STEP_KEY = "planningStep"
+    # A planning session that was cut short is run again this often in a row.
+    PLANNING_CUT_RETRIES = 2
+
+    def _new_planning_step(self, approach: int, objection: str = "") -> dict:
+        return {"id": secrets.token_hex(6), "approach": approach or 1,
+                "rejected": 0, "cut": 0, "lastCut": "", "findings": [],
+                "objection": objection, "notes": []}
+
+    def _planning_step(self, approach: int) -> dict | None:
+        """The record of the planning step under way on `approach`. None when
+        nothing is recorded: its plan was accepted, or nothing was rejected,
+        cut or objected to yet."""
+        step = self.run.read_answers().get(self.PLANNING_STEP_KEY)
+        if (not isinstance(step, dict) or step["approach"] != (approach or 1)
+                or step["id"] == self.run.read_tasks().get(
+                    self.PLANNING_STEP_KEY)):
+            return None
+        return step
+
+    def _update_planning_step(self, **change) -> None:
+        step = (self._planning_step(self._approach)
+                or self._new_planning_step(self._approach))
+        self.run.update_answers(**{self.PLANNING_STEP_KEY: {
+            **step, **change}})
+
+    def _count_rejected_plan(self, findings: list[str]) -> None:
+        step = self._planning_step(self._approach) or {}
+        self._update_planning_step(rejected=step.get("rejected", 0) + 1,
+                                   cut=0, findings=list(findings))
+
+    def _count_cut_planning(self, result: IterationResult) -> None:
+        step = self._planning_step(self._approach) or {}
+        self._update_planning_step(
+            cut=step.get("cut", 0) + 1,
+            lastCut=("showed no activity in its startup window"
+                     if result.no_traffic_timeout
+                     else "ran into the iteration timeout" if result.timed_out
+                     else "was interrupted" if result.interrupted
+                     else f"ended with exit code {result.exit_code}"))
+
+    def _planning_bound_spent(self, approach: int) -> bool:
+        step = self._planning_step(approach)
+        return step is not None and (
+            step["rejected"] > self.cfg.contract_retry_max
+            or step["cut"] > self.PLANNING_CUT_RETRIES)
 
     async def _step_planning(self, skip_planning: bool) -> tuple:
         """The `planning` state. Guards: `instant_failure_streak` (self-loop,
         handled by `_one_planning_attempt`'s inner retry `while True`
         without ever leaving this method -- an in-place retry is not a
-        state CHANGE), `empty_plan` (-> replan) and
-        `planning_produced_tasks` (-> worker). Returns `("tail",)` to fall
-        straight to the terminal-failure/-abort tail (budget ran out, or
-        an instant-failure streak just tripped
+        state CHANGE) and `planning_produced_tasks` (-> worker). Returns
+        `("tail",)` to fall straight to the terminal-failure/-abort tail
+        (budget ran out, or an instant-failure streak just tripped
         `self._abort_reason`), or `("advance", target, guard)`.
 
         Task 120 (requirement C, #60 pillar 1): the planning hat no longer
@@ -12726,6 +12808,11 @@ class LoopSupervisor:
         model genuinely sees what was wrong, exactly as any other contract
         re-prompt does.
 
+        A step whose bound is spent (`_planning_bound_spent`) parks here as
+        the `plan_not_accepted` dead end, before the run can hold
+        `exhausted`; the answer renews the bound and planning goes on
+        (v0.46 R8.5).
+
         `enforce_plan_ingestion`'s own retry loop is synchronous (a plain
         `respond(attempt, prior_errors) -> str | None` callable with no
         `await` in its signature -- task 010's shape, reused verbatim
@@ -12736,7 +12823,8 @@ class LoopSupervisor:
         """
         approach = self._approach
         self.run.update_status(approach=approach)
-        if not self.budget_left():
+        if not self.budget_left() and (
+                skip_planning or not self._planning_bound_spent(approach)):
             # Task 015 (requirement E.1, #169): the grace review that used
             # to be tried here at the resume edge case (a prior process
             # already completed every task for this approach but the
@@ -12750,37 +12838,36 @@ class LoopSupervisor:
         if not skip_planning:
             self.run.emit("phase", phase="planning", approach=approach)
 
-            # Task 018 (requirement K, #101): consumed here, once, and
-            # cleared immediately -- `_step_plan_review` is the only
-            # writer, and this is the very next planning attempt after it
-            # wrote it, so the model actually sees what the peer objected
-            # to on the revision it asked for.
-            pending_objection = self._pending_plan_review_objection
-            self._pending_plan_review_objection = None
             # v0.36 requirement F.2: the offending edges of an uncharged
-            # graph-fault replan, consumed by this planning pass only.
-            pending_graph_fault = self._pending_graph_fault_note
+            # graph-fault replan, consumed by this planning pass only. A
+            # restarted engine has them from the record of that replan.
+            pending_graph_fault = (
+                self._pending_graph_fault_note
+                or (self._owed_graph_replan() or {}).get("note"))
             self._pending_graph_fault_note = None
 
             event_loop = asyncio.get_running_loop()
 
             def respond(attempt: int, prior_errors):
-                # Once budget/abort has already been decided (by an
-                # earlier attempt's instant-failure streak), every further
-                # `enforce_plan_ingestion` attempt is a no-op "absent"
-                # response rather than another real subprocess spawn --
-                # the outer check below (`if not self.budget_left()`) is
-                # what actually stops the run; this just stops burning
-                # iterations once that outcome is already locked in.
+                # No plan to judge when the run is out of budget, is being
+                # aborted or had its session cut: that is no rejection, and
+                # the loop below decides what follows.
                 if self._abort_reason is not None or not self.budget_left():
-                    return None
+                    raise _PlanningStopped
                 extra = ""
-                if pending_objection:
+                under_way = self._planning_step(approach) or {}
+                if under_way.get("objection"):
                     extra += (
                         "\n## Peer plan review objected to your previous "
                         "plan\n\nRevise the plan to address this objection "
                         "before resubmitting a proposal:\n"
-                        + pending_objection + "\n")
+                        + under_way["objection"] + "\n")
+                if under_way.get("notes"):
+                    extra += (
+                        "\n## The supervisor's answer\n\nPlanning parked "
+                        "because it brought no acceptable plan, and the "
+                        "supervisor answered with this note. Follow it:\n\n"
+                        + "\n\n".join(under_way["notes"]) + "\n")
                 if pending_graph_fault:
                     extra += pending_graph_fault
                 if prior_errors:
@@ -12792,62 +12879,45 @@ class LoopSupervisor:
                         + "\n".join(f"- {e}" for e in prior_errors))
                 presult = asyncio.run_coroutine_threadsafe(
                     self._one_planning_attempt(extra), event_loop).result()
-                if presult is None:
-                    return None
+                if (presult is None
+                        or self._iteration_cut_short_by_engine(presult)):
+                    raise _PlanningStopped
                 return last_nonblank_line(presult.final_text)
 
-            ingestion = await asyncio.to_thread(
-                plan_ingestion.enforce_plan_ingestion,
-                respond,
-                max_retries=self.cfg.contract_retry_max,
-                read_proposal=plan_ingestion.file_reader(self.run.root),
-                state=self.run,
-            )
-            if not self.budget_left():
-                # Task 011 (requirement C.1, #169): plain out-of-budget.
-                self._budget_exhausted_tail = True
-                return ("tail",)
-            if not ingestion.ok:
+            while True:
+                if (self._planning_bound_spent(approach)
+                        and self._abort_reason is None):
+                    self._park_plan_not_accepted(approach)
+                    await self._hold_dead_end_park()
+                    continue
+                if not self.budget_left():
+                    # Task 011 (requirement C.1, #169): plain out-of-budget.
+                    self._budget_exhausted_tail = True
+                    return ("tail",)
+                under_way = self._planning_step(approach) or {}
+                try:
+                    ingestion = await asyncio.to_thread(
+                        plan_ingestion.enforce_plan_ingestion,
+                        respond,
+                        max_retries=self.cfg.contract_retry_max,
+                        read_proposal=plan_ingestion.file_reader(
+                            self.run.root),
+                        state=self.run,
+                        sent_back=under_way.get("rejected", 0),
+                        prior_errors=under_way.get("findings") or None,
+                        on_rejected=self._count_rejected_plan,
+                    )
+                except _PlanningStopped:
+                    continue
+                if ingestion.ok:
+                    break
                 self.run.emit(
                     "log", level="error",
                     message=("planning produced no usable plan proposal: "
                               + "; ".join(ingestion.errors)))
-                # Task 003 (requirement C, #-- "a planning death does not
-                # spend a product approach"): a zero-deliverable planning
-                # death -- ingestion never produced a usable proposal, so
-                # no task was ever written this approach -- no longer
-                # charges the product-approach budget: `_step_replan`'s
-                # `empty_plan` branch (below) retries planning on the SAME
-                # approach number instead of bumping it. The retained
-                # two-strike rule (#61/#124/#135) still ends the run
-                # outright when TWO CONSECUTIVE planning attempts hit the
-                # identical lexical lint -- tracked here on a dedicated,
-                # non-approach-keyed pair of status.json fields
-                # (`planningDeathSignature`/`planningDeathDetail`): a
-                # zero-deliverable retry never advances the approach number.
-                # A planning SUCCESS
-                # anywhere clears this pair (just below, once `ingestion.ok`
-                # is True), so a later, unrelated planning death never
-                # compares against a stale streak.
-                sig = self._ingestion_blocker_signature(ingestion.errors)
-                detail = "; ".join(ingestion.errors)
-                prior_sig = self.run.read_status().get("planningDeathSignature")
-                if sig is not None and prior_sig is not None and sig == prior_sig:
-                    self._terminal_reason_note = (
-                        "two consecutive planning attempts failed the SAME "
-                        "plan-ingestion lexical lint (#61, #124, #135) -- the "
-                        "two-strike ingestion termination is kept as-is; "
-                        "requirement C excludes a zero-deliverable planning "
-                        "death from the product-approach charge, so "
-                        f"neither zero-deliverable attempt spent one: {detail}")
-                    self.run.update_status(health="degraded")
-                    self._advance("planning", "replan", "planning_death_repeated")
-                    return ("tail",)
-                self.run.update_status(planningDeathSignature=sig,
-                                        planningDeathDetail=detail)
-                return ("advance", "replan", "empty_plan")
-            self.run.update_status(planningDeathSignature=None,
-                                    planningDeathDetail=None)
+            if not self.budget_left():
+                self._budget_exhausted_tail = True
+                return ("tail",)
             # PRD v0.37 requirement B.3: the first phase's `startHead` is the
             # workspace HEAD at the end of planning (planning may itself have
             # committed), recorded before the plan is first written.
@@ -12863,11 +12933,16 @@ class LoopSupervisor:
             replan = self.run.read_answers().get(self.GRAPH_REPLAN_KEY)
             if isinstance(replan, dict):
                 ingestion.tasks_doc[self.GRAPH_REPLAN_KEY] = replan.get("id")
+            under_way = self._planning_step(approach)
+            if under_way is not None:
+                ingestion.tasks_doc[self.PLANNING_STEP_KEY] = under_way["id"]
             self._mark_answer(ingestion.tasks_doc)
             ingestion.tasks_doc[petitions.PETITIONS_KEY] = (
                 self.run.read_tasks().get(petitions.PETITIONS_KEY) or [])
             self.run.write_tasks(ingestion.tasks_doc)
             self._forget_graph_replan()
+            if under_way is not None:
+                self.run.update_answers(**{self.PLANNING_STEP_KEY: None})
             self._spend_answer()
             # Task 022 (requirement F.1, #222): `PlanIngestionResult.
             # warnings` was accumulated (`normalize_task_tiers`'s
@@ -12993,9 +13068,9 @@ class LoopSupervisor:
         `planReviewRevisions[str(approach)]` count -- disk, not an
         in-memory-only counter, so it survives a resumed process exactly
         the way `curePasses` already does) -> `planning`
-        (`plan_review_objected_revision_available`), stashing the objection's reason on
-        `self._pending_plan_review_objection` for the very next planning
-        attempt to fold into its prompt. Once the bound is spent, the SAME
+        (`plan_review_objected_revision_available`): the objection's reason is
+        in the record of the planning step it opens, whose every attempt has
+        it in its prompt. Once the bound is spent, the SAME
         objected verdict instead falls through to `worker` anyway
         (`plan_review_revision_bound_reached`) -- fail OPEN on a bounded
         gate, never a deadlocked or faulted run.
@@ -13116,9 +13191,13 @@ class LoopSupervisor:
                     "plan_review_revision_refused_work_recorded")
 
         def spend_revision(objection: str) -> tuple:
+            # a new planning step, with its whole bound; recorded first, so
+            # that no counted revision ever loses its objection
+            self.run.update_answers(**{self.PLANNING_STEP_KEY:
+                                       self._new_planning_step(
+                                           approach, objection)})
             revisions[str(approach)] = used + 1
             self.run.update_status(planReviewRevisions=revisions)
-            self._pending_plan_review_objection = objection
             rejected(used + 1, settled=False)
             return ("advance", "planning",
                     "plan_review_objected_revision_available")
@@ -14386,29 +14465,14 @@ class LoopSupervisor:
         `finishing`/the terminal outcome are `run_job()`'s business, not
         this dispatch loop's).
 
-        Task 003 (requirement C, #-- "a planning death does not spend a
-        product approach"): a zero-deliverable planning death
-        (`_step_planning`'s `empty_plan` guard, recorded on
-        `self._replan_guard` by `_advance` the moment it fired) retries
-        planning on the SAME approach number -- uncharged -- instead of
-        going through the ordinary budget check below. The retained
-        two-strike ingestion rule already ended the run, from inside
-        `_step_planning` itself, before this state was ever reached, if
-        the SAME lexical lint repeated on two consecutive attempts;
-        reaching `replan` via `empty_plan` at all means it did not, so
-        there is nothing further to decide here. `self._replan_guard` is
-        `None` for a `_step_replan()` call driven directly (no prior
+        `self._replan_guard` is `None` for a `_step_replan()` call driven directly (no prior
         `_advance(..., "replan", ...)` this process/instance), which falls
         through to the ordinary charged path below exactly as before this
         task.
         """
-        if self._replan_guard == "empty_plan":
-            self._advance("replan", "planning",
-                          "planning_death_excluded_from_charge")
-            return ("advance", "planning", "planning_death_excluded_from_charge")
         if self._replan_guard == "unschedulable_task_graph":
             # v0.36 requirement F.2: the first graph fault on an approach
-            # replans the SAME approach number, uncharged, like `empty_plan`.
+            # replans the SAME approach number, uncharged.
             self._advance("replan", "planning",
                           "graph_fault_excluded_from_charge")
             return ("advance", "planning", "graph_fault_excluded_from_charge")
@@ -16622,23 +16686,9 @@ class LoopSupervisor:
     @staticmethod
     def _normalize_blocker_signature_text(text: str) -> str:
         """The normalisation shared by every signature of a repeated failure
-        (a plan's ingestion errors, a judge's findings): case-folded, digits
-        stripped, whitespace collapsed, truncated."""
+        (a judge's findings): case-folded, digits stripped, whitespace
+        collapsed, truncated."""
         return re.sub(r"\s+", " ", re.sub(r"[0-9]+", "N", text.lower()))[:500]
-
-    def _ingestion_blocker_signature(self, errors: list[str]) -> str | None:
-        """A stable signature for a plan-ingestion exhaustion (task 012,
-        requirement C.2, #124): `ingestion.errors` is already a stable
-        deduplicated list (plan_ingestion's own contract), so joining and
-        normalising it makes the SAME lint failure across two planning
-        attempts compare equal while genuinely distinct errors do not. None
-        when there is no usable text at all: an absent signature never
-        matches anything, including another absent one.
-        """
-        text = "; ".join(errors).strip()
-        if not text:
-            return None
-        return self._normalize_blocker_signature_text(text)
 
     def _review_findings_channel(
         self, mid_run: bool = False, accepted: bool = False
@@ -20663,7 +20713,9 @@ class LoopSupervisor:
             self.resume()
             self._carried_out_again = later
             if not later:
-                return self._leave_released_park(kind, entry.get("judge"))
+                return self._leave_released_park(
+                    kind, entry.get("judge"),
+                    entry["answer"].get("deadEndKind"))
         elif not self.budget_left() and not (
                 self._abort_reason is None
                 and (self._is_verdict_gate_unchanged_park(opening)
@@ -20688,7 +20740,8 @@ class LoopSupervisor:
         opening_question = opening.get("inputQuestion")
         if (isinstance(opening_question, dict)
                 and opening_question.get("kind") == state.DEAD_END_KIND):
-            return self._leave_released_park(state.DEAD_END_KIND, None)
+            return self._leave_released_park(
+                state.DEAD_END_KIND, None, opening_question.get("deadEndKind"))
         if reason == self.PHASE_GATE_PARK_REASON:
             # released with no answer: the phase is due again.
             self._advance("paused", "worker", "paused_resumed_phase_gate")
@@ -20737,9 +20790,16 @@ class LoopSupervisor:
         self._advance("paused", "review", "paused_resumed")
         return ("advance", "review", "paused_resumed")
 
-    def _leave_released_park(self, kind: str, judge) -> tuple:
+    def _leave_released_park(self, kind: str, judge,
+                             dead_end_kind: str | None = None) -> tuple:
         """Where a released park of a special kind carries on."""
-        if kind == state.DEAD_END_KIND:
+        if (dead_end_kind == dead_end_mod.KIND_PLAN_NOT_ACCEPTED
+                and (self._planning_step(self._approach) is not None
+                     or not self.run.read_tasks().get("tasks"))):
+            # v0.46 R8.5: there is no plan to work on; plan again. A plan that
+            # was accepted since is not replaced: the worker goes on with it.
+            step, guard = "planning", "paused_resumed_plan_not_accepted"
+        elif kind == state.DEAD_END_KIND:
             # v0.41 A: re-read the plan at the worker, which parks again if it
             # is still stuck. Never review: nothing was rejected.
             step, guard = "worker", "paused_resumed_dead_end"
@@ -23176,6 +23236,19 @@ class LoopSupervisor:
         self._set_dead_end_state(kind, ids, dead_end_mod.STATE_ESCALATED)
         self._park_for_dead_end(kind, ids, split_child=spent_child)
 
+    def _park_plan_not_accepted(self, approach: int) -> None:
+        """Park the run on a planning step that spent its bound. There is no
+        plan, so the question names no task."""
+        kind = dead_end_mod.KIND_PLAN_NOT_ACCEPTED
+        step = self._planning_step(approach)
+        self.run.emit(dead_end_mod.DETECTED_EVENT, kind=kind, taskIds=[],
+                      approach=approach)
+        self._set_dead_end_state(kind, [], dead_end_mod.STATE_ESCALATED)
+        self._park_for_dead_end(kind, [], said=dead_end_mod.planning_question(
+            self.cfg.run_id, rejected=step["rejected"], cut=step["cut"],
+            last_cut=step["lastCut"], findings=step["findings"],
+            plans=self.cfg.contract_retry_max + 1))
+
     def _stagnation_left_unasked(self) -> bool:
         """True when status.json records a stagnation of this approach at the
         start of the worker step: a 0.45 engine was still resolving it, or
@@ -23365,7 +23438,8 @@ class LoopSupervisor:
     def _park_for_dead_end(self, kind: str, task_ids: list[str],
                            gate_tasks: list[str] | None = None,
                            edges: list[dict] | None = None,
-                           split_child: dict | None = None) -> None:
+                           split_child: dict | None = None,
+                           said: dict | None = None) -> None:
         """Park the run in `awaiting_input` (`pauseReason:
         operator_input_needed`, `inputQuestion.kind: dead_end`): the one park
         function of every dead end. The question says what the plan holds now
@@ -23374,7 +23448,8 @@ class LoopSupervisor:
         that answer it. It never expires: the
         supervisor repairs the plan and `ralphctl answer`s, and the run
         re-reads it from the top of the worker loop (a plan that is still
-        stuck parks again). No review verdict stands behind this park, so
+        stuck parks again). `said` is what the question says when there is no
+        plan to read. No review verdict stands behind this park, so
         it emits no `operator_escalation` event."""
         status = self.run.read_status()
         current = status.get("state")
@@ -23395,7 +23470,7 @@ class LoopSupervisor:
             parked_at_epoch=self._now_epoch(),
             kind=state.DEAD_END_KIND)
         tasks_doc = self.run.read_tasks()
-        question.update(dead_end_mod.question(
+        question.update(said or dead_end_mod.question(
             kind, task_ids, self.cfg.run_id, tasks_doc.get("tasks") or [],
             self._waiting_behind_dead(tasks_doc), gate_tasks, edges,
             split_child=split_child, approach=approach,
@@ -23421,10 +23496,9 @@ class LoopSupervisor:
                                      fault: dict) -> tuple | None:
         """v0.36 requirement F.2: a `dependsOn` cycle (`kind == "cycle"`)
         or an edge to an id that is not in the plan (`"edge"`). The FIRST
-        graph fault on an approach replans that SAME approach, uncharged,
-        exactly as `empty_plan` does (`_step_replan` sends
-        `unschedulable_task_graph` back to `planning` without bumping
-        `self._approach`), with the offending edges named in the planning
+        graph fault on an approach replans that SAME approach, uncharged
+        (`_step_replan` sends `unschedulable_task_graph` back to `planning`
+        without bumping `self._approach`), with the offending edges named in the planning
         prompt (`_graph_fault_planning_note`). A SECOND graph fault on the
         same approach (`graphFaultApproaches` on status.json, so a fresh
         process sees it too) is the `no_selectable` dead end: it parks
@@ -23468,6 +23542,12 @@ class LoopSupervisor:
     def _take_owed_graph_replan(self) -> tuple | None:
         """The replan still owed to this approach, if any: after an answer,
         or after a restart that cut planning off."""
+        record = self._owed_graph_replan()
+        return None if record is None else self._replan_graph_fault(
+            str(record.get("note") or ""))
+
+    def _owed_graph_replan(self) -> dict | None:
+        """The record of the graph-fault replan this approach still owes."""
         record = self.run.read_answers().get(self.GRAPH_REPLAN_KEY)
         if (not isinstance(record, dict) or not record.get("owed")
                 or record.get("approach") != self._approach):
@@ -23477,7 +23557,7 @@ class LoopSupervisor:
             # its plan is on disk: the engine died before it forgot the record
             self._forget_graph_replan()
             return None
-        return self._replan_graph_fault(str(record.get("note") or ""))
+        return record
 
     def _forget_graph_replan(self) -> None:
         if self.GRAPH_REPLAN_KEY in self.run.read_answers():

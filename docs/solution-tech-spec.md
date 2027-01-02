@@ -527,8 +527,8 @@ boundary does not end the run `failed`: `_finish_exhausted` holds it in
 the non-terminal `exhausted` state with a `null` verdict. Reflection is skipped,
 and `ralphctl resume` continues it into `worker`. An operator abort still ends
 the run `aborted`. Exhausting `max_approaches` holds the run `exhausted` (`approaches`) as
-well, resumable with `--approaches +N`. The structural endings still
-end the run `failed`: a repeated planning death. `finishing` is persisted as a
+well, resumable with `--approaches +N`. Planning that brings no acceptable plan parks the
+run and does not end it (below). `finishing` is persisted as a
 lifecycle state when a reflection tail remains. Without reflection, the terminal
 state can be written directly.
 
@@ -583,7 +583,7 @@ statuses. Ingestion (`enforce_plan_ingestion`) runs in this order:
 5. Create every task record with `status: pending`, its criteria unchanged.
 
 Any failure re-prompts the planner with the specific errors, up to
-`contract_retry_max`.
+`contract_retry_max` times in one planning step.
 
 Tasks carry `id`, `title`, `successCriteria`, `dependsOn`, `priority`, `tier`, and
 `estimatedIterations`. They can also carry `orderingOnly`, the subset of
@@ -592,11 +592,12 @@ re-open does not walk an ordering-only edge back into a validated producer. The
 engine adds lifecycle, provenance, verification, failure, progress, and deferral
 metadata as work proceeds.
 
-**Planning death.** A planning attempt that produces no usable proposal does not
-spend a product approach. It routes `planning → replan` on `empty_plan`, and
-`_step_replan` retries planning on the same approach number. If two consecutive
-planning deaths fail the same lexical lint, the run ends. The signature is kept
-in `planningDeathSignature`.
+**The bound of a planning step (v0.46).** When the plan after the last re-prompt is
+rejected too, or a third session in a row is cut short or dies without a plan, the run
+parks as the `plan_not_accepted` dead end (below). Both counts are in `planningStep` of the
+engine's record of decisions and survive a restart. They start afresh when a plan is
+accepted, when the peer plan review asks for a revision, and with the answer to the park.
+No approach is spent and nothing is archived.
 
 **Plan review.** With `peer_plan_review` enabled, a second role can object
 before implementation. Revision is bounded, with two revisions by default
@@ -645,9 +646,9 @@ replan of the same approach, whose planning prompt names the offending edges
 (`graphFaultApproaches` records it). A second on the same approach parks the run
 (`no_selectable`, below); `ralphctl answer` replans the same approach once more.
 
-**Dead ends (v0.41 A).** The engine detects exactly four kinds, each at its own
+**Dead ends (v0.41 A).** The engine detects exactly five kinds, each at its own
 loop point (`engine/dead_end.py` holds the vocabulary, `LoopSupervisor._park_unreachable`,
-`_park_validation_exhausted`, `_self_heal_graph_fault` and `_park_stagnation` the effects): `unreachable` (the worker loop is about to leave for review while a task
+`_park_validation_exhausted`, `_self_heal_graph_fault`, `_park_stagnation` and `_park_plan_not_accepted` the effects): `unreachable` (the worker loop is about to leave for review while a task
 is blocked, a task being blocked when it is non-terminal, a task waiting on its
 verifier included, with a `failed` or `skipped` task in its transitive `dependsOn`;
 a graph fault beside a blocked task is `unreachable` too, and every exit towards
@@ -657,7 +658,7 @@ and before the review state key is compared, because a ruling applied while the 
 was parked can leave a blocked task behind: the judge is not dispatched, no
 `verified_unchanged` park is taken, and the run returns to the worker loop over the
 `unreachable_not_reviewed` edge), `no_selectable` (a second graph fault as above, with nothing
-blocked), `stagnation` (no progress) and `validation_exhausted` (a task's validation attempts ran out and
+blocked), `plan_not_accepted` (planning spent its bound, above), `stagnation` (no progress) and `validation_exhausted` (a task's validation attempts ran out and
 it became `failed`, detected right after the verify that used up the last attempt,
 before the scheduler picks the next task); `stagnation` and
 `validation_exhausted`, and a plan whose every open task is blocked, are detected before
@@ -682,8 +683,9 @@ means: replan the approach once more; `graphReplan` in the engine's record of de
 replan owed across a
 restart, until `tasks.json` holds a plan that names its `id`; to a no-progress question it means:
 go on in the approach with a fresh count, and give the split child it names one more progress
-budget, which `progressGrants` in that record keeps). `ralphctl answer <run> --replan`
-archives the approach at any of them and plans the next one.
+budget, which `progressGrants` in that record keeps; to a `plan_not_accepted` question, which
+carries the newest findings, it means: plan again with a fresh bound). `ralphctl answer <run> --replan`
+archives the approach at any of them but the last, where there is no plan to archive, and plans the next one.
 
 An engine before 0.46 could hand a dead end to a `resolver` hat. There is none any more:
 a run it left with `deadEnd.state: resolving` parks with its kind when it is resumed (a

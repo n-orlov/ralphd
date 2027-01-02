@@ -184,7 +184,8 @@ class ParkedRun:
         return [(w.type, w.reason) for w in reading.events]
 
     def statuses(self) -> dict[str, str]:
-        return {t["id"]: t["status"] for t in self.sup.run.read_tasks()["tasks"]}
+        return {t["id"]: t["status"]
+                for t in self.sup.run.read_tasks().get("tasks") or []}
 
 
 def commands_of(question: dict) -> list[str]:

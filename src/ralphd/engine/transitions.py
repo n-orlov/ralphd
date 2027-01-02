@@ -178,9 +178,6 @@ TABLE: dict[str, tuple[Transition, ...]] = {
         # ledger guard 1: an instant/infra failure retries planning in
         # place without costing the approach (loop.py:1978-1985).
         T("planning", "instant_failure_streak"),
-        # ledger guard 2: an empty plan advances the approach rather than
-        # entering the worker loop (loop.py:1989).
-        T("replan", "empty_plan"),
         # requirement B: "planning -> worker".
         T("worker", "planning_produced_tasks"),
     ),
@@ -249,8 +246,7 @@ TABLE: dict[str, tuple[Transition, ...]] = {
         # id that is not in the plan, makes the touched tasks permanently
         # unschedulable BY CONSTRUCTION. It replans the SAME approach,
         # uncharged, through `replan`'s `graph_fault_excluded_from_charge`
-        # edge (as `empty_plan` does), with the offending edges named in
-        # the planning prompt; `LoopSupervisor._self_heal_graph_fault`
+        # edge, with the offending edges named in the planning prompt; `LoopSupervisor._self_heal_graph_fault`
         # (loop.py) takes this edge. A SECOND graph fault on the same
         # approach parks the run (v0.46); its answer takes the edge again.
         T("replan", "unschedulable_task_graph"),
@@ -428,8 +424,8 @@ TABLE: dict[str, tuple[Transition, ...]] = {
         T("planning", "budget_and_approach_left"),
         T("finishing", "budget_or_approach_exhausted"),
         # v0.36 requirement F.2: the first graph fault on an approach
-        # replans the SAME approach number, uncharged (the `empty_plan`
-        # shape), with the offending edges in the planning prompt.
+        # replans the SAME approach number, uncharged, with the offending
+        # edges in the planning prompt.
         T("planning", "graph_fault_excluded_from_charge"),
     ),
     "finishing": (
@@ -510,6 +506,9 @@ TABLE: dict[str, tuple[Transition, ...]] = {
         # repaired is re-read from the top of the worker loop; no verdict is
         # pending behind it).
         T("worker", "paused_resumed_dead_end"),
+        # v0.46 R8.5: the `plan_not_accepted` dead end is planning's own: a
+        # restarted engine plans again once that park is answered.
+        T("planning", "paused_resumed_plan_not_accepted"),
         # v0.36 requirement C.3: an ANSWER to the findings park
         # (`LoopSupervisor.answer`) leaves `paused` by the outcome it chose,
         # from the judge's own position over the SAME unarchived approach: a
@@ -635,7 +634,6 @@ VIGILANT_DELTA: dict[str, tuple[Transition, ...]] = {
 PEER_PLAN_REVIEW_DELTA: dict[str, tuple[Transition, ...]] = {
     "planning": (
         T("planning", "instant_failure_streak"),
-        T("replan", "empty_plan"),
         T("plan_review", "planning_produced_tasks_peer_review_enabled"),
         T("worker", "planning_skipped_plan_already_reviewed"),
     ),

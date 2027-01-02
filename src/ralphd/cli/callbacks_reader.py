@@ -61,6 +61,7 @@ _FINDINGS_PARKS = {"incurable": "incurable",
 _DEAD_END_PARKS = {"unreachable": "unreachable_tasks",
                    "no_selectable": "no_selectable_tasks",
                    "stagnation": "stagnation",
+                   "plan_not_accepted": "plan_not_accepted",
                    "validation_exhausted": "validation_exhausted"}
 _OTHER_PARKS = {kind: kind for kind in ("secret", "petition_hold",
                                         "verified_unchanged")}

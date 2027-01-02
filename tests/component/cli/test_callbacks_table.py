@@ -65,6 +65,7 @@ ROWS = {
        for kind, reason in [("unreachable", "unreachable_tasks"),
                             ("no_selectable", "no_selectable_tasks"),
                             ("stagnation", "stagnation"),
+                            ("plan_not_accepted", "plan_not_accepted"),
                             ("validation_exhausted", "validation_exhausted"),
                             ("new_kind", "other")]},
     "park of an unlisted kind": (park("new_kind", trigger="incurable"), needs("other")),

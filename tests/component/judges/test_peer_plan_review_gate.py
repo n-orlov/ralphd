@@ -89,7 +89,6 @@ def test_gate_off_by_default_table_is_byte_identical_to_today(vigilant):
     assert "plan_review" not in off
     assert today["planning"] == (
         tr.T("planning", "instant_failure_streak"),
-        tr.T("replan", "empty_plan"),
         tr.T("worker", "planning_produced_tasks"),
     )
 

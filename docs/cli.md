@@ -2544,7 +2544,7 @@ ruling did not move parks again). On `answer`, `--waive`, `--accept`, `--cure-ro
 <a id="a-dead-end-question"></a>A **`dead_end` question** (`inputQuestion.kind: dead_end`, with the same
 `pauseReason` key the findings park uses; v0.41 A) is what a dead end parks the run on: always for an
 `unreachable` plan (tasks wait behind a `failed` or `skipped` one and nothing else can
-run), and for a task that used up its validation attempts (`validation_exhausted`), for no progress (`stagnation`), and for a task graph that faults a second time in one approach (`no_selectable`). `ralphctl status` prints it: a `question:` line with the kind and what the engine saw (which
+run), and for a task that used up its validation attempts (`validation_exhausted`), for no progress (`stagnation`), for a task graph that faults a second time in one approach (`no_selectable`), and for planning that brings no acceptable plan (`plan_not_accepted`). `ralphctl status` prints it: a `question:` line with the kind and what the engine saw (which
 tasks wait, and behind which), then one `answer:` line for each command that answers it,
 with the run's and the tasks' ids in place and a `<blank>` for what you decide. The same is
 in `inputQuestion` (`deadEndKind`, `tasks`, `waitingTasks`, `deadTasks`, `saw`, `commands`,
@@ -2567,7 +2567,14 @@ To it a bare `ralphctl answer <run>` means: go on in the same approach, with a f
 comes when a task split off another one used up its own progress budget
 (`inputQuestion.splitChild`, with what it used); then the same answer gives that task one more
 budget of the same size too.
-To each of them `ralphctl answer <run> --replan` (or `--cure-rounds 0`) means: archive this
+A `plan_not_accepted` question comes when planning was sent a plan back `contract_retry_max` times
+(default 2) and the next one was rejected too, or when three planning sessions in a row were cut
+short or died without a plan. It names no task, and `status` prints a `finding:` line for
+each finding of the newest rejected plan (`inputQuestion.planFindings`). To it a bare
+`ralphctl answer <run>` means: plan again with a fresh bound. Planning reads those findings, the
+text of `--note-file` and a `ralphctl steer` sent before. `--replan` is refused there, because there
+is no plan to archive.
+To each of the others `ralphctl answer <run> --replan` (or `--cure-rounds 0`) means: archive this
 approach and plan the next one on the same workspace tree, as at a findings park; it takes
 `--approaches +N`. On `answer`, `--waive`,
 `--accept`, `--cure-rounds K>=1`, `--approaches` without a replan and `--secret-handled` are
@@ -6410,7 +6417,7 @@ nothing.
   `reviewer_escalation`, `last_cure_pass`, and `cure_rounds_spent` as `cure_ceiling`. For
   the other kinds: `secret`, `petition_hold`, `verified_unchanged`, and for `dead_end` its
   `deadEndKind`: `unreachable` as `unreachable_tasks`, `no_selectable` as
-  `no_selectable_tasks`, `stagnation`, `validation_exhausted`.
+  `no_selectable_tasks`, `stagnation`, `validation_exhausted`, `plan_not_accepted`.
 - **`other`** is the reason when an event meets its row but its value for the reason is not
   listed. The value itself is never delivered. A `state` event with a value the table does
   not name meets no row. `dead_end.detected` is not in the table: the park of a dead end

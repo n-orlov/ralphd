@@ -1172,6 +1172,12 @@ def unpause_refusal(run_id: str, status: dict) -> str | None:
                 "this run is awaiting input on a task graph that cannot be "
                 f"scheduled: run `ralphctl answer {run_id}` to replan the "
                 "approach once more, or with `--replan` to plan the next one")
+        if question.get("deadEndKind") == "plan_not_accepted":
+            return (
+                "this run is awaiting input because planning brought no "
+                f"acceptable plan: run `ralphctl answer {run_id}` to plan "
+                "again with a fresh bound (`--note-file` tells planning what "
+                "to do differently)")
         if question.get("kind") == DEAD_END_KIND:
             return (
                 "this run is awaiting input on a dead end "
@@ -13247,6 +13253,16 @@ _DECISION_SHAPES: dict[str, Callable[[object], bool]] = {
         and isinstance(value.get("id"), str) and bool(value["id"])),
     "exhausted": _is_task_list,
     "progressGrants": _is_task_list,
+    "planningStep": lambda value: (
+        isinstance(value, dict) and _is_approach(value.get("approach"))
+        and isinstance(value.get("id"), str) and bool(value["id"])
+        and all(type(value.get(k)) is int and value[k] >= 0
+                for k in ("rejected", "cut"))
+        and all(isinstance(value.get(k), str)
+                for k in ("lastCut", "objection"))
+        and all(isinstance(value.get(k), list)
+                and all(isinstance(e, str) for e in value[k])
+                for k in ("findings", "notes"))),
 }
 
 

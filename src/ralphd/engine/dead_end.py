@@ -1,8 +1,8 @@
-"""Dead ends (v0.41 A): the four places a run cannot move on its own.
+"""Dead ends (v0.41 A): the five places a run cannot move on its own.
 
 A *dead task* is `failed` or `skipped`; it never satisfies a `dependsOn`
 edge. A *blocked task* is a non-terminal task with a dead task anywhere in
-its transitive `dependsOn`. A dead end is exactly one of four kinds, each
+its transitive `dependsOn`. A dead end is exactly one of five kinds, each
 detected by the engine (never by a hat):
 
 - `unreachable`: the worker loop is about to leave for review (no task is
@@ -16,7 +16,10 @@ detected by the engine (never by a hat):
   the same approach with a fresh count, and gives that task one more budget;
 - `validation_exhausted`: a task's validation attempts ran out and it became
   `failed`, whether or not anything depends on it. It parks once: a bare
-  `answer` goes on without the task.
+  `answer` goes on without the task;
+- `plan_not_accepted`: planning brought no acceptable plan within its bound
+  (v0.46 R8.5), so there is no plan to repair or to archive. A bare `answer`
+  plans again with a fresh bound.
 
 Detection emits `dead_end.detected` (`kind`, `taskIds`, `approach`) and sets
 `deadEnd` on status.json (`kind`, `tasks`, `approach`, `state`: `escalated`;
@@ -36,8 +39,9 @@ KIND_UNREACHABLE = "unreachable"
 KIND_NO_SELECTABLE = "no_selectable"
 KIND_STAGNATION = "stagnation"
 KIND_VALIDATION_EXHAUSTED = "validation_exhausted"
+KIND_PLAN_NOT_ACCEPTED = "plan_not_accepted"
 DEAD_END_KINDS = (KIND_UNREACHABLE, KIND_NO_SELECTABLE, KIND_STAGNATION,
-                  KIND_VALIDATION_EXHAUSTED)
+                  KIND_VALIDATION_EXHAUSTED, KIND_PLAN_NOT_ACCEPTED)
 
 STATE_ESCALATED = "escalated"
 
@@ -61,6 +65,8 @@ _WHAT = {
         "no task can be selected: the task graph cannot be scheduled, for "
         "the second time in this approach"),
     KIND_STAGNATION: "three iterations in a row made no progress",
+    KIND_PLAN_NOT_ACCEPTED: (
+        "planning brought no acceptable plan within its bound"),
 }
 
 
@@ -98,6 +104,61 @@ def _steer_message(task_ids: list[str], waiting: dict[str, list[str]],
         return "Change the plan: " + "; ".join(edits)
     return (f"Change the plan: <what to change about task "
             f"{_ids(task_ids) or 'id'}>")
+
+
+# how much of the lint's findings a question holds: its event stays a line
+# that the callbacks read
+_FINDINGS_CHARS = 60_000
+
+
+def _bounded_findings(findings: list[str]) -> list[str]:
+    kept: list[str] = []
+    room = _FINDINGS_CHARS
+    for finding in findings:
+        if len(finding) > room:
+            kept += [finding[:room] + "..."] if not kept else []
+            break
+        kept.append(finding)
+        room -= len(finding)
+    if len(kept) < len(findings):
+        kept.append(f"... and {len(findings) - len(kept)} more, in the last "
+                    "`contract.violation` event of planning")
+    return kept
+
+
+def planning_question(run_id: str, *, rejected: int, cut: int, last_cut: str,
+                      findings: list[str], plans: int) -> dict:
+    """What `inputQuestion` says when planning brought no acceptable plan
+    (`question` for the other kinds): `rejected` plans were sent back since
+    the bound began, or the last `cut` sessions brought none; `plans` is how
+    many a fresh bound allows. `planFindings` are those of the newest rejected
+    plan."""
+    saw = [_WHAT[KIND_PLAN_NOT_ACCEPTED]]
+    if rejected:
+        saw.append(f"{rejected} plan{'s were' if rejected > 1 else ' was'} "
+                   "rejected")
+    if cut:
+        saw.append(f"the last {cut} planning session{'s' if cut > 1 else ''} "
+                   f"brought no plan, the last one because it {last_cut}")
+    kept = _bounded_findings(findings)
+    answer = f"ralphctl answer {shlex.quote(run_id)}"
+    commands = [
+        {"command": answer,
+         "effect": f"plan again with a fresh bound ({plans} "
+                   f"plan{'s' if plans > 1 else ''}); planning is told the "
+                   "findings, and reads a `ralphctl steer` sent before"},
+        {"command": f"{answer} --note-file <file>",
+         "effect": "the same, and planning is told what <file> says"}]
+    text = "\n".join(
+        [f"run {run_id} reached a dead end ({KIND_PLAN_NOT_ACCEPTED}): "
+         f"{'; '.join(saw)}.",
+         "Answer with:",
+         *(f"  {c['command']}\n      {c['effect']}" for c in commands),
+         *(["The newest findings:"] if kept else []),
+         *(f"- {finding}" for finding in kept)])
+    return {"deadEndKind": KIND_PLAN_NOT_ACCEPTED, "tasks": [],
+            "waitingTasks": [], "deadTasks": [], "saw": "; ".join(saw),
+            "planFindings": kept, "commands": commands, "text": text}
 
 
 def question(kind: str, task_ids, run_id: str, tasks: list,

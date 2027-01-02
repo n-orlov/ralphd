@@ -6651,6 +6651,9 @@ def _format_question_lines(status: dict) -> list[str]:
     kind = question.get("deadEndKind")
     lines = [f"question:  {question.get('kind')}"
              f"{f' ({kind})' if kind else ''}: {question.get('saw')}"]
+    findings = question.get("planFindings")
+    lines += [f"  finding: {finding}"
+              for finding in (findings if isinstance(findings, list) else [])]
     for entry in question["commands"]:
         if isinstance(entry, dict):
             lines += [f"  answer:  {entry.get('command')}",
@@ -9060,6 +9063,11 @@ def cmd_answer(args):
         out(args, res, _ruling_note(
             "answered: the dead-end park is released (the run replans this "
             "approach once more)", res))
+        return
+    if res.get("deadEndKind") == "plan_not_accepted":
+        out(args, res, _ruling_note(
+            "answered: the dead-end park is released (the run plans again, "
+            "with a fresh bound)", res))
         return
     if res.get("deadEndKind") == "stagnation":
         more = res.get("progressGranted")

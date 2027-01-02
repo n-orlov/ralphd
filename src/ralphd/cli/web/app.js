@@ -3600,10 +3600,9 @@ function renderInfraWait(el, s, runId, live) {
   el.classList.add("degraded");
   if (wait == null) {
     // Task 050 (requirement J.1, #136/#134): a run that TERMINATED on the
-    // repeated-ingestion-signature path (engine/loop.py's two-strike
-    // ingestion-termination branch) also carries `health: degraded`, set
-    // once at replan time and never cleared -- but it is not "between
-    // retry attempts"; it is over. `state` in TERMINAL_STATES (mirrored
+    // repeated-ingestion-signature path (an engine before 0.46) also
+    // carries `health: degraded`, set once at replan time and never
+    // cleared -- but it is not "between retry attempts"; it is over. `state` in TERMINAL_STATES (mirrored
     // here from engine/state.py: "succeeded"/"failed"/"aborted" -- a
     // genuine infra-outage episode between waits is always
     // running/starting/finishing, never terminal) is the distinguishing

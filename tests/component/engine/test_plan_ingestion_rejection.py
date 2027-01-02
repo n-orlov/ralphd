@@ -10,8 +10,7 @@ that when one of those SAME bad proposals arrives through the real wired
 path -- `LoopSupervisor._run_job_core` -> `_step_planning` ->
 `plan_ingestion.enforce_plan_ingestion` (task 120) -- the run actually
 rejects it end to end: `tasks.json` is never overwritten with the bad
-proposal's tasks, the FSM takes the `empty_plan` guard to `replan` (and,
-with no approach budget left, straight to the terminal `failed` tail), and
+proposal's tasks, the run parks (`test_plan_not_accepted.py`), and
 `EVENT_VIOLATION`/`EVENT_AGENT_FAULT` land in `events.jsonl` naming the
 offending task id.
 
@@ -37,6 +36,7 @@ from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import RunDir, atomic_write_json
 from tests.conftest import supervisor_with_runner
 from tests.event_wait import scaled
+from tests.parklib import LeftParked
 
 
 # -- scaffolding -- mirrors tests/test_engine_finishing_state.py -----------
@@ -108,6 +108,15 @@ _supervisor = supervisor_with_runner(
     infra_outage_budget_s=1000.0, contract_retry_max=0)
 
 
+def _until_parked(sup: LoopSupervisor) -> None:
+    async def parked() -> float:
+        raise LeftParked
+
+    sup._park_until_resumed = parked  # type: ignore[method-assign]
+    with pytest.raises(LeftParked):
+        asyncio.run(asyncio.wait_for(sup.run_job(), scaled(30)))
+
+
 def _events(root: Path, type_: str) -> list[dict]:
     log = root / "events.jsonl"
     lines = log.read_text().splitlines() if log.exists() else []
@@ -136,18 +145,17 @@ def test_a_malformed_proposal_is_rejected_through_the_real_planning_step(
     # ingestion refusing the bad proposal must leave it exactly as it was.
     sup.run.write_tasks(dict(PRIOR_TASKS_DOC))
 
-    final_state = asyncio.run(sup.run_job())
+    _until_parked(sup)
 
     # (a) tasks.json is never overwritten with the bad proposal's tasks --
     # the prior doc survives byte-for-byte.
     assert sup.run.read_tasks() == PRIOR_TASKS_DOC
 
-    # (b) with no approach budget left, the empty_plan guard's `replan`
-    # target falls straight through budget_or_approach_exhausted to the
-    # terminal failed tail -- not a silent "succeeded".
-    assert final_state == "failed"
+    # (b) nobody decided on the bad plan, so the run waits -- neither a
+    # silent "succeeded" nor an end.
     status = sup.run.read_status()
-    assert status["state"] == "failed"
+    assert status["state"] == "awaiting_input"
+    assert status["inputQuestion"]["deadEndKind"] == "plan_not_accepted"
 
     # (c) EVENT_VIOLATION and EVENT_AGENT_FAULT are both recorded, naming
     # the offending task id in their errors.
@@ -162,29 +170,6 @@ def test_a_malformed_proposal_is_rejected_through_the_real_planning_step(
         for ev in violations + faults
         for err in ev.get("errors", [])
     ), "no recorded error names the offending task id"
-
-
-def test_the_planning_step_advances_via_the_empty_plan_guard(tmp_path):
-    """Same rejection, asserted at the FSM-edge level rather than only the
-    outcome level: `_advance("planning", "replan", "empty_plan")` is the
-    edge the table declares for a plan ingestion failure, and this is what
-    actually fires -- not some other coincidental route to `failed`."""
-    root = tmp_path / "run"
-    sup = _supervisor(root, [_bad_cycle_plan])
-    sup.run.write_tasks(dict(PRIOR_TASKS_DOC))
-
-    seen_edges: list[tuple] = []
-    real_advance = sup._advance
-
-    def spy_advance(state, target, guard):
-        seen_edges.append((state, target, guard))
-        return real_advance(state, target, guard)
-
-    sup._advance = spy_advance  # type: ignore[method-assign]
-
-    asyncio.run(sup.run_job())
-
-    assert ("planning", "replan", "empty_plan") in seen_edges
 
 
 def test_the_built_planning_prompt_states_the_two_rules_before_the_first_attempt(
@@ -245,7 +230,7 @@ def test_the_planners_next_prompt_names_the_faults_of_all_three_tasks(tmp_path):
         return await run(prompt, transcript, **kw)
 
     sup.runner.run = spy  # type: ignore[method-assign]
-    asyncio.run(asyncio.wait_for(sup.run_job(), scaled(30)))
+    _until_parked(sup)
 
     lines = prompts[1].splitlines()
     for tid, criterion, rule, remedy in (

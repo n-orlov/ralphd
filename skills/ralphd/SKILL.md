@@ -300,7 +300,13 @@ fresh count. If the question names a task split off another one that used up its
 progress budget, the same answer gives it one more budget. Nothing is archived unless
 you answer `--replan`.
 
-`ralphctl answer <run> --replan` at a dead end or a findings park archives the
+Planning that brings no acceptable plan parks it as well (`deadEndKind:
+plan_not_accepted`): the plan was rejected once more than `contract_retry_max` allows, or
+three planning sessions in a row brought none. `ralphctl status <run>` prints the newest
+findings. A bare `ralphctl answer <run>` plans again with a fresh bound; add
+`--note-file <file>`, or `steer` first, to tell planning what to do differently.
+
+`ralphctl answer <run> --replan` at any other dead end or a findings park archives the
 approach, closes the open findings that the question names and plans the next
 approach on the same workspace tree. With no approach left it grants one.
 `--cure-rounds 0` means the same.
