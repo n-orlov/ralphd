@@ -1,5 +1,5 @@
 name: agent-fail
-description: the worker exits nonzero after producing traffic, every time (the engine's own ladder fails the run)
+description: the worker exits nonzero after producing traffic, every time (the run ends with its budget, and the engine exits nonzero)
 expect: {state: failed}
 phases:
   planning:

@@ -576,7 +576,8 @@ class Worker:
                     state = json.load(fh)["state"]
             except (OSError, ValueError, KeyError):
                 pass
-            return (state, None)
+            # an engine that exited with its budget spent holds `exhausted`: nothing resumes it here
+            return (state if state in self.TERMINAL else "failed", None)
         return None
 
     # -- run service: live log streams (S8) ---------------------------------

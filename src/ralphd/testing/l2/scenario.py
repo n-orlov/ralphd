@@ -32,6 +32,10 @@ CLAUDE_HATS = ("planning", "worker", "verify", "review", "reflect", "steer")
 JOB = {"iterations": 12, "max_approaches": 3, "on_complete": "exit",
        "route_task_selection": False, "prd_brief": False,
        "infra_retry_backoff_s": [0.0], "infra_retry_backoff_max_s": 0.0}
+# What a packaged scenario changes of it: an agent that only fails ends its run by spending the
+# iterations (planning and two workers). A third worker without progress would park the run for its
+# supervisor, and nobody answers one here.
+JOB_OF = {"agent-fail": {"iterations": 3}}
 DEFAULT_DEADLINE = 60.0
 FAULT_EXIT = 3
 DONE = ("completed", "validated", "done", "skipped")
@@ -174,7 +178,7 @@ class Scenario:
         deadline = deadline or self.deadline
         text = scenario_text(scenario)
         engine = {"repo": self.stack.repo_url(self.id, self.worker), "scenario": text,
-                  "job": dict(JOB)}
+                  "job": {**JOB, **JOB_OF.get(str(scenario), {})}}
         if prd:
             engine["prd"] = prd
         if frontend == "claude":
