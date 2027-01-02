@@ -45,7 +45,6 @@ def test_tasks_behind_a_dead_one_park_the_run_with_its_answers(parked_run):
         task("003", "pending", "001"),
         task("004", "pending", "003", "002"),
         task("005", "pending")])
-    assert run.sup.cfg.dead_end_source == "default"
     printed: list[str] = []
 
     def look_only(status):
@@ -97,8 +96,7 @@ def test_the_park_is_the_one_wake_of_the_condition(parked_run):
 
 def test_a_run_that_was_left_to_a_resolver_parks_when_it_is_resumed(parked_run):
     """What 0.45 left behind: the same dead end, handed to its resolver."""
-    run = parked_run([task("001", "failed"), task("002", "pending", "001")],
-                     dead_end="resolve")
+    run = parked_run([task("001", "failed"), task("002", "pending", "001")])
     run.sup.run.update_status(state="running", deadEnd=dead_end.record(
         "unreachable", ["001", "002"], 1, "resolving"))
 
@@ -369,8 +367,7 @@ def test_a_park_nobody_answered_is_raised_again_by_the_resumed_run(parked_run):
 
 
 def test_what_a_0_45_run_left_to_its_resolver_parks_when_it_is_resumed(parked_run):
-    run = exhausting(parked_run, [spent("001"), task("002")],
-                     dead_end="resolve")
+    run = exhausting(parked_run, [spent("001"), task("002")])
     run.sup.run.emit("dead_end.detected", kind="validation_exhausted",
                      taskIds=["001"], approach=1)
     run.sup.run.update_status(state="running", deadEnd=dead_end.record(
@@ -563,7 +560,6 @@ def test_a_first_graph_fault_replans_the_approach_and_asks_nobody(
         parked_run, kind):
     hats = GraphHats(kind, breaks=0)
     run = parked_run(faulty_plan(kind), hats.script())
-    assert run.sup.cfg.dead_end == "resolve"
 
     assert run.drive() == "succeeded"
 

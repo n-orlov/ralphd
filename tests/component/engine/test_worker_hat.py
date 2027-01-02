@@ -227,11 +227,7 @@ _fv_supervisor = supervisor_with_runner(
     lambda sup, handlers: _fv_ScriptedAgent(sup, handlers),
     run_id="v07-failed-vocab", iterations=15, max_approaches=1, vigilant=True,
     on_complete="exit", infra_retry_backoff_s=[0.0], infra_retry_backoff_max_s=0.0,
-    infra_outage_budget_s=1000.0,
-    # v0.41 C: this script has no resolver step; a spent resolver budget
-    # leaves every dead end on the handling these pins describe (covering
-    # nodes: tests/component/engine/test_dead_end_triggers.py)
-    dead_end_resolutions=0)
+    infra_outage_budget_s=1000.0)
 
 
 def _fv_run(root: Path, handlers: dict, **cfg_kw) -> tuple[LoopSupervisor, str]:
@@ -847,7 +843,7 @@ _spw010_supervisor = lambda root, workspace, handlers, **cfg: make_supervisor(
     "infra_retry_backoff_s": [0.0], "infra_retry_backoff_max_s": 0.0,
     "infra_outage_budget_s": 1000.0,
     # v0.41 C: no resolver step in this script (see `_fv_supervisor`)
-    "dead_end_resolutions": 0, "runner_factory": lambda sup: _fv_ScriptedAgent(sup,
+    "runner_factory": lambda sup: _fv_ScriptedAgent(sup,
     handlers), **cfg})
 
 
@@ -1142,19 +1138,6 @@ def _task_record(root, task_id: str = TASK_ID) -> dict:
     from ralphd.engine.state import RunDir
     doc = RunDir(root=root).read_tasks()
     return next(t for t in doc.get("tasks", []) if t.get("id") == task_id)
-
-
-# -- the config knob ---------------------------------------------------------
-
-
-def test_default_config_knob_value_is_three():
-    assert JobConfig().task_absorption_max_iterations == 3
-
-
-def test_env_var_overrides_the_config_knob(tmp_path, monkeypatch):
-    monkeypatch.setenv("RALPHD_TASK_ABSORPTION_MAX_ITERATIONS", "7")
-    cfg = JobConfig.load(tmp_path / "nonexistent-job.yaml")
-    assert cfg.task_absorption_max_iterations == 7
 
 
 # -- the hand-off itself ------------------------------------------------------
@@ -3322,7 +3305,7 @@ def test_unschedulable_cycle_fault_and_its_tool_activity_gating(tmp_path):
     # `pause` keeps the 0.40 graph-fault handling with no resolver
     # escalation to notify (covering node for `resolve`:
     # tests/component/engine/test_dead_end_triggers.py)
-    sup1 = _fv_supervisor(root1, {}, dead_end="pause")
+    sup1 = _fv_supervisor(root1, {})
     sent1: list[str] = []
     sup1.notifier = sent1.append
     _write_plan(sup1, [
@@ -3382,7 +3365,7 @@ def test_unschedulable_cycle_fault_and_its_tool_activity_gating(tmp_path):
     # own re-exposure of `_detect_cycles`'s DFS) agrees too.
     root2 = tmp_path / "in-flight"
     RunDir(root=root2).update_status(state="starting")
-    sup2 = _fv_supervisor(root2, {}, dead_end="pause")
+    sup2 = _fv_supervisor(root2, {})
     _write_plan(sup2, [
         _fv_task(status="awaiting-validation"),
         _fv_task(id="002", dependsOn=["001"]),
@@ -3496,7 +3479,7 @@ def test_unschedulable_cycle_fault_and_its_tool_activity_gating(tmp_path):
     # to name dependents too, not merely the cycle fault's.
     root5 = tmp_path / "unresolved-edge"
     RunDir(root=root5).update_status(state="starting")
-    sup5 = _fv_supervisor(root5, {}, dead_end="pause")
+    sup5 = _fv_supervisor(root5, {})
     sent5: list[str] = []
     sup5.notifier = sent5.append
     _write_plan(sup5, [

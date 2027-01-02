@@ -54,11 +54,7 @@ def _caps(**levels) -> dict:
 
 _supervisor = scripted_supervisor(
     run_id="spend-prov-enforce", iterations=60, vigilant=False,
-    on_complete="exit", infra_outage_budget_s=1000.0, max_approaches=3,
-    # v0.41 C: `pause` keeps the 0.40 stagnation handling these pins describe,
-    # with no resolver step to script (covering node for `resolve`:
-    # tests/component/engine/test_dead_end_triggers.py)
-    dead_end="pause")
+    on_complete="exit", infra_outage_budget_s=1000.0, max_approaches=3)
 
 
 def _run(tmp_path, handlers, **cfg):

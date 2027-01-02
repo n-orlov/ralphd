@@ -473,7 +473,7 @@ def _deck_phase3g_shaped_supervisor(tmp_path):
     cfg = JobConfig(run_id="deck-phase3g-shaped", iterations=900,
                     max_approaches=12, vigilant=False, on_complete="exit",
                     infra_retry_backoff_s=[0.0], infra_retry_backoff_max_s=0.0,
-                    infra_outage_budget_s=1000.0, dead_end="pause")
+                    infra_outage_budget_s=1000.0)
     sup = LoopSupervisor(cfg, run, root)
     sup._approach = 2
     install_at_stalls(sup)

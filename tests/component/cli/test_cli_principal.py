@@ -299,7 +299,7 @@ def test_a_second_resume_adds_a_second_entry_and_one_without_a_budget_flag_none(
         ctl.fake.named(NAME).state = "exited"
 
     assert [change["keys"] for change in _job(ctl)["budget_changes"]] == [["iterations"], ["max_approaches"]]
-    assert _job(ctl)["dead_end"] == "pause"
+    assert "dead_end" not in _job(ctl)  # accepted, without effect
 
 
 # -- amendments ---------------------------------------------------------------

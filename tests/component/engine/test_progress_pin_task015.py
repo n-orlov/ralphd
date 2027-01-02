@@ -441,8 +441,7 @@ def test_the_v019_approach_1_incident_replayed_the_task_survives(tmp_path):
             "evidence": [{"kind": "commit", "ref": f"pass {i}, {n} commits"}]}})
 
     sup, run = _worker_sup(tmp_path, "v019-approach1-replay", tasks,
-                            iterations=3, vigilant=True,
-                            task_absorption_max_iterations=3)
+                            iterations=3, vigilant=True)
     _init_git_workspace(sup.workspace)
     sup.runner = _ScriptedWorker(sup, step)  # type: ignore[assignment]
 

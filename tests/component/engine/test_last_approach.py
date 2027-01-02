@@ -164,11 +164,7 @@ _supervisor_worker = supervisor_with_runner(
     lambda sup: _NoopRunner(),
     run_id="task012-stagnation-last-approach", cfg_defaults=False,
     prd="# task 012 fixture PRD\n\nDo the thing.\n", status={"state": "running"},
-    tasks=[_task()], max_approaches=1, vigilant=False, iterations=20,
-    # v0.41 C: `pause` keeps the 0.40 stagnation handling these pins
-    # describe (covering node for `resolve`:
-    # tests/component/engine/test_dead_end_triggers.py)
-    dead_end="pause")
+    tasks=[_task()], max_approaches=1, vigilant=False, iterations=20)
 
 
 # ===========================================================================

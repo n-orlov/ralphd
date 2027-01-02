@@ -50,13 +50,10 @@ def nothing_was_archived(run) -> None:
 
 # -- row 7: three iterations without progress ---------------------------------
 
-@pytest.mark.parametrize("dead_end_setting", ["resolve", "pause"])
-def test_three_iterations_without_progress_park_the_run(
-        parked_run, dead_end_setting):
+def test_three_iterations_without_progress_park_the_run(parked_run):
     run = parked_run([task("001", "completed"), task("002"),
                       task("003", "pending", "002")],
-                     {"worker": [STALLED]}, max_approaches=3,
-                     dead_end=dead_end_setting)
+                     {"worker": [STALLED]}, max_approaches=3)
     printed: list[str] = []
 
     def look_only(status):

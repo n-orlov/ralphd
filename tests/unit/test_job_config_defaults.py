@@ -296,30 +296,41 @@ def test_job_config_load_when_the_engine_uid_is_not_the_config_dir_owner(
     assert job_yaml.stat().st_mode & 0o777 == 0o600
 
 
-# -- task 014 (PRD requirement A.1, #224): the pause-before-archive gate ---
+# -- PRD v0.46 R10.2: settings of things that are gone --------------------
 
-def test_operator_input_needed_pause_defaults_true():
-    """ON by default -- unlike `peer_plan_review`/`peer_verdict_gate`, this
-    gate is a disable, not an enable (`ralphctl start
-    --no-operator-input-needed-pause`); the black-box `start`/template
-    precedence chain is covered in `tests/test_cli_templates.py`, and the
-    behavioural edge itself in `tests/test_operator_input_needed_pause.py`.
-    """
-    assert JobConfig().operator_input_needed_pause is True
-
-
-def test_job_config_load_respects_explicit_operator_input_needed_pause_false(
-        tmp_path):
-    p = tmp_path / "job.yaml"
-    p.write_text("operator_input_needed_pause: false\n")
-    cfg = JobConfig.load(p)
-    assert cfg.operator_input_needed_pause is False
+OLD_SETTINGS = """\
+dead_end: pause
+dead_end_source: flag
+dead_end_resolutions: -1
+dead_end_resolutions_per_task: a few
+task_absorption_max_iterations: 7
+operator_input_needed_pause: false
+models: {resolver: prov/own}
+model_overrides: {resolver: prov/own}
+model_tiers: {resolver: {hard: prov/own}}
+harnesses: {resolver: codex}
+thinking_overrides: {resolver: high}
+spend_caps: {overall: {resolver: {usd: 2, source: flag}}}
+"""
 
 
-def test_job_config_load_with_no_job_yaml_defaults_operator_input_needed_pause_true(
-        tmp_path):
-    cfg = JobConfig.load(tmp_path / "does-not-exist.yaml")
-    assert cfg.operator_input_needed_pause is True
+def test_settings_of_things_that_are_gone_load_without_effect(tmp_path, monkeypatch):
+    monkeypatch.setenv("RALPHD_TASK_ABSORPTION_MAX_ITERATIONS", "not a number")
+    old = tmp_path / "job.yaml"
+    old.write_text(OLD_SETTINGS)
+    prompts = tmp_path / "prompts"
+    prompts.mkdir()
+    (prompts / "resolver.md").write_text("resolve it\n")
+
+    cfg = JobConfig.load(old)
+    plain = JobConfig.load(tmp_path / "does-not-exist.yaml")
+
+    for name in ("dead_end", "dead_end_source", "dead_end_resolutions",
+                 "dead_end_resolutions_per_task", "task_absorption_max_iterations",
+                 "operator_input_needed_pause"):
+        assert name not in JobConfig.__dataclass_fields__
+    assert cfg.effective() == plain.effective()
+    assert cfg.provisioning_table() == plain.provisioning_table()
 
 
 def test_job_config_load_with_no_boundary_reads_normally(tmp_path, monkeypatch):

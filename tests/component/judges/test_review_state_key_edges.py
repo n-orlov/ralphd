@@ -399,15 +399,13 @@ BLOCKED_BESIDE = {
 }
 
 
-@pytest.mark.parametrize("setting", ["resolve", "pause"])
 @pytest.mark.parametrize("shape", sorted(BLOCKED_BESIDE))
 def test_a_reviewable_shape_with_a_blocked_task_beside_it_is_never_reviewed(
-        tmp_path, shape, setting):
+        tmp_path, shape):
     plan, worker, seed, chain_ids = BLOCKED_BESIDE[shape]
     sup, runner = _supervisor(
         tmp_path, plan(),
-        {"worker": worker, "review": [_reply(verdict="verified")]},
-        dead_end=setting)
+        {"worker": worker, "review": [_reply(verdict="verified")]})
     _hold_terminal_success(sup)
     if seed is not None:
         seed(sup)
@@ -519,9 +517,8 @@ def _board_plan(hold="101", dependents=("102", "103")):
             + [_task(t, "pending", dependsOn=[hold]) for t in dependents])
 
 
-@pytest.mark.parametrize("setting", ["resolve", "pause"])
 def test_a_ruling_made_while_parked_verified_unchanged_dooms_the_plan_and_the_answer_never_reviews_it(
-        tmp_path, monkeypatch, setting):
+        tmp_path, monkeypatch):
     """Review's own probe: parked `verified_unchanged` on a petition hold,
     the operator rules the petitioned task `skipped` (a legal operator exit)
     and answers. The plan now holds blocked tasks, so the released park is a
@@ -529,7 +526,7 @@ def test_a_ruling_made_while_parked_verified_unchanged_dooms_the_plan_and_the_an
     cdir = _config_dir(tmp_path, monkeypatch)
     sup, runner = _supervisor(
         tmp_path, _board_plan(),
-        {"review": [_reply(verdict="verified")]}, dead_end=setting)
+        {"review": [_reply(verdict="verified")]})
     _hold_terminal_success(sup)
     _judged_petition_hold(sup)
     snapshot = _hold_every_park(sup)
@@ -574,15 +571,13 @@ RULINGS = {
 }
 
 
-@pytest.mark.parametrize("setting", ["resolve", "pause"])
 @pytest.mark.parametrize("ruling", sorted(RULINGS))
 def test_a_ruling_applied_at_the_top_of_review_that_dooms_the_plan_is_never_reviewed(
-        tmp_path, monkeypatch, ruling, setting):
+        tmp_path, monkeypatch, ruling):
     plan, tid, status, blocked = RULINGS[ruling]
     cdir = _config_dir(tmp_path, monkeypatch)
     sup, runner = _supervisor(
-        tmp_path, plan, {"review": [_reply(verdict="verified")]},
-        dead_end=setting)
+        tmp_path, plan, {"review": [_reply(verdict="verified")]})
     from ralphd.engine.state import write_amendment
     write_amendment(cdir, tid, "operator ruling", status=status)
     snapshot = _hold_every_park(sup)
@@ -594,9 +589,8 @@ def test_a_ruling_applied_at_the_top_of_review_that_dooms_the_plan_is_never_revi
     _assert_unreachable_not_judged(sup, runner, snapshot, blocked)
 
 
-@pytest.mark.parametrize("setting", ["resolve", "pause"])
 def test_a_doomed_plan_on_a_judged_key_is_a_dead_end_not_a_verified_unchanged_park(
-        tmp_path, setting):
+        tmp_path):
     """The entry check runs before the state key: a plan that holds a
     blocked task on a state an earlier deferred VERIFIED judged (the ruling
     was applied at a restart, before the key was recorded) is neither
@@ -604,7 +598,7 @@ def test_a_doomed_plan_on_a_judged_key_is_a_dead_end_not_a_verified_unchanged_pa
     sup, runner = _supervisor(
         tmp_path, [_task("101", "skipped"),
                    _task("102", "pending", dependsOn=["101"])],
-        {"review": [_reply(verdict="verified")]}, dead_end=setting)
+        {"review": [_reply(verdict="verified")]})
     _hold_terminal_success(sup)
     sup._record_review_dispatch_key(1, sup._review_state_key())
     sup._record_deferred_verified_key(1, [BLOCKER])
@@ -617,9 +611,8 @@ def test_a_doomed_plan_on_a_judged_key_is_a_dead_end_not_a_verified_unchanged_pa
                                    {"101", "102"})
 
 
-@pytest.mark.parametrize("setting", ["resolve", "pause"])
 def test_the_final_peer_gate_never_judges_a_plan_that_became_unreachable_while_it_was_parked(
-        tmp_path, setting):
+        tmp_path):
     """The gate is re-entered straight from its released park
     (`paused_resumed_verdict_gate`); a status ruling applied at a restart
     while it was parked can leave a blocked task behind. The gate is not
@@ -628,7 +621,7 @@ def test_the_final_peer_gate_never_judges_a_plan_that_became_unreachable_while_i
         tmp_path, [_task("100", "completed"), _task("101", "skipped"),
                    _task("102", "pending", dependsOn=["101"])],
         {"verdict_gate": [_reply(verdict="verified")]},
-        peer_verdict_gate=True, dead_end=setting)
+        peer_verdict_gate=True)
     snapshot = _hold_every_park(sup)
 
     with pytest.raises(_Held):

@@ -121,7 +121,7 @@ def test_no_park_with_the_key_off(tmp_path, judge):
 
 @pytest.mark.parametrize("judge", JUDGES)
 def test_the_disabled_pause_setting_asks_all_the_same(tmp_path, judge):
-    sup = _parked(tmp_path, judge, operator_input_needed_pause=False)
+    sup = _parked(tmp_path, judge)
 
     assert _used(sup) == 1 and _cure_ids(sup) == []
 

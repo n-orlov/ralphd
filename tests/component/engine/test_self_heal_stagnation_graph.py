@@ -85,8 +85,7 @@ def _propose(sup, tasks: list[dict]) -> IterationResult:
 
 _supervisor = scripted_supervisor(
     run_id="v036-self-heal", iterations=40, vigilant=False,
-    on_complete="exit", infra_outage_budget_s=1000.0,
-    dead_end="pause")
+    on_complete="exit", infra_outage_budget_s=1000.0)
 
 
 # ===========================================================================

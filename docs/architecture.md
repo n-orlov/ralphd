@@ -940,24 +940,11 @@ failure -- an iteration with no progress at all -- so it never caught the
 different failure v0.19's requirement B.2 named: one task absorbing pass
 after pass of real commits with no verdict ever settling it, because
 witness (b) resets `stagnant` to `0` every single time.
-`LoopSupervisor._record_task_absorption_streak` used to answer that,
-called every vigilant worker iteration immediately before
-`_relabel_vigilant_claims`, tracking a SEPARATE counter keyed to one task
-id (`status.json`'s `taskAbsorptionStreak`, `{taskId, count}`): reaching
-`count == task_absorption_max_iterations` (default 3) forced the task
-straight to `awaiting-validation` and into `verify` on the worker's own
-behalf -- with NO regard for whether any claim on the task was ever
-corroborated, which is exactly what gate finding VG-002 flagged: a task
-under its own progress budget, with real work landing every pass, still
-got yanked into verification on commit count alone.
-
-Task 004 deletes `_record_task_absorption_streak` and its call site
-outright rather than widening its exemption further -- nothing anywhere
-reads `cfg.task_absorption_max_iterations` any more (the field itself is
-kept, inert, only so two frozen v0.20 tests that configure it as a
-`JobConfig` kwarg keep constructing). A task that keeps absorbing
-commit-bearing `no_verdict` iterations now simply stays `in-progress`
-through this whole block. What governs exhaustion instead is the
+An absorption cap used to answer that, by forcing the task into `verify` after a
+number of commit-bearing iterations, whether or not any claim on it was ever
+corroborated (gate finding VG-002). The cap and its setting are gone (v0.46). A
+task that keeps absorbing commit-bearing `no_verdict` iterations stays
+`in-progress` through this whole block. What governs exhaustion instead is the
 pre-existing progress-budget/forced-split path (task 016,
 `PROGRESS_BUDGET_STATUS_KEY`, `estimatedIterations + 2`, `forced_split_
 required`, read BEFORE each dispatch) -- see `tests/component/engine/test_worker_hat.py::

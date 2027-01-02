@@ -124,7 +124,7 @@ def test_a_week_changes_nothing_at_a_park(
     plan, script, cfg, reason = _row(row)
     run = ParkedRun(tmp_path, monkeypatch, capsys, plan, script,
                     input_timeout_min=1, max_approaches=3,
-                    operator_input_needed_pause=pause, **cfg)
+                    extra={"operator_input_needed_pause": pause}, **cfg)
 
     seen = leave_for_a_week(run.sup)
 

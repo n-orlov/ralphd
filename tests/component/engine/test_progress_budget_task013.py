@@ -293,8 +293,7 @@ def test_absorption_streak_does_not_force_verify_under_budget_with_corroborated_
         return json.dumps(payload)
 
     sup, run = _worker_sup(tmp_path, "absorption-exempt",
-                           iterations=3, vigilant=True,
-                           task_absorption_max_iterations=3)
+                           iterations=3, vigilant=True)
     _init_git_workspace(sup.workspace)
     worker = _ScriptedWorker(step)
     worker._sup = sup

@@ -553,7 +553,7 @@ def _adjudicating_run(tmp_path, *obligations):
         tmp_path, run_id="review-probes-adjudication", cfg_defaults=False,
         run_root="run", workspace="workspace", status={"state": "running"},
         prd="# fixture PRD\n\nDo the thing.\n", max_approaches=3,
-        iterations=10, vigilant=True, dead_end_resolutions=0,
+        iterations=10, vigilant=True,
         infra_retry_backoff_s=[0.0], infra_retry_backoff_max_s=0.0,
         infra_outage_budget_s=1000.0)
     sup._approach = 1

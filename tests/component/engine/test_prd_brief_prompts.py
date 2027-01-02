@@ -271,7 +271,7 @@ def test_one_brief_serves_every_worker_pass_of_the_step(tmp_path):
     # (covering node for `resolve`:
     # tests/component/engine/test_dead_end_triggers.py)
     sup, agent = _worker_sup(tmp_path, lambda sup: IterationResult(
-        exit_code=0, duration_s=1.0, final_text=BRIEF), dead_end="pause")
+        exit_code=0, duration_s=1.0, final_text=BRIEF))
     tasks = sup.run.read_tasks()
     tasks["tasks"][0]["status"] = "validated"
     sup.run.write_tasks(tasks)

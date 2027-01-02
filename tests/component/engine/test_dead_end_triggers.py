@@ -114,7 +114,7 @@ def _cycle_flow(tmp_path, **cfg):
 
 
 def test_pause_keeps_the_graph_fault_replan_with_no_resolver(tmp_path):
-    sup, runner = _cycle_flow(tmp_path, dead_end="pause")
+    sup, runner = _cycle_flow(tmp_path)
 
     outcome = asyncio.run(sup._step_worker())
 

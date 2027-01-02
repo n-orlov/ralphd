@@ -139,7 +139,7 @@ def test_the_edge_is_also_declared_under_the_peer_verdict_gate_delta():
 def test_an_ordinary_rejection_with_a_replan_available_pauses_instead(
         tmp_path):
     root = tmp_path / "run"
-    sup = _supervisor(root, max_approaches=2, operator_input_needed_pause=True)
+    sup = _supervisor(root, max_approaches=2)
     sup._approach = 1
     notifier = _StubNotifier()
     sup.notifier = notifier
@@ -191,7 +191,7 @@ def test_an_ordinary_rejection_with_a_replan_available_pauses_instead(
 def test_an_ordinary_rejection_on_the_last_approach_pauses_instead_of_ending(
         tmp_path):
     root = tmp_path / "run"
-    sup = _supervisor(root, max_approaches=1, operator_input_needed_pause=True)
+    sup = _supervisor(root, max_approaches=1)
     sup._approach = 1
     notifier = _StubNotifier()
     sup.notifier = notifier
@@ -215,7 +215,7 @@ def test_an_ordinary_rejection_on_the_last_approach_pauses_instead_of_ending(
 
 def test_the_escalation_is_emitted_to_events_jsonl_with_no_notifier(tmp_path):
     root = tmp_path / "run"
-    sup = _supervisor(root, max_approaches=2, operator_input_needed_pause=True)
+    sup = _supervisor(root, max_approaches=2)
     sup._approach = 1
     assert sup.notifier is None
     findings.write_findings_json(sup.run.findings_json_file, _MIXED_FINDINGS)
@@ -238,7 +238,7 @@ def test_the_escalation_is_emitted_to_events_jsonl_with_no_notifier(tmp_path):
 def test_the_disabled_flag_parks_like_any_other_run(tmp_path, max_approaches):
     root = tmp_path / "run"
     sup = _supervisor(root, max_approaches=max_approaches,
-                      operator_input_needed_pause=False)
+                      extra={"operator_input_needed_pause": False})
     sup._approach = 1
     findings.write_findings_json(sup.run.findings_json_file, _MIXED_FINDINGS)
     _reject(sup)
@@ -260,7 +260,7 @@ def test_the_disabled_flag_parks_like_any_other_run(tmp_path, max_approaches):
 
 def test_resume_detects_the_pause_and_re_enters_review(tmp_path):
     root = tmp_path / "run"
-    sup1 = _supervisor(root, max_approaches=2, operator_input_needed_pause=True)
+    sup1 = _supervisor(root, max_approaches=2)
     sup1._approach = 1
     from ralphd.engine.state import atomic_write_json
     atomic_write_json(sup1.run.tasks_file, {"version": 1, "tasks": [
@@ -276,7 +276,7 @@ def test_resume_detects_the_pause_and_re_enters_review(tmp_path):
 
     # a brand-new process, no shared Python state -- reads everything fresh
     # off disk.
-    sup2 = _supervisor(root, max_approaches=2, operator_input_needed_pause=True)
+    sup2 = _supervisor(root, max_approaches=2)
     assert sup2._paused_awaiting_operator_input_needed_ruling(1) is True
     # the sibling predicates must not also fire for this reason.
     assert sup2._paused_awaiting_last_approach_ruling(1) is False
@@ -291,7 +291,7 @@ def test_resume_detects_the_pause_and_re_enters_review(tmp_path):
 def test_paused_awaiting_operator_input_needed_ruling_is_false_once_a_new_iteration_started(
         tmp_path):
     root = tmp_path / "run"
-    sup = _supervisor(root, max_approaches=2, operator_input_needed_pause=True)
+    sup = _supervisor(root, max_approaches=2)
     sup._approach = 1
     findings.write_findings_json(sup.run.findings_json_file, _MIXED_FINDINGS)
     _reject(sup)
@@ -306,7 +306,7 @@ def test_paused_awaiting_operator_input_needed_ruling_is_false_once_a_new_iterat
 def test_resume_clears_the_persisted_pause_and_keeps_approach_and_phase(
         tmp_path):
     root = tmp_path / "run"
-    sup = _supervisor(root, max_approaches=2, operator_input_needed_pause=True)
+    sup = _supervisor(root, max_approaches=2)
     sup._approach = 1
     findings.write_findings_json(sup.run.findings_json_file, _MIXED_FINDINGS)
     _reject(sup)
@@ -324,28 +324,6 @@ def test_resume_clears_the_persisted_pause_and_keeps_approach_and_phase(
     assert not (root / "approaches" / "01").exists()
     assert sup._approach == 1
     assert sup._pause.is_set() is True
-
-
-# ===========================================================================
-# 5. `JobConfig` default: on with no flag, off with the flag (config-node
-#    half; the CLI/template black-box half lives in
-#    `tests/test_cli_templates.py`).
-# ===========================================================================
-
-
-def test_job_config_default_is_true():
-    assert JobConfig().operator_input_needed_pause is True
-
-
-def test_job_config_can_be_set_false():
-    assert JobConfig(operator_input_needed_pause=False).operator_input_needed_pause is False
-
-
-def test_effective_config_surfaces_the_flag():
-    flags_true = JobConfig().effective()["flags"]
-    assert flags_true["operatorInputNeededPause"] is True
-    flags_false = JobConfig(operator_input_needed_pause=False).effective()["flags"]
-    assert flags_false["operatorInputNeededPause"] is False
 
 
 # ===========================================================================
@@ -379,7 +357,7 @@ class _HeldClock:
 async def test_the_pause_holds_past_timeouts_and_credits_the_wall_clock_on_resume(
         tmp_path, monkeypatch):
     root = tmp_path / "run"
-    sup = _supervisor(root, max_approaches=2, operator_input_needed_pause=True,
+    sup = _supervisor(root, max_approaches=2,
                       iteration_timeout_s=0.01, job_timeout_s=0.02)
     sup._approach = 1
     findings.write_findings_json(sup.run.findings_json_file, _MIXED_FINDINGS)

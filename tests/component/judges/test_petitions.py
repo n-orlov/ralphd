@@ -342,11 +342,7 @@ def _worker_supervisor(tmp_path: Path) -> tuple[LoopSupervisor, RunDir, Path]:
     cfg = JobConfig(run_id="task014-episode", iterations=10, max_approaches=3,
                     vigilant=True, on_complete="exit",
                     infra_retry_backoff_s=[0.0], infra_retry_backoff_max_s=0.0,
-                    infra_outage_budget_s=1000.0,
-                    # v0.41 C: `pause` keeps the 0.40 stagnation handling this
-                    # episode pin describes (covering node for `resolve`:
-                    # tests/component/engine/test_dead_end_triggers.py)
-                    dead_end="pause")
+                    infra_outage_budget_s=1000.0)
     sup = LoopSupervisor(cfg, run, root)
     install_at_stalls(sup)
     sup._approach = 1

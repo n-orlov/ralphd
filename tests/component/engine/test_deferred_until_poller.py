@@ -2391,7 +2391,7 @@ def _stagnant_run(tmp_path, *, deferred: bool):
         tasks = _tasks(FIX)
         tasks[0]["status"] = "pending"
     sup = _sup(tmp_path / "run", handlers, tasks, polls, clock,
-               max_approaches=1, dead_end="pause")
+               max_approaches=1)
     passes = _stuck_worker(sup, clock, polls, slots=deferred)
     asyncio.run(asyncio.wait_for(sup._run_job_core(), scaled(30.0)))
     return sup, polls, passes

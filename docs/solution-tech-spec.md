@@ -671,8 +671,8 @@ spends no cure pass: it parks. So does a task that used up its validation attemp
 restarted engine; what does not depend on it runs, then the plan is `unreachable` or is
 reviewed. An open pre-review gate that waits for the task stays closed. An approach without
 progress parks too, with approaches left or not: after three iterations in a row that made none, or when a
-split child has used up its own progress budget. `job.yaml` `dead_end` (`resolve`, the default, or `pause`; `ralphctl
-start --dead-end`, `resume --dead-end`, recorded with `dead_end_source`) is accepted and decides nothing. Every dead end parks through one function
+split child has used up its own progress budget. The `dead_end` setting of 0.41 is
+accepted with one warning and decides nothing. Every dead end parks through one function
 (`_park_for_dead_end`) in `awaiting_input` (`pauseReason` is the findings park's key,
 `inputQuestion.kind: dead_end`, a question naming the kind, the waiting and the dead
 tasks, what the engine saw and the commands that answer it, which `ralphctl status`

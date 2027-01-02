@@ -12,7 +12,6 @@ from pathlib import Path
 import yaml
 
 from . import privsep
-from .dead_end import DEFAULT_DEAD_END, validate_dead_end_setting
 from .pricing import PricingMap, price_tables
 from .providers import (WIRE_OPENAI_RESPONSES, anthropic_endpoint_model, declared_wire,
                         read_anthropic_compatible, read_declarations)
@@ -535,20 +534,6 @@ class JobConfig:
     on_complete: str = "exit"  # idle | exit (idle is an explicit debugging opt-in)
     on_complete_cmd: str | None = None  # shell hook run once at terminal state
     reflect: bool = False  # run one extra 'reflect' iteration after terminal state
-    # Task 014 (PRD requirement A.1, #224): the pause-before-archive gate.
-    # ON by default (#224's design decision 2, PRD "Enabled by default"):
-    # a rejection that would otherwise archive the approach (whether the
-    # next stop is a fresh `replan` or the terminal `rejected_no_approach_
-    # left` tail) instead pauses the run with `pauseReason:
-    # "operator_input_needed"` -- `LoopSupervisor._step_review`'s own new
-    # `_pause_and_escalate_operator_input_needed` sibling on the existing
-    # pause seam, checked after every other rejection edge (incurable,
-    # cure-pass-available, last-approach-curable, repeated-signature) keeps
-    # its own precedence exactly as before, but strictly BEFORE `_archive_
-    # approach`/`_write_composite_prd` ever run. Since v0.46 every run parks
-    # (R5.5): `operator_input_needed_pause: false` and its start flag are
-    # still accepted and have no effect (R10.2).
-    operator_input_needed_pause: bool = True
     # v0.36 E.1: the input timeout, in minutes: the delay of a park's first
     # reminder (R4.4). Nothing else happens when it passes (R5.4).
     # `input_timeout_min` in
@@ -633,14 +618,6 @@ class JobConfig:
     # back on ordinary progress accounting. Counted per task on its own
     # record (`deferralRounds`), so it survives a resumed process.
     defer_behind_tasks_cap: int = 3
-    # v0.41 A: read, recorded and shown, and without effect since v0.46: every
-    # dead end parks (`engine/dead_end.py`). `dead_end_source` records which layer set it (`default`,
-    # `template`, `flag`, `resume`).
-    dead_end: str = DEFAULT_DEAD_END
-    dead_end_source: str = "default"
-    # v0.41 B: read, recorded and shown, and without effect since v0.46.
-    dead_end_resolutions: int = 6
-    dead_end_resolutions_per_task: int = 2
     # Task 020 (PRD requirement L, #101): the opt-in peer VERDICT gate.
     # OFF by default -- `transitions.table_for(vigilant)` (no extra
     # arguments) stays byte-identical to today's table whenever this
@@ -894,31 +871,6 @@ class JobConfig:
     # handling. 0 disables the retry. Negative or non-integer values are
     # refused at construction. Overridable with RALPHD_JUDGE_RETRY_MAX.
     judge_retry_max: int = 2
-    # Task 011 (v0.19 PRD requirement B.2, #153) added an explicit NUMBER --
-    # how many CONSECUTIVE worker iterations may be spent on the SAME task,
-    # each landing real commits but no completion signal, before the engine
-    # forced `awaiting-validation` and routed to `verify` on the worker's
-    # own behalf (`LoopSupervisor._record_task_absorption_streak`).
-    #
-    # Task 004 (v0.20.1 PRD requirement B.1, gate finding VG-002):
-    # THIS FIELD STOPS HAVING THAT EFFECT rather than going away outright.
-    # `_record_task_absorption_streak` and its call site are deleted --
-    # nothing anywhere reads `task_absorption_max_iterations` any more, so
-    # no consecutive-commit streak can ever force `awaiting-validation` or
-    # dispatch `verify` again; the pre-existing progress-budget/forced-split
-    # path (task 016, `PROGRESS_BUDGET_STATUS_KEY`, `estimatedIterations +
-    # 2`) already governs exhaustion independently and is what B.3/B.4
-    # (tasks 005/006) pin next. The field itself (and its env override) is
-    # kept, inert, purely so two frozen v0.20 tests unrelated to this task
-    # (`tests/test_progress_budget_task013.py`,
-    # `tests/test_progress_pin_task015.py`) that pass
-    # `task_absorption_max_iterations=3` as a `JobConfig` kwarg keep
-    # constructing without a `TypeError` -- deleting the field would widen
-    # this task's blast radius onto tests outside its own scope for no
-    # behavioural gain, since neither test's assertions depend on the
-    # value doing anything. Overridable (inertly) with
-    # RALPHD_TASK_ABSORPTION_MAX_ITERATIONS.
-    task_absorption_max_iterations: int = 3
     # Task 018 (requirement E, #60 pillar 2): the router's own model and
     # latency budget. `router_model` is one new key through the EXISTING
     # `model_overrides` mechanism, but task 003 (#278 B.6) corrected the
@@ -1038,11 +990,6 @@ class JobConfig:
         else:
             self.spend_caps = {}
         self._validate_judge_retry_max()
-        self.dead_end = validate_dead_end_setting(self.dead_end)
-        for _key in ("dead_end_resolutions", "dead_end_resolutions_per_task"):
-            _v = getattr(self, _key)
-            if isinstance(_v, bool) or not isinstance(_v, int) or _v < 0:
-                raise ValueError(f"{_key}: {_v!r} is not a non-negative integer")
         # Task 005: fold the `models:` alias into `model_overrides` -- the one
         # table `model_for` actually reads -- exactly once, here, so a
         # JobConfig built directly (tests, the API) behaves identically to
@@ -1124,8 +1071,6 @@ class JobConfig:
         if v := os.environ.get("RALPHD_JUDGE_RETRY_MAX"):
             cfg.judge_retry_max = int(v)
             cfg._validate_judge_retry_max()
-        if v := os.environ.get("RALPHD_TASK_ABSORPTION_MAX_ITERATIONS"):
-            cfg.task_absorption_max_iterations = int(v)
         if v := os.environ.get("RALPHD_ROUTER_MODEL"):
             cfg.router_model = v
         if v := os.environ.get("RALPHD_ROUTER_TIMEOUT_S"):
@@ -1184,12 +1129,6 @@ class JobConfig:
                 # not just `vigilant`.
                 "peerPlanReview": self.peer_plan_review,
                 "peerVerdictGate": self.peer_verdict_gate,
-                # Task 014 (PRD requirement A.1, #224): ON by default,
-                # surfaced here for the same reason the two peer gates
-                # above are -- an operator can see whether this run would
-                # pause for a ruling before an approach is archived
-                # without reading job.yaml.
-                "operatorInputNeededPause": self.operator_input_needed_pause,
                 "inputTimeoutMin": self.input_timeout_min,
                 "confirmLastCurePass": self.confirm_last_cure_pass,
                 "preReviewGateCmd": self.pre_review_gate_cmd,
@@ -1206,10 +1145,6 @@ class JobConfig:
                 # v0.40.2: whether worker, task-verify and steer prompts
                 # carry the PRD brief.
                 "prdBrief": self.prd_brief,
-                "deadEnd": self.dead_end,
-                "deadEndSource": self.dead_end_source,
-                "deadEndResolutions": self.dead_end_resolutions,
-                "deadEndResolutionsPerTask": self.dead_end_resolutions_per_task,
             },
             # Task 010: the response-contract re-prompt policy (requirement
             # C). `retryMax` is re-prompts granted after the first attempt

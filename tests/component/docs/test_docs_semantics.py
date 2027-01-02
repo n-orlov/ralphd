@@ -384,11 +384,10 @@ def test_the_config_shape_check_would_catch_the_missing_flags():
     doc = API_DOC.read_text().replace(
         '"flags": {"vigilant": false, "onComplete": "idle", '
         '"onCompleteCmd": null, "reflect": false, "peerPlanReview": false, '
-        '"peerVerdictGate": false, "operatorInputNeededPause": true, '
+        '"peerVerdictGate": false, '
         '"inputTimeoutMin": 60, "confirmLastCurePass": false, '
         '"preReviewGateCmd": null, "midPlanReview": false, "routeTaskSelection": true, '
-        '"prdBrief": true, "deadEnd": "resolve", "deadEndSource": "default", '
-        '"deadEndResolutions": 6, "deadEndResolutionsPerTask": 2},',
+        '"prdBrief": true},',
         '"flags": {"vigilant": false, "onComplete": "idle"},')
     documented = _documented_config_shape(doc)
     assert set(documented["flags"]) != set(
@@ -2340,7 +2339,7 @@ def test_dead_end_kind_docs_cover_every_kind_that_parks():
             "`no_selectable` or `stagnation`") in api
     assert ("and for a task that used up its validation attempts (`validation_exhausted`), for no progress "
             "(`stagnation`), and for a task graph that faults a second time in one approach (`no_selectable`)") in _doc("docs/cli.md")
-    assert "decides nothing since v0.46: every kind parks under either value" in _doc("SPEC.md")
+    assert "The `dead_end` setting of 0.41 is gone (§10.2): every kind parks." in _doc("SPEC.md")
 
 
 def test_outstanding_cure_blocker_docs_count_a_replacement_of_a_current_pass_cure():

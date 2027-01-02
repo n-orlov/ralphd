@@ -118,7 +118,7 @@ def test_exhaustion_is_produced_by_the_progress_budget_forced_split_path_not_abs
             _commit_with_corroborated_progress(prompts),
             _commit_with_corroborated_progress(prompts),
             _accept_forced_split(prompts)),
-    }, iterations=5, vigilant=True, task_absorption_max_iterations=1)
+    }, iterations=5, vigilant=True)
 
     # `_steps` repeats its LAST handler forever, but the iteration budget
     # above is bounded to exactly 1 planning + 4 worker slots, so a 5th

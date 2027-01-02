@@ -16292,28 +16292,14 @@ class LoopSupervisor:
                 # field, asserted from disk state, with no sidecar and no
                 # before/after diff at all.
                 #
-                # Task 004 (v0.20.1 PRD requirement B.1, gate finding
-                # VG-002): the legacy per-task absorption-streak hand-off
-                # (task 011, v0.19 PRD requirement B.2, #153) used to run
-                # HERE, before `_relabel_vigilant_claims`, forcing any task
-                # that landed three consecutive commit-bearing iterations
-                # with no completion signal straight to `awaiting-
-                # validation` and into `verify` -- REGARDLESS of whether
-                # any claim on it was ever corroborated (task 013's
-                # `budget_exempt` only ever exempted the corroborated
-                # case). That call (`_record_task_absorption_streak`) and
-                # the method itself are deleted outright: nothing computes
-                # `commits_this_iteration`/`budget_exempt` here any more,
-                # and nothing anywhere reads `cfg.task_absorption_max_
-                # iterations`. A task that keeps absorbing commit-bearing
-                # `no_verdict` iterations now stays `in-progress` through
-                # this whole block; the pre-existing progress-budget/
-                # forced-split path (task 016, `PROGRESS_BUDGET_STATUS_
-                # KEY`, `estimatedIterations + 2`, computed a few hundred
-                # lines up as `forced_split_required` BEFORE each
-                # dispatch) is what actually governs exhaustion, and it is
-                # what B.3/B.4 (tasks 005/006) pin next -- never this
-                # method's job again.
+                # No count of commit-bearing iterations forces a task into
+                # `verify` (v0.20.1 B.1, gate finding VG-002): a task that
+                # keeps absorbing commit-bearing `no_verdict` iterations
+                # stays `in-progress` through this whole block. The
+                # progress budget and its forced split (task 016,
+                # `PROGRESS_BUDGET_STATUS_KEY`, `estimatedIterations + 2`,
+                # computed above as `forced_split_required` before each
+                # dispatch) are what governs exhaustion.
                 tasks_after = self._relabel_vigilant_claims(tasks_after)
                 # PRD v0.43 A.3: a gate repair task is checked by the
                 # engine's own rerun of the gate, never by verify

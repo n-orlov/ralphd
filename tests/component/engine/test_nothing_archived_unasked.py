@@ -74,7 +74,6 @@ def test_a_run_with_three_approaches_archives_none_in_weeks_without_an_answer(
         {"worker": [Worker()], "review": [rejects_once()],
          "planning": [reply(verdict="no_verdict")]},
         max_approaches=3, cure_pass_ceiling=0, input_timeout_min=1,
-        operator_input_needed_pause=False,
         spend_caps={"per_approach": {"total": {"usd": 1.0, "source": "flag"}}})
     job_yaml = run.ctl.registry / "configs" / run.id / "job.yaml"
     # the job as `ralphctl` recorded it; `budget` refuses a cap on a model

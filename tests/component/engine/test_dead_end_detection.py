@@ -1,6 +1,6 @@
 """v0.41 A.1 / A.2 / A.4: the four dead-end kinds are detected by the engine at
 their own loop points; an unreachable plan is never reviewed, and every kind
-parks under either setting.
+parks.
 
 Every node drives the real `_step_worker` with fake hats (a per-phase script) and
 a recording stand-in for the park's wait; none sleeps.
@@ -152,9 +152,8 @@ def test_unreachable_is_detected_with_its_tasks_and_status(tmp_path):
                                    "state": "escalated"}
 
 
-@pytest.mark.parametrize("setting", ["resolve", "pause"])
 def test_an_unreachable_plan_is_never_reviewed_and_spends_no_cure_pass(
-        tmp_path, setting):
+        tmp_path):
     """A sweep that depends on a task that fails its third validation: the
     next step is dead-end handling (the exhausted task first, then the plan it
     makes unreachable) and no review hat is ever dispatched."""
@@ -162,7 +161,7 @@ def test_an_unreachable_plan_is_never_reviewed_and_spends_no_cure_pass(
         _task("001", "validation-failed", validationAttempts=2),
         _task("002", "pending", title="sweep", dependsOn=["001"]),
     ]
-    sup = _supervisor(tmp_path, plan, dead_end=setting, vigilant=True)
+    sup = _supervisor(tmp_path, plan, vigilant=True)
     runner = attach_runner(sup, ScriptedRunner({
         "verify": [_rejecting_verify],
         "worker": [_completing_worker_vigilant],
@@ -185,7 +184,7 @@ def test_an_unreachable_plan_is_never_reviewed_and_spends_no_cure_pass(
 
 
 def test_pause_parks_unreachable_with_a_question_naming_kind_and_tasks(tmp_path):
-    sup = _supervisor(tmp_path, _unreachable_plan(), dead_end="pause")
+    sup = _supervisor(tmp_path, _unreachable_plan())
     attach_runner(sup, ScriptedRunner({"worker": [_no_task_worker]}))
     snapshot = _park_recorder(sup)
 
@@ -205,7 +204,7 @@ def test_pause_parks_unreachable_with_a_question_naming_kind_and_tasks(tmp_path)
 
 
 def test_an_answer_releases_the_park_and_a_repaired_plan_runs_on(tmp_path):
-    sup = _supervisor(tmp_path, _unreachable_plan(), dead_end="pause")
+    sup = _supervisor(tmp_path, _unreachable_plan())
     runner = attach_runner(sup, ScriptedRunner({
         "worker": [_completing_worker, _no_task_worker]}))
     parks = []
@@ -241,7 +240,7 @@ def test_an_answer_releases_the_park_and_a_repaired_plan_runs_on(tmp_path):
 def test_an_answer_with_any_option_is_refused_and_leaves_the_park(tmp_path):
     from ralphd.engine import answer as answering
 
-    sup = _supervisor(tmp_path, _unreachable_plan(), dead_end="pause")
+    sup = _supervisor(tmp_path, _unreachable_plan())
     attach_runner(sup, ScriptedRunner({"worker": [_no_task_worker]}))
     _park_recorder(sup)
     with pytest.raises(_Parked):
@@ -331,10 +330,8 @@ def _exhausting_plan() -> list[dict]:
             _task("002", "pending")]
 
 
-@pytest.mark.parametrize("setting", ["resolve", "pause"])
-def test_validation_exhausted_parks_before_the_next_task(tmp_path, setting):
-    sup = _supervisor(tmp_path, _exhausting_plan(), vigilant=True,
-                      dead_end=setting)
+def test_validation_exhausted_parks_before_the_next_task(tmp_path):
+    sup = _supervisor(tmp_path, _exhausting_plan(), vigilant=True)
     runner = attach_runner(sup, ScriptedRunner({
         "verify": [_rejecting_verify],
         "worker": [_completing_worker_vigilant, _completing_worker_vigilant,
@@ -366,7 +363,7 @@ def test_a_validation_exhausted_task_is_detected_once_per_approach(tmp_path):
     sup = _supervisor(tmp_path, [_task("001", "failed",
                                        failureKind="validation-exhausted",
                                        validationAttempts=3),
-                                 _task("002", "pending")], dead_end="pause")
+                                 _task("002", "pending")])
     attach_runner(sup, ScriptedRunner({"worker": [_completing_worker]}))
     parks = []
 
@@ -387,14 +384,13 @@ def _sweep_behind_a_last_attempt() -> list[dict]:
             _task("002", "pending", title="sweep", dependsOn=["001"])]
 
 
-@pytest.mark.parametrize("setting", ["resolve", "pause"])
 def test_validation_exhausted_on_the_last_iteration_parks_at_once(
-        tmp_path, setting):
+        tmp_path):
     """The verify that used up the last attempt ran on the budget's last
     iteration: the run parks at that moment, not at a next pass that never
     comes."""
     sup = _supervisor(tmp_path, _sweep_behind_a_last_attempt(),
-                      vigilant=True, iterations=2, dead_end=setting)
+                      vigilant=True, iterations=2)
     runner = attach_runner(sup, ScriptedRunner({
         "verify": [_rejecting_verify],
         "worker": [_completing_worker_vigilant]}))
@@ -413,18 +409,16 @@ def test_validation_exhausted_on_the_last_iteration_parks_at_once(
                                    "state": "escalated"}
 
 
-@pytest.mark.parametrize("setting", ["resolve", "pause"])
 def test_a_blocked_task_waiting_on_its_verifier_is_unreachable_not_reviewed(
-        tmp_path, setting):
+        tmp_path):
     """A failed prerequisite whose dependent waits on its verifier: the
     dependent is blocked (non-terminal, a dead task in its `dependsOn`), so
-    the plan is unreachable and never reviewed, under either setting."""
+    the plan is unreachable and never reviewed."""
     plan = [_task("001", "failed"),
             _task("002", "awaiting-validation", dependsOn=["001"])]
     for vigilant in (True, False):
         root = tmp_path / f"v{int(vigilant)}"
-        sup = _supervisor(root, [dict(t) for t in plan], vigilant=vigilant,
-                          dead_end=setting)
+        sup = _supervisor(root, [dict(t) for t in plan], vigilant=vigilant)
         runner = attach_runner(sup, ScriptedRunner({
             "verify": [lambda s, p: _ok({"task_id": "002",
                                          "verdict": "verified"})],
@@ -455,7 +449,7 @@ def test_a_cycle_beside_a_blocked_task_is_unreachable_not_no_selectable(
             _task("002", dependsOn=["001"]),
             _task("003", dependsOn=["004"]),
             _task("004", dependsOn=["003"])]
-    sup = _supervisor(tmp_path, plan, dead_end="pause")
+    sup = _supervisor(tmp_path, plan)
     runner = attach_runner(sup, ScriptedRunner({
         "worker": [_no_task_worker],
         "review": [lambda s, p: _ok({"verdict": "verified"})]}))
@@ -489,7 +483,7 @@ def test_a_run_with_no_dead_end_emits_no_dead_end_event_and_no_status_key(
 def test_unpause_of_a_dead_end_park_points_at_the_plan_repair_and_answer(tmp_path):
     from ralphd.engine import state
 
-    sup = _supervisor(tmp_path, _unreachable_plan(), dead_end="pause")
+    sup = _supervisor(tmp_path, _unreachable_plan())
     attach_runner(sup, ScriptedRunner({"worker": [_no_task_worker]}))
     snapshot = _park_recorder(sup)
     with pytest.raises(_Parked):
@@ -505,13 +499,13 @@ def test_a_restarted_engine_over_a_dead_end_park_resumes_at_the_worker(tmp_path)
     it re-reads the plan at the worker, never at review."""
     from ralphd.engine import transitions
 
-    sup = _supervisor(tmp_path, _unreachable_plan(), dead_end="pause")
+    sup = _supervisor(tmp_path, _unreachable_plan())
     attach_runner(sup, ScriptedRunner({"worker": [_no_task_worker]}))
     _park_recorder(sup)
     with pytest.raises(_Parked):
         asyncio.run(sup._step_worker())
 
-    restarted = _supervisor(tmp_path, _unreachable_plan(), dead_end="pause",
+    restarted = _supervisor(tmp_path, _unreachable_plan(),
                             status=sup.run.read_status())
 
     async def released():
@@ -553,7 +547,7 @@ def test_a_reopened_failed_task_is_pending_and_the_dead_end_park_is_released(
         tmp_path):
     import hashlib
 
-    sup = _supervisor(tmp_path, _exhausted_plan(), dead_end="pause")
+    sup = _supervisor(tmp_path, _exhausted_plan())
     attach_runner(sup, ScriptedRunner({"worker": [_completing_worker]}))
     parks = []
 
@@ -636,7 +630,7 @@ def test_a_reopen_is_idempotent_across_an_engine_restart(tmp_path):
 
 
 def test_a_second_exhaustion_after_the_reopen_is_detected_again(tmp_path):
-    sup = _supervisor(tmp_path, _exhausted_plan(), dead_end="pause")
+    sup = _supervisor(tmp_path, _exhausted_plan())
     attach_runner(sup, ScriptedRunner({"worker": [_completing_worker]}))
     seen_after: list = []
 
@@ -662,7 +656,7 @@ def test_a_second_exhaustion_after_the_reopen_is_detected_again(tmp_path):
 
 
 def test_a_reopen_leaves_a_park_that_does_not_name_the_task_parked(tmp_path):
-    sup = _supervisor(tmp_path, _unreachable_plan(), dead_end="pause")
+    sup = _supervisor(tmp_path, _unreachable_plan())
     attach_runner(sup, ScriptedRunner({"worker": [_no_task_worker]}))
     _park_recorder(sup)
     with pytest.raises(_Parked):
@@ -687,7 +681,7 @@ def test_post_reopen_applies_the_recorded_ruling_and_wakes_the_parked_run(
 
     from ralphd.engine.api import create_app
 
-    sup = _supervisor(tmp_path, _exhausted_plan(), dead_end="pause")
+    sup = _supervisor(tmp_path, _exhausted_plan())
     attach_runner(sup, ScriptedRunner({"worker": [_no_task_worker]}))
     _park_recorder(sup)
     with pytest.raises(_Parked):
@@ -710,7 +704,7 @@ def _park_on(tmp_path, kind: str):
     """A run parked on `kind` (`dead_end` or `petition_hold`) that task 001
     caused, through the engine's own park writer."""
     if kind == "dead_end":
-        sup = _supervisor(tmp_path, _exhausted_plan(), dead_end="pause")
+        sup = _supervisor(tmp_path, _exhausted_plan())
         attach_runner(sup, ScriptedRunner({"worker": [_no_task_worker]}))
         _park_recorder(sup)
         with pytest.raises(_Parked):
@@ -737,8 +731,7 @@ def test_a_fresh_engine_over_a_park_a_recorded_reopen_released_goes_to_the_worke
     sup, parked = _park_on(tmp_path, kind)
     _record_reopen()
 
-    restarted = _supervisor(tmp_path, sup.run.read_tasks()["tasks"],
-                            dead_end="pause", status=parked,
+    restarted = _supervisor(tmp_path, sup.run.read_tasks()["tasks"], status=parked,
                             iterations_used=1)
     attach_runner(restarted, ScriptedRunner(
         {"worker": [_completing_worker, _completing_worker]}))
@@ -821,7 +814,7 @@ _B4_JOB = {
     "run_id": "abort-run", "max_approaches": 2, "vigilant": False,
     "on_complete": "exit", "iterations": 30, "route_task_selection": False,
     "infra_retry_backoff_s": [0.0], "infra_retry_backoff_max_s": 0.0,
-    "infra_outage_budget_s": 0.0, "dead_end": "pause"}
+    "infra_outage_budget_s": 0.0}
 
 
 def _engine_entrypoint(tmp_path: Path, monkeypatch, tasks: list[dict],

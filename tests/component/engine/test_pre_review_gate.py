@@ -1572,7 +1572,7 @@ def test_a_replacement_split_into_children_is_waited_for_through_both_links():
 # ---------------------------------------------------------------------------
 
 
-def _blocked_hold_pass(tmp_path, scope, reopened, *, mode, failure, vigilant):
+def _blocked_hold_pass(tmp_path, scope, reopened, *, failure, vigilant):
     """A real granted pass of `scope` whose reopened sweep (or retake)
     depends on its only cure, which then ends `failed` and is not detected
     yet: the held work is blocked behind it as well as held."""
@@ -1586,7 +1586,7 @@ def _blocked_hold_pass(tmp_path, scope, reopened, *, mode, failure, vigilant):
     if scope == "phase":
         tasks.append(_phase_two_task())
     w = World(tmp_path, tasks, phased=scope == "phase", vigilant=vigilant,
-              peer_verdict_gate=scope == "peer", dead_end=mode)
+              peer_verdict_gate=scope == "peer")
     _take_pass(w, scope, _cure_finding("requirement A", **extra))
     (entry,) = w.gates().values()
     (cure,) = entry["cureTaskIds"]
@@ -1630,17 +1630,17 @@ def _drive(w, steps=6):
 
 @pytest.mark.parametrize("scope", ["final", "peer", "phase"])
 @pytest.mark.parametrize("reopened", ["sweep", "retake"])
-@pytest.mark.parametrize("mode,failure,vigilant", [
-    ("pause", "validation-exhausted", True),
-    ("resolve", "requirement-unmet", False)])
+@pytest.mark.parametrize("failure,vigilant", [
+    ("validation-exhausted", True),
+    ("requirement-unmet", False)])
 def test_an_answer_that_leaves_a_blocked_hold_stuck_parks_on_the_cure_again(
-        tmp_path, scope, reopened, mode, failure, vigilant):
-    """The verifier's case (a vigilant phase pass under `dead_end: pause`):
+        tmp_path, scope, reopened, failure, vigilant):
+    """The verifier's case (a vigilant phase pass):
     the reopened work depends on the cure that failed, so it is blocked as
     well as held. Each answer that changes nothing re-enters the worker loop,
     which parks on the cure again -- no stagnation dead end, no replan, no
     gate, no held work and no confirmation, and the record stays open."""
-    w, cure, held = _blocked_hold_pass(tmp_path, scope, reopened, mode=mode,
+    w, cure, held = _blocked_hold_pass(tmp_path, scope, reopened,
                                        failure=failure, vigilant=vigilant)
     parks = _answering_parks(w)
 
@@ -1664,7 +1664,7 @@ def test_a_repair_after_the_blocked_hold_parked_runs_the_gate_then_the_sweep(
     answer then lets the replacement be worked and validated, and only after
     that does the gate run, then the sweep, then the phase review."""
     w, cure, held = _blocked_hold_pass(
-        tmp_path, "phase", "sweep", mode="pause",
+        tmp_path, "phase", "sweep",
         failure="validation-exhausted", vigilant=True)
     parks = []
 

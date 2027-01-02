@@ -141,28 +141,3 @@ def test_template_model_and_llm_defaults(ctl):
     assert res.returncode == 0, res.stderr
     job = _job_yaml(ctl, "tpl-llm")
     assert job["model"] == "anthropic/claude-x"
-
-
-# ---------------------------------------------------------------------------
-# Task 014 (PRD requirement A.1, #224): `operator_input_needed_pause` --
-# hard-defaults `True` with no template/flag at all (unlike the two peer
-# gates, which default to `None`/omitted), a template's own
-# `operator_input_needed_pause:` key overrides that default, and an
-# explicit `--no-operator-input-needed-pause` flag wins over both.
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("template,flags,expected", [
-    pytest.param(None, (), True, id="no-template-defaults-true"),
-    pytest.param("operator_input_needed_pause: false\n", (), False, id="template-disables"),
-    pytest.param("operator_input_needed_pause: true\n", ("--no-operator-input-needed-pause",),
-                 False, id="disable-flag-beats-a-template-that-leaves-it-on"),
-])
-def test_operator_input_needed_pause_resolution(ctl, template, flags, expected):
-    argv = ["--template", "oin"] if template is not None else []
-    if template is not None:
-        (_template_dir(ctl, "oin") / "job.yaml").write_text(template)
-    res = ctl.run("start", "--prd", str(ctl.prd), "--llm", "none",
-                  "--run-id", "oin-run", *argv, *flags)
-    assert res.returncode == 0, res.stderr
-    assert _job_yaml(ctl, "oin-run")["operator_input_needed_pause"] is expected

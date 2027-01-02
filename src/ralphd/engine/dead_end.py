@@ -22,8 +22,8 @@ Detection emits `dead_end.detected` (`kind`, `taskIds`, `approach`) and sets
 `deadEnd` on status.json (`kind`, `tasks`, `approach`, `state`: `escalated`;
 an engine before 0.46 also wrote `resolving`). `deadEnd` is absent when there
 is none. This
-module holds the pure parts (vocabulary, the setting's validation, the
-payloads, the park's question); `LoopSupervisor` owns the effects.
+module holds the pure parts (vocabulary, the payloads, the park's question);
+`LoopSupervisor` owns the effects.
 """
 
 from __future__ import annotations
@@ -39,32 +39,10 @@ KIND_VALIDATION_EXHAUSTED = "validation_exhausted"
 DEAD_END_KINDS = (KIND_UNREACHABLE, KIND_NO_SELECTABLE, KIND_STAGNATION,
                   KIND_VALIDATION_EXHAUSTED)
 
-SETTING_RESOLVE = "resolve"
-SETTING_PAUSE = "pause"
-DEAD_END_SETTINGS = (SETTING_RESOLVE, SETTING_PAUSE)
-DEFAULT_DEAD_END = SETTING_RESOLVE
-# Where the recorded value came from (`job.yaml`'s `dead_end_source`).
-DEAD_END_SOURCES = ("default", "template", "flag", "resume")
-
-# Every kind parks in `awaiting_input` under either setting (v0.46): the
-# setting is still read and recorded, and decides nothing.
-
 STATE_ESCALATED = "escalated"
 
 STATUS_KEY = "deadEnd"
 DETECTED_EVENT = "dead_end.detected"
-
-
-def validate_dead_end_setting(value) -> str:
-    """The setting normalised, or `ValueError` naming the choices."""
-    if value is None:
-        return DEFAULT_DEAD_END
-    text = str(value).strip().lower()
-    if text not in DEAD_END_SETTINGS:
-        raise ValueError(
-            f"dead_end: {value!r} is not one of "
-            f"{', '.join(DEAD_END_SETTINGS)}")
-    return text
 
 
 def record(kind: str, task_ids, approach, state: str) -> dict:

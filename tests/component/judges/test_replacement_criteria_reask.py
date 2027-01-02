@@ -91,7 +91,7 @@ def _setup(tmp_path: Path, judge: _Judge, obligation: str = CRITERIA,
         prd=prd,
         iterations=10, max_approaches=3, vigilant=True, on_complete="exit",
         infra_retry_backoff_s=[0.0], infra_retry_backoff_max_s=0.0,
-        infra_outage_budget_s=1000.0, dead_end_resolutions=0,
+        infra_outage_budget_s=1000.0,
         replan_at_parks=True,
         model_overrides={"worker": "prov/worker-model-x",
                          "review": "prov/review-model-y"})

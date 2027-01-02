@@ -281,9 +281,3 @@ def test_the_wait_on_a_secret_park_ends_only_with_an_answer(tmp_path):
     asyncio.run(asyncio.wait_for(sup._wait_for_answer(), scaled(30)))
 
     assert len(turns) == 3
-
-
-def test_the_pause_flag_is_still_a_job_yaml_key(tmp_path):
-    job = tmp_path / "job.yaml"
-    job.write_text("operator_input_needed_pause: false\n")
-    assert JobConfig.load(job).operator_input_needed_pause is False
