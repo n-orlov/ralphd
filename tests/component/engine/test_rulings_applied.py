@@ -262,12 +262,11 @@ def test_the_run_goes_on_with_what_the_ruling_freed(run_of, form, done):
 
 @pytest.mark.parametrize("form,done", [
     ("text", ["001", "002"]), ("waive", ["002"])])
-def test_a_parked_run_takes_the_ruling_when_it_is_answered(run_of, form, done):
+def test_a_parked_run_goes_on_by_the_ruling_alone(run_of, form, done):
     run = run_of("failed", script={"review": [_dies]})
 
     def rules(status):
         run.amend(*FORMS[form][0])
-        run.cli("answer", run.id)
     with pytest.raises(Died):
         run.drive(rules)
     assert [t for t, s in run.statuses().items() if s == "completed"] == done
@@ -395,8 +394,8 @@ def test_a_death_before_the_park_is_released_releases_it_at_the_start(
     _parked(run)
     run.amend(*FORMS[form][0])
     with monkeypatch.context() as m:
-        m.setattr(run.sup, "_release_park_for_reopened",
-                  lambda ids: (_ for _ in ()).throw(Died()))
+        m.setattr(run.sup, "_end_park_by_ruling",
+                  lambda question: (_ for _ in ()).throw(Died()))
         with pytest.raises(Died):
             run.boundary()
     assert len(run.told()) == 1

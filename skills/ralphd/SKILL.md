@@ -317,16 +317,13 @@ approach, closes the open findings that the question names and plans the next
 approach on the same workspace tree. With no approach left it grants one.
 `--cure-rounds 0` means the same.
 
-A `failed` or `petitioned` task, or a run parked on one (a `dead_end` or
-`petition_hold` park), is reopened with
-`ralphctl amend <run> <task> --reopen --file <ruling>`: the file is the task's
-replacement criteria, the task goes back to `pending` with its attempts reset,
-and a park that names the task (`inputQuestion.tasks` on a `dead_end` park,
-`inputQuestion.heldTasks` on a `petition_hold` park) is released by the reopen
-itself, so no bare `answer` follows; reopening a task the park does not name
-leaves the run parked, so `answer` it (or `ralphctl abort` it, which needs no
-answer). `--reopen "<reason>"` does the same and keeps the criteria. Both also take a
-`skipped` task and are refused, naming the status, for any other. Edit the plan through `steer` or `amend --reopen`,
+A `failed`, `petitioned` or `skipped` task is given back with
+`ralphctl amend <run> <task> "<new criteria>"` (or `--reopen --file <ruling>`), or with
+`--reopen "<reason>"`, which keeps its criteria: it goes back to `pending` with its attempts reset.
+`--waive "<reason>"` settles it instead. A run parked on a `dead_end` or `petition_hold` question
+goes on by itself as soon as a ruling lets something run, so no bare `answer` follows; while
+it is still stuck it stays parked, the command says so, and `ralphctl status <run>` prints what is
+still asked (`ralphctl abort` ends such a run and needs no answer). `--reopen` is refused, naming the status, for any other task. Edit the plan through `steer` or `amend --reopen`,
 never by hand in `tasks.json`: the engine's own record is authoritative and
 overwrites a host edit. The overwrite is not silent: the engine's next plan
 write emits a `plan.external_edit_refused` event (in the run's `events.jsonl`)

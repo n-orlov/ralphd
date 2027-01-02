@@ -392,7 +392,8 @@ def open_park(run: Run, end: int, *, now: datetime) -> Wakeup | None:
     """The wake-up of the park that is open at offset `end`: the last
     `input.parked` before it that waits for an answer, if neither an answer, a
     timeout nor another state follows it. A resume of a parked run writes
-    `awaiting_input` again, which leaves the question open."""
+    `awaiting_input` again, which leaves the question open. An `input.updated`
+    says what a ruling left of the question: the same park."""
     park = None
     for begin, event, content in _events_from(run, 0):
         if begin >= end:
@@ -400,6 +401,9 @@ def open_park(run: Run, end: int, *, now: datetime) -> Wakeup | None:
         match event["type"]:
             case "input.parked" if event.get("timeoutAtPark") is not True:
                 park = event, content
+            case "input.updated" if park is not None:
+                park = {**event, "type": "input.parked",
+                        "ts": park[0].get("ts")}, park[1]
             case "input.answered" | "input.timed_out":
                 park = None
             case "state" if event.get("state") != "awaiting_input":

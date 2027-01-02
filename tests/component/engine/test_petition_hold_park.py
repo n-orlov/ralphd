@@ -81,12 +81,11 @@ def calls(run: ParkedRun) -> list[tuple]:
 
 
 def rule(run, text="it works on the desk") -> None:
-    """Every `amend` that the standing question prints, then its `answer`."""
+    """Every `amend` that the standing question prints."""
     question = run.sup.run.read_status()["inputQuestion"]
     for command in commands_of(question):
         if command.startswith("ralphctl amend"):
             run.run_printed(command, new_criteria=text)
-    run.run_printed(ANSWER)
 
 
 # -- one park, one question ------------------------------------------------------
@@ -107,7 +106,7 @@ def test_one_question_has_one_amend_for_each_petition(run_of, vigilant):
     for question in (first, again):       # the answer alone settles nothing
         assert (question["kind"], question["expiresAt"]) == ("petition_hold", None)
         assert commands_of(question) == [
-            AMEND.format("001", "P1"), AMEND.format("002", "P2"), ANSWER]
+            AMEND.format("001", "P1"), AMEND.format("002", "P2")]
         assert [(h["taskId"], h["petition"]["id"], h["dependents"])
                 for h in question["heldTasks"]] == [
             ("001", "P1", ["003", "004"]), ("002", "P2", ["004"])]
@@ -402,7 +401,6 @@ def test_only_a_ruling_closes_a_petition_and_lets_the_run_end(run_of):
     def waives(status):
         run.cli("amend", run.id, "001", "--waive", "--petition", "P1",
                 "not needed")
-        run.run_printed(ANSWER)
 
     assert run.drive(says_otherwise, waives) == "succeeded"
     assert len(run.parks) == 2

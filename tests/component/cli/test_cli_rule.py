@@ -279,7 +279,7 @@ def test_reopen_needs_file_and_a_task_id(ctl: Ctl, engine, tmp_path, argv):
     assert eng.requests == []
 
 
-def test_a_plain_amend_without_reopen_is_unchanged(ctl: Ctl, engine, tmp_path):
+def test_a_plain_amend_rings_the_engine_too(ctl: Ctl, engine, tmp_path):
     eng = engine()
     _seed(ctl, "tst-amend-plain", eng)
     _tasks_doc(ctl.registry / "runs" / "tst-amend-plain", "failed")
@@ -288,7 +288,8 @@ def test_a_plain_amend_without_reopen_is_unchanged(ctl: Ctl, engine, tmp_path):
     assert res.returncode == 0, res.stderr
     [written] = _amendments(ctl, "tst-amend-plain")
     assert "mode: replace" in written.read_text()
-    assert eng.requests == []
+    assert [(r["method"], r["path"]) for r in eng.requests] == [
+        ("POST", "/reopen")]
 
 
 # -- `answer --note-file` at the special-kind parks (v0.42 B.5) ----------------

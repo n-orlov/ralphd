@@ -3834,9 +3834,10 @@ and its answer line names `ralphctl answer <run> ...` alone (v0.36 requirement
 C.2): `LoopSupervisor.answer` is the one writer behind the CLI, `POST /answer`
 and the hub panel, `engine/answer.py` (`plan_answer`) names the outcome, and the
 parked step `_step_paused` carries it out; a `ralphctl rule` ruling never releases a park
-(no helper releases a park on one any more); the one ruling that releases a park by
-itself is an applied `amend --reopen` of a task a `petition_hold` or `dead_end` park names
-(`_release_park_for_reopened`, v0.42 B.3), never a findings or commit-secret park, and a bare unpause of an
+(no helper releases a park on one any more); the rulings that end a park by themselves are
+those of `amend`, when they let something run in a `petition_hold` or `dead_end` park
+(`_park_after_rulings`, v0.46 R3.4: it asks `_next_step`, releases the park or brings its question up
+to date in place), never a findings or commit-secret park, and a bare unpause of an
 `awaiting_input` run is refused. `stagnation` still spells out an explicit
 two-step sequence (`rule ... then unpause ...`) beside the working
 unpause-alone alternative, never an `or` that would falsely claim `rule` alone
@@ -5181,7 +5182,7 @@ stuck with a path forward:
   unchanged parks, naming `amend --waive`, `amend --status validated|skipped`, `amend --reopen` and a
   bare `answer`.
 - **B.3 `amend --reopen --file`.** A `failed` or `petitioned` task goes back to `pending` with the
-  file as its criteria and its attempts reset; the park it caused is released by the reopen itself. Any
+  file as its criteria and its attempts reset. Any
   other status is refused naming it. A host edit of the `tasks.json` view is reported
   (`plan.external_edit_refused`) and overwritten from the engine's own (authoritative) record.
 - **B.4 `abort` ends a parked or paused run.** One abort sets `aborted`, no boundary parks again and

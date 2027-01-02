@@ -614,7 +614,8 @@ def test_a_killed_engine_leaves_the_copy_to_check_against(locked):
     res = run.amend("--reopen", "why", "--petition", "P7")
     assert res.returncode == 0, res.stderr
     assert "by the engine when it applies it" in res.stderr
-    assert "next step boundary or start" in res.stdout
+    assert "waits: it is applied when the run is resumed" in res.stdout
+    assert f"`ralphctl resume {RUN}`" in res.stdout
     assert run.entries()[-1]["petition"] == "P7"
 
 

@@ -280,32 +280,65 @@ def _petition_commands(run: str, held: list[dict]) -> list[dict]:
                     'of them, `--clause "<old clause>" "<new clause>"` changes '
                     'one clause, `--waive "<reason>"` settles the task without '
                     'them, `--reopen "<reason>"` has it done as written, and '
-                    '`--status validated|skipped "<reason>"` sets its status'}
+                    '`--status validated|skipped "<reason>"` sets its status; '
+                    + _BY_ITSELF}
         for h in held]
 
 
 def _gate_saw(gate_tasks: list[str] | None) -> list[str]:
     return [] if not gate_tasks else [
         f"the pre-review gate stays closed until {_ids(gate_tasks)}"
-        " is settled or replaced"]
+        " is settled or replaced; a bare `answer` does not open it"]
+
+
+_BY_ITSELF = ("a ruling needs no `answer`: the run goes on by itself as soon as "
+              "something can run")
+
+
+def _dead_task_commands(run: str, tid: str) -> list[dict]:
+    """The rulings that give the dead task `tid` back or settle it."""
+    amend = f"ralphctl amend {run} {shlex.quote(tid)}"
+    return [
+        {"command": f'{amend} "<new criteria>"',
+         "effect": f"do task {tid} again by these criteria; `--clause "
+                   '"<old clause>" "<new clause>"` in place of them changes '
+                   f"one clause; {_BY_ITSELF}"},
+        {"command": f'{amend} --reopen "<reason>"',
+         "effect": f"do task {tid} again as it is written"},
+        {"command": f'{amend} --waive "<reason>"',
+         "effect": f"settle task {tid} without it: what depends on it runs"}]
+
+
+def _open_task_commands(run: str, ids: list[str], by_id: dict,
+                        split_child: dict | None) -> list[dict]:
+    """The ruling that ends a stagnation: on the task that was being worked on,
+    or else on the first that is open."""
+    begun = [tid for tid in ids
+             if by_id.get(tid, {}).get("status", "pending") != "pending"]
+    return [{
+        "command": f'ralphctl amend {run} {shlex.quote(tid)} "<new criteria>"',
+        "effect": f"do task {tid} by these criteria, with a fresh count of "
+                  "iterations without progress"
+                  + (f" and one more progress budget of {split_child['budget']} "
+                     "iterations" if split_child else "")
+                  + '; in place of them, `--clause "<old clause>" "<new '
+                  'clause>"` changes one clause and `--waive "<reason>"` '
+                  "settles the task"
+                  + ("" if len(ids) == 1 else
+                     "; any other open task takes the same command")
+                  + f"; {_BY_ITSELF}"} for tid in begun or ids[:1]]
 
 
 def petition_question(run_id: str, held: list[dict],
                       gate_tasks: list[str] | None = None) -> dict:
     """What `inputQuestion` says when nothing is left to do but petitioned tasks
     and what waits behind them (`held`, as `held_tasks` lists them): `heldTasks`,
-    what the engine saw (`saw`), one command for each petition and the one that
-    goes on after the rulings (`commands`), and all of it as `text`."""
+    what the engine saw (`saw`), one command for each petition (`commands`), and
+    all of it as `text`."""
     run = shlex.quote(run_id)
     saw = ["nothing is left to do but petitioned tasks and what waits behind "
            "them", *_held_saw(held), *_gate_saw(gate_tasks)]
-    commands = [*_petition_commands(run, held), {
-        "command": f"ralphctl answer {run}",
-        "effect": "after your rulings, if the run is still parked: it re-reads "
-                  "the plan and goes on with what they free; by itself this "
-                  "answers no petition" + (
-                      " and does not open the pre-review gate"
-                      if gate_tasks else "")}]
+    commands = _petition_commands(run, held)
     return {"heldTasks": held, "saw": "; ".join(saw), "commands": commands,
             "text": _text(f"run {run_id} waits for your rulings", saw, commands,
                           held)}
@@ -380,12 +413,7 @@ def question(kind: str, task_ids, run_id: str, tasks: list,
     saw += _gate_saw(gate_tasks)
 
     run = shlex.quote(run_id)
-    commands = [
-        {"command": f"ralphctl amend {run} {shlex.quote(d['taskId'])} "
-                    "--reopen --file <file>",
-         "effect": f"do task {d['taskId']} again with the criteria in <file>; "
-                   "this releases the park, no `answer` is needed"}
-        for d in dead if d["status"] == "failed"]
+    commands = [c for d in dead for c in _dead_task_commands(run, d["taskId"])]
     commands += _petition_commands(run, held)
     if kind == KIND_VALIDATION_EXHAUSTED:
         on = (f"go on without {_ids(ids)}: what does not depend on it runs; "
@@ -412,6 +440,8 @@ def question(kind: str, task_ids, run_id: str, tasks: list,
     if gate_tasks:
         on += "; this does not open the pre-review gate"
     commands.append({"command": f"ralphctl answer {run}", "effect": on})
+    if kind == KIND_STAGNATION:
+        commands += _open_task_commands(run, ids, by_id, split_child)
     commands.append(
         answering.replan_command(run_id, approach, open_findings or [],
                                  open_petitions))

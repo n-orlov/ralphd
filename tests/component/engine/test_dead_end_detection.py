@@ -661,14 +661,16 @@ def test_a_second_exhaustion_after_the_reopen_is_detected_again(tmp_path):
     assert len(_detected(sup)) == 2
 
 
-def test_a_reopen_leaves_a_park_that_does_not_name_the_task_parked(tmp_path):
+def test_a_ruling_that_leaves_the_run_stuck_leaves_it_parked(tmp_path):
+    """v0.46 R3.4: whether the run goes on is decided by what can run, not by
+    which task the question names."""
     sup = _supervisor(tmp_path, _unreachable_plan())
     attach_runner(sup, ScriptedRunner({"worker": [_no_task_worker]}))
     _park_recorder(sup)
     with pytest.raises(_Parked):
         asyncio.run(sup._step_worker())
     doc = sup.run.read_tasks()
-    doc["tasks"].append(_task("009", "failed"))
+    doc["tasks"].append(_task("009", "failed", dependsOn=["001"]))
     sup.run.write_tasks(doc)
     _record_reopen("009")
 

@@ -6681,6 +6681,24 @@ def _format_question_lines(status: dict) -> list[str]:
     return lines
 
 
+def _format_open_petition_lines(run_id: str, status: dict) -> list[str]:
+    """The petitions that a held run ended with, and what rules on each."""
+    waiting = status.get("openPetitions")
+    if (status.get("state") != EXHAUSTED_STATE
+            or not isinstance(waiting, list) or not waiting):
+        return []
+    run = shlex.quote(run_id)
+    lines = ["petitions: open at the end; a ruling made now is applied when the "
+             "run is resumed"]
+    for p in waiting:
+        if isinstance(p, dict):
+            lines.append(
+                f"  {p.get('id')} on task {p.get('task')}: ralphctl amend {run} "
+                f"{shlex.quote(str(p.get('task')))} \"<new criteria>\" "
+                f"--petition {p.get('id')}")
+    return lines
+
+
 def cmd_status(args):
     _say_prefix_problem(args.run_id)
     live = True
@@ -7144,6 +7162,7 @@ def cmd_status(args):
             not in (CONTAINER_ABSENT, CONTAINER_EXITED)):
         lines.extend(_format_operator_wait_lines(status.get("operatorNeeded")))
     lines.extend(_format_question_lines(status))
+    lines.extend(_format_open_petition_lines(args.run_id, status))
     lines.append(f"tasks:     {_summarize_tasks(status.get('tasks') or {})}")
     # Task 014 (#156, requirement A.4): the per-task progress budget task
     # 013 persists on status.json -- named here so a corroborated
@@ -9496,15 +9515,37 @@ def _amend_lint(args, ruling: dict, text: str, basis: _AmendBasis) -> list[str]:
     return found
 
 
-def _amend_ring(run_id: str) -> bool:
-    """Tell the engine of a `--reopen` ruling once, best effort: a parked run
-    wakes at once. One that cannot be reached applies it at its next step
-    boundary or start."""
+def _amend_ring(run_id: str, fname: str) -> tuple[dict, str]:
+    """Tell the engine of the ruling `fname` once, best effort: a run that
+    waits takes it at once, and a park that it resolves ends without `answer`.
+    Returns what came of it, as the fields of the command's JSON and as text."""
     try:
-        api(run_id, "POST", "/reopen", timeout=10)
+        res = api(run_id, "POST", "/reopen", timeout=10)
     except SystemExit:
-        return False
-    return True
+        return {"engineNotified": False}, (
+            "; no engine answers, so the ruling is recorded and waits: it is "
+            f"applied when the run is resumed (`ralphctl resume {run_id}`), or "
+            "at its next step boundary if its engine only could not be reached")
+    res = res if isinstance(res, dict) else {}
+    told: dict = {"engineNotified": True}
+    mine = next((r for r in res.get("decided") or [] if isinstance(r, dict)
+                 and r.get("file") == fname), None)
+    if mine is None:
+        said = ("; the engine knows of it and applies it at its next step "
+                "boundary")
+    elif mine.get("applied"):
+        said = "; the engine applied it now"
+        told["applied"] = True
+    else:
+        told.update(applied=False, refused=str(mine.get("reason")))
+        return told, f"; the engine REFUSED it: {mine.get('reason')}"
+    parked = res.get("parked")
+    if isinstance(parked, dict):
+        told["parked"] = parked
+        said += (f"; the run is still parked ({parked.get('deadEndKind') or parked.get('kind')}"
+                 + (f": {parked['saw']}" if parked.get("saw") else "")
+                 + f"): `ralphctl status {run_id}` prints what answers it")
+    return told, said
 
 
 def _amend_resolve_approach(args) -> int | None:
@@ -9575,21 +9616,20 @@ def _amend_task(args, form: dict) -> None:
                 fname = add_amendment(cdir, text=text, principal=_principal(),
                                       in_plan=task is not None, **ruling)
     reopens = bool(form.get("reopen") or form.get("as_written"))
-    rung = reopens and not done and _amend_ring(args.run_id)
+    fname = before["file"] if before else fname
+    # a ruling for the judges alone is nothing that a run waits for
+    rung, note = ({"engineNotified": False}, "") if done or task is None else (
+        _amend_ring(args.run_id, fname))
     about = f"task {args.task_id}" + (
         f", petition {petition['id']}" if petition else "")
-    note = ("" if not reopens or done else
-            "; the engine applied it now" if rung else
-            "; the engine could not be reached; it applies the ruling at its "
-            "next step boundary or start")
-    told_back = {"file": before["file"] if before else fname,
+    told_back = {"file": fname,
                  "taskId": args.task_id, "approach": approach,
                  "petition": ruling["petition"],
                  "clause": form.get("clause"), "lint": lint,
                  "alreadyRecorded": before is not None,
-                 "alreadyApplied": done}
+                 "alreadyApplied": done, **rung}
     if reopens:
-        told_back.update(reopen=True, engineNotified=rung)
+        told_back.update(reopen=True)
     elif form.get("status"):
         told_back.update(status=form["status"])
     else:
@@ -9606,9 +9646,7 @@ def _amend_task(args, form: dict) -> None:
     elif form.get("status"):
         out(args, told_back,
             f"operator status ruling recorded: {fname} ({about} -> "
-            f"{args.status}, applied by the engine at the LIVE run's next "
-            "worker/review step boundary, no restart needed, or at its "
-            "next start)")
+            f"{args.status}{note})")
     else:
         moves = task is not None and task.get(
             "status") not in TASK_DEPENDENCY_SATISFIED_STATUSES
@@ -9621,11 +9659,12 @@ def _amend_task(args, form: dict) -> None:
                + ("settled" if plain and form["waive"] else
                   "pending with what is left of its criteria" if form["waive"]
                   else "pending with its new criteria")
-               + ", applied by the engine at its next step boundary or start)"
                if moves else
                f"applies to {about} at review time"
-               + ("; the task is done and keeps its status" if task else "")
-               + ")"))
+               + ("; the task is done and keeps its status" if task else ""))
+            + f"{note})")
+    if "refused" in rung:
+        sys.exit(2)
 
 
 def _amend_file_text(path: str | None) -> str:
@@ -9747,16 +9786,19 @@ def _amend_repoint(args) -> None:
     except FileNotFoundError as e:
         die(2, str(e))
     target_desc = "the wave" if args.wave else f"task {new_target}"
+    rung, note = ({}, "") if args.wave else _amend_ring(args.run_id, fname)
     left = next((p for p in basis.petitions if p.get("id") == held
                  and held != answers
                  and p.get("state") == petitions.PETITION_OPEN), None)
     out(args, {"file": fname, "taskId": new_target, "seq": args.repoint,
-               "petition": answers},
+               "petition": answers, **rung},
         f"operator ruling seq {args.repoint} re-pointed to "
         f"{target_desc}" + (f", petition {answers}" if answers else "")
         + f": {fname}" + (
             f"; petition {held} of task {left.get('task')} is still open and "
-            "waits for a ruling" if left else ""))
+            "waits for a ruling" if left else "") + note)
+    if "refused" in rung:
+        sys.exit(2)
 
 
 def _amend_orphaned_task_ids(args) -> set[str] | None:
@@ -13473,7 +13515,9 @@ def build_parser() -> argparse.ArgumentParser:
         description="Record your ruling on a task. It is the one channel for "
                     "rulings about tasks, and it answers a petition. With "
                     "text, --file or stdin and no other option the text is "
-                    "the task's new criteria.")
+                    "the task's new criteria. A run that is parked on a dead "
+                    "end or on petitions goes on by itself, with no `answer`, "
+                    "as soon as a ruling lets something run.")
     s.add_argument("run_id")
     s.add_argument("task_id", nargs="?", help="the task id the ruling applies to")
     s.add_argument("text", nargs="?",
@@ -13523,9 +13567,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="do a `failed`, `petitioned` or `skipped` task again: "
                         "with a reason as it is written, with --file by the "
                         "new criteria in it. The task goes back to `pending` "
-                        "with its attempts reset, and a dead-end or "
-                        "`petition_hold` park it caused is released with no "
-                        "bare `answer`")
+                        "with its attempts reset")
     s.add_argument("--repoint", type=int, metavar="SEQ",
                    help="re-point an already-recorded ruling (its SEQ "
                         "number, as shown by --list) to a new target "

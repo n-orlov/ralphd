@@ -1161,13 +1161,12 @@ def unpause_refusal(run_id: str, status: dict) -> str | None:
                 "parks again")
         if question.get("kind") == PETITION_HOLD_KIND:
             return (
-                "this run is awaiting input on a held petitioned task: record "
-                f"an operator ruling first (`ralphctl amend {run_id} --waive "
-                f"<task> <reason>`, `ralphctl amend {run_id} <task> --status "
-                "validated|skipped <reason>` or `ralphctl amend "
-                f"{run_id} <task> --reopen --file <ruling>`, which releases "
-                "the park itself once applied), then run a bare "
-                f"`ralphctl answer {run_id}` so the run re-reads the plan")
+                "this run is awaiting your ruling on each petition of its "
+                f"plan: `ralphctl amend {run_id} <task> --petition <id>` with "
+                "new criteria, `--clause`, `--waive`, `--status "
+                "validated|skipped` or `--reopen` (`ralphctl status "
+                f"{run_id}` prints the commands); the run goes on by itself "
+                "as soon as a ruling frees something")
         if question.get("deadEndKind") == "no_selectable":
             return (
                 "this run is awaiting input on a task graph that cannot be "
@@ -1182,11 +1181,12 @@ def unpause_refusal(run_id: str, status: dict) -> str | None:
         if question.get("kind") == DEAD_END_KIND:
             return (
                 "this run is awaiting input on a dead end "
-                f"({question.get('deadEndKind') or 'unknown kind'}): repair "
-                f"the plan first (`ralphctl steer {run_id} ...`, or edit the "
-                f"tasks it names), then run `ralphctl answer {run_id}` so "
-                "the run re-reads the plan, or answer with `--replan` to plan "
-                "the next approach")
+                f"({question.get('deadEndKind') or 'unknown kind'}): rule on "
+                f"the task it names (`ralphctl amend {run_id} <task> ...`, "
+                "which releases the run by itself), or run `ralphctl answer "
+                f"{run_id}` (after a plan edit by `ralphctl steer`, when that "
+                "is what it needs), or answer with `--replan` to plan the next "
+                "approach")
         return (
             "an `awaiting_input` run is answered, not unpaused: run "
             f"`ralphctl answer {run_id}` (`ralphctl status {run_id}` prints "
@@ -4117,7 +4117,8 @@ def apply_task_status_change(run: "RunDir", task_id: str, target_status: str,
         task["notes"] = effective_justification
     if ruling is not None:
         applied = _record_ruling(data, ruling, task, previous=current,
-                                 disposition=target_status, answers=answers)
+                                 disposition=target_status, answers=answers,
+                                 park=stuck_park_of(run.read_status()))
         run.write_tasks(data)
         announce_ruling(run, applied)
         record.update(applied=True, reason="", status=applied["status"])
@@ -4174,11 +4175,13 @@ RULING_ALREADY_APPLIED = "already applied"
 
 def _record_ruling(data: dict, entry: dict, task: dict, *, previous: str,
                    disposition: str, answers: Sequence[str] = (),
-                   old: str | None = None) -> dict:
+                   old: str | None = None, park: str | None = None) -> dict:
     """Put the applied ruling `entry` into `data`, which holds `task` as the
     ruling left it, and dispose of the petitions it answers. The caller makes
     the one write. A task with another petition open (an older run only) stays
-    `petitioned`: the last ruling releases it."""
+    `petitioned`: the last ruling releases it. `park` is the question of the
+    stuck plan that the run stands on (`stuck_park_of`), so that an engine that
+    dies before the park ends still knows that the ruling came in it."""
     from . import petitions
     of_task = [p for p in data.get(petitions.PETITIONS_KEY) or []
                if p.get("task") == str(task["id"])
@@ -4193,12 +4196,32 @@ def _record_ruling(data: dict, entry: dict, task: dict, *, previous: str,
               "approach": entry.get("approach"), "mode": entry["mode"],
               "petitions": list(answers), "previous": previous,
               "status": task["status"], "reason": entry.get("text") or "",
-              "at": epoch_now()}
+              "at": epoch_now(), **({"park": park} if park else {})}
     new = task.get("successCriteria")
     if old is not None and new != old:
         record.update(oldCriteria=old, newCriteria=new)
     data.setdefault(RULINGS_KEY, []).append(record)
     return record
+
+
+def stuck_park_of(status: dict) -> str | None:
+    """The id of the question that the run is parked on because its plan is
+    stuck (a dead end or its petitions), or None."""
+    question = status.get("inputQuestion")
+    if (status.get("state") == AWAITING_INPUT_STATE and isinstance(question, dict)
+            and question.get("kind") in (DEAD_END_KIND, PETITION_HOLD_KIND)):
+        return question.get("questionId")
+    return None
+
+
+def rulings_in_park(tasks_doc: dict, question: dict) -> list[dict]:
+    """The rulings on record that were applied in the park `question`, when it
+    is the last park that got any: one put back later has none."""
+    records = tasks_doc.get(RULINGS_KEY) or []
+    last = next((r["park"] for r in reversed(records) if r.get("park")), None)
+    if last is None or last != question.get("questionId"):
+        return []
+    return [r for r in records if r.get("park") == last]
 
 
 def announce_ruling(run: "RunDir", record: dict) -> None:
@@ -4414,7 +4437,8 @@ def apply_amendment_rulings(run: "RunDir", config_root: Path, *,
     results: list[dict] = []
     moved: set[str] = set()
     edited: dict[str, tuple] = {}
-    restorations = run.read_status().get("preCureStatuses") or {}
+    status = run.read_status()
+    restorations = status.get("preCureStatuses") or {}
     for e in waiting:
         tid, mode = str(e["taskId"]), e["mode"]
         again = mode in (AMENDMENT_MODE_REOPEN, AMENDMENT_MODE_AS_WRITTEN)
@@ -4475,7 +4499,7 @@ def apply_amendment_rulings(run: "RunDir", config_root: Path, *,
         applied.append(_record_ruling(
             data, {**e, "approach": e.get("approach") or approach}, task,
             previous=current, disposition=disposition,
-            answers=answers, old=old))
+            answers=answers, old=old, park=stuck_park_of(status)))
         if not done:
             moved.add(tid)
         results[-1]["status"] = task["status"]
@@ -13846,6 +13870,7 @@ _DECISION_SHAPES: dict[str, Callable[[object], bool]] = {
         and isinstance(value.get("note"), str)
         and isinstance(value.get("id"), str) and bool(value["id"])),
     "exhausted": _is_task_list,
+    "releasedPark": lambda value: isinstance(value, str) and bool(value),
     "progressGrants": _is_task_list,
     "planningStep": lambda value: (
         isinstance(value, dict) and _is_approach(value.get("approach"))

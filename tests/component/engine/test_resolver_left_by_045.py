@@ -73,7 +73,7 @@ def test_a_dead_end_left_to_the_resolver_parks_with_its_row(left_by_045, case):
         "awaiting_input", "escalated")
     assert (question["kind"], question["deadEndKind"], question["tasks"]) == (
         "dead_end", kind, tasks)
-    assert commands_of(question)[-2:] == [
+    assert [c for c in commands_of(question) if c.startswith("ralphctl answer")] == [
         "ralphctl answer parked-run", "ralphctl answer parked-run --replan"]
     assert asked(run) == [reason]
     assert status["approach"] == 1

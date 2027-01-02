@@ -641,8 +641,12 @@ class LoopSupervisor:
         # must not lose.
         self._status_ruling_refusals_reported: set[tuple] = set()
         # the files of the rulings refused so far, None until the first
-        # look (`apply_operator_reopen_rulings`)
+        # look (`_take_task_rulings`)
         self._refused_rulings: set[str] | None = None
+        # whether the loop waits with no hat at work (a deferral, its polls),
+        # and whether a ruling was applied meanwhile (`take_rulings_now`)
+        self._waits_idle = False
+        self._ruling_came = False
         # the open petitions that the event log names, as last read
         self._told_petitions: set[str] = set()
         # Task 010 (#5): the error signature the current instant-failure
@@ -919,9 +923,9 @@ class LoopSupervisor:
         # whether a prior process had started on it (`_spend_answer`).
         self._carrying_out: str | None = None
         self._carried_out_again = False
-        # v0.42 B.3: the kind of the opening park an `amend --reopen` ruling
-        # released before `_resume_point` ran (`_release_park_for_reopened`).
-        self._opening_park_released_by_reopen: str | None = None
+        # v0.42 B.3: the kind of the opening park that a ruling released before
+        # `_resume_point` ran (`_end_park_by_ruling`).
+        self._opening_park_released_by_ruling: str | None = None
         # GH #209 defect 2: True iff the LAST ordinary (non-`mid_run`) run
         # of `_review_contract_ladder` EXHAUSTED `contract_enforcement.
         # enforce_contract`'s ladder WITHOUT ever getting a readable verdict
@@ -2345,21 +2349,19 @@ class LoopSupervisor:
                               note_name: str | None = None,
                               principal: str | None = None,
                               **others) -> dict:
-        """v0.38 A.5: the park's answer is the operator's `ralphctl amend`
-        ruling (waiver or status), recorded host-side and applied by the
-        worker loop; `ralphctl answer <run>` with no option only releases
-        the park so the loop re-reads the plan. A hold the ruling did not
-        move is re-parked at once."""
+        """v0.38 A.5: the park's answer is one `ralphctl amend` for each
+        petition, which ends it with no `answer` (`_park_after_rulings`);
+        `ralphctl answer <run>` with no option only releases the park so the
+        loop re-reads the plan. A hold that no ruling moved parks again."""
         if secret_handled or any(
                 v not in (None, [], ()) for v in others.values()):
             raise answering.AnswerRefused(
-                "this run is parked on a held petitioned task; answer it "
-                f"with `ralphctl amend {self.cfg.run_id} <task> --waive "
-                f"<reason>` or `ralphctl amend {self.cfg.run_id} <task> "
-                "--status validated|skipped <reason>` or "
-                f"`ralphctl amend {self.cfg.run_id} <task> --reopen --file "
-                f"<ruling>`, then a bare `ralphctl answer {self.cfg.run_id}` "
-                "with no options")
+                "this run is parked on petitions, which only a ruling on "
+                f"each answers: `ralphctl amend {self.cfg.run_id} <task> "
+                "--petition <id>` with new criteria, `--clause`, `--waive`, "
+                "`--status validated|skipped` or `--reopen`; the run then "
+                f"goes on by itself, and a bare `ralphctl answer "
+                f"{self.cfg.run_id}` with no options only re-reads the plan")
         note_text = self._park_answer_note(note)
         record = {"outcome": "petition_hold_released",
                   "kind": state.PETITION_HOLD_KIND,
@@ -2368,7 +2370,8 @@ class LoopSupervisor:
                                   question.get("heldTasks") or []],
                   **self._question_ref(question)}
         self._accept_park_answer(question, record, note_text, note_name,
-                                 principal)
+                                 principal, releasedPark=question.get(
+                                     "questionId"))
         self.run.emit("input.answered", **record)
         self.resume()
         return record
@@ -2377,7 +2380,7 @@ class LoopSupervisor:
                          note: str | None = None,
                          note_name: str | None = None,
                          principal: str | None = None,
-                         by_reopen: bool = False, waive: object = None,
+                         by_ruling: bool = False, waive: object = None,
                          accept: object = None, cure_rounds: object = None,
                          approaches: object = None,
                          replan: object = None) -> dict:
@@ -2437,17 +2440,19 @@ class LoopSupervisor:
                           closedFindings=self._open_findings(question),
                           closedPetitions=self._open_petitions())
             self._accept_park_answer(question, record, note_text, note_name,
-                                     principal, plan.max_approaches)
+                                     principal, plan.max_approaches,
+                                     releasedPark=question.get("questionId"))
         else:
-            # a release by `amend --reopen` is a ruling, not an answer: it
-            # decides nothing further, and the worker re-reads the plan
-            decided = {} if by_reopen else self._dead_end_decision(
+            # a release by `amend` is a ruling, not an answer: it decides
+            # nothing further, and the worker re-reads the plan
+            decided = {} if by_ruling else self._dead_end_decision(
                 question, note_text)
             if self.PROGRESS_GRANTS_KEY in decided:
                 record["progressGranted"] = decided[
                     self.PROGRESS_GRANTS_KEY][-1][1]
             self._accept_park_answer(question, record, note_text, note_name,
-                                     principal, **decided)
+                                     principal, releasedPark=question.get(
+                                         "questionId"), **decided)
         self.run.emit("input.answered", **record)
         self._clear_dead_end()
         self.resume()
@@ -5752,7 +5757,7 @@ class LoopSupervisor:
             remind_at = self._remind_if_due()
             if remind_at is None:
                 await self._pause.wait()
-            else:
+            elif not self._park_ended_by_a_ruling():
                 await self._wait_pause_event(min(
                     self._INPUT_WAIT_SLICE_S, remind_at - self._now_epoch()))
         return time.monotonic() - started
@@ -6069,13 +6074,13 @@ class LoopSupervisor:
                     f"{approach} was the last one; continuing at the replan "
                     f"on approach {approach + 1}"))
             return approach, False, "replan"
-        if self._opening_park_released_by_reopen is not None:
+        if self._opening_park_released_by_ruling is not None:
             self.run.emit(
                 "log",
                 message=(
                     f"resuming existing run-dir state: approach {approach} "
-                    f"was parked on a {self._opening_park_released_by_reopen}"
-                    " question that `amend --reopen` released at startup; "
+                    f"was parked on a {self._opening_park_released_by_ruling}"
+                    " question that a ruling released at startup; "
                     "re-reading the plan at the worker"))
             return approach, True, "worker"
         if self._opening_answer is not None:
@@ -6607,8 +6612,13 @@ class LoopSupervisor:
         """
         if state == EXHAUSTED_STATE:
             fields.pop("endedAt", None)
+            # v0.46 R4.5: what the run still waits for a ruling on
+            waiting = [{k: p[k] for k in ("id", "task")}
+                       for p in self._open_petitions()]
+            fields["openPetitions"] = waiting or REMOVE_STATUS_KEY
             self.run.emit("state", state=state,
-                          exhaustedBudget=fields.get("exhaustedBudget"))
+                          exhaustedBudget=fields.get("exhaustedBudget"),
+                          **({"openPetitions": waiting} if waiting else {}))
             self.run.update_status(state=state, verdict=verdict, phase=None,
                                    pendingTerminalState=None, **fields)
             self._write_run_record()
@@ -7685,6 +7695,7 @@ class LoopSupervisor:
             rateLimitWait=None,
             # The hold's budget goes with the hold.
             exhaustedBudget=REMOVE_STATUS_KEY,
+            openPetitions=REMOVE_STATUS_KEY,
             ending=REMOVE_STATUS_KEY,
             # v0.30 G.2: the pause's sub-reason goes with
             # it; the refused work re-runs from here.
@@ -7776,6 +7787,8 @@ class LoopSupervisor:
         # load time" half of requirement E; `state.apply_amendment_status_
         # rulings` is the ONLY applier (the steer hat's status tool calls the
         # same function, never a second copy of these rules).
+        if parked:      # what its rulings leave is read from this plan
+            self._approach = opening_status.get("approach") or 1
         self._adopt_older_petitions()    # a ruling is checked against them
         self._apply_operator_status_rulings()
         # PRD v0.43 A.2.1: a petition-only episode a killed process left
@@ -9619,7 +9632,11 @@ class LoopSupervisor:
         long_wait_due = (self._long_wait_due()
                          if stop is None and not finished() else None)
         heard = False
+        self._ruling_came = False
         while not finished():
+            if stop is None and self._ruling_taken_idle():
+                # v0.46 R4.2: what it frees runs now. The polls go on beside it.
+                break
             now = self._now_epoch()
             if long_wait_due is not None and self._at_or_before(
                     long_wait_due, now):
@@ -9642,10 +9659,13 @@ class LoopSupervisor:
                     max(0.0, long_wait_due - now))))
             if not draining:
                 waiters.append(asyncio.ensure_future(stop.wait()))
+            self._waits_idle = stop is None
             try:
-                await asyncio.wait(waiters,
-                                   return_when=asyncio.FIRST_COMPLETED)
+                await asyncio.wait(
+                    waiters, return_when=asyncio.FIRST_COMPLETED,
+                    timeout=self._INPUT_WAIT_SLICE_S if stop is None else None)
             finally:
+                self._waits_idle = False
                 for waiter in waiters:
                     waiter.cancel()
                 await asyncio.gather(*waiters, return_exceptions=True)
@@ -9654,7 +9674,8 @@ class LoopSupervisor:
                 self._start_due_condition_polls({}, released)
         await self._raise_poll_failure()
         for fut, tid in owned.items():
-            if not fut.cancelled() and fut.exception() is None and fut.result():
+            if (fut.done() and not fut.cancelled()
+                    and fut.exception() is None and fut.result()):
                 released.append(tid)
         return list(dict.fromkeys(released))
 
@@ -10358,7 +10379,8 @@ class LoopSupervisor:
         target, unchanged by an early wake) alongside `boundedBy`, which
         now names which of FOUR things actually ended the wait --
         `"until"`/`"deadlineAt"` when the timer won exactly as before, or
-        `"steering"`/`"abort"` when the bell won first -- and `waitedS`,
+        `"steering"`/`"abort"`/`"ruling"` when the bell won first (a ruling
+        is also looked for every `_INPUT_WAIT_SLICE_S`, beside the one timer) -- and `waitedS`,
         which is always the REAL elapsed wall-clock time this call spent
         waiting (round-tripped through `time.time()`, never the planned
         duration), so a wake cut short reports a small `waitedS` against
@@ -10447,20 +10469,32 @@ class LoopSupervisor:
 
         timer_task = asyncio.ensure_future(_timer())
         wake_task = asyncio.ensure_future(self._deferred_wake.wait())
-        done, pending = await asyncio.wait(
-            {timer_task, wake_task}, return_when=asyncio.FIRST_COMPLETED)
+        self._ruling_came, self._waits_idle = False, True
+        try:
+            while True:
+                done, pending = await asyncio.wait(
+                    {timer_task, wake_task}, timeout=self._INPUT_WAIT_SLICE_S,
+                    return_when=asyncio.FIRST_COMPLETED)
+                # v0.46 R4.2: `ralphctl amend` rings the bell; a ruling whose
+                # bell was not heard is found within one slice
+                if done or self._ruling_taken_idle():
+                    break
+        finally:
+            self._waits_idle = False
         for leftover in pending:
             leftover.cancel()
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
         waited_s = time.time() - started
-        woken = wake_task in done
+        woken = wake_task in done or timer_task not in done
         if woken:
             self._deferred_wake.clear()
             if self._abort_reason is not None:
                 bounded_by = "abort"
             elif self._undefer_pending_for(tasks_doc):
                 bounded_by = "undefer"
+            elif self._ruling_came:
+                bounded_by = "ruling"
             else:
                 bounded_by = "steering"
         self.run.emit(
@@ -10478,6 +10512,9 @@ class LoopSupervisor:
                           + ("the operator's release is applied at the top "
                              "of the next pass (#292); re-entering dispatch"
                              if bounded_by == "undefer" else
+                             "what the ruling frees is dispatched now; "
+                             "re-entering dispatch"
+                             if bounded_by == "ruling" else
                              "its own deferral is left untouched (task 028a, "
                              "requirement K.1/K.2, #267); re-entering dispatch")))
             return True
@@ -10532,6 +10569,13 @@ class LoopSupervisor:
                       "cleared and offered to the scheduler again "
                       "(task 022, requirement C.1, #156)"))
         return True
+
+    def _ruling_taken_idle(self) -> bool:
+        """Whether a ruling was applied since the loop began to wait with no
+        hat at work: by the bell (`take_rulings_now`), or here."""
+        if not self._ruling_came and self._apply_operator_status_rulings():
+            self._ruling_came = True
+        return self._ruling_came
 
     def _report_stands(self) -> bool:
         """Whether the worker's report is still to be applied to its task: no
@@ -20499,6 +20543,13 @@ class LoopSupervisor:
             return False
         return True
 
+    def _park_ended_by_a_ruling(self) -> bool:
+        """Take the rulings that came since the last slice of a park's wait
+        (v0.46 R4.2): `ralphctl amend` rings the engine, and a ruling whose
+        bell was not heard is found here."""
+        self._apply_operator_status_rulings()
+        return self._pause.is_set()
+
     async def _wait_for_answer(self) -> None:
         """The `awaiting_input` park (PRD E.2): wait until an answer or an
         abort releases it, however long that takes (R5.4), and remind
@@ -20506,6 +20557,8 @@ class LoopSupervisor:
         deadline, exactly as an operator pause is."""
         started = self._now_epoch()
         while not self._pause.is_set() and self._abort_reason is None:
+            if self._park_ended_by_a_ruling():
+                break
             now = self._now_epoch()
             remind_at = self._remind_if_due()
             await self._wait_pause_event(min(
@@ -22576,9 +22629,7 @@ class LoopSupervisor:
         if not ids:
             return False
         kind = dead_end_mod.KIND_VALIDATION_EXHAUSTED
-        self.run.emit(dead_end_mod.DETECTED_EVENT, kind=kind, taskIds=ids,
-                      approach=self._approach)
-        self._set_dead_end_state(kind, ids, dead_end_mod.STATE_ESCALATED)
+        self._record_dead_end(kind, ids)
         # what the run comes to without them: when nothing is left to do then,
         # one question tells of everything that holds the plan (v0.46 R1.5)
         rest = self._next_step(tasks_doc, exhausted=())
@@ -22597,9 +22648,7 @@ class LoopSupervisor:
         kind = dead_end_mod.KIND_STAGNATION
         ids = ([spent_child["id"]] if spent_child is not None
                else self._open_task_ids(self.run.read_tasks()))
-        self.run.emit(dead_end_mod.DETECTED_EVENT, kind=kind, taskIds=ids,
-                      approach=self._approach)
-        self._set_dead_end_state(kind, ids, dead_end_mod.STATE_ESCALATED)
+        self._record_dead_end(kind, ids)
         self._park_for_dead_end(kind, ids, split_child=spent_child)
 
     def _park_plan_not_accepted(self, approach: int) -> None:
@@ -22607,9 +22656,7 @@ class LoopSupervisor:
         plan, so the question names no task."""
         kind = dead_end_mod.KIND_PLAN_NOT_ACCEPTED
         step = self._planning_step(approach)
-        self.run.emit(dead_end_mod.DETECTED_EVENT, kind=kind, taskIds=[],
-                      approach=approach)
-        self._set_dead_end_state(kind, [], dead_end_mod.STATE_ESCALATED)
+        self._record_dead_end(kind, [])
         self._park_for_dead_end(kind, [], said=dead_end_mod.planning_question(
             self.cfg.run_id, rejected=step["rejected"], cut=step["cut"],
             last_cut=step["lastCut"], findings=step["findings"],
@@ -22677,13 +22724,9 @@ class LoopSupervisor:
         the petitions `held` that the rest of the plan waits for. Never
         reviewed."""
         ids = sorted({*blocked_ids, *dead_ids, *(h["taskId"] for h in held)})
-        self.run.emit(dead_end_mod.DETECTED_EVENT,
-                      kind=dead_end_mod.KIND_UNREACHABLE, taskIds=ids,
-                      approach=self._approach,
-                      blockedTaskIds=list(blocked_ids),
-                      deadTaskIds=list(dead_ids))
-        self._set_dead_end_state(dead_end_mod.KIND_UNREACHABLE, ids,
-                                 dead_end_mod.STATE_ESCALATED)
+        self._record_dead_end(dead_end_mod.KIND_UNREACHABLE, ids,
+                              blockedTaskIds=list(blocked_ids),
+                              deadTaskIds=list(dead_ids))
         self._park_for_dead_end(dead_end_mod.KIND_UNREACHABLE, ids,
                                 gate_tasks=self._gate_waits_for(ids),
                                 held=held)
@@ -22694,9 +22737,17 @@ class LoopSupervisor:
             self.run.update_status(
                 **{dead_end_mod.STATUS_KEY: state.REMOVE_STATUS_KEY})
 
-    def _set_dead_end_state(self, kind: str, task_ids, state_name: str) -> None:
-        self.run.update_status(**{dead_end_mod.STATUS_KEY: dead_end_mod.record(
-            kind, task_ids, self._approach, state_name)})
+    def _record_dead_end(self, kind: str, ids: list[str], **more) -> None:
+        """Record a dead end: its event, and `deadEnd` on status.json. In a park
+        that a ruling left standing the same kind is no new one."""
+        status = self.run.read_status()
+        now = dead_end_mod.record(kind, ids, self._approach,
+                                  dead_end_mod.STATE_ESCALATED)
+        if not (self._is_stuck_park(status) and (status.get(
+                dead_end_mod.STATUS_KEY) or {}).get("kind") == kind):
+            self.run.emit(dead_end_mod.DETECTED_EVENT, kind=kind, taskIds=ids,
+                          approach=self._approach, **more)
+        self.run.update_status(**{dead_end_mod.STATUS_KEY: now})
 
     def _cure_criteria_kwargs(self) -> dict:
         """What `state.carry_cure_criteria` reads beside the plan: the
@@ -22771,7 +22822,9 @@ class LoopSupervisor:
         """Hold the run `awaiting_input` on a question of `kind` that no judge
         asks: `says` adds to the fields every park has what this one says. No
         review verdict stands behind such a park, so it emits no
-        `operator_escalation` event."""
+        `operator_escalation` event. A run that is in such a park already, and
+        that a ruling left stuck, stays in it: the question is brought up to
+        date in place, under its own id, and wakes nobody."""
         status = self.run.read_status()
         current = status.get("state")
         if current == "finishing" or current in TERMINAL_STATES:
@@ -22780,8 +22833,11 @@ class LoopSupervisor:
             # v0.42 B.4: the run is ending on an operator's abort; a question
             # nobody will answer is not raised.
             return
-        self._pause.clear()
-        self.run.emit("log", message="paused at next iteration boundary")
+        standing = (status["inputQuestion"] if self._is_stuck_park(status)
+                    else None)
+        if standing is None:
+            self._pause.clear()
+            self.run.emit("log", message="paused at next iteration boundary")
         approach = self._approach or 1
         question = state.build_input_question(
             judge=None, trigger=trigger, blocking=[],
@@ -22789,7 +22845,23 @@ class LoopSupervisor:
             cure_rounds_allowed=self._cure_rounds_allowed(approach),
             approach=approach, max_approaches=self.cfg.max_approaches,
             parked_at_epoch=self._now_epoch(), kind=kind)
+        if standing is not None:
+            question.update({k: standing[k] for k in ("questionId", "parkedAt")
+                             if standing.get(k)})
         question.update(says(question))
+        if standing is not None:
+            if question != standing:
+                self.run.update_status(
+                    pauseReason=pause_reason, inputQuestion=question,
+                    **({} if kind == state.DEAD_END_KIND else {
+                        dead_end_mod.STATUS_KEY: state.REMOVE_STATUS_KEY}))
+            asks = {k: v for k, v in question.items() if k != "parkedAt"}
+            told = [ev for ev in state.read_events(
+                        self.run.root, types=("input.parked", "input.updated"))
+                    if ev.get("questionId") == question["questionId"]]
+            if not told or any(told[-1].get(k) != v for k, v in asks.items()):
+                self.run.emit("input.updated", **asks)
+            return
         self.run.update_status(
             state=AWAITING_INPUT_STATE, pauseReason=pause_reason,
             pauseDetail=None, inputQuestion=question)
@@ -22844,17 +22916,17 @@ class LoopSupervisor:
         self.run.emit("graph_fault", approach=approach, repeated=repeated,
                       planUnverifiable=True, **fault)
         if repeated:
-            ids = self._graph_fault_task_ids(kind, fault)
-            kind_ = dead_end_mod.KIND_NO_SELECTABLE
-            self.run.emit(dead_end_mod.DETECTED_EVENT, kind=kind_,
-                          taskIds=ids, approach=approach, faultKind=kind)
-            self._set_dead_end_state(kind_, ids,
-                                     dead_end_mod.STATE_ESCALATED)
-            self._park_for_dead_end(
-                kind_, ids, edges=self._graph_fault_edges(kind, fault))
+            self._park_graph_fault(fault)
             await self._hold_stuck_park()
             return None
         return self._replan_graph_fault(note)
+
+    def _park_graph_fault(self, fault: dict) -> None:
+        kind, ids = dead_end_mod.KIND_NO_SELECTABLE, self._graph_fault_task_ids(
+            fault["kind"], fault)
+        self._record_dead_end(kind, ids, faultKind=fault["kind"])
+        self._park_for_dead_end(
+            kind, ids, edges=self._graph_fault_edges(fault["kind"], fault))
 
     def _replan_graph_fault(self, note: str) -> tuple:
         """Replan this approach, uncharged, telling planning the fault."""
@@ -24437,18 +24509,47 @@ class LoopSupervisor:
                 f"successCriteria: {t.get('successCriteria', '')}\n")
         return "".join(lines)
 
+    def take_rulings_now(self) -> dict:
+        """What `POST /reopen` runs, which `ralphctl amend` rings after it
+        records a ruling: a run that is parked, or that waits for a deferral
+        with no hat at work, takes every ruling at once, as at a step boundary.
+        While a hat can be at work only a ruling that gives a dead task back is
+        taken now. Returns what was `decided`, and the question that the run
+        still stands on afterwards (`parked`), if any."""
+        parked = self.run.read_status().get("state") == AWAITING_INPUT_STATE
+        if parked or self._waits_idle:
+            decided = self._take_all_rulings()
+        else:
+            decided = self.apply_operator_reopen_rulings()
+        if self._waits_idle and any(r["applied"] for r in decided):
+            self._ruling_came = True
+            self._deferred_wake.set()
+            self._poll_bell.set()
+        status = self.run.read_status()
+        question = status.get("inputQuestion")
+        if (status.get("state") != AWAITING_INPUT_STATE
+                or not isinstance(question, dict)):
+            return {"decided": decided}
+        return {"decided": decided, "parked": {
+            k: question.get(k) for k in ("questionId", "kind", "deadEndKind",
+                                         "trigger", "saw")}}
+
     def apply_operator_reopen_rulings(self, between: bool = False
                                       ) -> list[dict]:
-        """Apply every waiting ruling of `ralphctl amend` but `--status`
-        (`state.apply_amendment_rulings`), then release a dead-end or
-        `petition_hold` park that names a task it moved, with no bare `answer`.
-        Called at the same boundaries as `_apply_operator_status_rulings`
-        (`between` two iterations) and by the API's `POST /reopen`, which
-        `ralphctl amend --reopen` rings after it records the ruling, so a parked
-        run wakes at once. While a hat can be at work the bell leaves a ruling on
-        an open or a done task to the next boundary. Idempotent: an
+        """Apply every waiting ruling of `ralphctl amend` but `--status`, and
+        end the park that they resolve (`_park_after_rulings`). `between` two
+        iterations it takes them all; while a hat can be at work one on an open
+        or a done task is left to the next boundary. Idempotent: an
         applied ruling stands in the task record, a refused one in the event
         log. Returns the records of what was decided now."""
+        results = self._take_task_rulings(between)
+        self._park_after_rulings(results)
+        return results
+
+    def _take_task_rulings(self, between: bool) -> list[dict]:
+        """Apply the waiting rulings but `--status`
+        (`state.apply_amendment_rulings`); what they do to a park is the
+        caller's."""
         first = self._refused_rulings is None
         try:
             if first:
@@ -24478,17 +24579,10 @@ class LoopSupervisor:
             self._forget_operator_waits(lambda tid: tid in settled)
         # a ruling is no progress of a worker that runs meanwhile
         self._poll_touched |= {r["taskId"] for r in results if r["applied"]}
-        moved = [r for r in results if r["applied"]
-                 and r["status"] not in state.TASK_DEPENDENCY_SATISFIED_STATUSES]
-        if moved:
+        if any(r["applied"] and r["status"]
+               not in state.TASK_DEPENDENCY_SATISFIED_STATUSES
+               for r in results):
             self._emit_task_changes()
-            # an open task frees no park but the one for want of progress
-            question = self.run.read_status().get("inputQuestion") or {}
-            self._release_park_for_reopened([
-                r["taskId"] for r in moved if r["status"] == "skipped"
-                or r["previous"] in transitions.OPERATOR_REOPEN_FROM_STATUSES
-                or question.get("deadEndKind")
-                == dead_end_mod.KIND_STAGNATION])
         return results
 
     def _ruling_approach(self) -> int | None:
@@ -24496,49 +24590,68 @@ class LoopSupervisor:
 
     def _make_rulings_good(self) -> None:
         """Once in a process: what a death after the write that applied a ruling
-        left undone, its event and the release of the park it ends."""
+        left undone, its event and the end of the park that it resolves."""
         for record in state.untold_rulings(self.run):
             state.announce_ruling(self.run, record)
         question = self.run.read_status().get("inputQuestion")
-        if not isinstance(question, dict):
-            return
-        # the tasks that the park waited for, which is why they were dead or
-        # petitioned then
-        waited = {str(t.get("taskId")) for key in ("deadTasks", "heldTasks")
-                  for t in question.get(key) or [] if isinstance(t, dict)}
-        doc = self.run.read_tasks()
-        ruled = {r["task"] for r in doc.get(state.RULINGS_KEY) or []}
-        freed = [str(t["id"]) for t in doc.get("tasks") or []
-                 if isinstance(t, dict) and str(t.get("id")) in waited & ruled
-                 and t.get("status") != state.TASK_STATUS_PETITIONED
-                 and not state.task_is_dead(t)]
-        if freed:
-            self._release_park_for_reopened(freed)
+        if (isinstance(question, dict)
+                and state.rulings_in_park(self.run.read_tasks(), question)
+                and self.run.read_answers().get("releasedPark")
+                != question["questionId"]):
+            self._park_after_rulings([], again=True)
 
-    def _release_park_for_reopened(self, task_ids: list[str]) -> dict | None:
-        """Release the `dead_end` or `petition_hold` park that names a
-        reopened task, the way a bare `ralphctl answer` does
-        (`_answer_dead_end` / `_answer_petition_hold`): the worker loop
-        re-reads the plan and finds the task `pending`. A park that names
-        none of them is left parked."""
+    def _park_after_rulings(self, results: list[dict],
+                            again: bool = False) -> None:
+        """What the rulings just applied (`results`, or `again` those on record)
+        do to a park on a stuck plan (v0.46 R3.4). It ends when something can
+        run now, with no `answer`; the worker re-reads the plan. A run that is
+        still stuck stays in this park, and its question is brought up to date.
+        No other park is a matter of the plan: it stands."""
+        if not again and not any(r.get("applied") for r in results):
+            return
         status = self.run.read_status()
         question = status.get("inputQuestion")
-        if (status.get("state") != AWAITING_INPUT_STATE
-                or not isinstance(question, dict)
+        if (not self._is_stuck_park(status) or self._abort_reason is not None
+                or question.get("deadEndKind")
+                == dead_end_mod.KIND_PLAN_NOT_ACCEPTED
+                # an answer accepted before the engine died releases the park
                 or self._opening_answer is not None):
-            # (an answer accepted before the engine died releases the park)
-            return None
-        ids = {str(t) for t in task_ids}
-        if question.get("kind") == state.DEAD_END_KIND and ids & {
-                str(t) for t in question.get("tasks") or []}:
-            released = self._answer_dead_end(question, False,
-                                             by_reopen=True)
-        elif question.get("kind") == state.PETITION_HOLD_KIND and ids & {
-                str(e.get("taskId")) for e in question.get("heldTasks") or []
-                if isinstance(e, dict)}:
-            released = self._answer_petition_hold(question, False)
+            return
+        doc = self.run.read_tasks()
+        step = self._next_step(doc)
+        if step.kind == scheduler.STEP_EXHAUSTED:
+            self._park_validation_exhausted(doc)
+            return
+        if step.kind == scheduler.STEP_PARK:
+            self._park_on_step(step, doc)
+            return
+        kind = question.get("deadEndKind")
+        if (step.kind == scheduler.STEP_GRAPH_FAULT
+                and kind == dead_end_mod.KIND_NO_SELECTABLE):
+            self._park_graph_fault(step.fault)
+            return
+        if kind == dead_end_mod.KIND_STAGNATION:
+            # ended by a ruling that gave an open task new work or settled it;
+            # a split child that spent its budget is still the next to run
+            # until a ruling is about it
+            child = (self._spent_split_child_in_progress()
+                     if question.get("splitChild") else None)
+            moved = any(
+                r["previous"] not in state.TASK_DEPENDENCY_SATISFIED_STATUSES
+                for r in [*(r for r in results if r.get("applied")),
+                          *state.rulings_in_park(doc, question)])
+            if child is not None or not moved:
+                self._park_stagnation(child)
+                return
+        self._end_park_by_ruling(question)
+
+    def _end_park_by_ruling(self, question: dict) -> None:
+        """Release the park on a stuck plan the way a bare `ralphctl answer`
+        does (`_answer_dead_end` / `_answer_petition_hold`)."""
+        if question["kind"] == state.DEAD_END_KIND:
+            self._answer_dead_end(question, False, by_ruling=True)
         else:
-            return None
+            self._answer_petition_hold(question, False)
         if self._opening_parked_question is not None:
             # Released at this episode's opening (`_run_job_core` applies
             # rulings before `_resume_point`): the park this episode found is
@@ -24546,11 +24659,9 @@ class LoopSupervisor:
             # now see no question and take the default `review` edge.
             # `_resume_point` starts it at the worker instead.
             self._opening_parked_question = None
-            self._opening_park_released_by_reopen = str(question.get("kind"))
+            self._opening_park_released_by_ruling = str(question["kind"])
         self.run.emit("log", message=(
-            f"park released by `amend --reopen` of task(s) "
-            f"{', '.join(sorted(ids))}; no `answer` needed"))
-        return released
+            "the park ended by a ruling; no `answer` needed"))
 
     def _task_was_ruled(self, task_id: str, read: tuple) -> bool:
         """Whether the criteria of the task in hand are others than those its
@@ -24589,14 +24700,20 @@ class LoopSupervisor:
                 and t.get("status") != state.TASK_STATUS_AWAITING_VALIDATION]
 
     def _apply_operator_status_rulings(self) -> bool:
+        """`_take_all_rulings`, and whether a ruling was applied."""
+        return any(r.get("applied") for r in self._take_all_rulings())
+
+    def _take_all_rulings(self) -> list[dict]:
         """Apply the waiting rulings of `ralphctl amend` to their tasks: every
-        form but `--status` first (`apply_operator_reopen_rulings`), then the
-        `mode: status` ones (`state.apply_amendment_status_rulings`). Called from
+        form but `--status` first (`_take_task_rulings`), then the
+        `mode: status` ones (`state.apply_amendment_status_rulings`), and end
+        the park that they resolve (`_park_after_rulings`). Called from
         `_run_job_core` before `_resume_point()`, so that the episode starts from
         the ruled plan, and at every worker and review step boundary, before a
         hat is dispatched and before its result is taken, so that a live run
-        takes a ruling without a restart (GH #209 defect 6). Returns whether a
-        ruling was applied.
+        takes a ruling without a restart (GH #209 defect 6), and in each slice of a
+        wait for an answer or a deferral. Returns the records of what was
+        decided now.
 
         A ruling that is on the task record is not applied again, so a boundary
         with nothing new costs a directory read. What the engine writes to the
@@ -24611,8 +24728,7 @@ class LoopSupervisor:
         `amendment.refused` for each file. It stays refused. A
         broken amendments mount costs nothing more than itself: the run
         continues unruled."""
-        taken = any(r["applied"] for r in
-                    self.apply_operator_reopen_rulings(between=True))
+        taken = self._take_task_rulings(between=True)
         try:
             results = state.apply_amendment_status_rulings(
                 self.run, CONFIG_DIR, self.cfg.vigilant,
@@ -24621,9 +24737,12 @@ class LoopSupervisor:
             self.run.emit("log", message=(
                 "operator status rulings could not be applied: "
                 f"{type(exc).__name__}: {exc}"))
-            return taken
+            results = []
         for r in results:
-            if r.get("applied") or r.get("reason") in (
+            if r.get("applied"):
+                taken.append(r)
+                continue
+            if r.get("reason") in (
                     "already at that status", state.RULING_ALREADY_APPLIED):
                 continue
             # `previous` is in the key on purpose: a task that moves under a
@@ -24653,7 +24772,9 @@ class LoopSupervisor:
                           file=r.get("file"), taskId=r.get("taskId"),
                           previous=r.get("previous"), status=r.get("status"),
                           reason=r.get("reason"))
-        return taken or any(r.get("applied") for r in results)
+            taken.append(r)
+        self._park_after_rulings(taken)
+        return taken
 
     def _operator_ruling_review_context(self, audience: str = "review") -> str:
         """Task 013 (v0.23 PRD requirement A.2, #224): render every recorded

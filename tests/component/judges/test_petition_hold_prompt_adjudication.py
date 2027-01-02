@@ -209,11 +209,11 @@ def test_the_question_s_commands_name_the_petition(tmp_path):
     sup.run.write_tasks(doc)
     attach_runner(sup, ScriptedRunner({}))
     question = _run_to_park(sup, None)["inputQuestion"]
-    command, answer = question["commands"]
+    [command] = question["commands"]
     assert command["command"] == (
         f'ralphctl amend {sup.cfg.run_id} {HELD} "<new criteria>" '
         f"--petition {filed['id']}")
-    assert answer["command"] == f"ralphctl answer {sup.cfg.run_id}"
+    assert "a ruling needs no `answer`" in command["effect"]
     for form in ("--clause", "--waive", "--reopen",
                  "--status validated|skipped"):
         assert form in command["effect"]
@@ -343,9 +343,9 @@ def test_a_reopen_of_the_held_petitioned_task_releases_the_park_without_an_answe
 def test_the_park_names_every_accepted_form_in_text_notice_and_refusal(
         tmp_path):
     """v0.42 B.2: `amend --waive`, `amend --status validated|skipped`,
-    `amend --reopen`, then a bare `answer` -- in the question text (which is
-    also the notification body) and in the refusal
-    a bare `unpause` of the park answers with."""
+    `amend --reopen` -- in the question text (which is also the notification
+    body) and in the refusal a bare `unpause` of the park answers with. None
+    asks for an `answer` afterwards (v0.46 R3.4)."""
     from ralphd.engine import state
 
     sup = _supervisor(tmp_path)
@@ -360,6 +360,6 @@ def test_the_park_names_every_accepted_form_in_text_notice_and_refusal(
                         ("notification", notice),
                         ("unpause refusal", state.unpause_refusal(run_id, snapshot))):
         for needle in ("--waive", "--status validated|skipped", "--reopen"):
-            at = text.find(needle)
-            assert -1 < at < text.find(f"ralphctl answer {run_id}", at), (
-                where, needle, text)
+            assert -1 < text.find(f"ralphctl amend {run_id}") < text.find(
+                needle), (where, needle, text)
+        assert f"ralphctl answer {run_id}" not in text, (where, text)

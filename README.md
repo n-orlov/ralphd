@@ -114,9 +114,9 @@ Run states are `starting`, `running`, `paused`, `awaiting_input`, `finishing` an
 `awaiting_input` is parked on a question for `ralphctl answer`, an exhausted run names the
 budget it spent -- iterations, time or approaches -- and resumes with a top-up of it),
 then `succeeded`, `failed` or `aborted`. `ralphctl abort` ends a paused or parked run
-`aborted`, and `ralphctl amend <run> <task> --reopen --file <ruling>` reopens a `failed` or
-`petitioned` task and releases a dead-end or petition-hold park that names it (a park that
-does not name it stays parked). Optional gates:
+`aborted`, and `ralphctl amend <run> <task>` rules on a task (new criteria, one clause changed or
+waived, the task waived or done as written); a run parked on a dead end or on petitions goes on
+by itself as soon as a ruling lets something run. Optional gates:
 `--peer-plan-review`, `--peer-verdict-gate`, `--mid-plan-review` (a phased plan has none: its phase
 reviews cover it), `--pre-review-gate CMD` (the project's own strict gate runs after a cure pass,
 before the confirmation review), `--confirm-last-cure-pass` (ask the operator before the last cure

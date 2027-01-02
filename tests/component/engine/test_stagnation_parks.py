@@ -74,7 +74,8 @@ def test_three_iterations_without_progress_park_the_run(parked_run):
         assert fact in question["saw"]
         assert fact in question["text"]
         assert fact in printed[0]
-    assert commands_of(question) == [ANSWER, REPLAN]
+    assert commands_of(question) == [
+        ANSWER, 'ralphctl amend parked-run 002 "<new criteria>"', REPLAN]
     assert "fresh count" in question["commands"][0]["effect"]
     for command in question["commands"]:
         assert command["command"] in question["text"]
@@ -253,13 +254,15 @@ def test_a_split_child_that_spent_its_budget_parks_the_run(parked_run):
     assert question["expiresAt"] is None
     fact = ("task 002-a, split from task 002, used up its progress budget "
             "(3 of 3 iterations)")
-    go_on, replan = question["commands"]
-    assert (go_on["command"], replan["command"]) == (ANSWER, REPLAN)
+    go_on, ruling, replan = question["commands"]
+    assert (go_on["command"], ruling["command"], replan["command"]) == (
+        ANSWER, 'ralphctl amend parked-run 002-a "<new criteria>"', REPLAN)
+    assert "one more progress budget of 3 iterations" in ruling["effect"]
     assert ("give task 002-a one more progress budget of 3 iterations"
             in go_on["effect"])
     for text in (question["text"], printed[0]):
         assert fact in text
-        for command in (go_on, replan):
+        for command in (go_on, ruling, replan):
             assert command["command"] in text and command["effect"] in text
     assert run.hats.phases_seen == ["worker"] * 3
     assert run.wakes() == WAKE

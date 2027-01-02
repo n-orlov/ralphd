@@ -32,6 +32,12 @@ def parked_run(tmp_path, monkeypatch, capsys):
     return make
 
 
+def rulings_on(tid: str, run: str = "parked-run") -> list[str]:
+    """What a question prints for the dead task `tid` (v0.46 R3.1)."""
+    return [f"ralphctl amend {run} {tid} {form}" for form in (
+        '"<new criteria>"', '--reopen "<reason>"', '--waive "<reason>"')]
+
+
 def repoint(sup, tid: str, *behind: str) -> None:
     doc = sup.run.read_tasks()
     next(t for t in doc["tasks"] if t["id"] == tid)["dependsOn"] = list(behind)
@@ -74,13 +80,13 @@ def test_tasks_behind_a_dead_one_park_the_run_with_its_answers(parked_run):
         assert fact in question["saw"]
         assert fact in question["text"]
         assert fact in printed[0]
-    # only a failed task can be reopened; the steer names each edge to a dead one
-    reopen, steer, answer, replan = commands_of(question)
-    assert reopen == "ralphctl amend parked-run 001 --reopen --file <file>"
+    # each dead task can be ruled on; the steer names each edge to a dead one
+    *rulings, steer, answer, replan = commands_of(question)
+    assert rulings == [*rulings_on("001"), *rulings_on("002")]
     assert steer.startswith("ralphctl steer parked-run ")
     assert "task 003 replace 001" in steer and "task 004 replace 002" in steer
     assert (answer, replan) == (ANSWER, REPLAN)
-    for command in (reopen, steer, answer, replan):
+    for command in (*rulings, steer, answer, replan):
         assert command in question["text"]
         assert f"answer:  {command}\n" in printed[0]
 
@@ -118,7 +124,7 @@ def test_an_answer_after_a_steered_plan_edit_lets_the_waiting_task_run(parked_ru
          task("003", "completed")], {"steer": [steer_hat]})
 
     def supervisor(status):
-        steer, answer, _replan = commands_of(status["inputQuestion"])
+        *_rulings, steer, answer, _replan = commands_of(status["inputQuestion"])
         run.run_printed(steer, task_id="003")
         assert run.sup.run.read_status()["state"] == "awaiting_input"
         assert "dead-end park is released" in run.run_printed(answer)
@@ -154,14 +160,12 @@ def test_a_bare_answer_parks_again_on_what_still_holds(parked_run):
     assert "001" not in rest["text"] and "002" not in rest["text"]
 
 
-def test_the_printed_amend_releases_the_park_itself(parked_run, tmp_path):
+def test_the_printed_amend_releases_the_park_itself(parked_run):
     run = parked_run([task("001", "failed"), task("002", "pending", "001")])
-    criteria = tmp_path / "criteria.md"
-    criteria.write_text("task 001 works on the restated input")
 
     def supervisor(status):
-        reopen = commands_of(status["inputQuestion"])[0]
-        run.run_printed(reopen, file=str(criteria))
+        run.run_printed(commands_of(status["inputQuestion"])[0],
+                        new_criteria="task 001 works on the restated input")
 
     assert run.drive(supervisor) == "succeeded"
 
@@ -281,8 +285,7 @@ def test_a_task_that_used_up_its_attempts_parks_the_run_once(parked_run):
         assert fact in question["text"]
         assert fact in printed[0]
     assert commands_of(question) == [
-        "ralphctl amend parked-run 001 --reopen --file <file>", ANSWER,
-        REPLAN]
+        *rulings_on("001"), ANSWER, REPLAN]
     for command in commands_of(question):
         assert command in question["text"]
         assert f"answer:  {command}\n" in printed[0]
@@ -381,33 +384,34 @@ def test_what_a_0_45_run_left_to_its_resolver_parks_when_it_is_resumed(parked_ru
 
 
 def test_the_printed_amend_does_the_task_again_and_asks_about_the_other_one(
-        parked_run, tmp_path):
+        parked_run):
+    """In the same park: the question is brought up to date, and wakes nobody."""
     run = parked_run([spent("001"), spent("002"), task("003", "pending", "001")],
                      {"verify": [verifier()]}, vigilant=True)
-    criteria = tmp_path / "criteria.md"
-    criteria.write_text("task 001 works on the restated input")
-
-    def supervisor(status):
-        reopen = commands_of(status["inputQuestion"])[0]
-        run.run_printed(reopen, file=str(criteria))
-
-    assert run.drive(supervisor) is None
-
-    first, second = (p["inputQuestion"] for p in run.parks)
-    assert first["tasks"] == ["001", "002"]
-    assert second["tasks"] == ["002"]
-    assert second["deadEndKind"] == "validation_exhausted"
-    assert run.statuses()["001"] == "pending"
-
-
-def test_attempts_used_up_again_after_a_reopen_park_again(parked_run, tmp_path):
-    run = exhausting(parked_run, [spent("001")])
-    criteria = tmp_path / "criteria.md"
-    criteria.write_text("task 001 works on the restated input")
 
     def supervisor(status):
         run.run_printed(commands_of(status["inputQuestion"])[0],
-                        file=str(criteria))
+                        new_criteria="task 001 works on the restated input")
+        raise LeftParked
+
+    assert run.drive(supervisor) is None
+
+    first = run.parks[0]["inputQuestion"]
+    second = run.sup.run.read_status()["inputQuestion"]
+    assert first["tasks"] == ["001", "002"]
+    assert second["tasks"] == ["002"]
+    assert second["deadEndKind"] == "validation_exhausted"
+    assert second["questionId"] == first["questionId"]
+    assert run.statuses()["001"] == "pending"
+    assert len(run.events("input.parked")) == 1
+
+
+def test_attempts_used_up_again_after_a_reopen_park_again(parked_run):
+    run = exhausting(parked_run, [spent("001")])
+
+    def supervisor(status):
+        run.run_printed(commands_of(status["inputQuestion"])[0],
+                        new_criteria="task 001 works on the restated input")
 
     assert run.drive(supervisor) is None
     assert kinds(run) == ["validation_exhausted"] * 2
@@ -490,8 +494,8 @@ def test_a_question_quotes_ids_that_the_shell_would_read():
         "unreachable", ["a b", "002"], "run-1",
         [task("a b", "failed"), task("002", "pending", "a b")],
         {"002": ["a b"]})
-    reopen, steer, _answer, _replan = commands_of(asked)
-    assert reopen == "ralphctl amend run-1 'a b' --reopen --file <file>"
+    *rulings, steer, _answer, _replan = commands_of(asked)
+    assert rulings == rulings_on("'a b'", "run-1")
     assert steer == ("ralphctl steer run-1 'Change the plan: in dependsOn of "
                      "task 002 replace a b with <task id>, or drop it'")
 

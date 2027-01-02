@@ -313,7 +313,6 @@ def test_waiving_the_findings_ends_no_run_past_an_open_petition(
 
     def ruled(status):
         run.cli("amend", run.id, "009", "--waive", "--petition", "P1", "not needed")
-        run.cli("answer", run.id)
 
     run.restart()
     assert run.drive(ruled) == "succeeded"

@@ -350,7 +350,7 @@ def test_each_amendment_names_the_principal_in_its_header(ctl, monkeypatch, prin
     if kind != "wave":    # which is no task that the engine could apply it to
         named += "binds: task\n"
     assert _record(ctl, name) == f"{head}ts: T\ntsEpoch: E\n{named}\n{text}\n"
-    assert heard == ([("POST", "/reopen", principal)] if kind == "reopen" else [])
+    assert heard == ([("POST", "/reopen", principal)] if kind != "wave" else [])
 
 
 @both
