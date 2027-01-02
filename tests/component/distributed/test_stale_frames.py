@@ -2,7 +2,9 @@
 
 The controller's end is the real link server and the worker's the real link and session, each over a
 connection in memory whose reads are the test's to give, also once a newer link has taken over, as a
-frame still in a receive buffer is read. The test moves every frame between the two.
+frame still in a receive buffer is read. Both ends of an old connection are read on, the worker's behind
+its loss (`Linked.cut`), though a real worker has read it out before it dials again. The test moves every
+frame between the two.
 
 The cases are every type of ``frames.FRAME_TYPES`` from each end that sends it, so a new type joins by
 itself, each after one reconnect, after two and after a restart of the controller. A frame of the first
@@ -13,9 +15,9 @@ frame does arrive after a restart too, the new controller process goes on readin
 one before it (`Linked.restart`), which no real one can.
 
 A type of the opening has no envelope, so only its connection says whose it is. It is given on that one,
-and those that can begin a connection also begin one of the new process. A `proof` or an `enrol` cannot:
-a connection that says one unasked is a new opening that is refused, and the refusal of that connection
-is counted (``test_dist_opening.py``, ``test_dist_enrolment.py``).
+through the same reader as the others, and those that can begin a connection also begin one of the new
+process. A `proof` or an `enrol` cannot: a connection that says one unasked is a new opening that is
+refused, and the refusal of that connection is counted (``test_dist_opening.py``, ``test_dist_enrolment.py``).
 """
 
 from __future__ import annotations
@@ -71,6 +73,7 @@ class End(Held):
         self.got: list[str | bytes] = []
         self.state = self
         self.name = "OPEN"
+        self.closing = False  # lost, with what is in its receive buffer still to be read
 
     async def recv(self) -> str | bytes:
         message = await super().recv()
@@ -78,7 +81,7 @@ class End(Held):
         return message
 
     def is_closing(self) -> bool:
-        return False
+        return self.closing
 
 
 class Leg:
@@ -127,12 +130,12 @@ class Linked(Wire):
         return task
 
     async def cut(self) -> None:
-        """The worker loses its connection. The controller's end stays open: it has not met the end."""
-        if not self.legs or self.leg.serving_worker.done():
-            return
-        self.leg.w.inbox.put_nowait(None)
-        await self.leg.serving_worker
-        self.leg.session.close()
+        """The worker loses its connection and its session is over, but the link goes on reading what the
+        test gives it. The controller's end stays open: it has not met the end."""
+        if self.legs:
+            self.leg.w.closing = True
+            self.leg.session.close()
+            await settle()
 
     async def connect(self) -> None:
         """The worker's next dial, up to its handled `welcome`."""
@@ -238,6 +241,9 @@ class Linked(Wire):
 
     async def shut(self) -> None:
         await self.cut()
+        for leg in self.legs:
+            leg.w.inbox.put_nowait(None)
+            await leg.serving_worker
         await self.stop_serving()
         self.controlling.conn.close()
 
@@ -428,10 +434,23 @@ async def to_the_controller(linked: Linked, old: Leg, message: str, frame_type: 
         await first_connection(linked, message)
 
 
+async def behind_the_loss(old: Leg, message: str) -> None:
+    """The worker reads `message` from the connection of `old`, which it has lost."""
+    assert old.w.closing and not old.serving_worker.done()
+    old.w.inbox.put_nowait(message)
+    await wait_for_event_async(lambda: message in old.w.got or None, what=f"the read of {message}")
+    if frames.service_type(message) is None:
+        # through the link's reader to its session, neither of which ends for it
+        await wait_for_event_async(lambda: message in old.handled or None, what=f"handling {message}")
+        await settle()
+        assert not old.serving_worker.done()
+    # one of the run service's goes to the calls of its own link, and may end that link there
+
+
 async def to_the_worker(linked: Linked, old: Leg, message: str, frame_type: str) -> None:
-    """Give a delayed frame of the controller's to the worker: to the link it was sent on, which is
-    closed and may still have it to handle, and to the current one."""
-    await old.session.handle(message)
+    """Give a delayed frame of the controller's to the worker: on the connection it belongs to, which is
+    read still, and on the current one."""
+    await behind_the_loss(old, message)
     if frames.SPECS[frame_type].linked:
         await linked.leg.w.read(message)
         assert linked.leg.w.got[-1] == message
@@ -533,7 +552,7 @@ async def test_a_dropped_abort_is_given_again_on_the_new_connection(linked, inte
     [again] = await linked.take_down("command")
     assert {name: decoded(again)[name] for name in ("command", "kind")} == {"command": "c-1", "kind": "abort"}
     assert decoded(again)["attempt"] == linked.attempt
-    await nothing_of_it(linked, lambda: first.session.handle(dropped))
+    await nothing_of_it(linked, lambda: behind_the_loss(first, dropped))
     await nothing_of_it(linked, lambda: linked.leg.w.read(dropped))
     assert linked.leg.w.got[-1] == dropped
 
@@ -656,7 +675,8 @@ async def test_a_follower_goes_on_and_a_waiting_call_ends_at_a_reconnect(linked)
         for message in late:
             await linked.leg.c.read(message)
         for message in grants:
-            await first.session.handle(message)
+            if frames.service_type(message) == "grant":  # a second `open` of a call ends that link
+                await behind_the_loss(first, message)
             await linked.leg.w.read(message)
         await settle()
 
