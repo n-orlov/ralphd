@@ -2570,7 +2570,8 @@ budget of the same size too.
 A `plan_not_accepted` question comes when planning was sent a plan back `contract_retry_max` times
 (default 2) and the next one was rejected too, or when three planning sessions in a row were cut
 short or died without a plan. It names no task, and `status` prints a `finding:` line for
-each finding of the newest rejected plan (`inputQuestion.planFindings`). To it a bare
+each finding of the newest rejected plan (`inputQuestion.planFindings`; of very many or very long
+ones the first 60,000 bytes, and how many are left out). To it a bare
 `ralphctl answer <run>` means: plan again with a fresh bound. Planning reads those findings, the
 text of `--note-file` and a `ralphctl steer` sent before. `--replan` is refused there, because there
 is no plan to archive.

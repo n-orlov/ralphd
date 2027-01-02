@@ -1215,7 +1215,8 @@ row without progress, or a split child that used up its own progress budget, whi
 approach with a fresh count of such iterations, and gives that child one more budget of
 the same size (the record names it as `progressGranted`). A `plan_not_accepted` question
 (planning brought no acceptable plan within its bound) names no task; `.planFindings` lists
-the findings of the newest rejected plan. The answer plans again with a fresh bound, and a
+the findings of the newest rejected plan, at most 60,000 bytes of them as JSON writes them
+(then a last entry says how many are left out). The answer plans again with a fresh bound, and a
 `note` is told to planning. That question refuses `replan`, for there is no plan to archive.
 To each of the others `{"replan": true}` (or `{"cureRounds": 0}`), with or
 without `approaches`, archives the approach and plans the next one, as for a findings

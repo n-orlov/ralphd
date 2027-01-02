@@ -484,18 +484,46 @@ def test_a_question_put_back_replaces_no_accepted_plan(planned):
     assert run.statuses() == {"001": "completed"}
 
 
-def test_a_question_stays_a_line_that_the_callbacks_read():
-    """However much the lint found, the question holds a bounded part of it and
-    says how much is left out."""
-    findings = [f"finding {n}: {'x' * 5000}" for n in range(400)]
-    question = dead_end.planning_question(
-        "parked-run", rejected=3, cut=0, last_cut="", findings=findings,
-        plans=3)
-    *kept, rest = question["planFindings"]
-    assert kept == findings[:len(kept)]
-    assert f"{len(findings) - len(kept)} more" in rest
-    assert len(json.dumps(question)) < 1024 * 1024 / 4
-    [one] = dead_end.planning_question(
-        "parked-run", rejected=1, cut=0, last_cut="",
-        findings=["y" * 100_000], plans=1)["planFindings"]
-    assert one.endswith("y...")
+# characters that JSON writes in one, two, six and twelve bytes
+WIDTHS = pytest.mark.parametrize("char", ["x", '"', "\u0436", "\U0001f600"],
+                                 ids=["ascii", "quote", "cyrillic", "emoji"])
+
+
+@WIDTHS
+def test_a_long_finding_wakes_the_supervisor_in_any_script(planned, char):
+    """The callbacks skip a line over 1 MiB: the event of this park never is
+    one, whatever the rejected plan is written in."""
+    run = planned(bad(char * 200_000), contract_retry_max=0)
+
+    assert run.drive() is None
+
+    assert run.wakes() == [WAKE]
+    [finding, *_] = run.parks[0]["inputQuestion"]["planFindings"]
+    assert char * 4_000 in finding
+    assert ANSWER in run.cli("status", run.id)
+
+
+@WIDTHS
+def test_a_question_holds_a_bounded_part_of_the_findings(char):
+    """However much the lint found, in however many findings, the question
+    says how much of it is left out."""
+    for size, count in ((1, 200_000), (4_000, 400), (100_000, 3)):
+        findings = [char * size] * count
+        question = dead_end.planning_question(
+            "parked-run", rejected=3, cut=0, last_cut="", findings=findings,
+            plans=3)
+        *kept, rest = question["planFindings"]
+        assert kept and f"{count - len(kept)} more" in rest
+        if size < 100_000:
+            assert kept == findings[:len(kept)]
+        else:
+            [one] = kept
+            assert one == char * (len(one) - 3) + "..." and len(one) > 4_000
+        assert len(json.dumps(question)) < 1024 * 1024 / 4
+
+
+def test_a_question_holds_findings_that_fit_as_they_are():
+    findings = ["\U0001f600 first", "y" * 50_000, ""]
+    assert dead_end.planning_question(
+        "parked-run", rejected=1, cut=0, last_cut="", findings=findings,
+        plans=1)["planFindings"] == findings

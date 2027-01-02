@@ -31,6 +31,7 @@ module holds the pure parts (vocabulary, the payloads, the park's question);
 
 from __future__ import annotations
 
+import json
 import shlex
 
 from . import answer as answering
@@ -106,20 +107,34 @@ def _steer_message(task_ids: list[str], waiting: dict[str, list[str]],
             f"{_ids(task_ids) or 'id'}>")
 
 
-# how much of the lint's findings a question holds: its event stays a line
-# that the callbacks read
-_FINDINGS_CHARS = 60_000
+# how many bytes of its event the lint's findings take in each of the two fields
+# that hold them: the callbacks read no line over 1 MiB, and JSON writes one
+# character in up to twelve bytes
+_FINDINGS_BYTES = 60_000
+
+
+def _json_bytes(text: str) -> int:
+    """What `text` takes inside a JSON string, as the event log writes it."""
+    return len(json.dumps(text)) - 2
 
 
 def _bounded_findings(findings: list[str]) -> list[str]:
     kept: list[str] = []
-    room = _FINDINGS_CHARS
+    room = _FINDINGS_BYTES
     for finding in findings:
-        if len(finding) > room:
-            kept += [finding[:room] + "..."] if not kept else []
+        # beside the text: its quotes and comma, or its line break and dash
+        room -= _json_bytes(finding) + 4
+        if room < 0:
             break
         kept.append(finding)
-        room -= len(finding)
+    if findings and not kept:
+        room, cut = _FINDINGS_BYTES, 0
+        for char in findings[0]:
+            room -= _json_bytes(char)
+            if room < 0:
+                break
+            cut += 1
+        kept = [findings[0][:cut] + "..."]
     if len(kept) < len(findings):
         kept.append(f"... and {len(findings) - len(kept)} more, in the last "
                     "`contract.violation` event of planning")

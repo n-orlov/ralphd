@@ -4014,7 +4014,8 @@ and with what planning is to be told. Only three things start them afresh: a pla
 accepted (the one write that puts it in `tasks.json` names the step's `id` there), a
 revision that the peer plan review asks for, and the answer, in the one write that accepts
 it. The question names no task; it says how often planning failed (`saw`) and carries the
-findings of the newest rejected plan (`planFindings`, at most 60,000 characters of them).
+findings of the newest rejected plan (`planFindings`, at most 60,000 bytes of them, counted
+as JSON writes them: the park's event stays a line that the callbacks read).
 A bare `ralphctl answer` plans again with the whole bound: planning is told those findings,
 the answer's note (`--note-file`) and any steer sent before. There is no plan to archive,
 so `--replan` is refused here like the other options. A step parks inside `planning`; after
