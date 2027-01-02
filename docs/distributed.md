@@ -1392,7 +1392,7 @@ SHA-256 of the run id and `<a>` that of the assignment id.
 | `assignments/<r>/<a>.json` | an assignment: its run, id, job, epoch, node, installation, catalogue, generation, payload and digest |
 | `permits/<a>.json` | the permit of an assignment: run, epoch, id, request number, state (`asked`, `committed`, `consumed`, `revoked`) and the reason of `revoked` |
 | `refusals/<r>/<a>.json` | a refusal of one assignment: run, epoch, id and kind (`verdict`, `abort`, `stop`) |
-| `refusals/<r>/<a>.<n>.json` | another refusal of that assignment, beside the first (`<n>` = 1, 2, ...) |
+| `refusals/<r>/<a>.<n>.json` | another refusal of that assignment, beside the first (`<n>` = 1, 2, ..., or a random number) |
 | `fences/<r>.json` | the highest epoch of the run that a verdict or an abort ended |
 | `floors/<r>.json` | the lowest epoch that may still write into the run's directory |
 | `retirement.json` | the retirement of the installation, with the list of stops |
@@ -1401,10 +1401,12 @@ A record says the names that its place is made of, and one that says others is d
 is an absence: a file that cannot be read, or that its fields refuse, is never taken for none
 [`unread_authority_bars`]. While it is there, nothing that it could bar is asked for or accepted, and no
 write replaces it. A refusal that is given again is still stored, beside it, also where only the look at
-the name failed; where that look fails at 16 names, the refusal is not taken. What is read is made durable
-before anything rests on it, so a file whose directory sync failed after the rename decides nothing until a
-sync succeeds. The same holds of an absence: the directory that lacks the file, or the nearest one above it
-that is there, is synced with each entry up to it, and while that fails the look fails and says no absence.
+the name failed; where that look fails at 16 names, `<n>` is a random number of 128 bits, which no file
+there has, and the refusal is stored without a look. Only a failed write keeps it from being taken. What
+is read is made durable before anything rests on it, so a file whose directory sync failed after the
+rename decides nothing until a sync succeeds. The same holds of an absence: the directory that lacks the
+file, or the nearest one above it that is there, is synced with each entry up to it, and while that fails
+the look fails and says no absence.
 
 The authority lock is held from the check that decides until the write in this directory that rests on
 it [`authority_lock`], and every creation and replacement of a file here but a floor takes it. Only a

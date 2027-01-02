@@ -457,20 +457,30 @@ async def test_a_refusal_is_stored_beside_a_name_whose_look_fails_with_nothing_t
     assert await node.granted() == []
 
 
-async def test_a_refusal_passes_over_every_name_whose_look_fails_up_to_a_bound(tmp_path) -> None:
+@pytest.mark.parametrize("there", [0, 1, 40], ids=["nothing_there", "one_there", "forty_there"])
+@pytest.mark.parametrize("step", ["lstat", "open_read"])
+async def test_a_refusal_is_stored_whatever_number_of_names_cannot_be_looked_at(tmp_path, step: str, there: int) -> None:
     node = await node_of(tmp_path, Failing())
-    first = str(node.path(authority_dir.REFUSAL))
-    names = [first, *(first.replace(".json", f".{n}.json") for n in range(1, authority_dir.FAILED_LOOKS))]
-    failing = set(names[:-1])
-    node.fs.failing = lambda step, path: step == "lstat" and path in failing
-
-    assert str(node.refuse("abort")) == names[-1]
-    Path(names[-1]).unlink()
-    failing.add(names[-1])
-    with pytest.raises(UnreadableRecord):
+    first = node.path(authority_dir.REFUSAL)
+    stem = str(first).removesuffix(".json")
+    if there:
         node.refuse("abort")
+    for n in range(1, there):
+        Path(f"{stem}.{n}.json").write_bytes(first.read_bytes())
+    before = {path.name: path.read_bytes() for path in first.parent.iterdir()} if there else {}
+    node.fs.failing = lambda at, path: at == step and path.startswith(stem)
 
-    assert list(Path(first).parent.iterdir()) == []
+    given = [node.refuse("abort") for _ in range(3)]
+
+    after = {path.name: path.read_bytes() for path in first.parent.iterdir()}
+    assert {name: after[name] for name in before} == before
+    assert not {path.name for path in given} & before.keys()
+    assert all(codec.decode(path.read_bytes()) == {**NAMES, "kind": "abort"} for path in given)
+    assert await node.granted() == []
+    node.fs.failing = lambda at, path: False
+    with node.authority.locked() as held:  # each of them is one of this assignment's, whatever its number
+        assert held.refusals(RUN, ID) == [{**NAMES, "kind": "abort"}] * len(after)
+    assert await node.granted() == []
 
 
 @pytest.mark.parametrize("fault", [("lstat", errno.EIO), ("open_read", errno.EIO), ("open_read", errno.EACCES)])

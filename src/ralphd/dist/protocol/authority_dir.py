@@ -12,7 +12,7 @@ File                  Kind        Holds
 assignments/r/a.json  ASSIGNMENT  what an `assignment` frame gave: `ASSIGNED_FIELDS`
 permits/a.json        PERMIT      the request number and how far it got (`PERMIT_STATES`)
 refusals/r/a.json     REFUSAL     a refusal of one assignment (`REFUSAL_KINDS`)
-refusals/r/a.n.json   REFUSAL     another one beside it, n = 1, 2, ...
+refusals/r/a.n.json   REFUSAL     another one beside it, n = 1, 2, ... or drawn at random
 fences/r.json         FENCE       the highest epoch of the run that a verdict or an abort ended
 floors/r.json         FLOOR       the lowest epoch that may still write into the run's directory
 retirement.json       RETIREMENT  the installation's retirement, with the exact list of stops
@@ -42,7 +42,8 @@ became ``consumed`` meanwhile is never overwritten [``authority_lock``] and no n
 (`Held.permit`): only "not found" is absent, a read error decides nothing, and a damaged one counts as
 ``consumed`` [``unread_permit_never_unconsumed``]. Any other file that is there and cannot be read, or
 is damaged, bars what it could bar and is not overwritten [``unread_authority_bars``]; a refusal given
-again is then stored beside it (`Held.refuse`), also where only the look at the name failed.
+again is then stored beside it (`Held.refuse`), however many names cannot be looked at: nothing but a
+failed write keeps it from being taken.
 """
 
 from __future__ import annotations
@@ -52,6 +53,7 @@ import hashlib
 import itertools
 import os
 import re
+import secrets
 from collections.abc import Iterator, Mapping
 from typing import Any, NamedTuple
 
@@ -125,7 +127,8 @@ _BESIDE = re.compile(r"\.[1-9][0-9]*(?=\.json\Z)")
 # and refused by the rules of its kind: it is damaged
 READ_ERRORS: tuple[str, ...] = ("io_error", "not_a_file", "gone")
 
-# at so many names a look may fail before a refusal is not taken: then it is not one file that fails
+# at so many names a look may fail before a refusal is stored under a number drawn at random instead,
+# which no file here has, so that no look decides it
 FAILED_LOOKS = 16
 
 
@@ -325,8 +328,10 @@ class Held:
     def refuse(self, refusal: Mapping[str, Any]) -> str:
         """Store a refusal, and say where it stands. Nothing is overwritten: where the assignment has a
         refusal that cannot be read, or that says something else, this one is written beside it. So it is
-        where a look at a name fails, since something may be there; `UnreadableRecord`, with nothing
-        written, where that look fails at `FAILED_LOOKS` names."""
+        where a look at a name fails, since something may be there, and where that look fails at
+        `FAILED_LOOKS` names it gets a name that needs none. Only storage that takes no durable write
+        keeps it from being stored: `OSError`, or `UnreadableRecord` where it is there already and its
+        directory cannot be synced."""
         authority = self._holding()
         codec.decode_object(dict(refusal), REFUSAL_FIELDS)
         first = authority.path_of(REFUSAL, refusal)
@@ -337,19 +342,20 @@ class Held:
                 there = is_there(path, authority.fs)  # looked at by its name
             except UnreadableRecord:
                 failed += 1
-                if failed == FAILED_LOOKS:
-                    raise
-                continue
+                if failed < FAILED_LOOKS:
+                    continue
+                path = _slot(first, 1 + secrets.randbits(128))
+                break
             if not there:
                 break
             try:
                 stored = authority._file_at(REFUSAL, path)
             except UnreadableRecord:
                 continue  # it stays as it is
-            authority._confirm(path)  # where the directory fails, nothing is written into it
             if stored is None:
                 break
             if stored == dict(refusal):
+                authority._confirm(path)  # it is taken once its name is durable too
                 return path
         authority._write(REFUSAL, refusal, path)
         return path
