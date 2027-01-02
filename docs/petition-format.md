@@ -20,7 +20,8 @@ Nothing else files one: text in a file is no petition. In one write the engine
   `task`, `obligation`, `type`, `evidence`, `state` (`open`, or what settled it)
   and `filedAt`;
 - moves the task to `petitioned`. The petition wins over a `complete`, a split or
-  a deferral in the same report, the task's commits stay, and no task is skipped.
+  a deferral in the same report, the task's commits stay, and no task is skipped:
+  neither this one nor another that the report names in `task_status`.
 
 It then wakes the run's supervisor once (`petition.filed`, a callback
 `input_needed` with the reason `petition` and the task), and the run goes on

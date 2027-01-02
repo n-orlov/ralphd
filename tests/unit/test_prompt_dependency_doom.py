@@ -4,16 +4,16 @@
 (src/ralphd/engine/state.py) and the scheduler
 (src/ralphd/engine/scheduler.py) only unblocks a dependent whose every
 `dependsOn` entry has reached one of those two statuses. Neither of the two
-failed-task resolutions worker.md offers in `## Completion signal` ever puts
-the ORIGINAL failed task into either status:
+things that worker.md lets a worker do about a failed task in `## Completion
+signal` ever puts the ORIGINAL failed task into either status:
 
   - carving the residual gap into a NEW task and completing that new task
     leaves the old task's own status untouched at `failed`;
-  - relabelling the old task `skipped` moves it to a THIRD status, still
-    outside the satisfied pair.
+  - leaving the old task `failed`, with an account in the notes, leaves it
+    outside the satisfied pair, as a supervisor's `skipped` would.
 
 So any other task whose `dependsOn` names that id stays `blocked` forever
-after either resolution, and a worker that just picks whichever resolution
+after either, and a worker that just picks whichever
 looks tidiest and calls the plan fixed has not actually unblocked anything.
 worker.md must say this explicitly and tell the worker to report the doomed
 set and stop, rather than silently declaring victory. Each element gets its
@@ -90,23 +90,23 @@ def test_carving_a_residual_task_is_stated_not_to_clear_doom():
     ])
 
 
-def test_relabelling_skipped_is_stated_not_to_clear_doom_either():
-    _assert_all("skipped does not clear doom either", [
-        r"relabelling it `skipped` does not change that\s*\n?\s*either",
-        r"`skipped` is not in `TASK_DEPENDENCY_SATISFIED_STATUSES`",
+def test_neither_failed_nor_skipped_is_stated_to_clear_doom():
+    _assert_all("neither status clears doom", [
+        r"`failed` is not in\s*`TASK_DEPENDENCY_SATISFIED_STATUSES`"
+        r"[^.]*any more than\s*`skipped` is",
     ])
 
 
-def test_dependents_are_stated_to_stay_blocked_forever_either_way():
-    _assert_all("dependents stay blocked forever either way", [
-        r"stays `blocked` forever after either resolution",
-        r"whichever resolution you picked",
+def test_dependents_are_stated_to_stay_blocked_either_way():
+    _assert_all("dependents stay blocked either way", [
+        r"stays `blocked` after either",
+        r"whichever you picked",
     ])
 
 
 def test_worker_is_told_not_to_pick_whichever_resolution_looks_tidiest():
     _assert_all("do not pick whichever looks tidiest", [
-        r"[Dd]o not pick whichever of the two\s*\n?\s*resolutions looks tidiest",
+        r"[Dd]o not pick whichever of the two\s*\n?\s*looks tidiest",
     ])
 
 

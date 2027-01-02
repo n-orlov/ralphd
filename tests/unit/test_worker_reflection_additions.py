@@ -55,7 +55,6 @@ def test_a_refused_plan_complete_is_work_not_formatting():
     idx = WORKER_MD.index("A refused `plan_complete` is work")
     para = " ".join(WORKER_MD[idx:idx + 500].split())
     assert "completed" in para and "validated" in para and "skipped" in para
-    assert "task_status" in para
     assert "claim `plan_complete` again next iteration" in para
 
 

@@ -1234,20 +1234,16 @@ TASK_STATUS_TABLE: dict[str, tuple[str, ...]] = {
     "awaiting-validation": (),
     "validated": (),
     "completed": (),
-    # Task 009 (requirement C.1, #123, option a): the sanctioned escape from
-    # a permanently `failed` task -- exhausted validation attempts, judged
-    # unmeetable, relabelled rather than left as a dead end that blocks
-    # `plan_complete` forever. Declared once, here, in the BASE table --
+    # Task 009 (requirement C.1, #123, option a): the operator's exit from
+    # a permanently `failed` task, never a worker's (v0.46 R2.1).
+    # Declared once, here, in the BASE table --
     # the vigilant delta below never overrides this key, so both variants
     # (`task_status_table_for(True)` and `task_status_table_for(False)`)
     # carry it identically, matching the PRD's "both variants" wording.
-    # Carried by the SAME `task_status` contract channel every other move
-    # in this table already uses -- the harness applies it
-    # (`LoopSupervisor._apply_reported_task_status`), the worker never
-    # writes `tasks.json` directly. `task_status_report_errors` below adds
+    # `task_status_report_errors` below adds
     # the one extra semantic condition this specific move carries that no
-    # other declared move does: a non-empty `justification` in the same
-    # payload, which the harness then writes into the task's own `notes`
+    # other declared move does: a non-empty `justification` with the
+    # move, which the harness then writes into the task's own `notes`
     # field (never into `validationNotes`/`unsatisfiableReason` -- those
     # are separate, pre-existing fields with their own writers). The
     # caveat stands and stays documented, unchanged by this move existing
@@ -1798,27 +1794,9 @@ HAT_SCHEMAS: dict[str, dict] = {
             # re-point edits an existing row and so is NOT filtered out of
             # the progress diff the way an inserted split task is.
             "proposed_task_updates": {"type": "array"},
-            # Task 011 (requirement C.1, #123): the two fields worker.md's
-            # failed-task escape actually instructs -- `task_status` (the
-            # target status for the task named by `task_id`) and
-            # `justification` (required by `task_status_report_errors`
-            # above for the one declared `failed -> skipped` move). Task
-            # 010 rewrote worker.md to route that escape through THIS
-            # contract channel instead of a direct `tasks.json` write, but
-            # this schema still had `additionalProperties: False` and no
-            # such properties -- so the very payload the shipped prompt
-            # asks for was refused as `unexpected field(s)
-            # ['justification', 'task_status']` and the escape was
-            # unreachable in production. Declared OPTIONAL and
-            # deliberately independent of `verdict` (a status report rides
-            # ALONGSIDE the ordinary verdict, exactly like `petition` and
-            # `proposed_tasks` above -- worker.md: "carry ... alongside
-            # your ordinary verdict in the same JSON reply"). `type`
-            # `string` with no enum: WHICH moves are legal is the declared
-            # task-status table's business (`task_status_table_for`,
-            # applied per-task against its CURRENT status by
-            # `LoopSupervisor._apply_reported_task_status`), never a
-            # second, drifting copy of that table pinned here.
+            # Ignored and logged by `_step_worker` since v0.46 (R2.1: no task
+            # is skipped on a worker's word). They stay accepted, so that such
+            # a report still counts for its own task.
             "task_status": {"type": "string"},
             "justification": {"type": "string"},
             # Task 007 (requirement A.3 prompt half, #155): an OPTIONAL
@@ -2244,16 +2222,13 @@ def is_petition_report(payload: Any) -> bool:
         "petition" in payload or payload.get("verdict") == "unsatisfiable")
 
 
-def without_petitioned_task(payload: dict, task_id: str | None) -> dict:
-    """What is left to apply of a report that petitioned about `task_id`: its
-    parts about other tasks and the debt ledger. An accepted petition wins over
-    all that it says about that task."""
-    kept = ["proposed_task_updates", "debt_resolved"]
-    if ("task_status" in payload and payload.get("verdict") != "unsatisfiable"
-            and payload.get("task_id") != task_id):
-        kept += ["task_status", "task_id", "justification"]
+def without_petitioned_task(payload: dict) -> dict:
+    """What is left to apply of a report that petitioned about its task: the
+    dependencies of other tasks and the debt ledger. An accepted petition wins
+    over all that the report says about its task, and it skips no other."""
     return {"verdict": "no_verdict",
-            **{key: payload[key] for key in kept if key in payload}}
+            **{key: payload[key] for key in
+               ("proposed_task_updates", "debt_resolved") if key in payload}}
 
 
 # ---------------------------------------------------------------------------

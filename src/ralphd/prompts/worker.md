@@ -31,7 +31,7 @@ immediately starts the next iteration.
    on exactly that task and no other. If that section says nothing is
    currently selectable, read `tasks.json` and the notes file yourself to see
    why (commonly: a `failed` task blocking everything with nothing else
-   actionable — see `## Completion signal` below for how to resolve that)
+   actionable — see `## Completion signal` below for what to do then)
    and act accordingly; do not invent a task_id. If a pending task's
    `dependsOn` includes a task that is `failed` or `skipped` (not merely
    still pending — genuinely dead), it can never become unblocked; **the
@@ -170,10 +170,8 @@ immediately starts the next iteration.
 - ONE task per iteration (see THE ONE RULE above). `tasks.json` is
   harness-owned (see step 5 above); you never create, edit or remove an
   entry in it yourself, full stop — not for ordinary task work, and not
-  when resolving a permanently `failed` task either (`## Completion
-  signal` below): that move rides the `task_status` contract channel in
-  your reply's JSON the same way an ordinary verdict does, and the harness
-  applies it. The only two channels that let you shape `tasks.json`'s
+  for a permanently `failed` task either (`## Completion signal` below).
+  The only two channels that let you shape `tasks.json`'s
   content at all are the optional `proposed_tasks` and
   `proposed_task_updates` fields on your own contract report (step 5
   above) — a bounded SPLIT of the task you were assigned, and a bounded
@@ -524,46 +522,40 @@ exits apply (`amend --waive`, `amend --status validated|skipped`,
 `amend --reopen`): your own report cannot move a petitioned task.
 
 **A refused `plan_complete` is work, not formatting.** If the refusal names
-a task that is not `completed`/`validated`/`skipped`, resolving THAT task
-(through `task_status`, or by finishing it as an ordinary assigned task) is
-what turns the refusal into a genuine claim — do that this iteration and
-claim `plan_complete` again next iteration, rather than re-sending the same
-refused claim unchanged.
+a task that is not `completed`/`validated`/`skipped`, THAT task,
+finished as an ordinary assigned task, is what turns the refusal into a
+genuine claim — claim `plan_complete` again next iteration, once it holds,
+rather than re-sending the same refused claim unchanged.
 
 **A task left `failed` blocks that signal forever, and "blocked forever" is not
 a safe resting state.** When a worker stops making progress the loop
 parks the whole run and waits for its supervisor — with the work already finished
-and no review pass yet. That is a worse outcome than an imprecise label. So when a task is `failed`
-(its validation attempts are exhausted) and it stands between this plan and
-completion, resolve it deliberately in one iteration instead of grinding on it:
+and no review pass yet. What becomes of a `failed` task
+(its validation attempts are exhausted) is the supervisor's decision, and
+no report of yours skips it or moves it in any other way. So when one stands
+between this plan and completion, spend one iteration on it instead of grinding:
 
 - if the residual gap is real and small, carve just that gap into a NEW task, do
   that task, and let the failed task stand as history; otherwise
-- relabel the failed task `skipped` by reporting it through the `task_status`
-  contract channel — carry `{"task_status": "skipped", "task_id": "<id>",
-  "justification": "<text>"}` alongside your ordinary verdict in the same JSON
-  reply; never edit that task's `status` or `notes` field in `tasks.json`
-  yourself. The harness applies the move and writes your justification into
-  that task's own `notes` field in the same write. Copy the same justification
-  into the notes file too: what its criteria required, what did and did not
-  get delivered, and which commits delivered the parts that landed.
-  `skipped` is not a claim that the criteria were met, and the justification
-  must not read as one. Leave `validationAttempts` exactly as it stands —
-  the attempts that were consumed are part of the record.
+- leave it `failed` and write into the notes file what its criteria required,
+  what did and did not get delivered, and which commits delivered the parts that
+  landed. That must not read as a claim that the criteria were met. Once nothing
+  else is left to work on, the harness hands the plan to review with the failed
+  task in it. Leave `validationAttempts` exactly as it stands — the attempts
+  that were consumed are part of the record.
 
 Never edit a task's `successCriteria` to make it pass, and never change another
-task's status while resolving this one.
+task's status while you are on this one.
 
-**Neither resolution above clears dependency doom.** Carving the residual gap
+**Neither of the two above clears dependency doom.** Carving the residual gap
 into a new task leaves the original `failed` task's own status exactly as it
 was — `failed`, never `completed` or `validated` — no matter how completely
-the new task discharges the gap; relabelling it `skipped` does not change that
-either, since `skipped` is not in `TASK_DEPENDENCY_SATISFIED_STATUSES`
-(`completed`, `validated`) any more than `failed` is. Any other task whose
-`dependsOn` names that id is checked against exactly that pair of statuses, so
-it stays `blocked` forever after either resolution — the scheduler can never
-assign it, whichever resolution you picked. Do not pick whichever of the two
-resolutions looks tidiest and call the plan fixed: after you act, reread
+the new task discharges the gap, and `failed` is not in
+`TASK_DEPENDENCY_SATISFIED_STATUSES` (`completed`, `validated`) any more than
+`skipped` is. Any other task whose `dependsOn` names that id is checked against
+exactly that pair of statuses, so it stays `blocked` after either — the
+scheduler cannot assign it, whichever you picked. Do not pick whichever of the two
+looks tidiest and call the plan fixed: after you act, reread
 `dependsOn` across `tasks.json` (or the `taskBlockedBy` map) for tasks that
 name the failed task's id, and if any remain, report that doomed set in the
 notes file and stop. One narrow repair is yours: when you can say honestly
@@ -580,8 +572,7 @@ reason that has nothing to do with how many attempts you spend on it —
 contradictory requirements, a criterion that assumes hardware or an
 environment this sandbox does not have, a criterion invalidated by a
 decision made elsewhere in the plan. Grinding through `validationAttempts`
-to reach `failed` first, so you can then follow the `skipped`-relabelling
-process above, wastes iterations proving something you already know. Report
+to reach `failed` first wastes iterations proving something you already know. Report
 it directly instead: end this iteration's reply with, as its LAST
 non-blank line (nothing after it — same placement rule as the `plan_complete`
 verdict above, and never together with it in the same reply), exactly one

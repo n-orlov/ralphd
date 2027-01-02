@@ -544,7 +544,7 @@ harness (`JobConfig.harness_for`). The contract is the same either way.
 | Hat | Main output | Harness action |
 |---|---|---|
 | `planning` | `proposal_path`, `summary`, optional `standing_rules` | Load, repair and lint the proposal, normalize task metadata, ingest tasks as pending, and pin standing rules. |
-| `worker` | `complete`, `no_verdict`, `unsatisfiable`, `plan_complete`, or `deferred`. Optional fields: `proposed_tasks`, `proposed_task_updates`, `progress`, `petition`, `task_status` with `justification`, and `debt_resolved`. | Apply the assigned task's result, any split or doomed-dependency re-point, progress evidence, petition filing, deferral, or `failed`→`skipped` relabel. |
+| `worker` | `complete`, `no_verdict`, `unsatisfiable`, `plan_complete`, or `deferred`. Optional fields: `proposed_tasks`, `proposed_task_updates`, `progress`, `petition`, and `debt_resolved`. `task_status` is ignored and logged: a worker moves no task but its own. | Apply the assigned task's result, any split or doomed-dependency re-point, progress evidence, petition filing, or deferral. |
 | `verify` | Task ID and `verified`/`rejected`, `reason`, optional `notes` array | Validate the completion (a verified verdict can carry notes) or record a validation failure. Retain verification-debt notes. |
 | `review` | `verified`/`rejected`, `reason`, and `findings_path`. Optional: `petition_adjudications` and `raise_operator_gate`. | Reconcile findings and route to success, cure, pause, or replan. `raise_operator_gate: true` lets the reviewer request the operator pause itself. |
 | `plan_review` | `approved`/`objected`, `reason`, `notes` | Permit work, or request a bounded plan revision. An undecidable reply spends a revision directly. |
@@ -825,13 +825,13 @@ stateDiagram-v2
     awaiting --> failed: validation attempts exhausted
     active --> pending: deferred or re-poll backoff, with deferredUntil
     active --> superseded: forced split children accepted
-    active --> skipped: unsatisfiable report
+    active --> petitioned: petition or unsatisfiable report
     petitioned --> failed: REFUTED with a substance remedy (inserts a cure task or a chain of them), or a rejected form re-verification
     petitioned --> validated: a passing form re-verification (REFUTED with a form remedy), the engine's own verdict
     petitioned --> validated: operator status ruling only
     petitioned --> skipped: operator status ruling, or the engine when a validated task supersedes it
     active --> failed: work failure
-    failed --> skipped: justified task_status relabel
+    failed --> skipped: operator status change through steer
 ```
 
 This is the common task path, not the complete task transition table. The full

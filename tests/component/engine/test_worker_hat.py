@@ -11,7 +11,7 @@ one `docs/test-suite-audit.md` § "Subsumed" row per node):
 - `test_worker_plan_complete_task015.py` -- Task 015 (PRD requirement O, #100): give the worker contract a plan-complete verdict value and retire the literal `<promise>COMPLETE</promise>` marker. Three things this module pins directly, at the unit level, that `tests/test_promise_marker_last_line.py`'s full-loop scenarios exercise end-to-end b
 - `test_worker_retry_rejection_prompt_task015.py` -- Task 015 (requirement F.2, #145): the worker's retry prompt must carry the verifier's own rejection forward, not just the task's unchanged `successCriteria`. A task re-dispatched at `validationAttempts > 0` is a RETRY: the worker's prompt (`LoopSupervisor._worker_assignment_extra`) must gain a "## W
 - `test_interrupt_not_substantive_outcome_task004.py` -- Task 004 (requirement A, #72): the audit that follows task 003's fix to `_step_review` through the rest of the engine's hat-driving paths -- `_step_generic_hat`, `_step_planning`'s inner retry (`_one_planning_attempt`), `_step_worker`'s own stagnation bookkeeping, and the post-terminal reflect path 
-- `test_failed_to_skipped_dependent_doom_task011.py` -- Task 011 (requirement C.1, #123): drive task 009's `failed -> skipped` escape end to end through the PRODUCTION worker channel -- `LoopSupervisor. _step_worker` reading a real `worker` contract payload of exactly the shape worker.md (task 010) instructs -- with a DEPENDENT task present, in exactly o
+- `test_failed_to_skipped_dependent_doom_task011.py` -- a worker's `task_status` report moves no task (PRD v0.46 R2.1), with a DEPENDENT of the failed task present
 - `test_failed_to_skipped_status_task009.py` -- Task 009 (C.1, #123, option a): sanction `failed -> skipped` in the declared task-status table, carried by the pre-existing `task_status` contract channel (`LoopSupervisor._apply_reported_task_status`) -- the harness applies the move, never the worker, and only when the payload carries a `justificat
 - `test_settled_vs_done_task013.py` -- Task 013 (PRD requirement I, #98): split `settled` from `done`, and gate terminal success on steering-ORIGIN TASK state rather than a steering FILE. Before this task, `transitions.HAT_SCHEMAS["steer"]`'s required `settled` boolean was validated (schema-checked) and then simply discarded -- `_step_ge
 - `test_scheduler_select_next_task.py` -- Task 115 (#60, requirement C/F): unit tests for the pure scheduler `engine/scheduler.select_next_task` -- see that module's docstring for the four-branch algorithm this drives. This module has no side effects and is not yet wired into `loop.py` (task 116's job) or `worker.md`; these tests exercise t
@@ -2175,8 +2175,7 @@ def _tasks() -> list[dict]:
 
 def _payload(task_id: str = TASK_FAILED, justification: str | None = JUSTIFICATION,
              verdict: str = "no_verdict") -> dict:
-    """Exactly the shape worker.md instructs: the status report riding
-    ALONGSIDE an ordinary verdict in the same JSON reply."""
+    """A status report ALONGSIDE an ordinary verdict in the same JSON reply."""
     p: dict = {"verdict": verdict, "task_status": "skipped", "task_id": task_id}
     if justification is not None:
         p["justification"] = justification
@@ -2224,107 +2223,35 @@ def test_the_worker_schema_declares_the_two_optional_escape_fields():
     assert schema["properties"]["justification"] == {"type": "string"}
     assert "task_status" not in schema["required"]
     assert "justification" not in schema["required"]
-    # the escape payload worker.md instructs validates clean, verdict and all
+    # a report that carries them still counts for its own task
     assert contracts.validate_payload("worker", _payload()) == []
 
 
-# ---------------------------------------------------------------------------
-# 1-3: the escape, end to end, with the dependent present
+# no task is skipped on a worker's word (PRD v0.46 R2.1)
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("vigilant", [True, False])
-def test_failed_to_skipped_travels_the_worker_channel_with_a_dependent_present(
-        tmp_path, vigilant):
-    sup = _ftsd011_supervisor(tmp_path, [json.dumps(_payload())], vigilant)
+@pytest.mark.parametrize("named", [TASK_FAILED, TASK_DEPENDENT, TASK_ASSIGNED])
+def test_a_worker_report_skips_no_task(tmp_path, named, vigilant):
+    sup = _ftsd011_supervisor(tmp_path, [json.dumps(_payload(named))], vigilant)
     outcome = asyncio.run(sup._step_worker())
 
-    # -- one approach, one charged iteration, first attempt accepted: no
-    #    re-ask ladder ran at all --------------------------------------
+    # the report is taken as it is, without the move: nothing is asked again
+    assert outcome == ("tail",)
     assert sup.iterations_used == 1
     assert sup.runner.calls == 1
-    # budget spent with work still outstanding -> the ordinary tail, never
-    # an abort and never a replan on this pass
-    assert outcome == ("tail",)
-    assert sup._abort_reason is None
-
-    tasks_after = sup.run.read_tasks()["tasks"]
-    by_id = {t["id"]: t for t in tasks_after}
-
-    # -- the move landed, and is legal against the declared table for the
-    #    variant actually in force --------------------------------------
-    assert by_id[TASK_FAILED]["status"] == "skipped"
-    table = tr.task_status_table_for(vigilant)
-    assert "skipped" in table["failed"]
-    assert tr.is_legal_task_status_transition("failed", "skipped", vigilant)
-    for t in tasks_after:
-        assert t["status"] in table
-
-    # -- the justification landed in the task's own `notes` --------------
-    assert by_id[TASK_FAILED]["notes"] == JUSTIFICATION
-    # the consumed attempts are part of the record, untouched
-    assert by_id[TASK_FAILED]["validationAttempts"] == 3
-
-    # -- dependency doom is NOT cleared: the dependent is doomed by the
-    #    SAME ancestor id both before and after the move ----------------
-    before_blocked = state.task_blocked_by(_tasks())
-    after_blocked = state.task_blocked_by(tasks_after)
-    assert before_blocked[TASK_DEPENDENT] == [TASK_FAILED]
-    assert after_blocked[TASK_DEPENDENT] == [TASK_FAILED]
-    assert by_id[TASK_DEPENDENT]["status"] == "pending"
-    assert "skipped" not in state.TASK_DEPENDENCY_SATISFIED_STATUSES
-    assert "failed" not in state.TASK_DEPENDENCY_SATISFIED_STATUSES
-
-    # -- the assigned task's own status is the harness's business and was
-    #    not touched by the escape ---------------------------------------
-    assert by_id[TASK_ASSIGNED]["status"] == "in-progress"
-
-    # -- a task event was emitted for the move ---------------------------
-    events = [e for e in state.read_events(sup.run.root) if e.get("type") == "task"]
-    assert any(e.get("taskId") == TASK_FAILED and e.get("newStatus") == "skipped"
-              for e in events)
-
-
-# ---------------------------------------------------------------------------
-# the two refusals, driven through the same production path
-# ---------------------------------------------------------------------------
-
-def test_a_report_without_a_justification_is_re_asked_and_never_applied(tmp_path):
-    unjustified = json.dumps(_payload(justification=None))
-    sup = _ftsd011_supervisor(tmp_path, [unjustified], vigilant=False)
-    asyncio.run(sup._step_worker())
-
-    # the ladder asked for a fix `contract_retry_max` times and never got
-    # one: charged call + every uncharged re-ask, exactly task 001's bound
-    assert sup.runner.calls == 1 + sup.cfg.contract_retry_max
-    assert sup.iterations_used == 1
 
     by_id = {t["id"]: t for t in sup.run.read_tasks()["tasks"]}
-    assert by_id[TASK_FAILED]["status"] == "failed"
-    assert "notes" not in by_id[TASK_FAILED]
-
-
-def test_a_report_naming_the_assigned_task_is_re_asked_and_never_applied(tmp_path):
-    wrong_target = json.dumps(_payload(task_id=TASK_ASSIGNED))
-    sup = _ftsd011_supervisor(tmp_path, [wrong_target], vigilant=False)
-    asyncio.run(sup._step_worker())
-
-    assert sup.runner.calls == 1 + sup.cfg.contract_retry_max
-    by_id = {t["id"]: t for t in sup.run.read_tasks()["tasks"]}
-    # the assigned task keeps the status the HARNESS wrote for it
-    assert by_id[TASK_ASSIGNED]["status"] == "in-progress"
-    assert by_id[TASK_FAILED]["status"] == "failed"
-
-
-def test_a_repaired_report_is_applied_on_the_uncharged_reask(tmp_path):
-    sup = _ftsd011_supervisor(tmp_path, [json.dumps(_payload(justification=None)),
-                                 json.dumps(_payload())], vigilant=False)
-    asyncio.run(sup._step_worker())
-
-    assert sup.runner.calls == 2          # charged call + one re-ask
-    assert sup.iterations_used == 1       # the re-ask charges no iteration
-    by_id = {t["id"]: t for t in sup.run.read_tasks()["tasks"]}
-    assert by_id[TASK_FAILED]["status"] == "skipped"
-    assert by_id[TASK_FAILED]["notes"] == JUSTIFICATION
+    assert {tid: t["status"] for tid, t in by_id.items()} == {
+        TASK_FAILED: "failed", TASK_DEPENDENT: "pending",
+        TASK_ASSIGNED: "in-progress"}
+    assert "notes" not in by_id[named]
+    events = state.read_events(sup.run.root)
+    assert "skipped" not in [e.get("newStatus") for e in events
+                             if e.get("type") == "task"]
+    [said] = [e["message"] for e in events
+              if e.get("type") == "log" and "task_status" in e["message"]]
+    assert "ignored" in said and repr(named) in said
 
 
 # ----------------------------------------------------------------------

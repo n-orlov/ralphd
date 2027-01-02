@@ -87,17 +87,18 @@ def test_resolution_a_carve_the_residual_gap_into_a_new_task():
     ])
 
 
-def test_resolution_b_relabel_skipped_with_an_honest_justification():
-    _assert_all("relabel skipped with a justification", [
-        r"relabel the failed task `skipped`",
-        r"justification",
+def test_resolution_b_leave_it_failed_with_an_honest_account():
+    _assert_all("leave it failed with an account", [
+        r"the supervisor's decision",
+        r"no report of yours skips it",
+        r"leave it `failed`",
         r"what its criteria required",
         r"which commits delivered",
-        r"`skipped` is not a claim that the criteria were met",
+        r"must not read as a claim that the criteria were met",
     ])
 
 
-def test_relabelling_skipped_leaves_validation_attempts_untouched():
+def test_leaving_it_failed_leaves_validation_attempts_untouched():
     _assert_all("validationAttempts stays untouched", [
         r"[Ll]eave `validationAttempts` exactly as it stands",
     ])
@@ -135,9 +136,9 @@ NEGATION_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Task 010 removed worker.md's last lexical carve-out: resolving a
-# permanently `failed` task now rides the `task_status` contract channel
-# like every other move, so no accepted-exception wording is granted here
+# Task 010 removed worker.md's last lexical carve-out: what becomes of a
+# permanently `failed` task is its supervisor's decision (v0.46 R2.1), so
+# no accepted-exception wording is granted here
 # any more -- anything the scanner flags is a real violation.
 ACCEPTED_EXCEPTION_SUBSTRINGS: tuple[str, ...] = ()
 

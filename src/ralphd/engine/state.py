@@ -8945,10 +8945,9 @@ def tasks_doc_excluding_new_entries(tasks_doc: dict, known_ids: set, *,
 # `TASK_COMPLETION_STATUSES` (which excludes `failed` on purpose: a
 # `COMPLETE` signal must never be honoured by a failed task, task 046/#55).
 # For this gate a `failed` steering-origin task is just as SETTLED a fact as
-# a `completed` one -- nothing further moves it on its own, and worker.md's
-# own escape hatches (carve a new task, or relabel `skipped`) are what turn
-# it into forward progress on a LATER iteration, not this gate holding the
-# run open until that happens.
+# a `completed` one -- nothing further moves it on its own, and its
+# supervisor's ruling turns it into forward progress, not this gate holding
+# the run open until that happens.
 # Task 009 (requirement C.1, #114): `petitioned` joins this tuple --
 # nothing further moves a petitioned task on its own either, until an
 # adjudication (mid-run or approach-end review, task 010's scope) resolves

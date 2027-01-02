@@ -174,18 +174,33 @@ def test_the_commits_of_a_petitioned_task_stay(run_of):
     assert git(run.sup, "status", "--porcelain") == ""
 
 
-def test_what_the_report_says_about_other_things_is_applied(run_of):
-    """A dead task's relabelling beside the petition is about another task."""
+SKIPS = {
+    "its own task": {**UNSATISFIABLE, "task_status": "skipped"},
+    "a failed task": {"verdict": "no_verdict", "petition": CLAUSE,
+                      "task_id": "002", "task_status": "skipped"},
+}
+
+
+@pytest.mark.parametrize("report", SKIPS.values(), ids=SKIPS)
+def test_a_petition_skips_no_task(run_of, report):
+    """What the report says about the edges of other tasks is applied."""
     run = run_of(
         task("001"), task("002", "failed"), task("003"),
+        task("004", "pending", "002"),
         script={"worker": [petitioning({
-            "verdict": "no_verdict", "petition": CLAUSE, "task_id": "002",
-            "task_status": "skipped", "justification": "task 003 does it"},
-            then=_dies)]})
+            **report, "justification": "task 003 does it",
+            "proposed_task_updates": [{
+                "task_id": "004", "dependsOn": ["003"],
+                "reason": "task 003 does it"}]}, then=_dies)]})
     run.sup.run.update_answers(exhausted=[[1, "002"]])
     left(run)
-    assert run.statuses()["001"] == "petitioned"
-    assert run.statuses()["002"] == "skipped"
+    assert run.statuses() == {"001": "petitioned", "002": "failed",
+                              "003": "in-progress", "004": "pending"}
+    assert [r["task"] for r in records(run)] == ["001"]
+    plan = {t["id"]: t for t in run.sup.run.read_tasks()["tasks"]}
+    assert plan["004"]["dependsOn"] == ["003"]
+    assert "ignored" in next(e["message"] for e in run.events("log")
+                             if "task_status" in e["message"])
 
 
 OTHERS = {
@@ -246,8 +261,6 @@ def test_a_petition_without_an_assigned_task_is_not_filed(run_of):
 LADDERS = {
     "a malformed split": {"verdict": "complete", "task_id": "002"},
     "a malformed deferral": {"verdict": "deferred", "reason": "wait"},
-    "a malformed status": {"verdict": "no_verdict", "task_id": "009",
-                           "task_status": "skipped"},
     "malformed progress": {"verdict": "no_verdict",
                            "progress": {"summary": "", "evidence": []}},
     "an unknown verdict": {"verdict": "stuck"},

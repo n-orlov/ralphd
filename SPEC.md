@@ -2558,8 +2558,10 @@ comes with no task assigned, repeats an obligation that the task already
 petitioned about, or is malformed is put back to the worker by the contract
 ladder. An accepted one wins over whatever else the report says about the
 assigned task (`complete`, a split, a deferral, `progress`); its commits stay,
-and its parts about other tasks (`proposed_task_updates`, `debt_resolved`, a
-`task_status` of another task) are applied. Each ladder of the worker's report
+and of the rest only `proposed_task_updates` and `debt_resolved` are applied. **No
+task is skipped on a worker's word**: a `task_status` in a worker's report, with a
+petition or without one, moves no task, is logged, and leaves the rest of the
+report as it stands. Each ladder of the worker's report
 files a petition that a repaired reply holds. `_apply_worker_petition_declaration` adds the
 record to `petitions[]` of `tasks.json` (§5.3) and moves the task
 `in-progress -> petitioned` in ONE write, then adds a section to
@@ -2620,9 +2622,9 @@ refused for exactly that reason is checked and routed to `review` with
 `blocked_with_failures` (§5.3's own guard 9 mechanism, reused rather than
 duplicated) BEFORE `enforce_contract` is ever invoked, unless a task is blocked
 behind a dead one (the exit towards review then hands the plan to dead-end
-handling as `unreachable`, §4.6, and it is never reviewed): worker.md's two
-honest resolutions (carve the residual into a new task, or relabel
-`skipped`) are both already proven unavailable by the claim itself, so
+handling as `unreachable`, §4.6, and it is never reviewed): worker.md's
+honest resolution (carve the residual into a new task) is
+already proven unavailable by the claim itself, so
 re-asking the SAME worker to fix it is not a legitimate retry, only a
 wasted one. Any other semantic refusal shape (an outstanding task that is
 still `pending`/`in-progress`/`validation-failed` -- `_unresolved_failures`
@@ -5217,16 +5219,11 @@ taking the worker's word for it (§4.3) — the run never reached `review`, and 
 stagnation guard
 eventually replanned the wave against an already-finished repo — the `043d`
 incident, four iterations and two steering notes, resolved only by an operator
-hand-editing the record. The worker's two honest resolutions (carve the residual
-gap into a new task, or relabel `skipped` with a justification that does not
-claim the criteria were met) are in `worker.md`, and both change `tasks.json`.
-The `failed -> skipped` relabel is itself a DECLARED CONTRACT-CHANNEL move, not
-a direct edit: the worker reports `{"task_status": "skipped", "task_id": ...,
-"justification": ...}` alongside its ordinary verdict in the same last-line JSON
-reply, and the harness -- never the worker -- applies the move and writes the
-justification into that task's own `notes` field in the same write, exactly as
-the per-task and whole-plan claims above go through `_apply_reported_task_status`
-rather than a raw `tasks.json` write. Relabelling to `skipped` never manufactures
+hand-editing the record. The worker can carve the residual gap into a new
+task, which changes `tasks.json`; it never moves the `failed` task itself (v0.46:
+no task is skipped on a worker's word, §4.3). The declared `failed -> skipped` move
+is the operator's: it needs a justification, which the harness writes into that
+task's own `notes` field in the same write. Relabelling to `skipped` never manufactures
 an unmet dependency's satisfaction: `skipped` is not in
 `TASK_DEPENDENCY_SATISFIED_STATUSES` (`completed`, `validated`) any more than
 `failed` was, so every task whose `dependsOn` names the relabelled id stays
@@ -5259,8 +5256,8 @@ dead one's work, which is why the `reason` and the audit event are mandatory,
 and why a refused or over-budget re-point leaves the doomed set where it stood,
 reported in the notes file and nothing more.
 
-So the engine gives the worker exactly one iteration to apply one of its two
-honest resolutions above and then acts itself:
+So the engine gives the worker exactly one iteration to carve that task and then
+acts itself:
 `LoopSupervisor._unresolved_failures()` reports the `failed` tasks of
 a plan with nothing actionable left in it, and the worker loop routes to `review`
 — entry to review only, the reviewer still decides the verdict — instead of

@@ -8868,44 +8868,6 @@ class LoopSupervisor:
                 self._reconcile_pre_cure_heads(task_id)
         return []
 
-    def _apply_worker_task_status_report(self, payload: dict,
-                                         assigned_task_id: str | None) -> list[str]:
-        """Task 011 (requirement C.1, #123): the semantic half of a
-        WORKER's `task_status` report -- the channel worker.md's failed-task
-        escape instructs -- layered on `_apply_reported_task_status` just
-        above rather than replacing it (one applier, one writer).
-
-        The one thing this wrapper adds over the generic hat channel: a
-        worker may never report a `task_status` for the task the HARNESS
-        assigned it this iteration. That task's own status is the verdict
-        channel's business (`verdict: "complete"`/`"unsatisfiable"`, whose
-        target the harness picks itself -- `_apply_worker_completion_
-        report`), and a payload carrying BOTH for the same id is a
-        contradiction ("this task is done" + "this task is skipped") that
-        must be refused and re-asked, never half-applied in whichever
-        order the branches happen to run. Nothing legitimate is lost: the
-        escape is by construction about a DIFFERENT task -- a `failed` one,
-        which `scheduler.select_next_task` never assigns (`failed` is not
-        in `state.TASK_ACTIONABLE_STATUSES`).
-
-        Everything else -- unknown `task_id`, an edge the declared table
-        for this variant does not carry, the missing-`justification`
-        condition on `failed -> skipped`, and the write of that
-        justification into the task's own `notes` -- is `_apply_reported_
-        task_status`/`transitions.task_status_report_errors`' business,
-        unchanged and not re-derived here.
-        """
-        task_id = payload.get("task_id")
-        if not task_id:
-            return ["task_status: reported with no task_id naming the task "
-                    "to move"]
-        if assigned_task_id is not None and task_id == assigned_task_id:
-            return [f"task_status: task {task_id!r} is the task assigned to "
-                    "this iteration -- report its own outcome through "
-                    "`verdict` instead; the task_status channel is for "
-                    "resolving a different, already-failed task"]
-        return self._apply_reported_task_status(payload)
-
     def _apply_worker_deferred_report(
             self, payload: dict, assigned_task_id: str | None) -> list[str]:
         """v0.20 task 021 (PRD requirement C.1, #156): apply a worker's
@@ -14818,7 +14780,7 @@ class LoopSupervisor:
                 # task as still actionable). Checked, and routed, BEFORE
                 # this pass's worker iteration is ever dispatched -- unlike
                 # `blocked_with_failures`, which still gives the worker one
-                # real iteration to carve a residual task or self-skip, a
+                # real iteration to carve a residual task, a
                 # doomed plan has no such escape for ANY worker reply to
                 # take, so spending even one iteration confirming that changes
                 # nothing.
@@ -15514,6 +15476,17 @@ class LoopSupervisor:
             # claim_corroborated`'s own read of `self._last_progress_
             # claim`, and consulted (never reassigned) by that formula.
             progress_claim_this_pass: dict | None = None
+            # v0.46 R2.1: no task is skipped, or moved in any other way, on a
+            # worker's word about it: a failed task is its supervisor's (§4.6).
+            if isinstance(payload, dict) and "task_status" in payload:
+                self.run.emit(
+                    "log", level="warning",
+                    message=(
+                        "worker reported task_status "
+                        f"{payload['task_status']!r} for task "
+                        f"{payload.get('task_id')!r}; ignored: a worker "
+                        "reports about its assigned task only, through "
+                        "`verdict` or a petition"))
             # v0.46 R2.1: a petition comes first and wins over what else the
             # report says about its task. The same ladder as below re-asks a
             # malformed one; a reply of a later ladder that petitions is filed
@@ -15527,8 +15500,7 @@ class LoopSupervisor:
                 if accepted is not None:
                     payload = accepted
                 if self._petition_filed is not None:
-                    payload = transitions.without_petitioned_task(
-                        payload, assigned_id)
+                    payload = transitions.without_petitioned_task(payload)
                 verdict = payload.get("verdict")
                 proposed_split_tasks = payload.get("proposed_tasks")
                 worker_final_text = json.dumps(payload)
@@ -15560,81 +15532,17 @@ class LoopSupervisor:
                 settle(petition_enforcement.payload
                        if petition_enforcement.ok
                        else {"verdict": "no_verdict"})
-            # Task 011 (requirement C.1, #123): the worker-side half of
-            # task 009's sanctioned `failed -> skipped` escape. Task 010
-            # rewrote worker.md to report that move through the
-            # `task_status` contract channel ("carry {"task_status":
-            # "skipped", "task_id": "<id>", "justification": "<text>"}
-            # alongside your ordinary verdict in the same JSON reply")
-            # instead of writing `tasks.json` by hand -- but until this
-            # site existed `_step_worker` had NO application path for such
-            # a report, so the escape the shipped prompt instructs was
-            # unreachable in production and a `failed` task with a
-            # dependent could still only be resolved by an operator
-            # editing the record. Routed through exactly the same
-            # `contract_enforcement.enforce_contract` ladder + `extra_
-            # validate` semantic hook `_step_generic_hat`'s own
-            # `task_status_extra_validate` (task 004, requirement F, #92
-            # site 2) already uses for every other hat, and applied by the
-            # SAME single applier (`_apply_reported_task_status` -> the
-            # declared table -> `RunState.write_tasks`) -- never a second
-            # mechanism, and never a direct write. Placed BEFORE the
-            # verdict-specific branches and independent of `verdict`'s own
-            # value, exactly like the `petition` side channel just above,
-            # so the escape rides alongside `"no_verdict"` (the usual
-            # case: the worker resolves a DIFFERENT, already-failed task
-            # while its own assigned task continues) as readily as any
-            # other verdict.
-            if isinstance(payload, dict) and "task_status" in payload:
-                event_loop = asyncio.get_running_loop()
-
-                def respond(attempt: int, prior_errors: list[str] | None) -> str | None:
-                    if attempt == 0:
-                        return worker_final_text
-                    raw, _usage = asyncio.run_coroutine_threadsafe(
-                        self._ask_contract_fix("worker", prior_errors or [],
-                            final_text=result.final_text),
-                        event_loop).result()
-                    return last_nonblank_line(raw)
-
-                status_enforcement = await asyncio.to_thread(
-                    contract_enforcement.enforce_contract,
-                    "worker", respond,
-                    max_retries=self.cfg.contract_retry_max,
-                    state=self.run,
-                    extra_validate=lambda p: self._petition_or(
-                        p, assigned_id,
-                        lambda p: self._apply_worker_task_status_report(
-                            p, assigned_id)),
-                )
-                if status_enforcement.ok:
-                    settle(status_enforcement.payload)
-                    # The applier may have just written tasks.json; every
-                    # branch below (and this pass's own stagnation diff)
-                    # must see that write rather than the pre-report
-                    # snapshot -- so an applied escape registers as the
-                    # genuine plan progress it is, exactly like an applied
-                    # `"complete"`/`"unsatisfiable"` report does.
-                    tasks_after = self.run.read_tasks()
-                # Ladder exhausted: same fall-through as the petition site
-                # above -- nothing was applied, no `_advance`, no
-                # `_abort_reason`, no early `return`; `enforce_contract`
-                # already emitted the `contract.violation`/`contract.
-                # agent_fault` events for the record.
-
             # Task 011 (PRD requirement A.1, #156): the worker contract's
             # OPTIONAL "still working" `progress` claim. Unlike the
-            # `petition`/`task_status`/`debt_resolved` side channels above
+            # `petition`/`debt_resolved` side channels
             # (each riding beside ANY verdict value), a `progress` block
             # is only meaningful beside `verdict: "no_verdict"` -- there
             # is no task left to charge a progress budget against once
             # `"complete"`/`"unsatisfiable"`/`"plan_complete"` has already
             # decided the iteration, so the PRD's own text is explicit:
             # "a progress block on any other verdict is ignored and
-            # logged". Checked here, AFTER the `task_status` site above
-            # (so a `task_status` escape's own possibly-repaired `verdict`
-            # is what this gate actually sees) and BEFORE the
-            # verdict-specific branches below.
+            # logged". Checked here, BEFORE the verdict-specific branches
+            # below.
             if isinstance(payload, dict) and "progress" in payload:
                 if verdict != "no_verdict":
                     self.run.emit(
@@ -15825,7 +15733,7 @@ class LoopSupervisor:
                 # `tasks.json`. Read straight off `payload` rather than
                 # mirrored into a local the way `proposed_split_tasks` is,
                 # so the three places that re-derive that local (the initial
-                # parse, the `task_status` ladder and the one bounded
+                # parse, `settle` and the one bounded
                 # schema-repair reentry) need no fourth line each: this
                 # guard sits inside the same inner `while True:` and is
                 # re-evaluated on the repaired payload, and a pass that
@@ -15941,10 +15849,9 @@ class LoopSupervisor:
                     # for-completion task is `failed` with its residual
                     # carved out" (#166's own words). That is not a
                     # mistake for the SAME worker to fix on a re-ask --
-                    # the honest resolutions (carve the gap into a new
-                    # task, or relabel `skipped`) are worker.md's own
-                    # escape hatch and this claim already proves neither
-                    # one is available -- so it is routed straight to
+                    # the honest resolution (carve the gap into a new
+                    # task) is worker.md's own, and this claim already
+                    # proves that it is not available -- so it is routed straight to
                     # review for a verdict, reusing guard 9's own
                     # mechanism, and the ladder below is skipped entirely.
                     # Gated on `assigned_id is None` -- the exact
@@ -16535,11 +16442,9 @@ class LoopSupervisor:
                 # entry -- the reviewer decides whether the run succeeded.
                 #
                 # Why gated on `stagnant` rather than firing the moment a
-                # task fails: the worker's two legitimate resolutions
-                # (carve the residual gap into a NEW task, or relabel
-                # `skipped` with an honest justification -- worker.md's
-                # completion-signal section) both need one iteration to
-                # apply, and either one makes tasks.json change. So the
+                # task fails: the worker can carve the residual gap into a
+                # NEW task (worker.md's completion-signal section), which
+                # needs one iteration and makes tasks.json change. So the
                 # worker always gets that iteration; only a worker that
                 # demonstrably did nothing with it hands the run to review.
                 names = ", ".join(
@@ -23603,9 +23508,8 @@ class LoopSupervisor:
         (`state.TASK_COMPLETION_STATUSES`) -- exactly what worker.md's
         completion signal recognises -- so a `pending`, `in-progress`,
         `validation-failed` or `failed` task all show up here. A `failed` one
-        deliberately does: the honest resolutions are carving the residual gap
-        into a new task or relabelling it `skipped` (worker.md), and until one
-        of them happens `_unresolved_failures()` routes the run to review for a
+        deliberately does: what becomes of it is the supervisor's decision, and
+        until then `_unresolved_failures()` routes the run to review for a
         verdict rather than letting a self-declared completion stand.
 
         An empty or unreadable plan returns [] -- the signal is honoured and

@@ -829,10 +829,9 @@ review, and the stagnation guard eventually replanned the wave against a
 finished repo -- with no supported way out for the operator (a hand edit of
 `tasks.json` is refused and restored (`plan.external_edit_refused`, §12a);
 `amend --reopen`, `--status` and `--waive` are the supported exits). The
-worker gets exactly one iteration to apply one of its two honest resolutions
-(carve the residual gap into a new task, or relabel `skipped` without claiming
-the criteria were met -- both change `tasks.json`, so both reset the stagnation
-counter); a worker that changes nothing hands the run to review instead:
+worker never moves a `failed` task (v0.46): it gets exactly one iteration to carve
+the residual gap into a new task, which changes `tasks.json` and so resets the
+stagnation counter; a worker that changes nothing hands the run to review instead:
 `LoopSupervisor._unresolved_failures()` reports the `failed` tasks of a plan with
 no actionable task left (`state.TASK_ACTIONABLE_STATUSES`), the loop emits a
 warning `log` event naming them and their kinds, and enters `review` unless a task
@@ -5278,8 +5277,8 @@ suite never mistakes one for behavioral coverage of the thing it describes.
   drives a real steering delivery — that is `tests/component/engine/test_e2e.py`'s and
   `tests/component/engine/test_steer.py`'s job.
 - **Dependency-doom prose** — `worker.md`'s `## Completion signal` section
-  must say that neither failed-task resolution (carve a residual task;
-  relabel `skipped`) ever moves the original failed task into
+  must say that neither way with a failed task (carve a residual task; leave
+  it `failed`, with its account in the notes) ever moves the original into
   `TASK_DEPENDENCY_SATISFIED_STATUSES`, and must tell the worker to report
   the doomed dependent set and stop rather than declare victory. Pinned by
   `tests/unit/test_prompt_dependency_doom.py`, which also cross-checks the
