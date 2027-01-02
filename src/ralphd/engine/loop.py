@@ -10839,7 +10839,7 @@ class LoopSupervisor:
             f"- **title**: {task.get('title', '')}\n"
             f"- **status**: {task.get('status', '')}\n"
             f"- **successCriteria**: {task.get('successCriteria', '')}\n")
-        block += self._worker_rulings_context(str(task.get("id", "")))
+        block += self._worker_rulings_context(task)
         # Task 015 (requirement F.2, #145): a re-dispatch at
         # `validationAttempts > 0` is a RETRY, not a fresh pick -- the
         # worker needs told, in its own prompt, exactly what the verifier
@@ -26007,10 +26007,12 @@ class LoopSupervisor:
                  or (e.get("mode") == state.AMENDMENT_MODE_STATUS
                      and records[e["file"]].get("petitions")))]
 
-    def _worker_rulings_context(self, tid: str) -> str:
+    def _worker_rulings_context(self, task: dict) -> str:
         """PRD v0.46 R3.3: the rulings on the worker's task, wave-wide ones
-        included, as every hat reads them. A ruling that the engine has yet
-        to apply to the task says nothing here. `''` without one."""
+        included, as every hat reads them, one that still waits among them. On
+        a `skipped` task, which no worker is given, only what the engine
+        applied or never applies is shown. `''` without one."""
+        tid = str(task.get("id", ""))
         binding, _orphaned, _superseded = self._sort_operator_amendments()
         binding += self._criteria_keeping_rulings()
         doc = self.run.read_tasks()
@@ -26018,15 +26020,16 @@ class LoopSupervisor:
         rulings = [
             e for e in binding
             if e.get("scope") == "wave" or str(e.get("taskId")) == tid
-            and (e.get("binds") != state.AMENDMENT_BINDS_TASK
-                 or e["file"] in applied)]
+            and (task.get("status") != "skipped" or e["file"] in applied
+                 or e.get("binds") != state.AMENDMENT_BINDS_TASK)]
         if not rulings:
             return ""
         return (
             "\n## Rulings of the operator on this task\n\n"
             "Each one binds this task: what it replaces or waives binds no "
-            "longer. A petition about what was answered without a change of "
-            "the criteria is not filed, and costs a validation attempt.\n"
+            "longer, also where the successCriteria above still hold it. A "
+            "petition about what was answered without a change of the "
+            "criteria is not filed, and costs a validation attempt.\n"
             + "".join(state.ruling_text(e, doc) for e in rulings))
 
     async def _maybe_run_midrun_adjudication_episode(self) -> bool:

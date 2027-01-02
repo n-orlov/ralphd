@@ -5599,8 +5599,8 @@ rulings`): the form, the text as recorded, what that text is, a note when a
 later ruling changed the criteria again, and each petition that the ruling
 answers with its obligation and evidence. An applied `as-written` ruling, and a
 `status` ruling that answered a petition, are shown too, as rulings that keep
-the criteria. The worker is shown the rulings on its task that the engine
-applied or never applies, and the wave-wide ones. A confirmation review shows a
+the criteria. The worker is shown the rulings on its task, one that still
+waits among them, and the wave-wide ones. A confirmation review shows a
 cure's `cured_when` as a ruling replaced or waived it.
 A second exhaustion after the reopen is detected as a
 new dead end (a task that leaves `failed` is forgotten by `_answered_exhausted`,

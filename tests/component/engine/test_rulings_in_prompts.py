@@ -138,6 +138,21 @@ def test_a_text_that_a_later_ruling_changed_is_marked(run_of):
         assert "**changed since**" not in entries.popitem()[1]
 
 
+def test_a_ruling_that_still_waits_reaches_the_worker_too(run_of):
+    """One on a task in another state is applied later (R3.2); no hat is to
+    take the old text for the criteria meanwhile."""
+    run = run_of()
+    run.amend(NEW)
+    doc = run.doc
+    doc["tasks"][0]["status"] = "in-progress"
+    run.sup.run.write_tasks(doc)
+
+    prompt = run.sup._worker_assignment_extra(run.row)
+
+    assert ruling_in(run, prompt)
+    assert "binds no longer, also where the successCriteria above" in prompt
+
+
 # -- R2.7 ----------------------------------------------------------------------
 
 def petitioning(obligation: str | None):
