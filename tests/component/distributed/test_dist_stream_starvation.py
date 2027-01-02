@@ -158,6 +158,7 @@ class Flow:
         self.held = False
         self.events_began = self.began
         self.commands_began, self.commands_first = self.began, 0
+        self.judged = False  # whether the judged window has begun
         self.samples: list[tuple[float, int, int]] = []  # when, the events let out and those committed
 
     def step(self) -> None:
@@ -168,9 +169,10 @@ class Flow:
             self.allowed = allowed
         due = 0 if self.held else (now - self.commands_began) * COMMAND_RATE
         while len(self.commands) - self.commands_first < due:
-            self.commands.append(asyncio.create_task(
-                command(self.one.api, "release", f"release-{len(self.commands)}", "x" * COMMAND_BYTES)
-            ))
+            self.commands.append(asyncio.create_task(command(
+                self.one.api, "release", f"release-{len(self.commands)}", "x" * COMMAND_BYTES,
+                ask_again=not self.judged,
+            )))
         if not self.samples or now - self.samples[-1][0] >= 0.25:
             self.samples.append((now, allowed, position(self.one)))
 
@@ -178,6 +180,11 @@ class Flow:
         self.held, self.first, self.events_began = False, self.allowed, self.clock.monotonic()
         # neither pace makes up for the time before: what fell due then is not let out into the judged window
         self.commands_began, self.commands_first = self.events_began, len(self.commands)
+        self.judged = True
+
+    def answered(self) -> bool:
+        """Whether every command sent has its answer. One that failed raises, and is never taken for answered."""
+        return all(sent.done() and sent.result() is None for sent in self.commands)
 
     async def until(self, there: Callable[[float], Any], what: str) -> Any:
         """Let the flow run until `there` of the time gives something."""
@@ -199,12 +206,19 @@ async def request(port: int, method: str, path: str, headers: list[str], body: b
     return int(head_said.split()[1]), codec.decode(body_said)
 
 
-async def command(port: int, kind: str, ident: str, fill: str = "") -> None:
-    """One command for the busy run, answered by its engine."""
+async def command(port: int, kind: str, ident: str, fill: str = "", *, ask_again: bool = False) -> None:
+    """One command for the busy run, answered by its engine.
+
+    The controller says ``202`` when no answer has come within its request timeout, as after a pause of this
+    process while the command was out. With `ask_again`, for those sent before the judged window, the same
+    request is then made again, which sends nothing on the link, until the answer is there."""
     body = codec.canonical_dumps({"arguments": {"fill": fill} if fill else {}})
-    status, said = await request(port, "POST", f"/runs/{RUN}/commands/{kind}", [
-        "Content-Type: application/json", f"Idempotency-Key: {ident}", f"Content-Length: {len(body)}",
-    ], body)
+    while True:
+        status, said = await request(port, "POST", f"/runs/{RUN}/commands/{kind}", [
+            "Content-Type: application/json", f"Idempotency-Key: {ident}", f"Content-Length: {len(body)}",
+        ], body)
+        if status != 202 or not ask_again:
+            break
     assert (status, said.get("state"), said.get("answer")) == (200, "answered", "ok"), said
 
 
@@ -269,9 +283,7 @@ async def starved(one: Stack, relay: PacedRelay, properties: list, judging: Any)
         # what waited while the places were taken would count in the window as well
         flow.held = True
         await flow.until(lambda now: position(one) >= flow.allowed or None, "the events to catch up")
-        await flow.until(
-            lambda now: all(sent.done() for sent in flow.commands) or None, "the commands sent to be answered"
-        )
+        await flow.until(lambda now: flow.answered() or None, "the commands sent to be answered")
         flow.resume()
 
         def taken() -> None:
