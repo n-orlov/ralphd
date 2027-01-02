@@ -62,7 +62,7 @@ import hashlib
 import itertools
 import os
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from typing import Any, NamedTuple
 
 from ralphd.dist.lock import RunLock
@@ -448,28 +448,15 @@ class Held:
         authority = self._holding()
         root = os.path.join(authority.path, REFUSAL.directory)
         refusals: list[dict[str, Any]] = []
-        retirements: list[dict[str, Any]] = []
-        complete = True
-        places = [(RETIREMENT, retirements, authority.path, _RETIREMENT_BESIDE)]
+        retirements, complete = self._readable(RETIREMENT, authority.path, _RETIREMENT_BESIDE)
         try:
             runs = self._matching(root, _DIGEST_NAME)
         except UnreadableRecord:
             runs, complete = [], False
-        places += [(REFUSAL, refusals, os.path.join(root, name), _REFUSAL_NAME) for name in runs]
-        for kind, found, directory, pattern in places:
-            try:
-                names = self._matching(directory, pattern)
-            except UnreadableRecord:
-                complete = False
-                continue
-            for name in names:
-                try:
-                    record = authority._durable(kind, os.path.join(directory, name))
-                except UnreadableRecord:
-                    complete = False  # the others are owed all the same
-                    continue
-                if record is not None:
-                    found.append(record)
+        for name in runs:
+            found, whole = self._readable(REFUSAL, os.path.join(root, name), _REFUSAL_NAME)
+            refusals += found
+            complete = complete and whole
         try:
             first = self.read(RETIREMENT)
         except UnreadableRecord:
@@ -477,6 +464,61 @@ class Held:
         if first is not None:
             retirements.insert(0, first)
         return refusals, retirements, complete
+
+    def assignments(self, run: str) -> tuple[list[dict[str, Any]], bool]:
+        """The assignments stored of `run` that can be read, and whether those are all. For what is owed:
+        one that cannot be read leaves the others owed what they are."""
+        authority = self._holding()
+        directory = os.path.dirname(authority.path_of(ASSIGNMENT, {"run": run, "assignment": ""}))
+        return self._readable(ASSIGNMENT, directory, _RECORD_NAME)
+
+    def followed(self, finished: Callable[[str], bool]) -> tuple[set[str], bool]:
+        """The runs with more than one assignment stored, so that one is of a lower epoch, and whether
+        those are all: ``False`` as for `refused`. A run is left out where `finished` says of the name of
+        each of its files, the digest of the assignment id with ``.json``, that nothing is owed of it. Of
+        such a run, and of one with a single assignment, no file is read."""
+        authority = self._holding()
+        root = os.path.join(authority.path, ASSIGNMENT.directory)
+        runs: set[str] = set()
+        try:
+            directories = [os.path.join(root, name) for name in self._matching(root, _DIGEST_NAME)]
+        except UnreadableRecord:
+            return runs, False
+        complete = True
+        for directory in directories:
+            try:
+                names = self._matching(directory, _RECORD_NAME)
+            except UnreadableRecord:
+                complete = False
+                continue
+            if len(names) < 2 or all(finished(name) for name in names):
+                continue
+            found, _ = self._readable(ASSIGNMENT, directory, _RECORD_NAME)
+            runs.update(record["run"] for record in found)
+            complete = complete and bool(found)  # else nothing says which run it is
+        return runs, complete
+
+    def _readable(
+        self, kind: Kind, directory: str, pattern: re.Pattern[str]
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """`_each`, but of the files that can be read, each durable, and whether those are all: ``False``
+        where the listing failed or a file could not be read."""
+        records: list[dict[str, Any]] = []
+        try:
+            names = self._matching(directory, pattern)
+        except UnreadableRecord:
+            return records, False
+        complete = True
+        for name in names:
+            try:
+                record = self._holding()._durable(kind, os.path.join(directory, name))
+            except UnreadableRecord:
+                record = None
+            if record is None:  # nothing is removed without the lock
+                complete = False
+            else:
+                records.append(record)
+        return records, complete
 
     def bar(self, run: str, epoch: int, assignment: str) -> str | None:
         """What beside its permit bars a start of the assignment: ``retirement``, ``refusal``, ``fence``

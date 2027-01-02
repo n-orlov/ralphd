@@ -1468,10 +1468,13 @@ The **stop stays owed** until the assignment's record holds its completion tuple
 the assignments that a refusal or a retirement names (not those of a verdict whose record was finished,
 which owes its report alone) and each lower epoch of a run that a higher one was assigned. The launcher
 is told at once and again once per stop timeout, so that a new launcher incarnation has it. Which stops are
-owed is held in memory. A worker that starts reads the stored refusals and retirements, and of each run with
-an unfinished record its refusals and its assignments; it reads no record of an assignment for this. Once is
-enough where all of it could be read. While some of it cannot, the worker looks again once per stop timeout,
-also when nothing it knows of is owed.
+owed is held in memory. A worker that starts reads the stored refusals and retirements, and the stored
+assignments of each run that has an unfinished record, or that has more than one of them and not all are
+known to be finished. It reads none of its own records of an assignment for this: one that is missing or
+cannot be read is not known to be finished, so what the authority directory says is owed of it is owed, and
+the launcher is told. Once is enough where all of it, and every record, could be read. While some of it
+cannot, what was read is owed all the same, and the worker looks again once per stop timeout, also when
+nothing it knows of is owed.
 
 No process of the product keeps this directory's assignments, permits or refusals yet: a worker still checks a
 resumed assignment's predecessor as [below](#the-workers-records), starts an engine without a request,

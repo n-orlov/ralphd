@@ -25,7 +25,7 @@ from ralphd.dist.protocol import authority_dir
 from ralphd.dist.protocol.authority_dir import AuthorityDir
 from ralphd.dist.worker.commands import Commands
 from ralphd.dist.worker.launch import Launches
-from ralphd.dist.worker.records import WorkerRecords
+from ralphd.dist.worker.records import ScanFailed, WorkerRecords
 from ralphd.testing.distfake import manifests
 from ralphd.testing.distfake.clock import FakeClock
 from ralphd.testing.distfake.faults import FaultingFilesystem
@@ -506,19 +506,104 @@ async def test_a_refusal_is_taken_and_its_stop_sent_beside_a_record_that_cannot_
     assert node.permit(RUN, ID) == ("revoked", "copy")
 
 
-async def test_a_lower_epoch_whose_record_could_not_be_read_at_the_start_is_owed_once_it_reads(tmp_path) -> None:
+# what the worker's own record of the lower epoch may be when a new process looks for what is owed, other
+# than good: it is not known to be finished
+def _unread(node: Node, path: Path) -> None:
+    node.fs.failing = lambda step, tried: step == "open_read" and tried == str(path)
+
+
+UNREADABLE: dict[str, Callable[[Node, Path], Any]] = {
+    "read_error": _unread,
+    "look_error": lambda node, path: setattr(
+        node.fs, "failing", lambda step, tried: step == "lstat" and tried == str(path)
+    ),
+    "damaged": lambda node, path: path.write_bytes(path.read_bytes()[:-2]),
+    "gone": lambda node, path: path.unlink(),
+    "no_listing": lambda node, path: setattr(
+        node.fs, "failing", lambda step, tried: step == "list_dir" and tried == str(path.parent)
+    ),
+}
+
+
+@pytest.mark.parametrize("record", UNREADABLE)
+@pytest.mark.parametrize("higher", ["pending", "live", "finished", "never_recorded"])
+async def test_a_new_launcher_has_the_stop_of_a_live_lower_epoch_whose_record_cannot_be_read(
+    tmp_path, higher: str, record: str
+) -> None:
+    """The one write of the higher epoch owes it (P.5.4). The record stays so for as long as it lasts, also
+    past later looks, and each new launcher has the stop."""
     node = await node_of(tmp_path)
-    await node.records.accept(manifests.assignment_frame(1, epoch=2, assignment=NEXT))
-    await node.records.finish(NEXT, {**manifests.completion(1), "assignment": NEXT, "epoch": 2})
+    await node.records.mark_live(ID)
+    if higher == "never_recorded":  # killed between the authority write and the worker's record
+        records = str(tmp_path / "state" / "assignments")
+        node.fs.failing = lambda step, path: step == "create_temp" and path.startswith(records)
+        with pytest.raises(OSError, match="no create_temp"):
+            await CASES["assignment"].give(node)
+        node.fs.live()
+    else:
+        await CASES["assignment"].give(node)
+    if higher == "live":
+        await node.records.mark_live(NEXT)
+    if higher == "finished":
+        await node.records.finish(NEXT, {**manifests.completion(1), "assignment": NEXT, "epoch": 2})
     path = Path(node.records._assignment_path(ID))
+    content = path.read_bytes()
+    UNREADABLE[record](node, path)
+    node.restart()
+    task = await running(node)
+
+    await told(node, 1)
+    for _ in range(2):
+        assert node.launcher.told() == [("stop", ID, f"refusal:{ID}")]
+        node.launcher.restart()
+        node.clock.advance(STOP_TIMEOUT)
+        await told(node, 1)
+    assert node.permit(RUN, ID) == ("revoked", "superseded")
+
+    node.fs.live()
+    path.write_bytes(content)
+    await node.records.finish(ID, manifests.completion(1))
+    assert await node.owed() == []
+    await ended(task)
+
+
+@pytest.mark.parametrize("damaged", [ID, NEXT])
+async def test_one_damaged_assignment_of_a_run_keeps_no_stop_of_it_from_being_told(tmp_path, damaged: str) -> None:
+    """The worker's record of it, which follows from the same write, says its epoch as well."""
+    node = await node_of(tmp_path)
+    await node.records.mark_live(ID)
+    await CASES["assignment"].give(node)
+    path = Path(node.authority.path_of(authority_dir.ASSIGNMENT, {"run": RUN, "assignment": damaged}))
     content = path.read_bytes()
     path.write_bytes(content[:-2])
     node.restart()
-    assert await node.owed() == []  # no unfinished record says which run to look at
 
+    assert await node.launches.send_stops()
+
+    assert node.launcher.told() == [("stop", ID, f"refusal:{ID}")]
+    assert node.records.owed_unread  # another epoch may be owed one too
+    with pytest.raises(ScanFailed, match="not every assignment"):
+        node.records.stops_owed(RUN)
     path.write_bytes(content)
+    assert await node.owed() == [ID] == node.records.stops_owed(RUN)
+    assert not node.records.owed_unread
 
+
+async def test_a_lock_that_cannot_be_taken_holds_no_known_stop_up(tmp_path) -> None:
+    node = await node_of(tmp_path)
+    permit = node.authority.path_of(authority_dir.PERMIT, NAMES)
+    node.fs.failing = lambda step, path: step == "open_read" and path == permit
+    await node.records.refuse("stop", RUN, 1, ID, "copy")  # its permit is still to be revoked
+    lock = str(Path(node.authority.path) / authority_dir.LOCK_FILE)
+    node.fs.failing = lambda step, path: path == lock
+
+    assert await node.launches.send_stops()
+
+    assert [one["assignment"] for one in node.launcher.had] == [ID]
+    assert node.records.owed_unread
+    node.fs.live()
     assert await node.owed() == [ID]
+    assert node.permit(RUN, ID) == ("revoked", "copy")
 
 
 async def finish_next(node: Node) -> None:
@@ -576,28 +661,6 @@ async def test_a_new_process_tells_what_is_owed_whatever_its_first_look_could_no
         await ended(task)
 
     assert held_up > 0  # some step kept the first look from finding it
-
-
-async def test_an_idle_worker_looks_again_once_a_damaged_record_reads(tmp_path) -> None:
-    node = await node_of(tmp_path)
-    await finish_next(node)
-    path = Path(node.records._assignment_path(ID))
-    content = path.read_bytes()
-    path.write_bytes(content[:-2])
-    node.restart()
-    task = await running(node)
-    await settled(node)
-    for _ in range(3):  # and goes on looking while it is so
-        node.clock.advance(STOP_TIMEOUT)
-        await wait_for_event_async(lambda: node.clock.next_deadline() is not None or None, what="a next look")
-    assert node.launcher.had == []
-
-    path.write_bytes(content)
-    node.clock.advance(STOP_TIMEOUT)
-
-    await told(node, 1)
-    assert node.launcher.told() == [("cancel", ID, f"refusal:{ID}")]
-    await ended(task)
 
 
 async def test_a_worker_that_read_all_and_is_owed_nothing_does_not_look_again(tmp_path) -> None:
@@ -670,22 +733,25 @@ async def test_an_abort_is_taken_by_its_one_write_before_the_command_log_s_begin
 
 
 async def looked(tmp_path: Path, finished: int) -> tuple[list[int], list[str]]:
-    """The reads of a worker's records that a new process makes to find what is owed, at its first look and
-    at its next, beside `finished` runs that are refused and finished."""
+    """The reads of assignments, the worker's records and those stored in the authority directory, that a new
+    process makes to find what is owed, at its first look and at its next, beside `finished` runs that are
+    refused and finished at two epochs each."""
     node = await node_of(tmp_path)
     for number in range(10, 10 + finished):
-        frame = manifests.assignment_frame(number)
-        await node.records.accept(frame)
-        await node.records.refuse("stop", frame["run"], 1, frame["assignment"], "copy")
-        await node.records.finish(frame["assignment"], manifests.completion(number))
+        for epoch, assignment in ((1, f"a-{number}"), (2, f"b-{number}")):
+            frame = manifests.assignment_frame(number, epoch=epoch, assignment=assignment)
+            await node.records.accept(frame)
+            await node.records.refuse("stop", frame["run"], epoch, assignment, "copy")
+            ended = {**manifests.completion(number), "assignment": assignment, "epoch": epoch}
+            await node.records.finish(assignment, ended)
     await node.records.refuse("stop", RUN, 1, ID, "copy")
     node.restart()
-    records = str(tmp_path / "state" / "assignments")
+    places = (str(tmp_path / "state" / "assignments"), str(Path(node.authority.path) / "assignments"))
     reads = []
     for _ in range(2):
         del node.fs.tried[:]
         owed = await node.owed()
-        reads.append(sum(step == "open_read" and path.startswith(records) for step, path in node.fs.tried))
+        reads.append(sum(step == "open_read" and path.startswith(places) for step, path in node.fs.tried))
     return reads, owed
 
 
@@ -693,7 +759,8 @@ async def test_what_is_owed_is_found_without_reading_all_records(tmp_path) -> No
     few = await looked(tmp_path / "few", 2)
     many = await looked(tmp_path / "many", 20)
 
-    assert few == many == ([0, 0], [ID])
+    # the two are those of the runs with an unfinished record, each of which has one assignment
+    assert few == many == ([2, 0], [ID])
 
 
 # ---- a listing that misses a file --------------------------------------------------------------------
@@ -721,3 +788,15 @@ async def test_no_owed_stop_is_dropped_for_a_file_that_a_listing_misses(tmp_path
 
     assert await node.owed() == [ID, OTHER[1]]
     assert len(node.held(lambda held: held.retirements())) == 2
+
+
+async def test_no_lower_epoch_loses_its_stop_for_an_assignment_that_a_listing_misses(tmp_path) -> None:
+    node = await node_of(tmp_path)
+    await finish_next(node)
+    Path(node.records._assignment_path(ID)).write_bytes(b"damaged")  # only the authority directory names it
+    victim = Path(node.authority.path_of(authority_dir.ASSIGNMENT, {"run": RUN, "assignment": ID}))
+    seen = permits.Replacing(node.authority.path, victim)
+    node.fs, node.authority = seen, AuthorityDir(node.authority.run_root, fs=seen)
+    node.restart()
+
+    assert await node.owed() == [ID]

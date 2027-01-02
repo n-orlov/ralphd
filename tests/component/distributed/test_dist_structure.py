@@ -939,13 +939,16 @@ CALLS: dict[str, str] = {
         " protocol.authority_dir.AuthorityDir.locked",
     "worker.records.WorkerRecords._find_owed":
         "protocol.authority_dir.AuthorityDir.locked protocol.authority_dir.Held.refused"
-        " protocol.authority_dir.Held.refusals WorkerRecords._owe*2",
+        " protocol.authority_dir.Held.followed protocol.authority_dir.Held.refusals WorkerRecords._owe*2",
     "worker.records.WorkerRecords._lower_owed":
-        "protocol.authority_dir.AuthorityDir.locked protocol.authority_dir.Held.listed",
+        "protocol.authority_dir.AuthorityDir.locked protocol.authority_dir.Held.assignments",
     "protocol.authority_dir.Held.refuse": "Held._beside",
     "protocol.authority_dir.Held.retire": "Held._beside",
     "protocol.authority_dir.Held.revoke": "Held.permit Held.write",
-    "protocol.authority_dir.Held.refused": "Held.read Held._matching*2",
+    "protocol.authority_dir.Held.refused": "Held.read Held._matching Held._readable*2",
+    "protocol.authority_dir.Held.assignments": "Held._readable",
+    "protocol.authority_dir.Held.followed": "Held._matching*2 Held._readable",
+    "protocol.authority_dir.Held._readable": "Held._matching",
     "worker.launch.Launches.send_stops":
         "worker.records.WorkerRecords.owed_stops Launches._stop &Launches._tell_again protocol.clock.SystemClock.call_later",
     "worker.launch.Launches._tell_again": "!stop_owed",

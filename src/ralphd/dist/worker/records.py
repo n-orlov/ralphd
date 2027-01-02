@@ -1329,23 +1329,31 @@ class WorkerRecords:
 
     def _finished(self, assignment: str) -> bool:
         """Whether the record of `assignment` holds its completion tuple. One that is not there, or
-        cannot be read, does not."""
+        cannot be read, does not. It is read only where no facts of it can be rested on."""
         path = self._assignment_path(assignment)
-        if path in self._void:
+        if path in self._void or not self._loaded:
             try:
                 record = self.durable_assignment(assignment)
             except (ScanFailed, UnreadableRecord, OSError):
                 return False
             return record is not None and record["state"] in manifest.COMPLETE_STATES
-        return path in self._assigned and path not in self._unfinished
+        return self._known_finished(path)
+
+    def _known_finished(self, path: str) -> bool:
+        """Whether the facts held of the record at `path` say so, without a look at it."""
+        return path in self._assigned and path not in self._unfinished and path not in self._void
 
     def _find_owed(self, records_read: bool) -> None:
-        """What was refused before this process: every refusal and retirement stored, and of each run with
-        an unfinished record its refusals, by name, and its lower epochs. It reads no record of an
-        assignment. Once is enough where all of that, and every record, could be read: while not, some
-        unfinished run may be unknown, and it is looked for again."""
+        """What was owed before this process: every refusal and retirement stored, each run that has more
+        than one assignment stored, not all of them finished, and of each run with an unfinished record its
+        refusals, by name, and its lower epochs. It reads no record of an assignment: one that cannot be
+        read keeps nothing from being found here. Once is enough where all of that, and every record, could
+        be read."""
         with self.authority.locked() as held:
             refusals, retirements, complete = held.refused()
+            runs, whole = held.followed(lambda name: self._known_finished(self._path(ASSIGNMENTS_DIR, name)))
+            self._owed_lower |= runs
+            complete = complete and whole
             for path in sorted(self._unfinished):
                 record = self._assigned[path]
                 self._owed_lower.add(record.run)
@@ -1373,25 +1381,30 @@ class WorkerRecords:
             self._resolve(None, self._not_owed)
             records_read = True
         if not self._owed_found:
-            self._find_owed(records_read)
+            try:
+                self._find_owed(records_read)
+            except (UnreadableRecord, OSError) as exc:  # the lock: what is known already is told all the same
+                print(f"worker: what is owed a stop is not looked up yet: {exc}", file=sys.stderr, flush=True)
         for run in list(self._owed_lower):
             try:
-                lower = self._lower_owed(run)
-            except (ScanFailed, UnreadableRecord, OSError) as exc:  # the run is looked at again
+                lower, complete = self._lower_owed(run)
+            except (UnreadableRecord, OSError) as exc:  # the lock: the run is looked at again
                 print(f"worker: what run {run!r} is owed is not read yet: {exc}", file=sys.stderr, flush=True)
                 continue
-            self._owed_lower.discard(run)
-            for one in lower:
-                self._owe(OwedStop(
-                    run, one["epoch"], one["assignment"], _own_command(one["assignment"]), "superseded"
-                ))
+            if complete:
+                self._owed_lower.discard(run)
+            for epoch, assignment in lower:
+                self._owe(OwedStop(run, epoch, assignment, _own_command(assignment), "superseded"))
         for assignment in [one for one in self._owed if self._finished(one)]:
             del self._owed[assignment]
             self._unrevoked.discard(assignment)
         if self._unrevoked:
-            with self.authority.locked() as held:
-                for assignment in sorted(self._unrevoked):
-                    self._revoke(held, self._owed[assignment])
+            try:
+                with self.authority.locked() as held:
+                    for assignment in sorted(self._unrevoked):
+                        self._revoke(held, self._owed[assignment])
+            except OSError as exc:  # the lock: as `_revoke`
+                print(f"worker: no permit is revoked yet: {exc}", file=sys.stderr, flush=True)
         self.owed_unread = not self._owed_found or bool(self._owed_lower)
         return [self._owed[assignment] for assignment in sorted(self._owed)]
 
@@ -1411,19 +1424,26 @@ class WorkerRecords:
         authority directory."""
         if self.authority is None:
             return []
-        return [one["assignment"] for one in self._lower_owed(run)]
+        owed, complete = self._lower_owed(run)
+        if not complete:
+            raise ScanFailed(f"not every assignment stored of run {run!r} can be read")
+        return [assignment for _, assignment in owed]
 
-    def _lower_owed(self, run: str) -> list[dict[str, Any]]:
+    def _lower_owed(self, run: str) -> tuple[list[tuple[int, str]], bool]:
+        """Epoch and assignment of each that a later epoch of `run` owes a stop, and whether every
+        assignment stored of it could be read. Which epochs there are is said by the authority directory
+        and by the facts of the records, which follow from it: what one of them cannot say the other may.
+        A record that cannot be read is not known to be finished: its stop is owed."""
         with self.authority.locked() as held:
-            stored = held.listed(authority_dir.ASSIGNMENT, run)
-        highest = max((one["epoch"] for one in stored), default=0)
-        owed = []
-        for one in sorted(stored, key=lambda one: one["epoch"]):
-            if one["epoch"] < highest:
-                record = self.durable_assignment(one["assignment"])
-                if record is None or record["state"] not in manifest.COMPLETE_STATES:
-                    owed.append(one)
-        return owed
+            stored, complete = held.assignments(run)
+        known = [self._assigned[path] for path in self._of_run.get(run, ())]
+        epochs = {one.assignment: one.epoch for one in known}
+        epochs.update((one["assignment"], one["epoch"]) for one in stored)
+        highest = max(epochs.values(), default=0)
+        return [
+            (epoch, assignment) for epoch, assignment in sorted((epochs[one], one) for one in epochs)
+            if epoch < highest and not self._finished(assignment)
+        ], complete
 
     def _write_assignment(
         self, path: str, record: Mapping[str, Any], held: Mapping[str, Any] | None
