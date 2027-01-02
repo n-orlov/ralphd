@@ -74,6 +74,9 @@ SCALE = math.ceil(wait_scale())  # the one multiplier of the stall time and of w
 EVENTS = 160
 RATE = 10 / SCALE  # events a second in each run, as far as the test lets the engines go
 HELD = EVENTS - 10  # no further until the viewer that never reads is dropped: both runs stay live
+# nor further past what both runs have committed, so that engines that lagged behind the pace and catch up do
+# not run to `HELD` before the stall is over
+LEAD = 10
 BUSY_LOG = 6 * MiB
 SECOND_LOG = 2 * MiB
 FAT_LINES = [200, 4000, 20000]  # some longer than one message holds
@@ -387,13 +390,17 @@ async def ten_viewers(properties: list) -> None:
 
         began = clock.monotonic()
         positions: list[tuple[float, int]] = []
+        allowed, paced_at = 3.0, began
 
         def paced(until):
             """A step that lets the engines go on at `RATE`, notes the committed position and asks `until`."""
 
             def step():
+                nonlocal allowed, paced_at
                 now = clock.monotonic()
-                processes.allow(min(3 + int((now - began) * RATE), HELD))
+                reached = min(processes.committed(BUSY), processes.committed(SECOND))
+                allowed, paced_at = min(allowed + (now - paced_at) * RATE, reached + LEAD, HELD), now
+                processes.allow(int(allowed))
                 if not positions or now - positions[-1][0] >= 0.2:
                     positions.append((now, processes.committed(BUSY)))
                 for task in readers:
@@ -409,7 +416,12 @@ async def ten_viewers(properties: list) -> None:
         )
         (processes.directory / TRACE).touch()
         traced = clock.monotonic()
-        await wait_for_event_async(paced(lambda now: now - traced >= 2 * SCALE or None), what="a baseline of the memory")
+        # a slow machine's engines are behind the pace: the log is waited for, not a time
+        await wait_for_event_async(
+            paced(lambda now: (now - traced >= 2 * SCALE
+                               and processes.log_of(BUSY).stat().st_size >= 2 * GROWTH_BOUND) or None),
+            what="a baseline of the memory and a log of twice what a viewer may grow it by",
+        )
 
         # it takes no more than its head: its socket fills, and the controller finds it stalled
         connected = clock.monotonic()
@@ -437,7 +449,7 @@ async def ten_viewers(properties: list) -> None:
         assert early[0] < early[-1] < late[-1] and late[0] < late[-1], sampled
 
         # its memory is bounded, while much more than the bound was there to be buffered for it
-        held_before = processes.memory(traced, connected)
+        held_before = processes.memory(connected - 2 * SCALE, connected)  # the baseline, however long the log took
         held_during = processes.memory(connected, dropped)
         growth = held_during - held_before
         assert written >= 2 * GROWTH_BOUND
