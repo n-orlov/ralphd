@@ -1400,7 +1400,8 @@ SHA-256 of the run id and `<a>` that of the assignment id.
 A record says the names that its place is made of, and one that says others is damaged. Only "not found"
 is an absence: a file that cannot be read, or that its fields refuse, is never taken for none
 [`unread_authority_bars`]. While it is there, nothing that it could bar is asked for or accepted, and no
-write replaces it. A refusal that is given again is still stored, beside it. What is read is made durable
+write replaces it. A refusal that is given again is still stored, beside it, also where only the look at
+the name failed; where that look fails at 16 names, the refusal is not taken. What is read is made durable
 before anything rests on it, so a file whose directory sync failed after the rename decides nothing until a
 sync succeeds. The same holds of an absence: the directory that lacks the file, or the nearest one above it
 that is there, is synced with each entry up to it, and while that fails the look fails and says no absence.
@@ -1408,7 +1409,8 @@ that is there, is synced with each entry up to it, and while that fails the look
 The authority lock is held from the check that decides until the write in this directory that rests on
 it [`authority_lock`], and every creation and replacement of a file here but a floor takes it. Only a
 listing under that lock shows that a file is absent, since a listing beside a replacement can miss the
-file [`listing_never_proves_absence`]; a file whose name is known is looked at by its name. The floor is
+file [`listing_never_proves_absence`]; a file whose name is known, an assignment's first refusal
+`<a>.json` among them, is looked at by its name, whatever a listing says. The floor is
 written under the run's lock and is looked at by its name.
 
 The **fence** of a run is the highest epoch of it that is known to be over: the highest of its stored

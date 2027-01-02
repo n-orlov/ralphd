@@ -695,7 +695,11 @@ def _refuse(kind: str) -> Use:
         world.say(f"{kind} refusal taken", lambda read: any(read(one) == wanted for one in _refusals(world, refusal)), path)
         world.of[kind] = True
 
-    return Use(attempt, lambda world: world.of.get(kind, False))
+    def beside(was: bytes | None, found: bytes | None, wanted: bytes | None) -> bool:
+        """Whether `found` is this refusal in a new file, which one gets beside a name that failed."""
+        return was is None and found == codec.canonical_dumps(refusal)
+
+    return Use(attempt, lambda world: world.of.get(kind, False), between=beside)
 
 
 AUTHORITY_ITEMS: dict[str, Use] = {

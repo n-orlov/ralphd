@@ -900,7 +900,7 @@ CALLS: dict[str, str] = {
         "Held.fence Held.read Held.refusals protocol.equality.same_assignment !epoch_floor",
     "protocol.authority_dir.Held.fence": "Held.read Held.listed",
     "protocol.authority_dir.Held.read": "protocol.authority_dir.AuthorityDir.read",
-    "protocol.authority_dir.Held.refusals": "Held.listed",
+    "protocol.authority_dir.Held.refusals": "Held.read Held.listed",
     "protocol.authority_dir.Held.listed": "Held._names !unread_authority_bars",
     "protocol.authority_dir.Held._names": "!listing_never_proves_absence",
     "protocol.authority_dir.AuthorityDir.read": "AuthorityDir.path_of AuthorityDir._read_at",

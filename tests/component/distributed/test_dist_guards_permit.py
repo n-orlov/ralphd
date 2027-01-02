@@ -89,7 +89,7 @@ async def test_guard_unread_authority_bars(tmp_path, variant: str) -> None:
 @pytest.mark.parametrize("variant", ["a_refusal_beside_a_replacement"])
 async def test_guard_listing_never_proves_absence(tmp_path, variant: str) -> None:
     node = await permits.node_of(tmp_path)
-    victim = node.refuse("abort")
+    victim = permits.left_out_beside(node)  # whose name is not known, unlike that of a first refusal
     seen = permits.Replacing(node.authority.path, victim)
     node.fs, node.authority = seen, AuthorityDir(node.authority.run_root, fs=seen)
     node.restart()

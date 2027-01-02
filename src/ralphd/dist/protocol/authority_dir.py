@@ -42,7 +42,7 @@ became ``consumed`` meanwhile is never overwritten [``authority_lock``] and no n
 (`Held.permit`): only "not found" is absent, a read error decides nothing, and a damaged one counts as
 ``consumed`` [``unread_permit_never_unconsumed``]. Any other file that is there and cannot be read, or
 is damaged, bars what it could bar and is not overwritten [``unread_authority_bars``]; a refusal given
-again is then stored beside it (`Held.refuse`).
+again is then stored beside it (`Held.refuse`), also where only the look at the name failed.
 """
 
 from __future__ import annotations
@@ -124,6 +124,9 @@ _BESIDE = re.compile(r"\.[1-9][0-9]*(?=\.json\Z)")
 # the reasons of an `UnreadableRecord` that say the file was not read; any other says that it was read,
 # and refused by the rules of its kind: it is damaged
 READ_ERRORS: tuple[str, ...] = ("io_error", "not_a_file", "gone")
+
+# at so many names a look may fail before a refusal is not taken: then it is not one file that fails
+FAILED_LOOKS = 16
 
 
 class Refused(Exception):
@@ -312,18 +315,32 @@ class Held:
 
     def refusals(self, run: str, assignment: str) -> list[dict[str, Any]]:
         """The refusals stored of the assignment, those written beside another included. Whatever of the
-        run's refusals cannot be read is `UnreadableRecord`: it could be one of this assignment."""
-        return [refusal for refusal in self.listed(REFUSAL, run) if refusal["assignment"] == assignment]
+        run's refusals cannot be read is `UnreadableRecord`: it could be one of this assignment. The first
+        one's name is known, so it is looked at by it, whatever the listing says; the names of those
+        beside it are not."""
+        first = self.read(REFUSAL, run=run, assignment=assignment)
+        listed = [refusal for refusal in self.listed(REFUSAL, run) if refusal["assignment"] == assignment]
+        return listed if first is None or first in listed else [first, *listed]
 
     def refuse(self, refusal: Mapping[str, Any]) -> str:
         """Store a refusal, and say where it stands. Nothing is overwritten: where the assignment has a
-        refusal that cannot be read, or that says something else, this one is written beside it."""
+        refusal that cannot be read, or that says something else, this one is written beside it. So it is
+        where a look at a name fails, since something may be there; `UnreadableRecord`, with nothing
+        written, where that look fails at `FAILED_LOOKS` names."""
         authority = self._holding()
         codec.decode_object(dict(refusal), REFUSAL_FIELDS)
         first = authority.path_of(REFUSAL, refusal)
+        failed = 0
         for slot in itertools.count():
             path = _slot(first, slot)
-            if not is_there(path, authority.fs):  # looked at by its name
+            try:
+                there = is_there(path, authority.fs)  # looked at by its name
+            except UnreadableRecord:
+                failed += 1
+                if failed == FAILED_LOOKS:
+                    raise
+                continue
+            if not there:
                 break
             try:
                 stored = authority._file_at(REFUSAL, path)

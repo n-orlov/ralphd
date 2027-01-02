@@ -7,7 +7,6 @@ given something that sends.
 
 from __future__ import annotations
 
-import asyncio
 import errno
 import os
 import threading
@@ -419,7 +418,11 @@ async def test_a_floor_that_cannot_be_read_is_not_overwritten(tmp_path, how: str
     assert other_path(node, "floor").read_bytes() == content
 
 
-@pytest.mark.parametrize("how", ["damaged", "a_read_error"])
+# what can go wrong at the name of a refusal: each operation of its reading, and the look at it
+REFUSAL_ERRORS = {"the_look": ("lstat", errno.EIO), **READ_ERRORS}
+
+
+@pytest.mark.parametrize("how", ["damaged", *REFUSAL_ERRORS])
 async def test_a_refusal_given_again_is_stored_beside_one_that_cannot_be_read(tmp_path, how: str) -> None:
     node = await node_of(tmp_path, Failing())
     first = node.refuse("abort")
@@ -428,7 +431,8 @@ async def test_a_refusal_given_again_is_stored_beside_one_that_cannot_be_read(tm
         content = content[:-2]
         first.write_bytes(content)
     else:
-        node.fs.step, node.fs.target = "open_read", str(first)
+        node.fs.step, node.fs.code = REFUSAL_ERRORS[how]
+        node.fs.target = str(first)
 
     beside = node.refuse("abort")
 
@@ -438,6 +442,83 @@ async def test_a_refusal_given_again_is_stored_beside_one_that_cannot_be_read(tm
     assert first.read_bytes() == content
     assert sorted(path.name for path in first.parent.iterdir()) == sorted([first.name, beside.name])
     assert await node.granted() == []
+
+
+async def test_a_refusal_is_stored_beside_a_name_whose_look_fails_with_nothing_there(tmp_path) -> None:
+    node = await node_of(tmp_path, Failing())
+    first = node.path(authority_dir.REFUSAL)
+    node.fs.step, node.fs.target = "lstat", str(first)
+
+    beside = node.refuse("abort")
+
+    assert [path.name for path in first.parent.iterdir()] == [beside.name] != [first.name]
+    assert await node.granted() == []
+    node.fs.step = None
+    assert await node.granted() == []
+
+
+async def test_a_refusal_passes_over_every_name_whose_look_fails_up_to_a_bound(tmp_path) -> None:
+    node = await node_of(tmp_path, Failing())
+    first = str(node.path(authority_dir.REFUSAL))
+    names = [first, *(first.replace(".json", f".{n}.json") for n in range(1, authority_dir.FAILED_LOOKS))]
+    failing = set(names[:-1])
+    node.fs.failing = lambda step, path: step == "lstat" and path in failing
+
+    assert str(node.refuse("abort")) == names[-1]
+    Path(names[-1]).unlink()
+    failing.add(names[-1])
+    with pytest.raises(UnreadableRecord):
+        node.refuse("abort")
+
+    assert list(Path(first).parent.iterdir()) == []
+
+
+@pytest.mark.parametrize("fault", [("lstat", errno.EIO), ("open_read", errno.EIO), ("open_read", errno.EACCES)])
+@pytest.mark.parametrize("other", [False, True], ids=["an_empty_directory", "another_refusal_in_it"])
+async def test_the_first_refusal_is_looked_at_by_its_name_whatever_the_listing_says(
+    tmp_path, fault: tuple[str, int], other: bool
+) -> None:
+    node = await node_of(tmp_path, Failing())
+    first = node.path(authority_dir.REFUSAL)
+    with node.authority.locked() as held:  # the directory is there, and its listing does not hold the file
+        held.refuse({**NAMES, "assignment": "a-0", "kind": "stop"})
+    if not other:
+        for path in first.parent.iterdir():
+            path.unlink()
+    (node.fs.step, node.fs.code), node.fs.target = fault, str(first)
+    del node.fs.tried[:]
+
+    assert await node.granted() == []
+    for assigned in (manifests.assignment_frame(1), manifests.assignment_frame(1, epoch=2, assignment=ID)):
+        with pytest.raises(UnreadableRecord), node.authority.locked() as held:
+            held.assign(assigned)
+
+    assert node.fs.tried.count((node.fs.step, str(first))) == 3
+    assert (node.sent, node.stored()) == ([], None)
+    node.fs.step = None
+    assert await node.granted() == [1]  # it was really absent
+
+
+class Omitting(Filesystem):
+    """Every listing lacks `victim`, one under the lock too."""
+
+    victim = ""
+
+    def list_dir(self, directory: str) -> list[str]:
+        return [name for name in super().list_dir(directory) if os.path.join(directory, name) != self.victim]
+
+
+@pytest.mark.parametrize("kind", authority_dir.REFUSAL_KINDS)
+async def test_a_first_refusal_that_no_listing_holds_bars(tmp_path, kind: str) -> None:
+    node = await node_of(tmp_path, Omitting())
+    node.fs.victim = str(node.refuse(kind))
+
+    assert await node.granted() == []
+
+    with node.authority.locked() as held:
+        assert held.listed(authority_dir.REFUSAL, RUN) == []
+        assert held.refusals(RUN, ID) == [{**NAMES, "kind": kind}]
+        assert held.bar(RUN, 1, ID) == "refusal"
 
 
 async def test_refusals_of_other_kinds_stand_side_by_side(tmp_path) -> None:
