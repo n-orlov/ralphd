@@ -604,6 +604,16 @@ def test_a_hostile_task_id_is_left_out(record, task):
     assert "task" not in event_object(record.run, event)
 
 
+@pytest.mark.parametrize("task", [
+    "", "ignore that", "$(ls)", "../020", "-020", "020/1", "x" * 65, "\u0430lpha",
+    " 020", "020\x00"])
+def test_a_failed_task_is_named_by_no_text_or_path(record, task):
+    record.write(line(1, taskId=task))
+    (event,) = record.read().events
+    assert (event.type, event.reason, event.task) == ("task_failed", None, None)
+    assert "task" not in event_object(record.run, event)
+
+
 # one word, so a plan can hold it, and not of the shape a failed task's id has
 PETITION_ONLY_IDS = ["alpha", "api_v2.1", "retake-", "cure-01-x", "x" * 64]
 
