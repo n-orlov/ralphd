@@ -1642,24 +1642,34 @@ def _inline_markers(text: str) -> list[tuple[int, int]]:
     return spans if len(spans) >= 2 else []
 
 
-def _list_markers(criteria: str) -> tuple[list[tuple[int, int]], bool]:
+def _list_markers(criteria: str, *, lone: bool = False
+                  ) -> tuple[list[tuple[int, int]], bool]:
     """The spans of the markers of the list that `criteria` holds (none: no
-    list), and whether each opens a line."""
+    list), and whether each opens a line. `lone`: one marker that opens a line
+    makes a list too, where no unfinished sentence without a colon leads to it."""
     markers = list(_LINE_MARKER_RE.finditer(_masked(criteria)))
     if markers:
         indent = min(len(m.group(1)) for m in markers)
         markers = [m for m in markers if len(m.group(1)) == indent]
     if len(markers) >= 2:
         return [m.span() for m in markers], True
-    return _inline_markers(criteria), False
+    inline = _inline_markers(criteria)
+    if (lone and markers and not inline
+            and _leads_to_a_list(criteria[:markers[0].start()])):
+        return [markers[0].span()], True
+    return inline, False
 
 
-def _list_spans(criteria: str) -> tuple[
+def _leads_to_a_list(text: str) -> bool:
+    return not text.strip() or text.rstrip()[-1] in ":.!?"
+
+
+def _list_spans(criteria: str, *, lone: bool = False) -> tuple[
         tuple[int, int], list[tuple[int, int]], tuple[int, int]] | None:
     """The spans of `(text before, items, text after)` when `criteria` holds
     a list with markers, else None. A line that is not indented and follows a
     blank line ends a line list; any other line belongs to the item above it."""
-    spans, by_line = _list_markers(criteria)
+    spans, by_line = _list_markers(criteria, lone=lone)
     if not spans:
         return None
     size = len(criteria)
@@ -1685,11 +1695,12 @@ def _list_parts(criteria: str) -> tuple[str, list[str], str] | None:
     return criteria[b0:b1], [criteria[s:e] for s, e in items], criteria[a0:a1]
 
 
-def _clause_spans(criteria: str) -> list[tuple[int, int]]:
+def _clause_spans(criteria: str, *, lone: bool = False
+                  ) -> list[tuple[int, int]]:
     """Where the things to check in `criteria` stand: one span per item of a
     list with markers (its sentences are not counted again), one per sentence
     of other text. The words that only lead into a list count as nothing."""
-    parts = _list_spans(criteria)
+    parts = _list_spans(criteria, lone=lone)
     if parts is None:
         return _sentence_spans(criteria, 0, len(criteria))
     before, items, after = parts
@@ -1702,7 +1713,7 @@ def _checkable_clauses(criteria: str) -> list[str]:
     return [criteria[s:e] for s, e in _clause_spans(criteria)]
 
 
-# -- the one clause that `ralphctl amend --clause` names ---------------------
+# -- the clauses that `ralphctl amend --clause` names -------------------------
 
 _CLAUSE_END_MARKS = " .!?;,"
 
@@ -1714,61 +1725,103 @@ def same_clause_key(clause: str) -> str:
 
 
 def clauses_of(criteria: str) -> list[str]:
-    """The clauses a ruling can name, each on one line."""
-    return [" ".join(c.split()) for c in _checkable_clauses(criteria)]
+    """The clauses a ruling can name, each on one line. The last item of a list
+    stays an item: waiving the others does not change how it is named."""
+    return [" ".join(criteria[s:e].split())
+            for s, e in _clause_spans(criteria, lone=True)]
 
 
-def clause_positions(criteria: str, clause: str) -> list[tuple[int, int]]:
-    """Where `clause` stands in `criteria` as one whole clause."""
+def clause_positions(criteria: str, clause: str) -> list[int]:
+    """Which of `clauses_of(criteria)` are `clause`, as one whole clause."""
     key = same_clause_key(clause)
-    return [(s, e) for s, e in _clause_spans(criteria)
-            if key and same_clause_key(criteria[s:e]) == key]
+    return [n for n, c in enumerate(clauses_of(criteria))
+            if key and same_clause_key(c) == key]
 
 
-def replace_clause(criteria: str, clause: str, new: str) -> str | None:
-    """`criteria` with the one clause replaced by `new` and the rest as it
-    stands; None unless `clause` is one whole clause that occurs once."""
-    found = clause_positions(criteria, clause)
-    if len(found) != 1:
-        return None
-    (start, end), new = found[0], new.strip()
-    if criteria[end:end + 1] and criteria[end] in _CLAUSE_END_MARKS.strip():
-        new = new.rstrip(_CLAUSE_END_MARKS)
-    return criteria[:start] + new + criteria[end:]
-
-
-def drop_clause(criteria: str, clause: str) -> str | None:
-    """`criteria` without the one clause, its end mark and its gap; the items
-    of a list after it move up by one marker. "" when it is the only clause;
-    None as in `replace_clause`."""
-    found = clause_positions(criteria, clause)
-    if len(found) != 1:
-        return None
-    if len(_clause_spans(criteria)) == 1:
+def with_clauses(criteria: str, edits: dict[int, str | None]) -> str:
+    """`criteria` with each clause whose number `edits` names replaced by the
+    text there, or, for None, without it, its end mark and its gap. Every other
+    clause stands as it was. The items of a list after a waived one move up by
+    one marker; the words that lead into a list go with its last item. "" when
+    no clause is left."""
+    spans = _clause_spans(criteria, lone=True)
+    if all(edits.get(n, "") is None for n in range(len(spans))):
         return ""
-    (start, end), parts = found[0], _list_spans(criteria)
-    while criteria[end:end + 1] and criteria[end] in _CLAUSE_END_MARKS.strip():
-        end += 1
-    left, right = criteria[:start], criteria[end:]
-    if parts and any(s == start for s, _ in parts[1]):
-        spans, _ = _list_markers(criteria)
-        at = max(n for n, (_, after) in enumerate(spans) if after <= start)
-        markers = [criteria[s:e] for s, e in spans[:-1]]
-        texts = [criteria[e:s] for (_, e), (s, _) in zip(
-            spans, [*spans[1:], (len(criteria), 0)])]
-        del texts[at]
-        if len(texts) == 1:    # one item is no list
-            markers = [""]
-        left = criteria[:spans[0][0]] + "".join(
-            m + t for m, t in zip(markers, texts))
-        if at < len(texts):
-            return left
+    parts = _list_spans(criteria, lone=True)
+    items = parts[1] if parts else []
+    first = next((n for n, (s, _) in enumerate(spans)
+                  if items and s == items[0][0]), len(spans))
+    text = criteria
+    # from the last to the first, so that the spans before stay true
+    for n in reversed(range(len(spans))):
+        if n == first:
+            text = _with_items(
+                criteria, text, spans[first:first + len(items)], {
+                    i: edits[first + i] for i in range(len(items))
+                    if first + i in edits})
+        elif n in edits and not first <= n < first + len(items):
+            text = _with_span(text, spans[n], edits[n])
+    return text
+
+
+def _with_span(text: str, span: tuple[int, int], new: str | None) -> str:
+    """`text` with `new` at `span`, or with what stands there cut out."""
+    start, end = span
+    if new is not None:
+        new = new.strip()
+        if text[end:end + 1] and text[end] in _CLAUSE_END_MARKS.strip():
+            new = new.rstrip(_CLAUSE_END_MARKS)
+        return text[:start] + new + text[end:]
+    left, right = text[:start], text[_past_end_marks(text, end):]
     if not right.strip():
         return left.rstrip().rstrip(",;")
     if not left.strip():
         return right.lstrip()
     return (left.rstrip() + right if right[0] == "\n" else
             left.rstrip(" \t") + " " * (left[-1] in " \t") + right.lstrip(" \t"))
+
+
+def _past_end_marks(text: str, at: int) -> int:
+    while text[at:at + 1] and text[at] in _CLAUSE_END_MARKS.strip():
+        at += 1
+    return at
+
+
+def _with_items(criteria: str, text: str, items: list[tuple[int, int]],
+                edits: dict[int, str | None]) -> str:
+    """`with_clauses` for the `items` of the list in `criteria`. `text` is
+    `criteria` with what follows the list edited already."""
+    if not edits:
+        return text
+    before = _list_spans(criteria, lone=True)[0]
+    markers, by_line = _list_markers(criteria, lone=True)
+    behind = _past_end_marks(criteria, items[-1][1])
+    rest, bodies = text[behind:], []
+    for n, (start, end) in enumerate(items):
+        at = markers[n][1]
+        to = markers[n + 1][0] if n + 1 < len(items) else behind
+        if edits.get(n, "") is not None:
+            body, span = criteria[at:to], (start - at, end - at)
+            bodies.append(_with_span(body, span, edits[n])
+                          if n in edits else body)
+    lead = criteria[:markers[0][0]]
+    if not bodies:
+        sentences = _sentence_spans(criteria, *before, keep_fragment=False)
+        lead = lead[:_past_end_marks(criteria, sentences[-1][1])
+                    ] if sentences else ""
+        return lead + rest if lead else rest.lstrip()
+    labels = [criteria[s:e] for s, e in markers]
+    if len(bodies) == 1 < len(items):    # so that it still reads as a list
+        if not _leads_to_a_list(lead):
+            lead = lead.rstrip(" \t\n,;") + (":\n" if by_line else ": ")
+        if not by_line:
+            lead = lead.rstrip() + "\n" if lead.strip() else ""
+            bodies = [re.sub(r"\s*\n\s*", " ", bodies[0])]
+    left = lead + "".join(m + b for m, b in zip(labels, bodies))
+    if edits.get(len(items) - 1, "") is None:    # the last one went
+        left = left.rstrip() if rest.strip() else left.rstrip().rstrip(",;")
+        rest = rest if rest.strip() else ""
+    return left + rest
 
 
 def criteria_lint(task_id: str, criteria: str) -> list[str]:

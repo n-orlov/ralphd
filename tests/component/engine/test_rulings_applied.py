@@ -8,7 +8,6 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-import os
 
 import pytest
 
@@ -74,6 +73,10 @@ class Ruled(ParkedRun):
         said = json.loads(self.cli("--json", "amend", self.id, "001",
                                    *argv, *named))
         return said["file"]
+
+    def on_approach(self, number: int) -> None:
+        self.sup._approach = number
+        self.sup.run.update_status(approach=number)
 
     def boundary(self) -> None:
         self.sup._apply_operator_status_rulings()
@@ -172,6 +175,48 @@ def test_waiving_the_clause_that_is_left_settles_the_task(run_of, status):
     assert run.amend(*argv) == file      # a repeat, although the task is skipped
 
 
+LISTS = {
+    "a list": ["Done when:\n1. {}.\n2. {}.", "It opens offline",
+               "It holds ten rows"],
+    "items of two sentences": ["Done when:\n- {}.\n- {}.", "It opens. It closes",
+                               "It holds rows. They are ten"],
+    "a list in a sentence": ["Done when (a) {}, (b) {}.", "it opens offline",
+                             "it holds ten rows"],
+    "sentences": ["{}. {}.", "It opens offline", "It holds ten rows"],
+}
+
+
+@pytest.mark.parametrize("pause", ["together", "one by one"])
+@pytest.mark.parametrize("last", [0, 1], ids=["first left", "second left"])
+@pytest.mark.parametrize("text,one,two", LISTS.values(), ids=LISTS)
+@pytest.mark.parametrize("status", ["petitioned", "failed"])
+def test_waiving_every_clause_settles_the_task(
+        run_of, status, text, one, two, last, pause):
+    """Whether the engine takes the commands in one pass or in two."""
+    run = run_of(status, criteria=text.format(one, two), **DEFERRED)
+    clauses = [two, one] if last == 0 else [one, two]
+    run.amend("--clause", clauses[0], "--waive", "no viewer")
+    if pause == "one by one":
+        run.boundary()
+        assert run.row["status"] == "pending"
+    elif status == "petitioned":    # an open petition takes one ruling
+        doc = run.doc
+        doc["petitions"].append(petition("P2"))
+        run.sup.run.write_tasks(doc)
+    file = run.amend("--clause", clauses[1], "--waive", "no rows",
+                     petition="P2" if pause == "together" else None)
+    if pause == "one by one":
+        doc = run.doc    # it failed again meanwhile
+        doc["tasks"][0]["status"] = "failed"
+        run.sup.run.write_tasks(doc)
+    run.boundary()
+    assert not run.events("amendment.refused")
+    assert (run.row["status"], run.row["waivedBy"]) == ("skipped", file)
+    assert not set(DEFERRED) & set(run.row)
+    assert run.runnable() == ["002"]
+    assert len(run.told()) == 2
+
+
 def test_a_waived_task_is_settled_for_every_gate_and_view(run_of):
     run = run_of("failed", phase="one")
     doc = run.doc
@@ -254,6 +299,28 @@ def test_an_older_task_with_two_open_petitions_waits_for_the_last_ruling(run_of)
     assert run.row["successCriteria"] == "It opens online. " + ONE_LEFT
     assert [p["state"] for p in run.doc["petitions"]] == [
         "clause-replaced", "as-written"]
+
+
+def test_a_new_clause_does_not_hide_the_one_behind_it(run_of):
+    """Both were checked against the criteria as they were."""
+    run = run_of("failed")
+    run.amend("--clause", "The export opens offline",
+              "It opens: (1) online (2) at once")
+    run.amend("--clause", ONE_LEFT, "--waive", "no rows")
+    run.boundary()
+    assert run.row["successCriteria"] == "It opens: (1) online (2) at once."
+    assert not run.events("amendment.refused")
+
+
+def test_a_clause_that_an_earlier_ruling_took_is_gone(run_of):
+    run = run_of("failed")
+    run.amend("--clause", ONE_LEFT, "--waive", "no rows")
+    state.write_amendment(run.config, "001", "no", approach=1, waive=True,
+                          clause=ONE_LEFT)
+    run.boundary()
+    assert run.row["successCriteria"] == "The export opens offline."
+    [refused] = run.events("amendment.refused")
+    assert "no longer hold the clause" in refused["reason"]
 
 
 def test_two_rulings_that_wait_are_applied_in_their_order(run_of):
@@ -465,25 +532,66 @@ def test_a_petition_of_something_else_is_refused(run_of, named, tid, approach):
     assert named in refused["reason"]
 
 
-@pytest.mark.parametrize("late", [True, False])
-@pytest.mark.parametrize("kw", [{}, {"waive": True}, {"status": "skipped"}],
-                         ids=["text", "waive", "status"])
-def test_a_ruling_for_an_approach_that_was_over_is_refused(run_of, kw, late):
-    """One made while its approach was in force had its time: it is left alone."""
-    run = run_of("petitioned", petition(approach=2))
-    over = run.root / "approaches" / "01"
-    over.mkdir(parents=True)
-    (over / "tasks.json").write_text("{}")
-    state.write_amendment(run.config, "001", "for approach 1", approach=1, **kw)
-    [made] = state.amendment_entries(run.config)
-    moment = made["tsEpoch"] + (-5 if late else 5)
-    os.utime(over / "tasks.json", (moment, moment))
-    run.sup._approach = 2
-    before = run.doc
+@pytest.mark.parametrize("form,status", [
+    *((form, status) for form in FORMS for status in ("petitioned", "failed")),
+    ("status", "petitioned")])
+def test_a_ruling_for_an_approach_that_is_over_is_refused_once(
+        run_of, form, status):
+    """It was made in time, and the run replanned before it was applied."""
+    run = run_of(status)
+    run.on_approach(1)
+    file = run.amend(*{**FORMS, "status": (
+        ["--status", "skipped", "no"],)}[form][0])
+    run.on_approach(2)
+    doc = run.doc
+    if status == "petitioned":
+        doc["petitions"][0]["approach"] = 2
+        run.sup.run.write_tasks(doc)
+    for _ in range(2):
+        run.boundary()
+        run.boundary()
+        run.restart()
+    assert run.doc == doc and run.told() == []
+    [refused] = run.events("amendment.refused")
+    assert refused["file"] == file
+    assert "approach 1, which is over" in refused["reason"]
+    assert run.wakes_for("ruling_refused") == ["001"]
+    assert "refused: " + refused["reason"] in run.cli("amend", run.id, "--list")
+    assert refused["reason"] in run.cli("status", run.id)
+
+
+@pytest.mark.parametrize("to", ["001", "002"])
+@pytest.mark.parametrize("seen", [True, False], ids=["refused", "not seen"])
+def test_repointed_into_the_plan_in_force_it_is_applied(run_of, to, seen):
+    """Also to the same id, which is another task there."""
+    run = run_of("failed")
+    run.on_approach(1)
+    run.amend(*FORMS["text"][0])
+    run.on_approach(2)
+    doc = run.doc
+    doc["tasks"][1].update(status="failed", dependsOn=[])
+    run.sup.run.write_tasks(doc)
+    if seen:
+        run.boundary()
+    run.cli("amend", run.id, "--repoint", "1", "--to", to)
     run.boundary()
-    assert run.doc == before
-    assert ["approach 1, which is over" in e["reason"]
-            for e in run.events("amendment.refused")] == [True] * late
+    run.restart()
+    run.boundary()
+    task = next(t for t in run.doc["tasks"] if t["id"] == to)
+    assert (task["status"], task["successCriteria"]) == ("pending", NEW)
+    assert [(r["task"], r["approach"]) for r in run.doc["rulings"]] == [(to, 2)]
+    assert len(run.events("amendment.refused")) == seen
+
+
+def test_a_ruling_for_an_approach_to_come_waits_for_it(run_of):
+    run = run_of("failed")
+    run.on_approach(1)
+    run.amend(*FORMS["text"][0], "--approach", "2")
+    run.boundary()
+    assert run.row["status"] == "failed" and not run.events("amendment.refused")
+    run.on_approach(2)
+    run.boundary()
+    assert run.row["successCriteria"] == NEW
 
 
 def test_a_refused_status_ruling_does_not_come_back_later(run_of):

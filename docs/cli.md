@@ -2714,7 +2714,8 @@ with `--clause`, the clause. For a task with an open petition a command without
 `--petition` is refused, and prints itself with the right id, ready to run.
 
 **`--clause`** takes one whole clause of the task's criteria: an item of a
-marked list, or else a sentence. White space and the mark at its end do not
+marked list, or else a sentence. Waiving the other items leaves the last one an item,
+named as before. White space and the mark at its end do not
 count; everything else does. The clause must occur there once. Otherwise the
 command prints the task's clauses and records nothing.
 
@@ -2804,8 +2805,11 @@ orphaning D.11 escalates to the operator has a one-command fix rather than a
 text editor. Goes through `engine.state.repoint_amendment` — the same file's
 `task:` header line is rewritten in place and the file itself is renamed
 (`NNN-<old-target>.md` → `NNN-<new-target>.md`, same `NNN`) — never a second
-writer alongside `write_amendment`; `mode:`/`status:`/`approach:`/`clause:`/`ts:`
-and the ruling text are all untouched.
+writer alongside `write_amendment`; `mode:`/`status:`/`clause:`/`ts:`
+and the ruling text are untouched. With `--to` the ruling is bound to the approach
+in force (or `--approach N`), whose plan holds the new target. A ruling that the
+engine refused is checked anew at its new target, under a new file name
+(`NNN-<target>_2.md`) when the target keeps the id.
 
 A ruling that was applied cannot be re-pointed: record a new one (exit `2`, nothing
 changed). Any other can, also one that answers a petition. A petition belongs to
@@ -2935,8 +2939,9 @@ only record the run has.
 <a id="a-refusal-the-engine-makes-later"></a>**A refusal the engine makes later.**
 The engine checks every ruling again when it applies it, because the run can have
 moved on since. It refuses one for a petition that is closed or about another task,
-one that does not name the open petition of its task, one that was made after its
-approach was over, one for a task that left the plan or for a clause that is gone,
+one that does not name the open petition of its task, one for an approach that is
+over, also when it was given in time and the run replanned before it was applied,
+one for a task that left the plan or for a clause that is gone,
 a `--reopen` of a task in another state, and a `--status` that the task's status does
 not allow. A refused ruling changes nothing: the petition stays open, no judge is
 shown the ruling, and an earlier ruling on the task stands. The engine emits one
@@ -2952,7 +2957,7 @@ number): a later ruling that takes effect (`task.reopened`,
 `amendment_status_applied` or `task.un_reopened`, which carry the ruling `file`)
 ends the warning for good; an older ruling applied
 after a later one was refused does not end the later one's warning. The refusal
-is final: to have the ruling after all, give it again.
+is final: to have the ruling after all, give it again, or `--repoint` it.
 
 `ralphctl amend <run-id> --list`
 shows a recorded status ruling as `status  -> <status> (<reason>)` in the

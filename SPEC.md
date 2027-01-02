@@ -5561,8 +5561,8 @@ does.
 `state.apply_amendment_rulings` takes every form but `--status`, oldest first, to a
 `failed`, `petitioned` or `skipped` task, at each worker and review step boundary and
 at the start, before the resume decides anything. New criteria (`replace`,
-`reopen`), one clause changed or waived (`plan_ingestion.replace_clause`,
-`drop_clause`) and `as-written` set the task `pending`, `validationAttempts` to `0`
+`reopen`), one clause changed or waived (`plan_ingestion.with_clauses`) and
+`as-written` set the task `pending`, `validationAttempts` to `0`
 (the spent count kept as `priorValidationAttempts`), drop `failureKind`,
 `tierLadderExhausted` and `waivedBy`, and move `successCriteria`,
 `criteriaFingerprint` and `criteriaOfRecord` together. A `waive`, and a
@@ -5576,10 +5576,14 @@ ruled on. The events follow the write: `task.reopened`, or
 second time. What a death left undone after the write, the event or the release of the
 park, the next start makes good from that record (`_make_rulings_good`).
 
+Rulings on single clauses that wait together are applied to the text they were all
+checked against, so none of them hides the clause of another. The last item of a
+list stays an item when the others are waived, and is named as before.
+
 The binding is checked again (`petitions.answered_by`). A ruling is refused for good,
 with one `amendment.refused` and nothing else, when its petition is closed, unknown
-or about another task, when it does not name the open petition of its task, when it
-was made after its approach was over, when its task left the plan, when its clause no
+or about another task, when it does not name the open petition of its task, when its
+approach is over, whenever it was made, when its task left the plan, when its clause no
 longer stands in the criteria once, and when `--reopen` or `--status` finds the task
 in a state that it does not take. It is left out of every prompt and settles nothing. A ruling that fits but
 finds its task in another state waits; until then it is text for the judges and the
@@ -9129,7 +9133,8 @@ directory, so two at a time get two files. Text that breaks a rule of the plan's
 lint is recorded, with a printed note. `--repoint` moves any ruling but one that was
 applied. At its new target it answers that task's open petition, which
 `--petition` has to name, or none: the petition it answered before stays open, and
-the command says so. A `--clause` ruling moves to the wave, or to a task that has
+the command says so; its `approach:` becomes the approach in force, and a file that
+the engine refused gets a new name, so that it is checked anew. A `--clause` ruling moves to the wave, or to a task that has
 its clause once; of tasks, a `--status` ruling takes only a `petitioned` one.
 
 `retry` targets a **degraded** run — `health: degraded` with a populated

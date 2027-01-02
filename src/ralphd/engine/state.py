@@ -3573,7 +3573,9 @@ def add_amendment(config_root: Path, task_id: str, text: str, *,
 
 
 def repoint_amendment(config_root: Path, seq: int, new_target: str,
-                      petition: str | None = None) -> str:
+                      petition: str | None = None,
+                      approach: int | None = None,
+                      refused: Collection[str] = ()) -> str:
     """The caller holds `amendments_lock`.
 
     Task 021 (D.12, #196): re-address an ALREADY-RECORDED ruling (found
@@ -3586,9 +3588,12 @@ def repoint_amendment(config_root: Path, seq: int, new_target: str,
 
     Rewrites the fixed header's `task:` line in place, and the `petition:`
     line to `petition`, the one of the new target that the ruling answers
-    (none: the line goes, for a petition belongs to one task). Mode, status,
-    approach, clause, ts and the body text are untouched. The file is renamed, so that
-    its own name (`NNN-<task-id>.md`) stays truthful about what
+    (none: the line goes, for a petition belongs to one task), and the
+    `approach:` line to `approach`, whose plan holds the new target (None:
+    the line stays). Mode, status, clause, ts and the body text are untouched.
+    The file is renamed, so that its own name (`NNN-<task-id>.md`, or
+    `NNN-<task-id>_2.md` where the engine refused the file of that name) stays
+    truthful about what
     `amendment_entries()['taskId']` will report for it -- the SEQ number
     never changes, only the target. Raises `FileNotFoundError` naming
     `seq` when no amendment file with that sequence number exists (the
@@ -3607,12 +3612,15 @@ def repoint_amendment(config_root: Path, seq: int, new_target: str,
     raw = old_path.read_text(errors="replace")
     header, sep, body = raw.partition("\n\n")
     new_lines = []
-    replaced = False
+    replaced = moved = False
     for line in header.splitlines():
         key, _, val = line.partition(":")
         if key.strip() == "task":
             new_lines.append(f"task: {new_target}")
             replaced = True
+        elif key.strip() == "approach" and approach is not None:
+            moved = val.strip() != str(approach)
+            new_lines.append(f"approach: {approach}")
         elif key.strip() not in ("petition", "binds"):
             new_lines.append(line)
     if not replaced:
@@ -3623,6 +3631,12 @@ def repoint_amendment(config_root: Path, seq: int, new_target: str,
         new_lines.append(f"binds: {AMENDMENT_BINDS_TASK}")
     new_header = "\n".join(new_lines)
     new_fname = f"{seq:03d}-{new_target}.md"
+    # A file that the engine refused (or refuses just now: its approach is
+    # over) is never looked at again, so the ruling needs another name.
+    spent, n = {*refused, *([old_path.name] if moved else ())}, 1
+    while new_fname in spent:
+        n += 1
+        new_fname = f"{seq:03d}-{new_target}_{n}.md"
     atomic_write(adir / new_fname, new_header + sep + body)
     if old_path.name != new_fname:
         old_path.unlink()
@@ -4259,23 +4273,14 @@ def untold_rulings(run: "RunDir") -> list[dict]:
     return [r for r in records if r["file"] not in told]
 
 
-def _approach_refusal(run_root: Path, entry: dict,
-                      approach: int | None) -> str | None:
+def _approach_refusal(entry: dict, approach: int | None) -> str | None:
     """None for a ruling on the approach in force, "" for one that is not
-    looked at: it was made for an approach to come, or while the one it names
-    was still in force. Else why it is refused: it came too late."""
+    looked at yet: it was made for an approach to come. Else why it is refused:
+    its approach is over."""
     made_for = entry.get("approach")
     if made_for is None or approach is None or made_for == approach:
         return None
     if made_for > approach:
-        return ""
-    try:
-        over = stat_in_run_dir(
-            run_root, f"approaches/{made_for:02d}/tasks.json").st_mtime
-    except OSError:
-        return ""
-    made = entry.get("tsEpoch")
-    if made is None or made <= over:
         return ""
     return (f"it was made for approach {made_for}, which is over: the run is "
             f"on approach {approach}")
@@ -4309,7 +4314,7 @@ def apply_amendment_status_rulings(run: "RunDir", config_root: Path,
                    None)
         record = {"taskId": e["taskId"], "status": e["status"],
                   "previous": now, "applied": False, "file": e["file"]}
-        late = _approach_refusal(run.root, e, approach)
+        late = _approach_refusal(e, approach)
         if late == "":
             continue
         if not e.get("binds") and older is None:
@@ -4345,24 +4350,31 @@ def reopen_applied_files(run_root: Path) -> set[str]:
         run_root, types=(TASK_REOPENED_EVENT,)) if ev.get("file")}
 
 
-def _ruled_criteria(entry: dict, criteria: str) -> tuple[str, str]:
-    """`(the criteria after the ruling, why it is refused)`. "" as the criteria
-    means that nothing is left to do: the task is waived."""
+def _ruled_criteria(entry: dict, criteria: str,
+                    edited: tuple[str, dict]) -> tuple[str, str, tuple]:
+    """`(the criteria after the ruling, why it is refused, `edited` after it)`.
+    "" as the criteria means that nothing is left to do: the task is waived.
+
+    `edited` is what rulings on single clauses made of the criteria in this
+    pass: the text they began with and their edits of it. Each was checked
+    against that text, so its clause is looked for there, whatever the others
+    did to the text around it."""
     mode, text = entry["mode"], (entry.get("text") or "").strip()
     if mode == AMENDMENT_MODE_WAIVE:
-        return "", ""
+        return "", "", ()
     if mode == AMENDMENT_MODE_AS_WRITTEN:
-        return criteria, ""
-    if mode in (AMENDMENT_MODE_CLAUSE, AMENDMENT_MODE_CLAUSE_WAIVE):
-        clause = str(entry.get("clause") or "")
-        new = (plan_ingestion.drop_clause(criteria, clause)
-               if mode == AMENDMENT_MODE_CLAUSE_WAIVE
-               else plan_ingestion.replace_clause(criteria, clause, text))
-        if new is None:
-            return "", (f"the criteria no longer hold the clause {clause!r} "
-                        "as one whole clause, once")
-        return new, ""
-    return text, "" if text else "it holds no criteria"
+        return criteria, "", edited
+    if mode not in (AMENDMENT_MODE_CLAUSE, AMENDMENT_MODE_CLAUSE_WAIVE):
+        return text, "" if text else "it holds no criteria", ()
+    clause = str(entry.get("clause") or "")
+    for base, edits in (edited, (criteria, {})):
+        found = plan_ingestion.clause_positions(base, clause)
+        if len(found) == 1 and found[0] not in edits:
+            edits = {**edits, found[0]: None if mode ==
+                     AMENDMENT_MODE_CLAUSE_WAIVE else text}
+            return plan_ingestion.with_clauses(base, edits), "", (base, edits)
+    return "", (f"the criteria no longer hold the clause {clause!r} "
+                "as one whole clause, once"), ()
 
 
 def apply_amendment_rulings(run: "RunDir", config_root: Path, *,
@@ -4383,7 +4395,7 @@ def apply_amendment_rulings(run: "RunDir", config_root: Path, *,
     the earlier ones made of it.
 
     The binding is checked again here. A ruling for a petition that is closed,
-    that is not named, or that is about another task, for an approach that was
+    that is not named, or that is about another task, for an approach that is
     over, for a task outside the plan or for a clause that is gone is refused
     for good: an `amendment.refused` event and nothing else. So is `--reopen` of
     a task in another state. Any other form on such a task waits, and binds the
@@ -4410,13 +4422,14 @@ def apply_amendment_rulings(run: "RunDir", config_root: Path, *,
     applied: list[dict] = []
     results: list[dict] = []
     moved: set[str] = set()
+    edited: dict[str, tuple] = {}
     for e in waiting:
         tid, mode = str(e["taskId"]), e["mode"]
         again = mode in (AMENDMENT_MODE_REOPEN, AMENDMENT_MODE_AS_WRITTEN)
         if (mode in (AMENDMENT_MODE_REPLACE, AMENDMENT_MODE_WAIVE)
                 and e.get("binds") != AMENDMENT_BINDS_TASK):
             continue
-        why = _approach_refusal(run.root, e, approach)
+        why = _approach_refusal(e, approach)
         if why == "":
             continue
         task, answers, new = tasks.get(tid), [], ""
@@ -4431,7 +4444,9 @@ def apply_amendment_rulings(run: "RunDir", config_root: Path, *,
                 continue
         if not why:
             old = task.get("successCriteria")
-            new, why = _ruled_criteria(e, old if isinstance(old, str) else "")
+            old_text = old if isinstance(old, str) else ""
+            new, why, edits = _ruled_criteria(
+                e, old_text, edited.get(tid) or (old_text, {}))
         results.append({"file": e["file"], "taskId": tid, "applied": not why,
                         "previous": task and current, "reason": why or "",
                         "mode": mode, "status": current})
@@ -4447,12 +4462,14 @@ def apply_amendment_rulings(run: "RunDir", config_root: Path, *,
         else:
             task.update(status="skipped", **{WAIVED_BY_FIELD: e["file"]})
             end_deferral(task)
+            edits = ()
         if new and new != old:
             task["successCriteria"] = task["criteriaOfRecord"] = new
             task["criteriaFingerprint"] = hashlib.sha256(
                 new.encode("utf-8")).hexdigest()
         disposition = (_DISPOSITIONS[mode] if task["status"] == "pending"
                        else _DISPOSITIONS[AMENDMENT_MODE_WAIVE])
+        edited[tid] = edits
         applied.append(_record_ruling(
             data, e, task, previous=current, disposition=disposition,
             answers=answers, old=old))

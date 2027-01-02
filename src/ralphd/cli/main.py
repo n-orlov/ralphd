@@ -9475,7 +9475,8 @@ def _amend_lint(args, ruling: dict, text: str, basis: _AmendBasis) -> list[str]:
     if ruling.get("clause") is not None:
         criteria = basis.task["successCriteria"]
         old = plan_ingestion.criteria_lint(args.task_id, criteria)
-        text = plan_ingestion.replace_clause(criteria, ruling["clause"], text)
+        [at] = plan_ingestion.clause_positions(criteria, ruling["clause"])
+        text = plan_ingestion.with_clauses(criteria, {at: text})
     found = [f for f in plan_ingestion.criteria_lint(args.task_id, text)
              if f not in old]
     if found:
@@ -9725,7 +9726,10 @@ def _amend_repoint(args) -> None:
     answers = petition and petition["id"]
     try:
         with amendments_lock(cdir):
-            fname = repoint_amendment(cdir, args.repoint, new_target, answers)
+            fname = repoint_amendment(
+                cdir, args.repoint, new_target, answers,
+                _amend_resolve_approach(args) if args.to else None,
+                refused_amendment_rulings(run_root(args.run_id)))
     except FileNotFoundError as e:
         die(2, str(e))
     target_desc = "the wave" if args.wave else f"task {new_target}"
