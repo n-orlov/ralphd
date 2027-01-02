@@ -8,9 +8,10 @@ is the one at which the link's whole credit pool drains in half a heartbeat dead
 and at this size a busy machine carries them, so what is judged is the link and not the machine's CPU. Nine of
 the ten places are held by downloads, idle followers, clients that stopped reading and calls whose `cancel` is
 not answered yet, while events of 1 KiB and commands flow at half that rate, in each direction. Those that
-flowed while the places were being taken are committed before the judged time begins. The clients that
-stopped reading hold all the credit that is lent, so a download that is read gets its own frame at a time:
-a worker has at most 32 events on the way, which reach half the rate only past little data.
+flowed while the places were being taken are committed, and the commands answered, before the judged time
+begins. The clients that stopped reading hold all the credit that is lent, so a download that is read gets
+its own frame at a time: a worker has at most 32 events on the way, which reach half the rate only past
+little data.
 
 The worker's address space keeps a wide margin under its limit, with every call of the link on it.
 
@@ -145,7 +146,7 @@ def position(one: Stack) -> int:
 
 
 class Flow:
-    """The events and the commands, each let out at its rate from the time the flow began."""
+    """The events and the commands, each let out at its rate since the flow began or resumed, none while held."""
 
     def __init__(self, one: Stack, clock: Any) -> None:
         self.one = one
@@ -156,6 +157,7 @@ class Flow:
         self.allowed = self.first  # the events let out
         self.held = False
         self.events_began = self.began
+        self.commands_began, self.commands_first = self.began, 0
         self.samples: list[tuple[float, int, int]] = []  # when, the events let out and those committed
 
     def step(self) -> None:
@@ -164,7 +166,8 @@ class Flow:
         if allowed != self.allowed:  # a write of the file the engine reads, so only when it says more
             self.one.allow(allowed)
             self.allowed = allowed
-        while len(self.commands) < (now - self.began) * COMMAND_RATE:
+        due = 0 if self.held else (now - self.commands_began) * COMMAND_RATE
+        while len(self.commands) - self.commands_first < due:
             self.commands.append(asyncio.create_task(
                 command(self.one.api, "release", f"release-{len(self.commands)}", "x" * COMMAND_BYTES)
             ))
@@ -173,6 +176,8 @@ class Flow:
 
     def resume(self) -> None:
         self.held, self.first, self.events_began = False, self.allowed, self.clock.monotonic()
+        # neither pace makes up for the time before: what fell due then is not let out into the judged window
+        self.commands_began, self.commands_first = self.events_began, len(self.commands)
 
     async def until(self, there: Callable[[float], Any], what: str) -> Any:
         """Let the flow run until `there` of the time gives something."""
@@ -264,6 +269,9 @@ async def starved(one: Stack, relay: PacedRelay, properties: list, judging: Any)
         # what waited while the places were taken would count in the window as well
         flow.held = True
         await flow.until(lambda now: position(one) >= flow.allowed or None, "the events to catch up")
+        await flow.until(
+            lambda now: all(sent.done() for sent in flow.commands) or None, "the commands sent to be answered"
+        )
         flow.resume()
 
         def taken() -> None:
