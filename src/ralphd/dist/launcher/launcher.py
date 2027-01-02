@@ -103,6 +103,7 @@ from typing import Any, NamedTuple
 
 from ralphd.dist.lock import LockState, RunLock, process_holds_lock, read_lock, try_lock_file
 from ralphd.dist.protocol import codec, engine_records, launcher_wire, private, seam, upgrade
+from ralphd.dist.protocol.authority_dir import AUTHORITY_DIR
 from ralphd.dist.protocol.clock import Clock
 from ralphd.dist.protocol.durable import (
     REAL,
@@ -311,6 +312,7 @@ class Launcher:
             effects = os.path.join(self.run_root, EFFECTS_DIR)
             self.fs.make_dir(states)
             self.fs.make_dir(effects)
+            self.fs.make_dir(os.path.join(self.run_root, AUTHORITY_DIR), 0o700)  # closed (P.6)
             with os.scandir(effects) as entries:
                 of_assignments = [entry.path for entry in entries if entry.is_dir()]
             parents = (os.path.dirname(states), self.run_root, os.path.dirname(self.run_root))

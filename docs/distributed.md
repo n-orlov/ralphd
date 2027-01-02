@@ -691,8 +691,8 @@ others [`private_directories`]:
 | Process | Directories |
 |---|---|
 | controller | the one of `catalogue`, the one of `admin_socket`, the journal's (`journal_dir`), the mark's (`marks_dir`) |
-| worker | `state_dir` itself, `run_root` itself, the one of `launcher_socket` |
-| launcher | the one of `socket`, `run_root` itself |
+| worker | `state_dir` itself, `run_root` itself, `<run root>/.launcher/authority`, the one of `launcher_socket` |
+| launcher | the one of `socket`, `run_root` itself, `<run root>/.launcher/authority` |
 
 A start that finds one of them open to group or others (any of the mode bits `077`), or owned by another
 user, is refused `directory_not_private`, naming it, before it opens anything: no lock file, catalogue,
@@ -1377,6 +1377,45 @@ suspension is seen within 5 seconds after the wake.
 Intervals inside one process (heartbeats, backoff, retransmission) stay on the monotonic seconds. No
 other module of `ralphd.dist` reads a clock that did not already before the journal, which
 `tests/unit/test_dist_clock_readers.py` holds.
+
+### The authority directory
+
+`<run root>/.launcher/authority/` is what a node's worker and launcher both decide a launch by
+(`ralphd.dist.protocol.authority_dir`). It is closed like the other directories a service keeps, and
+nothing of it is in a run's directory, which the run itself can write: a file there decides nothing here
+[`authority_outside_run`]. Each file is one canonical record, replaced whole and durably. `<r>` is the
+SHA-256 of the run id and `<a>` that of the assignment id.
+
+| File | Holds |
+|---|---|
+| `lock` | the authority lock, a `flock` |
+| `assignments/<r>/<a>.json` | an assignment: its run, id, job, epoch, node, installation, catalogue, generation, payload and digest |
+| `permits/<a>.json` | the permit of an assignment: run, epoch, id, request number, state (`asked`, `committed`, `consumed`, `revoked`) and the reason of `revoked` |
+| `refusals/<r>/<a>.json` | a refusal of one assignment: run, epoch, id and kind (`verdict`, `abort`, `stop`) |
+| `fences/<r>.json` | the highest epoch of the run that a verdict or an abort ended |
+| `floors/<r>.json` | the lowest epoch that may still write into the run's directory |
+| `retirement.json` | the retirement of the installation, with the list of stops |
+
+A record says the names that its place is made of, and one that says others is damaged. Only "not found"
+is an absence: a file that cannot be read, or that its fields refuse, bars what it could bar and is not
+overwritten by a reading. What is read is made durable before anything rests on it, so a file whose
+directory sync failed after the rename decides nothing until a sync succeeds.
+
+The authority lock is held from the check that decides until the write in this directory that rests on
+it, and every creation and replacement of a file here but a floor takes it. Only a listing under that
+lock shows that a file is absent, since a listing beside a replacement can miss the file; a file whose
+name is known is looked at by its name. The floor is written under the run's lock and is looked at by its
+name.
+
+The **fence** of a run is the highest epoch of it that is known to be over: the higher of its stored
+fence and one below the epoch of each assignment stored for it. So the one atomic write of an assignment
+of epoch n raises the fence to n-1. An assignment that is stored already is answered again and left as it
+is; another one at or below the fence is refused, with nothing written [`epoch_floor`]. A worker that
+keeps this directory stores an assignment there before its own record, needs no record of the epoch
+before, and owes a stop to every lower epoch of the run whose record holds no completion tuple, from that
+write on. No process of the product keeps it yet: a worker still checks a resumed assignment's
+predecessor as [below](#the-workers-records), and nothing is launched by these files. The launcher makes
+the directory where it starts, and `--init` of the worker where it is missing.
 
 ### The run-dir lock
 
@@ -3534,6 +3573,8 @@ The guards of the journal and of the fencing of launches are a third inventory:
 | refusal: `catalogue_old` | [`predecessor_fits`] |
 | refusal: `journal_rolled_back` | [`offline_same_table`] |
 | (J1) one launch: a frame of a connection that is not the current one was acted on | [`current_connection_only`] |
+| (J1) one launch: an epoch that is over was accepted again | [`epoch_floor`] |
+| (J1) one launch: what a run did to its own directory decided an acceptance | [`authority_outside_run`] |
 | service: a data frame of an earlier connection reached a call of the current one | [`current_connection_only`] |
 | leak: a credential was written into the journal | [`no_credential_journalled`] |
 
@@ -3677,7 +3718,7 @@ Nothing is created or sent.
 | 39 | `register` of a name that has an identity | `node_registered` |
 | 39 | `register` of an identity another name holds | `identity_registered` |
 | none | a second worker start on one state directory | `worker_locked` |
-| none | worker start or `--init` with its state directory, run root or launcher socket's directory open to group or others, or another user's | `directory_not_private` |
+| none | worker start or `--init` with its state directory, run root, authority directory or launcher socket's directory open to group or others, or another user's | `directory_not_private` |
 
 ### Launcher refusals
 
@@ -3686,7 +3727,7 @@ A refused start serves nothing. A refused request changes no state.
 | Situation | Refusal |
 |---|---|
 | a second launcher of one run root | `launcher_locked` |
-| a start with the socket's directory or the run root open to group or others, or another user's | `directory_not_private` |
+| a start with the socket's directory, the run root or its authority directory open to group or others, or another user's | `directory_not_private` |
 | a start over an unmarked run root that is not drained | `upgrade_needs_drain` |
 | a start of [format 3](#the-value-of-a-format-mark) over b1's run root that is not drained | `upgrade_needs_drain` |
 | such a start over a run root that is there without a format mark, an empty one too | `format_mark_missing` |

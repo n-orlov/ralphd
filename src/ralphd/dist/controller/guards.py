@@ -423,6 +423,9 @@ WAVE_GUARDS: dict[str, tuple[Witness, ...]] = {
 }
 
 FENCING_GUARDS: dict[str, tuple[Witness, ...]] = {
+    "authority_outside_run": (
+        _row("authority_dir", "authority_outside_run", "a_run_that_empties_its_directory", "J1"),
+    ),
     "classify_before_write": (
         _row("table", "classify_before_write", "a_torn_tail_beside_a_missing_catalogue", REFUSAL)._replace(
             codes=("catalogue_missing",)
@@ -437,6 +440,7 @@ FENCING_GUARDS: dict[str, tuple[Witness, ...]] = {
         _row("table", "crash_never_refuses", "a_kill_ahead_of_the_mark", REFUSAL)._replace(codes=("mark_behind",)),
     ),
     "controller_time": (_row("time", "controller_time", "a_wall_clock_set_back", DRAIN),),
+    "epoch_floor": (_row("authority_dir", "epoch_floor", "a_settled_epoch_after_a_later_one", "J1"),),
     "format_value_read": (
         _row("refusals", "format_value_read", "b1s_mark_beside_an_unfinished_record", REFUSAL)._replace(
             codes=("upgrade_needs_drain",)

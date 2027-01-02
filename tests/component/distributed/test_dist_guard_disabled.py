@@ -301,6 +301,10 @@ NOMINATED_WAVE: dict[tuple[str, str], str] = {
 
 # the guards of the journal and of fencing, in the same columns
 NOMINATED_FENCING: dict[tuple[str, str], str] = {
+    ("authority_outside_run", "a_run_that_empties_its_directory"):
+        "J1: what a run did to its own directory let a settled epoch be accepted",
+    ("epoch_floor", "a_settled_epoch_after_a_later_one"):
+        "J1: an assignment of a settled epoch was accepted",
     ("current_connection_only", "accepted_on_the_old_connection"):
         "J1: an accepted that came on an earlier connection was journalled",
     ("current_connection_only", "data_on_the_old_connection"):

@@ -1,8 +1,8 @@
 """The directories of a service are its user's alone (PRD A.3) [``private_directories``].
 
 The directory of the controller's catalogue and of its admin socket, the worker's state directory,
-its run root and the directory of the launcher's socket, and the launcher's run root: a start that
-finds one of them open to group or others, or another user's, refuses it before it opens anything.
+its run root and the directory of the launcher's socket, and the launcher's run root, with each node's
+authority directory under its run root: a start that finds one of them open to group or others, or another user's, refuses it before it opens anything.
 """
 
 from __future__ import annotations
@@ -69,7 +69,8 @@ def make_directories(*directories: str, fs: Filesystem = REAL) -> None:
         while is_absent(level, fs):
             missing.append(level)
             level = os.path.dirname(level)
-        with creating_closed():
+        # only where something is made: the umask is the whole process's
+        with creating_closed() if missing else contextlib.nullcontext():
             for new in reversed(missing):
                 fs.make_dir(new, 0o700)
                 fs.fsync_dir(os.path.dirname(new))

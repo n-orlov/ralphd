@@ -804,7 +804,10 @@ class Session:
         if manifest.record_digest(frame["payload"].encode("utf-8"), frame["sha256"]) != frame["sha256"]:
             raise Unacceptable(f"the payload of assignment {frame['assignment']} does not match its digest")
         launchable = True
-        if frame["epoch"] > 1 and seam.enabled("worker_refuses_live_predecessor"):
+        # with an authority directory no record of the epoch before is needed (P.5.4): `accept` refuses a
+        # settled epoch by the fence, and the stop of a lower one that runs is owed (`stops_owed`)
+        predecessor = frame["epoch"] > 1 and self.store.authority is None
+        if predecessor and seam.enabled("worker_refuses_live_predecessor"):
             self.launches.revoke(frame["assignment"])  # none is kept that this frame does not give
             launchable, unproven = await self._predecessor(frame)
             if unproven is not None:

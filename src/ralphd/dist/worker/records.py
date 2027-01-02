@@ -104,7 +104,17 @@ from collections.abc import (
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple, TypeVar
 
-from ralphd.dist.protocol import codec, command_records, equality, frames, manifest, seam, upgrade
+from ralphd.dist.protocol import (
+    authority_dir,
+    codec,
+    command_records,
+    equality,
+    frames,
+    manifest,
+    seam,
+    upgrade,
+)
+from ralphd.dist.protocol.authority_dir import ASSIGNED_FIELDS, AuthorityDir
 from ralphd.dist.protocol.durable import (
     REAL,
     Filesystem,
@@ -174,19 +184,7 @@ def _bool(value: Any) -> bool:
     return value
 
 
-# what a record takes from its `assignment` frame, and never changes
-ASSIGNED_FIELDS: dict[str, codec.Field] = {
-    "run": codec.STR,
-    "assignment": codec.STR,
-    "job": codec.STR,
-    "epoch": codec.POS,
-    "node": codec.STR,
-    "installation": codec.STR,
-    "catalogue": codec.STR,
-    "generation": codec.POS,
-    "payload": codec.STR,
-    "sha256": codec.STR,
-}
+# what a record takes from its frame is `ASSIGNED_FIELDS`, as the authority directory stores it
 ASSIGNMENT_FIELDS: dict[str, codec.Field] = {
     **ASSIGNED_FIELDS,
     "state": one_of(manifest.RECORD_STATES),
@@ -417,12 +415,14 @@ def _unreadable_entry(command: str) -> dict[str, Any]:
 class WorkerRecords:
     def __init__(
         self, state_dir: str | os.PathLike[str], *, serializer: Serializer | None = None, fs: Filesystem = REAL,
-        format_mark: int = upgrade.FORMAT,
+        format_mark: int = upgrade.FORMAT, authority: AuthorityDir | None = None,
     ) -> None:
         """Make durable what a process before this one left, creating nothing. `format_mark` is the
         format of the state directory's mark that this process is of. Nothing is touched here: that waits
         until `require_format` has judged the mark, and until then everything is owed, as it is after a
-        failure."""
+        failure. With an `authority` (PRD P.6) an assignment is stored there first and is refused by its
+        fence; no process of the product passes one yet."""
+        self.authority = authority
         self.state_dir = os.path.abspath(state_dir)
         self.serializer = serializer or Serializer()
         self.fs = fs
@@ -1157,6 +1157,8 @@ class WorkerRecords:
         assigned = codec.decode_object({name: frame[name] for name in ASSIGNED_FIELDS}, ASSIGNED_FIELDS)
         if superseded(assigned, self.later(assigned["run"], assigned["epoch"])):
             raise RecordConflict(f"assignment {assigned['assignment']} is of an older epoch of its run")
+        if self.authority is not None:
+            self._store_authority(assigned)  # first: the record follows from it
         self._see_generation(assigned["generation"])
         path = self._assignment_path(assigned["assignment"])
         held = self._assignment_at(path)  # confirmed, where its facts were void
@@ -1164,7 +1166,9 @@ class WorkerRecords:
             held = {**assigned, "state": "pending", "completion": None, "reason": None, "history": True}
             self._write_assignment(path, held, None)
         else:
-            if not equality.same_assignment(_compared(held), _compared(assigned)):
+            if not equality.same_assignment(
+                manifest.compared_assignment(held), manifest.compared_assignment(assigned)
+            ):
                 raise RecordConflict(f"assignment {assigned['assignment']} is recorded otherwise")
             self._confirm_assignment(path, held)
         self._note_change(self._accepted, assigned["assignment"])
@@ -1177,6 +1181,31 @@ class WorkerRecords:
         recorded one of its run is a `RecordConflict` [``epoch_check``].
         """
         return await self.serializer.write(lambda: self._accept(frame))
+
+    def _store_authority(self, assigned: Mapping[str, Any]) -> None:
+        with self.authority.locked() as held:
+            try:
+                held.assign(assigned)
+            except authority_dir.Refused as exc:
+                raise RecordConflict(str(exc)) from None
+
+    def stops_owed(self, run: str) -> list[str]:
+        """The assignments of `run` that are owed a stop: each stored in the authority directory with a
+        lower epoch than another there, until its record holds its completion tuple. The one write of
+        the higher epoch owes it, whatever became of this process since. None without an authority
+        directory."""
+        if self.authority is None:
+            return []
+        with self.authority.locked() as held:
+            stored = held.listed(authority_dir.ASSIGNMENT, run)
+        highest = max((one["epoch"] for one in stored), default=0)
+        owed = []
+        for one in sorted(stored, key=lambda one: one["epoch"]):
+            if one["epoch"] < highest:
+                record = self.durable_assignment(one["assignment"])
+                if record is None or record["state"] not in manifest.COMPLETE_STATES:
+                    owed.append(one["assignment"])
+        return owed
 
     def _write_assignment(
         self, path: str, record: Mapping[str, Any], held: Mapping[str, Any] | None
@@ -2520,12 +2549,6 @@ class WorkerRecords:
         """Hold the serializer for one scan and its hello: no other write runs until this closes."""
         async with self.serializer.scan() as turn:
             yield Scan(self, turn)
-
-
-def _compared(assigned: Mapping[str, Any]) -> dict[str, Any]:
-    """An assignment's tuple and the digest of the payload it holds now (P.1)."""
-    digest = manifest.record_digest(assigned["payload"].encode("utf-8"), assigned["sha256"])
-    return {**assigned, "sha256": digest}
 
 
 class Scan:

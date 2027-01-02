@@ -39,6 +39,11 @@ class RecordingFilesystem(Filesystem):
             self.ops.append(Op("lock", run_dir))
         return lock
 
+    def lock_file(self, path: str) -> RunLock:
+        lock = super().lock_file(path)
+        self.ops.append(Op("lock_file", path))
+        return lock
+
     def unlock(self, lock: RunLock) -> None:
         super().unlock(lock)
         self.ops.append(Op("unlock", os.path.dirname(lock.path)))

@@ -8,7 +8,8 @@ The configuration is one JSON object: ``socket`` and ``run_root`` (absolute path
 ``launch_timeout`` (whole seconds). The socket is mode ``0600``; each line a client sends is one
 request of `ralphd.dist.protocol.launcher_wire`, with its version, and gets one line back.
 
-The directory of the socket and the run root are this user's alone: a start refuses one that is open
+The directory of the socket, the run root and its authority directory (``ralphd.dist.protocol.authority_dir``)
+are this user's alone: a start refuses one that is open
 to group or others, or another user's, before it opens anything (``ralphd.dist.protocol.private``).
 """
 
@@ -22,6 +23,7 @@ from typing import Any
 
 from ralphd.dist.launcher.launcher import POLL_SECONDS, Launcher, LauncherRefused
 from ralphd.dist.protocol import codec, launcher_wire, private, upgrade
+from ralphd.dist.protocol.authority_dir import AUTHORITY_DIR
 from ralphd.dist.protocol.clock import SystemClock
 from ralphd.dist.protocol.frames import array_of
 
@@ -56,8 +58,10 @@ def load_config(path: str) -> dict[str, Any]:
 
 
 def check_directories(config: dict[str, Any]) -> None:
-    """Refuse a directory of the socket or a run root that is not this user's alone."""
-    why = private.problem((os.path.dirname(config["socket"]), config["run_root"]))
+    """Refuse a directory of the socket, a run root or its authority directory that is not this user's
+    alone."""
+    authority = os.path.join(config["run_root"], AUTHORITY_DIR)
+    why = private.problem((os.path.dirname(config["socket"]), config["run_root"], authority))
     if why is not None:
         raise LauncherRefused(private.NOT_PRIVATE, why)
 

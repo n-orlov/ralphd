@@ -891,7 +891,15 @@ CALLS: dict[str, str] = {
     "worker.session.Session._assigned": "protocol.manifest.record_digest worker.records.WorkerRecords.accept"
     " !worker_refuses_live_predecessor",
     "worker.records.WorkerRecords.accept": "WorkerRecords._accept worker.serializer.Serializer.write",
-    "worker.records.WorkerRecords._accept": "superseded protocol.equality.same_assignment",
+    "worker.records.WorkerRecords._accept": "superseded protocol.equality.same_assignment"
+    " WorkerRecords._store_authority",
+    # the authority directory, of a worker that keeps one
+    "worker.records.WorkerRecords._store_authority": "protocol.authority_dir.Held.assign",
+    "protocol.authority_dir.Held.assign": "Held.fence Held.read protocol.equality.same_assignment !epoch_floor",
+    "protocol.authority_dir.Held.fence": "Held.read Held.listed",
+    "protocol.authority_dir.Held.read": "protocol.authority_dir.AuthorityDir.read",
+    "protocol.authority_dir.AuthorityDir.read": "AuthorityDir.path_of AuthorityDir._durable",
+    "protocol.authority_dir.AuthorityDir.path_of": "!authority_outside_run",
     "worker.session.Session._link_acked": "Session._arm",
     "worker.session.Session._event_acked": "Session._committed Session._arm",
     "worker.session.Session._committed": "Session._refuse_position !ack_range_check",
@@ -1273,7 +1281,8 @@ ENTRIES: dict[str, str] = {
         "oversize_evidence_kept oversize_notice_is_fixed_size payload_digest_check scan_until_stable",
     # a controller's frame
     "worker.session.Session.handle":
-        "abort_request_retried ack_range_check ack_refusal_reported answer_from_evidence codec_before_compare "
+        "abort_request_retried ack_range_check ack_refusal_reported answer_from_evidence authority_outside_run "
+        "codec_before_compare epoch_floor "
         "command_admission current_connection_only durable_negative_answer epoch_check event_ack_recovery finished_record_answer link_order "
         "payload_digest_check record_equality unfinished_is_final welcome_binding welcome_catalogue_check "
         "worker_refuses_live_predecessor",

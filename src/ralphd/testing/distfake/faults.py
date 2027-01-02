@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ralphd.dist.lock import RunLock
 from ralphd.dist.protocol.durable import Filesystem, UnreadableRecord
 from ralphd.testing.distfake.fs import RecordingFilesystem
 
@@ -77,6 +78,10 @@ class FaultingFilesystem(RecordingFilesystem):
                 raise OSError(code, f"no {step}", path)
         if self.failing(step, path):
             raise OSError(errno.EIO, f"no {step}", path)
+
+    def lock_file(self, path: str) -> RunLock:
+        self._try("lock_file", path)
+        return super().lock_file(path)
 
     def lstat(self, path: str) -> os.stat_result:
         self._try("lstat", path)

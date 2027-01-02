@@ -1,8 +1,8 @@
 """The run-dir lock (PRD P.1 engine, P.5): a kernel ``flock`` on ``<run dir>/.lock``.
 
 The lock is the ``flock``, never the file's existence: the kernel drops it when its holder dies, so a
-killed engine leaves the file behind and no lock. Nothing here blocks, and nothing here removes the
-file.
+killed engine leaves the file behind and no lock. No take of a run's lock blocks, and nothing here
+removes the file.
 
 One more lock lives here, which makes no file: for its life a worker holds `try_lock_directory` on its
 state directory, and a controller on the journal's.
@@ -17,6 +17,9 @@ state directory, and a controller on the journal's.
 * `process_holds_lock` says whether one process is the holder: whether `/proc` shows the exclusive
   lock on a descriptor of its own. That the process runs says nothing: an engine gives the lock up
   before it ends, and another may have taken it since.
+* `wait_lock_file` is the one take that waits. It is not of a run's lock but of a lock file whose
+  holders keep it for a few file operations and one process creation
+  (``ralphd.dist.protocol.authority_dir``).
 
 Only "another descriptor holds it" reads as held. Any other failure raises `OSError`: an error is
 neither a free lock nor a held one.
@@ -119,6 +122,18 @@ def _take_past_readers(fd: int) -> bool:
         fcntl.flock(fd, fcntl.LOCK_UN)
         os.sched_yield()
     return False
+
+
+def wait_lock_file(path: str) -> RunLock:
+    """Take the exclusive `flock` of the file at `path`, creating it when absent, and wait for as long as
+    another holds it."""
+    fd = _open(path, os.O_RDWR | os.O_CREAT)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    except BaseException:
+        os.close(fd)
+        raise
+    return RunLock(path, fd)
 
 
 def try_lock_directory(path: str | os.PathLike[str]) -> RunLock | None:

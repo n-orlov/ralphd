@@ -32,7 +32,7 @@ import tempfile
 from collections.abc import Callable, Generator, Iterator, Mapping
 from typing import Any, TypeVar
 
-from ralphd.dist.lock import RunLock, try_lock
+from ralphd.dist.lock import RunLock, try_lock, wait_lock_file
 from ralphd.dist.protocol import codec
 
 T = TypeVar("T")
@@ -64,6 +64,10 @@ class Filesystem:
 
     def lock(self, run_dir: str) -> RunLock | None:
         return try_lock(run_dir)
+
+    def lock_file(self, path: str) -> RunLock:
+        """Take the lock of the file at `path`, waiting while another holds it."""
+        return wait_lock_file(path)
 
     def unlock(self, lock: RunLock) -> None:
         lock.release()

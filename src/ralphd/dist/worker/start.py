@@ -10,7 +10,8 @@ seconds) and, optionally, ``ca_file`` and ``read_threads`` (the threads that rea
 service, ``ralphd.dist.worker.reading``; 4 when left out). A ``wss://`` controller is verified, certificate and hostname,
 against ``ca_file`` alone when it is set and else against the system store; no key turns that off.
 
-The state directory, the run root and the directory of the launcher's socket are this user's alone:
+The state directory, the run root, its authority directory (``ralphd.dist.protocol.authority_dir``) and
+the directory of the launcher's socket are this user's alone:
 both forms refuse one that is open to group or others, or another user's, before they open anything
 (``ralphd.dist.protocol.private``). ``--init`` creates what it creates closed. ``node`` is bounded
 (``ralphd.dist.protocol.names``), and so is the identity.
@@ -70,6 +71,7 @@ from ralphd.dist.protocol import (
     transport,
     upgrade,
 )
+from ralphd.dist.protocol.authority_dir import AUTHORITY_DIR
 from ralphd.dist.protocol.clock import SystemClock
 from ralphd.dist.protocol.durable import (
     REAL,
@@ -261,13 +263,20 @@ def _create_installation(state_dir: str, marker: str, identity: str, fs: Filesys
     held = os.path.join(state_dir, IDENTITY_FILE)
     _create(held, record, fs)
     run_root_mark = os.path.join(root, upgrade.RUN_ROOT_MARK)
-    marks = is_absent(os.path.join(root, ".launcher"), fs) and is_absent(run_root_mark, fs)
+    unused = is_absent(os.path.join(root, ".launcher"), fs)
+    marks = unused and is_absent(run_root_mark, fs)
     if marks:
         upgrade.write_mark(run_root_mark, fs, value=format_mark)
+    # closed (P.6), and before the identity, as everything that a start counts on
+    private.make_directories(os.path.join(root, AUTHORITY_DIR), fs=fs)
     try:
         _create(marker, record, fs)
     except FileExistsError:
         # another's marker: take back the state directory and the mark this call made
+        with contextlib.suppress(OSError):
+            if unused:  # this call made `.launcher`: nothing of it is left behind
+                os.rmdir(os.path.join(root, AUTHORITY_DIR))
+                os.rmdir(os.path.join(root, ".launcher"))
         with contextlib.suppress(OSError):
             if marks:
                 fs.unlink(run_root_mark)
@@ -324,9 +333,11 @@ def check_installation(state_dir: str, run_root: str, *, fs: Filesystem = REAL) 
 
 
 def check_directories(config: dict[str, Any]) -> None:
-    """Refuse a state directory, run root or directory of the launcher's socket not this user's alone."""
+    """Refuse a state directory, run root, authority directory or directory of the launcher's socket not
+    this user's alone."""
     socket_dir = os.path.dirname(config["launcher_socket"])
-    why = private.problem((config["state_dir"], config["run_root"], socket_dir))
+    authority = os.path.join(config["run_root"], AUTHORITY_DIR)
+    why = private.problem((config["state_dir"], config["run_root"], authority, socket_dir))
     if why is not None:
         raise StartRefused(private.NOT_PRIVATE, why)
 

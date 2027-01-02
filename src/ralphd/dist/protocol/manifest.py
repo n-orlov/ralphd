@@ -228,6 +228,12 @@ def decode_manifest(hello: Mapping[str, Any]) -> dict[str, Any]:
     return manifest
 
 
+def compared_assignment(assigned: Mapping[str, Any]) -> dict[str, Any]:
+    """An assignment's tuple and the digest of the payload it holds now (P.1)."""
+    digest = record_digest(assigned["payload"].encode("utf-8"), assigned["sha256"])
+    return {**assigned, "sha256": digest}
+
+
 def record_digest(payload: bytes, stored: str) -> str:
     """An assignment entry's `sha256`: of the payload bytes the record holds now, never of what the
     record says their digest is [``payload_digest_check``]."""
