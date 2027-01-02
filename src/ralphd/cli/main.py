@@ -231,6 +231,7 @@ from ..engine.state import (
     amendments_lock,
     applied_amendment_files,
     ruling_mode,
+    TASK_DEPENDENCY_SATISFIED_STATUSES,
     WAIVED_BY_FIELD,
     ARTIFACT_KIND_LINK,
     ARTIFACT_LINK,
@@ -9601,7 +9602,8 @@ def _amend_task(args, form: dict) -> None:
             "worker/review step boundary, no restart needed, or at its "
             "next start)")
     else:
-        moves = task is not None and reopen_refusal(task.get("status")) is None
+        moves = task is not None and task.get(
+            "status") not in TASK_DEPENDENCY_SATISFIED_STATUSES
         out(args, told_back,
             "operator ruling recorded "
             f"({'waiver' if form['waive'] else 'replacement'}"
@@ -9612,7 +9614,10 @@ def _amend_task(args, form: dict) -> None:
                   "pending with what is left of its criteria" if form["waive"]
                   else "pending with its new criteria")
                + ", applied by the engine at its next step boundary or start)"
-               if moves else f"applies to {about} at review time)"))
+               if moves else
+               f"applies to {about} at review time"
+               + ("; the task is done and keeps its status" if task else "")
+               + ")"))
 
 
 def _amend_file_text(path: str | None) -> str:

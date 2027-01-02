@@ -4001,7 +4001,9 @@ gate, by any edge (a released park included), after the rulings are applied
 and before the review state key is compared: a plan that holds a blocked task
 there is the `unreachable` dead end and is never reviewed: the judge is not
 dispatched, no `verified_unchanged` park is taken, and the run goes back to the worker loop
-(guard `unreachable_not_reviewed`, from `review` or `verdict_gate`).
+(guard `unreachable_not_reviewed`, from `review` or `verdict_gate`). Before that, and
+again when the judge approves, a task that a ruling sent back to work and that is not done
+leads the run to the worker in the same way (guard `ruled_task_pending`, §5.3).
 `no_selectable`: nothing is selectable, nothing is blocked and non-terminal
 tasks remain (the `dependsOn` cycle or the edge to an id the plan does not
 hold), for the second time in one approach: the first graph fault of an
@@ -4049,7 +4051,7 @@ progress budget is not dispatched and not split again: the question names it
 (`splitChild`: `{id, splitFrom, used, budget}`), and a bare `ralphctl answer` gives
 it one more budget of the same size beside the fresh count (`progressGrants` in the
 record of decisions, §4.2, in the one write that accepts the answer; its count in
-`progressBudget` starts again at 0). Once that is spent too, the run parks again. No
+`progressBudget` starts again at 0). A ruling that sends the child back to work gives the same (§5.3). Once that is spent too, the run parks again. No
 approach is ended for having stalled on what stopped the one before it
 (`blockerSignatures` of an older run says nothing any more). **Planning that brings no
 acceptable plan parks the run** (v0.46 R8.5, `LoopSupervisor._park_plan_not_accepted`).
@@ -5190,7 +5192,8 @@ the moment there is no uid boundary to raise into (`privsep.separated()` is
 | `discovered` | object | facts the planner learned about the workspace |
 | `petitions[]` | array \| absent | v0.46: the run's petitions in the order of filing, written by the engine only and kept by every later plan (`RunDir.write_tasks`). Each is `{id, approach, task, obligation, type, evidence, state, filedAt}`: `id` is `P1`, `P2`, ..., never used again in the run; `type` is one of the five petition types, or `unsatisfiable` for a whole task; `state` is `open`, or what settled it: the disposition that a ruling gave it, or `replanned` when `answer --replan` closed it. `approach` and `task` are `null` for an older run's petition whose task is not proved, and `filedAt` is `null` for every adopted one. Absent in a plan that an engine before 0.46 wrote, until its petitions are adopted (§4.3) |
 | `rulings[]` | array \| absent | v0.46: the `ralphctl amend` rulings that the engine applied, in that order, written by the engine only and kept by every later plan (`RunDir.write_tasks`). Each is `{file, task, approach, mode, petitions, previous, status, reason, at}`, with `oldCriteria` and `newCriteria` where the criteria changed (§5.3) |
-| `tasks[].waivedBy` | string \| absent | v0.46: on a `skipped` task, the file of the ruling that waived it. The task is settled: it satisfies its dependents (§5.3) |
+| `tasks[].waivedBy` | string \| absent | v0.46: on a `skipped` task, the file of the ruling that waived it. The task is settled: it satisfies its dependents (§5.3). Also on a task that was done when it was waived, which keeps its status and is not opened again |
+| `tasks[].restorationCancelledBy` | string \| absent | v0.46: on a task that a cure pass opened again, the file of the ruling that moved it since: it does not return to its earlier status (`preCureStatuses`, §5.3). Dropped when a later pass opens the task again after it was done |
 | `graphReplan` | string \| absent | written by the engine: the `id` of the graph fault this plan was made for (`graphReplan` in the record of decisions, §4.2, which is `{id, approach, note, owed}` until a plan answers it). Absent on any other plan |
 | `planningStep` | string \| absent | written by the engine: the `id` of the planning step that this plan ended (`planningStep` in the record of decisions, §4.6), so that an engine that dies before it drops that record does not plan again. Absent on a plan that was accepted at once |
 | `carriedOutAnswer` | object \| absent | written by the engine in the write that puts the outcome of an accepted findings answer into this file, or, for a final verdict, before the run acts on it: `answer`, the `seal` of its entry in the record of decisions (§4.2); for a cure pass also `count` (the pass's number), `rounds` (the phase's), `taskIds` and `findings` (its lineage entry). It keeps a restarted engine from carrying the same answer out twice and from releasing a park by it |
@@ -5606,7 +5609,7 @@ the criteria. The worker is shown the rulings on its task, one that still
 waits among them, and the wave-wide ones. A confirmation review shows a
 cure's `cured_when` as a ruling replaced or waived it, also a ruling on a task
 that took the cure over, by `supersedes` or as a part of its split.
-A ruling on a task that is done moves no task and is on no record, so the
+Between two step boundaries a ruling can wait, so the
 prompts read the plan through `state.plan_as_ruled`: `tasks.json` with the
 rulings that still wait in its criteria (the phase review's list of tasks, a
 rule of a cure, the worker's and the verifier's criteria). A waiver of a whole
@@ -5620,8 +5623,8 @@ a task id and a reason or `--file`, and decides on the authoritative record as `
 does.
 
 **The engine applies a ruling once, in one write (v0.46).**
-`state.apply_amendment_rulings` takes every form but `--status`, oldest first, to a
-`failed`, `petitioned` or `skipped` task, at each worker and review step boundary and
+`state.apply_amendment_rulings` takes every form but `--status`, oldest first, to its
+task, at each step boundary (before a hat is dispatched and before its result is taken) and
 at the start, before the resume decides anything. New criteria (`replace`,
 `reopen`), one clause changed or waived (`plan_ingestion.with_clauses`) and
 `as-written` set the task `pending`, `validationAttempts` to `0`
@@ -5629,14 +5632,36 @@ at the start, before the resume decides anything. New criteria (`replace`,
 `tierLadderExhausted` and `waivedBy`, and move `successCriteria`,
 `criteriaFingerprint` and `criteriaOfRecord` together. A `waive`, and a
 `clause-waive` of the one clause that is left, set it `skipped` with `waivedBy` and
-end its deferral. The same write gives the petition its disposition (`replaced`,
+end its deferral; any other deferral stays until it ends or `undefer`. The same write gives the petition its disposition (`replaced`,
 `clause-replaced`, `clause-waived`, `waived`, `as-written`; for `--status` the
 status) and the ruling's file, and adds the ruling to `rulings[]`. A task with
 another petition still open (an older run) stays `petitioned` until the last one is
 ruled on. The events follow the write: `task.reopened`, or
-`amendment_status_applied` for a waiver. A file in `rulings[]` is not applied a
+`amendment_status_applied` for a waiver and for a task that is done. A file in `rulings[]` is not applied a
 second time. What a death left undone after the write, the event or the release of the
 park, the next start makes good from that record (`_make_rulings_good`).
+
+**A ruling on a task that is open, and on one that is done (v0.46 R3.2).** New
+criteria, one clause changed or waived, and a waiver take a `pending` (deferred or not),
+`in-progress`, `awaiting-validation` or `validation-failed` task as they take a failed
+one; `--reopen` refuses it. `POST /reopen` leaves such a ruling to the next boundary,
+because a hat can be at work on the task. What a worker or a verifier then reports
+about the older criteria is not taken: `state.ruled_since`, the fingerprint of the
+criteria and the rulings applied to the task, differs from what it was when the prompt
+was made (`LoopSupervisor._task_was_ruled`). Such a result completes, validates, fails,
+petitions, splits and defers nothing, costs no validation attempt, no progress budget
+and no count of iterations without progress, and is not put back to the hat for repair;
+of a worker's report `proposed_task_updates` and `debt_resolved` are kept, and so are
+its commits. No attempt is made with the old prompt after a wait for an endpoint or a
+rate limit. A ruling that moves a task also cancels the return to the status it had
+before a cure pass opened it again (`restorationCancelledBy`), and gives a split child
+of a `superseded` task a fresh progress budget, as the bare `answer` of §4.6 does
+(`state.progress_budgets_ruled`, counted from `rulings[]`). Review, a phase's gate and
+the verdict gate lead nowhere past a task that a ruling sent back to work and that is
+not done: the run returns to the worker (guard `ruled_task_pending`), and the phase's
+gate stays closed. A `completed`, `validated` or `superseded` task keeps its status and
+its attempts: its criteria are replaced in `tasks.json`, for the judges to read, or it
+gets `waivedBy`, and no cure pass opens it again then.
 
 Rulings on single clauses that wait together are applied to the text they were all
 checked against, so none of them hides the clause of another. The last item of a
@@ -5647,11 +5672,10 @@ with one `amendment.refused` and nothing else, when its petition is closed, unkn
 or about another task, when it does not name the open petition of its task, when its
 approach is over, whenever it was made, when its task left the plan, when its clause no
 longer stands in the criteria once, and when `--reopen` or `--status` finds the task
-in a state that it does not take. It is left out of every prompt and settles nothing. A ruling that fits but
-finds its task in another state waits; until then it is text for the judges and the
-verifier. So is, for good, one with `binds: judges` in its header (`--force`: no plan
-held its task), and a waiver or new criteria of an engine before 0.46, whose file has
-no `binds:` line. An older engine's petition had no id: a ruling answers it without
+in a state that it does not take. It is left out of every prompt and settles nothing.
+Two kinds are text for the judges and the verifier for good: one with `binds: judges`
+in its header (`--force`: no plan held its task), and a waiver or new criteria of an
+engine before 0.46, whose file has no `binds:` line. An older engine's petition had no id: a ruling answers it without
 naming it.
 
 **`superseded` unblocks its own dependents and never strands plan completion
@@ -5918,7 +5942,7 @@ The three `phase_gate.*` events (PRD v0.37 requirement F.1, #313) each carry `pl
 | `task.verify_skipped_exhausted` | `taskId`, `validationAttempts`, `limit` | a task reached the verify dispatch in `awaiting-validation` with its verify budget already spent (`validationAttempts >= VALIDATION_ATTEMPT_LIMIT`); no verifier ran, and the task moved to `failed` with `failureKind: validation-exhausted` in the same step |
 | `task.un_reopened` | `taskId`, `previous` (always `"pending"`), `status` (the restored terminal status -- whichever of `"completed"`/`"validated"`/`"failed"`/`"skipped"`/`"superseded"`/`"petitioned"` (task 001, F04) the record genuinely held, read from `preCureStatuses`, never guessed from `cfg.vigilant`; since cure-01-05 (PRD requirement B.3/B.4, F05, #221) every one of the six is declared out of `pending` in BOTH variants, so the restore no longer depends on the verification mode in force), `source` (`"cure-reconciliation"` or, since v0.38, `"operator"`), `reason`, `file` (v0.38 C.2: the ruling file, present only for `"operator"`) | v0.23 requirement B.3 (task 007, #221): `state.apply_task_status_change` took the declared un-reopen edge (`transitions.is_un_reopen_transition`, `TASK_STATUS_TABLE["pending"]`) -- `pending` back to a record's own pre-reopen terminal status -- instead of the generic `amendment_status_applied` audit event every other transition through that function still emits; the engine's own restore carries `source: "cure-reconciliation"` (v0.23 requirement B.4, task 008, #221), naming `LoopSupervisor._reconcile_pre_cure_heads` -- the completion-path hook that diffs a re-opened record's persisted `preCureHeads` sha against HEAD, on the cure task's OWN completion, and takes this edge only for a record none of whose cited paths that diff touched, and only once every cure task that re-opened that record at the same baseline has landed -- because this restore is the engine's OWN reconciliation of a status it itself persisted, never a caller's claim: an amendment ruling's `"operator"` source and the steer hat's `"steer"` `task-update` source reach the SAME `apply_task_status_change`, but `transitions.task_status_report_errors` refuses the un-reopen edge for every caller other than this reconciliation branch (`allow_un_reopen_restore=True` only when `source == "cure-reconciliation"`, cure-01-05-2, #221, generalized to every non-engine caller at `88fe9d69`) and, since v0.38 (#306, #320), an operator status ruling (`ralphctl amend <run> <task> --status <s>`, `source: "operator"`, `cure_reopened=True` when the task is in `preCureStatuses`) -- so `task.un_reopened`'s `source` reads `"cure-reconciliation"` for the engine's own restore and `"operator"` for an operator ruling, never `"steer"` and never a hat's; for `"cure-reconciliation"`, `reason` names those cure task ids, the diffed sha range and that no cited path was touched, and for `"operator"` it is the ruling's own reason. Never emitted for the ordinary `pending -> in-progress` claim edge, which keeps `amendment_status_applied`/no event exactly as before |
 | `amendment.refused` | `file`, `taskId`, `previous`, `status`, `mode` (absent on a `--status` ruling), `reason` | the engine refused a `ralphctl amend` ruling when it applied it, because the run moved on after it was recorded (§5.3); for `--status`, `reason` is the text of `state.task_status_change_refusal`, the check that `ralphctl amend` runs at record time. Emitted once per ruling file (alongside a `log` line), which wakes a callback once (`input_needed`, reason `ruling_refused`, with the task), and not at all once a ruling for the same task recorded after it has taken effect. `ralphctl amend <run> --list` shows the ruling as `refused: <reason>`, and `ralphctl status` prints one line naming it (`refusedRulings` in `--json`) until a later ruling (by ruling file order) for that task is applied (`task.reopened`, `amendment_status_applied` or `task.un_reopened` with `source: "operator"`) |
-| `task.reopened` | `taskId`, `previous` (`"failed"`, `"petitioned"` or `"skipped"`), `status` (`"pending"`), `source` (`"operator"`), `file` (the ruling), `mode`, `petitions`, `approach`, `oldCriteria`, `newCriteria` (`null` when they stayed) | a `ralphctl amend` ruling sent its task back to `pending` (§5.3); emitted once per ruling file. A whole waiver is `amendment_status_applied` with `status: "skipped"`, a refused ruling `amendment.refused` |
+| `task.reopened` | `taskId`, `previous` (the status it had, never a done one), `status` (`"pending"`), `source` (`"operator"`), `file` (the ruling), `mode`, `petitions`, `approach`, `oldCriteria`, `newCriteria` (`null` when they stayed) | a `ralphctl amend` ruling sent its task back to `pending` (§5.3); emitted once per ruling file. A whole waiver is `amendment_status_applied` with `status: "skipped"`, a ruling on a done task the same event with the status it keeps and the criteria, a refused ruling `amendment.refused` |
 | `plan.external_edit_refused` | `message` (names `steer` and `amend --reopen`), `taskIds` (up to 20 ids whose entry differed), `viewReadable` | v0.42 B.3.2: immediately before a plan write refreshed the `tasks.json` view, the view differed from the previous authoritative plan (a host edit); the refresh restored it. Any differing view is reported, whatever its shape (unparseable, `"tasks": null`, unusable ids: `viewReadable` false unless the view is a JSON object; `taskIds` names only what it can). Nothing is emitted for an ordinary refresh. The operator is also notified, best-effort |
 | `petition.form_reverify_recorded` | `taskId` | v0.43 A.7: review REFUTED the `petitioned` task's petition with a `form` remedy; the task stays `petitioned` and carries `tasks[].formReverify` |
 | `petition.form_reverify_cancelled` | `taskId`, `reason` (`settled`, `superseded`, `status_<status>`, `task_gone`) | v0.43 A.7: the pending form re-verification was dropped before its verdict applied; the newer decision stands |

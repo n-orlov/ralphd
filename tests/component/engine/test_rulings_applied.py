@@ -673,13 +673,33 @@ def test_text_by_force_about_a_task_outside_the_plan_is_not_refused(run_of):
     assert NEW in run.sup._operator_amendment_review_context()
 
 
-def test_new_criteria_for_a_done_task_bind_the_judges_and_wait(run_of):
-    run = run_of("validated")
-    run.amend(*FORMS["text"][0])
-    before = run.doc
+@pytest.mark.parametrize("status", ["validated", "completed", "superseded"])
+@pytest.mark.parametrize("form", ["text", "clause", "clause-waive", "waive"])
+def test_a_ruling_on_a_done_task_moves_no_task_and_binds_the_judges(
+        run_of, form, status):
+    """The record holds its criteria, so that no second text of them is left."""
+    argv, criteria, _ = FORMS[form]
+    run = run_of(status)
+    file = run.amend(*argv)
     run.boundary()
-    assert run.doc == before and not run.events("amendment.refused")
-    assert NEW in run.sup._operator_amendment_review_context()
+    once = run.doc
+    run.restart()
+    run.boundary()
+    assert run.doc == once and not run.events("amendment.refused")
+    row = run.row
+    assert (row["status"], row["validationAttempts"]) == (status, 3)
+    assert row["successCriteria"] == (criteria or CRITERIA)
+    assert row.get("waivedBy") == (None if criteria else file)
+    [ruled] = once["rulings"]
+    assert (ruled["previous"], ruled["status"]) == (status, status)
+    assert ruled.get("newCriteria") == criteria
+    assert (argv[-1] if argv[0] != "--clause" else argv[1]) in (
+        run.sup._operator_amendment_review_context())
+    # a repeat, and no approach to come refuses it
+    assert run.amend(*argv) == file
+    run.on_approach(2)
+    run.boundary()
+    assert not run.events("amendment.refused")
 
 
 def test_a_ruling_the_job_writes_itself_moves_nothing(run_of):

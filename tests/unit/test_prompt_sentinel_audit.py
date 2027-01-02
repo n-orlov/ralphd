@@ -67,6 +67,12 @@ class AbsenceAssertion:
 
 ENUMERATED_ABSENCE_ASSERTIONS: tuple[AbsenceAssertion, ...] = (
     AbsenceAssertion(
+        "test_rulings_on_open_tasks.py", (498,),
+        ("The export opens offline. It holds every row of `data.csv`.",),
+        "the prompts of all four hats of a run with a ruling on an open or a "
+        "done task: the criteria that it replaced are not shown (v0.46 R3.2)",
+        ALL),
+    AbsenceAssertion(
         "test_rulings_in_prompts.py", (226,),
         ("The export opens offline. It holds every row of `data.csv`.",),
         "the review and verdict-gate prompts of a run with a ruling on a done "

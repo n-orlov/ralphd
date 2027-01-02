@@ -99,7 +99,8 @@ class PlanGuard:
 
     @staticmethod
     def _waived_by(row: dict | None) -> str | None:
-        if row is None or row.get("status") != "skipped":
+        if row is None or row.get("status") not in (
+                "skipped", *state.TASK_DEPENDENCY_SATISFIED_STATUSES):
             return None
         return row.get(state.WAIVED_BY_FIELD)
 
@@ -252,7 +253,8 @@ class PlanGuard:
         if self._waived_by(self._tasks[task_id]) is not None:
             return (f"task {task_id} is waived by the ruling {file}: it stays "
                     "in the plan, settled, until another ruling changes that: "
-                    + self._amend(task_id, '--reopen "<reason>"'))
+                    + (self._amend(task_id, '--reopen "<reason>"')
+                       if self._tasks[task_id]["status"] == "skipped" else new))
         return (f"the criteria of task {task_id} were set by the ruling "
                 f"{file}: the task stays in the plan with them until another "
                 f"ruling replaces them: {new}")

@@ -792,9 +792,11 @@ def test_a_waiver_recorded_while_the_peer_gate_runs_is_cancelled_at_its_approval
     assert edge == ("done", "succeeded"), edge
     held = _tasks(sup)[HELD]
     assert petitions.FORM_REVERIFY_KEY not in held
-    assert held["status"] == "petitioned"
+    # v0.46 R3.2: applied before the gate's verdict is taken
+    assert held["status"] == "skipped" and held["waivedBy"]
     assert [e["reason"] for e in
-            _events(sup, petitions.FORM_REVERIFY_CANCELLED_EVENT)] == ["settled"]
+            _events(sup, petitions.FORM_REVERIFY_CANCELLED_EVENT)] == [
+                "status_skipped"]
     assert "verify" not in runner.phases_seen
     assert sup.run.read_debt() == []
 

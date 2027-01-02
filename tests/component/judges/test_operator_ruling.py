@@ -492,11 +492,14 @@ def test_task_scoped_approach_mismatch_stays_historical_for_the_peer_verdict_gat
     call to `_operator_amendment_review_context()` alone), on a plain
     task-scoped ruling (no wave scope, unlike
     `test_wave_scoped_ruling_reaches_the_peer_verdict_gate_after_a_replan`
-    just below, which pins the OPPOSITE disposition -- still binding).
+    just below, which pins the OPPOSITE disposition -- still binding). An
+    engine before 0.46 recorded it: the gate refuses one of today's, as review
+    does, and then shows it to nobody.
     """
     cdir = tmp_path / "config"
-    write_amendment(cdir, "010", "Approach 1 said skip requirement F.",
-                    approach=1)
+    path = cdir / "amendments" / write_amendment(
+        cdir, "010", "Approach 1 said skip requirement F.", approach=1)
+    path.write_text(path.read_text().replace("binds: task\n", ""))
     sup = _supervisor(tmp_path, approach=2, iterations=5,
                       peer_verdict_gate=True, tasks=[
         {"id": "010", "title": "t", "status": "completed",

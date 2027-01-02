@@ -2693,19 +2693,28 @@ reaches the review or the verifier; a ruling does.
 | `--to TASK_ID` | the new task of `--repoint`; use `--wave` instead for the wave |
 | `--list` | **show** this run's recorded rulings instead of recording one |
 
-**What the engine does with it.** At its next worker or review step boundary, or
-at its next start, the engine applies the ruling to a `failed`, `petitioned` or
-`skipped` task. In one write it changes the task, closes the petition with the
+**What the engine does with it.** At its next step boundary, which is before a hat
+is dispatched and before its result is taken, or
+at its next start, the engine applies the ruling to its task. In one write it changes the task, closes the petition with the
 ruling's file, and records that file. New criteria, a changed or waived clause
 and `--reopen` send the task back to `pending` with its attempts reset. `--waive`
 settles it: the task is `skipped (waived)`, its dependents and the gate of its
 phase go on, and a deferral of it ends. Waiving the one clause that is left is
 waiving the task. A run that is parked on the task goes on after `ralphctl answer`;
-with `--reopen` it goes on by itself. On a task in another state new criteria, a
-changed clause and a waiver bind the review, the verdict gate and the verifier
-from their next prompt on, and the engine applies them once the task is `failed`,
-`petitioned` or `skipped`. Each ruling is applied once, whatever restarts or is
-repeated.
+with `--reopen` it goes on by itself. Each ruling is applied once, whatever
+restarts or is repeated.
+
+**On a task that is open** (waiting, deferred, in progress or waiting for its
+verifier) new criteria, a changed or waived clause and a waiver do the same, and
+nobody stops the hat at work. What it reports about the older criteria is then not
+taken: the task is neither completed, validated nor failed by it, and no attempt is
+used up. Its commits stay, and so does a deferral, until it ends or `undefer`. A task
+that a cure pass opened again does not return to its earlier status after a ruling,
+and a part of a split task gets a fresh progress budget. No review and no gate ends the
+run or opens a phase while a task that a ruling sent back to work is not done.
+
+**On a task that is done** the ruling moves nothing: the record shows the new
+criteria, which the review and the verdict gate read from their next prompt on.
 
 The text is the trailing argument, `--file <f>` or stdin, and may not be empty
 (`--status` needs none, and `--reopen` reads no stdin).

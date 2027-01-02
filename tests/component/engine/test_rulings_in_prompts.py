@@ -221,7 +221,8 @@ def test_no_judge_is_held_to_what_a_ruling_on_a_done_cure_replaced(
 
     assert run.drive() == "succeeded"
 
-    assert run.row["successCriteria"] == CRITERIA     # the task is not moved
+    assert run.row["status"] == "validated"           # the task is not moved
+    assert run.row["successCriteria"] == (left or CRITERIA)
     prompts = built(run)
     [entry] = state.amendment_entries(run.config)
     for hat in ("review", "verdict_gate"):

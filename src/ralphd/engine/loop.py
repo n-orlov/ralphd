@@ -819,6 +819,11 @@ class LoopSupervisor:
         # The id of the petition that the report of the worker iteration in
         # hand filed (`_apply_worker_petition_declaration`).
         self._petition_filed: str | None = None
+        # v0.46 R3.2: the worker or verifier at work: the hat, its task, what
+        # the task's criteria were then (`state.ruled_since`) and the loop its
+        # rulings are applied on; whether one came since to a worker's task.
+        self._criteria_read: tuple | None = None
+        self._report_superseded = False
         # Descriptive note for the terminal `reason` some tail exits set
         # when they have something more specific to say than the ordinary
         # failed/unverified outcome -- kept separate from
@@ -3854,11 +3859,28 @@ class LoopSupervisor:
         omitted `tier` degrades to the default). Pure pass-through here too.
         """
         self._enforce_spend_caps(phase, tier)
+        self._take_rulings_around(phase)
         if phase not in self.INFRA_RETRY_PHASES:
-            return await self._run_iteration_once(phase, extra, prompt_name, tier,
-                                                  task_id=task_id)
-        return await self._run_iteration_with_infra_retry(phase, extra, prompt_name, tier,
-                                                           task_id=task_id)
+            result = await self._run_iteration_once(
+                phase, extra, prompt_name, tier, task_id=task_id)
+        else:
+            result = await self._run_iteration_with_infra_retry(
+                phase, extra, prompt_name, tier, task_id=task_id)
+        self._take_rulings_around(phase)
+        return result
+
+    def _take_rulings_around(self, phase: str) -> None:
+        """Apply the waiting rulings before a hat is dispatched and before its
+        result is taken (PRD v0.46 R3.2). The worker and the verifier have a
+        task in hand and do it themselves; a planner's plan of record is the one
+        that it replaces only when it plans the same approach again; the
+        reflection comes after the run's end."""
+        if phase in ("worker", "verify", "reflect") or (
+                phase == "planning" and not self._owed_graph_replan()
+                and not (self._planning_step(self._approach) or {}).get(
+                    "objection")):
+            return
+        self._apply_operator_status_rulings()
 
     # Task 001a: escalating backoff defaults live on JobConfig
     # (cfg.infra_retry_backoff_s / cfg.infra_retry_backoff_max_s /
@@ -3925,9 +3947,14 @@ class LoopSupervisor:
         restarts the outage-budget clock. v0.25 task 028b (requirement
         K.3/K.5, #267): a steer or an abort wakes it too, through
         `self._deferred_wake`, WITHOUT restarting that clock.
+
+        A worker or a verifier whose task is ruled on during such a wait is not
+        dispatched with its old prompt: the last attempt's result is returned,
+        or None when there was no attempt.
         """
         retry_max = self.cfg.infra_retry_max  # None == no explicit attempt cap
         budget = self._outage_budget_for(phase)
+        result = None
         while True:
             preempt = self._rate_limit_preempt_report(phase, tier)
             if preempt is not None:
@@ -3946,6 +3973,12 @@ class LoopSupervisor:
             # refusal pause) may itself have spent the cap, so the check
             # runs again before each runner start, not once per phase.
             self._enforce_spend_caps(phase, tier)
+            if (self._criteria_read is not None
+                    and (phase, task_id) == self._criteria_read[:2]
+                    and self._task_was_ruled(task_id, self._criteria_read[2])):
+                # the prompt holds criteria that a ruling replaced during a
+                # wait: no (further) attempt is made with it
+                return result
             result = await self._run_iteration_once(phase, extra, prompt_name, tier,
                                                     task_id=task_id)
             if getattr(result, "spend_interrupted", False) is True:
@@ -9806,10 +9839,12 @@ class LoopSupervisor:
 
     @staticmethod
     def _tasks_doc_without_ids(doc: dict, ids: set[str]) -> dict:
-        """`doc` without the tasks named in `ids` (a view; `doc` is kept)."""
+        """`doc` without the tasks named in `ids`, and without the record of
+        the rulings that can have moved them (a view; `doc` is kept)."""
         if not ids:
             return doc
-        return {**doc, "tasks": [t for t in doc.get("tasks", [])
+        return {**doc, state.RULINGS_KEY: None, petitions.PETITIONS_KEY: None,
+                "tasks": [t for t in doc.get("tasks", [])
                                  if not (isinstance(t, dict)
                                          and str(t.get("id")) in ids)]}
 
@@ -10488,11 +10523,42 @@ class LoopSupervisor:
                       "(task 022, requirement C.1, #156)"))
         return True
 
+    def _report_stands(self) -> bool:
+        """Whether the worker's report is still to be applied to its task: no
+        petition won over it, and no ruling came in between."""
+        return self._petition_filed is None and not self._report_superseded
+
+    def _take_rulings_on_task_in_hand(self) -> None:
+        """Apply the rulings that wait, and note whether the worker's task is
+        among the ruled ones. On the loop thread."""
+        _hat, task_id, read, _event_loop = self._criteria_read
+        if task_id is None:
+            self._apply_operator_status_rulings()
+        elif (self._task_was_ruled(task_id, read)
+                and not self._report_superseded):
+            self._report_superseded = True
+            self._result_superseded("worker", task_id)
+
+    def _ruled_during_report(self) -> bool:
+        """`_take_rulings_on_task_in_hand` from the thread of a ladder, whose
+        re-asks take time in which a ruling can come."""
+        if self._criteria_read is None:
+            return False
+
+        async def take() -> None:
+            self._take_rulings_on_task_in_hand()
+        asyncio.run_coroutine_threadsafe(
+            take(), self._criteria_read[3]).result()
+        return self._report_superseded
+
     def _petition_or(self, payload: dict, task_id: str | None,
                      otherwise: Callable[[dict], list[str]]) -> list[str]:
         """What a contract ladder checks a worker's reply with: a petition,
         whatever the ladder had asked for, is filed, and any other reply is
-        `otherwise`'s. One report files one petition."""
+        `otherwise`'s. One report files one petition. Nothing is applied of a
+        reply about a task that was ruled on since its worker began."""
+        if self._report_superseded or self._ruled_during_report():
+            return []
         if (self._petition_filed is None
                 and transitions.is_petition_report(payload)):
             return self._apply_worker_petition_declaration(payload, task_id)
@@ -12331,8 +12397,12 @@ class LoopSupervisor:
             return False
 
     def _progress_grants(self, task_id) -> int:
+        """How many progress budgets an answer or a ruling added to the one
+        `task_id` began with."""
         return (self.run.read_answers().get(self.PROGRESS_GRANTS_KEY)
-                or []).count([self._approach, task_id])
+                or []).count([self._approach, task_id]) + (
+            state.progress_budgets_ruled(
+                self.run.read_tasks(), task_id, self._approach))
 
     def _record_progress_budget_usage(self, assigned_id: str | None,
                                       task: dict | None) -> tuple[int, int]:
@@ -13389,6 +13459,8 @@ class LoopSupervisor:
         with no bespoke re-invocation mechanism needed.
         """
         approach = self._approach
+        if self._tasks_given_back() and self._abort_reason is None:
+            return ("advance", "worker", "ruled_task_pending")
         # v0.41 A: the gate mirrors `_step_review`: a plan that holds a
         # blocked task is the `unreachable` dead end, never judged. The gate
         # is entered straight from a released park (`paused_resumed_verdict_
@@ -13472,8 +13544,12 @@ class LoopSupervisor:
         # waiver, an operator status ruling, a validated successor) may
         # have landed while the gate ran: cancel such stale records before
         # success, so none is left persisted behind it.
+        given_back = self._tasks_given_back()
         self._form_reverify_outstanding()
         self._mark_verified_answer()
+        if given_back:
+            # v0.46 R3.2: a ruling that came while the gate judged
+            return ("advance", "worker", "ruled_task_pending")
         self._advance("verdict_gate", "finishing", "verdict_gate_approved")
         self.run.emit("signal", signal="VERIFIED")
         self._finish("succeeded", self._review_success_verdict_label(),
@@ -15364,9 +15440,6 @@ class LoopSupervisor:
                     break
             refused_split = self.run.read_status().get(
                 self.REFUSED_WORKER_SPLIT_STATUS_KEY)
-            if refused_split is not None:
-                self.run.update_status(
-                    **{self.REFUSED_WORKER_SPLIT_STATUS_KEY: REMOVE_STATUS_KEY})
             extra = self._worker_assignment_extra(
                 selected,
                 spent_budget=(budget_before_dispatch
@@ -15404,10 +15477,28 @@ class LoopSupervisor:
             # hook, engine-owned and outside the workspace, runs the same
             # scanner and refuses the transfer on a hit.
             self._install_commit_scan_push_gate(head_before)
+            # v0.46 R3.2: a ruling that came since the top of the pass, also
+            # while the prompt was made, is applied first; the pass is then
+            # taken again over the plan it left.
+            if self._apply_operator_status_rulings():
+                self._give_back_claim(assigned_id, claimed_from,
+                                      claimed_from_tier)
+                continue
+            self._report_superseded = False
+            self._criteria_read = ("worker", assigned_id, state.ruled_since(
+                self.run.read_tasks(), str(assigned_id)),
+                asyncio.get_running_loop())
+            if refused_split is not None:
+                self.run.update_status(
+                    **{self.REFUSED_WORKER_SPLIT_STATUS_KEY: REMOVE_STATUS_KEY})
             # A poll still running from before this iteration is touched too.
             self._poll_touched = set(self._poll_futures)
             result = await self._run_worker_iteration(extra, worker_tier,
                                                        task_id=assigned_id)
+            if result is None:    # ruled on before the worker could start
+                self._give_back_claim(assigned_id, claimed_from,
+                                      claimed_from_tier)
+                continue
             head_after = self._workspace_head_sha()
             # Task 029 (PRD requirement I.2, #210): THE task boundary. The
             # commits this iteration just created (`head_before..head_after`,
@@ -15445,6 +15536,10 @@ class LoopSupervisor:
                         boundary_secret_hit.get("variable"))
             fp_after = self._workspace_fingerprint()
             worker_iter_n = self.iterations_used  # captured after run_iteration increments it
+            # v0.46 R3.2: what a worker reports about criteria that a ruling
+            # replaced meanwhile is not taken, here or from a later ladder
+            # (`_petition_or`).
+            self._take_rulings_on_task_in_hand()
             tasks_after = self.run.read_tasks()
             self._warn_if_batched(tasks_before, tasks_after)
             # Task 030 (PRD requirement I.3, #210): on a hit, fault the
@@ -15455,7 +15550,9 @@ class LoopSupervisor:
             # resumes, so no retry of the same (now `failed`) task, and no
             # silent loop, is ever reachable from here.
             if boundary_secret_hit is not None:
-                self._fault_task_for_commit_secret_hit(assigned_id, tasks_after)
+                if not self._report_superseded:
+                    self._fault_task_for_commit_secret_hit(
+                        assigned_id, tasks_after)
                 self._park_for_commit_secret(head_before, head_after)
                 continue
 
@@ -15509,6 +15606,13 @@ class LoopSupervisor:
                 payload = json.loads(worker_final_text)
             except (json.JSONDecodeError, TypeError):
                 payload = None
+            if self._report_superseded:
+                # what concerns something else than the task is left
+                payload = transitions.without_petitioned_task(
+                    payload if isinstance(payload, dict) else {})
+                if contracts.validate_payload("worker", payload):
+                    payload = {"verdict": "no_verdict"}
+                worker_final_text = json.dumps(payload)
             verdict = payload.get("verdict") if isinstance(payload, dict) else None
             # cure-01-02 (PRD v0.29 C.1-C.3/F.1): C's entry condition is
             # KEY PRESENCE, never the key's value -- `{"verdict": null}`
@@ -15663,7 +15767,7 @@ class LoopSupervisor:
                 nonlocal payload, verdict, worker_final_text, proposed_split_tasks
                 if accepted is not None:
                     payload = accepted
-                if self._petition_filed is not None:
+                if not self._report_stands():
                     payload = transitions.without_petitioned_task(payload)
                 verdict = payload.get("verdict")
                 proposed_split_tasks = payload.get("proposed_tasks")
@@ -15739,7 +15843,7 @@ class LoopSupervisor:
                                 p, assigned_task_id=assigned_id,
                                 fp_before=fp_before, fp_after=fp_after)),
                     )
-                    if progress_enforcement.ok and self._petition_filed is None:
+                    if progress_enforcement.ok and self._report_stands():
                         # Deliberately NOT `stagnant = 0` / `contract_progress
                         # = True` here (contrast the petition site above):
                         # this call site's own job stops at accepting the
@@ -15801,7 +15905,7 @@ class LoopSupervisor:
             # valid `proposed_tasks` is refused and re-asked until one
             # arrives or the ladder is exhausted (PRD: "a report without
             # one is a contract violation on the ladder").
-            if forced_split_required and self._petition_filed is None:
+            if forced_split_required and self._report_stands():
                 event_loop = asyncio.get_running_loop()
 
                 def respond(attempt: int, prior_errors: list[str] | None) -> str | None:
@@ -15823,7 +15927,7 @@ class LoopSupervisor:
                         lambda p: self._apply_forced_split_report(
                             p, assigned_id, approach)),
                 )
-                if split_enforcement.ok:
+                if split_enforcement.ok and not self._report_superseded:
                     stagnant = 0
                     contract_progress = True
                     settle(split_enforcement.payload)
@@ -15835,6 +15939,8 @@ class LoopSupervisor:
                     # second time and collides on the now-existing ids.
                     proposed_split_tasks = None
                     tasks_after = self.run.read_tasks()
+                elif split_enforcement.ok:
+                    settle(split_enforcement.payload)
                 # Ladder exhausted: same fall-through as every side channel
                 # above -- nothing applied, no `_advance`, no `_abort_
                 # reason`, no early `return`; `enforce_contract` already
@@ -15954,7 +16060,7 @@ class LoopSupervisor:
                                 or self._apply_worker_completion_report(
                                     p, assigned_id))),
                     )
-                    if enforcement.ok and self._petition_filed is None:
+                    if enforcement.ok and self._report_stands():
                         self._record_worker_iteration_verdict(
                             worker_iter_n, "complete", assigned_id,
                             final_text=result.final_text)
@@ -16071,7 +16177,7 @@ class LoopSupervisor:
                             lambda p: self._apply_worker_plan_complete_report(
                                 p, assigned_id, tasks_after)),
                     )
-                    if enforcement.ok and self._petition_filed is None:
+                    if enforcement.ok and self._report_stands():
                         # Nothing was, or could be, applied to tasks.json
                         # by this verdict (unlike "complete"/"unsatisfiable"
                         # above) -- the claim IS the whole-plan conclusion,
@@ -16142,7 +16248,7 @@ class LoopSupervisor:
                             lambda p: self._apply_worker_deferred_report(
                                 p, assigned_id)),
                     )
-                    if enforcement.ok and self._petition_filed is None:
+                    if enforcement.ok and self._report_stands():
                         # The reorder just applied is a genuine `tasks.json`
                         # write -- progress, not the silence the stagnation
                         # guard exists to catch (PRD: "never counts as
@@ -16323,6 +16429,11 @@ class LoopSupervisor:
                     for task in pending_verify:
                         if self.budget_left():
                             await self._gate()
+                            # a ruling can have sent it back to the worker
+                            self._apply_operator_status_rulings()
+                            task = self._still_to_verify(task)
+                            if task is None:
+                                continue
                             ok = await self._verify_task(task)
                             any_failed = any_failed or not ok
                             # A rejection that used up the task's last
@@ -16400,6 +16511,16 @@ class LoopSupervisor:
                 # run selfdev-v09-fsm-loop) were misclassified `"work"` by a
                 # since-retired duration bound and failed an approach through
                 # this exact guard while nothing about the plan was stuck.
+                continue
+
+            if self._report_superseded:
+                # no evidence about the task as it is now: its count begins
+                # anew, and the ruling can have left nothing to do
+                stagnant = 0
+                if not self._review_ready_blockers(tasks_after):
+                    verdict_ready = True
+                    guard_ready = "verdict_ready"
+                    break
                 continue
 
             if petition_held_this_pass:
@@ -19267,7 +19388,8 @@ class LoopSupervisor:
         # `amendment_status_applied` event is bracketed inside the review
         # phase it takes effect for, which is also what lets a test pin the
         # boundary off `events.jsonl` rather than off the load site.
-        self._apply_operator_status_rulings()
+        if self._tasks_given_back():
+            return ("advance", "worker", "ruled_task_pending")
         # v0.41 A: an unreachable plan is never reviewed, on every edge into
         # `review`, not only the worker loop's own exits. The worker checks
         # for a blocked task before it leaves for review, but the plan can
@@ -19994,6 +20116,10 @@ class LoopSupervisor:
             ids = ", ".join(str(t.get("id", "?")) for t in form_pending)
             blockers.append(f"petitioned task(s) ({ids}) of phase {pid} await "
                             "their form re-verification")
+        given_back = self._tasks_given_back(pid)
+        if given_back:
+            blockers.append(f"task(s) ({', '.join(given_back)}) of phase {pid} "
+                            "have new criteria by a ruling and are not done")
         return blockers
 
     async def _run_phase_peer_gate(
@@ -20498,6 +20624,9 @@ class LoopSupervisor:
         # pending task. Review is asked again the ordinary way, once
         # the worker signals COMPLETE again.
         self._mark_verified_answer()
+        if self._tasks_given_back():
+            # v0.46 R3.2: a ruling that came while review judged
+            return ("advance", "worker", "ruled_task_pending")
         blockers = self._terminal_success_blockers()
         if blockers:
             # Task 019 (requirement D.2, #220): WHICH of the two
@@ -25435,13 +25564,16 @@ class LoopSupervisor:
                 f"successCriteria: {t.get('successCriteria', '')}\n")
         return "".join(lines)
 
-    def apply_operator_reopen_rulings(self) -> list[dict]:
+    def apply_operator_reopen_rulings(self, between: bool = False
+                                      ) -> list[dict]:
         """Apply every waiting ruling of `ralphctl amend` but `--status`
         (`state.apply_amendment_rulings`), then release a dead-end or
         `petition_hold` park that names a task it moved, with no bare `answer`.
-        Called at the same boundaries as `_apply_operator_status_rulings` and by
-        the API's `POST /reopen`, which `ralphctl amend --reopen` rings after it
-        records the ruling, so a parked run wakes at once. Idempotent: an
+        Called at the same boundaries as `_apply_operator_status_rulings`
+        (`between` two iterations) and by the API's `POST /reopen`, which
+        `ralphctl amend --reopen` rings after it records the ruling, so a parked
+        run wakes at once. While a hat can be at work the bell leaves a ruling on
+        an open or a done task to the next boundary. Idempotent: an
         applied ruling stands in the task record, a refused one in the event
         log. Returns the records of what was decided now."""
         first = self._refused_rulings is None
@@ -25454,7 +25586,9 @@ class LoopSupervisor:
                 self.run, CONFIG_DIR, approach=self._ruling_approach(),
                 refused=self._refused_rulings,
                 end_deferral=lambda task: self._clear_deferral_record(
-                    task, drop_behind_edges=True))
+                    task, drop_behind_edges=True),
+                between=between or self.run.read_status().get("state")
+                == AWAITING_INPUT_STATE)
         except (OSError, json.JSONDecodeError) as exc:
             self.run.emit("log", message=(
                 "operator rulings could not be applied: "
@@ -25469,10 +25603,19 @@ class LoopSupervisor:
                    if r["applied"] and r["status"] == "skipped"}
         if settled:
             self._forget_operator_waits(lambda tid: tid in settled)
-        moved = [r["taskId"] for r in results if r["applied"]]
+        # a ruling is no progress of a worker that runs meanwhile
+        self._poll_touched |= {r["taskId"] for r in results if r["applied"]}
+        moved = [r for r in results if r["applied"]
+                 and r["status"] not in state.TASK_DEPENDENCY_SATISFIED_STATUSES]
         if moved:
             self._emit_task_changes()
-            self._release_park_for_reopened(moved)
+            # an open task frees no park but the one for want of progress
+            question = self.run.read_status().get("inputQuestion") or {}
+            self._release_park_for_reopened([
+                r["taskId"] for r in moved if r["status"] == "skipped"
+                or r["previous"] in transitions.OPERATOR_REOPEN_FROM_STATUSES
+                or question.get("deadEndKind")
+                == dead_end_mod.KIND_STAGNATION])
         return results
 
     def _ruling_approach(self) -> int | None:
@@ -25536,13 +25679,51 @@ class LoopSupervisor:
             f"{', '.join(sorted(ids))}; no `answer` needed"))
         return released
 
-    def _apply_operator_status_rulings(self) -> None:
+    def _task_was_ruled(self, task_id: str, read: tuple) -> bool:
+        """Whether the criteria of the task in hand are others than those its
+        hat read (`read`, `state.ruled_since`), with the rulings that came
+        meanwhile applied (PRD v0.46 R3.2). The hat's result then says nothing
+        about the task: it neither completes, validates nor fails it."""
+        self._apply_operator_status_rulings()
+        return state.ruled_since(self.run.read_tasks(), task_id) != read
+
+    def _result_superseded(self, hat: str, task_id: str) -> None:
+        self.run.emit(
+            "log", level="warning", taskId=task_id,
+            message=(f"task {task_id} was ruled on while its {hat} worked by "
+                     "the older criteria: that result is not taken, and what it "
+                     "committed stays"))
+
+    def _tasks_given_back(self, phase: str | None = None) -> list[str]:
+        """The tasks (of plan phase `phase`) that a ruling of this approach
+        sent back to work, that are not finished and that do not wait behind a
+        petition or a dead task, which is another matter. Rulings that came
+        since a judge's last reply are applied first."""
+        self._apply_operator_status_rulings()
+        doc = self.run.read_tasks()
+        ruled = {r["task"] for r in doc.get(state.RULINGS_KEY) or []
+                 if r["approach"] in (None, self._approach)}
+        if not ruled:
+            return []
+        ruled -= set(state.task_blocked_by_chain(
+            self._deferral_graph_view(doc).get("tasks", []),
+            settled=self._settled_petitioned_ids(doc),
+            phases=doc.get("phases")))
+        return [str(t["id"]) for t in doc.get("tasks") or []
+                if isinstance(t, dict) and str(t.get("id")) in ruled
+                and (phase is None or t.get("phase") == phase)
+                and not state.task_is_terminal(t)
+                and t.get("status") != state.TASK_STATUS_AWAITING_VALIDATION]
+
+    def _apply_operator_status_rulings(self) -> bool:
         """Apply the waiting rulings of `ralphctl amend` to their tasks: every
         form but `--status` first (`apply_operator_reopen_rulings`), then the
         `mode: status` ones (`state.apply_amendment_status_rulings`). Called from
         `_run_job_core` before `_resume_point()`, so that the episode starts from
-        the ruled plan, and at every worker and review step boundary, so that a
-        live run takes a ruling without a restart (GH #209 defect 6).
+        the ruled plan, and at every worker and review step boundary, before a
+        hat is dispatched and before its result is taken, so that a live run
+        takes a ruling without a restart (GH #209 defect 6). Returns whether a
+        ruling was applied.
 
         A ruling that is on the task record is not applied again, so a boundary
         with nothing new costs a directory read. What the engine writes to the
@@ -25557,7 +25738,8 @@ class LoopSupervisor:
         `amendment.refused` for each file. It stays refused. A
         broken amendments mount costs nothing more than itself: the run
         continues unruled."""
-        self.apply_operator_reopen_rulings()
+        taken = any(r["applied"] for r in
+                    self.apply_operator_reopen_rulings(between=True))
         try:
             results = state.apply_amendment_status_rulings(
                 self.run, CONFIG_DIR, self.cfg.vigilant,
@@ -25566,7 +25748,7 @@ class LoopSupervisor:
             self.run.emit("log", message=(
                 "operator status rulings could not be applied: "
                 f"{type(exc).__name__}: {exc}"))
-            return
+            return taken
         for r in results:
             if r.get("applied") or r.get("reason") in (
                     "already at that status", state.RULING_ALREADY_APPLIED):
@@ -25598,6 +25780,7 @@ class LoopSupervisor:
                           file=r.get("file"), taskId=r.get("taskId"),
                           previous=r.get("previous"), status=r.get("status"),
                           reason=r.get("reason"))
+        return taken or any(r.get("applied") for r in results)
 
     def _operator_ruling_review_context(self, audience: str = "review") -> str:
         """Task 013 (v0.23 PRD requirement A.2, #224): render every recorded
@@ -27525,6 +27708,10 @@ class LoopSupervisor:
                 and task.get("validationAttempts", 0) >= VALIDATION_ATTEMPT_LIMIT):
             return self._fail_verify_skipped_exhausted(tid)
         attempts = task.get("validationAttempts", 0)
+        # v0.46 R3.2: before the prompt, so that a ruling it may not hold
+        # shows as one that came since
+        read = state.ruled_since(self.run.read_tasks(), tid)
+        self._criteria_read = ("verify", tid, read, asyncio.get_running_loop())
         extra = self._verify_task_extra(task, form_remedy=form_remedy)
 
         result: IterationResult | None = None
@@ -27537,6 +27724,9 @@ class LoopSupervisor:
         # deadline that landed during it.
         await self._ensure_prd_brief("verify")
         while self.budget_left():
+            if self._task_was_ruled(tid, read):
+                self._result_superseded("verifier", tid)
+                return False
             # Task 016 (requirement H/J): per-task verify runs one rung
             # down from the task's CURRENT effective tier -- `state.
             # task_verify_tier`, never `run_level_verify_tier` (that is the
@@ -27553,12 +27743,16 @@ class LoopSupervisor:
                                                prompt_name="task-verify",
                                                tier=state.task_verify_tier(task),
                                                task_id=tid)
+            if result is None:    # ruled on before the verifier could start
+                continue
             verify_iter_n = self.iterations_used  # captured after run_iteration increments it
             # Task 001 (#119, requirement A.1): give a not-yet-valid verify
             # payload the SAME uncharged re-ask ladder every other hat
             # already gets, before the parse below ever burns a validation
             # attempt on something a repaired re-ask would have fixed.
-            result = await self._verify_contract_ladder(tid, result)
+            if not self._task_was_ruled(tid, read):
+                result = await self._verify_contract_ladder(tid, result)
+            ruled = self._task_was_ruled(tid, read)
 
             try:
                 parsed = json.loads(last_nonblank_line(result.final_text))
@@ -27593,9 +27787,9 @@ class LoopSupervisor:
                 except json.JSONDecodeError:
                     meta = {}
                 meta["verifiedTask"] = tid
-                if verified:
+                if verified and not ruled:
                     meta["verifyOutcome"] = "pass"
-                elif no_verdict:
+                elif no_verdict or ruled:
                     # "error" == no verdict reached (agent/provider error,
                     # timeout, interrupt); "fail" == a verifier judged the
                     # criteria unmet.
@@ -27603,6 +27797,10 @@ class LoopSupervisor:
                 else:
                     meta["verifyOutcome"] = "fail"
                 atomic_write_json(meta_path, meta)
+
+            if ruled:
+                self._result_superseded("verifier", tid)
+                return False
 
             if verified and form_remedy is not None:
                 # PRD v0.43 A.7: the form re-verification's own verdict --
@@ -27768,6 +27966,13 @@ class LoopSupervisor:
             self.run.emit(REJECTED_EVENT, taskId=tid,
                           attempt=rejection[0], reason=rejection[1])
         return False
+
+    def _still_to_verify(self, task: dict) -> dict | None:
+        """`task` as it is on record now; None when it waits for its verifier no
+        longer."""
+        return next((t for t in self.run.read_tasks().get("tasks") or []
+                     if t.get("id") == task["id"] and t.get("status")
+                     == state.TASK_STATUS_AWAITING_VALIDATION), None)
 
     def _warn_if_batched(self, before: dict, after: dict) -> None:
         """One task per worker iteration is a design invariant (checkpointing,

@@ -99,6 +99,8 @@ def test_gate_off_by_default_table_is_byte_identical_to_today(vigilant):
         # PRD v0.43 A.7: a pending form re-verification's own guard, beside
         # the two above and for the same reason.
         tr.T("worker", "form_reverify_pending_at_verified"),
+        # v0.46 R3.2: a ruling sent a task back to work.
+        tr.T("worker", "ruled_task_pending"),
         tr.T("finishing", "verified"),
         tr.T("replan", "rejected_approach_left"),
         tr.T("cure", "rejected_curable_pass_available"),
@@ -217,7 +219,9 @@ def test_verdict_gate_has_exactly_the_three_declared_edges(vigilant):
     a SIXTH (`verified_unchanged` -> `paused`, the unchanged-review-state-key
     hold; covered by tests/test_review_state_key_edges.py); v0.41 A adds a
     SEVENTH (`unreachable_not_reviewed` -> `worker`: a plan holding a blocked
-    task is a dead end, never judged; covered by the same module)."""
+    task is a dead end, never judged; covered by the same module); v0.46 R3.2
+    adds an EIGHTH (`ruled_task_pending` -> `worker`; covered by
+    engine/test_rulings_on_open_tasks.py)."""
     edges = tr.successors("verdict_gate", vigilant, peer_verdict_gate=True)
     assert edges == (
         tr.T("finishing", "verdict_gate_approved"),
@@ -225,6 +229,7 @@ def test_verdict_gate_has_exactly_the_three_declared_edges(vigilant):
         tr.T("paused", "verdict_gate_operator_input_needed"),
         tr.T("paused", "verified_unchanged"),
         tr.T("worker", "unreachable_not_reviewed"),
+        tr.T("worker", "ruled_task_pending"),
         tr.T("replan", "verdict_gate_rejected_approach_left"),
         tr.T("finishing", "verdict_gate_rejected_no_approach_left"),
     )
@@ -991,7 +996,9 @@ def test_the_gate_cure_pass_edge_is_declared_only_under_the_peer_delta():
         assert by_guard["verdict_gate_rejected_no_approach_left"] == "finishing"
         # v0.41 A: an unreachable plan is a dead end, never judged.
         assert by_guard["unreachable_not_reviewed"] == "worker"
-        assert len(edges) == 7
+        # v0.46 R3.2: a ruling sent a task back to work.
+        assert by_guard["ruled_task_pending"] == "worker"
+        assert len(edges) == 8
 
 
 # ---------------------------------------------------------------------------

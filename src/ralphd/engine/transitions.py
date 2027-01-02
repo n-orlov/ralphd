@@ -280,6 +280,9 @@ TABLE: dict[str, tuple[Transition, ...]] = {
         # petition with a `form` remedy); the worker loop runs that one
         # verify before anything else, then review is asked again.
         T("worker", "form_reverify_pending_at_verified"),
+        # v0.46 R3.2: a ruling sent a task back to work, before the review was
+        # dispatched or while it judged.
+        T("worker", "ruled_task_pending"),
         # the run's one success edge.
         T("finishing", "verified"),
         # rejected, and an approach is still available — replan.
@@ -701,6 +704,7 @@ PEER_VERDICT_GATE_DELTA: dict[str, tuple[Transition, ...]] = {
         # on the VERIFIED branch, ahead of the peer verdict gate itself.
         T("worker", "review_cure_pending_at_verified"),
         T("worker", "form_reverify_pending_at_verified"),
+        T("worker", "ruled_task_pending"),
         T("verdict_gate", "verified_peer_verdict_gate_enabled"),
         # v0.36 requirement B: a review verified after the run's budget was
         # spent holds `exhausted` (the ladder's first step) rather than
@@ -795,6 +799,8 @@ PEER_VERDICT_GATE_DELTA: dict[str, tuple[Transition, ...]] = {
         # ruling applied at a restart while the gate was parked) is a dead
         # end and the gate is not dispatched.
         T("worker", "unreachable_not_reviewed"),
+        # v0.46 R3.2: as from `review` above.
+        T("worker", "ruled_task_pending"),
         T("replan", "verdict_gate_rejected_approach_left"),
         T("finishing", "verdict_gate_rejected_no_approach_left"),
     ),
