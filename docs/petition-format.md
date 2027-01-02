@@ -44,6 +44,12 @@ not filed. The task goes back to the worker with the ruling quoted, the round
 counts as a validation attempt, and the last one fails the task, which parks the
 run.
 
+Two petitions of a task are about the same obligation when they name the same
+clause of its criteria, or the whole task, however each is written: capitals,
+white space, quote marks, end marks, a missing `task <id>:` and words around the
+clause make no other obligation. Another clause does, and so does another part
+of one clause.
+
 ## Where the file lives
 
 The petitions file is written from those records, for the judges to read.

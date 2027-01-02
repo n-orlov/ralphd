@@ -863,14 +863,79 @@ def file_petition(tasks_doc: dict, *, approach: int | None,
     return record
 
 
-def petition_of(tasks_doc: dict, approach: int, task_id: str,
+def _words(text: str) -> str:
+    """`text` without what two spellings of one clause differ in: capitals,
+    white space, quote marks, backticks and asterisks, and the marks around it."""
+    text = re.sub("[`*\"'\u2018\u2019\u201c\u201d]", "", text.casefold())
+    return " ".join(text.split()).strip(
+        _ID_MARKS + " .,;:!?-\u2013\u2014\u2026")
+
+
+def _without_task_name(obligation: str, task: dict) -> str:
+    """The words of an obligation after `task <id>:`, its own task's."""
+    text = _as_written(obligation.strip().lstrip(_ID_MARKS + " "))
+    if _task_named_by(text) == str(task.get("id")):
+        text = _TASK_NAMED_RE.sub("", text)
+    return _words(text)
+
+
+def _is_whole_task(obligation: str, task: dict) -> bool:
+    """Whether an obligation is the whole task, and no clause of it."""
+    if obligation == task_petition_obligation(task):
+        return True
+    words = _without_task_name(obligation, task)
+    return not words or (words == _words(str(task.get("title") or ""))
+                         and not _clauses_named(words, _clause_words(task)))
+
+
+def _clause_words(task: dict) -> list[str]:
+    from . import plan_ingestion
+    return [_words(c) for c in plan_ingestion.clauses_of(
+        str(task.get("successCriteria") or ""))]
+
+
+def _clauses_named(words: str, clauses: list[str]) -> frozenset[str]:
+    """Those of `clauses` that an obligation is about: each that stands in its
+    `words`, or the only one that it is a part of."""
+    def holds(text: str, part: str) -> bool:
+        return bool(part) and re.search(
+            rf"(?<!\w){re.escape(part)}(?!\w)", text) is not None
+
+    named, left = set(), words
+    for clause in sorted(set(clauses), key=len, reverse=True):
+        if holds(left, clause):
+            named.add(clause)
+            # a shorter clause is not found inside this one again
+            left = left.replace(clause, "\n")
+    around = {c for c in clauses if holds(c, words)}
+    return frozenset(named or (around if len(around) == 1 else ()))
+
+
+def _same_obligation(one: str, other: str, task: dict) -> bool:
+    """Whether two petitions of `task` are about one obligation, however each
+    is spelt: the same words, the whole task, or the same clauses of its
+    criteria. Two different parts of one clause are two obligations."""
+    a, b = (_without_task_name(o, task) for o in (one, other))
+    if a == b:
+        return True
+    clauses = _clause_words(task)
+    about_a, about_b = (
+        frozenset(clauses) if _is_whole_task(o, task)
+        else _clauses_named(words, clauses)
+        for o, words in ((one, a), (other, b)))
+    if not about_a or about_a != about_b:
+        return False
+    parts = [w for w in (a, b) if len(about_a) == 1 and w in next(iter(about_a))]
+    return len(parts) < 2 or a in b or b in a
+
+
+def petition_of(tasks_doc: dict, approach: int, task: dict,
                 obligation: str) -> dict | None:
-    """The latest petition this task of this approach filed about this
+    """The latest petition that `task` of this approach filed about this
     obligation, or None."""
-    key = _normalize_obligation(obligation)
     return next((r for r in reversed(tasks_doc.get(PETITIONS_KEY) or [])
-                 if r["approach"] == approach and r["task"] == task_id
-                 and _normalize_obligation(r["obligation"]) == key), None)
+                 if r["approach"] == approach and r["task"] == str(task["id"])
+                 and _same_obligation(r["obligation"], obligation, task)), None)
 
 
 def standing_answer(tasks_doc: dict, record: dict,
@@ -880,8 +945,9 @@ def standing_answer(tasks_doc: dict, record: dict,
     R2.7).
 
     It is about new text when a ruling changed the criteria of `task` with
-    that answer or after it. An answer "as written" about a clause that the
+    that answer or after it. An answer "as written" about clauses that the
     criteria still hold stays one, whatever else changed."""
+    from . import plan_ingestion
     from .state import RULINGS_KEY
     rulings = [r for r in tasks_doc.get(RULINGS_KEY) or []
                if r.get("task") == record["task"]]
@@ -889,13 +955,20 @@ def standing_answer(tasks_doc: dict, record: dict,
                if r.get("file") == record.get("ruling")), None)
     if at is None:
         return None, False
-    changed = any("newCriteria" in r for r in rulings[at:])
-    if changed and record["state"] == "as-written" and (
-            record["obligation"] != task_petition_obligation(task)):
-        clause = _TASK_NAMED_RE.sub(
-            "", _normalize_obligation(record["obligation"])).strip(" .")
-        changed = clause not in _normalize_obligation(
-            str(task.get("successCriteria") or ""))
+    change = next((r for r in rulings[at:] if "newCriteria" in r), None)
+    changed = change is not None
+    if changed and record["state"] == "as-written" and not _is_whole_task(
+            record["obligation"], task):
+        now = str(task.get("successCriteria") or "")
+        answered = {**task, "successCriteria": change.get("oldCriteria")}
+        words = _without_task_name(record["obligation"], task)
+        named = _clauses_named(words, _clause_words(answered))
+        # a clause that a ruling only spelt otherwise is a new text too
+        changed = (any(_words(c) in named
+                       and not plan_ingestion.clause_positions(now, c)
+                       for c in plan_ingestion.clauses_of(
+                           answered["successCriteria"] or ""))
+                   if named else words not in _words(now))
     return rulings[at], changed
 
 

@@ -2590,7 +2590,10 @@ record names no task.
 obligation decides (`petitions.standing_answer`). One that a ruling closed no
 longer stands in the way when a ruling changed the task's criteria with that
 answer or after it: the new petition gets a new id. An `as-written` answer about
-a clause that the criteria still hold stands whatever else changed. Where the
+a clause that the criteria still hold stands whatever else changed. Two
+petitions are about one obligation when they name the same clauses of the
+criteria, or the whole task, whatever their capitals, spacing, quote and end
+marks or the words around the clause (`petitions.petition_of`). Where the
 answer stands nothing is filed and nothing is re-asked: in one write the task
 keeps its place, `validationAttempts` goes up by one and `validationNotes`
 quote the ruling, and at the limit the task fails `validation-exhausted`, which

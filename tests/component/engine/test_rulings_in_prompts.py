@@ -6,6 +6,8 @@ Every ruling here is recorded by the real `ralphctl amend`.
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from ralphd.engine import state
@@ -303,6 +305,9 @@ WHOLE = "Task 001: task 001"
 # the first petition's obligation, the rulings after it, and the second one's
 ANSWERED = {
     "a clause": (OLD, [["--reopen", "there is a viewer"]], OLD),
+    "a clause, then without its end mark": (
+        f"task 001: {OLD}.", [["--reopen", "there is a viewer"]],
+        f"task 001: {OLD}"),
     "the whole task": (WHOLE, [["--reopen", "there is a viewer"]], None),
     "the same text again": (OLD, [["--reopen", "--file", "{same}"]], OLD),
     "a clause, another one replaced": (
@@ -310,6 +315,17 @@ ANSWERED = {
         [["--reopen", "there is a viewer"],
          ["--clause", "It holds every row of `data.csv`", "It holds ten rows"]],
         "task 001: The export opens offline"),
+}
+# other ways to write the obligation of P1, `task 001: The export opens offline.`
+RESPELT = {
+    "no end mark": "task 001: The export opens offline",
+    "no task": "The export opens offline.",
+    "capitals": "TASK 001: the export opens OFFLINE.",
+    "white space": "task 001:\n  The export\topens  offline ;",
+    "marks": "`task 001`: **\u201cThe export opens offline\u201d**",
+    "a number": "task 001: 1. The export opens offline.",
+    "words around it": "task 001: the clause 'The export opens offline' here",
+    "a part": "task 001: The export opens...",
 }
 
 
@@ -345,6 +361,86 @@ def test_what_was_answered_as_written_is_not_petitioned_again(
     for prompt in run.hats.prompts:
         assert "## Rulings of the operator on this task" in prompt
         assert "answers petition P1" in prompt
+
+
+def again(run: Ruled, obligation: str | None) -> list[str]:
+    """The worker of 001 petitions; the ids on record after it."""
+    doc = run.doc
+    doc["tasks"][0]["status"] = "in-progress"
+    run.sup.run.write_tasks(doc)
+    run.sup._petition_filed = None
+    assert run.sup._apply_worker_petition_declaration(
+        json.loads(petitioning(obligation)(run.sup).final_text), "001") == []
+    return [p["id"] for p in run.doc["petitions"]]
+
+
+@pytest.mark.parametrize("later", [
+    [], ["--clause", "It holds every row of `data.csv`", "It holds ten rows"]],
+    ids=["alone", "another clause replaced"])
+@pytest.mark.parametrize("second", RESPELT.values(), ids=RESPELT)
+def test_an_answered_clause_is_not_petitioned_in_another_spelling(
+        run_of, second, later):
+    run = run_of(petition(obligation=f"task 001: {OLD}."))
+    run.amend("--reopen", "there is a viewer")
+    run.boundary()
+    if later:
+        fail_again(run)
+        run.amend(*later, petition=None)
+        run.boundary()
+
+    for attempt in range(1, VALIDATION_ATTEMPT_LIMIT + 1):
+        assert again(run, second) == ["P1"]
+        assert run.row["validationAttempts"] == attempt
+    assert run.row["failureKind"] == "validation-exhausted"
+    assert run.events("petition.filed") == []
+
+
+# what is spelt for the whole task, and the title and criteria of it
+@pytest.mark.parametrize("first,second", [
+    ("task 001", None), ("Task 001: Task 001.", None),
+    (f"task 001: {CRITERIA}", None), (WHOLE, f"task 001: {CRITERIA}"),
+], ids=["the id", "the title", "all clauses", "then all clauses"])
+def test_the_whole_task_is_one_obligation_in_each_spelling(
+        run_of, first, second):
+    run = run_of(petition(obligation=first))
+    run.amend("--reopen", "there is a viewer")
+    run.boundary()
+    assert again(run, second) == ["P1"]
+    assert run.row["validationAttempts"] == 1
+
+
+@pytest.mark.parametrize("first,second", [
+    (OLD, ONE_LEFT), (OLD, None), (WHOLE, OLD), (OLD, CRITERIA),
+    (OLD, "task 001: requirement R-9"), ("requirement R-8", "requirement R-9"),
+    ("The export", "opens offline"),
+], ids=["another clause", "then the whole task", "the whole task first",
+        "both clauses", "a requirement", "another requirement",
+        "another part of the clause"])
+def test_a_petition_about_another_obligation_is_filed(run_of, first, second):
+    run = run_of(petition(obligation=first))
+    run.amend("--reopen", "there is a viewer")
+    run.boundary()
+    assert again(run, second) == ["P1", "P2"]
+    assert run.row["status"] == "petitioned"
+    assert run.row["validationAttempts"] == 0
+
+
+@pytest.mark.parametrize("first,new", [
+    (WHOLE, ONLINE), ("task 001", ONLINE),
+    # the new clause holds the words of the old one, or is spelt like it
+    (f"task 001: {OLD}.", OLD + " within a minute"),
+    (f"task 001: {OLD}.", "The EXPORT opens offline"),
+], ids=["the whole task", "the id", "the clause", "the same letters"])
+def test_a_later_ruling_on_what_was_answered_opens_it_again(
+        run_of, first, new):
+    run = run_of(petition(obligation=first))
+    run.amend("--reopen", "there is a viewer")
+    run.boundary()
+    fail_again(run)
+    run.amend("--clause", OLD, new, petition=None)
+    run.boundary()
+    assert again(run, f"task 001: {new}" if OLD in first else None) == [
+        "P1", "P2"]
 
 
 # the first petition's obligation, the ruling, and the second one's

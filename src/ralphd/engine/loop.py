@@ -10536,7 +10536,8 @@ class LoopSupervisor:
                             else "")
             evidence = "\n".join(filter(None, (
                 evidence, about_clause + declared["evidence"].strip())))
-        already = petitions.petition_of(doc, self._approach, task_id, obligation)
+        already = petitions.petition_of(
+            doc, self._approach, tasks[task_id], obligation)
         if already is not None:
             ruling, new_text = petitions.standing_answer(
                 doc, already, tasks[task_id])
