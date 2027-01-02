@@ -153,14 +153,22 @@ def _tasks(sup) -> dict:
     return {t["id"]: t for t in sup.run.read_tasks()["tasks"]}
 
 
-def _run_worker(sup, handlers):
+def _run_worker(sup, handlers, *, adjudicate=False):
     runner = attach_runner(sup, ScriptedRunner(handlers))
     _no_park(sup)
     try:
-        asyncio.run(asyncio.wait_for(sup._step_worker(), scaled(30.0)))
+        asyncio.run(asyncio.wait_for(_adjudicated_step(sup) if adjudicate
+                                     else sup._step_worker(), scaled(30.0)))
     except _Parked:
         pass
     return runner
+
+
+async def _adjudicated_step(sup):
+    """The mid-run episode on the open petition, as ahead of a verification,
+    and then the worker step over what it left."""
+    await sup._maybe_run_midrun_adjudication_episode()
+    return await sup._step_worker()
 
 
 # ---------------------------------------------------------------------------
@@ -573,7 +581,8 @@ def test_a_passing_phase_review_that_carries_the_refutation_waits_for_the_reveri
     """A phase review that passes while refuting a phase task's petition with
     a `form` remedy does not open the gate: it is held (`_phase_pass_blockers`)
     and the loop runs the re-verification first; once validated the phase is
-    reviewed again and its gate passes."""
+    reviewed again and its gate passes. The first review is called here: the
+    loop starts none over an open petition (v0.46 R4.1)."""
     tasks = [
         {"id": HELD, "title": TITLE, "status": "petitioned", "phase": "one",
          "successCriteria": CRITERIA, "validationAttempts": 3},
@@ -590,12 +599,15 @@ def test_a_passing_phase_review_that_carries_the_refutation_waits_for_the_reveri
         {"verdict": "verified", "reason": "phase fine"}])
     verify = _verifier([_pass()])
     seen: list = []
+    review = [lambda s, p: _ok(next(reviews, {"verdict": "verified"}))]
+    attach_runner(sup, ScriptedRunner({"review": review}))
+    asyncio.run(sup._run_phase_review("one"))
+    assert sup.run.read_tasks()["phases"][0]["gate"] == "closed"
     runner = _run_worker(sup, {
-        "review": [lambda s, p: _ok(next(reviews, {"verdict": "verified"}))],
-        "verify": [verify], "worker": [_completing_worker(seen)]})
+        "review": review, "verify": [verify],
+        "worker": [_completing_worker(seen)]})
 
-    assert runner.phases_seen[:3] == ["review", "verify", "review"], \
-        runner.phases_seen
+    assert runner.phases_seen[:2] == ["verify", "review"], runner.phases_seen
     phases = {p["id"]: p["gate"] for p in sup.run.read_tasks()["phases"]}
     assert phases["one"] == "passed"
     assert _tasks(sup)[HELD]["status"] == "validated"
@@ -920,7 +932,7 @@ def test_a_real_hold_whose_refutation_passes_reverification_validates_without_a_
     seen: list = []
     runner = _run_worker(sup, {
         "review": [_hold_judge()], "verify": [verify],
-        "worker": [_completing_worker(seen)]})
+        "worker": [_completing_worker(seen)]}, adjudicate=True)
 
     assert runner.phases_seen[:3] == ["review", "verify", "worker"], \
         runner.phases_seen
@@ -949,7 +961,7 @@ def test_a_real_hold_whose_reverification_rejects_fails_the_task_and_is_not_retr
     verify = _verifier([_reject("criterion 2 is still unmet at HEAD")])
     runner = _run_worker(sup, {
         "review": [_hold_judge()], "verify": [verify],
-        "worker": [_completing_worker([])]})
+        "worker": [_completing_worker([])]}, adjudicate=True)
 
     held = _tasks(sup)[HELD]
     assert held["status"] == "failed"
@@ -976,7 +988,7 @@ def test_a_real_hold_survives_a_verifier_fault_and_a_fresh_supervisor_retries_it
         "worker": [_completing_worker([])]}))
     _no_park(sup)
     try:
-        asyncio.run(asyncio.wait_for(sup._step_worker(), scaled(30.0)))
+        asyncio.run(asyncio.wait_for(_adjudicated_step(sup), scaled(30.0)))
     except _Parked:
         pass
 
@@ -1015,7 +1027,7 @@ def test_a_real_hold_with_a_substance_remedy_still_fails_the_task_and_runs_no_ve
     verify = _verifier([_pass()])
     runner = _run_worker(sup, {
         "review": [_hold_judge("substance", remedy)], "verify": [verify],
-        "worker": [_completing_worker([])]})
+        "worker": [_completing_worker([])]}, adjudicate=True)
 
     held = _tasks(sup)[HELD]
     assert held["status"] == "failed" and held["validationNotes"] == remedy

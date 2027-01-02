@@ -504,23 +504,13 @@ also refused while the gate of a phase before the last has not passed. Report
 it only when the check genuinely holds; a false claim wastes the budget on a
 refusal instead of ending the run.
 
-**Leftover petitions go to final review.** A plan whose ONLY remaining
-blockers are petitioned tasks nobody has ruled on yet (status `petitioned`, no
-CONFIRMED adjudication) is not a plan you can finish and not one to fail: the
-`plan_complete` claim is accepted and the plan goes to final review for a
-ruling, because only review can adjudicate a petition (`CONFIRMED` or
-`REFUTED`), and review cannot say VERIFIED without ruling on every one. The
-stagnation guard does the same for you: a plan whose only blockers are
-leftover petitions is handed to final review when an iteration changes
-nothing, it is never parked as a stalled approach. Do not edit
-a petitioned task's status yourself to make the plan look finished.
-
-A petition that a `validated` task supersedes (the task names it in its
-`supersedes`) is skipped by the engine, which records that task as the
-successor and re-points the petitioned task's dependents at it: you do not
-edit anything for that. Without such a validated successor, only the operator
-exits apply (`amend --waive`, `amend --status validated|skipped`,
-`amend --reopen`): your own report cannot move a petitioned task.
+**A petitioned task waits for the run's supervisor.** A plan whose ONLY open
+tasks are petitioned ones nobody has ruled on yet, and what waits behind them, is
+not one for you to finish: the harness parks the run until the supervisor rules,
+and starts neither a worker nor the final review meanwhile. Only a ruling
+(`ralphctl amend`) moves a petitioned task, never your own report and never
+another task that supersedes it. Do not edit a petitioned task's status yourself
+to make the plan look finished.
 
 **A refused `plan_complete` is work, not formatting.** If the refusal names
 a task that is not `completed`/`validated`/`skipped`, THAT task,

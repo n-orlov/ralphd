@@ -1,20 +1,4 @@
-"""Task 011 (PRD v0.21 requirement C.4/C.5, #187): the two things D-shaped
-by C.1-C.3 (task 009/010) still leave open on a petition that never gets a
-new adjudication outcome.
-
-C.4: `_step_worker`'s own held branch (`petition_held_this_pass`) is
-DELIBERATELY exempt from the ordinary `stagnant >= 3` guard -- "held, not
-starved" -- which, on its own, left NOTHING but the run's overall
-`iterations` budget stopping it from dispatching one no-task worker call
-every single pass forever once the one bounded, off-budget mid-run
-adjudication episode has already had its shot at the current open
-obligation set with no new outcome. `LoopSupervisor.
-PETITION_HELD_MAX_NO_TASK_ITERATIONS` (== 3) is the new, SEPARATE bound
-this task adds: once that many no-task passes have been spent holding on
-the same obligation set, `_step_worker` routes to `review` for a verdict
-(the identical `doomed_plan_unverifiable`/`blocked_with_failures` shape,
-declared in `transitions.TABLE["worker"]` as `petition_held_no_task_bound`)
-instead of dispatching another one.
+"""A petition that gets no ruling spends no iteration (v0.46 R4.1, R4.3).
 
 C.5: `skipped` is never presented to the adjudicating hat as a resolution
 alongside CONFIRMED/REFUTED (`_midrun_adjudication_extra`'s own prompt
@@ -82,14 +66,8 @@ def test_a_petition_only_hold_spends_no_no_task_iteration_and_parks(tmp_path):
     """A run whose ENTIRE actionable remainder (002, 003) is blocked on a
     single petitioned ancestor (001) with no petition on file -- so the
     judge has nothing to adjudicate -- spends NO no-task worker iteration.
-
-    v0.38 A.5 (#306, #320) rewrote this node: it used to pin that such a hold
-    dispatched `PETITION_HELD_MAX_NO_TASK_ITERATIONS` no-task worker
-    iterations and then routed to `review` (`petition_held_no_task_bound`).
-    A hold the engine cannot settle now parks `awaiting_input` with the
-    `petition_hold` question first, however large the iteration budget.
-    Covered by tests/test_petition_hold_chain_and_unfiled.py::
-    test_an_unfiled_direct_hold_parks_too as well."""
+    It parks `awaiting_input` with the `petition_hold` question, however large
+    the iteration budget, and no edge leads from such a hold into the review."""
     sup = _supervisor(tmp_path / "run", iterations=20)
     runner = attach_runner(sup, ScriptedRunner({"worker": [_no_verdict_worker]}))
 
@@ -104,9 +82,7 @@ def test_a_petition_only_hold_spends_no_no_task_iteration_and_parks(tmp_path):
     status = sup.run.read_status()
     assert status["state"] == "awaiting_input"
     assert status["inputQuestion"]["kind"] == "petition_hold"
-    # the guard stays declared for the unchanged-review route (B.2)
-    assert transitions.is_legal("worker", "review", vigilant=False)
-    assert "petition_held_no_task_bound" in transitions.guard_names(
+    assert "petition_held_no_task_bound" not in transitions.guard_names(
         "worker", vigilant=False)
 
 

@@ -8,6 +8,7 @@ the worker of task 001 declared.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import shutil
 import subprocess
@@ -79,9 +80,9 @@ def until_done(*wanted):
 
 
 def left(run: ParkedRun) -> None:
-    """Drive the engine until the script has it die."""
-    with pytest.raises(Died):
-        run.drive()
+    """Drive the engine until it parks or the script has it die."""
+    with contextlib.suppress(Died):
+        assert run.drive() is None
 
 
 # -- what one report does -----------------------------------------------------
@@ -252,7 +253,7 @@ def test_a_petition_without_an_assigned_task_is_not_filed(run_of):
         return ok({"verdict": "plan_complete", "petition": CLAUSE})
 
     run = run_of(task("001", "completed"), script={
-        "worker": [no_task, no_task, no_task, _dies]})
+        "worker": [no_task], "review": [_dies]})
     left(run)
     assert records(run) == []
     assert run.statuses() == {"001": "completed"}
@@ -312,7 +313,9 @@ def test_the_supervisor_is_called_at_once_and_the_other_tasks_finish(run_of):
     assert seen == [["001"], ["001"]]
     assert run.statuses() == {
         "001": "petitioned", "002": "completed", "003": "completed"}
-    assert run.wakes() == [("input_needed", "petition")]
+    # the second call is the park: nothing but the petition is left
+    assert run.wakes() == [("input_needed", "petition"),
+                           ("input_needed", "petition_hold")]
 
 
 @pytest.mark.parametrize("tid", [

@@ -75,6 +75,18 @@ def _ids(ids) -> str:
     return ", ".join(ids)
 
 
+def _edge_text(edge: dict, by_id: dict) -> str:
+    """One faulty edge of the plan. A circle can run through a gate, which has
+    a name of several words where a task has its id."""
+    source, target = edge["from"], edge["to"]
+    if " " in source:
+        return f"{source} waits for task {target}"
+    if " " in target:
+        return f"task {source} waits for {target}"
+    return (f"task {source} depends on {target}"
+            + ("" if target in by_id else " (not a task in the plan)"))
+
+
 # how much of a verifier's last rejection the question quotes
 _REJECTION_CHARS = 400
 
@@ -222,9 +234,7 @@ def question(kind: str, task_ids, run_id: str, tasks: list,
             for tid, roots in behind.items()]
     edges = [{"from": str(e.get("from")), "to": str(e.get("to"))}
              for e in edges or []]
-    saw += [f"task {e['from']} depends on {e['to']}"
-            + ("" if e["to"] in by_id else " (not a task in the plan)")
-            for e in edges]
+    saw += [_edge_text(e, by_id) for e in edges]
     if kind == KIND_STAGNATION:
         if split_child is None:
             saw.append("tasks still open: " + (_ids(
@@ -256,7 +266,7 @@ def question(kind: str, task_ids, run_id: str, tasks: list,
             on = (f"give task {split_child['id']} one more progress budget of "
                   f"{split_child['budget']} iterations and {on}")
     else:
-        message = _steer_message(ids, behind, dead_ids, {
+        message = _steer_message(sorted(dead_ids) or ids, behind, dead_ids, {
             tid: [str(d) for d in by_id.get(tid, {}).get("dependsOn") or []]
             for tid in behind})
         commands.append(

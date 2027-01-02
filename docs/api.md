@@ -1242,9 +1242,9 @@ ruling (below). A `POST /reopen` that applies a reopen of a task
 reopen of any other task leaves the run parked. `POST /abort` ends the run
 `aborted` with no answer.
 
-A `petition_hold` question (`inputQuestion.kind: "petition_hold"`, v0.38 A.5: the
-one prompt adjudication of a held petitioned task found no adjudication or left
-the hold unchanged) and a `verified_unchanged` question
+A `petition_hold` question (`inputQuestion.kind: "petition_hold"`, v0.38 A.5:
+nothing is left to do but petitioned tasks without a ruling and what waits behind
+them) and a `verified_unchanged` question
 (`inputQuestion.kind: "verified_unchanged"`, v0.38 B.2/B.3: the final review, or
 the final peer verdict gate, would be dispatched on the review state key it
 already judged) share one answer contract. Their answer is the host-side

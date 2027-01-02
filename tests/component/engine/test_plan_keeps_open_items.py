@@ -215,7 +215,7 @@ def test_a_cure_that_another_task_supersedes_may_go(held, old):
         {} if old == "deleted" else {"changes": UPDATES["status"]}))["ok"]
 
     def gate_due() -> bool:
-        return pre_review_gate.settled(
+        return not pre_review_gate.waits_for(
             run.doc["tasks"], {"cureTaskIds": [CURE]}, vigilant=False)
 
     # the finding and its gate now wait for the replacement, which is its cure
@@ -293,7 +293,7 @@ def finish(run: Held, *ids: str) -> None:
 
 
 def gate_due(run: Held) -> bool:
-    return pre_review_gate.settled(
+    return not pre_review_gate.waits_for(
         run.doc["tasks"], {"cureTaskIds": [CURE]}, vigilant=True)
 
 
@@ -570,8 +570,8 @@ def faulty(phased: bool = False) -> list[dict]:
         task("010", "pending", "009", supersedes=[CURE], origin="steer"),
         task("008", "pending", "009"), task("009", "pending", "008")]
     if phased:
-        rows = [{**t, "phase": "two" if t["id"] in ("008", "009") else "one"}
-                for t in rows]
+        # the cycle too: a task of phase two would wait behind the petition
+        rows = [{**t, "phase": "one"} for t in rows]
     return rows
 
 
@@ -928,9 +928,10 @@ def test_an_answered_replan_closes_the_open_petitions_and_names_them(held, dies)
 
 
 def test_a_replan_at_a_findings_park_names_the_petitions_beside_the_findings(held):
-    run = held([task("001", "petitioned"), task("002")],
+    # the petition is on a task of the next phase, so it holds up no review
+    run = held([task("001", "petitioned", phase="two"), task("002", phase="one")],
                {"review": [rejecting("review", FINDING)],
-                "planning": [fresh_plan]},
+                "planning": [fresh_plan]}, phases=[phase("one"), phase("two")],
                cure_pass_ceiling=0, max_approaches=1)
     doc = run.doc
     doc["rulings"] = []

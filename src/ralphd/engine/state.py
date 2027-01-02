@@ -8068,12 +8068,9 @@ def _lane_evidence_record_chain(tasks: list, path: str) -> tuple[dict | None, li
     leaves the run, stated because it is the reason the outcome is tolerable
     (unit-7 review): the re-opened record is `pending` but unschedulable
     (`scheduler.select_next_task` skips a task with an unmet edge), and the
-    moment it is the whole actionable remainder the doomed-plan net routes the
-    approach to `review` for a verdict -- `LoopSupervisor._doomed_plan_fault`,
-    task 007/#99, whose input is exactly the `task_blocked_by` map above. It
-    does NOT starve into the stagnation guard, and review is the judge of a
-    plan with a dead ordering requirement in it, which is what that net is
-    for. Pinned as phase 4 of `tests/test_cure_invalidates.py::test_a_
+    moment everything open waits behind a dead task the run parks
+    (`scheduler.next_step`, the `unreachable` dead end). It
+    does NOT starve into the stagnation guard. Pinned as phase 4 of `tests/test_cure_invalidates.py::test_a_
     dependency_declared_ordering_only_is_not_dragged_back`.
     """
     by_id = {t.get("id"): t for t in tasks if isinstance(t, dict)}
@@ -9628,12 +9625,7 @@ def task_blocked_by(tasks: list, *,
     cause. `petitioned` is deliberately never added to `dead`/`doomed`
     itself: a petition can still resolve (REFUTED keeps it exactly where it
     is; CONFIRMED settles it in place, v0.38's `settled` argument below)
-    so treating it as permanently dead here would make
-    `_doomed_plan_fault`'s "nothing can ever move this plan again" verdict
-    fire on a plan that is merely holding for an adjudication -- the one
-    reason this is opt-in, `False` by default, so every existing caller
-    (doom detection at `LoopSupervisor._step_worker`/`_doomed_plan_fault`)
-    is untouched. The four display surfaces (`ralphctl tasks`, `GET
+    so it is no dead end here, and the widening is opt-in. The four display surfaces (`ralphctl tasks`, `GET
     /tasks`/`TasksRead.blocked_by`, the hub's `ui_server._with_task_
     blocked_by`) pass `True`; worker.md's own prose names the same map for
     the fourth (the worker prompt).
@@ -9716,82 +9708,128 @@ def task_blocked_by(tasks: list, *,
     return out
 
 
-def task_blocked_by_chain(tasks: list, *, settled=(),
-                          phases: list | None = None) -> dict[str, list[str]]:
-    """`task_blocked_by(include_petitioned=True)` extended through dependency
-    CHAINS (v0.38 A.4, #306): a task that depends, however many hops away,
-    on an unsettled `petitioned` task or a dead (`failed`/`skipped`) one is
-    held as well, because the task in between can never complete either.
+# The names `plan_waits` gives to what waits beside the tasks. A task id is one
+# word, so none of them is ever a task's.
+FINAL_REVIEW_NODE = "the final review"
 
-    Same key set as the one-hop map plus every chain member, but each task's
-    list names the ROOTS it waits on -- the unsettled petitioned and dead
-    tasks -- never an intermediate pending one, and it names ALL of them:
-    the union over every `dependsOn` branch. A task held directly by one
-    petitioned task and, on another branch, through a chain by a second one
-    lists both, so every held task's dependents (the A.5 question's
-    `dependents`) include it. A held petitioned task is a root and is not
-    traversed further. A finished task (a sink), a held petitioned task and
-    a `failed`/`skipped` task are never keys. The display surfaces keep the
-    one-hop `task_blocked_by`; the engine's hold detection reads this one.
 
-    `phases` (the tasks.json `phases` list, v0.37 B.1) adds the PHASE GATE
-    as a dependency: a `pending` task of a phase later than the open one is
-    never scheduled until the open phase's gate passes, and that gate cannot
-    pass while a task of the open phase is itself held (a held task is never
-    terminal, so the phase is never due). Such a later-phase task therefore
-    lists, besides its own roots, the roots of every held open-phase task --
-    with no `dependsOn` edge naming them. With no held open-phase task, or
-    no `phases`, nothing is added.
-    """
-    depends_on: dict[str, list[str]] = {}
-    status_by_id: dict[str, str] = {}
-    order: list[str] = []
-    for t in tasks:
-        if not isinstance(t, dict) or t.get("id") in (None, ""):
-            continue
-        tid = str(t["id"])
-        order.append(tid)
-        status_by_id[tid] = t.get("status", "pending")
-        raw = t.get("dependsOn")
-        depends_on[tid] = ([str(d) for d in raw]
-                           if isinstance(raw, list) else [])
+def phase_gate_node(phase_id: str) -> str:
+    return f"the gate of phase {phase_id}"
+
+
+def pre_review_gate_node(pass_id: str) -> str:
+    return f"the pre-review gate of pass {pass_id}"
+
+
+def plan_waits(tasks: list, *, settled=(), phases: list | None = None,
+               gates=()) -> dict[str, list[str]]:
+    """What each open part of the plan waits for (v0.46 R4.1): one graph over
+    the tasks, the gates and the final review.
+
+    A key is an open task, a phase gate that has not passed
+    (`phase_gate_node`), an open pre-review gate (`pre_review_gate_node`) or
+    `FINAL_REVIEW_NODE`; its value names what it still waits for, `[]` when
+    nothing. Finished tasks are no part of it. A dead task and a `petitioned`
+    one that is not settled (`settled`) are no keys: they end every path, and
+    so does a `dependsOn` id that names no task.
+
+    - An open task waits for each `dependsOn` that is not satisfied. A
+      `pending` one of a phase later than the open one also waits for the gate
+      of the phase before its own, and one that a pre-review gate holds back
+      for that gate.
+    - The gate of a phase (each but the last has one) waits for the phase's
+      tasks that are open or petitioned, and for the gate before it. A dead
+      task holds up no gate: the phase's review judges it.
+    - A pre-review gate waits for the cures or the repair task that `gates`
+      names: `{"id", "waits", "holds"}` per open record.
+    - The final review waits for every open or petitioned task and for the gate
+      of the phase before the last. Both reviews wait for the pre-review
+      gates."""
+    by_id = {str(t["id"]): t for t in tasks
+             if isinstance(t, dict) and t.get("id") not in (None, "")}
     settled = {*settled, *waived_task_ids(tasks)}
-    roots = {tid for tid, status in status_by_id.items()
-             if (status in TASK_DEPENDENCY_DEAD_STATUSES
-                 and tid not in settled)
-             or (status == "petitioned"
-                 and not task_dependency_satisfied(tid, status, settled))}
-    reach: dict[str, set[str]] = {}
-    changed = True
-    while changed:  # sets only grow and are bounded, so a cycle terminates
-        changed = False
-        for tid in order:
-            status = status_by_id[tid]
-            if tid in roots or task_dependency_satisfied(tid, status, settled):
-                continue
-            found: set[str] = set()
-            for dep in depends_on.get(tid, []):
-                if dep in roots:
-                    found.add(dep)
-                found |= reach.get(dep, set())
-            if found and found != reach.get(tid):
-                reach[tid] = found
-                changed = True
+    satisfied = {tid for tid, t in by_id.items() if task_dependency_satisfied(
+        tid, t.get("status", "pending"), settled)}
+    open_ids = [tid for tid, t in by_id.items()
+                if tid not in satisfied and not task_is_terminal(t)]
+    unfinished = [tid for tid, t in by_id.items() if tid not in satisfied
+                  and not task_is_dead(t)]
     later = later_phase_ids(phases)
+    order = [p for p in plan_phase_ids({"phases": phases}) if p in later]
+    gate_before: dict[str, str] = {}
     if later:
-        open_id = earliest_open_phase_id({"phases": phases})
-        phase_by_id = {str(t["id"]): t.get("phase") for t in tasks
-                       if isinstance(t, dict) and t.get("id") not in (None, "")}
-        gate_roots: set[str] = set()
-        for tid in order:
-            if phase_by_id.get(tid) == open_id:
-                gate_roots |= reach.get(tid, set())
-        if gate_roots:
-            for tid in order:
-                if (status_by_id[tid] == "pending"
-                        and phase_by_id.get(tid) in later):
-                    reach[tid] = reach.get(tid, set()) | gate_roots
-    return {tid: sorted(reach[tid]) for tid in order if tid in reach}
+        open_phase = earliest_open_phase_id({"phases": phases})
+        gate_before = dict(zip(order, (open_phase, *order)))
+    pre_review = [pre_review_gate_node(g["id"]) for g in gates]
+    waits: dict[str, list[str]] = {}
+    for tid in open_ids:
+        task = by_id[tid]
+        raw = task.get("dependsOn")
+        waits[tid] = [str(d) for d in raw if str(d) not in satisfied] \
+            if isinstance(raw, list) else []
+        if task.get("status", "pending") != "pending":
+            continue
+        if task.get("phase") in gate_before:
+            waits[tid].append(phase_gate_node(gate_before[task["phase"]]))
+        waits[tid] += [pre_review_gate_node(g["id"]) for g in gates
+                       if tid in g["holds"]]
+    for gate in gates:
+        waits[pre_review_gate_node(gate["id"])] = list(gate["waits"])
+    for pid in gate_before.values():
+        before = gate_before.get(pid)
+        waits[phase_gate_node(pid)] = [
+            *(tid for tid in unfinished if by_id[tid].get("phase") == pid),
+            *([phase_gate_node(before)] if before else []), *pre_review]
+    waits[FINAL_REVIEW_NODE] = [
+        *unfinished, *([phase_gate_node(gate_before[order[-1]])]
+                       if order else []), *pre_review]
+    return waits
+
+
+def waiting_behind(waits: dict[str, list[str]], roots) -> dict[str, list[str]]:
+    """`{key of waits: [those of roots]}` for each key that waits, however many
+    steps away, for one of `roots`."""
+    behind: dict[str, list[str]] = {}
+    for node in waits:
+        found, seen, stack = set(), {node}, list(waits[node])
+        while stack:
+            on = stack.pop()
+            if on in seen:
+                continue
+            seen.add(on)
+            if on in roots:
+                found.add(on)
+            else:
+                stack.extend(waits.get(on, ()))
+        if found:
+            behind[node] = sorted(found)
+    return behind
+
+
+def blocking_task_ids(tasks: list, settled=()) -> tuple[list[str], list[str]]:
+    """`(petitioned, dead)`: the ids of the tasks that satisfy no dependent and
+    that no hat moves: a `petitioned` task that is not settled, and a failed or
+    skipped one that no ruling waived."""
+    rows = [t for t in tasks
+            if isinstance(t, dict) and t.get("id") not in (None, "")]
+    return ([str(t["id"]) for t in rows
+             if t.get("status") == TASK_STATUS_PETITIONED
+             and not _settled_petitioned(t, settled)],
+            [str(t["id"]) for t in rows if task_is_dead(t)])
+
+
+def task_blocked_by_chain(tasks: list, *, settled=(),
+                          phases: list | None = None,
+                          gates=()) -> dict[str, list[str]]:
+    """`{task id: [the petitioned and dead tasks it waits behind]}` for every
+    open task that does, through any number of tasks and gates (`plan_waits`).
+    The display surfaces keep the one-hop `task_blocked_by`."""
+    waits = plan_waits(tasks, settled=settled, phases=phases, gates=gates)
+    petitioned, dead = blocking_task_ids(tasks, settled)
+    ids = {str(t["id"]) for t in tasks if isinstance(t, dict)
+           and t.get("id") not in (None, "")}
+    return {node: roots for node, roots in waiting_behind(
+        waits, {*petitioned, *dead}).items() if node in ids}
 
 
 # Task 021: the field name under which the derived blocked-by map is

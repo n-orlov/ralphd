@@ -85,7 +85,7 @@ from pathlib import Path
 
 import pytest
 
-from ralphd.engine import contracts
+from ralphd.engine import contracts, scheduler, state
 from ralphd.engine.config import JobConfig
 from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
@@ -480,12 +480,13 @@ def test_the_engine_labels_its_own_failed_verdict(tmp_path):
     assert sup.run.read_tasks()["tasks"][0] == exhausted
 
 
-# -- _unresolved_failures: when is a run out of moves ----------------------
+# -- when a run is out of moves, and the review follows a failed task --------
 
 
-def _blocked(tmp_path: Path, tasks: list[dict]) -> list[dict]:
-    sup = _fv_supervisor(tmp_path / "b", {})
-    return sup._unresolved_failures({"tasks": tasks})
+def _blocked(tasks: list[dict]) -> list[dict]:
+    if not scheduler.next_step({"tasks": tasks}).final_review:
+        return []
+    return [t for t in tasks if state.task_failure_kind(t)]
 
 
 @pytest.mark.parametrize("tasks, blocked_ids", [
@@ -509,8 +510,8 @@ def _blocked(tmp_path: Path, tasks: list[dict]) -> list[dict]:
     ([], []),
     ([{}], []),
 ])
-def test_when_a_plan_has_no_move_left(tmp_path, tasks, blocked_ids):
-    assert [t["id"] for t in _blocked(tmp_path, tasks)] == blocked_ids
+def test_when_a_plan_has_no_move_left(tasks, blocked_ids):
+    assert [t["id"] for t in _blocked(tasks)] == blocked_ids
 
 
 # -- the whole run: a verdict with nobody editing the record ---------------
@@ -633,30 +634,23 @@ def test_a_plan_with_work_left_is_never_routed_to_review(tmp_path):
     assert status.get("exhaustedBudget") == "approaches"
 
 
-def test_a_finished_plan_still_waits_for_the_workers_complete(tmp_path):
-    """R5 is untouched where it applies: with every task `completed` and no
-    `failed` one, entry to review is still the worker's COMPLETE. A worker that
-    finishes the work and forgets to signal gets the stagnation guard, exactly
-    as before this task -- except this is the (default, `max_approaches=1`)
-    LAST approach, so the guard archives it and the run holds `exhausted` on
-    `approaches` rather than ending `failed` (v0.36 requirement F.1)."""
+def test_a_finished_plan_asks_the_worker_once_and_is_then_reviewed(tmp_path):
+    """v0.46 R4.1: with every task done the review is due. The worker gets one
+    iteration to report the plan complete; one that forgets to is not asked
+    three times, and a finished plan is no stall."""
     def finish_quietly(sup: LoopSupervisor, prompt: str = "") -> IterationResult:
         _set_status(sup, "completed")
         return _fv_ok("done, no signal")
 
     root = tmp_path / "run"
-    RunDir(root=root).update_status(state="starting")
-    sup = _fv_supervisor(root, {"planning": _fv_plan,
-                             "worker": _steps(finish_quietly, _give_up),
-                             "verify": _verify_pass,
-                             "review": _fv_review_verified})
-    asyncio.run(_drive_until_exhausted(sup))
-    msgs = _fv_log_messages(root)
-    assert "routing to review" not in msgs, msgs
-    assert "3 iterations with no task progress" in msgs, msgs
-    status = sup.run.read_status()
-    assert status.get("state") == "exhausted"
-    assert status.get("exhaustedBudget") == "approaches"
+    sup, state = _fv_run(root, {"planning": _fv_plan,
+                                "worker": _steps(finish_quietly, _give_up),
+                                "verify": _verify_pass,
+                                "review": _fv_review_verified})
+    assert (state, sup.run.read_status()["verdict"]) == ("succeeded", "verified")
+    assert "no task progress" not in _fv_log_messages(root)
+    assert sup.runner.phases[-1] == "review"  # type: ignore[attr-defined]
+    assert sup.runner.phases.count("worker") <= 2  # type: ignore[attr-defined]
 
 
 def test_a_worker_that_carves_out_a_follow_up_task_is_not_pre_empted(tmp_path):
@@ -666,15 +660,15 @@ def test_a_worker_that_carves_out_a_follow_up_task_is_not_pre_empted(tmp_path):
 
     RETARGETED by task 046 (#55): the run entered review through the ladder
     (an unearned COMPLETE refused, exhausted, then guard 9's own end-of-loop
-    `_unresolved_failures` check caught it on the NEXT stagnant pass).
+    own check caught it on the NEXT stagnant pass).
 
     RETARGETED AGAIN by task 003 (#166): `plan_complete` is the untyped
     claim's contract value now (task 015), and this scenario -- 001
     `failed` with its residual carved into 002, 002 `completed`, nothing
     else in the plan actionable -- is EXACTLY "a `plan_complete` refused
     for a `failed` task whose residual was carved out" (#166's own
-    words). The engine now recognises that shape directly (`_unresolved_
-    failures` non-empty, `assigned_id is None`) and routes straight to
+    words). The engine now recognises that shape directly
+    (`_final_review_guard`, `assigned_id is None`) and routes straight to
     review with `blocked_with_failures`, the SAME guard 9 already uses at
     the end of the worker loop -- never through `contract_enforcement.
     enforce_contract`'s re-ask ladder at all, because there is no
@@ -718,9 +712,8 @@ def test_a_worker_that_carves_out_a_follow_up_task_is_not_pre_empted(tmp_path):
     assert not [ev for ev in events if ev.get("type") == "contract.agent_fault"], \
         "no ladder exhaustion either -- there was no ladder pass to exhaust"
     msgs = _fv_log_messages(root)
-    assert ("worker reported 'plan_complete' but 1 failed task(s) block it "
-            "and nothing else is actionable: 001") in msgs, msgs
-    assert "routing to review for a verdict instead of re-asking on the ladder" in msgs, msgs
+    assert ("no task is left to work on and 1 failed: 001 "
+            f"({TASK_FAILURE_VALIDATION_EXHAUSTED}); routing to review") in msgs, msgs
     assert not [ev for ev in events
                 if ev.get("type") == "signal" and ev.get("signal") == "COMPLETE"], \
         "an unearned COMPLETE is never signalled"
@@ -729,7 +722,7 @@ def test_a_worker_that_carves_out_a_follow_up_task_is_not_pre_empted(tmp_path):
 def test_a_pending_carved_follow_up_still_faces_the_ordinary_ladder(tmp_path):
     """Companion to the test above (task 003, #166): the new direct-to-review
     shortcut fires ONLY when nothing else in the plan is actionable
-    (`_unresolved_failures`). Here the carved follow-up, 002, is left
+    (`_final_review_guard`). Here the carved follow-up, 002, is left
     `pending` instead of `completed` -- a genuinely outstanding task the
     scheduler still has work to hand out for -- so it is THIS iteration's
     `assigned_id` (task 116's own scheduler: a pending task with no unmet
@@ -737,7 +730,7 @@ def test_a_pending_carved_follow_up_still_faces_the_ordinary_ladder(tmp_path):
     `plan_complete` claim structurally invalid (`_apply_worker_plan_
     complete_report`'s "only valid when no task was assigned" check, task
     015) rather than caught by the new shortcut -- the shortcut is gated on
-    `assigned_id is None` and never even runs `_unresolved_failures` when a
+    `assigned_id is None` and never even asks `_final_review_guard` when a
     task was assigned. So this claim reaches `contract_enforcement.
     enforce_contract`'s ordinary re-ask ladder exactly as it did before
     task 003, unrepaired every pass (002 stays `pending` forever -- the
@@ -784,14 +777,14 @@ def test_a_pending_carved_follow_up_still_faces_the_ordinary_ladder(tmp_path):
                  "| `tasks[].failureKind` | string |",
                  "| `validation-exhausted` |",
                  "`state.task_failure_kind()` is the one reader",
-                 "`LoopSupervisor._unresolved_failures()`",
+                 "`LoopSupervisor._final_review_guard`",
                  "`TASK_ACTIONABLE_STATUSES`",
                  "routed to review by the engine rather than left to stagnate",
                  "`validationAttempts` reaches `VALIDATION_ATTEMPT_LIMIT` (3)"]),
     ("docs/architecture.md",
      ["### The two meanings of `failed`",
       '`failureKind: "validation-exhausted"`',
-      "`state.TASK_ACTIONABLE_STATUSES`",
+      "`LoopSupervisor._final_review_guard`",
       "*engine's* decision, not the worker's"]),
 ])
 def test_the_docs_state_the_vocabulary_and_the_route(path, needles):
@@ -3299,16 +3292,16 @@ def test_unschedulable_cycle_fault_and_its_tool_activity_gating(tmp_path):
     tasks_before = sup2.run.read_tasks()
     selected = scheduler.select_next_task(tasks_before.get("tasks", []))
     assert selected is None, selected            # nothing selectable this pass
-    assert sup2._unschedulable_cycle_fault(tasks_before) is None
+    step2 = scheduler.next_step(tasks_before)
+    assert (step2.kind, step2.tasks) == (scheduler.STEP_VERIFY, ("001",))
+    waits2 = state.plan_waits(tasks_before["tasks"])
+    assert scheduler.graph_fault(tasks_before["tasks"], waits2) is None
     assert plan_ingestion.dependency_cycles(tasks_before["tasks"]) == []
 
     # Then the end-to-end companion, with the SAME in-flight fixture: the
-    # worker keeps getting dispatched every pass (never short-circuited by
-    # the cycle fault, never routed anywhere but its own ordinary self-
-    # loop) and, since nothing about 001 ever resolves in this scripted
-    # scenario, the run eventually reaches the `stagnation_exhausted`
-    # replan on its own three-strikes count -- proving the
-    # ordinary path, never this task's new one, is what ends this run.
+    # verification that is due is run again on every pass, and a verifier that
+    # never reaches a verdict ends in the `stagnation` dead end after three
+    # passes. No worker iteration is started without a task.
     root3 = tmp_path / "in-flight-dispatch"
     RunDir(root=root3).update_status(state="starting")
     sup3 = _fv_supervisor(
@@ -3341,48 +3334,9 @@ def test_unschedulable_cycle_fault_and_its_tool_activity_gating(tmp_path):
     assert not [ev for ev in events3
                if ev.get("type") == "operator_escalation"
                and ev.get("reason") == "unschedulable_dependency_cycle"], events3
-    # the worker WAS dispatched, repeatedly, despite nothing being selectable
-    assert _worker_iteration_count(root3) >= 3
+    assert _worker_iteration_count(root3) == 0
 
-    # -- part 3: the tool_activity witness is gated on `assigned_id` ------
-    #
-    # The regression: three ordinary no-op iterations with nothing ever
-    # selectable (001 stays `awaiting-validation` throughout, via the same
-    # stub as part 2) -- the THIRD one alone carries >=
-    # `STAGNATION_TOOL_ACTIVITY_MIN_CALLS` `tool_execution_start` events --
-    # must still trip the guard, because none of those three ever had an
-    # `assigned_id`. The unchanged, assigned half of this same regression
-    # (an assigned iteration's tool-heavy transcript still resets the
-    # counter) is pinned by this module's own (already-merged) `test_
-    # commits_and_tool_activity_alone_does_not_increment_the_counter_and_
-    # reset_it`, above, never duplicated here.
-    root4 = tmp_path / "tool-heavy-unassigned"
-    workspace4 = tmp_path / "tool-heavy-unassigned-workspace"
-    _init_git_workspace(workspace4)
-    threshold = LoopSupervisor.STAGNATION_TOOL_ACTIVITY_MIN_CALLS
-    RunDir(root=root4).update_status(state="starting")
-    sup4 = _spw010_supervisor(root4, workspace4, {
-        "worker": _steps(_noop, _noop, _tool_heavy(threshold)),
-    })
-    _tc002_stub_out_verify_never_resolves(sup4)
-    _write_plan(sup4, [
-        _fv_task(status="awaiting-validation"),
-        _fv_task(id="002", dependsOn=["001"]),
-    ])
-    sup4._ensure_criteria_baseline()   # see part 2's own comment above
-    sup4.iterations_used = 1
-    sup4._approach = 1
-
-    outcome4 = asyncio.run(sup4._step_worker())
-
-    assert outcome4 == ("advance", "replan", "stagnation_exhausted"), outcome4
-    msgs4 = _fv_log_messages(root4)
-    assert "3 iterations with no task progress" in msgs4, msgs4
-    # all three iterations ran -- the tool-heavy one did not short-circuit
-    # anything, it simply failed to reset the counter
-    assert _worker_iteration_count(root4) == 3
-
-    # -- part 4: an ABSENT-id dependsOn edge faults on the first pass -----
+    # -- part 3: an ABSENT-id dependsOn edge faults on the first pass -----
     #
     # Review cure cure-01-03 (PRD requirement E.1/E.2, #206's second
     # defect): `_unschedulable_cycle_fault` (part 1 above) is invisible to
@@ -3444,40 +3398,9 @@ def test_unschedulable_cycle_fault_and_its_tool_activity_gating(tmp_path):
     # never dispatched a worker iteration at all
     assert "worker" not in _phases_recorded(root5)
 
-    # THE SEPARATING CONDITION for this fault too: a `dependsOn` naming an
-    # id that DOES exist -- however unfinished -- never trips it, however
-    # long the wait (the legitimate awaiting-validation case part 2/3
-    # above already drives end-to-end; this is the direct unit check).
-    tasks_before5b = sup2.run.read_tasks()
-    assert sup2._unresolvable_edge_fault(tasks_before5b) is None
-
-    # and the pre-cure shape, proven directly: the SAME absent-id fixture,
-    # run through the ordinary no-task worker dispatch with the new fault
-    # helper patched out, still lands on the `stagnation_exhausted`
-    # guard after three dispatches -- exactly what this
-    # fixture did before cure-01-03 existed, now reachable only by
-    # deliberately bypassing the new safety net rather than by its absence.
-    root6 = tmp_path / "unresolved-edge-precure-shape"
-    RunDir(root=root6).update_status(state="starting")
-    sup6 = _fv_supervisor(
-        root6, {"worker": lambda s, p="": _fv_ok(
-            json.dumps({"verdict": "no_verdict"}))})
-    sup6._unresolvable_edge_fault = lambda tasks_doc: None   # type: ignore[method-assign]
-    _write_plan(sup6, [_fv_task(dependsOn=["nonexistent"])])
-    sup6._ensure_criteria_baseline()
-    sup6.iterations_used = 1
-    sup6._approach = 1
-
-    outcome6 = asyncio.run(sup6._step_worker())
-
-    assert outcome6 == ("advance", "replan", "stagnation_exhausted"), outcome6
-    status6 = sup6.run.read_status()
-    assert status6.get("pauseReason") is None, status6
-    assert status6.get("health") != "degraded", status6
-    assert _worker_iteration_count(root6) >= 3
 
 
-# -- PRD v0.42 requirement B.1: a plan finished but for petitions goes to review
+# -- v0.46 R2.6, R4.1: a plan finished but for petitions waits for its rulings
 
 
 _PETITION_TASK = "002"
@@ -3500,89 +3423,28 @@ def _claim_plan_complete(sup: LoopSupervisor, prompt: str = "") -> IterationResu
                   + json.dumps({"verdict": "plan_complete"}))
 
 
-def _ruling_review(adjudications, seen: list):
-    def review(sup: LoopSupervisor, prompt: str = "") -> IterationResult:
-        seen.append(prompt)
-        payload = {"verdict": "verified"}
-        if adjudications is not None:
-            payload["petition_adjudications"] = adjudications
-        return _fv_ok("ruling given\n" + json.dumps(payload))
-    return review
+def test_a_plan_with_only_a_leftover_petition_parks_and_is_not_reviewed(tmp_path):
+    """Nothing is left to do but the petitioned task: the run parks on it, and
+    no hat is started, neither a worker without a task nor a judge."""
+    sup = _fv_supervisor(tmp_path / "run", {})
+    _write_plan(sup, _leftover_petition_plan())
+    sup._approach = sup.iterations_used = 1
+
+    asyncio.run(_until_the_first_park(sup))
+
+    question = sup.run.read_status()["inputQuestion"]
+    assert question["kind"] == "petition_hold"
+    assert [t["taskId"] for t in question["heldTasks"]] == [_PETITION_TASK]
+    assert sup.iterations_used == 1
 
 
-_CONFIRMED = [{"obligation": _PETITION_OBLIGATION, "adjudication": "CONFIRMED"}]
-# A `substance` ruling: it fails the task, the shape these two tests cover. A
-# REFUTED `form` remedy leaves the task petitioned with a pending
-# re-verification instead (PRD v0.43 A.7; test_form_reverify.py).
-_REFUTED = [{"obligation": _PETITION_OBLIGATION, "adjudication": "REFUTED",
-             "remedy": ("rerun the check with the fixture reset. Cured when: "
-                        "the check passes with the fixture reset"),
-             "remedy_type": "substance"}]
-
-
-@pytest.mark.parametrize("adjudications, outcome", [
-    (_CONFIRMED, "verified"),
-    (_REFUTED, "verified"),
-    (None, "unverified"),
-], ids=["confirmed", "refuted", "omitted"])
-def test_a_plan_with_only_a_leftover_petition_reaches_review_and_needs_a_ruling(
-        tmp_path, adjudications, outcome):
-    """B.1: `plan_complete` on a plan whose only blocker is an unruled petition
-    is no longer refused (three refusals used to fail the approach); the plan
-    goes to final review, the review prompt lists the petition, and a verdict
-    is VERIFIED only when it disposes of the petition (CONFIRMED or REFUTED) --
-    an omitted adjudication is not VERIFIED."""
-    root = tmp_path / "run"
-    seen: list[str] = []
-    sup, state = _fv_run_resumed(
-        root, {"worker": _claim_plan_complete,
-               "review": _ruling_review(adjudications, seen)},
-        _leftover_petition_plan())
-    status = sup.run.read_status()
-    assert seen, "review was dispatched"
-    first = seen[0]
-    assert "Outstanding petitions awaiting your ruling" in first
-    assert _PETITION_OBLIGATION in first
-    assert status["verdict"] == outcome, status
-    events = _fv_events(root)
-    assert not [ev for ev in events if ev.get("type") == "contract.violation"
-                and ev.get("hat") == "worker"], \
-        "the claim is accepted, not carried through the refusal ladder"
-    assert "no task progress" not in _fv_log_messages(root)
-    task = {t["id"]: t for t in sup.run.read_tasks()["tasks"]}[_PETITION_TASK]
-    if adjudications is _REFUTED:
-        assert task["status"] == "failed"
-    elif adjudications is _CONFIRMED:
-        assert task["status"] == "petitioned"
-    else:
-        assert task["status"] == "petitioned"
-        refusals = [ev for ev in events if ev.get("type") == "contract.violation"
-                    and ev.get("hat") == "review"]
-        assert refusals, "the omission was refused on the review ladder"
-        assert all(_PETITION_OBLIGATION in "".join(ev["errors"])
-                   and "needs a CONFIRMED or REFUTED entry" in "".join(ev["errors"])
-                   for ev in refusals)
-
-
-def test_the_stagnation_guard_hands_a_plan_with_only_a_leftover_petition_to_review(
-        tmp_path):
-    """B.1: a worker that changes nothing on such a plan does not run the
-    no-progress streak out (which failed the approach and replanned finished
-    work): the first stagnant pass routes to review."""
-    root = tmp_path / "run"
-    seen: list[str] = []
-    sup, state = _fv_run_resumed(
-        root, {"worker": _give_up,
-               "review": _ruling_review(_CONFIRMED, seen)},
-        _leftover_petition_plan())
-    msgs = _fv_log_messages(root)
-    assert "routing to review for a ruling rather than stagnating" in msgs, msgs
-    assert "3 iterations with no task progress" not in msgs
-    assert "no task progress" not in msgs
-    assert seen and _PETITION_OBLIGATION in seen[0]
-    status = sup.run.read_status()
-    assert (state, status["verdict"]) == ("succeeded", "verified"), status
-    assert status["approach"] == 1
+async def _until_the_first_park(sup: LoopSupervisor) -> None:
+    """Drive the worker step until it parks the run."""
+    step = asyncio.ensure_future(sup._step_worker())
+    while sup.run.read_status().get("state") != "awaiting_input":
+        assert not step.done(), step.result()
+        await asyncio.sleep(0)
+    step.cancel()
 
 
 def test_a_plan_claim_with_a_pending_task_beside_the_petition_is_still_refused(
@@ -3601,65 +3463,6 @@ def test_a_plan_claim_with_a_pending_task_beside_the_petition_is_still_refused(
     assert [t["id"] for t in sup._leftover_petitions(only_petition)] == [
         _PETITION_TASK]
     assert sup._leftover_petitions(doc) == []
-
-
-def _rejecting_review_with_empty_findings(adjudications, seen: list):
-    """A review that says `rejected` but files a valid, EMPTY findings
-    sidecar: the engine recomputes such a verdict to `verified`."""
-    from ralphd.engine import findings as _findings
-
-    def review(sup: LoopSupervisor, prompt: str = "") -> IterationResult:
-        seen.append(prompt)
-        _findings.write_findings_json(sup.run.findings_json_file, [])
-        payload = {"verdict": "rejected", "reason": "not sure about 002",
-                   "findings_path": str(sup.run.findings_json_file)}
-        if adjudications is not None:
-            payload["petition_adjudications"] = adjudications
-        return _fv_ok("ruling given\n" + json.dumps(payload))
-    return review
-
-
-@pytest.mark.parametrize("adjudications, outcome", [
-    (None, "unverified"),
-    (_CONFIRMED, "verified"),
-], ids=["omitted", "confirmed"])
-def test_a_rejected_review_recomputed_to_verified_still_needs_every_petition_ruled(
-        tmp_path, adjudications, outcome):
-    """B.1: the disposition rule binds the verdict the engine RECORDS, not
-    only the word the reviewer wrote. A `rejected` review whose findings
-    sidecar holds nothing blocking is recomputed to VERIFIED
-    (`review.verdict_recomputed`); with a petition outstanding and no ruling
-    on it, that recomputation is refused (the review is re-asked and the run
-    is not VERIFIED, the petition still `petitioned`). With the ruling, the
-    recomputation stands."""
-    root = tmp_path / "run"
-    seen: list[str] = []
-    sup, state = _fv_run_resumed(
-        root, {"worker": _claim_plan_complete,
-               "review": _rejecting_review_with_empty_findings(
-                   adjudications, seen)},
-        _leftover_petition_plan())
-    status = sup.run.read_status()
-    assert seen and _PETITION_OBLIGATION in seen[0]
-    assert status["verdict"] == outcome, status
-    events = _fv_events(root)
-    recomputed = [ev for ev in events
-                  if ev.get("type") == "review.verdict_recomputed"]
-    task = {t["id"]: t for t in sup.run.read_tasks()["tasks"]}[_PETITION_TASK]
-    assert task["status"] == "petitioned"
-    if adjudications is None:
-        assert state != "succeeded"
-        assert not recomputed, recomputed
-        refusals = [ev for ev in events if ev.get("type") == "contract.violation"
-                    and ev.get("hat") == "review"]
-        assert refusals, "the omission was refused on the review ladder"
-        assert all(_PETITION_OBLIGATION in "".join(ev["errors"])
-                   and "recomputed to verified" in "".join(ev["errors"])
-                   for ev in refusals)
-    else:
-        assert state == "succeeded"
-        assert [(ev["claimed_verdict"], ev["computed_verdict"])
-                for ev in recomputed] == [("rejected", "verified")]
 
 
 _WAIVED_CLAUSE = "PRD B.9: the report names every case"
@@ -3689,65 +3492,6 @@ def _waived_rejection_review(adjudications, seen: list):
     return review
 
 
-_OTHER_PETITION_TASK = "003"
-_OTHER_OBLIGATION = f"Task {_OTHER_PETITION_TASK}: second residual gap"
-_OTHER_CONFIRMED = [{"obligation": _OTHER_OBLIGATION,
-                     "adjudication": "CONFIRMED"}]
-
-
-def _two_petition_plan() -> list[dict]:
-    return _leftover_petition_plan() + [
-        _fv_task(id=_OTHER_PETITION_TASK, title="second residual gap",
-                 status="petitioned", validationAttempts=3,
-                 validationNotes="criterion 1 cannot hold as written")]
-
-
-@pytest.mark.parametrize("plan, adjudications, outcome", [
-    (_leftover_petition_plan, None, "unverified"),
-    (_leftover_petition_plan, [], "unverified"),
-    (_two_petition_plan, _CONFIRMED, "unverified"),
-    (_leftover_petition_plan, _CONFIRMED, "verified"),
-    (_leftover_petition_plan, _REFUTED, "verified"),
-    (_two_petition_plan, _CONFIRMED + _OTHER_CONFIRMED, "verified"),
-], ids=["omitted", "empty-list", "one-of-two-ruled", "confirmed", "refuted",
-        "both-ruled"])
-def test_an_all_findings_waived_rejection_still_needs_every_petition_ruled(
-        tmp_path, plan, adjudications, outcome):
-    """B.1: the waived path (a `rejected` verdict whose every blocking finding
-    sits under a stored waiver, taken as VERIFIED by the rejection ladder) is
-    held to the same rule as a plain `verified`. With a petition outstanding
-    and no CONFIRMED/REFUTED entry for it -- none at all, an empty list, or a
-    ruling on only one of two -- the waiver does not carry the run to
-    VERIFIED: the review is re-asked on its contract ladder, and the
-    petitioned task stays `petitioned`. With every petition ruled the waiver
-    works as before."""
-    root = tmp_path / "run"
-    seen: list[str] = []
-    sup, state = _fv_run_resumed(
-        root, {"worker": _claim_plan_complete,
-               "review": _waived_rejection_review(adjudications, seen)},
-        plan())
-    status = sup.run.read_status()
-    assert seen and _PETITION_OBLIGATION in seen[0]
-    events = _fv_events(root)
-    waived = [ev for ev in events if ev.get("type") == "rejection.waived"]
-    if outcome == "verified":
-        assert (state, status["verdict"]) == ("succeeded", "verified"), status
-        assert [ev["judge"] for ev in waived] == ["review"]
-        return
-    assert state != "succeeded" and status.get("verdict") != "verified", status
-    assert not waived, waived
-    refusals = [ev for ev in events if ev.get("type") == "contract.violation"
-                and ev.get("hat") == "review"]
-    assert refusals, "the omission was refused on the review ladder"
-    text = "".join("".join(ev["errors"]) for ev in refusals)
-    assert "needs a CONFIRMED or REFUTED entry" in text
-    assert "under a stored waiver" in text
-    assert [t["status"] for t in sup.run.read_tasks()["tasks"]
-            if t["id"] == _PETITION_TASK] == (
-        ["petitioned"] if adjudications is not _REFUTED else ["failed"])
-
-
 def test_an_all_findings_waived_rejection_with_no_petition_is_still_verified(
         tmp_path):
     """The control: without an outstanding petition the waiver path is
@@ -3766,92 +3510,3 @@ def test_an_all_findings_waived_rejection_with_no_petition_is_still_verified(
             if ev.get("type") == "rejection.waived"] == ["review"]
     assert not [ev for ev in events if ev.get("type") == "contract.violation"
                 and ev.get("hat") == "review"]
-
-
-def test_a_waiver_the_ladder_cannot_use_is_withheld_when_the_reviewer_never_rules(
-        tmp_path):
-    """B.1: even when the reviewer answers the same unruled reply on every
-    re-ask, the exhausted ladder never lets the stored waiver conclude the run
-    VERIFIED: `rejection.waiver_withheld` names the undisposed petition."""
-    root = tmp_path / "run"
-    seen: list[str] = []
-    sup, state = _fv_run_resumed(
-        root, {"worker": _claim_plan_complete,
-               "review": _waived_rejection_review(None, seen)},
-        _leftover_petition_plan())
-    events = _fv_events(root)
-    assert state != "succeeded"
-    withheld = [ev for ev in events
-                if ev.get("type") == "rejection.waiver_withheld"]
-    assert withheld and all(
-        _PETITION_OBLIGATION in "".join(ev["petitions"]) for ev in withheld)
-    assert not [ev for ev in events if ev.get("signal") == "VERIFIED"]
-
-
-def _checkpointed_then_cut_off(timed_out: bool):
-    """A review attempt that records an early `verified` checkpoint through
-    `record-verdict` (written by the engine-side tool handler, which carries
-    no `petition_adjudications`) and is then cut off before its contract
-    reply: by the engine's SIGINT (`timed_out=False`) or by the full
-    `iteration_timeout_s` (`timed_out=True`)."""
-    from ralphd.engine import state as _state
-
-    def review(sup: LoopSupervisor, prompt: str = "") -> IterationResult:
-        _state.write_review_early_verdict(
-            sup.run.root, approach=1, verdict="verified",
-            reason="looks done", findings_path=None)
-        r = IterationResult(exit_code=None)
-        r.interrupted = True
-        r.timed_out = timed_out
-        r.duration_s = 5.0
-        r.final_text = "partial output before the engine cut this attempt short"
-        r.usage = {"input": 3, "output": 1, "totalTokens": 4}
-        return r
-    return review
-
-
-@pytest.mark.parametrize("case", ["budget_spent", "timed_out_budget_left"])
-def test_an_early_verified_checkpoint_without_petition_rulings_is_not_verified(
-        tmp_path, case):
-    """B.1: the early-verdict salvage cannot VERIFY a plan whose leftover
-    petition was never ruled on. The checkpoint holds a verdict word only;
-    with a petition outstanding it is set aside (`review.checkpoint_set_aside`).
-    `budget_spent`: review is interrupted on the last iteration -- the run
-    takes the unjudged hold, not VERIFIED, and 002 stays `petitioned`.
-    `timed_out_budget_left`: a timed-out attempt with budget left is asked
-    again instead of concluding on the checkpoint, and the next reply's
-    CONFIRMED ruling is what makes the run VERIFIED."""
-    root = tmp_path / "run"
-    seen: list[str] = []
-    if case == "budget_spent":
-        review = _checkpointed_then_cut_off(timed_out=False)
-        sup, state = _fv_run_resumed(
-            root, {"worker": _claim_plan_complete, "review": review},
-            _leftover_petition_plan(), iterations=3)
-    else:
-        review = _steps(_checkpointed_then_cut_off(timed_out=True),
-                        _ruling_review(_CONFIRMED, seen))
-        sup, state = _fv_run_resumed(
-            root, {"worker": _claim_plan_complete, "review": review},
-            _leftover_petition_plan())
-    status = sup.run.read_status()
-    events = _fv_events(root)
-    concluded = [ev for ev in events
-                 if ev.get("type") == "review_provisional_verdict_concluded"]
-    assert not concluded, concluded
-    task = {t["id"]: t for t in sup.run.read_tasks()["tasks"]}[_PETITION_TASK]
-    assert task["status"] == "petitioned"
-    if case == "budget_spent":
-        assert state != "succeeded", status
-        assert status["verdict"] != "verified", status
-        assert status.get("provisionalVerdict") is None, status
-    else:
-        assert seen and _PETITION_OBLIGATION in seen[0], \
-            "review was asked again with the petition listed"
-        assert "A `record-verdict` checkpoint carries no rulings" in seen[0]
-        assert (state, status["verdict"]) == ("succeeded", "verified"), status
-        assert status.get("provisionalVerdict") is None, status
-    set_aside = [ev for ev in events
-                 if ev.get("type") == "review.checkpoint_set_aside"]
-    assert set_aside and all(ev["obligations"] == [_PETITION_OBLIGATION]
-                             for ev in set_aside), set_aside

@@ -232,7 +232,7 @@ def test_a_waived_task_is_settled_for_every_gate_and_view(run_of):
     assert state.phase_is_due(doc, "one")
     assert run.sup._outstanding_for_completion(
         {"tasks": doc["tasks"][:1]}) == []
-    assert run.sup._unreachable_task_ids(doc) == ([], [])
+    assert run.sup._waiting_behind_dead(doc) == {}
     assert state.task_blocked_by_chain(doc["tasks"], phases=doc["phases"]) == {}
     assert "skipped (waived)" in run.cli("tasks", run.id)
 

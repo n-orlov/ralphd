@@ -1,17 +1,4 @@
-"""Loop supervisor: planning → worker → review, approaches, budgets.
-
-Task 007 (requirement D, #99): a plan whose entire actionable remainder is
-doomed (`state.task_blocked_by`'s doomed set covers every task
-`task_is_actionable()` still calls workable) raises a named fault --
-`LoopSupervisor._doomed_plan_fault` -- rather than starving through three
-silent no-progress worker iterations into a `stagnation` park.
-The chosen consequence is `transitions.TABLE["worker"]`'s
-`doomed_plan_unverifiable` edge to `review`: this reuses the #33
-`blocked_with_failures` mechanism (a reviewer's verdict on work-with-a-hole,
-not a dependency-graph replan or a terminal degraded state) so a doomed plan
-gets exactly the same kind of adjudication a plan with an unresolved
-`failed` task already gets.
-"""
+"""Loop supervisor: planning → worker → review, approaches, budgets."""
 
 from __future__ import annotations
 
@@ -993,9 +980,9 @@ class LoopSupervisor:
         # `None` on every ordinary (final) review, so an unphased plan
         # never sees either.
         self._phase_review_scope: dict | None = None
-        # Phases whose review this process already ran without opening
-        # the gate; the worker pass does not re-dispatch them in a spin.
-        self._phase_review_unresolved: set[str] = set()
+        # The tasks whose verifier ended without a verdict after all its
+        # retries, in this process.
+        self._unverified: set[str] = set()
         # PRD v0.37 C.5: phase ids whose gate was persisted `reviewing` when
         # this process resumed (-> the `edge` the crashed dispatch carried,
         # or None). The next worker pass re-dispatches each as a fresh first
@@ -9207,13 +9194,13 @@ class LoopSupervisor:
     # deferral is open; the same ids are in its `dependsOn`, which is what
     # actually keeps the scheduler from offering it), `deferralRounds` is how
     # many such deferrals the task has made in its life (the cap's counter).
-    DEFERRED_BEHIND_FIELD = "deferredBehind"
+    DEFERRED_BEHIND_FIELD = scheduler.DEFERRED_BEHIND_FIELD
     DEFERRAL_ROUNDS_FIELD = "deferralRounds"
     # The ids the deferral itself added to `dependsOn` (not ones the task
     # already depended on): an early release by another condition removes
     # exactly these, so the task is not left blocked behind the tasks it no
     # longer waits for.
-    DEFERRED_BEHIND_ADDED_FIELD = "deferredBehindAdded"
+    DEFERRED_BEHIND_ADDED_FIELD = scheduler.DEFERRED_BEHIND_ADDED_FIELD
     # When every id the deferral waits behind first satisfied a dependency
     # (stamped by the engine on the write that made it so, cleared if one of
     # them stops satisfying): the dated `tasks` trigger of the arbitration.
@@ -10232,7 +10219,9 @@ class LoopSupervisor:
                    else not self._at_or_before(moment, at) for at in ended):
                 self._clear_deferral_record(task, drop_behind_edges=True)
         return scheduler.select_next_task(
-            self._scheduler_tasks(view), phases=view.get("phases"),
+            scheduler.held_back(view.get("tasks") or [],
+                                self._open_pre_review_gates(view)),
+            phases=view.get("phases"),
             settled=settled) is not None
 
     def _say_long_wait(self, idle: dict) -> dict:
@@ -10379,9 +10368,7 @@ class LoopSupervisor:
         the SAME `sleptUntil` target a full wait would have reported.
 
         Returns `True` iff the caller should `continue` the outer dispatch
-        loop immediately rather than falling through to the ordinary
-        "nothing selectable" ladder -- true for three of the four
-        outcomes:
+        loop immediately -- true for three of the four outcomes:
 
         * the task's own `until` arrives first (`boundedBy == "until"`)
           -- its record is cleared (`deferredUntil`/`deferredReason`
@@ -10399,19 +10386,9 @@ class LoopSupervisor:
           steer hat or to the runner.
 
         `False` only for the deadline bound left unwoken
-        (`boundedBy == "deadlineAt"`): the task's own wait never actually
-        elapsed, so its record is left untouched, and the caller must
-        NOT `continue` -- it falls through to the ordinary "nothing
-        selectable" worker dispatch exactly as it would have without this
-        method existing, which is what keeps this mechanism from ever
-        spinning: a bound that keeps resolving to `"deadlineAt"` would
-        otherwise repeat this SAME sleep forever under this suite's
-        globally instant `asyncio.sleep` (`tests/conftest.py`), since a
-        mocked sleep never actually advances `time.monotonic()` for
-        `budget_left()` to catch. The ordinary dispatch below spends a
-        real iteration instead, so the run converges on budget
-        exhaustion exactly as any other "nothing selectable" pass
-        already does.
+        (`boundedBy == "deadlineAt"`): the task's own wait never elapsed, so
+        its record is left untouched, and the run's time is over: the caller
+        takes the tail, and the run holds `exhausted`.
         """
         long_wait_due = self._note_operator_needed(tasks_doc)
         if self._poll_futures:
@@ -11870,22 +11847,6 @@ class LoopSupervisor:
                                        cause=self.COMMIT_SECRET_SCAN_EVENT)
                 return
 
-    @staticmethod
-    def _unsettled_petitioned_among(
-        tasks_doc: dict, task_ids: list[str], settled,
-    ) -> list[str]:
-        """The ids in `task_ids` whose task is still `petitioned` and not
-        settled -- the petition hold proper, without the failed/skipped
-        blockers `state.task_blocked_by` also names."""
-        settled_ids = {str(x) for x in (settled or ())}
-        statuses = {str(t.get("id")): t.get("status", "pending")
-                    for t in tasks_doc.get("tasks") or []
-                    if isinstance(t, dict)}
-        return sorted(
-            tid for tid in task_ids
-            if statuses.get(tid) == state.TASK_STATUS_PETITIONED
-            and tid not in settled_ids)
-
     def _petition_hold_entries(
         self, tasks_doc: dict, blocked: dict, held_task_ids: list[str],
     ) -> list[dict]:
@@ -11919,9 +11880,8 @@ class LoopSupervisor:
         (waive, status, reopen) followed by a bare `answer`."""
         run_id = self.cfg.run_id
         lines = [
-            "The entire actionable remainder of this plan is held on "
-            "petitioned task(s), and the one prompt adjudication did not "
-            "settle them (no adjudication, or the hold is unchanged).",
+            "Nothing is left to do in this plan but petitioned task(s) and "
+            "what waits behind them, and only your ruling settles a petition.",
         ]
         for e in entries:
             pet = e["petition"] or {}
@@ -11935,6 +11895,11 @@ class LoopSupervisor:
                     else "(no petition text on file)"))
             lines.append("  dependents: "
                          + (", ".join(e["dependents"]) or "(none)"))
+        gate_tasks = self._gate_waits_for([e["taskId"] for e in entries])
+        if gate_tasks:
+            lines += ["", "The pre-review gate stays closed until "
+                      f"{', '.join(gate_tasks)} is settled or replaced; a bare "
+                      "`answer` does not open it."]
         first = entries[0]["taskId"] if entries else "<task>"
         ruled = next((f" --petition {r['id']}" for r in self.run.read_tasks()
                       .get(petitions.PETITIONS_KEY) or []
@@ -13510,7 +13475,7 @@ class LoopSupervisor:
         # gate`), and a status ruling applied at a restart while it was
         # parked can leave such a plan behind.
         if (self._abort_reason is None
-                and await self._leave_for_unreachable(self.run.read_tasks())):
+                and self._waiting_behind_dead(self.run.read_tasks())):
             return ("advance", "worker", "unreachable_not_reviewed")
         # v0.38 B.3: the final peer gate shares the review state key with the
         # final review. A dispatch on the key an earlier verdict of its own
@@ -14723,29 +14688,6 @@ class LoopSupervisor:
     # the counter every pass forever and defeat the guard's purpose.
     STAGNATION_TOOL_ACTIVITY_MIN_CALLS = 3
 
-    # Task 011 (PRD v0.21 requirement C.4, #187): the no-task worker
-    # iterations one continuous petition-hold may cost, this process's
-    # own `_step_worker` while loop only -- a run whose entire actionable
-    # remainder is blocked on a petitioned ancestor is deliberately
-    # EXEMPT from the ordinary `stagnant >= 3` guard (see
-    # `petition_held_this_pass`'s own `continue` a few hundred lines
-    # below), which is exactly the hole this bound closes: without it,
-    # nothing but the run's overall `iterations` budget would ever stop
-    # the held branch from dispatching one no-task worker call every
-    # single pass for as long as budget remains (v0.20 lost ~85
-    # iterations and 3.6 hours to precisely this, twice, per the PRD's
-    # own framing of requirement C). The mid-run adjudication episode
-    # already gets exactly ONE bounded, off-budget shot at each open
-    # obligation set (`_petition_adjudication_seen`'s own dedup) before
-    # the held branch is ever reached a second time for the SAME set --
-    # so once this many no-task iterations have been spent holding on an
-    # obligation set with no new adjudication outcome, a further pass
-    # would learn nothing a `(bound + 1)`-th no-task iteration could not
-    # already tell from the first: nothing has changed. `_step_worker`
-    # reads this constant (never a literal at the check site) so a test
-    # can name the SAME bound it asserts against.
-    PETITION_HELD_MAX_NO_TASK_ITERATIONS = 3
-
     def _approach_start_head(self, approach: int) -> str | None:
         """The workspace HEAD `approach` started at (requirement A.1, task
         001, #-- the peer-gate finding that `_step_worker` took this
@@ -14794,25 +14736,13 @@ class LoopSupervisor:
         worker <-> verify round trip, validated through `self._advance()`
         but -- like the self-loop -- never surfaced to the dispatch loop,
         because the table declares verify's only successor as `worker`);
-        `verdict_ready`, `blocked_with_failures` (-> review). Three
-        iterations without progress park the run (`_park_stagnation`) and
-        their bare answer re-enters this step. Task 007
-        (requirement D, #99) adds `doomed_plan_unverifiable` (-> review,
-        same target as `blocked_with_failures` but a DIFFERENT guard and a
-        different cause: the doomed set covers the entire actionable
-        remainder, checked and routed before this pass's worker iteration
-        is ever dispatched -- see `_doomed_plan_fault`'s own docstring).
+        `verdict_ready`, `blocked_with_failures` (-> review). What a pass
+        does is `_next_step`'s decision. Three iterations without progress
+        park the run (`_park_stagnation`) and their bare answer re-enters
+        this step.
         """
         approach = self._approach
         stagnant = 0
-        # Task 011 (PRD requirement C.4, #187): consecutive no-task passes
-        # held on a petitioned ancestor, THIS process's own count -- see
-        # `PETITION_HELD_MAX_NO_TASK_ITERATIONS`'s own docstring. Reset to
-        # 0 the instant a pass is not held (a task became selectable, or
-        # the hold resolved), so an intervening productive pass never
-        # carries a stale streak into a LATER, unrelated hold.
-        petition_held_streak = 0
-        verdict_ready = False
         guard_ready: str | None = None
         # Task 018 (PRD requirement B.3, #156): the head this approach
         # STARTED at, read once, before any of this approach's own
@@ -14936,470 +14866,81 @@ class LoopSupervisor:
             # as held, and before any success can be reached through review.
             if await self._reverify_pending_form_remedies():
                 continue
-            # PRD v0.43 A.3: a settled cure pass's pre-review gate runs
-            # before a phase review is dispatched and before a task (a
-            # reopened sweep included) is selected.
-            if await self._run_pre_review_gate_if_due():
+            self._reconcile_gate_repairs()
+            tasks_before = self.run.read_tasks()
+            # v0.46 R4.1: the one decision about what runs next. Every step
+            # but the two that hand work to a worker is carried out here, and
+            # the pass is then taken again: none of them starts a worker
+            # iteration or counts as one without progress.
+            step = self._next_step(tasks_before)
+            if step.kind in (scheduler.STEP_POLL, scheduler.STEP_PARK):
+                self._note_blocked_tasks(step)
+            if step.kind == scheduler.STEP_EXHAUSTED:
+                self._park_validation_exhausted(tasks_before)
                 continue
-            # PRD v0.37 requirement B.5: a due phase before the last is
-            # reviewed at the top of the pass, before a task is selected.
-            # PRD v0.43 A.3: never past a pre-review gate record that has
-            # not ended -- the phase review is that pass's confirmation. A
-            # due phase whose pass still has a cure that can move (a fresh
-            # validation-exhausted one waits for the dead-end handling
-            # below: a replacement is a surviving task the gate waits for)
-            # is held; otherwise nothing of the pass can move any more and
-            # the gate runs now (forced), then the phase review.
-            due_phase = self._due_phase_for_review()
-            if due_phase is not None and self._pre_review_gate_holding():
-                if self._pre_review_gate_cures_can_move():
-                    due_phase = None
-                elif self._park_pre_review_gate_stuck():
+            if step.kind == scheduler.STEP_VERIFY:
+                before = json.dumps(tasks_before, sort_keys=True)
+                await self._verify_claimed_tasks(tasks_before)
+                if (json.dumps(self.run.read_tasks(), sort_keys=True) != before
+                        or self._last_fault_class in (
+                            "infra", "signal", "rate_limit", "refused")):
                     continue
-            if due_phase is not None:
-                outcome = await self._run_phase_review(due_phase)
+                stagnant += 1
+                if stagnant < 3:
+                    continue
+                self._say_stagnation(self.run.read_tasks(), approach_start_head)
+                stagnation_fired = True
+                break
+            if step.kind == scheduler.STEP_GATE:
+                await self._run_pre_review_gate_if_due()
+                continue
+            if step.phase is not None:
+                outcome = await self._run_phase_review(step.phase)
                 if outcome is not None:
                     return outcome
                 continue
-            tasks_before = self.run.read_tasks()
-            # v0.46: a task whose validation attempts ran out parks the run
-            # here, before the scheduler picks the next task, whether or not
-            # anything depends on it -- once per task and approach.
-            if self._park_validation_exhausted(tasks_before):
+            if step.kind == scheduler.STEP_POLL:
+                if await self._sleep_until_earliest_deferred(tasks_before):
+                    continue
+                # the wait reached the run's deadline
+                self._budget_exhausted_tail = True
+                return ("tail",)
+            if step.kind == scheduler.STEP_PARK:
+                self._park_on_step(step, tasks_before)
+                continue
+            if step.kind == scheduler.STEP_GRAPH_FAULT:
+                healed = await self._self_heal_graph_fault(step.fault)
+                if healed is not None:
+                    return healed
                 continue
             # Task 116 (#60 pillar 3, fact 9): the HARNESS -- not the agent
-            # -- decides which task a worker iteration works on, through
-            # the pure scheduler (task 115) applied to the plan as it
-            # stands right now, and persists any pending/validation-failed
-            # -> in-progress claim itself, strictly BEFORE the subprocess
-            # below is spawned (`tests/test_worker_harness_owned_status.py`
-            # asserts the on-disk status is already in-progress at the
-            # moment `run_iteration` is invoked). An already-in-progress
-            # pick (a resumed claim) is left untouched -- writing it again
-            # would be a no-op read followed by an identical write, and
-            # `before`'s snapshot below is taken AFTER this write so a
-            # resumed run's very first pass through this loop does not
-            # read as "progress" for the stagnation counter just because
-            # the claim moved.
-            settled_petitioned = self._settled_petitioned_ids(tasks_before)
-            # PRD v0.43 A.3: an open pre-review gate record keeps what its
-            # pass reopened (a sweep, a retake, an evidence record) and
-            # every sweep out of selection until the episode ends. The
-            # scheduler sees a held task under a status no step selects and
-            # no dependency accepts, so the rest of the plan reads as before.
-            sched_tasks = self._scheduler_tasks(tasks_before)
-            selected = scheduler.select_next_task(
-                sched_tasks,
-                phases=tasks_before.get("phases"),
-                settled=settled_petitioned)
-            if (selected is None and self._pre_review_gate_holding()
-                    and self._park_pre_review_gate_stuck()):
-                # nothing is selectable past the hold and a cure of the pass
-                # can move no further (`_park_pre_review_gate_stuck` parks
-                # only then): the gate is not run past it and the held work
-                # stays held -- also when that work is itself blocked by the
-                # failed cure, so no other dead-end check (nor a stagnating
-                # no-task dispatch) gets to end the pass. The pass ends in a
-                # park, and the same park is raised again after an answer
-                # that left the plan as it was.
-                continue
+            # -- decides which task a worker iteration works on and persists
+            # any pending/validation-failed -> in-progress claim itself,
+            # strictly BEFORE the subprocess below is spawned. An
+            # already-in-progress pick (a resumed claim) is left untouched,
+            # and `before`'s snapshot below is taken AFTER this write, so the
+            # claim itself never reads as "progress".
+            #
+            # A final review that is due assigns no task: the worker is asked
+            # once to report the plan complete, and whatever it says the
+            # review follows, unless the plan changed.
+            selected = step.task
             # Task 002 (#278 B.1/B.4/B.7): the router is asked for the
             # pending-step pick, and ONLY the pending-step pick -- never
-            # the validation-failed or in-progress steps just above
-            # (`select_next_task` never returns a "pending"-status task
-            # for either of those; this status check is what tells the
-            # three steps apart here without a second scheduler call) --
-            # and only when there were genuinely 2+ runnable candidates
-            # AND `route_task_selection` is on. A single candidate (the
-            # ordinary case for most plans) or routing disabled makes
-            # `pending_candidates` irrelevant below: `len(...) >= 2` short-
-            # circuits before it is even read, so neither costs a
-            # `pending_candidates` call's worth of work for nothing, and
-            # zero router calls / zero `router.decision` events are ever
-            # made for it.
+            # a validation-failed or in-progress task -- and only when there
+            # are 2+ runnable candidates AND `route_task_selection` is on.
             if (isinstance(selected, dict)
                     and selected.get("status", "pending") == "pending"
                     and self.cfg.route_task_selection):
                 pending_candidates = scheduler.pending_candidates(
-                    sched_tasks,
+                    scheduler.held_back(tasks_before.get("tasks", []),
+                                        self._open_pre_review_gates(tasks_before)),
                     phases=tasks_before.get("phases"),
-                    settled=settled_petitioned)
+                    settled=self._settled_petitioned_ids(tasks_before))
                 if len(pending_candidates) >= 2:
                     selected = await self._route_task_selection(
                         pending_candidates, selected)
             assigned_id = selected.get("id") if isinstance(selected, dict) else None
-            # Task 014 (PRD requirement C.2, #149): set below, inside the
-            # `selected is None` branch, whenever the ENTIRE actionable
-            # remainder is blocked on a petitioned ancestor -- read again
-            # near the stagnation-diff formula further down so a pass held
-            # on an open petition is never charged as a no-progress
-            # iteration. Declared here (rather than only inside that
-            # branch) so it is always defined for the ordinary `selected
-            # is not None` pass too, where it is simply `False`.
-            petition_held_this_pass = False
-            if selected is None:
-                # Task 123 (#60): the harness -- not the agent, and not
-                # `tests/stub-pi/pi`'s own emulation -- is the one place
-                # that runs the dependency graph now (task 116 moved
-                # `select_next_task` here), so it is also the one place
-                # that notices a task can NEVER become unblocked (a
-                # `dependsOn` naming a `failed`/`skipped` ancestor) and
-                # says so, once, rather than asking worker.md's prompt or
-                # the stub to notice it independently a second time. Only
-                # written the first time this exact blocked set is seen
-                # (by id) so a plan that stays blocked for several
-                # iterations in a row (e.g. while the stagnation guard
-                # counts down) does not grow notes.md once per iteration.
-                graph_before = self._deferral_graph_view(tasks_before)
-                blocked_by = state.task_blocked_by(
-                    graph_before.get("tasks", []))
-                # Task 007 (requirement D, #99): the doomed set can cover
-                # the ENTIRE actionable remainder -- no worker iteration,
-                # ever, could move this plan again -- rather than merely a
-                # subset that still leaves other work reachable. That is a
-                # DIFFERENT fact from "nothing is pickable THIS pass" (the
-                # ordinary reason `selected` is None here, e.g. every
-                # pending task's dependency is merely not finished YET) and
-                # from "something failed but other work remains" (guard 9's
-                # `blocked_with_failures`, `_unresolved_failures` below,
-                # which is dependency-BLIND and reads a doomed `pending`
-                # task as still actionable). Checked, and routed, BEFORE
-                # this pass's worker iteration is ever dispatched -- unlike
-                # `blocked_with_failures`, which still gives the worker one
-                # real iteration to carve a residual task, a
-                # doomed plan has no such escape for ANY worker reply to
-                # take, so spending even one iteration confirming that changes
-                # nothing.
-                doom_fault = self._doomed_plan_fault(graph_before, blocked_by)
-                if doom_fault is not None:
-                    self.run.emit(
-                        "log", level="error",
-                        message=(
-                            "the doomed set covers the entire actionable "
-                            "remainder of this plan -- no worker iteration "
-                            "could ever move it again; routing to review "
-                            "for a verdict instead of three silent "
-                            "no-progress iterations and a stagnation "
-                            "verdict (task 007, requirement D, #99)"),
-                        **doom_fault)
-                    # v0.41 A: an unreachable plan is never reviewed. It is a
-                    # dead end of kind `unreachable`: recorded and parked; the
-                    # pass is re-entered from the top.
-                    self._park_unreachable(
-                        doom_fault["doomedTaskIds"],
-                        doom_fault["deadAncestorIds"])
-                    continue
-                # v0.41 A: a dependency-graph fault (below) is the
-                # `no_selectable` dead end only while nothing is blocked; a
-                # plan that also holds a blocked task, or whose only open
-                # tasks are blocked ones waiting on their verifier, is
-                # unreachable, and an unreachable plan is never reviewed.
-                unreachable_ids = self._unreachable_task_ids(tasks_before)
-                if unreachable_ids[0] and (
-                        self._unschedulable_cycle_fault(tasks_before)
-                        is not None
-                        or self._unresolvable_edge_fault(tasks_before)
-                        is not None
-                        or self._only_blocked_remain(
-                            tasks_before, unreachable_ids[0])):
-                    self._park_unreachable(*unreachable_ids)
-                    continue
-                # Task 002 (PRD requirement E, #206): a THIRD safety net,
-                # checked right after `_doomed_plan_fault` -- reached only
-                # when that method's fail/skip/petitioned-ancestor doom
-                # check just above did NOT fire -- for the shape neither
-                # it nor `blocked_by` can see at all: a genuine
-                # `dependsOn` CYCLE (a self-loop is the length-one case)
-                # among tasks that are themselves still `pending`, none of
-                # them dead. #206's own incident. Routed to `paused`, not
-                # `review` -- there is no worker verdict to adjudicate
-                # here, only a `tasks.json` edit an operator has to make
-                # by hand -- so this returns directly rather than setting
-                # `verdict_ready`/`guard_ready` and falling through to the
-                # shared `return ("advance", "review", guard_ready)`
-                # endpoint at the bottom of this method, which hardcodes
-                # `review` as the target and would be the WRONG edge for
-                # this fault.
-                cycle_fault = self._unschedulable_cycle_fault(tasks_before)
-                if cycle_fault is not None:
-                    self.run.emit(
-                        "log", level="error",
-                        message=(
-                            "the dependsOn graph holds a cycle that "
-                            "touches the actionable remainder -- no "
-                            "worker iteration could ever move this plan "
-                            "again; replanning this approach instead of "
-                            "grinding through no-progress iterations "
-                            "(task 002, requirement E, #206; v0.36 F.2)"),
-                        **cycle_fault)
-                    healed = await self._self_heal_graph_fault(
-                        "cycle", cycle_fault)
-                    if healed is not None:
-                        return healed
-                    continue
-                # Review cure cure-01-03 (PRD requirement E.1/E.2, #206's
-                # second defect): a FOURTH safety net, checked right after
-                # `_unschedulable_cycle_fault` -- reached only when neither
-                # of the two checks above fired -- for the one remaining
-                # shape neither can see: an actionable task's `dependsOn`
-                # names an id that is not a node in the graph AT ALL (no
-                # `failed`/`skipped` ancestor to follow, no cycle to
-                # detect, just an edge pointing at nothing). Structurally
-                # unreachable by construction, exactly like the cycle
-                # case, so it gets the same "fault on the first pass,
-                # pause and escalate" treatment rather than being left to
-                # spin through `_step_worker`'s ordinary no-task dispatch
-                # until the stagnation guard mis-attributes the cause.
-                edge_fault = self._unresolvable_edge_fault(tasks_before)
-                if edge_fault is not None:
-                    self.run.emit(
-                        "log", level="error",
-                        message=(
-                            "an actionable task's dependsOn names a task "
-                            "id that is not in the plan at all -- no "
-                            "worker iteration could ever move this plan "
-                            "again; replanning this approach instead of "
-                            "grinding through no-progress iterations "
-                            "(review cure cure-01-03, requirement "
-                            "E.1/E.2, #206; v0.36 F.2)"),
-                        **edge_fault)
-                    healed = await self._self_heal_graph_fault(
-                        "edge", edge_fault)
-                    if healed is not None:
-                        return healed
-                    continue
-                if blocked_by:
-                    new_ids = sorted(set(blocked_by) - self._blocked_notes_written)
-                    if new_ids:
-                        lines = [
-                            f"task {tid} blocked: dependency "
-                            f"{','.join(blocked_by[tid])} failed/skipped, "
-                            "not completed"
-                            for tid in new_ids]
-                        with open(self.run.notes_file, "a") as f:
-                            f.write("\n" + "\n".join(lines) + "\n")
-                        self._blocked_notes_written.update(new_ids)
-                # Task 014 (PRD requirement C.2, #149): "held, not
-                # starved" -- reached this line only when `doom_fault`
-                # just above is `None` (the actionable remainder is NOT
-                # entirely dead-doomed). If it is instead entirely
-                # held on unsettled `petitioned` tasks -- directly or
-                # through a chain of dependents (`state.task_blocked_by_
-                # chain`, v0.38 A.4: each held task lists every petitioned
-                # or dead root it reaches, on every branch) -- the engine
-                # handles the hold on THIS pass, before any no-task worker
-                # dispatch: it runs the bounded, off-budget mid-run
-                # adjudication episode (`_maybe_run_midrun_adjudication_
-                # episode`, deduped per obligation by `self._petition_
-                # adjudication_seen`), re-selects in the same pass when the
-                # episode moved the hold, and otherwise parks with the A.5
-                # `petition_hold` question (`_park_for_petition_hold`) --
-                # also when nothing could be adjudicated (no petition on
-                # file). The one exception is a hold on a state a deferred
-                # VERIFIED already judged (B.2): that routes to `review`
-                # (guard `petition_held_no_task_bound`), which parks
-                # `verified_unchanged` without dispatching the review hat.
-                # `petition_held_this_pass` also exempts the pass from the
-                # stagnation diff formula.
-                # The phase gate counts as a dependency (v0.37 B.1): a
-                # pending task of a later phase waits on the open phase's
-                # held tasks, so it is held too, edge or no edge. The hold
-                # needs at least one unsettled petitioned root; a remainder
-                # held only by dead roots is the doomed route's business.
-                blocked_incl_petitioned = state.task_blocked_by_chain(
-                    graph_before.get("tasks", []),
-                    settled=settled_petitioned,
-                    phases=tasks_before.get("phases"))
-                actionable_ids = {
-                    str(t["id"]) for t in tasks_before.get("tasks", [])
-                    if isinstance(t, dict) and t.get("id") not in (None, "")
-                    and task_is_actionable(t)}
-                if actionable_ids and actionable_ids <= set(
-                        blocked_incl_petitioned.keys()) and (
-                        self._unsettled_petitioned_among(
-                            tasks_before, sorted({
-                                r for roots in
-                                blocked_incl_petitioned.values()
-                                for r in roots}),
-                            settled_petitioned)):
-                    petition_held_this_pass = True
-                    self.run.emit(
-                        "log", level="info",
-                        message=(
-                            "the entire actionable remainder is blocked "
-                            "on a petitioned dependency -- holding "
-                            "instead of starving, and running the mid-run "
-                            "adjudication episode immediately (task 014, "
-                            "requirement C.2, #149)"),
-                        blockedTaskIds=sorted(actionable_ids))
-                    # Task 010 (PRD requirement C.3, #149): say so on an
-                    # operator-facing surface too -- the SAME `operator_
-                    # escalation` event + `self.notifier` seam every other
-                    # escalation in this module already uses -- naming the
-                    # held (petitioned) task(s) and the dependents the
-                    # hold reaches, but only the FIRST time this exact
-                    # held set is seen (`_petition_hold_already_reported`,
-                    # read back from `events.jsonl` itself so a repeat
-                    # pass -- inside this same `while` loop or a later
-                    # process -- never re-sends it). Not a pause: a held
-                    # plan still gets its ordinary worker dispatch a few
-                    # lines below.
-                    held_task_ids = sorted({
-                        tid for ids in blocked_incl_petitioned.values()
-                        for tid in ids})
-                    dependent_ids = sorted(actionable_ids)
-                    if not self._petition_hold_already_reported(held_task_ids):
-                        hold_text = self._petition_held_escalation_text(
-                            held_task_ids, dependent_ids)
-                        self.run.emit(
-                            "operator_escalation", reason="petition_held",
-                            heldTaskIds=held_task_ids,
-                            dependentTaskIds=dependent_ids,
-                            escalation=hold_text)
-                        self._escalation_message(
-                            hold_text, stage="raised", reason="petition_held",
-                            task_ids=held_task_ids, send=self._notify)
-                    # v0.38 A.4: the episode runs on the FIRST hold, before
-                    # any no-task worker iteration is spent.
-                    episode_ran = (
-                        await self._maybe_run_midrun_adjudication_episode())
-                    if episode_ran:
-                        # PRD v0.43 A.7: a REFUTED `form` remedy left its
-                        # task petitioned with a pending re-verification --
-                        # the top of the next pass runs it, so this is
-                        # never parked as a hold.
-                        if self._form_reverify_outstanding():
-                            continue
-                        after_doc = self.run.read_tasks()
-                        after_blocked = state.task_blocked_by_chain(
-                            after_doc.get("tasks", []),
-                            settled=self._settled_petitioned_ids(after_doc),
-                            phases=after_doc.get("phases"))
-                        after_actionable = {
-                            str(t["id"]) for t in after_doc.get("tasks", [])
-                            if isinstance(t, dict)
-                            and t.get("id") not in (None, "")
-                            and task_is_actionable(t)}
-                        after_held = sorted({
-                            tid for ids in after_blocked.values()
-                            for tid in ids})
-                        # The petition hold itself: the unsettled
-                        # `petitioned` blockers only. `task_blocked_by`
-                        # also names failed/skipped (doomed) blockers, so
-                        # a REFUTED adjudication that moved a petitioned
-                        # task to `failed` leaves the blocker ids alone
-                        # while the hold is gone.
-                        before_hold = self._unsettled_petitioned_among(
-                            tasks_before, held_task_ids,
-                            settled_petitioned)
-                        after_hold = self._unsettled_petitioned_among(
-                            after_doc, after_held,
-                            self._settled_petitioned_ids(after_doc))
-                        still_held = bool(after_actionable) and (
-                            after_actionable <= set(after_blocked))
-                        if (not still_held or not after_hold
-                                or after_hold != before_hold
-                                or after_held != held_task_ids):
-                            # A.4: the adjudication moved the plan (CONFIRMED
-                            # settled a task, REFUTED failed it, or part of
-                            # the hold went): re-select in THIS pass, never
-                            # through a no-task worker dispatch.
-                            continue
-                        # A.5: the judge could not settle it; ask the
-                        # operator and do not route to the final review.
-                        self._park_for_petition_hold(
-                            after_doc, after_blocked, after_hold)
-                        continue
-                    if self.budget_left() and not self._review_key_unchanged(
-                            approach, self._review_state_key()):
-                        # A.5: nothing could be adjudicated (no petition on
-                        # file for the held task, say), so the hold is
-                        # unsettled and unchanged. Park for the operator
-                        # instead of spending a no-task worker iteration
-                        # or reaching the final review on it.
-                        self._park_for_petition_hold(
-                            tasks_before, blocked_incl_petitioned,
-                            self._unsettled_petitioned_among(
-                                tasks_before, held_task_ids,
-                                settled_petitioned) or held_task_ids)
-                        continue
-                # v0.20 task 022 (PRD requirement C.1, #156): the sleep-
-                # and-wake mechanism task 021's own scheduler docstring
-                # promised, "layered on top of this function's `None`
-                # return" -- nothing is runnable this pass and at least
-                # one `pending` task is deferred (excluded from `selected`
-                # by `scheduler.select_next_task` itself, unconditionally).
-                # Skipped when this pass is already busy holding on a
-                # petitioned ancestor just above: that branch still wants
-                # its ordinary worker dispatch a few lines below (a held
-                # plan's normal chance to report `plan_complete`/a fresh
-                # petition), and the two conditions cannot both be true of
-                # the SAME task set anyway -- a deferred task carries no
-                # doomed/petitioned `dependsOn` of its own, so it is never
-                # a member of `blocked_incl_petitioned`.
-                deferred_tasks = self._pending_deferred_tasks(tasks_before)
-                if deferred_tasks and not petition_held_this_pass:
-                    woken = await self._sleep_until_earliest_deferred(tasks_before)
-                    if woken:
-                        continue
-            # Task 011 (PRD requirement C.4, #187): the bound itself --
-            # counted AFTER the escalation/adjudication-episode logic just
-            # above (so the operator report and the one bounded
-            # adjudication shot still happen exactly as before), but
-            # BEFORE this pass's own worker dispatch, so a pass that would
-            # exceed the bound never spends one. A pass that is NOT held
-            # resets the streak instead -- a hold that resolves and later
-            # recurs (a fresh petition on a different obligation set)
-            # starts its own bound from zero, never inheriting an earlier
-            # hold's count.
-            if petition_held_this_pass:
-                petition_held_streak += 1
-            else:
-                petition_held_streak = 0
-            # v0.38 B.2: a hold on the very state a deferred VERIFIED of
-            # this approach already judged (equal review state key) spends
-            # no no-task iteration at all -- none could change the answer
-            # -- and goes straight to `review`, whose own key check parks
-            # `verified_unchanged` without dispatching the review hat.
-            held_on_judged_state = (
-                petition_held_this_pass
-                and self._review_key_unchanged(
-                    approach, self._review_state_key()))
-            if held_on_judged_state:
-                self.run.emit(
-                    "log", level="warning",
-                    message=(
-                        "the entire actionable remainder is held on a "
-                        "petitioned dependency and the final review "
-                        "already returned VERIFIED on this HEAD and these "
-                        "task statuses -- routing to review (which parks "
-                        "verified_unchanged) instead of spending a no-task "
-                        "worker iteration (v0.38 B.2, #320)"),
-                    heldTaskIds=sorted(blocked_incl_petitioned.keys()),
-                    dependentTaskIds=sorted(actionable_ids))
-            elif (petition_held_this_pass and petition_held_streak
-                    > self.PETITION_HELD_MAX_NO_TASK_ITERATIONS):
-                self.run.emit(
-                    "log", level="error",
-                    message=(
-                        "already spent "
-                        f"{self.PETITION_HELD_MAX_NO_TASK_ITERATIONS} "
-                        "no-task worker iterations held on the same "
-                        "petitioned dependency with no new adjudication "
-                        "outcome -- routing to review for a verdict "
-                        "instead of burning another one (task 011, "
-                        "requirement C.4, #187)"),
-                    heldTaskIds=sorted(blocked_incl_petitioned.keys()),
-                    dependentTaskIds=sorted(actionable_ids))
-            if held_on_judged_state or (
-                    petition_held_this_pass and petition_held_streak
-                    > self.PETITION_HELD_MAX_NO_TASK_ITERATIONS):
-                if self._open_gate_before_last() is None:
-                    self._advance("worker", "review",
-                                  "petition_held_no_task_bound")
-                verdict_ready = True
-                guard_ready = "petition_held_no_task_bound"
-                break
             claimed_from = None
             claimed_from_tier: str | None = None
             if isinstance(selected, dict) and selected.get("status") in (
@@ -16154,51 +15695,13 @@ class LoopSupervisor:
                     # THIS already-completed work iteration's own final
                     # line -- no extra hat call, no double-charge.
                     #
-                    # Task 003 (#166): BEFORE any of that, check whether
-                    # the semantic refusal `_apply_worker_plan_complete_
-                    # report` is about to hand back is one this run's own
-                    # guard 9 (`_unresolved_failures`, `T("review",
-                    # "blocked_with_failures")`) already has a dedicated
-                    # answer for: nothing else in the plan is actionable
-                    # and at least one task is `failed` -- exactly "every
-                    # other task is terminal and the only non-terminal-
-                    # for-completion task is `failed` with its residual
-                    # carved out" (#166's own words). That is not a
-                    # mistake for the SAME worker to fix on a re-ask --
-                    # the honest resolution (carve the gap into a new
-                    # task) is worker.md's own, and this claim already
-                    # proves that it is not available -- so it is routed straight to
-                    # review for a verdict, reusing guard 9's own
-                    # mechanism, and the ladder below is skipped entirely.
-                    # Gated on `assigned_id is None` -- the exact
-                    # structural fact `_apply_worker_plan_complete_report`
-                    # itself requires -- so a worker that claims
-                    # `plan_complete` despite being handed real work this
-                    # iteration still meets the ordinary ladder's
-                    # structural refusal, unchanged. `_unresolved_
-                    # failures` returns `[]` the moment ANY task is still
-                    # pending/in-progress/validation-failed (`task_is_
-                    # actionable`), so a genuinely in-progress task
-                    # blocking `plan_complete` never takes this branch --
-                    # it falls straight through to the unchanged ladder
-                    # re-ask a few lines down, exactly as before this task.
-                    blocked = (self._unresolved_failures(tasks_after)
-                               if assigned_id is None else [])
-                    if blocked:
-                        names = ", ".join(
-                            f"{t['id']} ({task_failure_kind(t)})"
-                            for t in blocked)
-                        self.run.emit(
-                            "log", level="warning",
-                            message=(
-                                f"worker reported 'plan_complete' but "
-                                f"{len(blocked)} failed task(s) block it and "
-                                "nothing else is actionable: " + names +
-                                "; routing to review for a verdict instead "
-                                "of re-asking on the ladder (task 003, #166)"))
+                    # Task 003 (#166): a failed task refuses the claim below,
+                    # which no re-ask could cure. With nothing else left to
+                    # do the review follows at once, whatever the claim says.
+                    if (assigned_id is None and self._final_review_guard()
+                            == "blocked_with_failures"):
                         self._record_worker_iteration_verdict(
                             worker_iter_n, "plan_complete", None)
-                        verdict_ready = True
                         guard_ready = "blocked_with_failures"
                         dispatch_outcome = "break"
                         break
@@ -16235,7 +15738,6 @@ class LoopSupervisor:
                         # path instead of a raw string match).
                         self._record_worker_iteration_verdict(
                             worker_iter_n, "plan_complete", None)
-                        verdict_ready = True
                         guard_ready = "verdict_ready"
                         self.run.emit("signal", signal="COMPLETE")
                         dispatch_outcome = "break"
@@ -16448,55 +15950,8 @@ class LoopSupervisor:
                 # computed above as `forced_split_required` before each
                 # dispatch) are what governs exhaustion.
                 tasks_after = self._relabel_vigilant_claims(tasks_after)
-                # PRD v0.43 A.3: a gate repair task is checked by the
-                # engine's own rerun of the gate, never by verify
-                pending_verify = [
-                    t for t in tasks_after.get("tasks", [])
-                    if t.get("status") == "awaiting-validation"
-                    and not pre_review_gate.is_repair_task(t)
-                ]
-                if pending_verify:
-                    # Task 005 PART 2 (requirement A.2, #114): the bounded
-                    # mid-run adjudication episode, when one is due, runs
-                    # HERE -- strictly before this pass's own
-                    # `_verify_task` calls, i.e. before every one of these
-                    # tasks' NEXT validation attempt.
-                    await self._maybe_run_midrun_adjudication_episode()
-                    # Task 022 (PRD requirement K.2, #169): the mid-plan
-                    # review episode, when due, runs HERE too -- same
-                    # seam, same "strictly before this pass's own
-                    # `_verify_task` calls" ordering, scoped to whatever
-                    # is ALREADY validated rather than to the tasks about
-                    # to be verified this pass.
-                    await self._maybe_run_mid_plan_review_episode()
-                    self._advance("worker", "verify",
-                                 "completed_task_pending_verification")
-                    any_failed = False
-                    for task in pending_verify:
-                        if self.budget_left():
-                            await self._gate()
-                            # a ruling can have sent it back to the worker
-                            self._apply_operator_status_rulings()
-                            task = self._still_to_verify(task)
-                            if task is None:
-                                continue
-                            ok = await self._verify_task(task)
-                            any_failed = any_failed or not ok
-                            # A rejection that used up the task's last
-                            # validation attempt ends this verify batch: the
-                            # run parks first, and the tasks still awaiting
-                            # validation are verified on a later pass.
-                            if not ok and self._task_validation_exhausted(
-                                    task.get("id")):
-                                break
-                    self._advance(
-                        "verify", "worker",
-                        "verify_failed_retry_same_task" if any_failed
-                        else "verify_passed_next_task")
-                    # before the scheduler picks the next task, and before
-                    # the budget check that would end the loop first
-                    if self._park_validation_exhausted(self.run.read_tasks()):
-                        continue
+                if await self._verify_claimed_tasks(tasks_after):
+                    continue
                 # Re-read after any verification-driven status updates
                 tasks_after = self.run.read_tasks()
 
@@ -16508,23 +15963,12 @@ class LoopSupervisor:
             self._check_criteria_edits(tasks_after)
 
             if applied_this_iteration:
-                # Task 116: a "complete" verdict just applied is definite
-                # progress -- `stagnant` is already reset above -- and
-                # whether the WHOLE run is now done is the harness's own
-                # question to answer from the record it just wrote, not
-                # something the agent has to notice or re-assert with a
-                # separate marker (contrast the `verdict: "plan_complete"`
-                # branch above, task 015/#100, which exists for exactly
-                # the OTHER case -- nothing was assigned this iteration at
-                # all, so there is no per-task application here to fold
-                # the check into). `_outstanding_for_completion` is the
-                # same check that branch cross-checks its own claim
-                # against; here it is the sole decision, made directly
-                # from state.
-                if not self._review_ready_blockers(tasks_after):
-                    verdict_ready = True
-                    guard_ready = "verdict_ready"
-                    self.run.emit("signal", signal="COMPLETE")
+                # Task 116: whether the WHOLE run is now done is the harness's
+                # own question to answer from the record it just wrote.
+                guard_ready = self._final_review_guard()
+                if guard_ready is not None:
+                    if guard_ready == "verdict_ready":
+                        self.run.emit("signal", signal="COMPLETE")
                     break
                 continue
 
@@ -16563,26 +16007,9 @@ class LoopSupervisor:
                 # no evidence about the task as it is now: its count begins
                 # anew, and the ruling can have left nothing to do
                 stagnant = 0
-                if not self._review_ready_blockers(tasks_after):
-                    verdict_ready = True
-                    guard_ready = "verdict_ready"
+                guard_ready = self._final_review_guard()
+                if guard_ready is not None:
                     break
-                continue
-
-            if petition_held_this_pass:
-                # Task 014 (PRD requirement C.2, #149): the ENTIRE
-                # actionable remainder was blocked on a petitioned
-                # ancestor at the top of this pass -- the worker was
-                # still dispatched (a held plan still gets its ordinary
-                # chance to report `plan_complete`, a fresh petition, or
-                # anything else worth a real reply), but its `no_verdict`
-                # is exactly what a held plan is SUPPOSED to answer, not
-                # evidence the plan is stuck. Same carve-out shape as the
-                # two checks just above: neither incremented nor reset,
-                # because "nothing was learned this pass" is not
-                # "progress was made this pass" -- but here the reason is
-                # a legitimate hold on an open adjudication, not an
-                # infra/signal fault.
                 continue
 
             # PRD v0.29 requirement A.1-A.4 (#279): is THIS pass a
@@ -16756,101 +16183,14 @@ class LoopSupervisor:
                        or contract_progress or tool_activity
                        or progress_claim_corroborated)
             stagnant = 0 if (progress or result.interrupted) else stagnant + 1
-            blocked = self._unresolved_failures(tasks_after)
-            if stagnant and blocked:
-                # Task 024 (#33): the plan holds no task a worker iteration
-                # could still pick up, and at least one is `failed` -- so
-                # the worker CANNOT signal COMPLETE (worker.md recognises
-                # only completed/skipped) and it just spent a whole
-                # iteration without changing tasks.json. Before this, the
-                # run sat here until the stagnation guard failed the
-                # approach and the next one replanned the whole wave
-                # against an already-finished repo; the only escape was an
-                # operator editing the record by hand (the `043d`
-                # incident). Route to review instead: entry to review is
-                # the engine's decision, and a verdict on work-with-a-hole
-                # is worth strictly more than a replan. It is still only
-                # entry -- the reviewer decides whether the run succeeded.
-                #
-                # Why gated on `stagnant` rather than firing the moment a
-                # task fails: the worker can carve the residual gap into a
-                # NEW task (worker.md's completion-signal section), which
-                # needs one iteration and makes tasks.json change. So the
-                # worker always gets that iteration; only a worker that
-                # demonstrably did nothing with it hands the run to review.
-                names = ", ".join(
-                    f"{t['id']} ({task_failure_kind(t)})" for t in blocked)
-                self.run.emit(
-                    "log", level="warning",
-                    message=(
-                        f"no task left for a worker iteration to act on "
-                        f"and {len(blocked)} failed: {names}; routing to "
-                        "review for a verdict rather than stagnating "
-                        "(task 024, #33)"))
-                verdict_ready = True
-                guard_ready = "blocked_with_failures"
-                break
-            leftover = (self._leftover_petitions(tasks_after)
-                        if stagnant or self._petition_filed is not None else [])
-            if leftover:
-                # PRD v0.42 requirement B.1: a plan finished but for
-                # unsettled petitions has nothing a worker iteration can
-                # do -- only review can rule on a petition -- so a
-                # no-progress streak on it hands the plan to review instead
-                # of failing the approach and replanning finished work.
-                names = ", ".join(
-                    f"{t['id']} ({t.get('status')})" for t in leftover)
-                self.run.emit(
-                    "log", level="warning",
-                    message=(
-                        "no task left for a worker iteration to act on and "
-                        f"{len(leftover)} petition(s) unsettled: {names}; "
-                        "routing to review for a ruling rather than "
-                        "stagnating (PRD v0.42 requirement B.1)"))
-                verdict_ready = True
-                guard_ready = "blocked_with_failures"
-                break
+            if assigned_id is None:
+                # the worker was asked once whether the plan is complete, and
+                # said nothing that changes it
+                guard_ready = self._final_review_guard()
+                if guard_ready is not None:
+                    break
             if stagnant >= 3:
-                # Task 025 (requirement H, #63): name what is left outstanding
-                # ON THE EVENT PAYLOAD, not just folded into a message string
-                # a reader has to parse -- the pre-existing message alone did
-                # not say which tasks were still open, "which is why the
-                # operator could not see the cause in the log" (PRD
-                # requirement H).
-                outstanding_tasks = [
-                    {"id": t.get("id"), "status": t.get("status", "pending")}
-                    for t in tasks_after.get("tasks", []) if isinstance(t, dict)
-                ]
-                names = ", ".join(
-                    f"{o['id']} ({o['status']})" for o in outstanding_tasks)
-                # Whether this approach PROGRESSED before it stalled: two
-                # witnesses, either sufficient -- the workspace branch
-                # gained commits since `approach_start_head` (persisted, so
-                # a fresh process re-entering the approach compares against
-                # the head it really started at), or a `superseded` task
-                # (a forced split, task 016) is in the plan. It changes
-                # nothing about what happens next; it is recorded on the
-                # event so a reader can tell a stall after real work from a
-                # silent one.
-                approach_head_now = self._workspace_head_sha()
-                commits_this_approach = (
-                    (approach_start_head is not None
-                     or approach_head_now is not None)
-                    and approach_start_head != approach_head_now)
-                superseded_present = any(
-                    isinstance(t, dict)
-                    and t.get("status") == state.TASK_STATUS_SUPERSEDED
-                    for t in tasks_after.get("tasks", []))
-                approach_progressed = (commits_this_approach
-                                       or superseded_present)
-                self.run.emit(
-                    "log", level="error",
-                    message=("3 iterations with no task progress; the run "
-                              "parks"
-                              + (f" (outstanding: {names})" if names else "")),
-                    outstandingTasks=outstanding_tasks,
-                    approachProgressed=approach_progressed,
-                    awaitingValidation=self._tasks_stuck_awaiting_validation())
+                self._say_stagnation(tasks_after, approach_start_head)
                 stagnation_fired = True
                 break
 
@@ -16884,9 +16224,9 @@ class LoopSupervisor:
             # tasks that wait behind a dead one. The run parks on that before
             # it holds `exhausted`.
             tasks_left = self.run.read_tasks()
-            blocked_ids, dead_ids = self._unreachable_task_ids(tasks_left)
-            if self._only_blocked_remain(tasks_left, blocked_ids):
-                self._park_unreachable(blocked_ids, dead_ids)
+            left = self._next_step(tasks_left)
+            if left.kind == scheduler.STEP_PARK and not left.petition_hold:
+                self._park_on_step(left, tasks_left)
                 await self._hold_dead_end_park()
                 replan = self._take_answered_replan()
                 if replan is not None:
@@ -16905,50 +16245,187 @@ class LoopSupervisor:
             # `failed`.
             self._budget_exhausted_tail = True
             return ("tail",)
-        if not verdict_ready:
+        if guard_ready is None or not self._next_step(
+                self.run.read_tasks()).final_review:
             # the budget was spent at the end of the loop and topped up (or the
-            # deadline credited) while a park was waited out
+            # deadline credited) while a park was waited out, or the plan
+            # changed since the loop was left
             return ("advance", "worker", "no_verdict_yet")
-        # PRD v0.37 requirement B.7: no worker exit reaches the final review
-        # past a closed gate. The edge's own reason rides on the phase
-        # review's dispatch, and the loop stays in `worker` afterwards.
-        # v0.41 A: the worker loop is about to leave for review. A plan that
-        # still holds a blocked task (a non-terminal task with a failed or
-        # skipped task in its transitive `dependsOn`) is unreachable, and an
-        # unreachable plan is never reviewed: the run parks instead, and the
-        # worker loop then re-reads the plan from the top.
-        if await self._leave_for_unreachable(self.run.read_tasks()):
-            return ("advance", "worker", "no_verdict_yet")
-        # PRD v0.43 A.3: no exit reaches a confirmation review (or a phase
-        # review) past a gate record that has not ended. A record whose
-        # cures have settled runs its gate now; one with a cure that ended
-        # unsettled (failed, with no replacement) runs no gate and
-        # dispatches no confirmation: the pass parks, like an unreachable
-        # plan, and the worker loop is re-entered once the operator
-        # answers.
-        if await self._run_pre_review_gate_if_due():
-            return ("advance", "worker", "no_verdict_yet")
-        if self._park_pre_review_gate_stuck():
-            await self._hold_dead_end_park()
-            return ("advance", "worker", "no_verdict_yet")
-        if self._pre_review_gate_holding():
-            return ("advance", "worker", "no_verdict_yet")
-        open_gate = self._open_gate_before_last()
-        if open_gate is not None:
-            outcome = await self._run_phase_review(open_gate, edge=guard_ready)
-            return outcome or ("advance", "worker", "no_verdict_yet")
         return ("advance", "review", guard_ready)
 
-    def _open_gate_before_last(self) -> str | None:
-        """PRD v0.37 requirement B.6/B.7: the id of the open phase when it is
-        a phase before the last (its gate is not `passed`), else `None`. A
-        plan without phases, and a plan whose open phase is the last one,
-        always read `None`."""
-        data = self.run.read_tasks()
-        pid = state.earliest_open_phase_id(data)
-        if pid is None or pid == state.last_phase_id(data):
+
+    def _open_pre_review_gates(self, tasks_doc: dict) -> list[dict]:
+        """The pre-review gates of this approach that have not ended, as
+        `state.plan_waits` reads them: what each waits for and the pending
+        tasks it keeps out of selection. Always empty with no
+        `pre_review_gate_cmd`."""
+        if not self.cfg.pre_review_gate_cmd:
+            return []
+        records = self.run.read_status().get(pre_review_gate.STATUS_KEY)
+        approach = self._current_approach()
+        open_ids = pre_review_gate.open_records(records, approach=approach)
+        if not open_ids:
+            return []
+        tasks = tasks_doc.get("tasks") or []
+        settled = self._settled_petitioned_ids(tasks_doc)
+        held = pre_review_gate.held_task_ids(tasks, records, approach=approach)
+        return [{"id": pass_id, "holds": held,
+                 "waits": pre_review_gate.waits_for(
+                     tasks, records[pass_id], vigilant=self.cfg.vigilant,
+                     settled=settled)}
+                for pass_id in open_ids]
+
+    def _next_step(self, tasks_doc: dict) -> scheduler.Step:
+        """What runs next over `tasks_doc` (`scheduler.next_step`)."""
+        return scheduler.next_step(
+            tasks_doc, settled=self._settled_petitioned_ids(tasks_doc),
+            exhausted=self._exhausted_to_ask(tasks_doc),
+            gates=self._open_pre_review_gates(tasks_doc),
+            reviewing=self._phase_review_to_resume(tasks_doc),
+            unverified=self._unverified)
+
+    def _final_review_guard(self) -> str | None:
+        """The guard of the edge into the final review, `None` while something
+        else runs first. A failed task is no reason to withhold the review: its
+        supervisor was asked about it, and the judge weighs the hole."""
+        tasks_doc = self.run.read_tasks()
+        if not self._next_step(tasks_doc).final_review:
             return None
-        return pid
+        failed = [f"{t['id']} ({task_failure_kind(t)})"
+                  for t in tasks_doc.get("tasks") or []
+                  if isinstance(t, dict) and task_failure_kind(t)]
+        if not failed:
+            return "verdict_ready"
+        self.run.emit(
+            "log", level="warning",
+            message=(f"no task is left to work on and {len(failed)} failed: "
+                     f"{', '.join(failed)}; routing to review for a verdict"))
+        return "blocked_with_failures"
+
+    def _note_blocked_tasks(self, step: scheduler.Step) -> None:
+        """Say once in the handoff notes which tasks wait behind a dead one."""
+        dead = {tid for tid in step.behind if set(step.behind[tid]) & set(step.dead)}
+        new_ids = sorted(dead - self._blocked_notes_written)
+        if new_ids:
+            with open(self.run.notes_file, "a") as f:
+                f.write("\n" + "\n".join(
+                    f"task {tid} blocked: dependency "
+                    f"{','.join(d for d in step.behind[tid] if d in step.dead)}"
+                    " failed/skipped, not completed" for tid in new_ids) + "\n")
+            self._blocked_notes_written.update(new_ids)
+
+    def _park_on_step(self, step: scheduler.Step, tasks_doc: dict) -> None:
+        """Park the run: everything open is petitioned, dead or behind such a
+        task (rows 2 to 4)."""
+        if step.petition_hold:
+            self._report_petition_hold(list(step.petitioned),
+                                       sorted(step.behind))
+            self._park_for_petition_hold(tasks_doc, step.behind,
+                                         list(step.petitioned))
+        else:
+            self._park_unreachable(list(step.behind), list(step.dead))
+
+    async def _verify_claimed_tasks(self, tasks_doc: dict) -> bool:
+        """Run the verifier over every task of `tasks_doc` that claims to be
+        done. True when a rejection used up a task's last attempt and the run
+        parked on it. A run without verifiers (resumed without `vigilant`)
+        takes the claim as the completion it is there."""
+        pending_verify = scheduler.claimed_tasks(
+            tasks_doc, self._open_pre_review_gates(tasks_doc))
+        if not self.cfg.vigilant:
+            for task in pending_verify:
+                task["status"] = "completed"
+            if pending_verify:
+                self.run.write_tasks(tasks_doc)
+                self._emit_task_changes()
+            return False
+        self._unverified.clear()
+        if pending_verify:
+            # Task 005 PART 2 (requirement A.2, #114): the bounded
+            # mid-run adjudication episode, when one is due, runs
+            # HERE -- strictly before this pass's own
+            # `_verify_task` calls, i.e. before every one of these
+            # tasks' NEXT validation attempt.
+            await self._maybe_run_midrun_adjudication_episode()
+            # Task 022 (PRD requirement K.2, #169): the mid-plan
+            # review episode, when due, runs HERE too -- same
+            # seam, same "strictly before this pass's own
+            # `_verify_task` calls" ordering, scoped to whatever
+            # is ALREADY validated rather than to the tasks about
+            # to be verified this pass.
+            await self._maybe_run_mid_plan_review_episode()
+            self._advance("worker", "verify",
+                         "completed_task_pending_verification")
+            any_failed = False
+            for task in pending_verify:
+                if self.budget_left():
+                    await self._gate()
+                    # a ruling can have sent it back to the worker
+                    self._apply_operator_status_rulings()
+                    task = self._still_to_verify(task)
+                    if task is None:
+                        continue
+                    ok = await self._verify_task(task)
+                    self._unverified.add(str(task["id"]))
+                    any_failed = any_failed or not ok
+                    # A rejection that used up the task's last
+                    # validation attempt ends this verify batch: the
+                    # run parks first, and the tasks still awaiting
+                    # validation are verified on a later pass.
+                    if not ok and self._task_validation_exhausted(
+                            task.get("id")):
+                        break
+            self._advance(
+                "verify", "worker",
+                "verify_failed_retry_same_task" if any_failed
+                else "verify_passed_next_task")
+            # before the scheduler picks the next task, and before
+            # the budget check that would end the loop first
+            return self._park_validation_exhausted(self.run.read_tasks())
+        return False
+
+    def _say_stagnation(self, tasks_doc: dict, approach_start_head) -> None:
+        """Record that three iterations in a row made no progress."""
+        # Task 025 (requirement H, #63): name what is left outstanding
+        # ON THE EVENT PAYLOAD, not just folded into a message string
+        # a reader has to parse -- the pre-existing message alone did
+        # not say which tasks were still open, "which is why the
+        # operator could not see the cause in the log" (PRD
+        # requirement H).
+        outstanding_tasks = [
+            {"id": t.get("id"), "status": t.get("status", "pending")}
+            for t in tasks_doc.get("tasks", []) if isinstance(t, dict)
+        ]
+        names = ", ".join(
+            f"{o['id']} ({o['status']})" for o in outstanding_tasks)
+        # Whether this approach PROGRESSED before it stalled: two
+        # witnesses, either sufficient -- the workspace branch
+        # gained commits since `approach_start_head` (persisted, so
+        # a fresh process re-entering the approach compares against
+        # the head it really started at), or a `superseded` task
+        # (a forced split, task 016) is in the plan. It changes
+        # nothing about what happens next; it is recorded on the
+        # event so a reader can tell a stall after real work from a
+        # silent one.
+        approach_head_now = self._workspace_head_sha()
+        commits_this_approach = (
+            (approach_start_head is not None
+             or approach_head_now is not None)
+            and approach_start_head != approach_head_now)
+        superseded_present = any(
+            isinstance(t, dict)
+            and t.get("status") == state.TASK_STATUS_SUPERSEDED
+            for t in tasks_doc.get("tasks", []))
+        approach_progressed = (commits_this_approach
+                               or superseded_present)
+        self.run.emit(
+            "log", level="error",
+            message=("3 iterations with no task progress; the run "
+                      "parks"
+                      + (f" (outstanding: {names})" if names else "")),
+            outstandingTasks=outstanding_tasks,
+            approachProgressed=approach_progressed,
+            awaitingValidation=self._tasks_stuck_awaiting_validation())
 
     @staticmethod
     def _normalize_blocker_signature_text(text: str) -> str:
@@ -19451,7 +18928,7 @@ class LoopSupervisor:
         # neither reviewed nor parked `verified_unchanged`: it is the
         # `unreachable` dead end (`dead_end.detected` and its park), and the
         # worker loop re-reads the plan from the top.
-        if await self._leave_for_unreachable(self.run.read_tasks()):
+        if self._waiting_behind_dead(self.run.read_tasks()):
             return ("advance", "worker", "unreachable_not_reviewed")
         # v0.38 B.2: the final review is never dispatched twice on the state
         # a deferred VERIFIED already judged. Every `* -> review` edge ends
@@ -19726,25 +19203,17 @@ class LoopSupervisor:
                 "verdicts:\n\n" + "".join(entries) +
                 "### Rules\n\n" + self.EARLIER_PHASE_REVIEWS_RULES)
 
-    def _due_phase_for_review(self) -> str | None:
-        """The open phase's id when it is due and has a gate to run (B.4,
-        decision 5: never the last phase), else `None`. A phase this process
-        already reviewed without opening its gate is not offered again."""
-        data = self.run.read_tasks()
-        # C.5: a gate that was `reviewing` when this process resumed is
-        # re-dispatched first, whether or not its tasks are all terminal.
+    def _phase_review_to_resume(self, tasks_doc: dict) -> str | None:
+        """C.5: a phase before the last whose gate was `reviewing` when this
+        process resumed, `None` once its review was dispatched again."""
         for resumed in list(self._phase_review_resume):
-            entry = state.phase_entry(data, resumed)
+            entry = state.phase_entry(tasks_doc, resumed)
             if (entry is not None
                     and entry.get("gate") == state.PHASE_GATE_REVIEWING
-                    and resumed != state.last_phase_id(data)):
+                    and resumed != state.last_phase_id(tasks_doc)):
                 return resumed
             del self._phase_review_resume[resumed]
-        pid = state.due_phase_id(data)
-        if (pid is None or not state.phase_review_dispatchable(data, pid)
-                or pid in self._phase_review_unresolved):
-            return None
-        return pid
+        return None
 
     def _phase_records_dir(self) -> Path:
         return self.run.artifacts_dir / "phase-reviews"
@@ -22564,6 +22033,19 @@ class LoopSupervisor:
                 return True
         return False
 
+    def _report_petition_hold(self, held_task_ids: list[str],
+                              dependent_ids: list[str]) -> None:
+        """Task 010 (PRD requirement C.3, #149): say that the petitioned tasks
+        hold the plan, once per set of them."""
+        if self._petition_hold_already_reported(held_task_ids):
+            return
+        text = self._petition_held_escalation_text(held_task_ids, dependent_ids)
+        self.run.emit("operator_escalation", reason="petition_held",
+                      heldTaskIds=held_task_ids,
+                      dependentTaskIds=dependent_ids, escalation=text)
+        self._escalation_message(text, stage="raised", reason="petition_held",
+                                 task_ids=held_task_ids, send=self._notify)
+
     def _petition_held_escalation_text(
         self, held_task_ids: list[str], dependent_ids: list[str],
     ) -> str:
@@ -23125,266 +22607,6 @@ class LoopSupervisor:
         """
         return {"unconsumedSteering": [p.name for p in self.run.pending_steering()]}
 
-    def _doomed_plan_fault(self, tasks_doc: dict,
-                           blocked_by: dict[str, list[str]]) -> dict | None:
-        """Task 007 (requirement D, #99): the fault payload iff `blocked_by`
-        (`state.task_blocked_by`'s doomed-set derivation, computed by the
-        caller from the SAME `tasks_doc`) covers the ENTIRE actionable
-        remainder -- every task `task_is_actionable()` still calls workable
-        is doomed -- else `None`.
-
-        This is the two-function disagreement the PRD names directly:
-        `scheduler.select_next_task()` is graph-aware (a doomed `pending`
-        task is never a candidate), but `task_is_actionable()` is per-task
-        and dependency-blind (`status in ("pending", "in-progress",
-        "validation-failed")`, nothing more) -- so a doomed task still reads
-        as actionable to `_unresolved_failures()` (guard 9) below, and the
-        run starves through three no-progress iterations into
-        the `stagnation` park (guard 10) with the cause misattributed as a
-        stuck approach rather than an unreachable plan. `None` whenever at
-        least one actionable task is NOT doomed -- a doomed SUBSET with real
-        work left is unaffected by this method: the existing per-task
-        blocked-notes/stagnation machinery still governs exactly as it did
-        before this task.
-
-        Chosen consequence (task 007, recorded here and in the commit
-        message and in `transitions.py`'s `doomed_plan_unverifiable` table
-        entry): the caller routes straight to `review` for a verdict,
-        reusing the #33 `blocked_with_failures` mechanism, rather than a
-        dependency-graph replan or a terminal degraded state -- a doomed
-        plan is exactly the shape `blocked_with_failures` already hands to
-        a reviewer (work-with-a-hole is worth a verdict), and inventing a
-        second consequence for a dependency-shaped hole would be a second
-        answer to a question guard 9 already answers.
-
-        The payload: `doomedTaskIds` (the full doomed set, `blocked_by`'s own
-        keys -- not only the actionable subset, since a doomed
-        `awaiting-validation` task is worth naming too), `deadAncestorIds`
-        (every `failed`/`skipped` task reachable by walking `dependsOn` back
-        from any doomed task -- the actual dead root cause, as opposed to
-        `blocked_by`'s own per-task "direct doomed dependency" lists, which
-        stop at the first doomed hop and may themselves be merely doomed,
-        not dead), and `planUnverifiable: True` -- the plan cannot produce a
-        genuine COMPLETE from here, stated directly rather than left for a
-        reader to infer from the other two fields.
-        """
-        if not blocked_by:
-            return None
-        tasks = tasks_doc.get("tasks") or []
-        actionable_ids = {
-            str(t["id"]) for t in tasks
-            if isinstance(t, dict) and t.get("id") not in (None, "")
-            and task_is_actionable(t)}
-        if not actionable_ids:
-            return None
-        doomed_ids = set(blocked_by.keys())
-        if not actionable_ids <= doomed_ids:
-            return None
-        depends_on: dict[str, list[str]] = {}
-        status_by_id: dict[str, str] = {}
-        for t in tasks:
-            if not isinstance(t, dict) or t.get("id") in (None, ""):
-                continue
-            tid = str(t["id"])
-            status_by_id[tid] = t.get("status", "pending")
-            raw = t.get("dependsOn")
-            depends_on[tid] = [str(d) for d in raw] if isinstance(raw, list) else []
-        dead_ancestors: set[str] = set()
-        seen: set[str] = set(doomed_ids)
-        stack = list(doomed_ids)
-        while stack:
-            tid = stack.pop()
-            for dep in depends_on.get(tid, []):
-                if dep in seen:
-                    continue
-                seen.add(dep)
-                if status_by_id.get(dep) in state.TASK_DEPENDENCY_DEAD_STATUSES:
-                    dead_ancestors.add(dep)
-                else:
-                    stack.append(dep)
-        return {
-            "doomedTaskIds": sorted(doomed_ids),
-            "deadAncestorIds": sorted(dead_ancestors),
-            "planUnverifiable": True,
-        }
-
-    def _unschedulable_cycle_fault(self, tasks_doc: dict) -> dict | None:
-        """Task 002 (PRD requirement E, #206): the fault payload iff the
-        plan's own `dependsOn` graph holds a CYCLE (a self-loop is the
-        length-one case) that touches at least one task
-        `task_is_actionable()` still calls workable -- else `None`.
-
-        This is a DIFFERENT gap from `_doomed_plan_fault`'s just above
-        (task 007, requirement D): that method's `blocked_by` argument
-        (`state.task_blocked_by`) only follows `failed`/`skipped`/
-        `petitioned` ANCESTORS, so a cycle entirely among `pending` tasks
-        -- none of them dead, none of them petitioned -- is invisible to
-        it; `blocked_by` reads `{}` and `_doomed_plan_fault` returns
-        `None` on its very first line. #206's own incident was exactly
-        this shape: a cure task whose `dependsOn` named its own id,
-        `pending` throughout, never `failed`/`skipped`. Detected here
-        with the SAME DFS `plan_ingestion._detect_cycles`'s ingestion-time
-        lint and `plan_ingestion.validate_dependency_edges`'s write-time
-        guard already use (`plan_ingestion.dependency_cycles`), applied at
-        SELECTION time -- on every pass nothing is selectable -- as a
-        THIRD safety net for an edge that reached `tasks.json` despite
-        both of those.
-
-        The separating condition from a plan that merely has nothing
-        selectable because a dependency is legitimately IN FLIGHT (PRD
-        E.6): a dependency edge pointing at an unfinished-but-eventually-
-        finishable task (`pending`, `in-progress`, `validation-failed`,
-        `awaiting-validation`) never closes a path back to the task that
-        names it -- there is no CYCLE in the graph, structurally, only an
-        edge whose far end has not resolved yet. A cycle is the one shape
-        no future worker iteration could ever resolve, by construction --
-        every node on it would need every OTHER node on it to finish
-        first -- so this checks the graph's own SHAPE, never any task's
-        current status, which is exactly why an in-flight dependency never
-        trips it and a genuine cycle always does, on the very first pass
-        it exists.
-
-        The payload: `cycleTaskIds` (every task id on a live cycle,
-        sorted), `cycleEdges` (one `{"from": ..., "to": ...}` per
-        consecutive pair on each live cycle -- the offending edge(s) an
-        operator's repair needs, named directly rather than left for a
-        `dependsOn` diff), and `planUnverifiable: True`, the same direct
-        statement `_doomed_plan_fault`'s own payload makes.
-        """
-        tasks = tasks_doc.get("tasks") or []
-        cycles = plan_ingestion.dependency_cycles(tasks)
-        if not cycles:
-            return None
-        actionable_ids = {
-            str(t["id"]) for t in tasks
-            if isinstance(t, dict) and t.get("id") not in (None, "")
-            and task_is_actionable(t)}
-        live_cycles = [c for c in cycles if any(n in actionable_ids for n in c)]
-        if not live_cycles:
-            return None
-        edges = [{"from": a, "to": b}
-                 for c in live_cycles for a, b in zip(c, c[1:])]
-        cycle_ids = {n for c in live_cycles for n in c}
-        return {
-            "cycleTaskIds": sorted(cycle_ids),
-            "cycleEdges": edges,
-            "dependentTaskIds": sorted(
-                self._cycle_dependent_ids(tasks, cycle_ids)),
-            "planUnverifiable": True,
-        }
-
-    def _unresolvable_edge_fault(self, tasks_doc: dict) -> dict | None:
-        """Review cure cure-01-03 (PRD requirement E.1/E.2, #206's second
-        defect): the fault payload iff an actionable task's `dependsOn`
-        names an id that is not present in `tasks_doc` AT ALL -- else
-        `None`. This is a THIRD structural shape, a sibling of
-        `_doomed_plan_fault` (a dead `failed`/`skipped` ancestor) and
-        `_unschedulable_cycle_fault` (a cycle among live nodes) just
-        above: an edge whose far end was never a node in the graph to
-        begin with can never resolve either -- no worker iteration, no
-        adjudication and no status change on any OTHER task will ever
-        make it satisfied, because there is nothing behind it to finish.
-        `scheduler.select_next_task` already treats an absent id exactly
-        like an unfinished one (`status_by_id.get(str(dep))` reads
-        `None`, which is never in `TASK_DEPENDENCY_SATISFIED_STATUSES`),
-        so the task is silently excluded from every future candidate
-        pool forever -- previously invisible to both `_doomed_plan_
-        fault` (which only follows ancestors that are actually IN the
-        plan and dead) and `_unschedulable_cycle_fault` (`plan_ingestion.
-        dependency_cycles`'s graph only has nodes for ids that exist), so
-        the plan spun through `_step_worker`'s ordinary "nothing
-        selectable" dispatch, burning worker iterations with no task
-        assigned, until the stagnation guard eventually mis-attributed
-        the cause as a stalled approach
-        rather than a structurally unreachable edge -- GH #206's own
-        second incident.
-
-        The separating condition from a dependency that is legitimately
-        IN FLIGHT (PRD E.6, the same condition `_unschedulable_cycle_
-        fault`'s own docstring names for the cycle case): a `dependsOn`
-        entry naming a task id that DOES exist in the plan -- whatever
-        its current status, `pending`/`in-progress`/`validation-failed`/
-        `awaiting-validation` included -- is never flagged here; only an
-        id absent from the plan entirely is. So a task waiting on a real,
-        unfinished sibling never trips this, and a task naming a
-        typo'd/deleted id trips it on the very first pass it exists.
-
-        The payload: `unresolvedTaskIds` (every actionable task with at
-        least one such edge, sorted), `unresolvedEdges` (one
-        `{"from": ..., "to": ...}` per offending edge, naming the
-        absent id directly), `dependentTaskIds` (every task that depends
-        on an unresolved-task id, DIRECTLY or TRANSITIVELY, reusing
-        `_cycle_dependent_ids`'s own reverse-BFS -- the same shape review
-        cure cure-01-04 already gave the cycle fault), and
-        `planUnverifiable: True`, the same direct statement the other two
-        fault payloads make.
-        """
-        tasks = tasks_doc.get("tasks") or []
-        by_id: dict[str, dict] = {}
-        for t in tasks:
-            if not isinstance(t, dict) or t.get("id") in (None, ""):
-                continue
-            by_id[str(t["id"])] = t
-        actionable_ids = {tid for tid, t in by_id.items()
-                          if task_is_actionable(t)}
-        if not actionable_ids:
-            return None
-        edges: list[dict] = []
-        affected: set[str] = set()
-        for tid in sorted(actionable_ids):
-            raw = by_id[tid].get("dependsOn")
-            deps = [str(d) for d in raw] if isinstance(raw, list) else []
-            for dep in deps:
-                if dep not in by_id:
-                    edges.append({"from": tid, "to": dep})
-                    affected.add(tid)
-        if not edges:
-            return None
-        return {
-            "unresolvedTaskIds": sorted(affected),
-            "unresolvedEdges": edges,
-            "dependentTaskIds": sorted(
-                self._cycle_dependent_ids(tasks, affected)),
-            "planUnverifiable": True,
-        }
-
-    @staticmethod
-    def _cycle_dependent_ids(tasks: list, cycle_ids: set) -> set:
-        """Task 002 (PRD requirement E.3, #206, review cure cure-01-04):
-        every task id that depends on a cycled task, DIRECTLY or
-        TRANSITIVELY through any number of intermediate `dependsOn`
-        edges, excluding the cycled tasks themselves. `_unschedulable_
-        cycle_fault`'s own `cycleTaskIds`/`cycleEdges` only name the
-        cycle itself (the self-loop's own edge) -- a task blocked behind
-        that cycle only because it depends on a cycled task, never
-        because it is ON the cycle, was previously invisible to the
-        escalation entirely. Built by walking `dependsOn` in REVERSE (a
-        forward adjacency from every task to the tasks that name it) so
-        the whole descendant set is reachable by ordinary BFS, however
-        many levels deep.
-        """
-        reverse_adj: dict[str, list[str]] = {}
-        for t in tasks:
-            if not isinstance(t, dict):
-                continue
-            tid = t.get("id")
-            if tid in (None, ""):
-                continue
-            for dep in t.get("dependsOn") or []:
-                reverse_adj.setdefault(str(dep), []).append(str(tid))
-        dependents: set = set()
-        queue = list(cycle_ids)
-        seen = set(cycle_ids)
-        while queue:
-            cur = queue.pop()
-            for nxt in reverse_adj.get(cur, []):
-                if nxt in seen:
-                    continue
-                seen.add(nxt)
-                dependents.add(nxt)
-                queue.append(nxt)
-        return dependents
-
     GRAPH_FAULT_STATUS_KEY = "graphFaultApproaches"
     # In the protected record (`answers.json`) `{"id", "approach", "note",
     # "owed"}`: the last graph fault, its planning note, and whether a replan
@@ -23416,12 +22638,16 @@ class LoopSupervisor:
                     "that is not a task in the plan at all, so it can "
                     "never be scheduled")
             ids = fault.get("unresolvedTaskIds") or []
+        gate = ("A gate is on the circle: it waits for the tasks of its phase "
+                "(or the cures of its pass), and the later tasks wait for it. "
+                "So no task may depend on one that starts after that gate.\n"
+                if any(" " in str(e.get("to")) for e in edges) else "")
         dependents = fault.get("dependentTaskIds") or []
         text = (
             "\n## Your previous plan's task graph cannot be scheduled\n\n"
             f"The engine found that {what}. Offending edge(s), "
             "`task -> its dependsOn target`:\n"
-            f"{edge_lines}\n")
+            f"{edge_lines}\n{gate}")
         if ids:
             text += f"Tasks on the fault: {', '.join(map(str, ids))}.\n"
         if dependents:
@@ -23487,20 +22713,27 @@ class LoopSupervisor:
                         == TASK_FAILURE_VALIDATION_EXHAUSTED)
         return False
 
-    def _park_validation_exhausted(self, tasks_doc: dict) -> bool:
-        """Park the run on every task whose validation attempts ran out and
-        that no `answer` has dealt with yet; False when there is none. A bare
-        `answer` goes on without these tasks, so each parks once. A run that
-        is ending on an abort is not parked: the resumed run asks."""
+    def _exhausted_to_ask(self, tasks_doc: dict) -> list[str]:
+        """The tasks whose validation attempts ran out and about which the
+        supervisor was not asked yet; none while the run ends on an abort."""
+        if self._abort_reason is not None:
+            return []
         tasks = tasks_doc.get("tasks") or []
         unanswered = self._unanswered_exhausted_ids(tasks)
         # v0.42 B.2: a failed donor whose REFUTED petition already has a live
         # remedy cure is being worked, not a dead end; it parks when the cure
         # chain dies.
-        ids = sorted(str(t["id"]) for t in tasks
-                     if isinstance(t, dict) and str(t.get("id")) in unanswered
-                     and not petitions.failed_task_covered_by_remedy(t, tasks))
-        if not ids or self._abort_reason is not None:
+        return sorted(str(t["id"]) for t in tasks
+                      if isinstance(t, dict) and str(t.get("id")) in unanswered
+                      and not petitions.failed_task_covered_by_remedy(t, tasks))
+
+    def _park_validation_exhausted(self, tasks_doc: dict) -> bool:
+        """Park the run on every task whose validation attempts ran out and
+        that no `answer` has dealt with yet; False when there is none. A bare
+        `answer` goes on without these tasks, so each parks once. A run that
+        is ending on an abort is not parked: the resumed run asks."""
+        ids = self._exhausted_to_ask(tasks_doc)
+        if not ids:
             return False
         kind = dead_end_mod.KIND_VALIDATION_EXHAUSTED
         self.run.emit(dead_end_mod.DETECTED_EVENT, kind=kind, taskIds=ids,
@@ -23575,95 +22808,19 @@ class LoopSupervisor:
                 and isinstance(question, dict)
                 and question.get("kind") == state.DEAD_END_KIND)
 
-    @classmethod
-    def _deferral_graph_view(cls, tasks_doc: dict) -> dict:
-        """`tasks_doc` as the plan's dead-end detection reads it: a pending
-        task whose `untilTasks` deferral still has a release of its own that
-        can fire without those tasks -- a time bound (`deferredUntil`) or an
-        `until.cmd` poll -- is not blocked by the edges the deferral itself
-        added. A dead task among them must not park the plan as unreachable
-        before that trigger has had its chance: when it fires (or the
-        operator releases), the added edges are dropped and the task is
-        selectable again. A deferral with no such trigger keeps its edges
-        (a dead one dooms the task, as ever), and so does every ordinary
-        `dependsOn` edge. Returns `tasks_doc` itself when nothing is
-        adjusted; never mutates it."""
-        tasks = tasks_doc.get("tasks") if isinstance(tasks_doc, dict) else None
-        if not isinstance(tasks, list):
-            return tasks_doc
-        adjusted: list = []
-        changed = False
-        for t in tasks:
-            added = t.get(cls.DEFERRED_BEHIND_ADDED_FIELD) if isinstance(
-                t, dict) else None
-            if (added and isinstance(added, list)
-                    and t.get("status", "pending") == "pending"
-                    and isinstance(t.get(cls.DEFERRED_BEHIND_FIELD), list)
-                    and (t.get("deferredUntil")
-                         or isinstance(t.get(cls.DEFERRED_CONDITION_FIELD),
-                                       dict))):
-                t = dict(t)
-                kept = [d for d in (t.get("dependsOn") or [])
-                        if d not in added]
-                if kept:
-                    t["dependsOn"] = kept
-                else:
-                    t.pop("dependsOn", None)
-                changed = True
-            adjusted.append(t)
-        return {**tasks_doc, "tasks": adjusted} if changed else tasks_doc
-
-    @classmethod
-    def _waiting_behind_dead(cls, tasks_doc: dict) -> dict[str, list[str]]:
-        """`{blocked id: dead ids}`: every non-terminal task with a failed or
-        skipped task anywhere in its transitive `dependsOn`, and the dead
-        tasks it waits behind. A petitioned dependency is a hold, not a dead
-        end, so it blocks nothing here."""
-        tasks = cls._deferral_graph_view(tasks_doc).get("tasks") or []
-        blocked = state.task_blocked_by(tasks)
-        by_id = {str(t["id"]): t for t in tasks
-                 if isinstance(t, dict) and t.get("id") not in (None, "")}
-        behind: dict[str, list[str]] = {}
-        for tid in sorted(blocked):
-            dead: set[str] = set()
-            # each entry names the direct dependencies that are dead or
-            # blocked themselves, so this follows only edges to a dead task
-            seen, stack = {tid}, list(blocked[tid])
-            while stack:
-                dep = stack.pop()
-                if dep in seen:
-                    continue
-                seen.add(dep)
-                if state.task_is_dead(by_id[dep]):
-                    dead.add(dep)
-                else:
-                    stack.extend(blocked.get(dep, []))
-            behind[tid] = sorted(dead)
-        return behind
-
-    @classmethod
-    def _unreachable_task_ids(cls, tasks_doc: dict) -> tuple[list[str], list[str]]:
-        """`(blocked ids, dead ids)` of `_waiting_behind_dead`."""
-        behind = cls._waiting_behind_dead(tasks_doc)
-        return list(behind), sorted({d for dead in behind.values()
-                                     for d in dead})
-
-    def _only_blocked_remain(self, tasks_doc: dict,
-                             blocked_ids: list[str]) -> bool:
-        """True when every task still open (pending, in progress, failed
-        validation, waiting on its verifier, or an unsettled petition) is
-        blocked: no worker iteration and no verify can carry the plan to
-        its end."""
-        settled = self._settled_petitioned_ids(tasks_doc)
-        open_ids = {
-            str(t["id"]) for t in tasks_doc.get("tasks") or []
-            if isinstance(t, dict) and t.get("id") not in (None, "")
-            and (t.get("status", "pending") in (
-                "pending", "in-progress", "validation-failed",
-                state.TASK_STATUS_AWAITING_VALIDATION)
-                 or (t.get("status") == "petitioned"
-                     and str(t["id"]) not in settled))}
-        return bool(open_ids) and open_ids <= set(blocked_ids)
+    def _waiting_behind_dead(self, tasks_doc: dict) -> dict[str, list[str]]:
+        """`{waiting id: dead ids}`: every open task that waits behind a failed
+        or skipped one, through any number of tasks and gates. A petitioned
+        task is no dead end, so it blocks nothing here."""
+        tasks = tasks_doc.get("tasks") or []
+        _, dead = state.blocking_task_ids(tasks)
+        behind = state.task_blocked_by_chain(
+            scheduler.released_view(tasks),
+            settled=self._settled_petitioned_ids(tasks_doc),
+            phases=tasks_doc.get("phases"),
+            gates=self._open_pre_review_gates(tasks_doc))
+        return {tid: on for tid, roots in behind.items()
+                if (on := [r for r in roots if r in dead])}
 
     def _park_unreachable(self, blocked_ids: list[str],
                           dead_ids: list[str]) -> None:
@@ -23677,18 +22834,8 @@ class LoopSupervisor:
                       deadTaskIds=list(dead_ids))
         self._set_dead_end_state(dead_end_mod.KIND_UNREACHABLE, ids,
                                  dead_end_mod.STATE_ESCALATED)
-        self._park_for_dead_end(dead_end_mod.KIND_UNREACHABLE, ids)
-
-    async def _leave_for_unreachable(self, tasks_doc: dict) -> bool:
-        """At an exit of the worker loop towards review: True when the plan
-        holds a blocked task, after the `unreachable` park was waited out;
-        the caller re-enters the worker loop instead of reviewing."""
-        blocked_ids, dead_ids = self._unreachable_task_ids(tasks_doc)
-        if not blocked_ids:
-            return False
-        self._park_unreachable(blocked_ids, dead_ids)
-        await self._hold_dead_end_park()
-        return True
+        self._park_for_dead_end(dead_end_mod.KIND_UNREACHABLE, ids,
+                                gate_tasks=self._gate_waits_for(ids))
 
     def _clear_dead_end(self) -> None:
         """`deadEnd` is absent when there is none."""
@@ -23780,10 +22927,9 @@ class LoopSupervisor:
             stage="raised", reason="dead_end", question=question,
             task_ids=task_ids, send=self._notify_input_event)
 
-    async def _self_heal_graph_fault(self, kind: str,
-                                     fault: dict) -> tuple | None:
-        """v0.36 requirement F.2: a `dependsOn` cycle (`kind == "cycle"`)
-        or an edge to an id that is not in the plan (`"edge"`). The FIRST
+    async def _self_heal_graph_fault(self, fault: dict) -> tuple | None:
+        """v0.36 requirement F.2: a circle in the plan (`fault["kind"] ==
+        "cycle"`) or an edge to an id that is not in it (`"edge"`). The FIRST
         graph fault on an approach replans that SAME approach, uncharged
         (`_step_replan` sends `unschedulable_task_graph` back to `planning`
         without bumping `self._approach`), with the offending edges named in the planning
@@ -23792,6 +22938,13 @@ class LoopSupervisor:
         process sees it too) is the `no_selectable` dead end: it parks
         (v0.46), and returns None once the park is answered; the worker
         loop then takes the owed replan."""
+        kind = fault["kind"]
+        self.run.emit(
+            "log", level="error",
+            message=("the task graph cannot be scheduled, and no worker "
+                     "iteration could change that; replanning this approach "
+                     "(v0.36 F.2, v0.46 R4.1)"),
+            planUnverifiable=True, **fault)
         approach = self._approach
         seen = [int(a) for a in [
             *(self.run.read_status().get(self.GRAPH_FAULT_STATUS_KEY) or []),
@@ -23806,8 +22959,8 @@ class LoopSupervisor:
                                     "owed": not repeated}})
         self.run.update_status(health="degraded", **{
             self.GRAPH_FAULT_STATUS_KEY: faulted})
-        self.run.emit("graph_fault", approach=approach, kind=kind,
-                      repeated=repeated, **fault)
+        self.run.emit("graph_fault", approach=approach, repeated=repeated,
+                      planUnverifiable=True, **fault)
         if repeated:
             ids = self._graph_fault_task_ids(kind, fault)
             kind_ = dead_end_mod.KIND_NO_SELECTABLE
@@ -23851,24 +23004,6 @@ class LoopSupervisor:
         if self.GRAPH_REPLAN_KEY in self.run.read_answers():
             self.run.update_answers(**{self.GRAPH_REPLAN_KEY: None})
 
-    def _unresolved_failures(self, tasks_doc: dict) -> list[dict]:
-        """The `failed` tasks of a plan that has nothing actionable left in it.
-
-        Empty (the normal case) whenever any task is still pending,
-        in-progress or validation-failed -- a worker iteration can act on those,
-        so the run is not blocked -- and empty for a plan that ended with no
-        `failed` task at all, where the worker's own COMPLETE signal is what
-        gates review (SPEC R5). Both kinds of `failed` count: a task the engine
-        marked `validation-exhausted` and one an agent marked
-        `requirement-unmet` block the worker's COMPLETE identically, and the
-        reviewer is the right judge of either. An empty/unreadable plan is never
-        blocked (`task_is_actionable` reads a status-less task as actionable).
-        """
-        tasks = tasks_doc.get("tasks") or []
-        if not tasks or any(task_is_actionable(t) for t in tasks):
-            return []
-        return [t for t in tasks if isinstance(t, dict) and task_failure_kind(t)]
-
     def _outstanding_for_completion(self, tasks_doc: dict) -> list[dict]:
         """The tasks that make a COMPLETE signal unearned, in plan order.
 
@@ -23877,7 +23012,7 @@ class LoopSupervisor:
         completion signal recognises -- so a `pending`, `in-progress`,
         `validation-failed` or `failed` task all show up here. A `failed` one
         deliberately does: what becomes of it is the supervisor's decision, and
-        until then `_unresolved_failures()` routes the run to review for a
+        until then the review that follows the plan (`_next_step`) gives the
         verdict rather than letting a self-declared completion stand.
 
         An empty or unreadable plan returns [] -- the signal is honoured and
@@ -24244,213 +23379,25 @@ class LoopSupervisor:
         self.run.update_status(**{pre_review_gate.STATUS_KEY: gates})
 
     def _pre_review_gate_due(self) -> str | None:
-        """The pass id of the first gate record of this approach that has not
-        ended (`pending`, or `running` in a run that stopped inside it) whose
-        surviving cure tasks and replacements have all settled, else `None`.
-        A pass with a cure still unsettled is never due: there is no forcing
-        a gate past it (`_park_pre_review_gate_stuck`)."""
-        gates = self.run.read_status().get(pre_review_gate.STATUS_KEY)
-        if not isinstance(gates, dict) or not gates:
-            return None
-        tasks = self.run.read_tasks().get("tasks") or []
-        for pass_id in pre_review_gate.open_records(
-                gates, approach=self._current_approach()):
-            if gates[pass_id].get("repairTaskId"):
-                # the first run failed: the episode is the repair task's
-                # and the engine's rerun, due once the worker is done with
-                # the task (or the task can no longer be done)
-                if not self._gate_repair_waiting(tasks, gates[pass_id]):
-                    return pass_id
-            elif pre_review_gate.settled(
-                    tasks, gates[pass_id], vigilant=self.cfg.vigilant):
-                return pass_id
-        return None
-
-    # A repair task in one of these statuses is still the worker's: the
-    # gate's rerun waits for it. Past them (`completed`, or the vigilant
-    # `awaiting-validation`) the rerun is due; anything else is a task that
-    # can no longer be done.
-    _GATE_REPAIR_WAITING_STATUSES = ("pending", "in-progress",
-                                     "validation-failed")
-
-    def _gate_repair_waiting(self, tasks: list, entry: dict) -> bool:
-        """True while the repair task `entry` names is still the worker's."""
-        rid = str(entry.get("repairTaskId"))
-        task = next((t for t in tasks if isinstance(t, dict)
-                     and str(t.get("id")) == rid), None)
-        return (task is not None and task.get("status", "pending")
-                in self._GATE_REPAIR_WAITING_STATUSES)
-
-    def _pre_review_gate_holding(self) -> bool:
-        """PRD v0.43 A.3: True while a gate record of this approach has not
-        ended. Until its episode ends no phase review and no confirmation
-        review is dispatched, and `_pre_review_gate_held` keeps the pass's
-        reopened work out of selection. Always False with no
-        `pre_review_gate_cmd`."""
-        if not self.cfg.pre_review_gate_cmd:
-            return False
-        return bool(pre_review_gate.open_records(
-            self.run.read_status().get(pre_review_gate.STATUS_KEY),
-            approach=self._current_approach()))
-
-    # A cure task in one of these statuses can still move on its own: the
-    # worker or its verifier is still to act on it (a deferred `pending`
-    # task included, which the deferral wait picks up again).
-    _GATE_CURE_MOVING_STATUSES = ("pending", "in-progress", "validation-failed",
-                                  "awaiting-validation")
-
-    def _pre_review_gate_cures_can_move(self) -> bool:
-        """PRD v0.43 A.3: True while a surviving cure task (or replacement)
-        of an open gate record can still move (`_pre_review_gate_progress`).
-        False means the pass's cures will move no further (a cure left
-        `failed` with nothing to replace it, or a replacement blocked behind
-        one): the gate is not run past them (`_park_pre_review_gate_stuck`)."""
-        return self._pre_review_gate_progress()[0]
-
-    def _pre_review_gate_progress(self) -> tuple[bool, list[str]]:
-        """PRD v0.43 A.3: `(can move, stuck ids)` over the surviving cures
-        and replacements of this approach's open gate records.
-
-        A survivor can still move when it is `failed` with `failureKind:
-        validation-exhausted` and the park on that
-        (`_park_validation_exhausted`) has no answer yet -- or when it is in
-        one of
-        `_GATE_CURE_MOVING_STATUSES` and every dead (`failed`/`skipped`)
-        root it depends on, directly or through a chain of other tasks
-        (`state.task_blocked_by_chain`), can still move in the same sense.
-        A replacement that depends on a different cure which ran out of
-        attempts, and which an answer left as it is, can therefore move no
-        further, however `pending` it reads. The chain is
-        read over `_deferral_graph_view`, the graph `_unreachable_task_ids`
-        reads: an edge an `untilTasks` deferral added does not block while
-        that deferral still has a release of its own (a `deferredUntil`
-        bound or an `until.cmd` poll), so a dead task on such an edge leaves
-        the survivor movable -- the deferral wait releases it -- and parks
-        nothing.
-
-        While any survivor can move the result is `(True, [])`: a gate that
-        cannot run yet is waiting, not stuck. Otherwise the stuck ids are
-        what the park names, in plan order: each unsettled survivor that
-        cannot move on its own, and the dead roots blocking each survivor
-        that would otherwise move (the exhausted cure, not only the
-        replacement waiting on it)."""
-        gates = self.run.read_status().get(pre_review_gate.STATUS_KEY)
-        doc = self.run.read_tasks()
-        tasks = doc.get("tasks") or []
-        records = pre_review_gate.open_records(
-            gates, approach=self._current_approach())
-        if not records:
-            return False, []
-        unanswered = self._unanswered_exhausted_ids(tasks)
-        by_id = {str(t.get("id")): t for t in tasks
-                 if isinstance(t, dict) and t.get("id") not in (None, "")}
-        order = {tid: i for i, tid in enumerate(by_id)}
-        done = ("validated",) if self.cfg.vigilant else (
-            "completed", "validated")
-
-        chain: dict | None = None
-        stuck: set[str] = set()
-        for pass_id in records:
-            if (gates[pass_id].get("repairTaskId")
-                    and self._gate_repair_waiting(tasks, gates[pass_id])):
-                # the gate's repair task is the worker's to do
-                return True, []
-            for t in pre_review_gate.surviving_tasks(tasks, gates[pass_id]):
-                status = t.get("status", "pending")
-                if status in done:
-                    continue
-                if str(t["id"]) in unanswered:
-                    return True, []
-                if status not in self._GATE_CURE_MOVING_STATUSES:
-                    stuck.add(str(t["id"]))
-                    continue
-                if chain is None:
-                    # the graph as dead-end detection reads it: an edge a
-                    # deferral added does not block while that deferral
-                    # still has a release trigger of its own
-                    chain = state.task_blocked_by_chain(
-                        self._deferral_graph_view(doc).get("tasks") or [],
-                        settled=self._settled_petitioned_ids(doc))
-                dead = [r for r in chain.get(str(t["id"]), [])
-                        if by_id.get(r, {}).get("status")
-                        in state.TASK_DEPENDENCY_DEAD_STATUSES
-                        and r not in unanswered]
-                if not dead:
-                    return True, []
-                stuck.update(dead)
-        return False, sorted(stuck, key=lambda tid: order.get(tid, len(order)))
-
-    def _pre_review_gate_stuck_ids(self) -> list[str]:
-        """PRD v0.43 A.3: what the park of a stuck gate pass names
-        (`_pre_review_gate_progress`): the surviving cures (and
-        replacements) of this approach's open gate records that are
-        unsettled and can move no further -- a cure left `failed` with
-        nothing to replace it, say -- and the dead roots a blocked survivor
-        waits on, in plan order. Empty with no `pre_review_gate_cmd`, with
-        no open record, and while any surviving cure can still move."""
-        if not self.cfg.pre_review_gate_cmd:
-            return []
-        return self._pre_review_gate_progress()[1]
-
-    def _park_pre_review_gate_stuck(self) -> bool:
-        """PRD v0.43 A.3: the pass of an open gate record ends here when one
-        of its cures (or replacements) is unsettled and can move no further.
-        The gate is not run and no confirmation (the phase review, or the
-        final review the worker loop would leave for) is dispatched: like an
-        unreachable plan it is never reviewed, so the run parks for the
-        operator with an `unreachable` question naming those tasks. A cure
-        that ran out of attempts was asked about once before this
-        (`_park_validation_exhausted`). The record stays open, so a repaired plan
-        (a replacement that settles) runs the gate before the confirmation,
-        and a plan that is still stuck parks again. Returns True when it
-        parked (the caller re-enters the worker loop), False when nothing is
-        stuck -- also every pass of a run with no `pre_review_gate_cmd`."""
-        stuck = self._pre_review_gate_stuck_ids()
-        if not stuck:
-            return False
-        kind = dead_end_mod.KIND_UNREACHABLE
-        self.run.emit(dead_end_mod.DETECTED_EVENT, kind=kind, taskIds=stuck,
-                      approach=self._approach, preReviewGate=True)
-        self._set_dead_end_state(kind, stuck, dead_end_mod.STATE_ESCALATED)
-        self._park_for_dead_end(kind, stuck, gate_tasks=stuck)
-        return True
+        """The pass id of the first open gate record that waits for no task
+        any more, else `None`. Nothing forces a gate past a task it waits
+        for."""
+        return next((g["id"] for g in self._open_pre_review_gates(
+            self.run.read_tasks()) if not g["waits"]), None)
 
     def _gate_waits_for(self, task_ids: list[str]) -> list[str]:
         """Those of `task_ids` an open pre-review gate of this approach waits
-        for: a surviving cure task (or replacement) of its pass, or a dead
-        task that one waits behind."""
-        if not self._pre_review_gate_holding():
-            return []
+        for, itself or through the tasks it waits for."""
         doc = self.run.read_tasks()
-        gates = self.run.read_status().get(pre_review_gate.STATUS_KEY)
-        behind = self._waiting_behind_dead(doc)
-        waited: set[str] = set()
-        for pass_id in pre_review_gate.open_records(
-                gates, approach=self._current_approach()):
-            for t in pre_review_gate.surviving_tasks(
-                    doc.get("tasks") or [], gates[pass_id]):
-                waited.update((str(t["id"]), *behind.get(str(t["id"]), [])))
+        gates = self._open_pre_review_gates(doc)
+        waits = state.plan_waits(
+            scheduler.released_view(doc.get("tasks") or []),
+            settled=self._settled_petitioned_ids(doc),
+            phases=doc.get("phases"), gates=gates)
+        behind = state.waiting_behind(waits, set(task_ids))
+        waited = {tid for g in gates for tid in
+                  behind.get(state.pre_review_gate_node(g["id"]), ())}
         return [tid for tid in task_ids if tid in waited]
-
-    def _pre_review_gate_held(self, tasks: list) -> frozenset:
-        """The pending task ids an open gate record keeps out of selection
-        (`pre_review_gate.held_task_ids`); empty with no
-        `pre_review_gate_cmd`."""
-        if not self.cfg.pre_review_gate_cmd:
-            return frozenset()
-        return pre_review_gate.held_task_ids(
-            tasks, self.run.read_status().get(pre_review_gate.STATUS_KEY),
-            approach=self._current_approach())
-
-    def _scheduler_tasks(self, tasks_doc: dict) -> list:
-        """The tasks of `tasks_doc` as the scheduler is given them: one held
-        by an open gate record has a status that no step selects and no
-        dependency accepts."""
-        tasks = tasks_doc.get("tasks", [])
-        held = self._pre_review_gate_held(tasks)
-        return [({**t, "status": "held-by-pre-review-gate"}
-                 if isinstance(t, dict) and str(t.get("id")) in held else t)
-                for t in tasks]
 
     def _set_pre_review_gate(self, pass_id: str, *, drop=(),
                              **fields) -> dict:
@@ -24500,10 +23447,9 @@ class LoopSupervisor:
         Only a pass whose surviving cures and replacements have ALL settled
         is run. A cure that ends `failed` with nothing to replace it never
         settles, and no gate is run (nor confirmation dispatched) past it:
-        the pass is parked instead (`_park_pre_review_gate_stuck`)."""
+        the run parks instead (`_park_on_step`)."""
         if not self.cfg.pre_review_gate_cmd:
             return False
-        self._reconcile_gate_repairs()
         pass_id = self._pre_review_gate_due()
         if pass_id is None:
             return False
@@ -24515,12 +23461,11 @@ class LoopSupervisor:
             # was applied: apply the recorded result, never run it again
             self._finish_gate_rerun(pass_id, entry, rerun)
             return True
-        repair = (self._gate_repair_task(str(repair_id))
-                  if repair_id else None)
-        if repair_id and (repair is None or repair.get("status") not in (
-                "completed", "awaiting-validation")):
-            # the repair task was skipped, failed or replaced: it can no
-            # longer be done, so there is nothing to rerun against. The
+        if repair_id and not pre_review_gate.surviving_tasks(
+                self.run.read_tasks().get("tasks") or [],
+                {"cureTaskIds": [str(repair_id)]}):
+            # the repair task was skipped and nothing took its work over, so
+            # there is nothing to rerun against. The
             # episode ends on the first run's failure, which the record
             # still holds, and the pass carries on to its confirmation.
             self._set_pre_review_gate(
@@ -24680,11 +23625,6 @@ class LoopSupervisor:
     def _pre_review_gate_record(self, pass_id: str) -> dict:
         gates = self.run.read_status().get(pre_review_gate.STATUS_KEY) or {}
         return dict(gates.get(pass_id) or {})
-
-    def _gate_repair_task(self, task_id: str) -> dict | None:
-        return next((t for t in self.run.read_tasks().get("tasks") or []
-                     if isinstance(t, dict) and str(t.get("id")) == task_id),
-                    None)
 
     def _insert_gate_repair_task(self, pass_id: str, entry: dict,
                                  exit_status, timed_out: bool,
@@ -25757,9 +24697,9 @@ class LoopSupervisor:
         if not ruled:
             return []
         ruled -= set(state.task_blocked_by_chain(
-            self._deferral_graph_view(doc).get("tasks", []),
+            scheduler.released_view(doc.get("tasks") or []),
             settled=self._settled_petitioned_ids(doc),
-            phases=doc.get("phases")))
+            phases=doc.get("phases"), gates=self._open_pre_review_gates(doc)))
         return [str(t["id"]) for t in doc.get("tasks") or []
                 if isinstance(t, dict) and str(t.get("id")) in ruled
                 and (phase is None or t.get("phase") == phase)
@@ -28174,7 +27114,6 @@ class LoopSupervisor:
         # PRD v0.37 requirement E.2: the phase reviews' records are copied
         # into `approaches/NN/phase-reviews/`.
         self._archive_phase_records(approach)
-        self._phase_review_unresolved.clear()
         # the next plan can use a task's id again, for other work
         self.run.update_status(
             **{self.PROGRESS_BUDGET_STATUS_KEY: REMOVE_STATUS_KEY})
@@ -28201,7 +27140,6 @@ class LoopSupervisor:
         if self._approach > 1:
             self._archive_phase_records(self._approach - 1)
         shutil.rmtree(records, ignore_errors=True)
-        self._phase_review_unresolved.clear()
 
     def _archive_findings_json(self, src: Path, dest_dir: Path, author: str) -> None:
         """Task 019 (requirement D.4, #125): archive one structured

@@ -289,6 +289,11 @@ def _seed(sup, tasks, gate="closed", **extra_task):
     sup.run.write_tasks(doc)
 
 
+def _phase_due(sup) -> str | None:
+    """The phase whose review runs next, if one does."""
+    return sup._next_step(sup.run.read_tasks()).phase
+
+
 def _seeded_sup(tmp_path, hats, tasks, **cfg):
     ws = tmp_path / "workspace"
     _init_workspace(ws)
@@ -373,14 +378,13 @@ def test_a_passing_review_whose_petition_remedy_was_inserted_leaves_the_gate_clo
     assert remedy["phase"] == "one" and remedy["status"] == "pending"
     # the verdict is recorded; the phase is NOT parked for this process ...
     assert data["phases"][0]["records"][0].endswith("one-r1-review.json")
-    assert sup._phase_review_unresolved == set()
     # ... and is not due while the remedy is open, but is due once terminal.
-    assert sup._due_phase_for_review() is None
+    assert _phase_due(sup) is None
     for t in data["tasks"]:
         if t["id"] == remedy["id"]:
             t["status"] = "validated"
     sup.run.write_tasks(data)
-    assert sup._due_phase_for_review() == "one"
+    assert _phase_due(sup) == "one"
 
 
 # -- C.5: resume ---------------------------------------------------------------
@@ -417,7 +421,7 @@ def test_resume_point_over_a_reviewing_gate_redispatches_that_phase_review_not_t
     assert not fresh.run.review_early_verdict_file.exists()
     # the worker pass re-dispatches the PHASE review as a fresh first attempt
     fresh._approach = 1
-    assert fresh._due_phase_for_review() == "one"
+    assert _phase_due(fresh) == "one"
     asyncio.run(fresh._run_phase_review("one"))
     assert [r["scoped"] for r in judges.reviews] == [True]
     assert fresh.run.read_tasks()["phases"][0]["gate"] == "passed"
@@ -475,7 +479,7 @@ def test_a_reviewing_gate_over_nonterminal_tasks_is_re_reviewed_before_any_worke
     # not due by the ordinary terminal-task predicate ...
     assert not state.phase_is_due(fresh.run.read_tasks(), "one")
     # ... but marked for re-dispatch by the resume
-    assert fresh._due_phase_for_review() == "one"
+    assert _phase_due(fresh) == "one"
     asyncio.run(fresh._step_worker())
     assert fresh.runner.phases_seen[:2] == ["review", "worker"], \
         fresh.runner.phases_seen
@@ -510,7 +514,7 @@ def test_a_second_crash_before_the_re_dispatch_resumes_the_same_way(tmp_path):
     second._approach = 1
     assert second.run.read_tasks()["phases"][0]["gate"] == "reviewing"
     assert second._resume_point() == (1, True, "worker")
-    assert second._due_phase_for_review() == "one"
+    assert _phase_due(second) == "one"
 
 
 def test_a_peer_stage_crash_re_runs_the_phase_review_then_the_peer_as_a_fresh_first_attempt(tmp_path):
@@ -537,7 +541,7 @@ def test_a_non_reviewing_gate_leaves_nothing_to_re_dispatch(tmp_path):
     fresh.run.write_tasks(data)
     fresh._resume_point()
     assert fresh._phase_review_resume == {}
-    assert fresh._due_phase_for_review() is None
+    assert _phase_due(fresh) is None
 
 
 def test_a_crash_after_a_remedy_insertion_re_reviews_the_phase_before_any_worker(tmp_path):

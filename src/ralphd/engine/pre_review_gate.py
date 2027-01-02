@@ -189,12 +189,23 @@ def surviving_tasks(tasks: list, entry: dict) -> list[dict]:
             and str(t["id"]) not in replaced]
 
 
-def settled(tasks: list, entry: dict, *, vigilant: bool) -> bool:
-    """True when every surviving cure task of the pass (and replacement) is
-    `validated` (vigilant) or `completed` (otherwise). A reopened sweep and a
-    retake are no cure of this pass and are not waited for."""
+def waits_for(tasks: list, entry: dict, *, vigilant: bool,
+              settled=()) -> list[str]:
+    """The tasks that an open record still waits for, in plan order: its
+    surviving cure tasks (and replacements) that are not `validated`
+    (vigilant) or `completed` (otherwise); once the first run failed, the
+    repair task until the worker is done with it, whatever its verifier would
+    say, because the rerun of the gate checks it. A petitioned or failed one
+    is waited for until a ruling settles it (`settled`) or a task replaces it.
+    A reopened sweep and a retake are no cure of this pass and are not waited
+    for."""
     done = ("validated",) if vigilant else ("completed", "validated")
-    return all(t.get("status") in done for t in surviving_tasks(tasks, entry))
+    repair = entry.get("repairTaskId")
+    if repair:
+        entry = {"cureTaskIds": [str(repair)]}
+        done = ("completed", "validated", state.TASK_STATUS_AWAITING_VALIDATION)
+    return [str(t["id"]) for t in surviving_tasks(tasks, entry)
+            if t.get("status") not in done and str(t["id"]) not in settled]
 
 
 def open_findings(tasks: list, lineage_passes, *, approach: int,
@@ -208,7 +219,7 @@ def open_findings(tasks: list, lineage_passes, *, approach: int,
              for cid, finding in (entry.get("findings") or {}).items()
              if isinstance(finding, dict)}
     return [{"id": cid, "clause": clause} for cid, clause in cures.items()
-            if not settled(tasks, {"cureTaskIds": [cid]}, vigilant=vigilant)]
+            if waits_for(tasks, {"cureTaskIds": [cid]}, vigilant=vigilant)]
 
 
 def open_records(gates, *, approach: int) -> list[str]:

@@ -88,21 +88,10 @@ def test_blocked_by_failed_dependency_surfaced_as_a_named_fault_not_ground_again
     `state.TASK_DEPENDENCY_DEAD_STATUSES` -- the scheduler treats a `skipped`
     ancestor exactly as dead as a `failed` one.
 
-    Task 007 (requirement D, #99) changed what happens once 003 completes
-    and 001 is skipped: task 002 is then the ENTIRE actionable remainder,
-    and it is doomed -- `_doomed_plan_fault` fires on the very next pass,
-    before another worker iteration is ever dispatched, instead of the OLD
-    behaviour this test used to pin (append a note to notes.md, then grind
-    through three no-progress iterations into a `stagnation_exhausted`
-    verdict). v0.41 A (SPEC §4.8) changed where it goes: the plan is an
-    `unreachable` dead end and is never reviewed, so the run parks in
-    `awaiting_input` (a `dead_end` question) instead of routing to `review`. The OLD assertion here was
-    `"002" in notes and "001" in notes and "blocked" in notes.lower()`; it no
-    longer holds -- the per-task blocked-notes mechanism (task 021) only
-    fires from the `selected is None` branch that this task's fault check
-    now short-circuits BEFORE reaching, for exactly this doomed-whole-
-    remainder case. The stronger, new claim is checked directly on the
-    fault's own EVENT payload instead of grepping a message string.
+    Once 003 completes, task 002 is the ENTIRE remainder, and it waits behind
+    the dead 001: the run parks before another worker iteration is dispatched
+    (`awaiting_input`, a `dead_end` question of the kind `unreachable`), and an
+    unreachable plan is never reviewed.
     """
     run = ParkedRun(tmp_path, monkeypatch, capsys, [
         task("001", "skipped"), task("002", "pending", "001"), task("003")])
@@ -120,12 +109,12 @@ def test_blocked_by_failed_dependency_surfaced_as_a_named_fault_not_ground_again
         "003": "completed"}
 
     events = run.events()
-    fault_events = [ev for ev in events
-                    if ev.get("type") == "log" and "doomedTaskIds" in ev]
-    assert len(fault_events) == 1, fault_events
-    assert fault_events[0]["doomedTaskIds"] == ["002"]
-    assert fault_events[0]["deadAncestorIds"] == ["001"]
-    assert fault_events[0]["planUnverifiable"] is True
+    [fault] = [ev for ev in events if ev.get("type") == "dead_end.detected"]
+    assert fault["kind"] == "unreachable"
+    assert fault["blockedTaskIds"] == ["002"]
+    assert fault["deadTaskIds"] == ["001"]
+    assert "task 002 blocked: dependency 001 failed/skipped" in (
+        run.sup.run.notes_file.read_text())
     phases = [ev.get("phase") for ev in events if ev.get("type") == "phase"]
     assert "review" not in phases  # an unreachable plan is never reviewed (v0.41 A)
     # never ground through three no-progress worker iterations first -- the

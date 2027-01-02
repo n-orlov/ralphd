@@ -169,7 +169,8 @@ def test_last_phase_is_never_gate_dispatched(tmp_path):
     data = sup.run.read_tasks()
     from ralphd.engine import state
     assert state.due_phase_id(data) == "two"      # due by B.4 ...
-    assert sup._due_phase_for_review() is None    # ... but never dispatched
+    step = sup._next_step(data)     # ... but its review is the final one
+    assert step.final_review
     sup._approach = 1
     asyncio.run(asyncio.wait_for(sup._step_worker(), scaled(30)))
     after = sup.run.read_tasks()

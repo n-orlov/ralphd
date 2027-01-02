@@ -1511,7 +1511,8 @@ def _events(root: Path) -> list[dict]:
 
 def _fault_events(root: Path) -> list[dict]:
     return [ev for ev in _events(root)
-            if ev.get("type") == "log" and "doomedTaskIds" in ev]
+            if ev.get("type") == "dead_end.detected"
+            and ev.get("kind") == "unreachable"]
 
 
 def _phases_recorded(root: Path) -> list[str]:
@@ -1529,48 +1530,6 @@ def test_the_table_declares_the_doomed_plan_edge():
     # on top of TABLE["worker"], never replaces it).
     assert "doomed_plan_unverifiable" in transitions.guard_names(
         "worker", vigilant=True)
-
-
-# -- the pure helper in isolation -------------------------------------------
-
-
-def _bare_sup(tmp_path: Path) -> LoopSupervisor:
-    root = tmp_path / "bare"
-    return _supervisor_doomed(root, {})
-
-
-def test_helper_returns_none_for_a_doomed_subset_with_actionable_work(tmp_path):
-    sup = _bare_sup(tmp_path)
-    tasks = [
-        {"id": TASK_1_DOOMED, "status": "pending"},
-        {"id": TASK_2_DOOMED, "status": "failed"},
-        {"id": TASK_3, "status": "pending", "dependsOn": [TASK_2_DOOMED]},
-    ]
-    blocked_by = task_blocked_by(tasks)
-    assert blocked_by == {TASK_3: [TASK_2_DOOMED]}
-    assert sup._doomed_plan_fault({"tasks": tasks}, blocked_by) is None
-
-
-def test_helper_fires_when_the_whole_remainder_is_doomed_and_names_dead_ancestors(
-        tmp_path):
-    sup = _bare_sup(tmp_path)
-    tasks = [
-        {"id": TASK_2_DOOMED, "status": "failed"},
-        {"id": TASK_3, "status": "pending", "dependsOn": [TASK_2_DOOMED]},
-    ]
-    blocked_by = task_blocked_by(tasks)
-    fault = sup._doomed_plan_fault({"tasks": tasks}, blocked_by)
-    assert fault == {
-        "doomedTaskIds": [TASK_3],
-        "deadAncestorIds": [TASK_2_DOOMED],
-        "planUnverifiable": True,
-    }
-
-
-def test_helper_returns_none_with_no_doomed_tasks_at_all(tmp_path):
-    sup = _bare_sup(tmp_path)
-    tasks = [{"id": TASK_1_DOOMED, "status": "pending"}]
-    assert sup._doomed_plan_fault({"tasks": tasks}, {}) is None
 
 
 # -- the whole run, both directions -----------------------------------------
@@ -1669,9 +1628,8 @@ def test_a_wholly_doomed_remainder_raises_the_fault_instead_of_stagnating(
     fault_events = _fault_events(root)
     assert len(fault_events) == 1
     fault = fault_events[0]
-    assert fault["doomedTaskIds"] == [TASK_3]
-    assert fault["deadAncestorIds"] == [TASK_2_DOOMED]
-    assert fault["planUnverifiable"] is True
+    assert fault["blockedTaskIds"] == [TASK_3]
+    assert fault["deadTaskIds"] == [TASK_2_DOOMED]
     assert "review" not in _phases_recorded(root)
     assert sup.runner.calls.get("review", 0) == 0  # type: ignore[attr-defined]
 

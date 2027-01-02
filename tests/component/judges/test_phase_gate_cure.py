@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 
-from ralphd.engine import findings, petitions, state
+from ralphd.engine import findings, petitions, scheduler, state
 from ralphd.engine.state import RunDir, atomic_write_json
 
 from tests.conftest import scripted_supervisor
@@ -102,8 +102,7 @@ def _assert_cured_inside_phase(sup, counter):
     assert _events(sup, "phase_gate.passed") == []
     assert sup.run.read_status()[counter] == {"1": 1}
     # the phase is not parked, and not due while its cure tasks are open
-    assert sup._phase_review_unresolved == set()
-    assert sup._due_phase_for_review() is None
+    assert sup._next_step(sup.run.read_tasks()).kind == scheduler.STEP_TASK
     assert not sup.run.findings_json_file.exists()
     assert not sup.run.verdict_gate_findings_json_file.exists()
 
@@ -215,12 +214,12 @@ def test_after_a_petition_remedy_the_phase_is_due_again_with_a_confirmation_revi
     lineage = state.read_cure_lineage(sup.run.root)["passes"]
     assert [(p["kind"], p["planPhase"]) for p in lineage] == [("remedy", "one")]
     # the remedy becomes terminal: the phase is due again ...
-    assert sup._due_phase_for_review() is None
+    assert sup._next_step(sup.run.read_tasks()).kind == scheduler.STEP_TASK
     for t in data["tasks"]:
         if t["id"] == remedy["id"]:
             t["status"] = "completed"
     sup.run.write_tasks(data)
-    assert sup._due_phase_for_review() == "one"
+    assert sup._next_step(sup.run.read_tasks()).phase == "one"
     asyncio.run(sup._run_phase_review("one"))
     # ... and its review is a confirmation review that names the remedy task
     assert "## Confirmation review" in seen[1]

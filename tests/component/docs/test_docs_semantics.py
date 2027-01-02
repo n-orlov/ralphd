@@ -1637,7 +1637,7 @@ _REVIEW_ROUTE_DOCS = _ROUTING_DOCS + ("docs/tutorial.md",)
 _REVIEW_ROUTE = re.compile(
     r"(?:goes|go|routed|routes|routing|straight|hands the run|(?<!re-)enters|leave for) "
     r"(?:straight )?(?:to |into )?(?:`review`|review\b)"
-    r"|`(?:petition_held_no_task_bound|blocked_with_failures)`",
+    r"|`blocked_with_failures`",
     re.I)
 _BLOCKED_EXCLUSION = re.compile(
     r"blocked task|unreachable|blocked behind|waiting behind|no task blocked|"
@@ -1654,14 +1654,13 @@ def test_every_review_route_paragraph_excludes_a_plan_with_a_blocked_task(rel):
             assert _BLOCKED_EXCLUSION.search(flat), flat[:300]
 
 
-def test_the_petition_held_route_to_review_names_the_unreachable_exception():
-    # review's finding: the petition-held route went "straight to review" unqualified
-    for rel in ("SPEC.md", "docs/solution-tech-spec.md"):
-        for para in (REPO_ROOT / rel).read_text().split("\n\n"):
-            flat = " ".join(para.split())
-            if re.search(r"petition-held route|hold on a state a deferred VERIFIED", flat):
-                assert re.search(r"blocked task[^.]*`unreachable`|`unreachable`[^.]*never",
-                                 flat), (rel, flat[:300])
+def test_no_document_sends_a_petition_held_plan_to_review():
+    # v0.46 R4.3: the worker's edge into review for a petition-held plan is gone
+    for rel in _REVIEW_ROUTE_DOCS:
+        text = (REPO_ROOT / rel).read_text()
+        assert "petition_held_no_task_bound" not in text, rel
+        assert not re.search(r"petition-held (?:route|plan)[^.]*(?:to|into) `?review",
+                             " ".join(text.split())), rel
 
 
 def test_the_lifecycle_flowchart_review_edge_excludes_a_waiting_task():
@@ -1672,16 +1671,16 @@ def test_the_lifecycle_flowchart_review_edge_excludes_a_waiting_task():
                    if re.search(r"Work\s*-->\|.*\|\s*Review\[", ln)]
     assert into_review
     for ln in into_review:
-        assert "petition-held" in ln  # the edge names the petition-held route ...
+        assert "no petition-held task" in ln  # a petition keeps the review back ...
         assert re.search(r"no task waiting behind a failed or skipped one", ln), ln
 
 
 def test_the_architecture_note_limits_the_generated_review_edges():
-    # the generated diagram draws petition_held_no_task_bound -> review unqualified; the
+    # the generated diagram draws the edges into review unqualified; the
     # note under it says a plan holding a blocked task takes none of those edges
     text = " ".join((REPO_ROOT / "docs" / "architecture.md").read_text().split())
     note = text.split("<!-- END GENERATED TRANSITION DIAGRAM -->")[1][:900]
-    assert "`petition_held_no_task_bound` among them" in note
+    assert "(`verdict_ready` and `blocked_with_failures`) are taken only" in note
     assert "takes none of them and is never reviewed" in note
 
 
@@ -1843,7 +1842,7 @@ def test_no_spec_paragraph_pairs_a_dead_ordering_edge_with_review_as_a_live_rout
     # either carries the dead-end route or says review is excluded
     seen = 0
     for para in _paragraphs("SPEC.md"):
-        if "orderingOnly" in para and "_doomed_plan_fault" in para:
+        if "orderingOnly" in para and "scheduler.next_step" in para:
             seen += 1
             assert "dead-end handling" in para and "never to whole-result review" in para
     assert seen
@@ -2366,28 +2365,24 @@ def test_outstanding_cure_blocker_docs_count_a_replacement_of_a_current_pass_cur
 
 
 # Task 027 (retry 2): the no-progress guard is a dead end like the others and parks the run (PRD v0.46
-# R1), and a plan finished but for
-# unsettled petitions goes to final review on its first no-progress pass (`_leftover_petitions`, PRD v0.42
-# B.1), so no routing passage may say the guard never parks or archives and replans by itself.
+# R1), and a plan finished but for unsettled petitions parks on them (R2.6), so no routing passage may say
+# the guard never parks or archives and replans by itself.
 
-def test_no_progress_routing_docs_name_the_park_and_the_leftover_petition_review():
+def test_no_progress_routing_docs_name_the_park_and_the_petition_hold():
     from ralphd.engine import transitions
-    from ralphd.engine.loop import LoopSupervisor
 
-    assert callable(LoopSupervisor._leftover_petitions)
     spec = _doc("SPEC.md")
     assert "A stagnating approach or a broken task graph never parks the run" not in spec
     assert ("An approach that makes no progress, and a task graph that is broken a second time in one approach, "
             "are dead ends (§4.6): the run parks (`inputQuestion.kind: \"dead_end\"`, `deadEndKind` naming the "
             "kind)") in spec
-    assert "| **No progress on a plan finished but for unsettled petitions** (v0.42 B.1)" in spec
+    assert "| **A plan finished but for unsettled petitions** (v0.46 R2.6)" in spec
     assert ("A bare `ralphctl answer` goes on in the same approach with a fresh count; `--replan` archives it and "
             "plans the next one | `awaiting_input`; nothing is archived |") in spec
     tech = _doc("docs/solution-tech-spec.md")
     assert '"no progress on any approach: archive, approach + 1; none left: exhausted"' not in tech
     assert 'DeadEnd --> DeadPark["awaiting_input: dead-end question"]' in tech
-    assert ("the no-progress guard on a plan finished but for unsettled petitions routes here on its first pass "
-            "(v0.42 B.1)\"| Review") in tech
+    assert "no petition-held task and no task waiting behind a failed or skipped one\"| Review" in tech
     cli = _doc("docs/cli.md")
     assert "The no-progress guard never stops a run for an operator" not in cli
     assert "The no-progress guard parks the run on a [`dead_end` question]" in cli

@@ -203,30 +203,9 @@ TABLE: dict[str, tuple[Transition, ...]] = {
         # `awaiting_input` on a rejection that is incurable, escalated by the
         # reviewer, or past the approach's cure rounds.
         T("paused", "phase_gate_operator_input_needed"),
-        # Task 007 (requirement D, #99): `state.task_blocked_by`'s doomed
-        # set covers the ENTIRE actionable remainder -- no worker iteration
-        # could EVER move this plan again, not just "not yet" the way an
-        # ordinary `blocked_with_failures` pass would read it. Routed to
-        # `review` for a verdict, reusing the #33
-        # `blocked_with_failures` mechanism (guard 9) rather than starving
-        # through three no-progress iterations into the `stagnation` park,
-        # which would misattribute an UNREACHABLE plan as a merely-stuck
-        # approach -- exactly the PRD's complaint. See
-        # `LoopSupervisor._doomed_plan_fault`'s own docstring in `loop.py`
-        # for the fault payload shape and why this consequence (review, not
-        # a dependency-graph replan or a terminal degraded state) was
-        # chosen.
+        # Declared, and not taken since v0.41: a plan whose whole remainder
+        # waits behind a dead task parks (`unreachable`) and is never reviewed.
         T("review", "doomed_plan_unverifiable"),
-        # Task 011 (PRD v0.21 requirement C.4, #187): the entire actionable
-        # remainder has been held on the SAME petitioned ancestor for
-        # `LoopSupervisor.PETITION_HELD_MAX_NO_TASK_ITERATIONS` no-task
-        # passes with no new adjudication outcome -- routed to `review`
-        # for a verdict, reusing the exact same edge `doomed_plan_
-        # unverifiable`/`blocked_with_failures` already take, rather than
-        # letting the held branch's own stagnation exemption (see
-        # `petition_held_this_pass` in loop.py) turn into an unbounded
-        # spend of the run's own iteration budget.
-        T("review", "petition_held_no_task_bound"),
         # v0.20 task 021 (PRD requirement C.1, #156): a worker's `verdict:
         # "deferred"` report -- the task moves BEHIND every runnable task
         # (back to `pending`, with `deferredUntil` recorded) rather than

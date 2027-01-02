@@ -23,7 +23,8 @@ from pathlib import Path
 import httpx
 import pytest
 
-from ralphd.engine import transitions
+from ralphd.engine import scheduler, transitions
+from ralphd.engine import state as state_module
 from ralphd.engine.api import create_app
 from ralphd.engine.deferral_poll import PollResult
 from ralphd.engine.loop import LoopSupervisor
@@ -409,6 +410,12 @@ def test_an_undefer_after_the_bound_loses_to_the_timeout(tmp_path, consumers):
 # -- a dead deferral-added dependency ----------------------------------------
 
 
+def _behind_dead(doc: dict) -> dict[str, list[str]]:
+    """Which tasks of the plan wait behind which dead ones."""
+    return state_module.task_blocked_by_chain(
+        scheduler.released_view(doc["tasks"]))
+
+
 def _dead_added(dead="skipped", **m_over) -> list[dict]:
     return [_row(M, "pending", dependsOn=[FIX], deferredBehind=[FIX],
                  deferredBehindAdded=[FIX], deferredReason=REASON, **m_over),
@@ -417,15 +424,14 @@ def _dead_added(dead="skipped", **m_over) -> list[dict]:
 
 @pytest.mark.parametrize("dead", ["skipped", "failed"])
 def test_a_dead_added_dependency_with_no_other_trigger_is_unreachable(dead):
-    blocked, dead_ids = LoopSupervisor._unreachable_task_ids(
-        {"tasks": _dead_added(dead)})
-    assert blocked == [M] and dead_ids == [FIX]
+    assert _behind_dead({"tasks": _dead_added(dead)}) == {M: [FIX]}
 
 
 @pytest.mark.parametrize("dead", ["skipped", "failed"])
 def test_a_live_time_bound_keeps_a_dead_added_dependency_from_dooming(dead):
     doc = {"tasks": _dead_added(dead, deferredUntil=_at(300))}
-    assert LoopSupervisor._unreachable_task_ids(doc) == ([], [])
+    assert _behind_dead(doc) == {}
+    assert scheduler.next_step(doc).kind == scheduler.STEP_POLL
 
 
 def test_a_live_poll_condition_keeps_a_dead_added_dependency_from_dooming():
@@ -433,15 +439,15 @@ def test_a_live_poll_condition_keeps_a_dead_added_dependency_from_dooming():
         deferredUntil=_at(300),
         deferredCondition={"cmd": CMD, "pollEvery": 30,
                            "pollStartedAt": _at(0), "deadlineAt": _at(300)})}
-    assert LoopSupervisor._unreachable_task_ids(doc) == ([], [])
+    assert _behind_dead(doc) == {}
+    assert scheduler.next_step(doc).kind == scheduler.STEP_POLL
 
 
 def test_an_ordinary_dead_dependency_still_dooms_a_deferred_task():
     tasks = _dead_added(deferredUntil=_at(300))
     tasks[0]["dependsOn"] = [ORD, FIX]
     tasks.append(_row(ORD, "failed"))
-    blocked, dead_ids = LoopSupervisor._unreachable_task_ids({"tasks": tasks})
-    assert blocked == [M] and dead_ids == [ORD]
+    assert _behind_dead({"tasks": tasks}) == {M: [ORD]}
 
 
 def test_a_dependency_the_task_already_had_is_not_an_added_edge():
@@ -449,8 +455,7 @@ def test_a_dependency_the_task_already_had_is_not_an_added_edge():
     ordinary, so its death dooms the task whatever the bound."""
     tasks = _dead_added(deferredUntil=_at(300))
     tasks[0]["deferredBehindAdded"] = []
-    blocked, _ = LoopSupervisor._unreachable_task_ids({"tasks": tasks})
-    assert blocked == [M]
+    assert _behind_dead({"tasks": tasks}) == {M: [FIX]}
 
 
 def _defer_then_fix_dies(clock, **extra):

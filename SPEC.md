@@ -1753,10 +1753,10 @@ has `passed` stays `passed`.
 
 **A due phase is reviewed before the next begins (PRD v0.37 requirement B.4/B.5,
 decision 5, #313).** At the top of every `_step_worker` pass, after the steer
-check and before a task is selected, the loop asks `_due_phase_for_review`: the
-open phase is *due* when its gate is `closed` and every one of its tasks is
-terminal (`state.phase_is_due`), and a due phase **before the last** runs its
-phase review (§4.2) before any further worker iteration. The **last phase has no
+check, `LoopSupervisor._next_step` decides what runs (§4.6, "What runs next"): the
+open phase is *due* when its gate has not passed and waits for none of its tasks any
+more (each has ended, and none is `petitioned` without a ruling), and a due phase
+**before the last** runs its phase review (§4.2) before any task of a later phase. The **last phase has no
 gate**: it is never dispatched, never reads `reviewing` or `passed`, and writes
 no `phase_gate.*` event or `artifacts/phase-reviews/` record. Its completion
 reaches the whole-PRD final `review`, then the peer verdict gate, exactly as on
@@ -2139,29 +2139,21 @@ renders neither section.
 review) marks each such phase (any phase before the last) for re-dispatch,
 carrying the `edge` the interrupted dispatch's `meta.json` named, removes the
 review channel files the dead attempt may have left, and resumes in `worker`.
-The worker pass's top-of-pass check (`_due_phase_for_review`) takes a marked
-phase first, **whether or not its tasks are all terminal**: a phase review
-reached through a B.7 worker-exit backstop ran over a phase with nonterminal
-tasks, and the ordinary due predicate would not offer it again. The phase review
+The worker pass (`_phase_review_to_resume`) takes a marked
+phase first, **whether or not its tasks are all terminal**, unless one of them holds an
+open petition: a review that an engine before 0.46 had begun can have run over a phase
+with nonterminal tasks, and the ordinary due rule would not offer it again. The phase review
 is then a fresh first attempt (same round number, since no record was written;
 the review and, when on, the peer gate both run again) before any worker
 iteration. The gate stays `reviewing` on disk until that dispatch, so a second
 crash resumes the same way. It never resumes into the final review.
 
 **No worker exit reaches the final review past a closed gate (PRD v0.37
-requirement B.7, #313).** While a gate before the last phase is not `passed`,
-each `worker -> review` edge in `transitions.TABLE["worker"]` --
-`verdict_ready`, `blocked_with_failures`, `doomed_plan_unverifiable` (declared, no longer
-taken: an unreachable plan is a dead end, §4.6),
-and `petition_held_no_task_bound` --
-when the plan holds no blocked task (a plan that does is an `unreachable` dead
-end, §4.6, and gets neither review) dispatches the phase review of the open phase (`_run_phase_review`, scope
-`"phase"`) instead of the final review, and the dispatch carries the edge's own
-reason as `edge` on `phase_gate.due` and in the iteration's `meta.json`. The
-loop then stays in `worker` (the redirect takes no `review` transition, and the
-final review is not run). `LoopSupervisor._open_gate_before_last` answers
-whether the redirect applies: it is `None` on a plan without phases and when the
-open phase is the last. A stalled approach parks the run (§4.6), phased or not, and the absorption
+requirement B.7, #313).** The final review waits for the gate of every phase
+before the last (`state.plan_waits`), so while one is not `passed` the review that
+is due is that phase's, however its tasks ended. A plan with a blocked task is an
+`unreachable` dead end (§4.6), never reviewed.
+A stalled approach parks the run (§4.6), phased or not, and the absorption
 cap's forced verify (`taskAbsorptionStreak`) is unchanged.
 
 | an approach ends because | archived | composite PRD rewritten |
@@ -2456,10 +2448,10 @@ the current approach's cure rounds -- and the first match wins, in this order:
    through other tasks, on a `failed` or `skipped` task nothing replaces (a
    replacement waiting on a different cure of the pass that ran out of
    attempts, say): the park then names that dead task, not only the task
-   waiting on it (`LoopSupervisor._pre_review_gate_progress`). A task that ran
-   out of attempts and whose park is not answered yet still counts as able to
-   move: the supervisor may replace it. The dependencies
-   are read as the dead-end detection reads them (`_deferral_graph_view`): an
+   waiting on it. A `petitioned` cure keeps the gate closed in the same way, until
+   a ruling settles it, and the run then parks on the petition (`petition_hold`),
+   whose question says so too. The dependencies
+   are read as the decision about what runs next reads them (`scheduler.released_view`): an
    edge an `untilTasks` deferral added does not block while that deferral
    still has a release of its own (a `deferredUntil` bound or an `until.cmd`
    poll), so a dead task on such an edge parks nothing; the deferral wait
@@ -2476,7 +2468,7 @@ the current approach's cure rounds -- and the first match wins, in this order:
    granted pass was charged its round as before), ends with an abort like an
    iteration, recording no outcome and leaving the record `running`, and runs
    again on a resume that finds it running.
-   The first failure of a pass (a non-zero exit or a timeout) inserts ONE repair task (`gate-repair-<passId>`, no review cure: it charges no cure pass and leaves the pass's cure lineage and counters unchanged) whose description carries the exit status and the last 4,000 characters of the output and asks the worker to make the gate pass; the record stays open (`repair`), so the hold stays. Once the worker completes the task the engine reruns the gate instead of verify, in either mode: exit 0 validates the task and passes the pass; anything else completes it with the failure in its notes and no validation retry. A failed rerun inserts and parks nothing, releases the hold and ends the record `failed`; the confirmation review's prompt then carries the gate's exit status and the last 4,000 characters of its output under `## Pre-review gate failed`. A repair task that is skipped or fails ends the episode on the first run's failure the same way. Each step writes the gate record before the plan, so a run stopped between any two writes resumes to the same end: the first failure records `repair` and `repairTaskId` before the task is inserted (a resumed run inserts a named task the plan lacks, and a record that names none while the plan already holds its pass's repair task takes that task over, so the gate never runs as a first run past it), and a rerun records its result (`rerunResult`) before the task's verdict and the record's end state are applied (a resumed run applies that recorded result and never runs the gate a third time). A
+   The first failure of a pass (a non-zero exit or a timeout) inserts ONE repair task (`gate-repair-<passId>`, no review cure: it charges no cure pass and leaves the pass's cure lineage and counters unchanged) whose description carries the exit status and the last 4,000 characters of the output and asks the worker to make the gate pass; the record stays open (`repair`), so the hold stays. Once the worker completes the task the engine reruns the gate instead of verify, in either mode: exit 0 validates the task and passes the pass; anything else completes it with the failure in its notes and no validation retry. A failed rerun inserts and parks nothing, releases the hold and ends the record `failed`; the confirmation review's prompt then carries the gate's exit status and the last 4,000 characters of its output under `## Pre-review gate failed`. A repair task that is skipped ends the episode on the first run's failure the same way. A `petitioned` or failed one keeps the gate closed until a ruling settles it or a task replaces it (v0.46 R4.1), and the gate is then rerun after the replacement. Each step writes the gate record before the plan, so a run stopped between any two writes resumes to the same end: the first failure records `repair` and `repairTaskId` before the task is inserted (a resumed run inserts a named task the plan lacks, and a record that names none while the plan already holds its pass's repair task takes that task over, so the gate never runs as a first run past it), and a rerun records its result (`rerunResult`) before the task's verdict and the record's end state are applied (a resumed run applies that recorded result and never runs the gate a third time). A
    mid-plan review's pass and a petition remedy never run it.
 
 A gate rejection therefore never ends the run `failed` on the spot: with
@@ -2504,7 +2496,7 @@ the run goes on by itself, or ends with a named cause, as the rows below say.
 | Trigger | What the engine does | Lands in |
 |---|---|---|
 | **No progress**: three consecutive worker iterations make no progress, on any approach, whether or not the approach gained commits (`approachProgressed` on the `log` event records it) | The run parks: the no-progress dead end (§4.6), whose question names the open tasks. A bare `ralphctl answer` goes on in the same approach with a fresh count; `--replan` archives it and plans the next one | `awaiting_input`; nothing is archived |
-| **No progress on a plan finished but for unsettled petitions** (v0.42 B.1): nothing is outstanding except `petitioned` tasks review has not ruled on (`_leftover_petitions`) | No park, no archive and no replan: the first no-progress pass routes to final review for a ruling (the `log` warning says "routing to review for a ruling rather than stagnating"), on the same approach; review cannot say VERIFIED without a disposition of every outstanding petition | `review` on the same approach |
+| **A plan finished but for unsettled petitions** (v0.46 R2.6): nothing is outstanding except `petitioned` tasks without a ruling | The run parks on the petitions (`petition_hold`, §4.6) at once: no worker iteration without a task, no judge and no final review | `awaiting_input`; nothing is archived |
 | **A spend cap is spent** (§4.5): a hat is about to be dispatched whose own cap, its model's provider's cap or `total`'s has been reached | The hat is not dispatched and the run holds, for an overall cap and a per-approach one alike, with approaches left or not. Nothing is archived; `budget` then `resume` goes on in the same approach | `exhausted` with `exhaustedBudget: spend:<hat>`, `spend:<provider>`, `spend:total`, `spend:<hat>:approach` or `spend:<provider>:approach`, `verdict: null` |
 | **Exhausted forced split child**: a `superseded` parent's own split child spends its `progressBudget` | The doomed second split is not dispatched; the same park, whose question names the child. A bare `ralphctl answer` gives it one more budget of the same size | `awaiting_input`; nothing is archived |
 | **Dependency cycle** among actionable tasks, or an actionable task's `dependsOn` naming an id that is not in the plan (first graph fault on this approach) | An uncharged replan of the SAME approach: `worker -> replan` on `unschedulable_task_graph`, `replan -> planning` on `graph_fault_excluded_from_charge`; the planning prompt names the offending edges and the tasks blocked behind them. `graphFaultApproaches` on status.json records the approach and a `graph_fault` event is emitted | `planning` on the same approach number, `health: degraded` |
@@ -2632,37 +2624,23 @@ no-progress; the retired marker's equivalent miss only ever logged a warning
 and left the loop working.
 
 **Task 003 (#166): one semantic refusal shape skips the ladder entirely.**
-When `assigned_task_id` IS `None` (the structural check already passed) and
-the reason `_outstanding_for_completion` is non-empty is `LoopSupervisor.
-_unresolved_failures(tasks_doc)` itself non-empty -- nothing else in the plan
-is actionable and at least one task is `failed` -- a `plan_complete` claim
-refused for exactly that reason is checked and routed to `review` with
-`blocked_with_failures` (§5.3's own guard 9 mechanism, reused rather than
-duplicated) BEFORE `enforce_contract` is ever invoked, unless a task is blocked
-behind a dead one (the exit towards review then hands the plan to dead-end
-handling as `unreachable`, §4.6, and it is never reviewed): worker.md's
-honest resolution (carve the residual into a new task) is
-already proven unavailable by the claim itself, so
-re-asking the SAME worker to fix it is not a legitimate retry, only a
-wasted one. Any other semantic refusal shape (an outstanding task that is
-still `pending`/`in-progress`/`validation-failed` -- `_unresolved_failures`
-returns `[]` the instant anything is actionable, and such a task is always
-this iteration's `assigned_task_id` under `scheduler.select_next_task()`'s
-own priority order, making the claim structurally invalid instead) reaches
-the ordinary ladder exactly as before this task.
+When no task was assigned and the final review is what runs next although a task is
+`failed` (`LoopSupervisor._final_review_guard` returns `blocked_with_failures`, which
+it does only for a plan with no blocked task, §4.6), a `plan_complete` claim is not
+carried through `enforce_contract`: the failed task refuses it, and no re-ask could
+cure that. The review follows at once. Any other semantic refusal reaches the ladder.
 
-**Leftover petitions go to final review (PRD v0.42 requirement B.1).** An
-unsettled `petitioned` task alone does not refuse a `plan_complete` claim: the
-check uses `LoopSupervisor._review_ready_blockers(tasks_doc)`, which is
-`_outstanding_for_completion` less the unsettled petitioned tasks, so the
-claim is honoured (`verdict_ready`) and the plan goes to final review, the one
-hat that can rule on a petition. The same predicate decides the `complete`
-path and the stagnation guard: `_leftover_petitions(tasks_doc)` (nothing
-actionable, no `failed` task, no earlier phase gate open, at least one
-unsettled petitioned task) makes the first no-progress pass route to `review`
-with `blocked_with_failures` instead of running the streak out and failing the
-approach, provided no task is blocked behind a dead one (such a plan is an
-`unreachable` dead end, §4.6, never reviewed). The review prompt lists each outstanding petition
+**The worker of a finished plan is asked once (v0.46 R4.1, R4.3).** A pass without a
+task is dispatched only when the final review is due, so that the worker can report
+`plan_complete`. Whatever it replies, the review follows, unless the plan changed
+meanwhile. A plan that waits (for a deferral, a ruling or an answer) starts no worker.
+
+**An unsettled petition keeps the final review back (v0.46 R2.6).** A `petitioned`
+task without a ruling is nothing that a `plan_complete` claim is refused for
+(`LoopSupervisor._review_ready_blockers`, which is `_outstanding_for_completion` less
+the unsettled petitioned tasks), but the plan parks on it (`petition_hold`, §4.6) before
+the review. A review that an engine before 0.46 had begun over an open petition is still
+held to it: the review prompt lists each outstanding petition
 (`_leftover_petitions_review_context`) and a `verified` verdict is refused on
 review's own contract ladder unless `petition_adjudications` carries a
 `CONFIRMED` or `REFUTED` entry for every one
@@ -2814,8 +2792,7 @@ also refuses the claim while the open phase (`state.earliest_open_phase_id`) is 
 phase before the last, i.e. while any gate before the last phase is not `passed`,
 exactly as it refuses one with an open task. The refusal message names the phase
 (`plan phase '<id>'`) and reaches `enforce_contract`'s re-ask ladder like every
-other semantic refusal. The `blocked_with_failures` route above, and the other
-`worker -> review` edges the loop takes, instead dispatch that phase's review
+other semantic refusal. What is due then is that phase's review
 (§4.2), on a plan with no blocked task. A
 plan without `phases`, and a plan whose open phase is the last, are unaffected.
 
@@ -3949,16 +3926,11 @@ earlier attempt saw, is judged by the next dispatch), with the verdict and the b
 `verifiedDeferred`; a later dispatch supersedes it. `_step_review` compares the key
 alone before it dispatches, whichever edge entered it: each of the
 `worker -> review` edges of `transitions.TABLE["worker"]` that the loop takes
-(`verdict_ready`, `blocked_with_failures` and `petition_held_no_task_bound`; the declared `doomed_plan_unverifiable` edge is
+(`verdict_ready` and `blocked_with_failures`; the declared `doomed_plan_unverifiable` edge is
 no longer taken, an unreachable plan being a dead end above), and a resume; the stored blockers are context
 for the park question, never part of the comparison, so a steering message the
-`steer` hat consumed without moving HEAD or a task is no change. On the
-petition-held route the worker spends no no-task iteration when the key equals the
-stored one: it goes straight to `review` (guard `petition_held_no_task_bound`),
-unless the plan also holds a blocked task (a task on another branch waiting
-behind a `failed` or `skipped` one), which makes it an `unreachable` dead end
-(below) that is never reviewed and never reaches the key comparison. An
-equal key does not dispatch, and there is no exception for a blocker that went away
+`steer` hat consumed without moving HEAD or a task is no change. An equal
+key does not dispatch, and there is no exception for a blocker that went away
 outside the key (a steering message since consumed, a blocker that is gone from the
 recorded list): the key alone decides, and the remembered VERIFIED is never taken
 in place of a dispatch.
@@ -3985,28 +3957,54 @@ first checks for a blocked task (a plan that holds one is the `unreachable` dead
 end, never reviewed) and then compares the key again, so a release with nothing
 changed parks again without a review dispatch. Both releases share one answer contract (`POST /answer`, docs/api.md): a non-empty `waive` or `accept`, any `cureRounds` or `approaches` value (`0` included) or `secretHandled: true` is refused (`409`, nothing written, still parked); unknown keys, `secretHandled: false`, a `null` or `[]` value and a `name` sent without a `note` are ignored, while a non-empty `note` is recorded as a ruling under `rulings/` once the answer is accepted (v0.42 B.5; the response and `input.answered` carry `rulingFile`) and a note that is not a non-empty string refuses the answer with the park held (`409`, nothing written) -- the same holds on a `dead_end` and a `secret` park; the `200` response is exactly the `input.answered` payload (`outcome`, `kind`, `approach`, plus `heldTaskIds` on the petition hold), with no `judge`, waiver or `inputAnswer`, and with `rulingFile` exactly when the answer carried a `note`. A bare `ralphctl unpause` is refused.
 
+**What runs next (v0.46 R4.1).** One function decides it, `scheduler.next_step`, at the
+top of every pass of the worker loop, and so again after every ruling. In this order:
+
+1. a task that has just used up its validation attempts: the `validation_exhausted` park,
+   once; an `answer` is remembered, and the task parks no second time on its own;
+2. a runnable task (`scheduler.select_next_task`), or else a verification that is due. The
+   project's own pre-review gate counts as one and runs before any task. Without
+   `vigilant` there is no verifier, and the claim is taken as the completion;
+3. a phase gate or the final review that is due. None is while an open petition is on a
+   task in its scope;
+4. a deferred task that its own time or condition can still release: the engine waits for
+   that and polls. A deferral whose end would free nothing, because the task also waits
+   behind a petition or a dead task, is no reason to wait;
+5. everything open is `petitioned`, dead or behind such a task: one park. It is
+   `petition_hold` when something waits behind a petition alone or nothing waits at all,
+   and the `unreachable` dead end otherwise;
+6. only then the task graph is at fault (§4.2): a circle, or an edge to no task.
+
+"Behind" follows one graph (`state.plan_waits`) over the tasks, the gates and the final
+review, through any number of steps: `dependsOn`, the edges of `untilTasks` (left out
+while the deferral has a time or a condition of its own), the gate of a phase for the
+`pending` tasks of the next one, and an open pre-review gate for the work it holds back.
+So a circle can run through a gate (a task deferred behind one of a later phase), and the
+fault then names the gate (`the gate of phase <id>`) as one end of an edge.
+
+**Waiting is no fault (v0.46 R4.3).** Waiting for a deferral, a ruling or an answer
+starts no iteration, and counts neither as an iteration without progress nor as a graph
+fault. A deferral that outlasts the run's deadline ends with it: the run holds
+`exhausted`. A verifier that ends without a verdict after its retries keeps no final
+review from starting; when something else waits for that task it is asked again, and three
+such passes in a row are the no-progress dead end.
+
 **Dead ends (v0.41 A).** The engine, never a hat, detects exactly five kinds of
 dead end. A *dead task* is `failed` or `skipped` and never satisfies a
-`dependsOn` edge; a *blocked task* is a non-terminal task with a dead task
-anywhere in its transitive `dependsOn` (a task waiting on its verifier
-included; a `petitioned` dependency is a hold, not a dead task). `unreachable`:
-the worker loop is about to leave for review (nothing selectable, nothing in
-progress) while a task is blocked; it is checked when nothing is selectable and
-every open task is blocked, when a dependency-graph fault coexists with a
-blocked task, and again at every exit of the worker loop towards review. The
-plan can still change after that last check (an operator status ruling applied
-at the top of `review`, or at a restart, while the run was parked), so it is
-checked once more each time the run enters `review` or the final peer verdict
+`dependsOn` edge; a *blocked task* is an open task that waits behind a dead one,
+through any number of tasks and gates (a `petitioned` dependency is a hold, not a
+dead task). `unreachable`: everything open is dead or blocked (step 5 above). The
+plan can still change after the worker loop left for the review (an operator status
+ruling applied at the top of `review`, or at a restart, while the run was parked), so
+it is checked once more each time the run enters `review` or the final peer verdict
 gate, by any edge (a released park included), after the rulings are applied
-and before the review state key is compared: a plan that holds a blocked task
-there is the `unreachable` dead end and is never reviewed: the judge is not
+and before the review state key is compared: with a blocked task
+there the plan is never reviewed: the judge is not
 dispatched, no `verified_unchanged` park is taken, and the run goes back to the worker loop
 (guard `unreachable_not_reviewed`, from `review` or `verdict_gate`). Before that, and
 again when the judge approves, a task that a ruling sent back to work and that is not done
 leads the run to the worker in the same way (guard `ruled_task_pending`, §5.3).
-`no_selectable`: nothing is selectable, nothing is blocked and non-terminal
-tasks remain (the `dependsOn` cycle or the edge to an id the plan does not
-hold), for the second time in one approach: the first graph fault of an
+`no_selectable`: the task graph is at fault (step 6 above), for the second time in one approach: the first graph fault of an
 approach is no dead end, it replans that approach, uncharged (§4.2), and asks
 nobody. `plan_not_accepted`: planning brought no acceptable plan within its bound
 (below). `stagnation`: no progress (below). `validation_exhausted`: a task's validation attempts ran out and it became
@@ -4683,7 +4681,7 @@ enough (`engine/prd_brief.py`).
   `run_iteration` (which never makes the brief itself): `_verify_task` before
   its attempts and `_step_generic_hat` for `steer` call it BEFORE their own
   budget, abort, deadline and pause checks; `_step_worker` calls it once a pass
-  is certain to dispatch (after every archive, replan, review or no-task exit)
+  is certain to dispatch (after every archive, replan, review, wait or park)
   and, when a side call ran, takes the pass's checks again (`_gate`, the budget,
   pending steering) and gives the pass's `in-progress` claim back if it then
   leaves. An abort, a stop, a pause, the deadline or a `steer --now` that lands
@@ -5211,7 +5209,7 @@ the moment there is no uid boundary to raise into (`privsep.separated()` is
 | `tasks[].description` | string | absent on a planner-authored task — engine-written the moment a cure task is built (`state.cure_task_from_finding`/`insert_cure_tasks`, v0.20 requirement E.2, #171, task 031): the curing finding's own `clause` + `evidence`, joined, human-readable context beside `successCriteria` rather than the criterion itself. The criterion is the finding's own `cured_when`, kept whole (never cut); a finding with none (a pre-0.42 cure, or a direct caller) gets the fixed `state.CURE_CRITERIA_WITHOUT_CURED_WHEN` sentence, never text derived from `clause`/`evidence` (v0.42 A.1) |
 | `tasks[].priority` | int | optional scheduler hint, missing means `0` |
 | `tasks[].dependsOn` | array | optional task ids that must be `completed` first |
-| `tasks[].orderingOnly` | array | optional, planner-declared (GH #209 defect 3): the subset of this task's own `dependsOn` ids that are pure ORDERING edges -- sequencing alone, producing none of the evidence this task's `successCriteria` reports on. Read only by `state._lane_evidence_record_chain` through `plan_ingestion.ordering_only_dependencies()`, which is what stops a cure pass dragging such a dependency from `validated` back to `pending` merely for sitting in a re-staled evidence record's `dependsOn` (measured in `selfdev-v022`: task `012`, landed and nightly-green, re-worked because record `013`'s criteria named an invalidated module). ABSENT MEANS "every edge produces evidence" -- the conservative reading, and the reason a plan written without the field behaves identically to one written before it existed. An entry naming an id this task does not depend on is refused at ingestion (`lint_proposal`); a task that names its WHOLE `dependsOn` set this way (v0.23 requirement F.2, #222, task 023) is still ACCEPTED but earns a `lint_proposal` WARNING naming the task, surfaced through the same `PlanIngestionResult.warnings` channel requirement F.1 (task 022) made a runtime consumer of -- never a refusal, since the semantic claim itself is uncheckable by any lint, which is why the field is DECLARED by the planner rather than guessed from criteria text, and why the bound on a wrong declaration is that requirement E.3's own re-open of the RECORD is untouched -- every pass, from any terminal status, with the cure edge landing on the record itself when no verification step was re-opened to carry it. The one consequence a planner takes on by declaring an edge: a declared ordering edge already at `failed`/`skipped` is not resurrected to `pending` by that re-open either, so the re-opened record is blocked on it until a re-point clears it (a worker's `proposed_task_updates`, an operator `steer task-update`) -- and once that record is the plan's whole actionable remainder, the doomed-plan net (`LoopSupervisor._doomed_plan_fault`, task 007/#99) handles the plan as an `unreachable` dead end (§4.6) rather than letting it starve into `stagnation`: a failed or skipped ordering dependency that leaves the plan unreachable after the record is re-opened leads to dead-end handling, and never to whole-result review -- an unreachable plan is not reviewed under either `dead_end` setting |
+| `tasks[].orderingOnly` | array | optional, planner-declared (GH #209 defect 3): the subset of this task's own `dependsOn` ids that are pure ORDERING edges -- sequencing alone, producing none of the evidence this task's `successCriteria` reports on. Read only by `state._lane_evidence_record_chain` through `plan_ingestion.ordering_only_dependencies()`, which is what stops a cure pass dragging such a dependency from `validated` back to `pending` merely for sitting in a re-staled evidence record's `dependsOn` (measured in `selfdev-v022`: task `012`, landed and nightly-green, re-worked because record `013`'s criteria named an invalidated module). ABSENT MEANS "every edge produces evidence" -- the conservative reading, and the reason a plan written without the field behaves identically to one written before it existed. An entry naming an id this task does not depend on is refused at ingestion (`lint_proposal`); a task that names its WHOLE `dependsOn` set this way (v0.23 requirement F.2, #222, task 023) is still ACCEPTED but earns a `lint_proposal` WARNING naming the task, surfaced through the same `PlanIngestionResult.warnings` channel requirement F.1 (task 022) made a runtime consumer of -- never a refusal, since the semantic claim itself is uncheckable by any lint, which is why the field is DECLARED by the planner rather than guessed from criteria text, and why the bound on a wrong declaration is that requirement E.3's own re-open of the RECORD is untouched -- every pass, from any terminal status, with the cure edge landing on the record itself when no verification step was re-opened to carry it. The one consequence a planner takes on by declaring an edge: a declared ordering edge already at `failed`/`skipped` is not resurrected to `pending` by that re-open either, so the re-opened record is blocked on it until a re-point clears it (a worker's `proposed_task_updates`, an operator `steer task-update`) -- and once that record is the plan's whole actionable remainder, the decision about what runs next (`scheduler.next_step`) handles the plan as an `unreachable` dead end (§4.6) rather than letting it starve into `stagnation`: a failed or skipped ordering dependency that leaves the plan unreachable after the record is re-opened leads to dead-end handling, and never to whole-result review -- an unreachable plan is not reviewed under either `dead_end` setting |
 | `tasks[].estimatedIterations` | int | planner-annotated (v0.20 requirement D.1, #157), integer >= 1: how many worker iterations the planner expects this task to take. `plan_ingestion.normalize_task_estimated_iterations()` defaults a missing one to `DEFAULT_ESTIMATED_ITERATIONS` (1) at ingestion time, once, recording a warning that it defaulted -- the same shape `tier` normalisation above uses. It feeds the task's own progress budget (`state.task_progress_budget_estimate()`, requirement A.3/D.4): `estimatedIterations + 2`, so an un-annotated task's budget is `3`. `ralphctl tasks` prints this derived number as an ` (est N)` suffix on every task's row (not only the in-progress one -- contrast `progressBudget` below, which is a LIVE usage count against the same figure, scoped to whichever task is currently in-progress) |
 | `tasks[].sweep` | bool | PRD v0.29 requirement B.1 (#280, task 003): optional, planner-declared -- this task's own deliverable is a whole-tier or CI-lane run over the final tree. Passed through ingestion unchanged (`plan_ingestion._TASK_PASSTHROUGH_FIELDS`); a value present but not a plain boolean (a string, an int) is refused by `validate_proposal_shape` at shape time, naming the field, before any lint runs. ABSENT MEANS "this task is not a sweep" -- the reading every plan written before the field existed still gets, and the one most tasks in a plan hold. The one place it is read is `state.insert_cure_tasks` (requirement B.2): the moment a cure pass -- review's own, the peer verdict gate's, or a REFUTED-petition remedy insertion, from any of the three callers alike -- inserts at least one cure task, every `sweep: true` task currently `validated`/`completed` is re-opened to `pending`, gains a `dependsOn` on every cure task that pass inserted, and has its pre-cure head recorded on the same `preCureHeads` path the `invalidates` walk uses, with one `cure.sweep_reopened` event naming it, its prior status and the cure task ids -- a sweep the SAME pass's `invalidates` walk already re-opened is not re-opened a second time, and still gets its one event; a sweep that is not yet `validated`/`completed` only gains the `dependsOn` edge, silently. This is the mechanism that keeps a plan's final sweep from staying `validated` at a tree a later cure pass moved past (#280) -- `invalidates` alone, naming other evidence a cure stales, never re-opens a sweep by itself; the engine re-opens every `sweep: true` task on its own. Cure-01-01 (PRD requirement B.2/B.5, DoD 2, #280): once re-opened, a `sweep: true` task is never a candidate for `state.records_pending_reconciliation`'s own completion-path restore (the `preCureHeads` row below) -- excluded outright, before any diff is computed, whatever paths the cure's own diff touches. A sweep's own `successCriteria` names an observable (a tier/CI-lane run), never a file, so the diff-vs-criteria substring check that restores an ordinary record could never recognise a cure that actually re-ran the sweep from one that only touched a test -- an un-filtered sweep would be restored to `validated`/`completed` at a tree it never re-measured, exactly the #280 failure this field exists to close. A re-opened sweep therefore stays `pending` until the plan's own scheduler picks it again, regardless of which trigger (B.2's own step or the `invalidates` walk) re-opened it. |
 | `tasks[].validationAttempts` | int | failed verification verdicts so far; `VALIDATION_ATTEMPT_LIMIT` (3) forces `failed`. Reset to 0 when the engine reopens the task to `pending` for new work (a cure pass's `invalidates` walk: a lane-evidence record, its verification steps, or a reused re-take row) |
@@ -5334,43 +5332,13 @@ dead one's work, which is why the `reason` and the audit event are mandatory,
 and why a refused or over-budget re-point leaves the doomed set where it stood,
 reported in the notes file and nothing more.
 
-So the engine gives the worker exactly one iteration to carve that task and then
-acts itself:
-`LoopSupervisor._unresolved_failures()` reports the `failed` tasks of
-a plan with nothing actionable left in it, and the worker loop routes to `review`
-— entry to review only, the reviewer still decides the verdict — instead of
-stagnating, provided no task is blocked behind a dead one (a plan that holds a
-blocked task is an `unreachable` dead end, §4.6, never reviewed). Both kinds of `failed` route, because both block the worker's
-signal identically and the reviewer is the right judge of either. Task 003
-(#166) reuses this SAME `_unresolved_failures()` check one layer up: a
-`plan_complete` claim (§4.3) refused for no reason other than this exact
-shape -- nothing else actionable, at least one `failed` -- is routed to
-`review` with `blocked_with_failures` directly out of the contract-dispatch
-site itself, never through `enforce_contract`'s re-ask ladder, so the same
-plan shape reaches the same verdict whether the worker noticed it (an
-honest `plan_complete` attempt) or simply ran out of iterations first (the
-end-of-loop routing above).
-
-**A doomed plan gets the same routing, one hop earlier (v0.14, requirement D, #99).**
-`_unresolved_failures()` just above is itself dependency-blind: `state.task_is_actionable()`
-reads `status in ("pending", "in-progress", "validation-failed")` with no regard for
-`dependsOn`, so a `pending` task whose own dependency chain is dead (unsatisfiable per
-`state.task_blocked_by()`'s doomed-set fixpoint) still reads as actionable — the routing
-above never fires, the plan starves through three no-progress worker iterations, and it
-lands in the no-progress park (§4.6) with the wrong cause recorded: the plan did not
-stagnate, it became unreachable. `LoopSupervisor._doomed_plan_fault()`, checked from the
-same worker-dispatch site the routing above lives at and BEFORE any worker iteration for
-the pass is dispatched, asks a narrower question than `blocked_by` alone: does the doomed
-set cover the ENTIRE actionable remainder, not merely a subset? A doomed subset with real
-work left is untouched by this — the ordinary per-task blocked-notes/stagnation machinery
-still governs exactly as before this requirement. When it does cover the whole remainder,
-the loop emits a `log` event (`level: error`) carrying `doomedTaskIds` (the full doomed
-set, not only its actionable subset), `deadAncestorIds` (every `failed`/`skipped` task
-reachable by walking `dependsOn` back from a doomed task — the actual dead root cause,
-as opposed to `blocked_by`'s own per-task lists, which stop at the first doomed hop) and
-`planUnverifiable: true`, then handles the plan as an `unreachable` dead end (v0.41 A,
-§4.6): it is recorded, handed to the dead-end handling and never reviewed. Before v0.41 it took
-the declared `doomed_plan_unverifiable` edge straight to `review`; the edge stays declared in
+So a `failed` task keeps no plan from its review: its supervisor was asked about it
+(§4.6), and once nothing else is left the worker loop routes to `review` with
+`blocked_with_failures` (`LoopSupervisor._final_review_guard`), entry only, the reviewer
+still decides the verdict. Both kinds of `failed` route. A plan that holds a blocked task
+is an `unreachable` dead end (§4.6) and never reviewed: `dead_end.detected` then carries
+`blockedTaskIds` and `deadTaskIds`. The handoff notes name each task that waits behind a
+dead one, once. The edge `doomed_plan_unverifiable` stays declared in
 `transitions.TABLE["worker"]` but the loop no longer takes it.
 
 **A `petitioned` dependency is held, not doomed (v0.19 requirement C.1, #149,
@@ -5384,9 +5352,8 @@ still resolve (REFUTED with a `substance` remedy moves it to `failed` with the r
 dependents unless a cure task re-points them; REFUTED with a `form` remedy leaves it `petitioned` until its form re-verification validates or fails it; CONFIRMED leaves it `petitioned`
 and settles it in place, so its dependents' edges stand and are satisfied, see
 "A settled `petitioned` task satisfies its dependents" below) -- so treating it as
-permanently dead here would make `_doomed_plan_fault`'s "nothing can ever move
-this plan again" verdict fire on a plan that is merely holding for an
-adjudication. `include_petitioned=True` is opt-in, `False` by default, so doom
+permanently dead here would call a plan dead that is merely holding for a
+ruling. `include_petitioned=True` is opt-in, `False` by default, so doom
 detection itself is untouched; the four display surfaces that DO pass it are
 `ralphctl tasks`, `GET /tasks`'s `TasksRead.blocked_by`, the hub's
 `ui_server._with_task_blocked_by`, and `worker.md`'s own prose naming the same
@@ -5422,23 +5389,10 @@ check) and `_terminal_success_blockers` all read it through
 still blocks its dependents, and any other `skipped` task keeps its meaning
 ("dead"): it satisfies nothing (`state.task_is_dead`).
 
-**A held petitioned task is adjudicated at once, and parks the run when the
-judge cannot settle it (v0.38 A.4/A.5, #306, #320).** When every actionable
-remaining task waits only on unsettled `petitioned` tasks, directly or through a
-chain of dependents (some of the remainder may instead wait on a dead task),
-`_step_worker` runs
-`_maybe_run_midrun_adjudication_episode` on the FIRST hold, before it spends any
-no-task worker iteration. The episode's adjudications apply as before: CONFIRMED
-settles the task, and REFUTED moves it to `failed` with its remedy (a `form` remedy instead records a pending re-verification the next pass runs, A.7). When the
-episode moved the plan (the hold released, or its held set changed) the loop
-re-selects in the same pass, so a CONFIRMED outcome starts the first dependent
-without a no-task worker iteration in between. The hold is the set of unsettled
-`petitioned` tasks the remainder waits on, compared by id and status, never the
-raw blocker ids: a REFUTED outcome that moves the held task to `failed` keeps its
-id among the blockers, but the hold is gone, so the loop re-selects (the failed
-dependency is then handled like any other dead dependency) and never parks. When the judge had its shot (the
-episode ran, or this process already gave the same open petitions theirs) and the
-hold is unchanged -- no adjudication, or one that did not touch the held tasks --
+**A petitioned task that holds the plan parks the run at once (v0.38 A.5, v0.46
+R4.1, #306, #320).** When nothing is left but petitioned tasks without a ruling and what
+waits behind them (some of it may wait behind a dead task as well), the worker loop starts
+no hat: no worker without a task, no judge about the petition, and no final review;
 the run parks: `status.json` `state: "awaiting_input"`, `pauseReason:
 "petition_hold"`, `inputQuestion.kind: "petition_hold"` (`trigger:
 "petition_hold"`, `judge: null`, `expiresAt: null`). The
@@ -5470,12 +5424,9 @@ next step boundary or engine start), and an applied reopen of a held task
 releases the park on its own, with the same `input.answered` event and no
 `answer` needed (v0.42 B.3, below). Both releases share one answer contract (`POST /answer`, docs/api.md): a non-empty `waive` or `accept`, any `cureRounds` or `approaches` value (`0` included) or `secretHandled: true` is refused (`409`, nothing written, still parked); unknown keys, `secretHandled: false`, a `null` or `[]` value and a `name` sent without a `note` are ignored, while a non-empty `note` is recorded as a ruling under `rulings/` once the answer is accepted (v0.42 B.5; the response and `input.answered` carry `rulingFile`) and a note that is not a non-empty string refuses the answer with the park held (`409`, nothing written) -- the same holds on a `dead_end` and a `secret` park; the `200` response is exactly the `input.answered` payload (`outcome`, `kind`, `approach`, plus `heldTaskIds` on the petition hold), with no `judge`, waiver or `inputAnswer`, and with `rulingFile` exactly when the answer carried a `note`. A bare `ralphctl
 unpause` is refused with the same three rulings named, and a hold the ruling did
-not move parks again without a second adjudication. A restarted engine over the
+not move parks again. A restarted engine over the
 park resumes at `worker` (`paused -> worker`, guard `paused_resumed_petition_hold`).
-A hold with no open petition to adjudicate at all (a `petitioned` task whose
-petition is not on file) cannot be settled by the judge either, so it parks
-`petition_hold` the same way on that first pass: no no-task worker iteration is
-dispatched and the final review is not reached. The engine reads the hold through
+A petition that is not on file parks the same way. The engine reads the hold through
 `state.task_blocked_by_chain`, which lists for each held task every unsettled
 `petitioned` or dead root it reaches across all of its `dependsOn` branches (the
 display surfaces keep the one-hop `taskBlockedBy`). The open phase's gate counts
@@ -5486,15 +5437,7 @@ phase is held, so the later-phase task is held by the same roots with no
 later-phase task already claimed (`in-progress`, `validation-failed`) is not
 gated, and with no held open-phase task the gate adds nobody. The hold needs at
 least one unsettled `petitioned` root: a remainder held only by dead roots is
-not a petition hold and never parks `petition_hold`. The one exception is a hold on
-a state a deferred VERIFIED of this approach already judged (equal review state
-key, B.2): the worker spends no no-task iteration and goes straight to `review`
-(guard `petition_held_no_task_bound`), which parks `verified_unchanged` without
-dispatching the review hat. That exception, and the bounded no-task route to
-`review`, apply only to a plan with no blocked task: when some of the remainder
-waits on a dead task instead, the exit towards review finds it and the plan is
-an `unreachable` dead end (§4.6), never reviewed, under both `dead_end`
-settings.
+not a petition hold and never parks `petition_hold`.
 
 The `taskBlockedBy` overlay reads the same rule on every surface, so a settled
 task is never shown as a blocker its dependent has already been scheduled past.

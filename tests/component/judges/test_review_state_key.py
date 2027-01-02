@@ -157,17 +157,22 @@ def test_the_key_marks_a_settled_petitioned_task_settled(tmp_path):
     assert key == engine_state.review_state_key("h", doc["tasks"], {HELD})
 
 
-def test_board_shape_dispatches_review_at_most_twice_then_parks_verified_unchanged(
-        tmp_path):
-    sup, runner = _supervisor(tmp_path)
+def _judge_the_same_state_again(sup) -> dict:
+    """A VERIFIED that is deferred, and `review` entered once more with nothing
+    changed: what the run parks on."""
+    assert _step_review(sup)[:2] == ("advance", "worker")
     snapshot = _recorder(sup)
-
     with pytest.raises(_Parked):
         _run(sup, "review")
+    return snapshot
 
-    assert runner.calls["review"] <= 2, runner.phases_seen
-    # the hold on the judged state spends no no-task worker iteration
-    assert runner.calls.get("worker", 0) == 0, runner.phases_seen
+
+def test_board_shape_dispatches_review_once_then_parks_verified_unchanged(
+        tmp_path):
+    sup, runner = _supervisor(tmp_path)
+    snapshot = _judge_the_same_state_again(sup)
+
+    assert runner.calls == {"review": 1}, runner.phases_seen
     assert snapshot["state"] == "awaiting_input"
     assert snapshot["pauseReason"] == "verified_unchanged"
     question = snapshot["inputQuestion"]
@@ -181,12 +186,24 @@ def test_board_shape_dispatches_review_at_most_twice_then_parks_verified_unchang
     assert "blocked by 001" in question["text"]
 
 
+def test_a_deferred_verified_on_a_petition_hold_parks_on_the_petition(tmp_path):
+    """v0.46 R4.1: the worker step parks on what holds the plan, and starts
+    neither a worker without a task nor the review again."""
+    sup, runner = _supervisor(tmp_path)
+    snapshot = _recorder(sup)
+    sup._park_until_resumed = sup._wait_for_answer
+
+    with pytest.raises(_Parked):
+        _run(sup, "review")
+
+    assert runner.calls == {"review": 1}, runner.phases_seen
+    assert snapshot["inputQuestion"]["kind"] == "petition_hold"
+
+
 def test_an_unpause_with_no_change_parks_again_without_a_review_dispatch(
         tmp_path):
     sup, runner = _supervisor(tmp_path)
-    snapshot = _recorder(sup)
-    with pytest.raises(_Parked):
-        _run(sup, "review")
+    _judge_the_same_state_again(sup)
     calls = dict(runner.calls)
     assert calls["review"] == 1
 

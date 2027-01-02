@@ -1,9 +1,8 @@
 """PRD v0.37 requirements B.6 and B.7: while a gate before the last phase is
 not `passed`, a worker's `plan_complete` verdict is refused (the refusal names
-the phase), and each of the five `worker -> review` edges in
-`transitions.TABLE["worker"]` dispatches the open phase's review (scope
-"phase") instead of the final review, carrying the same edge reason.
-A stalled approach parks and is not reviewed.
+the phase), and the review that is due is the open phase's (scope "phase"),
+never the final one, however its tasks ended. A stalled approach parks and is
+not reviewed.
 
 `LoopSupervisor._step_worker` is driven with fake hats over a hand-seeded
 `tasks.json`; nothing sleeps."""
@@ -15,14 +14,9 @@ import json
 
 import pytest
 
-from ralphd.engine import transitions
 from ralphd.engine.runner import IterationResult
 from ralphd.engine.state import atomic_write_json
-from tests.conftest import (ScriptedRunner, make_supervisor,
-                            stub_contract_reask)
-
-EDGES = ("verdict_ready", "blocked_with_failures", "doomed_plan_unverifiable",
-         "petition_held_no_task_bound")
+from tests.conftest import ScriptedRunner, make_supervisor
 
 
 def _ok(text: str) -> IterationResult:
@@ -95,47 +89,36 @@ def _events(sup, kind):
             if l.strip() and json.loads(l).get("type") == kind]
 
 
-def _assert_redirected(sup, review, outcome, edge):
-    """The edge dispatched the open phase's review, and only that."""
-    assert outcome == ("advance", "worker", "no_verdict_yet"), outcome
+class _PhaseTwoStarts(SystemExit):
+    """Ends the engine from a hat's script."""
+
+
+def _next_phase_starts(sup, prompt=""):
+    raise _PhaseTwoStarts
+
+
+@pytest.mark.parametrize("status,worker", [
+    ("in-progress", [_reply(verdict="complete", task_id="001")]),
+    ("completed", []), ("failed", []), ("skipped", [])])
+def test_the_review_that_is_due_is_the_open_phase_s(tmp_path, status, worker):
+    tasks = [{"id": "001", "title": "t1", "status": status, "phase": "one",
+              "successCriteria": "c1"},
+             {"id": "002", "title": "t2", "status": "pending", "phase": "two",
+              "successCriteria": "c2"}]
+    sup, review = _build(tmp_path, tasks, [*worker, _next_phase_starts])
+
+    with pytest.raises(_PhaseTwoStarts):
+        asyncio.run(sup._step_worker())
+
     assert len(review.seen) == 1, "exactly one review ran, the phase review"
-    seen = review.seen[0]
+    [seen] = review.seen
     assert seen["meta"]["scope"] == "phase"
     assert seen["meta"]["planPhase"] == "one"
-    assert seen["meta"]["edge"] == edge
     assert "## Phase review" in seen["prompt"]
-    due = _events(sup, "phase_gate.due")
-    assert [(e["planPhase"], e["edge"]) for e in due] == [("one", edge)]
+    assert [e["planPhase"] for e in _events(sup, "phase_gate.due")] == ["one"]
     assert [e["planPhase"] for e in _events(sup, "phase_gate.passed")] == ["one"]
-    # the final review never ran: the loop did not take the `review` state
     assert not [e for e in _events(sup, "signal")
                 if e.get("signal") == "VERIFIED"]
-
-
-def test_every_listed_worker_edge_is_a_declared_worker_to_review_edge():
-    review_edges = {t.guard for t in transitions.TABLE["worker"]
-                    if t.target == "review"}
-    assert review_edges == set(EDGES)
-
-
-def test_verdict_ready_dispatches_the_open_phase_review(tmp_path):
-    tasks = [{"id": "001", "title": "t1", "status": "in-progress",
-              "phase": "one", "successCriteria": "c1"}]
-    sup, review = _build(tmp_path, tasks, [_reply(verdict="complete",
-                                                  task_id="001")])
-    outcome = asyncio.run(sup._step_worker())
-    _assert_redirected(sup, review, outcome, "verdict_ready")
-
-
-def test_blocked_with_failures_dispatches_the_open_phase_review(tmp_path):
-    tasks = [{"id": "001", "title": "t1", "status": "failed", "phase": "one",
-              "successCriteria": "c1"}]
-    sup, review = _build(tmp_path, tasks, [_reply(verdict="plan_complete")])
-    # the phase was already reviewed by this process without opening its
-    # gate, so the top-of-pass due check does not offer it again
-    sup._phase_review_unresolved.add("one")
-    outcome = asyncio.run(sup._step_worker())
-    _assert_redirected(sup, review, outcome, "blocked_with_failures")
 
 
 def test_doomed_plan_unverifiable_dispatches_the_open_phase_review(tmp_path):
@@ -167,20 +150,16 @@ def test_doomed_plan_unverifiable_dispatches_the_open_phase_review(tmp_path):
         "a doomed plan stops before any worker iteration")
 
 
-def test_petition_held_no_task_bound_dispatches_the_open_phase_review(tmp_path):
+def test_a_petition_in_the_open_phase_parks_and_its_review_does_not_start(
+        tmp_path):
     tasks = [{"id": "001", "title": "t1", "status": "petitioned",
               "phase": "one", "successCriteria": "c1"},
-             {"id": "002", "title": "t2", "status": "pending", "phase": "one",
-              "dependsOn": ["001"]},
-             {"id": "003", "title": "t3", "status": "pending", "phase": "one",
-              "dependsOn": ["001"]}]
+             {"id": "002", "title": "t2", "status": "pending", "phase": "two"}]
     sup, review = _build(tmp_path, tasks, [_reply(verdict="no_verdict")])
-    # v0.38 A.5: a hold the engine cannot settle parks `petition_hold`; this
-    # edge is now taken for a hold on a state a deferred VERIFIED already
-    # judged (B.2), which the review state key reports as unchanged.
-    sup._review_key_unchanged = lambda approach, key: True
-    outcome = asyncio.run(sup._step_worker())
-    _assert_redirected(sup, review, outcome, "petition_held_no_task_bound")
+    question = _parked_question(sup)
+    assert question["kind"] == "petition_hold"
+    assert question["heldTasks"][0]["dependents"] == ["002"]
+    assert review.seen == [] and sup.runner.phases_seen == []
 
 
 @pytest.mark.parametrize("edge,tasks,worker", [
@@ -234,17 +213,6 @@ def test_plan_complete_is_refused_while_a_gate_before_the_last_phase_is_not_pass
     data["phases"][0]["gate"] = "passed"
     assert sup._apply_worker_plan_complete_report(
         {"verdict": "plan_complete"}, None, data) == []
-
-
-def test_a_plan_complete_reply_reaches_the_ladder_with_the_phase_named(tmp_path):
-    sup, review = _build(tmp_path, _all_done_plan(),
-                         [_reply(verdict="plan_complete")])
-    sup._phase_review_unresolved.add("one")
-    asked = stub_contract_reask(sup)
-    assert _parked_question(sup)["deadEndKind"] == "stagnation"
-    assert asked, "the refused claim is carried back to the same worker"
-    assert any("'one'" in e for errors in asked for e in errors)
-    assert review.seen == [], "the refusal never runs the final review"
 
 
 def test_a_stall_on_a_phased_plan_parks_and_is_not_reviewed(tmp_path):

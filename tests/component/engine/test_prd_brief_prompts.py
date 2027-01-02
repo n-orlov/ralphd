@@ -266,15 +266,8 @@ def test_one_brief_serves_every_worker_pass_of_the_step(tmp_path):
     read the cache and dispatch straight away (a pass that archives or
     replans without dispatching is covered by the forced-split tests, which
     run with the brief on by default and assert no call at all)."""
-    # `pause`: the stagnation that ends this step is the 0.40 one; the
-    # resolver's own prompt is not a worker pass and carries no brief
-    # (covering node for `resolve`:
-    # tests/component/engine/test_dead_end_triggers.py)
     sup, agent = _worker_sup(tmp_path, lambda sup: IterationResult(
         exit_code=0, duration_s=1.0, final_text=BRIEF))
-    tasks = sup.run.read_tasks()
-    tasks["tasks"][0]["status"] = "validated"
-    sup.run.write_tasks(tasks)
     asyncio.run(sup._step_worker())
     assert len(agent.brief_calls) == 1
     assert len(agent.prompts) > 1

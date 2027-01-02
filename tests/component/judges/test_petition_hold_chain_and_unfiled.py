@@ -9,9 +9,8 @@ filed petition), these cover the same rule for:
 * a hold mixed with a dead-doomed task in the remaining set;
 * a petitioned task with no petition on file, so nothing can be adjudicated.
 
-In each, the engine adjudicates what it can, reselects when the hold moves and
-parks with the `petition_hold` question otherwise: never a no-task worker
-iteration, never the final review.
+In each the engine parks with the `petition_hold` question and starts no hat:
+neither a judge nor a worker without a task (v0.46 R4.1, R4.3).
 """
 
 from __future__ import annotations
@@ -53,14 +52,14 @@ def _with_plan(tmp_path, plan, *, filed=True):
     return sup
 
 
-def test_a_chain_hold_adjudicates_then_parks_without_a_no_task_worker(tmp_path):
+def test_a_chain_hold_parks_and_starts_no_hat(tmp_path):
     sup = _with_plan(tmp_path, _chain_plan())
     runner = attach_runner(sup, ScriptedRunner({
         "review": [_judge([])], "worker": [_no_task_worker]}))
 
     snapshot = _run_to_park(sup, runner)
 
-    assert runner.phases_seen == ["review"], runner.phases_seen
+    assert runner.phases_seen == [], runner.phases_seen
     assert snapshot["state"] == "awaiting_input"
     question = snapshot["inputQuestion"]
     assert question["kind"] == "petition_hold"
@@ -78,6 +77,7 @@ def test_a_chain_hold_confirmed_reselects_the_head_of_the_chain(tmp_path):
         "worker": [_completing_worker(seen)]}))
     _park_recorder(sup)
 
+    asyncio.run(sup._maybe_run_midrun_adjudication_episode())
     asyncio.run(asyncio.wait_for(sup._step_worker(), scaled(30.0)))
 
     assert runner.phases_seen[:2] == ["review", "worker"], runner.phases_seen
@@ -100,7 +100,7 @@ def test_a_hold_beside_a_dead_doomed_task_still_parks(tmp_path):
 
     snapshot = _run_to_park(sup, runner)
 
-    assert runner.phases_seen == ["review"], runner.phases_seen
+    assert runner.phases_seen == [], runner.phases_seen
     assert snapshot["inputQuestion"]["kind"] == "petition_hold"
 
 
@@ -200,8 +200,8 @@ def test_a_direct_blocker_does_not_hide_a_chain_blocker_on_another_branch():
 
 
 def test_fruitless_two_root_hold_names_the_transitive_dependent_of_each(tmp_path):
-    """The verifier's probe: one fruitless adjudication, zero workers, and
-    the question lists 104 under BOTH petitioned tasks."""
+    """The verifier's probe: the question lists 104 under BOTH petitioned
+    tasks."""
     sup = _with_plan(tmp_path, _two_root_plan())
     _file_second_petition(sup)
     runner = attach_runner(sup, ScriptedRunner({
@@ -209,7 +209,7 @@ def test_fruitless_two_root_hold_names_the_transitive_dependent_of_each(tmp_path
 
     snapshot = _run_to_park(sup, runner)
 
-    assert runner.phases_seen == ["review"], runner.phases_seen
+    assert runner.phases_seen == [], runner.phases_seen
     question = snapshot["inputQuestion"]
     assert question["kind"] == "petition_hold"
     assert _dependents(question) == {HELD: ["103", "104"], SECOND: ["104"]}
@@ -271,7 +271,7 @@ def test_a_join_of_a_petitioned_and_a_dead_branch_parks_naming_the_join(tmp_path
 
     snapshot = _run_to_park(sup, runner)
 
-    assert runner.phases_seen == ["review"], runner.phases_seen
+    assert runner.phases_seen == [], runner.phases_seen
     assert _dependents(snapshot["inputQuestion"]) == {HELD: ["103", "104"]}
 
 
@@ -287,12 +287,10 @@ def test_chain_map_terminates_on_a_cycle_and_names_the_root_for_each_member():
     assert state.task_blocked_by_chain(plan) == {"201": [HELD], "202": [HELD]}
 
 
-def test_spec_states_an_unfiled_hold_parks_with_no_no_task_iteration():
+def test_spec_states_an_unfiled_hold_parks_and_starts_no_hat():
     from pathlib import Path
     spec = (Path(__file__).resolve().parents[3] / "SPEC.md").read_text()
     flat = " ".join(spec.split())
-    assert "keeps the earlier bound" not in flat
-    assert "three no-task worker iterations, then `petition_held_no_task_bound`" \
-        not in flat
-    assert ("petition is not on file) cannot be settled by the judge either, so "
-            "it parks `petition_hold` the same way on that first pass") in flat
+    assert ("the worker loop starts no hat: no worker without a task, no judge "
+            "about the petition, and no final review") in flat
+    assert "A petition that is not on file parks the same way." in flat

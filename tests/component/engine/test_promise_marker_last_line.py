@@ -479,13 +479,10 @@ def test_an_agent_that_claims_plan_complete_forever_still_stagnates(tmp_path):
 
 
 def test_an_earned_plan_complete_is_progress_even_when_the_plan_did_not_change(tmp_path):
-    """The other half of "consult the HONOURED completion": an honoured
-    `plan_complete` claim must still end the worker loop directly, without
-    ever reaching the ordinary stagnation bookkeeping at all -- the iteration
-    that only claims it changes nothing by definition, so on a plan already
-    finished (a resumed run, or a worker that idled first) the guard would
-    otherwise reach 3 and fail the approach on the very iteration that earned
-    its review."""
+    """The other half of "consult the HONOURED completion": a `plan_complete`
+    claim changes nothing by definition, and an honoured one leads to the review
+    it earned without any stagnation bookkeeping. The worker of a finished plan
+    is asked once (v0.46 R4.1), so the claim comes with its first reply."""
     def plan_all_done(sup: LoopSupervisor) -> IterationResult:
         atomic_write_json(sup.run.tasks_file,
                           _plan_doc(("001", "completed"), ("002", "completed")))
@@ -499,16 +496,14 @@ def test_an_earned_plan_complete_is_progress_even_when_the_plan_did_not_change(t
     # RESUMED run's tasks.json legitimately looks like, so seed disk state
     # that way and skip planning entirely, the same way `_resume_point()`
     # decides a real engine process should.
-    sup = _supervisor(root, {"worker": _steps(lambda s: _ok("read the notes"),
-                                             lambda s: _ok("re-read the notes"),
-                                             _signal_done),
+    sup = _supervisor(root, {"worker": _steps(_signal_done),
                              "review": _review_verified})
     plan_all_done(sup)
     sup.iterations_used = 1
     outcome = asyncio.run(asyncio.wait_for(sup._run_job_core(), scaled(120)))
     msgs = _log_messages(root)
     assert "3 iterations with no task progress" not in msgs, msgs
-    assert sup.runner.phases == ["worker", "worker", "worker", "review"]
+    assert sup.runner.phases == ["worker", "review"]
     assert _signals(root) == ["COMPLETE", "VERIFIED"]
     assert (outcome, sup.run.read_status()["verdict"]) == ("succeeded", "verified")
 

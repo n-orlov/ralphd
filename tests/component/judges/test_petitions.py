@@ -421,17 +421,6 @@ def test_episode_answering_adjudicated_settles_with_no_agent_fault(tmp_path):
 HELD_OBLIGATION = "Task A: the petitioned task"
 
 
-def _confirming_review(sup, prompt=""):
-    """The review hat adjudicating `HELD_OBLIGATION` CONFIRMED -- the same
-    shape `test_midrun_adjudication_episode._confirming_review` has, over
-    this module's own held obligation."""
-    return _episode_ok("adjudicating the open petition\n" + json.dumps({
-        "verdict": "rejected",
-        "petition_adjudications": [
-            {"obligation": HELD_OBLIGATION, "adjudication": "CONFIRMED"}],
-    }))
-
-
 def _held_plan() -> list[dict]:
     """`A` is `petitioned` (held, not dead) with a matching filed
     obligation; `B` depends on it directly and is the plan's only other
@@ -451,74 +440,11 @@ def _no_verdict(sup, prompt: str = "") -> IterationResult:
     return _episode_ok(json.dumps({"verdict": "no_verdict"}))
 
 
-def test_a_held_pass_runs_the_episode_and_still_dispatches_the_worker(tmp_path):
-    """Node id: test_a_held_pass_runs_the_episode_and_still_dispatches_the_worker
-    -- the immediate-adjudication half of requirement C.2."""
-    sup, run, workspace = _episode_worker_supervisor(tmp_path, iterations=1)
-    _episode_petitions_file(workspace, HELD_OBLIGATION)
-    atomic_write_json(sup.run.tasks_file,
-                      {"version": 1, "tasks": _held_plan()})
-
-    agent = _EpisodeScriptedAgent({
-        "worker": [_no_verdict],
-        "review": [_confirming_review],
-    })
-    agent.sup = sup  # type: ignore[attr-defined]
-    sup.runner = agent  # type: ignore[assignment]
-
-    asyncio.run(sup._step_worker())
-
-    # The mid-run adjudication episode ran, on the review-hat's model,
-    # BEFORE this pass's ordinary worker dispatch -- proactively, at the
-    # point the hold was detected, not merely as a side effect of some
-    # other branch.
-    assert agent.calls.get("review") == 1
-    assert agent.model_calls["review"][0] == sup.cfg.model_for("review")
-    assert "review" in agent.order and "worker" in agent.order
-    assert agent.order.index("review") < agent.order.index("worker")
-
-    # The worker was NOT skipped ("instead of idling" replaces the
-    # episode's own dispatch point, not the worker's ordinary one) --
-    # a held plan still gets its normal chance to reply.
-    assert agent.calls.get("worker") == 1
-
-    # v0.38 A.4: the CONFIRMED outcome settled `A`, so the one worker
-    # dispatch of this pass worked its dependent `B` (claimed in-progress by
-    # the harness) rather than idling on a no-task iteration; the same-pass
-    # unblocking is pinned in tests/test_petition_hold_prompt_adjudication.py
-    # (test_a_confirmed_outcome_unblocks_the_dependents_in_the_same_pass).
-    # Off-budget: the episode never competed with the run's own iteration
-    # budget (iterations=1 covered exactly the one worker dispatch).
-    # Task 015 (requirement E.1, #169) renamed this refund bucket from the
-    # retired off-budget grace review's "grace" to "adjudication".
-    assert sup.run.read_status().get(
-        "iterationsRefunded", {}).get("adjudication", 0) >= 1
-    charged = (sup.iterations_used - sup._infra_refunded
-              - sup._steer_refunded - sup._adjudication_refunded)
-    assert charged == 1
-
-    # A settled by CONFIRMED keeps the status `petitioned` (no status lie);
-    # its dependent is the task the worker was dispatched on.
-    tasks = {t["id"]: t["status"] for t in sup.run.read_tasks()["tasks"]}
-    assert tasks == {"A": "petitioned", "B": "in-progress"}
-
-
 def test_repeated_held_passes_never_trip_the_stagnation_counter(tmp_path):
     """Node id:
     test_repeated_held_passes_never_trip_the_stagnation_counter -- the
-    stagnation-exemption half of requirement C.2. Three held passes in a
-    row (the run's own iteration budget here, chosen to land exactly on
-    task 011's own `LoopSupervisor.PETITION_HELD_MAX_NO_TASK_ITERATIONS`
-    bound, requirement C.4, #187 -- so this scenario ends on the run's
-    ordinary budget exhaustion, never on that SEPARATE bound), each with
-    `tasks.json` unchanged, no commit, no contract progress and no tool
-    activity -- exactly the shape that trips `stagnant >= 3` (guard 10,
-    `stagnation_exhausted`) for an ordinary worker loop -- must NOT fail
-    or replan this approach; the run simply runs its ordinary iteration
-    budget out and tails off. A run with MORE budget than the bound is
-    task 011's own `tests/test_petition_hold_bound.py`'s scope, not this
-    one's -- that module is what pins the bound itself actually cutting a
-    longer hold off."""
+    stagnation-exemption half of requirement C.2: a held plan is no stall, so
+    it neither counts an iteration without progress nor replans."""
     sup, run, workspace = _episode_worker_supervisor(
         tmp_path, iterations=3, max_approaches=2)
     # No petition is on file: the episode has nothing to adjudicate, so the
@@ -527,10 +453,7 @@ def test_repeated_held_passes_never_trip_the_stagnation_counter(tmp_path):
     atomic_write_json(sup.run.tasks_file,
                       {"version": 1, "tasks": _held_plan()})
 
-    agent = _EpisodeScriptedAgent({
-        "worker": [_no_verdict],
-        "review": [_confirming_review],
-    })
+    agent = _EpisodeScriptedAgent({"worker": [_no_verdict]})
     agent.sup = sup  # type: ignore[attr-defined]
     sup.runner = agent  # type: ignore[assignment]
 

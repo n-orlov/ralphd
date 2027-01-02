@@ -22,7 +22,7 @@ Two assertions, both fast-tier:
   in the fixture.
 
 The deadlock shape reused here is task 024's (#33) own route-to-review path
-(`LoopSupervisor._unresolved_failures`): a worker that marks its one task
+(`LoopSupervisor._final_review_guard`): a worker that marks its one task
 `failed` and then makes no further progress is routed straight to review
 for a verdict instead of stagnating -- so review's answer is the ONLY thing
 that decides the run's fate, which is exactly the property this task is
@@ -101,10 +101,7 @@ def _worker_marks_failed(run: RunDir, _prompt: str) -> IterationResult:
 
 def _worker_stuck(run: RunDir, _prompt: str) -> IterationResult:
     # No change at all -- the stagnation+blocked combination that routes
-    # straight to review (task 024, #33) rather than looping forever. With the
-    # waiver applied the task is settled, and the plan is done.
-    if all(t["status"] == "skipped" for t in run.read_tasks()["tasks"]):
-        return _ok(json.dumps({"verdict": "plan_complete"}))
+    # straight to review (task 024, #33) rather than looping forever.
     return _ok("still stuck on 001, nothing else to do")
 
 
@@ -132,6 +129,10 @@ def test_an_amended_criterion_flips_an_otherwise_deadlocked_run_to_succeeded(
     monkeypatch.setattr(loop_mod, "CONFIG_DIR", cdir)
 
     sup = _supervisor(tmp_path)
+    # the waiver settles the only task: the worker is asked once whether the
+    # plan is complete, and the review follows
+    sup.runner = _PromptAwareRunner(sup.run, [
+        _plan, _worker_marks_failed, _review_honours_the_ruling])
     state = asyncio.run(sup._run_job_core())
 
     assert state == "succeeded"

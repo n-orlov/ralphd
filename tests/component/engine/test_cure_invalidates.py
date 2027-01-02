@@ -575,9 +575,8 @@ def test_a_dependency_declared_ordering_only_is_not_dragged_back(tmp_path):
       defect 3's own carve-out is pinned in `test_the_engines_own_cure_task_
       is_never_a_verification_step`): a declared ordering edge sitting at
       `failed` is NOT resurrected to `pending` by the re-open, so the
-      re-opened record is blocked on it -- which is the input the doomed-plan
-      net (`LoopSupervisor._doomed_plan_fault`, task 007/#99) reads to route
-      the approach to review, not a starved plan.
+      re-opened record is blocked on it, and the run parks on a plan that is
+      left with nothing else (`scheduler.next_step`), not a starved plan.
     """
     record_criteria = f"One commit adds {RECORD_PATH} naming the shipped sha."
     finding = _blocking_curable_finding(
@@ -644,7 +643,7 @@ def test_a_dependency_declared_ordering_only_is_not_dragged_back(tmp_path):
     # `failed` -- an evidence re-open must not write `pending` over a terminal
     # failure for an edge the plan says is a real ordering requirement -- so
     # the re-opened record is blocked on it rather than schedulable, and THAT
-    # map is what routes the approach to review (`_doomed_plan_fault`).
+    # map is what the park of an unreachable plan names.
     run4 = _make_run(tmp_path / "run4", [
         _task("012", status="failed", criteria="the earlier deliverable"),
         {**_task("013", status="validated", depends=["012"],

@@ -246,46 +246,17 @@ def test_a_tampered_adjudication_record_is_treated_as_no_confirmation(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_the_built_worker_prompt_says_leftover_petitions_go_to_final_review(tmp_path):
-    """The prompt built for an iteration with NOTHING assigned (the case
-    `plan_complete` is claimed in) says, in its `plan_complete` passage, that a
-    plan whose only blockers are leftover petitions goes to final review for a
-    ruling and is not failed by the stagnation guard."""
-    sup = _supervisor(tmp_path / "run")
-    prompt = " ".join(sup.build_prompt(
-        "worker", extra=sup._worker_assignment_extra(None)).split())
-
-    assert "No task is currently selectable" in prompt
-    passage = prompt.split("**Leftover petitions go to final review.**", 1)[1]
-    passage = passage.split("**A refused `plan_complete` is work", 1)[0]
-    assert "ONLY remaining blockers are petitioned tasks" in passage
-    assert "goes to final review for a ruling" in passage
-    assert "never parked as a stalled approach" in passage
-    assert "stagnation guard" in passage
-    # the passage sits in the completion-signal section, after `plan_complete`
-    head = prompt.split("**Leftover petitions go to final review.**", 1)[0]
-    assert '{"verdict": "plan_complete"}' in head
-
-
-def test_the_built_worker_prompt_says_a_superseded_petition_is_skipped_by_the_engine(
-        tmp_path):
+def test_the_built_worker_prompt_says_a_petitioned_task_waits_for_a_ruling(tmp_path):
     """The `plan_complete` passage of the prompt built for an iteration with
-    nothing assigned says the engine skips a petition a validated task
-    supersedes (recording that task, re-pointing the dependents) and that
-    otherwise only the operator exits apply."""
-    sup = _supervisor(tmp_path / "run")
-    prompt = " ".join(sup.build_prompt(
-        "worker", extra=sup._worker_assignment_extra(None)).split())
-
-    passage = prompt.split("**Leftover petitions go to final review.**", 1)[1]
-    passage = passage.split("**A refused `plan_complete` is work", 1)[0]
-    assert "A petition that a `validated` task supersedes" in passage
-    assert "is skipped by the engine" in passage
-    assert "re-points the petitioned task's dependents" in passage
-    assert "Without such a validated successor, only the operator exits apply" in passage
-    for exit_ in ("amend --waive", "amend --status validated|skipped",
-                  "amend --reopen"):
-        assert exit_ in passage
+    nothing assigned: the run parks on a petition, and only a ruling moves it."""
+    passage = _plan_complete_passage(_supervisor(tmp_path / "run"))
+    assert "ONLY open tasks are petitioned ones" in passage
+    assert "the harness parks the run until the supervisor rules" in passage
+    assert "Only a ruling (`ralphctl amend`) moves a petitioned task" in passage
+    assert "final review for a ruling" not in passage
+    # it sits in the completion-signal section, after `plan_complete`
+    head = passage.split("**A petitioned task waits", 1)[0]
+    assert '{"verdict": "plan_complete"}' in head
 
 
 def _plan_complete_passage(sup: LoopSupervisor) -> str:

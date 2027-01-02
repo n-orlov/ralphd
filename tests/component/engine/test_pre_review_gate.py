@@ -26,7 +26,7 @@ import json
 
 import pytest
 
-from ralphd.engine import deferral_poll, pre_review_gate, redact, state
+from ralphd.engine import deferral_poll, pre_review_gate, redact, scheduler, state
 from ralphd.engine.hat_tools import SteerToolBroker
 from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
@@ -307,7 +307,8 @@ def test_settlement_is_validated_when_vigilant_and_completed_otherwise(
         vigilant, status, settled):
     entry = {"cureTaskIds": [CURE]}
     tasks = [_cure(status=status)]
-    assert pre_review_gate.settled(tasks, entry, vigilant=vigilant) is settled
+    assert (not pre_review_gate.waits_for(
+        tasks, entry, vigilant=vigilant)) is settled
 
 
 # ---------------------------------------------------------------------------
@@ -1252,8 +1253,10 @@ def test_a_cure_left_failed_runs_no_gate_and_dispatches_no_confirmation(
     assert entry["state"] == "pending"
     question = snapshot["inputQuestion"]
     assert snapshot["state"] == "awaiting_input"
-    assert (question["kind"], question["tasks"]) == ("dead_end", [cure])
-    assert question["deadEndKind"] == "unreachable"
+    assert (question["kind"], question["deadEndKind"]) == (
+        "dead_end", "unreachable")
+    assert [t["taskId"] for t in question["deadTasks"]] == [cure]
+    assert f"the pre-review gate stays closed until {cure} is" in question["saw"]
 
 
 @pytest.mark.parametrize("scope", ["final", "phase"])
@@ -1316,8 +1319,13 @@ def test_a_failed_cure_with_the_key_unset_parks_nothing_and_runs_no_gate(
     w, cure = _stuck_world(tmp_path, "final", "requirement-unmet")
     w.sup.cfg.pre_review_gate_cmd = None
 
-    assert w.sup._pre_review_gate_stuck_ids() == []
-    assert w.sup._park_pre_review_gate_stuck() is False
+    step = _step(w)
+    assert step.final_review and step.dead == ()
+
+
+def _step(w) -> scheduler.Step:
+    """What the engine does next."""
+    return w.sup._next_step(w.sup.run.read_tasks())
 
 
 @pytest.mark.parametrize("scope", ["final", "peer", "phase"])
@@ -1377,13 +1385,13 @@ def test_a_failed_cure_a_replacement_names_is_not_waited_for_but_a_bare_one_is()
     repl = {"id": "repl", "status": "validated", "supersedes": [CURE]}
     entry = {"cureTaskIds": [CURE]}
 
-    assert pre_review_gate.settled([_cure(status="failed"), repl], entry,
+    assert not pre_review_gate.waits_for([_cure(status="failed"), repl], entry,
                                    vigilant=True)
-    assert not pre_review_gate.settled([_cure(status="failed")], entry,
+    assert pre_review_gate.waits_for([_cure(status="failed")], entry,
                                        vigilant=True)
-    assert pre_review_gate.settled([_cure(status="skipped")], entry,
+    assert not pre_review_gate.waits_for([_cure(status="skipped")], entry,
                                    vigilant=True)
-    assert not pre_review_gate.settled(
+    assert pre_review_gate.waits_for(
         [_cure(status="failed"), {**repl, "status": "pending"}], entry,
         vigilant=True)
 
@@ -1418,7 +1426,9 @@ def test_when_only_held_work_is_left_and_a_cure_cannot_move_no_gate_runs(
     assert w.trace == [], w.trace
     assert w.tasks()[retake]["status"] == "pending"
     assert w.gates()["a1-final-1"]["state"] == "pending"
-    assert snapshot["inputQuestion"]["tasks"] == [second]
+    assert snapshot["inputQuestion"]["tasks"] == [second, retake]
+    assert snapshot["inputQuestion"]["waitingTasks"] == [
+        {"taskId": retake, "behind": [second]}]
 
 
 def test_a_deferred_cure_can_still_move_so_the_hold_does_not_force_the_gate(
@@ -1428,11 +1438,13 @@ def test_a_deferred_cure_can_still_move_so_the_hold_does_not_force_the_gate(
     _set_status(w, first, status="completed")
     _set_status(w, second, deferredUntil="2999-01-01T00:00:00Z")
 
-    assert w.sup._pre_review_gate_cures_can_move()
-    assert w.sup._pre_review_gate_held(
-        w.sup.run.read_tasks()["tasks"]) == {retake}
+    assert _step(w).kind == scheduler.STEP_POLL
+    assert _step(w).tasks == (second,)
+    [gate] = w.sup._open_pre_review_gates(w.sup.run.read_tasks())
+    assert gate["holds"] == {retake}
     _set_status(w, second, status="failed", failureKind="requirement-unmet")
-    assert not w.sup._pre_review_gate_cures_can_move()
+    assert _step(w).kind == scheduler.STEP_PARK
+    assert _step(w).dead == (second,)
 
 
 # ---------------------------------------------------------------------------
@@ -1500,10 +1512,10 @@ def test_a_chain_whose_newest_link_is_still_open_holds_the_gate():
 
     assert [t["id"] for t in pre_review_gate.surviving_tasks(
         chain, entry)] == ["004"]
-    assert not pre_review_gate.settled(chain, entry, vigilant=False)
+    assert pre_review_gate.waits_for(chain, entry, vigilant=False)
     chain[2]["status"] = "completed"
-    assert pre_review_gate.settled(chain, entry, vigilant=False)
-    assert not pre_review_gate.settled(chain, entry, vigilant=True)
+    assert not pre_review_gate.waits_for(chain, entry, vigilant=False)
+    assert pre_review_gate.waits_for(chain, entry, vigilant=True)
 
 
 def test_a_chain_whose_newest_link_failed_parks_on_that_link_without_a_gate(
@@ -1561,9 +1573,9 @@ def test_a_replacement_split_into_children_is_waited_for_through_both_links():
 
     assert [t["id"] for t in pre_review_gate.surviving_tasks(
         tasks, entry)] == ["r-a", "r-b"]
-    assert not pre_review_gate.settled(tasks, entry, vigilant=True)
+    assert pre_review_gate.waits_for(tasks, entry, vigilant=True)
     tasks[3]["status"] = "validated"
-    assert pre_review_gate.settled(tasks, entry, vigilant=True)
+    assert not pre_review_gate.waits_for(tasks, entry, vigilant=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1686,7 +1698,8 @@ def test_a_repair_after_the_blocked_hold_parked_runs_the_gate_then_the_sweep(
 
     w.run()
 
-    assert parks == [[cure], [cure]], parks
+    # the second also names what waits behind the cure
+    assert parks == [[cure], ["002", cure, held]], parks
     assert w.trace[:5] == ["work:repl", "verify:repl", "gate",
                            f"work:{held}", f"verify:{held}"], w.trace
     assert "phase-review" in w.trace[5:]
@@ -1869,10 +1882,12 @@ def test_a_survivor_behind_a_dead_root_moves_only_while_that_root_may_be_replace
         _sweep(after=("002",))],
         gates=_record(cureTaskIds=[CURE, "cure-01-02"]), vigilant=True)
 
-    assert w.sup._pre_review_gate_progress() == (True, [])
+    assert _step(w).kind == scheduler.STEP_EXHAUSTED
+    assert _step(w).tasks == ("cure-01-02",)
 
     _answered(w, "cure-01-02")
-    assert w.sup._pre_review_gate_progress() == (False, ["cure-01-02"])
+    assert _step(w).kind == scheduler.STEP_PARK
+    assert _step(w).dead == ("cure-01-02",)
 
     _set_status(w, "cure-01-02", status="validated", failureKind=None)
     _set_status(w, "002", dependsOn=["x"])
@@ -1880,8 +1895,7 @@ def test_a_survivor_behind_a_dead_root_moves_only_while_that_root_may_be_replace
     doc["tasks"].append({"id": "x", "title": "x", "status": "skipped",
                          "successCriteria": "x holds", "dependsOn": []})
     w.sup.run.write_tasks(doc)
-    assert w.sup._pre_review_gate_progress() == (False, ["x"])
-    assert w.sup._pre_review_gate_stuck_ids() == ["x"]
+    assert _step(w).dead == ("x",)
 
 
 # ---------------------------------------------------------------------------
@@ -2056,6 +2070,8 @@ def test_a_dead_task_on_a_deferral_edge_blocks_the_gate_survivor_only_without_a_
     by_id = {t["id"]: t for t in tasks}
     if deferring == "mid":
         by_id["002"]["dependsOn"] = ["mid"]
+    else:
+        by_id["mid"]["status"] = "validated"
     by_id[deferring].update(
         dependsOn=by_id[deferring]["dependsOn"] + ["005"],
         deferredReason="waits on the helper",
@@ -2068,7 +2084,9 @@ def test_a_dead_task_on_a_deferral_edge_blocks_the_gate_survivor_only_without_a_
         by_id[deferring]["deferredUntil"] = trigger["deferredUntil"]
     w = World(tmp_path, tasks, gates=_record(), vigilant=True)
 
-    expected = (True, []) if can_move else (False, ["005"])
-    assert w.sup._pre_review_gate_progress() == expected
-    assert w.sup._unreachable_task_ids(w.sup.run.read_tasks())[0] == (
-        [] if can_move else sorted({"002", deferring, "sw"}))
+    step = _step(w)
+    if can_move:
+        assert (step.kind, step.tasks) == (scheduler.STEP_POLL, (deferring,))
+    else:
+        assert (step.kind, step.dead) == (scheduler.STEP_PARK, ("005",))
+        assert set(step.behind) == {"002", deferring, "sw"}

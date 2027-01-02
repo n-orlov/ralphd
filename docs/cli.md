@@ -2523,9 +2523,8 @@ is what a secret found in a commit parks the run on -- one of four non-findings 
 | `--secret-handled` | the secret is out of the history. Refused (exit `5`, naming the commit, part and variable, never the value) while the commit scan of the offending range -- the question's `baseSha` up to the workspace's current HEAD -- still hits; once the range scans clean the park is released and the run continues at the worker. Combined with any other option but `--note-file`/`--name` it is refused; a `--note-file` with it is recorded as a ruling (`rulingFile`) once the scan is clean, and a note that cannot be recorded refuses the answer with the park held |
 
 A **`petition_hold` question** (`inputQuestion.kind: petition_hold`, `trigger:
-petition_hold`; v0.38 A.5) is what a held petitioned task parks the run on when
-the one prompt adjudication of it returned no adjudication or left the hold
-unchanged, or there was no open petition to adjudicate (dependents reached
+petition_hold`; v0.38 A.5) is what the run parks on when nothing is left to do but
+petitioned tasks without a ruling and what waits behind them (dependents reached
 through a chain of other dependents count as held, and a task that waits on two
 petitioned tasks on different branches is listed as a dependent of both; a
 pending task of a later plan phase, which waits on the open phase's closed gate
@@ -2591,7 +2590,7 @@ A **`verified_unchanged` question** (`inputQuestion.kind: verified_unchanged`,
 on when it would be dispatched on the review state key (workspace HEAD plus the
 sorted `(task id, status, settled)` triples) a deferred VERIFIED already judged,
 whichever of the `worker -> review` edges (`verdict_ready`,
-`blocked_with_failures`, `petition_held_no_task_bound`) entered it; a plan that holds a blocked task takes
+`blocked_with_failures`) entered it; a plan that holds a blocked task takes
 none of them (it is an `unreachable` dead end, never reviewed). The final peer verdict gate parks the
 same way (`judge: verdict_gate`) when it would be dispatched on the key its own
 earlier verdict judged, whatever the budget now allows: the key is compared

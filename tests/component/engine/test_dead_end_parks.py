@@ -460,8 +460,12 @@ def test_an_exhausted_cure_parks_and_no_answer_opens_the_pre_review_gate(
 
     asked, *again = (p["inputQuestion"] for p in run.parks)
     assert kinds(run) == ["validation_exhausted", "unreachable", "unreachable"]
+    assert asked["tasks"] == ["001"]
+    for question in again:      # with the sweep that the gate holds back
+        assert question["tasks"] == ["001", "003"]
+        assert question["waitingTasks"] == [
+            {"taskId": "003", "behind": ["001"]}]
     for question in (asked, *again):
-        assert question["tasks"] == ["001"]
         assert ("the pre-review gate stays closed until 001 is settled or "
                 "replaced") in question["saw"]
         *_, last, _replan = question["commands"]

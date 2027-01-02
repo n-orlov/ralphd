@@ -526,27 +526,13 @@ def _detect_cycles(tasks: list[dict]) -> list[tuple[list, str]]:
 
 
 def dependency_cycles(tasks: list[dict]) -> list[list[str]]:
-    """Task 002 (PRD requirement E, #206): the raw cycle shape `_detect_
-    cycles` above formats into strings and `validate_dependency_edges`
-    checks edge-by-edge, exposed here for a caller OUTSIDE this module --
-    `LoopSupervisor._unschedulable_cycle_fault` (`loop.py`) -- that needs
-    the node list itself to name the offending edge(s) on an event
-    payload, applied at SELECTION time (every pass nothing is selectable)
-    as a THIRD safety net beside this module's own ingestion-time lint and
-    `validate_dependency_edges`'s write-time guard: an edge that reached
-    `tasks.json` despite both (#206's own incident -- a cure task's
-    `dependsOn` naming its own id, written before task 001's validator
-    existed on that path, or before it applied to that path at all) is
-    still caught here, on the very first pass nothing is schedulable,
-    rather than never.
+    """The cycles of a `dependsOn` graph as node lists, each closing back on its
+    first node, in order of discovery. `scheduler.graph_fault` asks over the
+    graph of the whole plan, its gates included.
 
-    Same graph construction `_detect_cycles` uses, same `_find_cycles`
-    DFS -- a pure re-exposure of the shape that already existed, not new
-    detection logic. Ids are stringified and non-dict/blank-id entries
-    skipped, matching `state.task_blocked_by`'s own defensiveness, so a
-    caller never has to guess whether a raw `tasks.json` id (which may be
-    any JSON scalar) compares consistently or crashes on a malformed
-    entry.
+    The same graph and the same DFS as `_detect_cycles`. Ids are stringified and
+    non-dict or blank-id entries skipped, so a raw `tasks.json` id of any JSON
+    type compares consistently.
     """
     graph: dict[str, list[str]] = {}
     for t in tasks:

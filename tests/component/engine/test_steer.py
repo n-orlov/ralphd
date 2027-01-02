@@ -154,7 +154,7 @@ def test_steering_outranks_a_pending_task(tmp_path, monkeypatch):
     real_select = scheduler.select_next_task
 
     def counting_select(tasks, phases=None, **kwargs):
-        calls.append(list(tasks))
+        calls.append("steer.settled" in (root / "events.jsonl").read_text())
         return real_select(tasks, phases=phases, **kwargs)
 
     monkeypatch.setattr(scheduler, "select_next_task", counting_select)
@@ -172,12 +172,9 @@ def test_steering_outranks_a_pending_task(tmp_path, monkeypatch):
     assert agent.phases_seen[0] == "steer", (
         f"steering must be handled before the pending task, got "
         f"{agent.phases_seen!r}")
-    # the scheduler IS consulted -- but only once, for the pass AFTER
-    # steering settled (the ordinary pick that hands task 001 to worker).
-    # It must never have been consulted for a pass that ran BEFORE `steer`.
-    assert len(calls) == 1, (
-        "scheduler.select_next_task must be consulted exactly once here -- "
-        f"for the post-steer worker pick, not before it: {calls!r}")
+    # the scheduler IS consulted, but only after the steering settled, never
+    # for a pass that ran BEFORE `steer`.
+    assert calls and all(calls), calls
     assert final_state == "succeeded", sup.run.read_status()
     assert agent.calls == {"steer": 1, "worker": 1, "review": 1}
 
@@ -187,7 +184,7 @@ def test_steering_outranks_a_validation_failed_retry(tmp_path, monkeypatch):
     real_select = scheduler.select_next_task
 
     def counting_select(tasks, phases=None, **kwargs):
-        calls.append(list(tasks))
+        calls.append("steer.settled" in (root / "events.jsonl").read_text())
         return real_select(tasks, phases=phases, **kwargs)
 
     monkeypatch.setattr(scheduler, "select_next_task", counting_select)
@@ -206,11 +203,8 @@ def test_steering_outranks_a_validation_failed_retry(tmp_path, monkeypatch):
     assert agent.phases_seen[0] == "steer", (
         "steering must be handled before a validation-failed retry, got "
         f"{agent.phases_seen!r}")
-    # same shape as the pending-task case above: consulted once, only for
-    # the post-steer pick -- never for a pass that ran before `steer`.
-    assert len(calls) == 1, (
-        "scheduler.select_next_task must be consulted exactly once here -- "
-        f"for the post-steer retry pick, not before it: {calls!r}")
+    # same as the pending-task case above
+    assert calls and all(calls), calls
     assert final_state == "succeeded", sup.run.read_status()
 
 

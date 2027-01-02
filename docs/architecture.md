@@ -177,7 +177,6 @@ Generated from `src/ralphd/engine/transitions.py` by `scripts/render_transition_
 | `worker` | worker | both | `review` | `blocked_with_failures` |
 | `worker` | worker | both | `paused` | `phase_gate_operator_input_needed` |
 | `worker` | worker | both | `review` | `doomed_plan_unverifiable` |
-| `worker` | worker | both | `review` | `petition_held_no_task_bound` |
 | `worker` | worker | both | `worker` | `worker_deferred_reordered` |
 | `worker` | worker | both | `replan` | `unschedulable_task_graph` |
 | `worker` | worker | both | `replan` | `dead_end_answered_next_approach` |
@@ -253,7 +252,7 @@ and never taken since v0.41: a plan whose actionable remainder is blocked behind
 a `failed` or `skipped` task is an `unreachable` dead end, which parks the run
 (the dead-end routing) and is never sent to
 whole-result review. The other `worker -> review` edges (`verdict_ready`,
-`blocked_with_failures`, `petition_held_no_task_bound`) are the reviewable plans, and the loop takes
+`blocked_with_failures`) are the reviewable plans, and the loop takes
 one only when no task is blocked: every exit towards review first checks for a
 blocked task, and a plan that holds one (a petition-held plan with a skipped
 chain beside it included) is an `unreachable` dead end, never reviewed. Every
@@ -291,7 +290,6 @@ stateDiagram-v2
     worker --> review : blocked_with_failures
     worker --> paused : phase_gate_operator_input_needed
     worker --> review : doomed_plan_unverifiable
-    worker --> review : petition_held_no_task_bound
     worker --> worker : worker_deferred_reordered
     worker --> replan : unschedulable_task_graph
     worker --> replan : dead_end_answered_next_approach
@@ -344,8 +342,8 @@ stateDiagram-v2
 
 The `worker --> review : doomed_plan_unverifiable` edge in the diagram above is
 declared but never taken since v0.41: an unreachable plan leaves the worker loop
-for dead-end handling, not for `review`. The other four `worker --> review` edges in it
-(`petition_held_no_task_bound` among them) are taken only by a plan with no
+for dead-end handling, not for `review`. The other `worker --> review` edges in it
+(`verdict_ready` and `blocked_with_failures`) are taken only by a plan with no
 blocked task: a plan that also holds a task waiting behind a `failed` or
 `skipped` one takes none of them and is never reviewed. The `paused --> review`
 edge re-enters `review` after a park, and `review --> worker :
@@ -839,29 +837,22 @@ review, and the stagnation guard eventually replanned the wave against a
 finished repo -- with no supported way out for the operator (a hand edit of
 `tasks.json` is refused and restored (`plan.external_edit_refused`, §12a);
 `amend --reopen`, `--status` and `--waive` are the supported exits). The
-worker never moves a `failed` task (v0.46): it gets exactly one iteration to carve
-the residual gap into a new task, which changes `tasks.json` and so resets the
-stagnation counter; a worker that changes nothing hands the run to review instead:
-`LoopSupervisor._unresolved_failures()` reports the `failed` tasks of a plan with
-no actionable task left (`state.TASK_ACTIONABLE_STATUSES`), the loop emits a
-warning `log` event naming them and their kinds, and enters `review` unless a task
-is blocked behind a dead one (then it is an `unreachable` dead end, never
-reviewed). Entry only -- the reviewer still decides whether the run succeeded. A doomed *dependency*
-chain is caught one hop earlier, when it covers the entire
-actionable remainder rather than leaving `_unresolved_failures()` anything to
-find (v0.14 requirement D, #99); since v0.41 it is an `unreachable` dead end and is
-never reviewed (the `doomed_plan_unverifiable` edge stays declared in the table below
-but is no longer taken).
-Task 003 (#166) reuses the SAME `_unresolved_failures()` check one layer up,
-at the worker's own contract-dispatch site: a `plan_complete` verdict (§4.3
-above) refused for no reason other than this exact shape is routed to
-`review` with `blocked_with_failures` directly (on a plan with no blocked task),
-before `contract_
-enforcement.enforce_contract`'s re-ask ladder is ever invoked -- the ladder
-still runs for every other refusal shape (a task was assigned this
-iteration, or an outstanding task is genuinely `pending`/`in-progress`/
-`validation-failed`, in which case `_unresolved_failures()` returns `[]` and
-that task is this iteration's `assigned_task_id` anyway).
+worker never moves a `failed` task (v0.46): its supervisor was asked about it, and once
+nothing else is left the loop enters `review` with `blocked_with_failures`
+(`LoopSupervisor._final_review_guard`) after a warning `log` event naming the failed
+tasks and their kinds, unless a task is blocked behind a dead one (then the plan is an
+`unreachable` dead end, never reviewed). Entry only -- the reviewer still decides
+whether the run succeeded. A `plan_complete` verdict (§4.3 above) on such a plan is not
+carried through `contract_enforcement.enforce_contract`'s re-ask ladder, which could not
+cure it; every other refusal is.
+
+`scheduler.next_step` is the one decision about what runs next, taken at the top of every
+worker pass over one graph of the tasks, the gates and the final review
+(`state.plan_waits`): a task that spent its validation attempts, a runnable task or a
+verification that is due, a phase gate or review that is due, a deferral that can still
+end by itself, a park on what is petitioned or dead, and only then a graph fault.
+`_step_worker` carries the step out. Only the two first hand work to a hat, so a plan
+that waits starts no iteration (SPEC.md §4.6, "What runs next").
 
 Every surface that *counts* task statuses reports both meanings (task 025, #33)
 without learning a sixth status: `state.task_counts()` keeps counting both kinds
@@ -5164,10 +5155,11 @@ renders one diff range per checkout, and a worker that discloses a failing case 
 `complete`); it is described above where each part lives. The B-series closes the ways a run got
 stuck with a path forward:
 
-- **B.1 a finished plan goes to review.** `LoopSupervisor._review_ready_blockers` is the completion
-  predicate less the unsettled `petitioned` tasks, so a `plan_complete` claim, a `complete` report and the
-  stagnation guard send a plan blocked only by leftover petitions to the final review. A plan with a task blocked
-  behind a dead one is an `unreachable` dead end instead. The final review cannot
+- **B.1 a finished plan goes to review.** Since v0.46 a plan that is finished but for unsettled
+  `petitioned` tasks parks on them instead (`petition_hold`), and no review begins over an open
+  petition. A plan with a task blocked behind a dead one is an `unreachable` dead end.
+  `LoopSupervisor._review_ready_blockers` is the completion predicate less those tasks. A review
+  that an older engine had begun over one is still held to it: it cannot
   conclude VERIFIED until each petition has a CONFIRMED or REFUTED ruling. A waiver covers findings, never a
   petition: a rejection whose blocking findings are all waived is not taken as verified while a petition is
   unruled (the rejection ladder withholds the stored waivers, `rejection.waiver_withheld`), and an `answer` that

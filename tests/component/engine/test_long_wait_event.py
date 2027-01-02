@@ -380,8 +380,8 @@ def test_a_task_that_the_loop_holds_back_is_not_selectable(tmp_path, held):
     sup.run.write_tasks(tasks)
     sup.run.update_status(operatorNeeded={"waits": [],
                                           "idle": {"since": _at(0)}})
-    sup._pre_review_gate_held = lambda tasks: frozenset(
-        {OTHER} if held else ())
+    sup._open_pre_review_gates = lambda doc: [
+        {"id": "a1-final-1", "waits": [M], "holds": {OTHER}}] if held else []
     sup._clock.now += 6 * H
     sup._raise_long_wait()
     assert _raised(sup) == ([(M, "long_wait", _at(0))] if held else [])

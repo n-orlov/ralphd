@@ -279,7 +279,7 @@ def test_the_next_task_of_a_verify_batch_is_not_judged_by_older_criteria(run_of)
     runs = []
     first = task("000", "awaiting-validation")
     run = run_of("awaiting-validation", others=[first], cfg={"vigilant": True},
-                 script={"worker": [STALLED, _dies], "verify": [
+                 script={"worker": [_dies], "verify": [
                      ruling(runs, then=lambda sup, prompt: ok(
                          {**VERIFIED, "task_id": "000"})), _dies]})
     doc = run.doc
@@ -287,7 +287,7 @@ def test_the_next_task_of_a_verify_batch_is_not_judged_by_older_criteria(run_of)
     run.sup.run.write_tasks(doc)
     runs.append(run)
     left(run)
-    assert run.hats.phases_seen == ["worker", "verify", "worker"]
+    assert run.hats.phases_seen == ["verify", "worker"]
     assert rows(run)["000"]["status"] == "validated"
     assert rows(run)["001"]["successCriteria"] == NEW
 
@@ -553,8 +553,10 @@ def test_no_judge_is_asked_about_a_petition_that_was_just_answered(
     other = petition("P2", "003", obligation="task 003 works")
     run = Ruled(tmp_path, monkeypatch, capsys, "petitioned", petition(),
                 *([other] if left_open else []),
-                others=[task("003", "petitioned")] if left_open else [],
-                script={"worker": [_dies], "review": [_dies]})
+                others=[task("004", "awaiting-validation"),
+                        *([task("003", "petitioned")] if left_open else [])],
+                cfg={"vigilant": True},     # the episode runs ahead of a verifier
+                script={"verify": [_dies], "review": [_dies]})
     came = _ruled_after(monkeypatch, run, run.sup, "_midrun_adjudication_extra")
     used = run.sup.iterations_used_charged
     left(run)
@@ -565,7 +567,7 @@ def test_no_judge_is_asked_about_a_petition_that_was_just_answered(
         assert other["obligation"] in asked
         assert "**Obligation**: The export opens offline" not in asked
     else:
-        assert run.hats.phases_seen == ["worker"]
+        assert run.hats.phases_seen == ["verify"]
         assert run.sup.iterations_used_charged == used + 1
 
 

@@ -221,6 +221,15 @@ def test_flag_on_runs_one_scoped_episode_before_verify_and_opens_a_cure_task(
                   for e in events)
 
 
+def _with_a_task_in_hand(run) -> None:
+    """One more task, which the worker goes on with before the claim of the
+    other one is verified."""
+    doc = run.read_tasks()
+    doc["tasks"].append({"id": "in-hand", "title": "in hand",
+                         "status": "in-progress", "successCriteria": "it works"})
+    run.write_tasks(doc)
+
+
 def test_flag_off_by_default_runs_no_episode_and_the_sequence_is_unchanged(
         tmp_path):
     """Default OFF: no `mid_plan_review` kwarg at all -- `JobConfig`'s own
@@ -243,7 +252,8 @@ def test_flag_off_by_default_runs_no_episode_and_the_sequence_is_unchanged(
     assert agent.calls.get("review", 0) == 0
     assert agent.calls.get("verify") == 1
     assert "review" not in agent.order
-    assert agent.order[:2] == ["worker", "verify"]
+    # the verification that is due is the first thing that runs (v0.46 R4.1)
+    assert agent.order[0] == "verify"
 
     assert sup.run.read_status().get("midPlanReviewEpisodes") is None
     tasks = sup.run.read_tasks()["tasks"]
@@ -363,6 +373,7 @@ def test_no_mid_plan_review_episode_starts_at_an_already_expired_boundary(
     Section Jb.
     """
     sup, run, root = _worker_supervisor(tmp_path, mid_plan_review=True)
+    _with_a_task_in_hand(run)
     findings.write_findings_json(run.findings_json_file, [_BLOCKING_FINDING])
     if boundary == "iterations":
         # One iteration left, and `iterations_used` is charged at DISPATCH:

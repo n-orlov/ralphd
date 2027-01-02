@@ -3,8 +3,7 @@ phase is never scheduled while the open phase's gate is closed (v0.37 B.1),
 and that gate cannot pass while a task of the open phase waits on an
 unsettled petition. So such a task is held by the same petition, with no
 `dependsOn` edge naming it, and the engine must treat the remainder as held:
-adjudicate on the first pass, reselect when the hold moves, park with the
-`petition_hold` question otherwise -- never a no-task worker iteration.
+it parks with the `petition_hold` question and starts no hat.
 """
 
 from __future__ import annotations
@@ -77,7 +76,7 @@ def test_a_later_phase_task_does_not_hide_the_hold_and_the_run_parks(tmp_path):
 
     snapshot = _run_to_park(sup, runner)
 
-    assert runner.phases_seen == ["review"], runner.phases_seen
+    assert runner.phases_seen == [], runner.phases_seen
     assert snapshot["state"] == "awaiting_input"
     question = snapshot["inputQuestion"]
     assert question["kind"] == "petition_hold"
@@ -95,6 +94,7 @@ def test_a_confirmed_hold_behind_a_gate_reselects_the_open_phase(tmp_path):
         "worker": [_completing_worker(seen)]}))
     _park_recorder(sup)
 
+    asyncio.run(sup._maybe_run_midrun_adjudication_episode())
     asyncio.run(asyncio.wait_for(sup._step_worker(), scaled(30.0)))
 
     # One adjudication, then the open phase's chain in order; the review
@@ -192,6 +192,10 @@ def test_a_gate_held_only_by_a_dead_task_is_not_a_petition_hold(tmp_path):
         asyncio.run(asyncio.wait_for(sup._step_worker(), scaled(30.0)))
 
     assert snapshot["inputQuestion"]["kind"] == "dead_end"
+    assert snapshot["inputQuestion"]["deadEndKind"] == "unreachable"
+    assert snapshot["inputQuestion"]["waitingTasks"] == [
+        {"taskId": "311", "behind": ["301"]},
+        {"taskId": "410", "behind": ["301"]}]
     assert [e["kind"] for e in state.read_events(
         sup.run.root, types=("input.parked",))] == ["dead_end"]
     assert "review" not in runner.phases_seen, runner.phases_seen

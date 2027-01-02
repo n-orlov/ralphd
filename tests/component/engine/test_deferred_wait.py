@@ -145,7 +145,7 @@ def test_the_earliest_until_wakes_the_task_and_the_picker_completes_it(tmp_path)
 # -- the non-wake-up: the job's own deadline arrives first -------------------
 
 
-def test_a_deadline_bound_leaves_the_task_untouched_and_dispatches_once(tmp_path):
+def test_a_deadline_bound_leaves_the_task_untouched_and_starts_no_hat(tmp_path):
     root = tmp_path / "run"
     far_until = "2099-01-01T00:00:00Z"
     tasks = [_task(deferredUntil=far_until, deferredReason="waiting on a "
@@ -169,10 +169,10 @@ def test_a_deadline_bound_leaves_the_task_untouched_and_dispatches_once(tmp_path
     assert waits[0]["taskId"] == TASK_1
     assert waits[0]["until"] == far_until
 
-    # fell through to the ordinary "nothing selectable" dispatch exactly
-    # once -- never re-entered the sleep branch a second time chasing the
-    # same unmet bound (the busy-spin this module's docstring warns about).
-    assert sup.runner.calls["worker"] == 1     # type: ignore[attr-defined]
+    # the deadline is the end of the wait: no hat is started, and the run holds
+    # with its budget spent (v0.46 R4.3)
+    assert sup.runner.calls == {}     # type: ignore[attr-defined]
+    assert final_state == "exhausted"
 
 
 # -- the contract refusal: an unreachable `until` is never accepted ---------

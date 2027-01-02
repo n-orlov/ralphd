@@ -8,8 +8,8 @@ with a second, direct-only cause: a task whose `dependsOn` names a
 `petitioned` is never folded into `TASK_DEPENDENCY_DEAD_STATUSES` itself (it
 can still resolve -- REFUTED leaves the hold in place, CONFIRMED skips the
 task and re-points dependents, out of this task's scope) -- so
-`include_petitioned` is opt-in, `False` by default, and every existing doom
-caller (`LoopSupervisor._step_worker`/`_doomed_plan_fault`) stays untouched.
+`include_petitioned` is opt-in, `False` by default, and every caller that asks
+for the dead alone stays untouched.
 
 One test (or small group) per surface named in the task's own criteria:
 

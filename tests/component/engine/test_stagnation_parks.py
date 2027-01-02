@@ -146,11 +146,12 @@ def test_an_abort_in_the_park_ends_the_run(parked_run):
     nothing_was_archived(run)
 
 
-@pytest.mark.parametrize("left, at_once", [("pending", True),
-                                           ("skipped", False)])
+@pytest.mark.parametrize("left, ended, parks", [
+    ("pending", None, 2), ("skipped", "succeeded", 1)])
 def test_a_park_nobody_answered_is_raised_again_by_the_resumed_run(
-        parked_run, left, at_once):
-    """Without another iteration; a plan with no open task is worked first."""
+        parked_run, left, ended, parks):
+    """Without another iteration; a plan with no open task left is no stall,
+    and its review follows."""
     run = parked_run([task("001")], {"worker": [STALLED]})
 
     def supervisor(status):
@@ -164,10 +165,10 @@ def test_a_park_nobody_answered_is_raised_again_by_the_resumed_run(
     run.sup.run.write_tasks(doc)
 
     run.restart()
-    assert run.drive() is None
+    assert run.drive() == ended
 
-    assert len(run.parks) == 2
-    assert (run.hats.calls["worker"] == worked) is at_once
+    assert len(run.parks) == parks
+    assert run.hats.calls["worker"] == worked + (left == "skipped")
 
 
 def test_an_option_that_is_no_answer_to_it_is_refused(parked_run):

@@ -221,6 +221,8 @@ def _run_chain_to_the_end(sup, judge, verifier=None):
         "review": [judge], "worker": [_completing_worker],
         "verify": [verifier or _verifier_rejecting("cure-01-01")]}))
     snapshot = _park_recorder(sup)
+    asyncio.run(asyncio.wait_for(
+        sup._maybe_run_midrun_adjudication_episode(), scaled(30.0)))
     try:
         asyncio.run(asyncio.wait_for(sup._step_worker(), scaled(30.0)))
     except _Parked:

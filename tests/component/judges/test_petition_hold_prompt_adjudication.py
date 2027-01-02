@@ -1,17 +1,12 @@
-"""v0.38 A.4/A.5 (#306, #320): a held petitioned task is adjudicated at once
-and, when the judge cannot settle it, parks the run for the operator.
+"""v0.38 A.4/A.5 (#306, #320), v0.46 R4.1: a plan that only waits on
+unsettled `petitioned` tasks parks the run for the operator at once.
 
-When every actionable remaining task waits only on an unsettled `petitioned`
-task, `_step_worker` runs `_maybe_run_midrun_adjudication_episode` on the
-FIRST hold, before any no-task worker iteration:
-
-* a CONFIRMED outcome settles the petitioned task and the dependents are
-  selected in the same pass (no no-task worker iteration between the
-  episode and the first dependent's claim);
-* an episode that adjudicates nothing, or leaves the hold unchanged, parks
-  the run `awaiting_input` (`inputQuestion.kind: petition_hold`) instead of
-  routing to the final review. The question names each petitioned task, its
-  petition, its dependents and both operator answers.
+The run parks `awaiting_input` (`inputQuestion.kind: petition_hold`): no judge
+is asked about the petition, no worker is started without a task, and the final
+review does not begin. The question names each petitioned task, its petition, its
+dependents and the operator's answers. An adjudication that settled the task
+before (the mid-run episode, which runs ahead of a verification) releases its
+dependents in the next pass.
 
 Driven through the real `LoopSupervisor._step_worker` with fake hats (a
 `ScriptedRunner`) and a fake clock (`_now_epoch`); the park's wait is replaced
@@ -131,18 +126,15 @@ def _run_to_park(sup, runner):
     return snapshot
 
 
-def test_first_hold_runs_the_episode_before_any_no_task_worker_iteration(tmp_path):
+def test_a_hold_parks_at_once_and_starts_no_hat(tmp_path):
     sup = _supervisor(tmp_path)
     runner = attach_runner(sup, ScriptedRunner({
         "review": [_judge([])], "worker": [_no_task_worker]}))
 
     _run_to_park(sup, runner)
 
-    assert runner.phases_seen, "the episode never ran"
-    assert runner.phases_seen[0] == "review", runner.phases_seen
-    assert "worker" not in runner.phases_seen, (
-        "a no-task worker iteration was spent on the held plan: "
-        f"{runner.phases_seen!r}")
+    assert runner.phases_seen == []
+    assert sup.iterations_used == 0
 
 
 def test_a_confirmed_outcome_unblocks_the_dependents_in_the_same_pass(tmp_path):
@@ -154,6 +146,7 @@ def test_a_confirmed_outcome_unblocks_the_dependents_in_the_same_pass(tmp_path):
         "worker": [_completing_worker(seen)]}))
     _park_recorder(sup)            # a regression parks (and fails) at once
 
+    asyncio.run(sup._maybe_run_midrun_adjudication_episode())
     asyncio.run(sup._step_worker())
 
     # the episode came first and the very next worker iteration already had a
@@ -168,7 +161,7 @@ def test_a_confirmed_outcome_unblocks_the_dependents_in_the_same_pass(tmp_path):
     assert runner.phases_seen.count("review") == 1
 
 
-def test_a_fruitless_episode_parks_awaiting_input_without_routing_to_review(tmp_path):
+def test_a_hold_parks_awaiting_input_without_routing_to_review(tmp_path):
     sup = _supervisor(tmp_path)
     runner = attach_runner(sup, ScriptedRunner({
         "review": [_judge([])], "worker": [_no_task_worker]}))
@@ -185,8 +178,6 @@ def test_a_fruitless_episode_parks_awaiting_input_without_routing_to_review(tmp_
     events = [json.loads(x) for x in
               (sup.run.root / "events.jsonl").read_text().splitlines() if x.strip()]
     assert any(e.get("type") == "input.parked" for e in events)
-    assert not any(e.get("reason") == "petition_held_no_task_bound"
-                   for e in events)
 
     held = question["heldTasks"]
     assert [h["taskId"] for h in held] == [HELD]
@@ -215,23 +206,6 @@ def test_the_question_s_commands_name_the_petition(tmp_path):
                 if ln.startswith("  ralphctl amend")]
     assert len(commands) == 3
     assert all(f" --petition {filed['id']}  (" in ln for ln in commands)
-
-
-def test_a_hold_the_adjudication_leaves_unchanged_parks(tmp_path):
-    """A REFUTED outcome for a different obligation changes nothing for the
-    held task: the hold is unchanged, so the run parks."""
-    sup = _supervisor(tmp_path)
-    runner = attach_runner(sup, ScriptedRunner({
-        "review": [_judge([{"obligation": "Task 099: some other thing",
-                            "adjudication": "REFUTED",
-                            "remedy": "do the thing"}])],
-        "worker": [_no_task_worker]}))
-
-    snapshot = _run_to_park(sup, runner)
-
-    assert snapshot["state"] == "awaiting_input"
-    assert snapshot["inputQuestion"]["kind"] == "petition_hold"
-    assert "worker" not in runner.phases_seen
 
 
 def test_the_park_is_released_by_an_answer_and_the_loop_reparks_an_unmoved_hold(tmp_path):
@@ -292,6 +266,7 @@ def test_a_refuted_form_outcome_is_reverified_and_does_not_park(tmp_path):
         "worker": [_completing_worker(seen)]}))
     _park_recorder(sup)         # a regression parks (and fails) at once
 
+    asyncio.run(sup._maybe_run_midrun_adjudication_episode())
     asyncio.run(asyncio.wait_for(sup._step_worker(), scaled(30.0)))
 
     assert runner.phases_seen[:3] == ["review", "verify", "worker"], \

@@ -220,6 +220,10 @@ def test_no_adjudication_episode_starts_at_an_already_expired_boundary(
     a second freeze implementation of its own.
     """
     sup, run, workspace = _worker_supervisor(tmp_path)
+    doc = run.read_tasks()      # a task that the worker has in hand
+    doc["tasks"].append({"id": "in-hand", "title": "in hand",
+                         "status": "in-progress", "successCriteria": "it works"})
+    run.write_tasks(doc)
     _make_petitions_file(workspace, OBLIGATION)
     assert petitions.open_unconfirmed_petitions(
         workspace, run, tasks=run.read_tasks()["tasks"])

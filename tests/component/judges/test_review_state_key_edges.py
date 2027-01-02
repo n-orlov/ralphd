@@ -1,12 +1,12 @@
 """v0.38 B.2-B.4 (#320): the review state key holds on every edge into the
-final judges, not only the petition-held one.
+final judges, whatever led there.
 
 `tests/test_review_state_key.py` covers the key itself and the board shape.
 This module covers the rest of B:
 
-* one unchanged-key park test for each of the four `worker -> review` edges
-  in `transitions.TABLE["worker"]` (`verdict_ready`, `blocked_with_failures`,
-  `doomed_plan_unverifiable` and `petition_held_no_task_bound`): the worker takes the edge, the final
+* one unchanged-key park test for each of the three `worker -> review` edges
+  in `transitions.TABLE["worker"]` (`verdict_ready`, `blocked_with_failures`
+  and `doomed_plan_unverifiable`): the worker takes the edge, the final
   review answers VERIFIED and defers to the worker, the same edge is taken
   again on the same HEAD and the same task statuses, and the review hat is
   not dispatched a second time -- the run parks `verified_unchanged`;
@@ -37,8 +37,7 @@ FAKE_NOW = 1_800_000_000.0
 HEAD = "a" * 40
 BLOCKER = "steering task 099 is not terminal"
 
-EDGES = ("verdict_ready", "blocked_with_failures", "doomed_plan_unverifiable",
-         "petition_held_no_task_bound")
+EDGES = ("verdict_ready", "blocked_with_failures", "doomed_plan_unverifiable")
 
 
 def _ok(payload: dict) -> IterationResult:
@@ -105,18 +104,10 @@ def _doomed_plan_unverifiable():
             [_reply(verdict="no_verdict")])
 
 
-def _petition_held_no_task_bound():
-    return ([_task("001", "petitioned"),
-             _task("002", "pending", dependsOn=["001"]),
-             _task("003", "pending", dependsOn=["001"])],
-            [_reply(verdict="no_verdict")])
-
-
 SHAPES = {
     "verdict_ready": _verdict_ready,
     "blocked_with_failures": _blocked_with_failures,
     "doomed_plan_unverifiable": _doomed_plan_unverifiable,
-    "petition_held_no_task_bound": _petition_held_no_task_bound,
 }
 
 
@@ -155,30 +146,17 @@ def test_an_unchanged_review_state_key_parks_on_every_worker_to_review_edge(
 
     # first visit: the worker takes the edge, the review judges the state
     # and, with something still blocking terminal success, defers
-    if edge == "petition_held_no_task_bound":
-        # v0.38 A.5 rewrote this edge's first visit: a hold the engine cannot
-        # settle parks `petition_hold` before any review, so this edge is
-        # only taken for a hold on a state a deferred VERIFIED already
-        # judged. The first judgement is therefore dispatched directly; the
-        # second visit below is the edge itself (covered, for the first
-        # visit's park, by tests/test_petition_hold_chain_and_unfiled.py).
-        pass
-    else:
-        first = _bounded(sup._step_worker())
-        assert first == ("advance", "review", edge)
+    first = _bounded(sup._step_worker())
+    assert first == ("advance", "review", edge)
     deferred = _bounded(sup._step_review())
     assert deferred[:2] == ("advance", "worker"), deferred
     assert runner.calls["review"] == 1
-    worker_calls = runner.calls.get("worker", 0)
 
     # second visit: the plan stands exactly as it did when the worker took
     # the edge the first time (same HEAD, same task statuses)
     sup.run.write_tasks(copy.deepcopy(seeded))
     second = _bounded(sup._step_worker())
     assert second == ("advance", "review", edge)
-    if edge == "petition_held_no_task_bound":
-        assert runner.calls.get("worker", 0) == worker_calls, (
-            "a hold on an already-judged state spends no no-task iteration")
     parked = _bounded(sup._step_review())
 
     assert parked == ("advance", "paused", "verified_unchanged")
@@ -293,7 +271,7 @@ def test_an_answer_with_nothing_changed_re_parks_the_final_peer_gate(tmp_path):
 def test_a_phased_plan_s_phase_review_is_dispatched_as_before(tmp_path):
     """The key applies to the final review and the final peer gate only. On
     a state a deferred VERIFIED already judged, the open phase's review is
-    still dispatched, from the same `worker -> review` edge."""
+    still dispatched."""
     seen: list[dict] = []
 
     def phase_review(sup, prompt=""):
@@ -311,7 +289,6 @@ def test_a_phased_plan_s_phase_review_is_dispatched_as_before(tmp_path):
         tmp_path, tasks,
         {"worker": [_reply(verdict="plan_complete")], "review": [phase_review]},
         phases=phases)
-    sup._phase_review_unresolved.add("one")
     # a deferred VERIFIED already judged exactly this state
     key = sup._review_state_key()
     sup._record_review_dispatch_key(1, key)
@@ -321,11 +298,11 @@ def test_a_phased_plan_s_phase_review_is_dispatched_as_before(tmp_path):
 
     outcome = _bounded(sup._step_worker())
 
-    assert outcome == ("advance", "worker", "no_verdict_yet"), outcome
+    # the phase passed, and the plan has nothing more: its final review is due
+    assert outcome == ("advance", "review", "blocked_with_failures"), outcome
     assert len(seen) == 1, "the phase review was dispatched"
     assert seen[0]["scope"] == "phase"
     assert seen[0]["planPhase"] == "one"
-    assert seen[0]["edge"] == "blocked_with_failures"
     status = sup.run.read_status()
     assert status.get("state") != "awaiting_input"
     assert status.get("pauseReason") != "verified_unchanged"
@@ -344,50 +321,25 @@ def _skipped_chain():
             _task("091", "pending", dependsOn=["090"])]
 
 
-def _failed_two_hop_chain():
-    """A dead root two hops back: 080 failed, 081 and then 082 wait on it."""
-    return [_task("080", "failed"),
-            _task("081", "pending", dependsOn=["080"]),
-            _task("082", "pending", dependsOn=["081"])]
-
-
-def _verifier_waiting_chain():
-    """A blocked task that is waiting on its verifier, not pending."""
-    return [_task("090", "skipped"),
-            _task("091", "awaiting-validation", dependsOn=["090"])]
-
-
 def _judged_petition_hold(sup):
     """A deferred VERIFIED of this approach already judged the plan as it
-    stands, so the petition-held route would go straight to `review`."""
+    stands."""
     sup._record_review_dispatch_key(1, sup._review_state_key())
     sup._record_deferred_verified_key(1, [BLOCKER])
 
 
 BLOCKED_BESIDE = {
-    # review's own probe: a judged petition hold beside a skipped chain
-    "petition_hold_judged_skipped_chain": (
-        lambda: _petition_held_no_task_bound()[0] + _skipped_chain(),
-        [_reply(verdict="no_verdict")], _judged_petition_hold,
-        {"090", "091"}),
-    # the same route, the dead root `failed` and two hops away
-    "petition_hold_judged_failed_two_hop_chain": (
-        lambda: _petition_held_no_task_bound()[0] + _failed_two_hop_chain(),
-        [_reply(verdict="no_verdict")], _judged_petition_hold,
-        {"080", "081", "082"}),
     # the last reachable task completes while a dead branch remains
     "verdict_ready_skipped_chain": (
         lambda: [_task("001", "in-progress")] + _skipped_chain(),
         [_reply(verdict="complete", task_id="001")], None, {"090", "091"}),
-    # a failed task with nothing actionable left, a plan_complete claim
-    "blocked_with_failures_verifier_waiting_chain": (
-        lambda: [_task("001", "failed")] + _verifier_waiting_chain(),
-        [_reply(verdict="plan_complete")], None, {"090", "091"}),
-    # the last actionable task reported unsatisfiable
-    "unsatisfiable_verifier_waiting_chain": (
-        lambda: [_task("001", "in-progress")] + _verifier_waiting_chain(),
-        [_reply(verdict="unsatisfiable", task_id="001",
-                reason="cannot be met")], None, {"090", "091"}),
+    # the dead root `failed` and two hops away
+    "verdict_ready_failed_two_hop_chain": (
+        lambda: [_task("001", "in-progress"), _task("080", "failed"),
+                 _task("081", "pending", dependsOn=["080"]),
+                 _task("082", "pending", dependsOn=["081"])],
+        [_reply(verdict="complete", task_id="001")], None,
+        {"080", "081", "082"}),
 }
 
 
@@ -421,10 +373,6 @@ def test_a_reviewable_shape_with_a_blocked_task_beside_it_is_never_reviewed(
     assert snapshot["deadEnd"]["kind"] == "unreachable"
     assert chain_ids <= set(snapshot["deadEnd"]["tasks"]), snapshot["deadEnd"]
     assert sup._cure_passes_for_approach(1) == 0
-    if seed is _judged_petition_hold:
-        # the judged-hold route itself: no no-task worker iteration spent
-        assert runner.calls.get("worker", 0) == 0
-
 
 # ---------------------------------------------------------------------------
 # v0.41 A (Definition of Done 7, cure-01-05 retry 2): the plan can become
@@ -550,11 +498,6 @@ RULINGS = {
          _task("102", "pending", dependsOn=["101"]),
          _task("103", "pending", dependsOn=["102"])],
         "101", "skipped", {"101", "102", "103"}),
-    # the dependent is waiting on its verifier, beside a finished task
-    "petition_skipped_verifier_waiting": (
-        [_task("100", "completed"), _task("101", "petitioned"),
-         _task("102", "awaiting-validation", dependsOn=["101"])],
-        "101", "skipped", {"101", "102"}),
     # a validation-failed task ruled skipped strands its dependent
     "validation_failed_skipped": (
         [_task("101", "validation-failed"),
@@ -575,7 +518,7 @@ def test_a_ruling_applied_at_the_top_of_review_that_dooms_the_plan_is_never_revi
     snapshot = _hold_every_park(sup)
 
     with pytest.raises(_Held):
-        _bounded(sup._step_review())
+        _drive_from(sup, "review")
 
     assert _status_of(sup, tid) == status
     _assert_unreachable_not_judged(sup, runner, snapshot, blocked)
@@ -597,7 +540,7 @@ def test_a_doomed_plan_on_a_judged_key_is_a_dead_end_not_a_verified_unchanged_pa
     snapshot = _hold_every_park(sup)
 
     with pytest.raises(_Held):
-        _bounded(sup._step_review())
+        _drive_from(sup, "review")
 
     _assert_unreachable_not_judged(sup, runner, snapshot,
                                    {"101", "102"})
@@ -617,7 +560,7 @@ def test_the_final_peer_gate_never_judges_a_plan_that_became_unreachable_while_i
     snapshot = _hold_every_park(sup)
 
     with pytest.raises(_Held):
-        _bounded(sup._step_verdict_gate())
+        _drive_from(sup, "verdict_gate")
 
     _assert_unreachable_not_judged(sup, runner, snapshot,
                                    {"101", "102"}, judge="verdict_gate")

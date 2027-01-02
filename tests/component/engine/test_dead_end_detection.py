@@ -409,62 +409,48 @@ def test_validation_exhausted_on_the_last_iteration_parks_at_once(
                                    "state": "escalated"}
 
 
-def test_a_blocked_task_waiting_on_its_verifier_is_unreachable_not_reviewed(
-        tmp_path):
-    """A failed prerequisite whose dependent waits on its verifier: the
-    dependent is blocked (non-terminal, a dead task in its `dependsOn`), so
-    the plan is unreachable and never reviewed."""
-    plan = [_task("001", "failed"),
-            _task("002", "awaiting-validation", dependsOn=["001"])]
-    for vigilant in (True, False):
-        root = tmp_path / f"v{int(vigilant)}"
-        sup = _supervisor(root, [dict(t) for t in plan], vigilant=vigilant)
-        runner = attach_runner(sup, ScriptedRunner({
-            "verify": [lambda s, p: _ok({"task_id": "002",
-                                         "verdict": "verified"})],
-            "worker": [_no_task_worker],
-            "review": [lambda s, p: _ok({"verdict": "verified"})]}))
-        snapshot = _park_recorder(sup)
+@pytest.mark.parametrize("vigilant", [True, False])
+def test_a_claim_behind_a_dead_task_is_verified_before_the_plan_is_judged(
+        tmp_path, vigilant):
+    """v0.46 R4.1: a verification that is due comes before every park and every
+    review, also for a task behind a failed one. Verified, it waits for
+    nothing, and the review of the plan follows."""
+    sup = _supervisor(tmp_path, [
+        _task("001", "failed"),
+        _task("002", "awaiting-validation", dependsOn=["001"])],
+        vigilant=vigilant)
+    runner = attach_runner(sup, ScriptedRunner({
+        "verify": [lambda s, p: _ok({"task_id": "002",
+                                     "verdict": "verified"})],
+        "worker": [_no_task_worker]}))
+    snapshot = _park_recorder(sup)
 
-        with pytest.raises(_Parked):
-            asyncio.run(sup._step_worker())
+    outcome = asyncio.run(sup._step_worker())
 
-        assert "review" not in runner.phases_seen, runner.phases_seen
-        assert sup._cure_passes_for_approach(1) == 0
-        unreachable = [e for e in _detected(sup)
-                       if e["kind"] == "unreachable"]
-        assert [e["taskIds"] for e in unreachable] == [["001", "002"]]
-        assert unreachable[0]["blockedTaskIds"] == ["002"]
-        assert snapshot["state"] == "awaiting_input"
-        assert snapshot["inputQuestion"]["deadEndKind"] == "unreachable"
-        assert snapshot["deadEnd"]["kind"] == "unreachable"
-        assert snapshot["deadEnd"]["tasks"] == ["001", "002"]
+    # without `vigilant` there is no verifier, and the claim is taken
+    assert runner.phases_seen[:1] == (["verify"] if vigilant else ["worker"])
+    assert outcome == ("advance", "review", "blocked_with_failures")
+    assert not _detected(sup) and not snapshot
 
 
-def test_a_cycle_beside_a_blocked_task_is_unreachable_not_no_selectable(
-        tmp_path):
-    """`no_selectable` requires that nothing is blocked; a graph holding a
-    cycle AND a task behind a failed one is unreachable."""
+def test_a_cycle_beside_a_blocked_task_is_a_graph_fault(tmp_path):
+    """v0.46 R4.1: the run parks when everything open is dead or behind a dead
+    task. Two tasks that wait for each other are neither, so the graph is at
+    fault, and its first fault replans the approach."""
     plan = [_task("001", "failed"),
             _task("002", dependsOn=["001"]),
             _task("003", dependsOn=["004"]),
             _task("004", dependsOn=["003"])]
     sup = _supervisor(tmp_path, plan)
-    runner = attach_runner(sup, ScriptedRunner({
-        "worker": [_no_task_worker],
-        "review": [lambda s, p: _ok({"verdict": "verified"})]}))
-    snapshot = _park_recorder(sup)
+    runner = attach_runner(sup, ScriptedRunner({"worker": [_no_task_worker]}))
 
-    with pytest.raises(_Parked):
-        asyncio.run(sup._step_worker())
+    outcome = asyncio.run(sup._step_worker())
 
-    assert [e["kind"] for e in _detected(sup)] == ["unreachable"]
-    [ev] = _detected(sup)
-    assert ev["taskIds"] == ["001", "002"]
-    assert ev["blockedTaskIds"] == ["002"]
+    assert outcome == ("advance", "replan", "unschedulable_task_graph")
+    [fault] = [e for e in _events(sup) if e["type"] == "graph_fault"]
+    assert (fault["kind"], fault["cycleTaskIds"]) == ("cycle", ["003", "004"])
+    assert not _detected(sup)
     assert runner.phases_seen == []
-    assert snapshot["deadEnd"]["kind"] == "unreachable"
-    assert snapshot["deadEnd"]["tasks"] == ["001", "002"]
 
 
 # -- no dead end ------------------------------------------------------------

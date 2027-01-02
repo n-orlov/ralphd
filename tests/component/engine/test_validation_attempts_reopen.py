@@ -198,8 +198,8 @@ def test_an_exhausted_task_awaiting_validation_fails_with_an_event(tmp_path):
     assert moves and moves[-1]["newStatus"] == "failed"
     # with nothing actionable left, the failure routes to review
     # (`blocked_with_failures`), never to the stagnation guard
-    blocked = sup._unresolved_failures(sup.run.read_tasks())
-    assert [t["id"] for t in blocked] == ["046"]
+    sup._answered_exhausted = lambda: {(sup._approach, "046")}
+    assert sup._final_review_guard() == "blocked_with_failures"
 
 
 def test_an_already_resolved_exhausted_task_is_left_alone(tmp_path):
