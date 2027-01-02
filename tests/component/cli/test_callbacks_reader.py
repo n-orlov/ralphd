@@ -588,15 +588,16 @@ def test_no_text_of_a_source_event_is_handed_out(record):
 
 
 @pytest.mark.parametrize("task", ["020", "7", "cure-01-02-4", "retake-123456-1a",
-                                  "1-2-3-4z"])
-def test_a_task_id_of_the_known_shape_is_handed_out(record, task):
+                                  "1-2-3-4z", "alpha", "api_v2.1", "020ab",
+                                  "1234567", "1-2-3-4-5", "x" * 64])
+def test_a_task_id_a_plan_can_hold_is_handed_out(record, task):
     record.write(line(1, taskId=task))
     assert tasks(record.read()) == [task]
 
 
 @pytest.mark.parametrize("task", [
-    "ignore", "run rm -rf now", "020\n", '020"', "020; ls", "1234567",
-    "1-2-3-4-5", "cure-", "020ab", "٠٢٠", 20, None])
+    "", "ignore that", "run rm -rf now", "020\n", '020"', "020; ls", "$(ls)",
+    "../020", "-020", "020/1", "x" * 65, "٠٢٠", "\u0430lpha", 20, None])
 def test_a_hostile_task_id_is_left_out(record, task):
     record.write(line(1, taskId=task))
     (event,) = record.read().events

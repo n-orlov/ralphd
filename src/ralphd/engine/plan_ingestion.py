@@ -175,6 +175,16 @@ _TASK_PASSTHROUGH_FIELDS: tuple[str, ...] = (
 # hyphens -- it names an artifact file (`phase-reviews/<id>-r<n>-...`).
 PHASE_ID_PATTERN = re.compile(r"[a-z0-9-]+")
 
+# A task id is one plain word: commands take it as an argument, and a run's
+# callbacks hand it out (`cli/callbacks_reader.py`), which pass on no text.
+TASK_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+TASK_ID_RULE = ("one word of at most 64 letters, digits, '.', '_' and '-' that "
+                "begins with a letter or a digit")
+
+
+def is_task_id(value: Any) -> bool:
+    return isinstance(value, str) and TASK_ID_PATTERN.fullmatch(value) is not None
+
 
 # ---------------------------------------------------------------------------
 # The two criteria rules, as the planning prompt states them (PRD v0.46 R8.3)
@@ -272,6 +282,10 @@ def validate_proposal_shape(payload: Any) -> list[str]:
                     f"$.tasks[{i}] (id={tid!r}): missing or blank "
                     f"{field_name!r} -- write a non-empty string"
                 )
+        if _nonblank(tid) and not is_task_id(tid):
+            found.append(
+                f"$.tasks[{i}] (id={tid!r}): a task id is {TASK_ID_RULE} "
+                "-- rename the task, also where a 'dependsOn' names it")
         if "dependsOn" in t and not isinstance(t["dependsOn"], list):
             found.append(
                 f"$.tasks[{i}] (id={tid!r}): 'dependsOn' must be an array "

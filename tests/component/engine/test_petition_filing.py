@@ -17,7 +17,7 @@ import pytest
 
 from ralphd.cli.callbacks_reader import Position, read_run
 from ralphd.cli.callbacks_store import Run
-from ralphd.engine import petitions
+from ralphd.engine import petitions, plan_ingestion
 from tests.covers import covers
 from tests.parklib import ParkedRun, completing_worker, ok, reply, task
 
@@ -313,6 +313,20 @@ def test_the_supervisor_is_called_at_once_and_the_other_tasks_finish(run_of):
     assert run.statuses() == {
         "001": "petitioned", "002": "completed", "003": "completed"}
     assert run.wakes() == [("input_needed", "petition")]
+
+
+@pytest.mark.parametrize("tid", [
+    "alpha", "T1", "sweep-task", "api_v2.1", "021ab", "1234567", "x" * 64])
+def test_the_call_names_the_task_whatever_id_its_plan_gave_it(run_of, tid):
+    petitioner, other = task(tid), task("other")
+    plan = {"tasks": [{key: t[key] for key in ("id", "title", "successCriteria")}
+                      for t in (petitioner, other)]}
+    assert plan_ingestion.validate_proposal_shape(plan) == []
+    run = run_of(petitioner, other, script={
+        "worker": [_petitions(tid)], "review": [_dies]})
+    left(run)
+    assert run.statuses() == {tid: "petitioned", "other": "completed"}
+    assert petition_wakes(run) == [tid]
 
 
 # -- ids ------------------------------------------------------------------------

@@ -4654,6 +4654,9 @@ def steer_task_insert(run: "RunDir", task: dict) -> dict:
     task_id = task.get("id")
     if any(isinstance(t, dict) and t.get("id") == task_id for t in tasks):
         return {"inserted": False, "reason": "id already exists", "taskId": task_id}
+    if not plan_ingestion.is_task_id(task_id):
+        return {"inserted": False, "taskId": task_id,
+                "reason": f"a task id is {plan_ingestion.TASK_ID_RULE}"}
     new_task = dict(task)
     new_task["status"] = "pending"
     new_task["origin"] = TASK_ORIGIN_STEER
@@ -4967,6 +4970,10 @@ def steer_task_update(run: "RunDir", task_id: str, changes: dict,
     notes that already end with the exact separator + justification this
     function itself would append (so applying the rule twice is a no-op).
     """
+    if changes.get("id", task_id) != task_id and not plan_ingestion.is_task_id(
+            changes["id"]):
+        return {"updated": False, "taskId": task_id,
+                "reason": f"a task id is {plan_ingestion.TASK_ID_RULE}"}
     changes = dict(changes)
     target_status = changes.pop("status", None)
     status_result = None

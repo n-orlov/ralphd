@@ -74,6 +74,9 @@ iteration is to read the PRD and produce a task plan. You do NOT implement anyth
 }
 ```
 
+A task's `id` is one word of at most 64 letters, digits, `.`, `_` and `-` that
+begins with a letter or a digit; a proposal with any other id is refused.
+
 Do **not** give a task a `status` field — the harness initialises every task
 you propose to `pending` itself, unconditionally, and a proposal that tries
 to set one is rejected outright rather than honoured (a plan is a set of

@@ -6,8 +6,8 @@ that no other module opens it.
 **The wake-ups.** Each is one line of `events.jsonl` that the table below
 names, or the ending of a launch. The record is written inside the job, so
 nothing from it is handed on unchecked: types and reasons come from the fixed
-lists here, a task id must match `_TASK_ID`, and a time must parse and not lie
-in the future.
+lists here, a task id must be one word, as every plan's ids are
+(`is_task_id`), and a time must parse and not lie in the future.
 
 **The position** is the byte offset after the last complete line covered, the
 SHA-256 of that line and of the record's first line, and the number of launch
@@ -37,13 +37,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, BinaryIO
 
+from ..engine.plan_ingestion import is_task_id
 from ..engine.state import list_run_dir, open_in_run_dir, stat_dir_in_run_dir
 from .callbacks_store import Run
 
 # a longer line is skipped; a longer host.json is missing
 MAX_BYTES = 1024 * 1024
 _CHUNK = 64 * 1024
-_TASK_ID = re.compile(r"(cure-|retake-)?[0-9]{1,6}(-[0-9]{1,6}){0,3}[a-z]?")
 _QUESTION_ID = re.compile(r"[0-9a-f]{12}")
 # the values of a `state` event that end a launch
 _RECORD_ENDINGS = ("succeeded", "failed", "aborted", "exhausted")
@@ -87,7 +87,7 @@ def _park_reason(event: dict) -> str:
 
 def _task_of(event: dict) -> str | None:
     task = event.get("taskId")
-    return task if isinstance(task, str) and _TASK_ID.fullmatch(task) else None
+    return task if is_task_id(task) else None
 
 
 def _wakeup_of(event: dict) -> tuple[str, str | None, str | None] | None:

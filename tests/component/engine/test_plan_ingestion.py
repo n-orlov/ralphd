@@ -73,6 +73,15 @@ def test_a_task_missing_required_fields_is_named_by_position_and_id():
     assert all("001" in e for e in errors)
 
 
+@pytest.mark.parametrize("tid", [
+    "fix the docs", "a/b", "001\n", "-1", "x" * 65, "\u0661"])
+def test_a_task_id_is_one_plain_word(tid):
+    """Commands take the id as an argument and callbacks hand it out."""
+    (error,) = pi.validate_proposal_shape({"tasks": [_basic_task(tid)]})
+    assert repr(tid) in error
+    assert pi.TASK_ID_RULE in error
+
+
 def test_dependson_must_be_an_array():
     """GH #209 defect 3's residual extends this node rather than adding a
     sibling: `orderingOnly` is the same shape rule on the same field pair

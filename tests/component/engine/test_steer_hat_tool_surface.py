@@ -232,6 +232,17 @@ def test_task_insert_refuses_a_duplicate_id(tmp_path):
     assert len(run.read_tasks()["tasks"]) == 1
 
 
+def test_an_id_that_is_not_one_word_is_refused(tmp_path):
+    run = _run(tmp_path)
+    _write_tasks(run, [{"id": "041", "title": "t", "status": "pending"}])
+    inserted = steer_task_insert(run, {"id": "fix the docs", "title": "t",
+                                       "successCriteria": "do it"})
+    renamed = steer_task_update(run, "041", {"id": "fix the docs"}, False)
+    assert inserted["inserted"] is renamed["updated"] is False
+    assert "one word" in inserted["reason"] and "one word" in renamed["reason"]
+    assert [t["id"] for t in run.read_tasks()["tasks"]] == ["041"]
+
+
 def test_task_delete_removes_an_unreferenced_task(tmp_path):
     run = _run(tmp_path)
     _write_tasks(run, [{"id": "042", "title": "t", "status": "pending"}])

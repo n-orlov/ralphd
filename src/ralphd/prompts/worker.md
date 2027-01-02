@@ -91,7 +91,8 @@ immediately starts the next iteration.
    path, never as the way to write one on purpose.) Alongside whichever one
    of those you send, you may ALSO include `"proposed_tasks": [...]`, an optional array
    of new tasks (each shaped exactly like a task in a plan proposal —
-   `id`/`title`/`successCriteria`, `dependsOn` optional) — if, and only if,
+   `id`/`title`/`successCriteria`, `dependsOn` optional, the `id` one word of
+   letters, digits, `.`, `_` and `-`) — if, and only if,
    the task you were assigned this iteration turned out to be a SPLIT
    candidate: too big to finish as one task, but decomposable into smaller
    ones that still add up to it. The harness lints this the exact same way
