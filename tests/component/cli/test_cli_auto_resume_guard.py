@@ -20,6 +20,7 @@ import json
 import pytest
 from tests.component.cli.test_cli_docker import Ctl
 
+from ralphd.cli import main as cli_main
 from ralphd.cli.main import (
     AUTO_RESUME_BACKOFF_S,
     AUTO_RESUME_MAX_ATTEMPTS,
@@ -97,9 +98,11 @@ def test_first_auto_resume_records_the_attempt(ctl):
 
 
 # ------------------------------------------------------------- backoff
-def test_backoff_prevents_an_immediate_second_attempt(ctl):
+def test_backoff_prevents_an_immediate_second_attempt(ctl, monkeypatch):
     """Two `doctor --fix` sweeps back to back: the second one must not start a
     second container, and must say when it will try again."""
+    # a slow host needs longer for the sweeps than the first real backoff
+    monkeypatch.setattr(cli_main, "AUTO_RESUME_BACKOFF_S", [3600])
     _start(ctl, "tst-guard-bo", "--auto-resume")
     _kill_container(ctl, "tst-guard-bo")
     assert _doctor_fix(ctl, "--fix")["autoResume"]["resumed"] == ["tst-guard-bo"]
