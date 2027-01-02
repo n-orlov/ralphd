@@ -2257,25 +2257,31 @@ same `start` sent again says how far its request is.
 The launcher compares the number with the assignment's permit before each step: as it takes the request,
 before it writes `starting`, before it signals a lower epoch, as it arms, before it refuses a payload and
 before the spawn [`request_bound`]. Whatever else a step needs is read before that, so nothing comes between
-the comparison and the step. It compares once more as the last thing before any answer, a refusal and the
-answer to a `start` sent again included. A request that is not the current one ends there, whether it was
-replaced before it arrived or while the launcher carried it out: no step, no record and no answer. The
-connection goes on with the requests after it, and the `number` of an answer says which request it is to,
-so whoever replaces a request waits no longer for an answer to the older one. A permit that is absent,
-`revoked` or damaged makes no request current. A permit that cannot be read decides nothing:
-the request is `io_error`, and a waiting start is looked at again once per stop timeout.
+the comparison and the step. For a signal the launcher identifies the process first, then takes the
+authority lock, compares, and holds the lock until the signal is sent, so no worker replaces the permit in
+between. It compares once more as the last thing before any answer, a refusal and the answer to a `start`
+sent again included. A request that is not the current one ends there, whether it was replaced before it
+arrived or while the launcher carried it out: no step, no record and no answer. The connection goes on with
+the requests after it, and the `number` of an answer says which request it is to, so whoever replaces a
+request waits no longer for an answer to the older one. A permit that is absent, `revoked` or damaged makes
+no request current. A permit that cannot be read decides nothing: the request is `io_error`, and a waiting
+start is looked at again once per stop timeout.
 
 `start` writes `starting`, with the number and the stop timeout, which the record keeps in every later
 state, over a launcher's restart too. A `start` with a newer number takes over a `starting` record that has
 no engine of this launcher, and what waited for the older number is let go. The launcher then sends
-`SIGKILL` to every engine of a lower epoch of the run that it knows: its own children, and the process
-that holds the run's lock where the run dir's identity record names it. The request is armed once none of
-its lower children runs and it can take the run's lock. A payload that no engine can be handed is then
-`refused` (`invalid_payload`). Nothing waits for this inside a request: the reply says `armed` `false`,
-the launcher looks with its other looks, and every other request is served meanwhile. A holder of the
-lock that nothing identifies is not signalled, only waited for. When the lower epoch is not gone a stop
-timeout after the signal was sent, the reply says `reason` `predecessor_alive`, and the request tries
-again, the signal included, a stop timeout after each signal, until it is armed or no longer current.
+`SIGKILL` to every engine of a lower epoch of the run that it knows: its own children, and the process that
+holds the run's lock where the run dir's identity record names it. The request is armed once none of its
+lower children runs and it can take the run's lock. A payload that no engine can be handed is then `refused`
+(`invalid_payload`). Nothing waits for this inside a request: the reply says `armed` `false`, the launcher
+looks with its other looks, and every other request is served meanwhile. A holder of the lock that nothing
+identifies is not signalled, only waited for. The stop timeout runs only from a signal that was sent. While
+none was, because there is no identified process or sending to it failed, the reply has no `reason` and each
+look tries to send one. When the lower epoch is not gone a stop timeout after a sent signal, the reply says
+`reason` `predecessor_alive`, and the request tries again, the signal included, once per stop timeout, until
+it is armed or no longer current. A try whose signal is not sent keeps that pace and the `reason`. A try
+that sends no signal compares the number too, once per stop timeout, so a revoked or replaced request stops
+waiting while the lock is still held.
 
 What is armed or waiting is kept in the launcher's memory only. A launcher that starts again has none of
 it: a `commit` starts nothing, and the `starting` record is settled like any other.

@@ -36,7 +36,9 @@ request that is not the current one ends there, with no step, no record and no a
 for it is let go [``request_bound``]. ``start`` writes ``starting``, with the number and the
 stop timeout, sends ``SIGKILL`` to each engine of a lower epoch of the run, and is armed once none is
 there: its own lower children are ended and the run's lock can be taken. Nothing waits for that. Until
-then `poll` looks; a stop timeout after the signal the request says ``predecessor_alive`` and is tried
+then `poll` looks. A signal is sent under the authority lock, where the permit is compared, once the
+process it goes to is identified. Only a signal that was sent starts the stop timeout: until one was, each
+look tries to send it, and a stop timeout after one the request says ``predecessor_alive`` and is tried
 again, the signal included, once per stop timeout. ``commit`` starts the engine of an armed request, once. A
 ``start`` with a newer number takes over a ``starting`` record that has no engine of this launcher.
 What is armed or waited for is kept in memory alone.
@@ -108,6 +110,7 @@ import contextlib
 import dataclasses
 import fcntl
 import hashlib
+import math
 import os
 import signal
 import subprocess
@@ -255,9 +258,11 @@ class Start:
     about: dict[str, Any]  # `_ABOUT` and `NUMBERED_FIELDS`
     payload: str
     history: bool
-    due: float  # of the next try, on the launcher's clock: a stop timeout after the last one was made
-    tried: bool = False  # the lower epochs found were signalled, once or more
-    eager: bool = True  # within the first stop timeout: each `poll` looks whether it is gone
+    # of the next try, on the launcher's clock: a stop timeout after the last signal that was sent, or after
+    # the last try once ``predecessor_alive``; ``None`` while no signal was sent, so each `poll` tries
+    due: float | None = None
+    not_before: float = -math.inf  # after something that could not be read: no `poll` looks before
+    compare: float = -math.inf  # of the next comparison of the permit at a try that sent no signal
     look: bool = False  # the next `poll` looks, after a signal
     alive: bool = False  # ``predecessor_alive``
     armed: bool = False
@@ -437,8 +442,8 @@ class Launcher:
                 except NotCurrent:  # let go
                     continue
                 except (OSError, UnreadableRecord, LauncherRefused):
-                    start.eager = start.look = False
-                    start.due = self.clock.monotonic() + start.about["stop_timeout_seconds"]
+                    start.look = False
+                    start.not_before = self.clock.monotonic() + start.about["stop_timeout_seconds"]
 
     def _root(self, request: Mapping[str, Any]) -> dict[str, Any]:
         """Say which run root this is; a worker of another one is refused [``run_root_binding``]."""
@@ -877,23 +882,38 @@ class Launcher:
             return False  # not the process this launcher started
         return self._send(pid, identity["start_time"], END_SIGNAL)
 
-    def _send(self, pid: int, start_time: int | None, number: int) -> bool:
-        """Send the signal `number` to the process `pid`, if it is still the one of `start_time`."""
+    def _send(
+        self,
+        pid: int,
+        start_time: int | None,
+        number: int,
+        hold: Callable[[], contextlib.AbstractContextManager[Any]] = contextlib.nullcontext,
+    ) -> bool:
+        """Send the signal `number` to the process `pid`, if it is still the one of `start_time`; whether
+        it was sent. `hold` is entered once the process is identified and is left after the signal's
+        syscall; what it raises leaves the signal unsent."""
+        handle = None
         try:
-            if not seam.enabled("pidfd_signal"):
-                os.kill(pid, number)
-                return True
-            handle = os.pidfd_open(pid)
-            try:
-                # read after the pidfd was opened: the same start time is the same process
-                if engine_records.proc_start_time(pid) != start_time:
+            if seam.enabled("pidfd_signal"):
+                try:
+                    handle = os.pidfd_open(pid)
+                    # read after the pidfd was opened: the same start time is the same process
+                    if engine_records.proc_start_time(pid) != start_time:
+                        return False
+                except OSError:
                     return False
-                signal.pidfd_send_signal(handle, number)
-            finally:
+            with hold():
+                try:
+                    if handle is None:
+                        os.kill(pid, number)
+                    else:
+                        signal.pidfd_send_signal(handle, number)
+                except OSError:
+                    return False
+            return True
+        finally:
+            if handle is not None:
                 os.close(handle)
-        except OSError:
-            return False
-        return True
 
     def _effects(self, assignment: str) -> dict[str, dict[str, Any]]:
         """The assignment's effect records by command id; `UnreadableRecord` when one cannot be read."""
@@ -1100,17 +1120,25 @@ class Launcher:
 
     def _require_current(self, about: Mapping[str, Any]) -> Permit:
         """Immediately before a step of a request, with nothing left to read for it: the assignment's
-        permit, where the request of `about` is the current one (P.5.7) [``request_bound``]. Else
-        `NotCurrent`: the request ends there, and what waited for it is let go. `UnreadableRecord` where
-        the permit was not read."""
+        permit, where the request of `about` is the current one (`_while_current`)."""
+        with self._while_current(about) as permit:
+            return permit
+
+    @contextlib.contextmanager
+    def _while_current(self, about: Mapping[str, Any]) -> Iterator[Permit]:
+        """The assignment's permit, where the request of `about` is the current one (P.5.7)
+        [``request_bound``], with the authority lock held while the block runs: no worker replaces the
+        permit meanwhile. Else `NotCurrent`: the request ends there, and what waited for it is let go.
+        `UnreadableRecord` where the permit was not read."""
         with self.authority.locked() as held:
             permit = held.permit(about["run"], about["epoch"], about["assignment"])
-        if (
-            permit is not None
-            and permit.state != "revoked"
-            and (permit.number == about["number"] or not seam.enabled("request_bound"))
-        ):
-            return permit
+            if (
+                permit is not None
+                and permit.state != "revoked"
+                and (permit.number == about["number"] or not seam.enabled("request_bound"))
+            ):
+                yield permit
+                return
         start = self.starts.get(about["assignment"])
         if start is not None and start.about["number"] == about["number"]:
             del self.starts[about["assignment"]]
@@ -1134,29 +1162,33 @@ class Launcher:
             self.starts.pop(assignment, None)  # lets go whatever waited for the older
         start = self.starts.get(assignment)
         if start is None:
-            due = self.clock.monotonic() + about["stop_timeout_seconds"]
-            start = self.starts[assignment] = Start(about, payload, history, due)
+            start = self.starts[assignment] = Start(about, payload, history)
             self._kill_lower(start)
             self._ready(start)
         return self._read(assignment)
 
     def _go_on(self, start: Start) -> None:
         """A look of `poll` at a start that is not armed."""
-        due = self.clock.monotonic() >= start.due
-        if not (due or start.eager or start.look):
+        now = self.clock.monotonic()
+        expired = start.due is not None and now >= start.due
+        if now < start.not_before or (start.alive and not (expired or start.look)):
             return
         start.look = False
-        if self._ready(start) or not due:
+        if self._ready(start):
             return
-        # not gone within the stop timeout after the signal: said, and tried again once per stop timeout
-        start.alive, start.eager = start.tried, False
+        if expired:
+            # not gone a stop timeout after a signal: said, and tried again once per stop timeout
+            start.alive, start.due = True, now + start.about["stop_timeout_seconds"]
+        elif start.due is not None:
+            return
         self._kill_lower(start)
-        start.look = True
 
     def _kill_lower(self, start: Start) -> None:
         """Send ``SIGKILL`` to each engine of a lower epoch of the run: a child of this launcher, or
-        the identified holder of the run's lock. The stop timeout runs from the last one sent.
-        `NotCurrent` where the request is not the current one any more, and no more is sent."""
+        the identified holder of the run's lock. The stop timeout runs from the last one that was sent;
+        one that was not sent leaves it as it was. Each signal is sent only while the request is the
+        current one: `NotCurrent` where it is not, and no more is sent. A try that sends none compares
+        too, once per stop timeout, so a request that was refused or replaced waits no longer."""
         run, epoch = start.about["run"], start.about["epoch"]
         marker = self._marker()
         lower = {
@@ -1167,12 +1199,15 @@ class Launcher:
         holder = self._engine_on_lock(self._run_dir(run))
         if holder is not None and holder["marker"] == marker and holder["epoch"] < epoch:
             lower[holder["pid"]] = holder["start_time"]
-        self._require_current(start.about)  # also where there is none to kill
+        sent = False
         for pid, start_time in lower.items():
-            self._require_current(start.about)  # before it kills each lower epoch
-            self._send(pid, start_time, signal.SIGKILL)
-        start.tried = True
-        start.due = self.clock.monotonic() + start.about["stop_timeout_seconds"]
+            # compared before it kills each lower epoch, the authority lock held until the signal is sent
+            if self._send(pid, start_time, signal.SIGKILL, lambda: self._while_current(start.about)):
+                start.due = self.clock.monotonic() + start.about["stop_timeout_seconds"]
+                start.look = sent = True
+        if not sent and self.clock.monotonic() >= start.compare:
+            start.compare = self.clock.monotonic() + start.about["stop_timeout_seconds"]
+            self._require_current(start.about)
 
     def _ready(self, start: Start) -> bool:
         """Arm the start if no engine of a lower epoch is there: no lower child of this launcher runs,

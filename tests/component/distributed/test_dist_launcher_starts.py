@@ -7,6 +7,7 @@ permit that the worker writes before it asks is written by the test.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import errno
 import json
 import math
@@ -21,7 +22,7 @@ import pytest
 
 from ralphd.dist.launcher.launcher import Child, Launcher, spawn_engine, state_path
 from ralphd.dist.launcher.server import serve
-from ralphd.dist.lock import try_lock
+from ralphd.dist.lock import try_lock, try_lock_file
 from ralphd.dist.protocol import authority_dir, codec, engine_records, launcher_wire
 from ralphd.dist.protocol.authority_dir import AuthorityDir
 from ralphd.dist.protocol.durable import Filesystem
@@ -251,12 +252,14 @@ def test_a_request_that_is_replaced_ends_at_its_next_step_without_an_answer(root
     signals: list[int] = []
     replace = lambda state="asked": permit(root, 2, state)
 
-    def signalled(handle, number):
-        signals.append(number)
+    def sending(*args, send=launcher._send):
+        sent = send(*args)
         if step in ("arm", "answer"):  # replaced once the lower epoch is signalled
             replace()
+        return sent
 
-    monkeypatch.setattr(signal, "pidfd_send_signal", signalled)
+    monkeypatch.setattr(signal, "pidfd_send_signal", lambda handle, number: signals.append(number))
+    monkeypatch.setattr(launcher, "_send", sending)
     permit(root, 1)
 
     if step == "taken":
@@ -430,11 +433,13 @@ def test_a_request_replaced_between_two_signals_sends_no_second_one(root, monkey
     launcher.children["a-0"] = Child(process, lower[os.getppid()], "install-1", "", math.inf, "run-1", 2)
     signals: list[int] = []
 
-    def signalled(handle, number):
-        signals.append(number)
+    def sending(*args, send=launcher._send):
+        sent = send(*args)
         permit(root, 2, epoch=3)
+        return sent
 
-    monkeypatch.setattr(signal, "pidfd_send_signal", signalled)
+    monkeypatch.setattr(signal, "pidfd_send_signal", lambda handle, number: signals.append(number))
+    monkeypatch.setattr(launcher, "_send", sending)
     permit(root, 1, epoch=3)
 
     assert ask(launcher, start(epoch=3)) is None
@@ -632,22 +637,246 @@ def test_the_stop_timeout_runs_from_the_signal_and_not_from_before_it(root, monk
     held.release()
 
 
-def test_a_lower_epoch_that_was_never_signalled_is_not_said_to_have_outlived_its_signal(root, monkeypatch) -> None:
-    clock, fs = FakeClock(), Hooked()
-    launcher = opened(root, clock=clock, fs=fs)
+# ---- a signal and the request it is sent for --------------------------------------------------------
+
+
+def lower_holder(launcher: Launcher, monkeypatch) -> list[int]:
+    """This process stands for the identified engine of a lower epoch; the signals that reach it."""
+    monkeypatch.setattr(launcher, "_engine_on_lock", lambda run_dir: {
+        "marker": "install-1", "epoch": 1, "pid": os.getpid(),
+        "start_time": engine_records.proc_start_time(os.getpid()),
+    })
+    signals: list[int] = []
+    monkeypatch.setattr(signal, "pidfd_send_signal", lambda handle, number: signals.append(number))
+    return signals
+
+
+def lower_child(launcher: Launcher, monkeypatch) -> list[int]:
+    """This process stands for a lower child of the launcher that does not end."""
+    launcher.children["a-0"] = Child(
+        types.SimpleNamespace(pid=os.getpid(), poll=lambda: None),
+        engine_records.proc_start_time(os.getpid()), "install-1", "", math.inf, "run-1", 1,
+    )
+    signals: list[int] = []
+    monkeypatch.setattr(signal, "pidfd_send_signal", lambda handle, number: signals.append(number))
+    return signals
+
+
+def authority_is_free(root: Path) -> bool:
+    lock = try_lock_file(os.path.join(AuthorityDir(root).path, authority_dir.LOCK_FILE))
+    if lock is not None:
+        lock.release()
+    return lock is not None
+
+
+@pytest.mark.parametrize("lower", [lower_holder, lower_child])
+@pytest.mark.parametrize("during", ["pidfd_open", "proc_start_time"])
+@pytest.mark.parametrize("state", ["asked", "revoked"])
+def test_a_request_replaced_while_the_process_is_identified_sends_no_signal(
+    root, monkeypatch, lower, during: str, state: str
+) -> None:
+    launcher = opened(root)
+    signals = lower(launcher, monkeypatch)
     held = try_lock(str(root / "run-1"))
     permit(root, 1, **SECOND)
-    fs.at = ("rename", state_path(root, "a-2"))  # `starting` is written, then the permit cannot be read
-    fs.hook = lambda: setattr(fs, "failing", AuthorityDir(root).path_of(authority_dir.PERMIT, SECOND))
-    assert ask(launcher, start(**SECOND)) == {"ok": False, "reason": "io_error"}
-    fs.failing = None
+    module = os if during == "pidfd_open" else engine_records
+    real, sending, replaced = getattr(module, during), [], []
+
+    def identifying(pid, *args):
+        value = real(pid, *args)
+        if sending and not replaced:
+            assert authority_is_free(root)  # or the worker could not write the permit
+            replaced.append(pid)
+            permit(root, 2 if state == "asked" else 1, state, **SECOND)
+        return value
+
+    def send(*args, send=launcher._send):
+        sending.append(args[0])
+        return send(*args)
+
+    monkeypatch.setattr(module, during, identifying)
+    monkeypatch.setattr(launcher, "_send", send)
+
+    assert ask(launcher, start(**SECOND)) is None
+
+    assert replaced == [os.getpid()] and signals == [] and launcher.starts == {}
+    assert (record_of(root, "a-2")["state"], record_of(root, "a-2")["number"]) == ("starting", 1)
+    held.release()
+
+
+@pytest.mark.parametrize("lower", [lower_holder, lower_child])
+def test_the_permit_is_compared_and_the_signal_sent_under_one_hold_of_the_authority_lock(
+    root, monkeypatch, lower
+) -> None:
+    fs = Hooked()
+    launcher = opened(root, fs=fs)
+    lower(launcher, monkeypatch)
+    held = try_lock(str(root / "run-1"))
+    permit(root, 1, **SECOND)
+    events: list[str] = []
+    locked = launcher.authority.locked
+
+    @contextlib.contextmanager
+    def noting():
+        with locked() as holding:
+            events.append("locked")
+            real = holding.permit
+            holding.permit = lambda *names: events.append("permit") or real(*names)
+            yield holding
+        events.append("unlocked")
+
+    monkeypatch.setattr(launcher.authority, "locked", noting)
+    monkeypatch.setattr(
+        signal, "pidfd_send_signal",
+        lambda handle, number: events.append("signal" if not authority_is_free(root) else "signal without the lock"),
+    )
+
+    assert ask(launcher, start(**SECOND)) == answer()
+
+    at = events.index("signal")
+    assert events[at - 2 : at + 2] == ["locked", "permit", "signal", "unlocked"]
+    assert authority_is_free(root)
+    held.release()
+
+
+# ---- a signal that is not sent ----------------------------------------------------------------------
+
+
+def refusing(monkeypatch, failure: str) -> list[str]:
+    """Make the delivery of a signal fail at `failure`, until the list is emptied."""
+    failing = [failure]
+
+    def failed(name, real, error):
+        def call(*args):
+            if name in failing:
+                if error is None:
+                    return -1  # the pid is another process's now
+                raise error
+            return real(*args)
+
+        return call
+
+    monkeypatch.setattr(os, "pidfd_open", failed("pidfd_open", os.pidfd_open, OSError(errno.EMFILE, "files")))
+    monkeypatch.setattr(
+        signal, "pidfd_send_signal",
+        failed("syscall", signal.pidfd_send_signal, PermissionError(errno.EPERM, "denied")),
+    )
+    return failing
+
+
+@pytest.mark.parametrize("failure", ["pidfd_open", "syscall", "another_process", "unidentified_holder"])
+def test_without_a_signal_that_was_sent_nothing_is_said_to_have_outlived_it(
+    root, monkeypatch, failure: str
+) -> None:
+    clock = FakeClock()
+    launcher = opened(root, clock=clock)
+    signals = lower_holder(launcher, monkeypatch)
+    failing = refusing(monkeypatch, failure)
+    holder = launcher._engine_on_lock
+    if failure == "unidentified_holder":
+        monkeypatch.setattr(launcher, "_engine_on_lock", lambda run_dir: None if failing else holder(run_dir))
+    elif failure == "another_process":
+        stale = dict(holder(None), start_time=-1)
+        monkeypatch.setattr(launcher, "_engine_on_lock", lambda run_dir: stale if failing else holder(run_dir))
+    held = try_lock(str(root / "run-1"))
+    permit(root, 1, **SECOND)
+    waiting, alive = answer(), answer(reason="predecessor_alive")
+
+    assert ask(launcher, start(**SECOND)) == waiting
+    for _ in range(3):  # the timeout passes again and again
+        clock.advance(TIMEOUT)
+        launcher.poll()
+        assert ask(launcher, start(**SECOND)) == waiting and signals == []
+
+    failing.clear()
+    launcher.poll()  # the next look sends it: no stop timeout is waited for
+    assert signals == [signal.SIGKILL]
+    clock.advance(TIMEOUT - 1)  # which runs from this signal
+    launcher.poll()
+    assert ask(launcher, start(**SECOND)) == waiting and len(signals) == 1
+    clock.advance(1)
+    launcher.poll()
+    assert ask(launcher, start(**SECOND)) == alive and len(signals) == 2
+    held.release()
+
+
+@pytest.mark.parametrize("state", ["asked", "revoked"])
+@pytest.mark.parametrize("signalled", [False, True])
+def test_a_waiting_request_that_no_signal_goes_out_for_is_let_go_once_refused_or_replaced(
+    root, monkeypatch, signalled: bool, state: str
+) -> None:
+    clock = FakeClock()
+    launcher = opened(root, clock=clock)
+    signals = lower_holder(launcher, monkeypatch)
+    holder = launcher._engine_on_lock(None)
+    if not signalled:
+        holder = None
+    monkeypatch.setattr(launcher, "_engine_on_lock", lambda run_dir: holder)
+    held = try_lock(str(root / "run-1"))
+    permit(root, 1, **SECOND)
+    assert ask(launcher, start(**SECOND)) == answer()
+    holder = None  # from here on nothing identifies what holds the lock
+    permit(root, 2 if state == "asked" else 1, state, **SECOND)
 
     clock.advance(TIMEOUT)
-    launcher.poll()  # the first look that gets as far as a signal
+    launcher.poll()
+
+    assert launcher.starts == {} and len(signals) == signalled
+    assert ask(launcher, start(**SECOND)) is None
+    held.release()
+
+
+def test_a_retry_that_is_not_sent_keeps_the_cadence_and_the_reason(root, monkeypatch) -> None:
+    clock = FakeClock()
+    launcher = opened(root, clock=clock)
+    signals = lower_holder(launcher, monkeypatch)
+    held = try_lock(str(root / "run-1"))
+    permit(root, 1, **SECOND)
+    alive = answer(reason="predecessor_alive")
     assert ask(launcher, start(**SECOND)) == answer()
+    tries: list[float] = []
+
+    def denied(handle, number):
+        tries.append(clock.monotonic())
+        raise PermissionError(errno.EPERM, "denied")
+
+    monkeypatch.setattr(signal, "pidfd_send_signal", denied)
+    first = clock.monotonic()
+    for seconds in (TIMEOUT - 1, 1, 0, TIMEOUT - 1, 1, TIMEOUT):
+        clock.advance(seconds)
+        launcher.poll()
+        launcher.poll()
+
+    assert tries == [first + TIMEOUT, first + 2 * TIMEOUT, first + 3 * TIMEOUT]
+    assert signals == [signal.SIGKILL] and ask(launcher, start(**SECOND)) == alive
+    held.release()
     clock.advance(TIMEOUT)
     launcher.poll()
-    assert ask(launcher, start(**SECOND)) == answer(reason="predecessor_alive")
+    assert ask(launcher, start(**SECOND)) == answer(armed=True)
+
+
+def test_a_permit_unread_after_a_signal_is_looked_at_a_timeout_later_and_the_signal_counts(root, monkeypatch) -> None:
+    clock, fs = FakeClock(), Hooked()
+    launcher = opened(root, clock=clock, fs=fs)
+    signals = lower_holder(launcher, monkeypatch)
+    permit(root, 1, **SECOND)
+    held = try_lock(str(root / "run-1"))
+    assert ask(launcher, start(**SECOND)) == answer()
+
+    clock.advance(TIMEOUT - 1)
+    held.release()  # the look gets as far as the permit, which it cannot read
+    fs.failing = AuthorityDir(root).path_of(authority_dir.PERMIT, SECOND)
+    launcher.poll()
+    held = try_lock(str(root / "run-1"))
+    fs.failing = None
+    assert len(signals) == 1
+
+    clock.advance(TIMEOUT - 1)
+    launcher.poll()
+    assert ask(launcher, start(**SECOND)) == answer() and len(signals) == 1  # not looked at yet
+    clock.advance(1)  # the next look, a stop timeout after the unread one
+    launcher.poll()
+    assert ask(launcher, start(**SECOND)) == answer(reason="predecessor_alive") and len(signals) == 2
     held.release()
 
 
@@ -662,9 +891,8 @@ def test_a_holder_that_nothing_identifies_is_waited_for_and_not_signalled(root, 
     assert ask(launcher, start(**SECOND)) == answer()
     clock.advance(TIMEOUT)
     launcher.poll()
-    assert ask(launcher, start(**SECOND)) == answer(reason="predecessor_alive")
+    assert ask(launcher, start(**SECOND)) == answer()  # no signal, so none is outlived
     held.release()
-    clock.advance(TIMEOUT)
     launcher.poll()
 
     assert ask(launcher, start(**SECOND)) == answer(armed=True)
@@ -704,7 +932,7 @@ async def test_an_armed_start_and_a_waiting_one_hold_up_no_other_request(root) -
     assert ask(launcher, commit(run="run-3", assignment="a-3")) == answer()
     clock.advance(TIMEOUT)
     launcher.poll()
-    assert ask(launcher, start(run="run-2", assignment="a-2", epoch=2)) == answer(reason="predecessor_alive")
+    assert ask(launcher, start(run="run-2", assignment="a-2", epoch=2)) == answer()  # nothing was signalled
     assert ask(launcher, start()) == answer(armed=True)
     assert len(spawns.argvs) == 1
     held.release()
