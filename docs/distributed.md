@@ -1480,8 +1480,9 @@ nothing it knows of is owed.
 
 At a worker's start, before its handling of unfinished commands, and again before each inventory, its
 records are completed from the directory [`authority_completes_records`], and doing it again changes
-nothing. An assignment stored there without a record of the worker's gets its `pending` record, from the
-payload, digest, issue stamp and identity that the one write holds. An abort's refusal whose permit was
+nothing. It needs no launcher: an inventory that fails because the launcher cannot be reached, or is on
+another run root, completes them too.
+An assignment stored there without a record of the worker's gets its `pending` record, from the payload, digest, issue stamp and identity that the one write holds. An abort's refusal whose permit was
 never consumed (the permit was read or is really absent, and is not `consumed`) is answered `aborted`: the
 command's log becomes `done` with that answer, its `begin` written or not, also of an assignment that the
 worker never received or whose record the refusal's own stop has finished, and no `begin` of it is marked
@@ -2338,8 +2339,10 @@ from `backoff_base` to `backoff_ceiling`; a start is idempotent. A cut link take
 ### The scan and the hello
 
 Before each `hello` the worker scans (`ralphd.dist.worker.scan`). The scan holds the worker's serializer
-from its first query until the hello is sent. It first opens a new connection to the launcher and checks
-its run root. A launcher on another run root is asked nothing: the scan fails with the result
+from before its first query until the hello is sent. It first
+[completes the records](#records-completed-from-the-directory) from the authority directory, which needs no
+launcher. It then opens a new connection to the launcher and checks its run root, also where that completion
+failed. A launcher on another run root is asked nothing: the scan fails with the result
 `launcher_mismatch`, so the controller does not count the node eligible. It then reads the launcher's answer to `query` for every
 assignment record, and for every directory of the run root that it has no record of, so it reads locks
 only through the launcher. Then it reads again, until two successive reads agree. It also reads again,

@@ -24,11 +24,12 @@ from ralphd.testing.distfake import needs
 
 needs.require_websockets()
 
-from ralphd.dist.protocol import authority_dir, codec
+from ralphd.dist.protocol import authority_dir, codec, durable, engine_records, launcher_wire
 from ralphd.dist.protocol.authority_dir import AuthorityDir
 from ralphd.dist.worker import start as worker_start
 from ralphd.dist.worker.commands import Commands
 from ralphd.dist.worker.launch import Launches
+from ralphd.dist.worker.launcher_client import LauncherClient
 from ralphd.dist.worker.records import ABORTED_REPLY, ScanFailed, WorkerRecords
 from ralphd.dist.worker.scan import Scanner
 from ralphd.testing.distfake import manifests
@@ -38,6 +39,7 @@ from ralphd.testing.distfake.fs import PowerLossFilesystem
 from ralphd.testing.distfake.launcher_answers import ScriptedLauncher
 from tests.component.distributed import journalled
 from tests.component.distributed import test_permit as permits
+from tests.component.distributed.test_dist_admin import short  # noqa: F401 - a fixture
 from tests.component.distributed.test_dist_worker_pace import syncs_not_made
 from tests.event_wait import wait_for_event_async
 
@@ -839,8 +841,8 @@ AT_START = ("worker_first", "launcher_first")
 ABORTED = dict(ABORTED_REPLY)
 
 
-async def inventory(node: Node) -> tuple[str | None, dict]:
-    """Why the scan of a new `hello` failed, and the `hello`."""
+async def inventory(node: Node, bind: Callable[[], Awaitable[None]] | None = None) -> tuple[str | None, dict]:
+    """Why the scan of a new `hello` failed, and the `hello`. `bind` takes the place of the launcher's."""
     launcher = ScriptedLauncher()
     sent: list[str] = []
 
@@ -848,7 +850,7 @@ async def inventory(node: Node) -> tuple[str | None, dict]:
         sent.append(message)
 
     scanner = Scanner(
-        store=node.records, bind=launcher.bind, query=launcher.query, run_root=node.tmp_path / "runs",
+        store=node.records, bind=bind or launcher.bind, query=launcher.query, run_root=node.tmp_path / "runs",
         node="node-a", identity="inst-a", clock=node.clock,
     )
     failed = (await scanner.hello(1, keep)).failed
@@ -1268,6 +1270,86 @@ async def test_an_abort_of_an_assignment_never_received_is_answered_from_its_ref
     assert (held["state"], held["reply"]) == ("done", ABORTED)
     assert [one["command"] for one in hello["entries"] if one["entry"] == "orphan_command"] == [held]
     assert node.records.assignment(NEW["assignment"]) is None
+
+
+def unbound(node: Node, place: Path, how: str) -> Callable[[], Awaitable[None]]:
+    """The `bind` of the product's client to a launcher that is not there, or that is on another run root,
+    or that takes the connection and says nothing, or something else."""
+    socket = Path(place) / "l"
+    durable.write_record(engine_records.run_root_marker_path(node.tmp_path / "runs"), {"identity": "inst-a"})
+    client = LauncherClient(socket_path=socket, run_root=node.tmp_path / "runs", identity="inst-a")
+    if how == "not_there":
+        return client.bind
+    reply = {
+        "other_root": launcher_wire.line_of({"ok": False, "reason": "launcher_mismatch"}),
+        "no_answer": b"",
+        "no_message": b"?\n",
+    }[how]
+
+    async def answer(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        await reader.readline()
+        writer.write(reply)
+        writer.close()
+
+    async def bind() -> None:
+        async with await asyncio.start_unix_server(answer, str(socket)):
+            try:
+                await client.bind()
+            finally:
+                await client.close()
+
+    return bind
+
+
+UNBOUND = {"not_there": "failed", "other_root": "launcher_mismatch", "no_answer": "failed", "no_message": "failed"}
+
+
+@pytest.mark.parametrize("how", UNBOUND)
+async def test_an_inventory_completes_the_records_though_its_launcher_cannot_be_bound(
+    tmp_path, short, how: str  # noqa: F811
+) -> None:
+    """Each stored write reaches the records without a launcher; the `hello` is its header only."""
+    node = await node_of(tmp_path)
+    node.restart()
+    await start(node)  # before anything is refused: the worker then runs on
+    await node.records.refuse("abort", RUN, 1, ID, "abort", command="c-1", binding=BINDING)
+    node.held(lambda held: held.assign(NEW))
+    assert node.records.command("c-1") is None and node.permit(RUN, ID)[0] != "consumed"
+    bind = unbound(node, short, how)
+
+    failed, hello = await inventory(node, bind)
+
+    assert failed is not None and (hello["scan"], hello["entries"]) == (UNBOUND[how], [])
+    held = node.records.command("c-1")
+    assert held is not None and (held["state"], held["reply"], held["binding"]) == ("done", ABORTED, BINDING)
+    assert node.records.assignment(NEW["assignment"])["state"] == "pending"
+    before = files_of(node)
+    await inventory(node, bind)
+    assert files_of(node) == before
+    failed, hello = await inventory(node)
+    assert failed is None
+    assert_abort_answered(node, hello)
+
+
+@pytest.mark.parametrize("how", UNBOUND)
+async def test_an_inventory_without_its_launcher_names_the_file_that_cannot_be_read_too(
+    tmp_path, short, how: str  # noqa: F811
+) -> None:
+    """And completes what the other files say."""
+    node = await node_of(tmp_path)
+    node.held(lambda held: held.assign(NEW))
+    await node.records.refuse("stop", RUN, 1, ID, "copy")
+    path = Path(node.authority.path_of(authority_dir.REFUSAL, NAMES))
+    repair = _damaged(path)
+    node.restart()
+
+    failed, hello = await inventory(node, unbound(node, short, how))
+
+    assert str(path) in failed and "launcher" in failed
+    assert (hello["scan"], hello["entries"]) == (UNBOUND[how], [])
+    assert node.records.assignment(NEW["assignment"])["state"] == "pending"
+    repair()
+    assert (await inventory(node))[0] is None
 
 
 async def test_what_a_refusal_owes_is_taken_up_again_before_an_inventory(tmp_path) -> None:

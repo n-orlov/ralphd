@@ -1,15 +1,15 @@
 """The scan a worker makes before each `hello`, and the manifest it builds from it (PRD P.6).
 
-A scan holds the worker's serializer from its first query until its hello is sent. Before anything
-else it binds the launcher (``ralphd.dist.worker.launcher_client``): a launcher on another run root is
-asked nothing, and the scan fails as ``launcher_mismatch``. Then the records are completed from the
-authority directory (PRD P.6), whose lock is let go before the launcher is asked anything. It then asks the
-launcher for every assignment record's state with the run's lock, and for the lock of every run dir
-it has no record of, then asks again, until two successive reads agree. It reads again however well
-they agree while a `live` state meets a free lock, or a `starting` one a holder nothing identifies
-[``scan_until_stable``]. `SCAN_READS` reads that never settle fail the scan, as does a record or a
-launcher answer that cannot be read. A failed scan's hello is its header only
-[``failed_scan_header_only``].
+A scan holds the worker's serializer from before its first query until its hello is sent. Before anything
+else the records are completed from the authority directory (PRD P.6), whatever the launcher is or says;
+the directory's lock is let go before the launcher is asked anything. Then the scan binds the launcher
+(``ralphd.dist.worker.launcher_client``), also where that completion failed: a launcher on another run
+root is asked nothing, and the scan fails as ``launcher_mismatch``. It then asks the launcher for every
+assignment record's state with the run's lock, and for the lock of every run dir it has no record of,
+then asks again, until two successive reads agree. It reads again however well they agree while a `live`
+state meets a free lock, or a `starting` one a holder nothing identifies [``scan_until_stable``].
+`SCAN_READS` reads that never settle fail the scan, as does a record or a launcher answer that cannot be
+read. A failed scan's hello is its header only [``failed_scan_header_only``].
 
 Every held lock that is not the worker's own identified engine goes into the evidence log as it is
 read [``log_every_foreign_lock``], but for an unidentified holder of a run that is `starting`. It is
@@ -87,6 +87,10 @@ def _is_engine_of(holder: Mapping[str, Any], record: Mapping[str, Any]) -> bool:
     return (holder["assignment"], holder["epoch"]) == (record["assignment"], record["epoch"])
 
 
+def _also(failed: str | None, why: str) -> str:
+    return why if failed is None else f"{failed}; {why}"
+
+
 class Scanner:
     def __init__(
         self,
@@ -126,15 +130,19 @@ class Scanner:
     async def _scan(self, scan: Scan, attempt: int) -> Scanned:
         snapshot = read = failed = None
         result = "failed"
+        try:  # first, and without the launcher: the records say what the authority directory's writes said
+            scan.complete()
+        except ScanFailed as exc:
+            failed = str(exc)
         try:
             await self.bind()
-            scan.complete()  # first: the records say what the authority directory's writes said
-            snapshot = scan.snapshot()
-            read, failed = await self._until_stable(scan, snapshot)
+            if failed is None:
+                snapshot = scan.snapshot()
+                read, failed = await self._until_stable(scan, snapshot)
         except LauncherMismatch as exc:
-            failed, result = str(exc), "launcher_mismatch"
+            failed, result = _also(failed, str(exc)), "launcher_mismatch"
         except (OSError, EOFError, codec.CodecError) as exc:  # of `bind`
-            failed = f"the launcher cannot be reached: {exc}"
+            failed = _also(failed, f"the launcher cannot be reached: {exc}")
         except ScanFailed as exc:
             failed = str(exc)
         entries: list[dict[str, Any]] = []
