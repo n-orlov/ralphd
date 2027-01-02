@@ -347,7 +347,7 @@ def _require_format_of_a_drained(records):
 def _number_a_request(records):
     # it numbers requests in an authority directory, which holds the assignment already
     root = Path(records.state_dir).parent / "runs"
-    root.mkdir(mode=0o700)
+    root.mkdir(mode=0o700, exist_ok=True)  # a test that runs every write may have made it
     with AuthorityDir(root).locked() as held:
         held.assign(FRAME)
     records.authority = AuthorityDir(root, fs=records.fs)
