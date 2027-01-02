@@ -1632,7 +1632,7 @@ digest of all its parts (`seal`), and nothing is assumed for a part that is gone
 When a findings park was already released and its entry is damaged, the judge is
 asked again. A directory under `approaches/` decides nothing either: without the
 entry of an answer that chose a replan, a restart archives nothing and goes on in
-the approach that `status.json` names. `exhausted`, `releasedPark`, `graphReplan`, `progressGrants`, `planningStep` or `graphFaultApproaches` in a wrong
+the approach that `status.json` names. `exhausted`, `settledRulings`, `graphReplan`, `progressGrants`, `planningStep` or `graphFaultApproaches` in a wrong
 shape counts as missing. A park that a restart finds goes on waiting like any other, a
 park an older engine wrote with an `expiresAt` in the past included: only an answer (or a ruling that lets a stuck plan go on, or `abort`) ends it. Four `awaiting_input` parks carry no findings and
 never expire: the commit-secret park (`kind: secret`, §4.6), the petition hold
@@ -5556,9 +5556,11 @@ progress budget is the next to run, only a ruling on it ends the park. Findings,
 parks stay: a ruling is applied there and ends nothing.
 
 The ruling's record in `tasks.json` names the question it was applied under (`park`), in the one write that
-moves the task, and the release names the question in the record of decisions (`releasedPark` in
-`answers.json`). So an engine that died in between ends the park, or updates its question, at its next start, once;
-a question put back into `status.json` after that stands. When the park ends at engine start (the
+moves the task. The release of a park, by a ruling or by an answer, puts into the record of decisions how
+many of the rulings on record have had their effect on a park (`settledRulings` in `answers.json`, a number that only grows). So
+an engine that died in between ends the park, or updates its question, at its next start, once; a
+question put back into `status.json` after that stands, however many parks came later, until a new
+ruling or an answer ends it. When the park ends at engine start (the
 rulings are applied before `_resume_point`), the episode starts at the worker, never at
 `paused` or review. With no engine up the ruling waits, and the command says so: the resumed run applies it.
 

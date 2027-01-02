@@ -426,18 +426,103 @@ def test_the_park_ends_once_wherever_the_engine_dies(run_of, row):
     made = over_a_waiting_ruling(run, None)
     applied = made.index("write_tasks")
     assert made.index("input.answered", applied) > applied + 2
-    put_back(run, status)
-    run.restart()
-    assert run.drive() is None
-    assert question(run)["questionId"] == status["inputQuestion"]["questionId"]
+    stands_when_put_back(run, status)
 
     for n in range(applied, len(made)):
-        run, _ = parked(str(n))
+        run, status = parked(str(n))
         over_a_waiting_ruling(run, n)
         run.restart()
         assert run.drive() == "succeeded", made[:n]
         ended_well(run, tid, "text")
         assert len(run.sup.run.read_tasks()["rulings"]) == 1
+        stands_when_put_back(run, status)
+
+
+def stands_when_put_back(run, was: dict) -> None:
+    """The job writes the question of a park that is over into `status.json`: no
+    ruling of that time ends it, changes it or starts a hat."""
+    seen, done = len(run.hats.phases_seen), run.statuses()
+    answered = len(run.events("input.answered"))
+    put_back(run, was)
+    for _ in range(2):
+        run.restart()
+        assert run.drive() is None
+        assert run.sup.run.read_status()["state"] == "awaiting_input"
+        assert question(run) == was["inputQuestion"]
+    assert (len(run.hats.phases_seen), run.statuses()) == (seen, done)
+    assert len(run.events("input.answered")) == answered
+
+
+@pytest.mark.parametrize("later", ["answer", "ruling"])
+@pytest.mark.parametrize("row", ROWS)
+def test_a_ruling_ends_no_park_again_after_later_ones(run_of, row, later):
+    """The record that it was carried out outlives the release of each later park."""
+    tasks, script, _ = ROWS[row]()
+    tid = "002-a" if row == "8" else "001"
+    run = run_of(tasks, script)
+
+    def rules(status):
+        amend(run, tid, NEW)
+        doc = run.sup.run.read_tasks()
+        doc["tasks"].append(task("009", "failed", **SPENT))
+        run.sup.run.write_tasks(doc)
+
+    def answers(status):
+        if later == "answer":
+            run.cli("answer", run.id)
+        else:
+            amend(run, "009", *FORMS["waive"])
+
+    assert run.drive(rules, answers) == "succeeded"
+    first, second = run.parks
+    assert first["inputQuestion"]["questionId"] != second["inputQuestion"][
+        "questionId"]
+    stands_when_put_back(run, first)
+    stands_when_put_back(run, second)
+
+
+def test_a_ruling_taken_while_an_accepted_answer_is_made_good_is_spent_with_it(
+        run_of):
+    """The engine died between an answer and its release, and a ruling came before
+    the next start: it is applied under a question that the answer ends."""
+    run = run_of([ruled_on("completed"), task("002")],
+                 {"worker": [*[STALLED] * 3, completing_worker]})
+
+    def dies(status):
+        run.sup.resume = lambda: still(run)
+        run.sup.answer()
+
+    assert run.drive(dies) is None
+    [was] = run.parks
+    amend(run, "002", NEW)
+    run.restart()
+    assert run.drive() == "succeeded"
+    [ruled] = run.sup.run.read_tasks()["rulings"]
+    assert ruled["park"] == was["inputQuestion"]["questionId"]
+    stands_when_put_back(run, was)
+
+
+@pytest.mark.parametrize("dies", [False, True])
+def test_a_new_ruling_ends_a_question_that_was_put_back(run_of, dies):
+    """Only the rulings of its first time are spent."""
+    run = run_of([ruled_on("petitioned"), task("002", "pending", "001")])
+    assert run.drive(lambda _: amend(run, "001", NEW)) == "succeeded"
+    [was] = run.parks
+    doc = run.sup.run.read_tasks()
+    doc["tasks"].append(ruled_on("skipped", id="003"))
+    run.sup.run.write_tasks(doc)
+    stands_when_put_back(run, was)
+
+    amend(run, "003", *FORMS["text"])
+    if dies:
+        made = over_a_waiting_ruling(run, None)
+        assert "write_tasks" in made
+        put_back(run, was)      # its second time is over too
+        stands_when_put_back(run, was)
+        return
+    run.restart()
+    assert run.drive() == "succeeded"
+    assert run.statuses()["003"] == "completed"
 
 
 def test_the_question_is_brought_up_to_date_wherever_the_engine_dies(run_of):

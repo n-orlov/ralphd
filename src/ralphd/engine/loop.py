@@ -2159,6 +2159,8 @@ class LoopSupervisor:
     def resume(self) -> None:
         """Release the loop (`POST /resume`), and clear an engine-recorded
         pause if there is one (task 036, requirement D.1/D.2, #142)."""
+        # one that was applied after the answer that ends this park was accepted
+        self._settle_rulings()
         self._pause.set()
         self._reset_rate_limit_count_on_ceiling_unpause()
         self._clear_persisted_pause()
@@ -2370,8 +2372,7 @@ class LoopSupervisor:
                                   question.get("heldTasks") or []],
                   **self._question_ref(question)}
         self._accept_park_answer(question, record, note_text, note_name,
-                                 principal, releasedPark=question.get(
-                                     "questionId"))
+                                 principal)
         self.run.emit("input.answered", **record)
         self.resume()
         return record
@@ -2440,8 +2441,7 @@ class LoopSupervisor:
                           closedFindings=self._open_findings(question),
                           closedPetitions=self._open_petitions())
             self._accept_park_answer(question, record, note_text, note_name,
-                                     principal, plan.max_approaches,
-                                     releasedPark=question.get("questionId"))
+                                     principal, plan.max_approaches)
         else:
             # a release by `amend` is a ruling, not an answer: it decides
             # nothing further, and the worker re-reads the plan
@@ -2451,8 +2451,7 @@ class LoopSupervisor:
                 record["progressGranted"] = decided[
                     self.PROGRESS_GRANTS_KEY][-1][1]
             self._accept_park_answer(question, record, note_text, note_name,
-                                     principal, releasedPark=question.get(
-                                         "questionId"), **decided)
+                                     principal, **decided)
         self.run.emit("input.answered", **record)
         self._clear_dead_end()
         self.resume()
@@ -2549,15 +2548,42 @@ class LoopSupervisor:
         it: after a restart nothing else releases the park. The entry is
         sealed, so one that lost or changed any part never counts. `writes`,
         what the answer puts in the run's own files, is made after it, so an
-        answer that was not accepted leaves nothing behind."""
+        answer that was not accepted leaves nothing behind. The same write
+        settles every ruling on record: none of them ends a park after this."""
         entry = answering.sealed({
             "runId": self.cfg.run_id,
             "approach": record.get("approach"),
             "questionId": question.get("questionId"),
             "judge": question.get("judge"),
             "answer": record, "writes": writes})
-        self.run.update_answers(answered=entry, **decided)
+        self.run.update_answers(answered=entry, **self._rulings_settled(),
+                                **decided)
         self._write_answer(entry)
+
+    # In `answers.json`: how many of the rulings on record (`state.RULINGS_KEY`,
+    # which only grows) have had their effect on the park they came in. It never
+    # goes back, so a later release does not wake the ruling of an older park.
+    SETTLED_RULINGS_KEY = "settledRulings"
+
+    def _rulings_settled(self) -> dict:
+        """The patch of the record of decisions that settles every ruling on
+        record."""
+        settled = self.run.read_answers().get(self.SETTLED_RULINGS_KEY) or 0
+        made = self.run.read_tasks().get(state.RULINGS_KEY) or []
+        return {self.SETTLED_RULINGS_KEY: max(len(made), settled) or None}
+
+    def _unsettled_rulings(self) -> list[dict]:
+        """The rulings on record that came in a park and that no release of a
+        park has settled."""
+        settled = self.run.read_answers().get(self.SETTLED_RULINGS_KEY) or 0
+        made = self.run.read_tasks().get(state.RULINGS_KEY) or []
+        return [r for r in made[settled:] if r.get("park")]
+
+    def _settle_rulings(self) -> None:
+        """The park that they came in is gone: if its question is put back
+        later, it stands."""
+        if self._unsettled_rulings():
+            self.run.update_answers(**self._rulings_settled())
 
     def _write_answer(self, entry: dict, again: bool = False) -> None:
         """Make the writes of an accepted answer (its waivers, its note as a
@@ -24593,12 +24619,11 @@ class LoopSupervisor:
         left undone, its event and the end of the park that it resolves."""
         for record in state.untold_rulings(self.run):
             state.announce_ruling(self.run, record)
-        question = self.run.read_status().get("inputQuestion")
-        if (isinstance(question, dict)
-                and state.rulings_in_park(self.run.read_tasks(), question)
-                and self.run.read_answers().get("releasedPark")
-                != question["questionId"]):
+        if state.rulings_in_park(self._unsettled_rulings(),
+                                 self.run.read_status().get("inputQuestion")):
             self._park_after_rulings([], again=True)
+        else:
+            self._settle_rulings()
 
     def _park_after_rulings(self, results: list[dict],
                             again: bool = False) -> None:
@@ -24639,7 +24664,8 @@ class LoopSupervisor:
             moved = any(
                 r["previous"] not in state.TASK_DEPENDENCY_SATISFIED_STATUSES
                 for r in [*(r for r in results if r.get("applied")),
-                          *state.rulings_in_park(doc, question)])
+                          *state.rulings_in_park(
+                              self._unsettled_rulings(), question)])
             if child is not None or not moved:
                 self._park_stagnation(child)
                 return

@@ -4214,14 +4214,10 @@ def stuck_park_of(status: dict) -> str | None:
     return None
 
 
-def rulings_in_park(tasks_doc: dict, question: dict) -> list[dict]:
-    """The rulings on record that were applied in the park `question`, when it
-    is the last park that got any: one put back later has none."""
-    records = tasks_doc.get(RULINGS_KEY) or []
-    last = next((r["park"] for r in reversed(records) if r.get("park")), None)
-    if last is None or last != question.get("questionId"):
-        return []
-    return [r for r in records if r.get("park") == last]
+def rulings_in_park(rulings: list[dict], question: object) -> list[dict]:
+    """Those of `rulings` that were applied in the park `question`."""
+    qid = question.get("questionId") if isinstance(question, dict) else None
+    return [r for r in rulings if qid and r.get("park") == qid]
 
 
 def announce_ruling(run: "RunDir", record: dict) -> None:
@@ -13870,7 +13866,7 @@ _DECISION_SHAPES: dict[str, Callable[[object], bool]] = {
         and isinstance(value.get("note"), str)
         and isinstance(value.get("id"), str) and bool(value["id"])),
     "exhausted": _is_task_list,
-    "releasedPark": lambda value: isinstance(value, str) and bool(value),
+    "settledRulings": lambda value: type(value) is int and value > 0,
     "progressGrants": _is_task_list,
     "planningStep": lambda value: (
         isinstance(value, dict) and _is_approach(value.get("approach"))
