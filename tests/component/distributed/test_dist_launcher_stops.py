@@ -141,13 +141,14 @@ def stopped_until(node: Node, signals: Delivery, launcher: Launcher, step: str, 
     assert effects(node)[stop.get("command", "c-1")]["effect"] == "begin"
 
 
+@pytest.mark.parametrize("seconds", [None, SECONDS], ids=["abort", "fenced"])
 @pytest.mark.parametrize("verb", ["cancel", "stop"])
 @pytest.mark.parametrize("step", STEPS)
 def test_each_restarted_launcher_signals_the_engine_again_under_the_same_id(
-    node, children, signals, step: str, verb: str
+    node, children, signals, step: str, verb: str, seconds: int | None
 ) -> None:
     launcher, pid = running(node, children)
-    stopped_until(node, signals, launcher, step, verb=verb)
+    stopped_until(node, signals, launcher, step, verb=verb, seconds=seconds)
 
     for restart in (1, 2):
         sent = len(signals.sent)
@@ -157,11 +158,80 @@ def test_each_restarted_launcher_signals_the_engine_again_under_the_same_id(
         assert ask(launcher)["state"] == "live"
 
     signals.delivering = True
-    launcher = node.open()
-    assert gone(children) == -signal.SIGTERM
+    if seconds is None:
+        launcher = node.open()
+        ending = signal.SIGTERM
+    else:  # the last launcher kills it once the stop time has passed
+        advance(node, launcher, seconds)
+        ending = signal.SIGKILL
+    assert gone(children) == -ending
     assert about(ended(launcher)) == ("ambiguous", "no_exit_record")  # adopted: a signal proves no outcome
     assert did(order(launcher, verb=verb)) == ("ambiguous", "signalled", None)
-    assert list(effects(node)) == ["c-1"] and kills(signals) == 0
+    assert list(effects(node)) == ["c-1"] and kills(signals) == (0 if seconds is None else 1)
+
+
+def test_a_launcher_that_dies_after_the_kill_signals_and_kills_again(node, children, signals) -> None:
+    launcher, pid = running(node, children)
+    stopped_until(node, signals, launcher, "signalled", seconds=SECONDS)
+    signals.after = die
+    with pytest.raises(Died):
+        advance(node, launcher, SECONDS)
+    signals.after = lambda: None
+    assert kills(signals) == 1 and effects(node)["c-1"]["killed"] is False
+
+    for restart in (1, 2):
+        sent = len(signals.sent)
+        launcher = node.open()
+        assert signals.sent[sent:] == [("pidfd", pid, signal.SIGTERM)], f"restart {restart}"
+    signals.delivering = True
+    advance(node, launcher, SECONDS)
+
+    assert gone(children) == -signal.SIGKILL and effects(node)["c-1"]["killed"] is True
+
+
+def test_a_kill_whose_records_cannot_be_read_then_still_ends_aborted(node, children, signals, monkeypatch) -> None:
+    launcher, _ = running(node, children, "stubborn")
+    signals.delivering = False  # only the kill will have reached it
+    order(launcher, OWN, seconds=SECONDS)
+    signals.delivering = True
+    stored = effects(node)[OWN]
+    path = Path(effect_path(node.root, "a-1", OWN))
+    path.write_bytes(codec.canonical_dumps({**stored, "effect": "uncertain"}))
+    whole = path.read_bytes()
+    signals.after = lambda: path.write_bytes(b"{")
+
+    advance(node, launcher, SECONDS)
+    path.write_bytes(whole)
+    assert gone(children) == -signal.SIGKILL
+    answer = ended(launcher)
+
+    assert (answer["state"], answer["outcome"]) == ("exited", "aborted")
+
+
+@pytest.mark.parametrize("held", [False, True], ids=["lock-free", "lock-held"])
+def test_a_cancel_of_a_waiting_start_that_failed_halfway_is_finished_by_its_retry(
+    node, monkeypatch, held: bool
+) -> None:
+    launcher, _ = waiting(node)
+    writing, failing = launcher._decide_never_started, [True]
+
+    def decide(*args, **kwargs):
+        if failing:
+            raise OSError(errno.EIO, "the state record")
+        return writing(*args, **kwargs)
+
+    monkeypatch.setattr(launcher, "_decide_never_started", decide)
+    assert order(launcher) == {"ok": False, "reason": "io_error"}
+    assert effects(node)["c-1"]["effect"] == "begin"
+    failing.clear()
+
+    if held:
+        node.run_dir.mkdir(exist_ok=True)
+        with try_lock(node.run_dir):
+            assert did(order(launcher)) == ("starting", "not_acted", None)
+        assert effects(node)["c-1"]["effect"] == "begin"
+    assert did(order(launcher)) == ("cancelled", "cancelled", None)
+    assert node.spawned == []
 
 
 @pytest.mark.parametrize("when", ["before", "after"])

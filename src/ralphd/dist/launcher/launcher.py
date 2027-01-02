@@ -403,6 +403,7 @@ class Launcher:
         # effect record path -> a record of a signal that was sent, which is still to be written (P.7.4)
         self._unwritten: dict[str, dict[str, Any]] = {}
         self.stopping: dict[str, Stopping] = {}  # by assignment id
+        self._sent: set[str] = set()  # assignments whose engine `stopping` signalled
         # effect directories whose stop is still to be taken up, and when each is looked at next
         self._untaken: dict[str, float] = {}
         self._lock: RunLock | None = None
@@ -436,6 +437,7 @@ class Launcher:
             self._standing_effects.clear()
             self._unwritten.clear()
             self.stopping.clear()
+            self._sent.clear()
             self._untaken.clear()
             if seam.enabled("launcher_start_reconcile"):
                 self._reconcile()
@@ -816,6 +818,7 @@ class Launcher:
         if not (self._kill(record) if kill else self._signal(record)):
             return
         stopping.again = False
+        self._sent.add(assignment)  # it happened, whether or not the records can be read now (P.7.4)
         self._record_sent(record, killed=kill)
 
     # ---- what became of an engine -------------------------------------------------------------
@@ -954,8 +957,9 @@ class Launcher:
             self.fs.unlock(lock)
 
     def _signalled(self, assignment: str) -> bool:
-        """Whether an effect record shows the launcher signalled the assignment's engine."""
-        return any(one["effect"] == "signalled" or one.get("killed") for one in self._effects(assignment).values())
+        """Whether the launcher signalled the assignment's engine: it did, or an effect record shows that
+        one did."""
+        return assignment in self._sent or any(one["effect"] == "signalled" or one.get("killed") for one in self._effects(assignment).values())
 
     # ---- cancel and stop -----------------------------------------------------------------------
 
@@ -979,6 +983,9 @@ class Launcher:
             if own["effect"] == "begin":
                 if state == "none":  # it acted on nothing: its decision is still to be made
                     return self._never_start(about, own)
+                if state == "starting" and self._waits(record):  # no process: likewise
+                    cancelled = self._cancel_waiting(record, about, command, own)
+                    return (*cancelled, None) if cancelled else (record, "not_acted", None)
                 # unfinished: the engine that lives is signalled again; of any other, nothing is shown
                 sent = state == "live" and seam.enabled("unfinished_stop_goes_on") and self._signal(record)
                 own = self._write_effect(about, command, "signalled" if sent else "uncertain", former=own)
