@@ -85,7 +85,6 @@ SWEPT = [
 #: the ones whose answer holds no text of a file -> a name that they read or size
 SHOWS_NO_TEXT = {
     **dict.fromkeys(_both("tasks", RUN, "--all"), "approaches/01/tasks.json"),
-    ("watch", RUN): "events.jsonl",
     **dict.fromkeys([*_both("docs", RUN), ("docs", RUN, "job")], "notes.md"),
     **dict.fromkeys([*_both("on-event"), *_both("on-event", RUN),
                      ("on-event", RUN, "--exec", "true again")], "events.jsonl"),

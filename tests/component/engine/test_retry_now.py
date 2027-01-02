@@ -20,11 +20,12 @@ import pytest
 from tests.component.engine.test_infra_retry_schedule import INFRA_ERROR, _infra_result, _ok_result
 
 from ralphd.engine import loop as loop_module
+from ralphd.engine import petitions
 from ralphd.engine.api import create_app
 from ralphd.engine.config import JobConfig
 from ralphd.engine.loop import LoopSupervisor
 from ralphd.engine.runner import IterationResult
-from ralphd.engine.state import RunDir
+from ralphd.engine.state import RunDir, parse_utc, read_events
 from tests.conftest import supervisor_factory
 from tests.event_wait import scaled
 
@@ -297,3 +298,34 @@ async def test_post_retry_wakes_a_rate_limit_wait(tmp_path, monkeypatch):
         "the wake booked the observed (fake-clock) seconds, not the full reset"
     # the infra outage clock was never involved
     assert _events(sup.run, "infra_retry") == []
+
+
+def test_a_backoff_reminds_of_what_waits_for_the_supervisor(tmp_path):
+    """PRD v0.46 R4.4: one long wait, looked at slice by slice on a fake clock."""
+    sup = _supervisor(tmp_path, tasks=[{
+        "id": "001", "title": "t", "status": "petitioned",
+        "successCriteria": "c", "dependsOn": []}])
+    doc = sup.run.read_tasks()
+    petitions.file_petition(
+        doc, approach=1, task_id="001", obligation="c", ptype="external",
+        evidence="e", filed_at="2026-01-01T00:00:00Z")
+    sup.run.write_tasks(doc)
+    clock = [parse_utc("2026-01-01T00:59:00Z")]
+    sup._now_epoch = lambda: clock[0]
+    sup._INPUT_WAIT_SLICE_S = 0.001
+    look, looks = sup._remind_if_due, []
+
+    def a_minute_passes():
+        looks.append(look())
+        clock[0] += 60
+        if len(looks) == 3:
+            sup.retry_now()
+
+    sup._remind_if_due = a_minute_passes
+    _, woken = asyncio.run(asyncio.wait_for(
+        sup._wait_out_backoff(scaled(LONG_BACKOFF)), scaled(10)))
+
+    assert woken
+    assert [e["items"] for e in read_events(
+        sup.run.root, ("input.reminder",))] == [["P1"]]
+    assert looks == [parse_utc(f"2026-01-01T0{h}:00:00Z") for h in (1, 3, 3)]

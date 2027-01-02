@@ -51,6 +51,7 @@ from . import scheduler
 from . import state
 from . import tiers
 from . import transitions
+from . import waiting as waiting_mod
 from .config import (
     CLAUDE_CODE_HARNESS,
     CONFIG_DIR,
@@ -643,6 +644,9 @@ class LoopSupervisor:
         # the files of the rulings refused so far, None until the first
         # look (`_take_task_rulings`)
         self._refused_rulings: set[str] | None = None
+        # those files when the log was last read for them, and their events
+        self._refused_seen: tuple[frozenset[str], list[dict]] = (
+            frozenset(), [])
         # whether the loop waits with no hat at work (a deferral, its polls),
         # and whether a ruling was applied meanwhile (`take_rulings_now`)
         self._waits_idle = False
@@ -1978,7 +1982,7 @@ class LoopSupervisor:
         for f in ("deferredUntil", "deferredReason",
                   self.DEFERRED_CONDITION_FIELD, self.DEFERRED_BEHIND_FIELD,
                   self.DEFERRED_BEHIND_SATISFIED_FIELD,
-                  self.DEFERRED_NEEDS_OPERATOR_FIELD):
+                  waiting_mod.NEEDS_OPERATOR_FIELD, waiting_mod.DEFERRED_AT_FIELD):
             task.pop(f, None)
         added = task.pop(self.DEFERRED_BEHIND_ADDED_FIELD, None)
         if drop_behind_edges and added:
@@ -2883,8 +2887,9 @@ class LoopSupervisor:
         reason = status.get("pauseReason")
         self.run.update_status(state="running", pauseReason=None,
                                pauseDetail=None, inputQuestion=None,
-                               pausedBy=None, pauseNote=None,
-                               reminderSeries=REMOVE_STATUS_KEY)
+                               pausedBy=None, pauseNote=None)
+        if not self._waiting():     # the series was about this park alone
+            self.run.update_status(reminderSeries=REMOVE_STATUS_KEY)
         self.run.emit("log", message=(
             f"recorded pause cleared (pauseReason was: {reason}); resuming "
             f"approach {status.get('approach')} in the "
@@ -4321,8 +4326,16 @@ class LoopSupervisor:
             # `asyncio.wait`'s own timeout is the loop's timer, exactly as
             # `wait_for`'s was -- deliberately not `asyncio.sleep(backoff)`
             # raced as a third task, which this suite patches instant.
-            await asyncio.wait({retry_task, wake_task}, timeout=backoff,
-                               return_when=asyncio.FIRST_COMPLETED)
+            left = backoff
+            while True:
+                self._remind_if_due()
+                done, _ = await asyncio.wait(
+                    {retry_task, wake_task},
+                    timeout=min(left, self._INPUT_WAIT_SLICE_S),
+                    return_when=asyncio.FIRST_COMPLETED)
+                left = started + backoff - time.monotonic()
+                if done or left <= 0:
+                    break
             woken = retry_task.done()
             control_woken = wake_task.done() and not woken
         finally:
@@ -5776,16 +5789,21 @@ class LoopSupervisor:
         with a controlled elapsed value, without a real multi-hundred-
         second sleep; production code always calls the real version below.
         A park waited out here reminds as one in `_step_paused` does (R4.4);
-        an operator pause asks nothing and has no reminder.
+        an operator pause asks nothing, and reminds of what else waits.
         """
         started = time.monotonic()
         while not self._pause.is_set():
+            parked = (self.run.read_status().get("state")
+                      == AWAITING_INPUT_STATE)
+            if parked and self._park_ended_by_a_ruling():
+                break
             remind_at = self._remind_if_due()
-            if remind_at is None:
+            if remind_at is None and not parked:
                 await self._pause.wait()
-            elif not self._park_ended_by_a_ruling():
+            else:
                 await self._wait_pause_event(min(
-                    self._INPUT_WAIT_SLICE_S, remind_at - self._now_epoch()))
+                    [self._INPUT_WAIT_SLICE_S] + ([] if remind_at is None else [
+                        remind_at - self._now_epoch()])))
         return time.monotonic() - started
 
     # -- main loop ------------------------------------------------------------
@@ -6650,6 +6668,8 @@ class LoopSupervisor:
             self._write_run_record()
             return state
         fields.setdefault("endedAt", utcnow())
+        if "reminderSeries" in self.run.read_status():
+            self.run.update_status(reminderSeries=REMOVE_STATUS_KEY)
         if self.cfg.reflect:
             self._pending_terminal = (state, verdict, dict(fields))
             self.run.emit("state", state="finishing")
@@ -7780,8 +7800,7 @@ class LoopSupervisor:
             # still routes this episode back into review over the same
             # approach.)
             self.run.update_status(state="running", pauseReason=None,
-                                   inputQuestion=None,
-                                   reminderSeries=REMOVE_STATUS_KEY, **opening)
+                                   inputQuestion=None, **opening)
         # Task 032 (#13): the move to `running` is a *state* event, not just a
         # status.json field. events.jsonl is append-only across resumes and
         # followers replay it from id 0, so without this a resumed run's log
@@ -9207,9 +9226,6 @@ class LoopSupervisor:
                      "#329); moved behind every runnable task"))
         return []
 
-    # v0.45 D.1: set on the task while it is deferred when the report said
-    # `needsOperator: true`.
-    DEFERRED_NEEDS_OPERATOR_FIELD = "deferredNeedsOperator"
     # v0.45 D.2: the optional `status.json` key holding what has been raised,
     # `{"waits": [{taskId, reason, since, condition, inputs, waiting}],
     # "idle": {since, taskId?}}`: one `waits` entry per task and condition, and
@@ -9220,10 +9236,14 @@ class LoopSupervisor:
     LONG_WAIT_S = 6 * 3600
 
     def _record_needs_operator(self, task: dict, payload: dict) -> None:
+        """Note on a task that is being deferred that its wait needs an operator,
+        and since when: on its own word, or by what its condition looks for."""
+        task.pop(waiting_mod.NEEDS_OPERATOR_FIELD, None)
+        task.pop(waiting_mod.DEFERRED_AT_FIELD, None)
         if payload.get("needsOperator") is True:
-            task[self.DEFERRED_NEEDS_OPERATOR_FIELD] = True
-        else:
-            task.pop(self.DEFERRED_NEEDS_OPERATOR_FIELD, None)
+            task[waiting_mod.NEEDS_OPERATOR_FIELD] = True
+        if waiting_mod.operator_wait_reason(task):
+            task[waiting_mod.DEFERRED_AT_FIELD] = utc_from_epoch(self._now_epoch())
 
     # #335: the per-task deferral-behind-tasks record. `deferredBehind` is the
     # list of ids the task currently waits behind (present only while the
@@ -9686,10 +9706,11 @@ class LoopSupervisor:
             if not draining:
                 waiters.append(asyncio.ensure_future(stop.wait()))
             self._waits_idle = stop is None
+            self._remind_if_due()
             try:
                 await asyncio.wait(
                     waiters, return_when=asyncio.FIRST_COMPLETED,
-                    timeout=self._INPUT_WAIT_SLICE_S if stop is None else None)
+                    timeout=self._INPUT_WAIT_SLICE_S)
             finally:
                 self._waits_idle = False
                 for waiter in waiters:
@@ -10039,7 +10060,8 @@ class LoopSupervisor:
         current["status"] = "pending"
         current["deferredUntil"] = until
         current["deferredReason"] = reason
-        current.pop(self.DEFERRED_NEEDS_OPERATOR_FIELD, None)
+        current.pop(waiting_mod.NEEDS_OPERATOR_FIELD, None)
+        current.pop(waiting_mod.DEFERRED_AT_FIELD, None)
         self.run.write_tasks(tasks_data)
         self._emit_task_status(task_id, old_status, "pending",
                                deferredUntil=until, deferredReason=reason)
@@ -10088,17 +10110,6 @@ class LoopSupervisor:
                 if isinstance(t, dict)
                 and t.get("status", "pending") == "pending"
                 and t.get("deferredUntil")]
-
-    def _operator_wait_reason(self, task: dict) -> str | None:
-        """D.1: why the wait for deferred `task` needs an operator, or
-        `None`. The first row that holds gives the reason."""
-        if task.get(self.DEFERRED_NEEDS_OPERATOR_FIELD) is True:
-            return "declared"
-        cond = task.get(self.DEFERRED_CONDITION_FIELD)
-        if (isinstance(cond, dict)
-                and deferral_poll.names_operator_files(cond.get("cmd"))):
-            return "operator_files"
-        return None
 
     def _operator_wait_condition(self, task: dict) -> str:
         """D.2: a digest of what `task` waits for: the text of `until.cmd`,
@@ -10168,10 +10179,7 @@ class LoopSupervisor:
         """D.1: every pending task with a deferral, also one that only waits
         behind other tasks."""
         return [t for t in tasks_doc.get("tasks", [])
-                if isinstance(t, dict)
-                and t.get("status", "pending") == "pending"
-                and (t.get("deferredUntil") or isinstance(
-                    t.get(self.DEFERRED_BEHIND_FIELD), list))]
+                if isinstance(t, dict) and waiting_mod.is_deferred(t)]
 
     # v0.45 D.3: what each reason says in the escalation message.
     _OPERATOR_WAIT_MEANS = {
@@ -10277,7 +10285,7 @@ class LoopSupervisor:
         tasks_doc = self.run.read_tasks()
         deferred = self._waiting_deferred_tasks(tasks_doc)
         timed = [t for t in deferred if t.get("deferredUntil")]
-        if (not timed or any(self._operator_wait_reason(t) for t in deferred)
+        if (not timed or any(waiting_mod.operator_wait_reason(t) for t in deferred)
                 or self._selectable_by(
                     tasks_doc, self._parse_iso_epoch(idle["since"])
                     + self.LONG_WAIT_S)):
@@ -10354,7 +10362,7 @@ class LoopSupervisor:
             needs_operator = False
             for task in deferred:
                 tid = str(task.get("id"))
-                reason = self._operator_wait_reason(task)
+                reason = waiting_mod.operator_wait_reason(task)
                 if reason is None:
                     continue
                 needs_operator = True
@@ -10498,6 +10506,7 @@ class LoopSupervisor:
         self._ruling_came, self._waits_idle = False, True
         try:
             while True:
+                self._remind_if_due()
                 done, pending = await asyncio.wait(
                     {timer_task, wake_task}, timeout=self._INPUT_WAIT_SLICE_S,
                     return_when=asyncio.FIRST_COMPLETED)
@@ -10700,7 +10709,7 @@ class LoopSupervisor:
         record = petitions.file_petition(
             doc, approach=self._approach, task_id=task_id,
             obligation=obligation, ptype=ptype, evidence=evidence,
-            filed_at=utcnow())
+            filed_at=utc_from_epoch(self._now_epoch()))
         tasks[task_id]["status"] = state.TASK_STATUS_PETITIONED
         self.run.write_tasks(doc)
         self._petition_filed = record["id"]
@@ -20898,9 +20907,7 @@ class LoopSupervisor:
         self._say_answers(replacement)
         findings_in = [f for f in question.get("findings") or []
                        if isinstance(f, dict)]
-        # a new question, so a new series of reminders (R4.4)
-        patch = {"inputQuestion": replacement,
-                 "reminderSeries": REMOVE_STATUS_KEY}
+        patch: dict = {"inputQuestion": replacement}
         if (question.get("judge") == "verdict_gate"
                 and not question.get("planPhase")):
             # the final peer-gate rejection is now the curable, rounds-spent
@@ -21434,76 +21441,131 @@ class LoopSupervisor:
         if self.notifier is not None:
             send(text)
 
+    def _waiting(self) -> list[dict]:
+        """Everything that waits for the supervisor (`waiting.waiting`). The
+        event log is read for refused rulings only when one came since."""
+        files = frozenset(self._refused_rulings or ())
+        if files != self._refused_seen[0]:
+            self._refused_seen = files, state.outstanding_refused_rulings(
+                self.run.root)
+        return waiting_mod.waiting(
+            self.run.read_status(), self.run.read_tasks(),
+            state.without_next_ruling(self._refused_seen[1], CONFIG_DIR)
+            if files else [], self.cfg.run_id)
+
     def _remind_if_due(self) -> float | None:
-        """R4.4: while the run is parked, send the reminder that is due and
-        return when the next one is; None when nothing waits. The first comes
-        `input_timeout_min` after the park began and each further gap is twice
-        the one before it, up to 24 hours (every 24 hours with 0).
-        `status.json`'s `reminderSeries` holds the next one, so a restarted
-        engine goes on from it: whatever fell due while it was down is one
-        reminder, and the gap runs from then. `resume()` removes the series."""
-        status = self.run.read_status()
-        question = status.get("inputQuestion")
-        if (status.get("state") != AWAITING_INPUT_STATE
-                or not isinstance(question, dict)):
+        """`_remind`, called in each wait and beside each hat: a fault in it is
+        logged and never ends what it is called from."""
+        try:
+            return self._remind()
+        except Exception as exc:  # noqa: BLE001 -- the run goes on
+            log.warning("could not remind of what waits: %r", exc)
             return None
+
+    def _remind(self) -> float | None:
+        """R4.4: while anything waits for the supervisor, send the reminder that
+        is due, one for everything, and return when the next one is; None when
+        nothing waits. The first comes `input_timeout_min` after the oldest item
+        began to wait and each further gap is twice the one before it, up to 24
+        hours (every 24 hours with 0). `status.json`'s `reminderSeries` holds the
+        next one, so a restarted engine goes on from it: whatever fell due while
+        it was down is one reminder, and the gap runs from then. It also names
+        the items: a series goes on as long as one of them still waits, whatever
+        joins it, and ends with the last."""
+        items = self._waiting()
+        series = self.run.read_status().get("reminderSeries")
+        if not items:
+            if series is not None:
+                self.run.update_status(reminderSeries=REMOVE_STATUS_KEY)
+            return None
+        ids = waiting_mod.bounded_ids(e["id"] for e in items)
         now = self._now_epoch()
         # whole seconds, as the stamps are, so that each gap is exactly double
         first = (max(1, int(self.cfg.input_timeout_min * 60))
                  if self.cfg.input_timeout_min > 0 else 0)
-        series = status.get("reminderSeries")
         try:
             due = state.parse_utc(series["nextAt"])
             gap, sent = int(series["gapS"]), int(series["sent"])
+            goes_on = not set(ids).isdisjoint(series["items"])
         except (TypeError, KeyError, ValueError):
+            goes_on = False
+        if not goes_on:
             gap, sent = first or self._REMINDER_MAX_GAP_S, 0
-            try:
-                since = state.parse_utc(str(question.get("parkedAt")))
-            except ValueError:
-                since = now
-            due = self._save_reminder_series(since + gap, gap, sent)
+            due = self._save_reminder_series(
+                min(self._waits_since(e, now) for e in items) + gap, gap, sent,
+                ids)
+        elif ids != series["items"]:
+            self._save_reminder_series(due, gap, sent, ids)
         if now < due:
             return due
         gap = (min(2 * gap, self._REMINDER_MAX_GAP_S) if first
                else self._REMINDER_MAX_GAP_S)
         # saved before it is sent, so that a restart never sends it twice
-        due = self._save_reminder_series(now + gap, gap, sent + 1)
-        self._send_input_reminder(question)
+        due = self._save_reminder_series(now + gap, gap, sent + 1, ids)
+        parked = items[0]["kind"] == waiting_mod.PARK
+        self._send_input_reminder(
+            self.run.read_status().get("inputQuestion") if parked else None,
+            items[parked:])
         return due
 
-    def _save_reminder_series(self, due: float, gap_s: int,
-                              sent: int) -> float:
+    def _waits_since(self, entry: dict, now: float) -> float:
+        """When the supervisor was first told of `entry`, or could have been."""
+        try:
+            since = self._parse_iso_epoch(entry["since"])
+        except (AttributeError, TypeError, ValueError):
+            return now
+        # listed since the idle time began, and only told of after six hours
+        return since + (self.LONG_WAIT_S if entry["reason"] == "long_wait"
+                        else 0)
+
+    def _save_reminder_series(self, due: float, gap_s: int, sent: int,
+                              ids: list[str]) -> float:
         # rounded up: a stamp in the past would be due again at once
         due = math.ceil(due)
         self.run.update_status(reminderSeries={
             "nextAt": state.utc_from_epoch(due), "gapS": gap_s,
-            "sent": sent})
+            "sent": sent, "items": ids})
         return due
 
-    def _send_input_reminder(self, question: dict) -> None:
-        """One reminder: the `input.reminder` event, which wakes the
-        supervisor and names what waits by its id, and its message."""
-        item = state.waiting_item_id(question)
-        self.run.emit("input.reminder", items=[item])
+    def _send_input_reminder(self, question: dict | None,
+                             others: Iterable[dict] = ()) -> None:
+        """One reminder: the `input.reminder` event, which wakes the supervisor
+        and names what waits by its id, and its message. `question` is the
+        park's, `others` are the entries of `_waiting` beside it."""
+        others = list(others)
+        item = [state.waiting_item_id(question)] if question else []
+        self.run.emit("input.reminder", items=waiting_mod.bounded_ids(
+            [*item, *(e["id"] for e in others)]))
         run_id = self.cfg.run_id
-        lines = [
-            f"run {run_id} is still parked in awaiting_input since "
-            f"{question.get('parkedAt')}",
-            f"waiting: {item}",
-            f"judge: {question.get('judge')}",
-            f"trigger: {question.get('trigger')}",
-        ]
-        commands = [c["command"] for c in question.get("commands") or []]
-        if not commands:
-            secret = (" --secret-handled" if question.get("kind") == "secret"
-                      else "")
-            commands = [f"ralphctl answer {run_id}{secret}"]
-        lines += [f"answer: {command}" for command in commands]
+        if question:
+            lines = [
+                f"run {run_id} is still parked in awaiting_input since "
+                f"{question.get('parkedAt')}",
+                f"waiting: {item[0]}",
+                f"judge: {question.get('judge')}",
+                f"trigger: {question.get('trigger')}",
+            ]
+            commands = [c["command"] for c in question.get("commands") or []]
+            if not commands:
+                secret = (" --secret-handled"
+                          if question.get("kind") == "secret" else "")
+                commands = [f"ralphctl answer {run_id}{secret}"]
+            lines += [f"answer: {command}" for command in commands]
+        else:
+            lines = [f"run {run_id} still waits for you; it goes on with "
+                     "whatever else can run"]
+        for entry in others:
+            lines.append(f"waiting: {waiting_mod.described(entry)}")
+            lines += [f"answer: {command}" for command in entry["commands"]]
         self._escalation_message(
             "\n".join(lines), stage="reminder",
-            reason=question.get("trigger"), question=question,
-            plan_phase=question.get("planPhase"),
-            send=self._notify_input_event)
+            reason=question.get("trigger") if question else others[0]["reason"],
+            question=question,
+            plan_phase=question.get("planPhase") if question else None,
+            task_ids=dict.fromkeys(t for e in others for t in e["tasks"]),
+            # a slow notifier holds up no hat and no poll
+            send=self._notify_input_event if question
+            else self._send_beside_the_wait)
 
     def _operator_escalation_digest_text(
         self, reason: str, approach: int, findings_list: list[dict] | None,

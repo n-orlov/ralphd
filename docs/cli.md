@@ -786,7 +786,10 @@ Columns: run ID, state, verdict, phase, approach, tasks, iterations
 used/budget, started (absolute local time via the shared formatter, see
 `status` below), cost (the run header's total string, e.g. `$0.5600`,
 `$0.2500+ (partial, rest unavailable)` or `unavailable`; blank for a run with
-no `usage`; `--json` carries it as `costDisplay` beside the raw `costUSD`).
+no `usage`; `--json` carries it as `costDisplay` beside the raw `costUSD`), and
+what waits for you: how many items the run's [waiting list](#what-waits-for-you)
+has and their reasons, `2 (petition, declared)`, blank when nothing waits
+(`waiting` and `waitingReasons` in `--json`).
 The **approach** column renders the counter against its limit (task 007,
 issue #16): `2/3` for a run with `maxApproaches` recorded, a bare `2` for a
 pre-v0.6 run dir where the limit is unknown (the live config's limit is never
@@ -990,17 +993,38 @@ as `pauseMarker` (the pause marker string, `""` when none applies),
 marker string, `""` when it does not apply), on the live and on-disk
 fallback paths alike.
 
-While a run waits for a deferred task that needs the operator, or has [been idle in such a
-wait for 6 hours](#a-wait-that-is-not-a-park), a `waiting:` line names each such task,
-the reason and since when, from the `operatorNeeded` key of `status.json`:
+<a id="what-waits-for-you"></a>**What waits for you.** A `waiting:` line names each thing that
+waits for its supervisor, with its id, the tasks it is about, the reason, since when and what
+it says, and below it the commands that answer it:
 
 ```
-waiting:   task 004 (declared) since <time>
+waiting:   0123456789ab on task 002 (validation_exhausted) since <time>
+waiting:   P1 on task 001 (petition) since <time>: The export opens offline
+           ralphctl amend my-run 001 "<new criteria>" --petition P1
+waiting:   002-003.md on task 003 (ruling_refused) since <time>: the clause is gone
+           ralphctl amend my-run 003 "<new criteria>"
+waiting:   task 004 (declared) since <time>: buy the licence
+           ralphctl undefer my-run 004
 ```
 
-This is not a parked run: `ralphctl answer` has nothing to answer, and a steer, a ruling,
-an amendment or `ralphctl undefer` moves it. The line is shown while the recorded state is
-`running` or `paused`, and left out when the run's container is gone.
+The list has four kinds of entries, in this order:
+
+- the **park**, named by its question's id; what it says and its commands stand with the question,
+  below the list;
+- each open **petition**, `P1`, `P2` and so on, also while the run goes on with other tasks;
+- each **refused ruling**, named by its file, until the next ruling on that task, whatever
+  becomes of that one, or until it is re-pointed;
+- each **deferred task that needs its operator** (`declared`, `operator_files`), from the moment it
+  is deferred, and one that the run has [been idle for 6 hours](#a-wait-that-is-not-a-park) for
+  (`long_wait`). This is no parked run: `ralphctl answer` has nothing to answer there.
+
+The reasons are those of the [wake-ups](#run-callbacks-what-wakes-one-and-what-it-receives). In `--json`
+the list is `waiting`, an array of `{kind, id, tasks, reason, since, text, commands}`, with `kind` one of
+`park`, `petition`, `ruling` and `deferral`. `<...>` in a command is what only you can write.
+`ralphctl watch` begins with the same list and [`ralphctl runs`](#ralphctl-runs) counts it. It is read from
+the run's records, so it is the same when the run's engine is gone or the run is held as `exhausted`; a
+ruling made then is applied by the `resume`. A run that `succeeded`, `failed` or was `aborted` waits for
+nobody.
 
 The `phase:` line carries the approach counter against its limit (task 007,
 issue #16): `phase:     worker  approach 2/3`. With no `maxApproaches`
@@ -1470,9 +1494,10 @@ run defaults them to `"ok"`/`null`, matching `GET /status`), and `reflect`
 Live **event stream**, not a TUI: `watch` subscribes to the run's
 `GET /events?since=0` and prints one line per event as it arrives —
 `[<ts>] <type> <the event's remaining fields as JSON>` — replaying the whole
-run from event 0 first. With the global `--json` flag (`ralphctl --json watch
+run from event 0 first. Ahead of the events it prints
+[what waits for you](#what-waits-for-you), also when no engine answers. With the global `--json` flag (`ralphctl --json watch
 <run-id>` — it belongs to the top-level parser, so it goes *before* the verb)
-each line is the raw event object instead, i.e. NDJSON a script can parse.
+each line is the raw event object instead, without that list, i.e. NDJSON a script can parse.
 That flag is the only switch: the rendering does **not** depend on whether
 stdout is a terminal, so piping the default output to a file or another
 process still gives you the `[<ts>] <type> {…}` lines, byte for byte, and a
@@ -2640,17 +2665,22 @@ clause with a one-line summary and the exact `ralphctl answer` command lines),
 then the [reminders](#reminders-of-a-parked-run) (SPEC.md §12). A notifier that
 errors, or none at all, never holds or fails the run.
 
-<a id="reminders-of-a-parked-run"></a>**Reminders.** A parked run reminds for as
-long as it is parked. The first reminder comes `input_timeout_min` after the
-park began and each further gap is twice the one before it, up to 24 hours (60,
-120, 240, 480, 960 minutes, then every 24 hours); with `input_timeout_min: 0`
-there is one every 24 hours. Each is an `input.reminder` event, whose `items`
-name the parked question by its id, one
+<a id="reminders-of-a-parked-run"></a>**Reminders.** A run reminds for as long as
+anything [waits for you](#what-waits-for-you), in every state of a live engine:
+while tasks run, while it waits for a deferred task or for its endpoint, in an
+operator's pause and in a park. The first reminder comes `input_timeout_min` after
+the oldest item began to wait and each further gap is twice the one before it, up
+to 24 hours (60, 120, 240, 480, 960 minutes, then every 24 hours); with
+`input_timeout_min: 0` there is one every 24 hours. There is one series for the
+run, not one for each item. Each reminder is an `input.reminder` event, whose
+`items` name everything that waits by its id, one
 [wake-up](#run-callbacks-what-wakes-one-and-what-it-receives) of reason
-`reminder`, and one message to `notifier_url`. A restarted engine goes on with
-the series: whatever fell due while it was down is one reminder, and the gap runs
-from then. An answer ends the series and a later park starts a new one. A changed
-input timeout moves the first reminder while none has been sent.
+`reminder`, and one message to `notifier_url` with the commands. A new item joins
+the series and does not restart it; the series ends when nothing waits any more,
+and the next item then starts a new one. A restarted engine goes on with the
+series: whatever fell due while it was down is one reminder, and the gap runs
+from then. A changed input timeout moves the first reminder while none has been
+sent. A `long_wait` counts from its own wake-up, after the 6 hours.
 
 A park a plan phase's gate raised (the phase review or its peer gate, SPEC.md
 §4.2) carries `inputQuestion.planPhase` and is answered the same way, inside
@@ -2965,13 +2995,12 @@ shown the ruling, and an earlier ruling on the task stands. The engine emits one
 `ruling_refused`. `ralphctl amend <run-id> --list` then
 shows that ruling with `refused: <reason>` ahead of its text in the `RULING`
 column (and `"refused": "<reason>"` in `--json`, `null` otherwise), and
-`ralphctl status` prints one `warning:` line per such ruling (and
-`refusedRulings` in `--json`) until a later ruling for that task is applied.
-"Later" is the order rulings are recorded in (the ruling file's sequence
-number): a later ruling that takes effect (`task.reopened`,
-`amendment_status_applied` or `task.un_reopened`, which carry the ruling `file`)
-ends the warning for good; an older ruling applied
-after a later one was refused does not end the later one's warning. The refusal
+`ralphctl status` has it in its [waiting list](#what-waits-for-you) (and in
+`refusedRulings` in `--json`) until the next ruling for that task is recorded,
+whether that one is applied, refused or still waits for a resume. "Next" is the
+order rulings are recorded in (the ruling file's sequence number): an older
+ruling applied after a later one was refused does not end the later one's entry.
+The run [reminds](#reminders-of-a-parked-run) of it meanwhile. The refusal
 is final: to have the ruling after all, give it again, or `--repoint` it.
 
 `ralphctl amend <run-id> --list`
@@ -6441,7 +6470,7 @@ nothing.
 | `type` | `reason` | source | when |
 |---|---|---|---|
 | `input_needed` | from the park, below | `input.parked` | the run waits for an answer. Not when `timeoutAtPark` is true |
-| `input_needed` | `reminder` | `input.reminder` | each such event: the run is [still parked](#reminders-of-a-parked-run). `items` names what waits |
+| `input_needed` | `reminder` | `input.reminder` | each such event: something [still waits for you](#reminders-of-a-parked-run), in a park or while the run goes on. `items` names all of it by its ids (a question, `P1`, a deferred task, a refused ruling's file), as far as they take 32 KiB; `ralphctl status` has the [whole list](#what-waits-for-you) with the commands |
 | `input_needed` | `petition` | `petition.filed` | each such event without `atPark`: a worker petitioned about its task, which `task` names. The run is not parked: that task waits for your ruling and the others go on, see [below](#a-petition-wakes-you-at-once) |
 | `input_needed` | `ruling_refused` | `amendment.refused` | each such event, one for each refused ruling: the engine could not apply your `ralphctl amend` to the task, which `task` names. `ralphctl status` says why, see [above](#a-refusal-the-engine-makes-later); rule again |
 | `input_needed` | `declared`, `operator_files`, `long_wait` | `deferred_wait.operator_needed`, by `reason` (`declared`, `operator_files`, `long_wait`) | each such event. The run is not parked, see [below](#a-wait-that-is-not-a-park) |

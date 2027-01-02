@@ -1022,7 +1022,7 @@ carry `needsOperator: true`. `LoopSupervisor._note_operator_needed` runs at the
 top of `_sleep_until_earliest_deferred`, the one place the loop waits for a
 deferred task, and emits `deferred_wait.operator_needed` (`taskId`, `reason`,
 `since`) for a declared wait, or for an `until.cmd` that names one of the
-operator's directories (`deferral_poll.names_operator_files`). With neither, a
+operator's directories (`waiting.names_operator_files`). With neither, a
 run idle in the wait for 6 hours raises it with `long_wait`
 (`LONG_WAIT_S`): at the next wait, or from the middle of one sleep, where the
 wait's own timer stops at that moment and then sleeps the rest, so the race with
@@ -1050,8 +1050,25 @@ fault in it is logged and leaves the wait as it was (SPEC §4.5).
 Who hears it (D.3): `_say_operator_needed` follows each event with one
 escalation message, sent from a thread of the loop's executor
 (`_send_beside_the_wait`) so that a slow notifier moves no condition check;
-`callbacks_reader` maps the event to `input_needed`; and `cmd_status` prints the
-going waits from `operatorNeeded`.
+`callbacks_reader` maps the event to `input_needed`; and the task is on the
+run's waiting list.
+
+**What waits, and the reminders (v0.46 R4.4, R4.6).** `engine/waiting.py` has the
+one function that lists what waits for the supervisor: `waiting(status, tasks_doc,
+refused, run_id)`, a pure function over the records that returns the park, the
+open petitions, the refused rulings without a next one and the deferred tasks that
+need their operator, each with its id, tasks, reason, since when, text and
+commands. A deferred task is listed by the plan (`deferredNeedsOperator`, or a
+condition that names an operator's directory; `deferredAt` is since when), and
+`operatorNeeded` adds `long_wait`. `cmd_status`, `cmd_watch` and `cmd_runs` call
+it through `waiting_in`, which reads the run directory and so needs no engine;
+`LoopSupervisor._waiting` calls it in the engine. `_remind_if_due` sends the one
+series of reminders about that list. It is called in each wait, at least every
+`_INPUT_WAIT_SLICE_S`: in a park and an operator's pause (`_wait_for_answer`,
+`_park_until_resumed`), in the sleep for a deferral, in an infra or rate-limit
+wait (`_wait_out_backoff`), and in `_poll_deferral_conditions`, which also runs
+beside every hat. `reminderSeries` in `status.json` names the items, so the
+series ends by itself when none of them waits any more, whoever settled it.
 
 **Requirement A.3: a backed-off re-poll touches neither the stagnation
 counter nor `tasks.json`'s own `before`/`after` diff -- it `continue`s

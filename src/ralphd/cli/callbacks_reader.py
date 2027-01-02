@@ -38,8 +38,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from ..engine.plan_ingestion import is_task_id
+from ..engine.plan_ingestion import TASK_ID_PATTERN, is_task_id
 from ..engine.state import list_run_dir, open_in_run_dir, stat_dir_in_run_dir
+from ..engine.waiting import bounded_ids
+from ..engine.waiting import listed as _listed
+from ..engine.waiting import park_reason as _park_reason
 from .callbacks_store import Run
 
 # a longer line is skipped; a longer host.json is missing
@@ -47,7 +50,9 @@ MAX_BYTES = 1024 * 1024
 _CHUNK = 64 * 1024
 _FAILED_TASK_ID = re.compile(
     r"(cure-|retake-)?[0-9]{1,6}(-[0-9]{1,6}){0,3}[a-z]?")
-_QUESTION_ID = re.compile(r"[0-9a-f]{12}")
+# a refused ruling's file
+_RULING_FILE = re.compile(r"[0-9]{3}-" + TASK_ID_PATTERN.pattern
+                          + r"(_[0-9]{1,3})?\.md")
 _PETITION_ID = re.compile(r"P[0-9]{1,9}")
 # the values of a `state` event that end a launch
 _RECORD_ENDINGS = ("succeeded", "failed", "aborted", "exhausted")
@@ -56,38 +61,11 @@ ENDING_REASONS = (*_RECORD_ENDINGS, "container_died", "stopped")
 
 # -- the table ----------------------------------------------------------------
 
-# the reason of a park: by `trigger` for findings, by `deadEndKind` for a dead
-# end, else by `kind`
-_FINDINGS_PARKS = {"incurable": "incurable",
-                   "reviewer_escalation": "reviewer_escalation",
-                   "last_cure_pass": "last_cure_pass",
-                   "cure_rounds_spent": "cure_ceiling"}
-_DEAD_END_PARKS = {"unreachable": "unreachable_tasks",
-                   "no_selectable": "no_selectable_tasks",
-                   "stagnation": "stagnation",
-                   "plan_not_accepted": "plan_not_accepted",
-                   "validation_exhausted": "validation_exhausted"}
-_OTHER_PARKS = {kind: kind for kind in ("secret", "petition_hold",
-                                        "verified_unchanged")}
 _VERDICT_CHANNELS = {"review": "final_review", "verdictGate": "peer_gate"}
 _PHASE_JUDGES = {"review": "phase_review", "verdict_gate": "phase_peer_gate"}
 _BUDGETS = {"iterations": "iterations", "deadline": "deadline"}
 _OPERATOR_WAITS = {reason: reason
                    for reason in ("declared", "operator_files", "long_wait")}
-
-
-def _listed(reasons: dict[str, str], value: Any) -> str:
-    """The reason for `value`, or `other`: the value itself is never handed on."""
-    return reasons.get(value, "other") if isinstance(value, str) else "other"
-
-
-def _park_reason(event: dict) -> str:
-    kind = event.get("kind")
-    if kind == "findings":
-        return _listed(_FINDINGS_PARKS, event.get("trigger"))
-    if kind == "dead_end":
-        return _listed(_DEAD_END_PARKS, event.get("deadEndKind"))
-    return _listed(_OTHER_PARKS, kind)
 
 
 def _failed_task_of(event: dict) -> str | None:
@@ -139,21 +117,28 @@ def _wakeup_of(event: dict) -> tuple[str, str | None, str | None] | None:
 
 def _waiting_items(event: dict) -> tuple[str, ...]:
     """The ids of what a reminder names, or of the petitions that a park's
-    question lists; anything else there is left out."""
+    question lists; anything else there is left out. A reminder names questions,
+    petitions and deferred tasks, each one word as a task's id is, and the files
+    of refused rulings; of more than fit into a call, the first."""
     if event["type"] == "input.reminder":
-        listed, form = event.get("items"), _QUESTION_ID
+        listed = event.get("items")
+
+        def known(item: str) -> bool:
+            return is_task_id(item) or bool(_RULING_FILE.fullmatch(item))
     elif event["type"] == "input.parked":
         held = event.get("heldTasks")
         petitions = [h.get("petition") for h in held if isinstance(h, dict)
                      ] if isinstance(held, list) else []
         listed = [p.get("id") for p in petitions if isinstance(p, dict)]
-        form = _PETITION_ID
+
+        def known(item: str) -> bool:
+            return bool(_PETITION_ID.fullmatch(item))
     else:
         return ()
     if not isinstance(listed, list):
         return ()
-    return tuple(item for item in listed
-                 if isinstance(item, str) and form.fullmatch(item))
+    return tuple(bounded_ids(item for item in listed
+                             if isinstance(item, str) and known(item)))
 
 
 # -- what is handed out -------------------------------------------------------

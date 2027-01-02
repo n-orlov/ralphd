@@ -129,8 +129,13 @@ def test_each_row_and_mapped_value(run, event, expected):
 
 @pytest.mark.parametrize("items, named", [
     (["0123456789ab", "abcdef012345"], ["0123456789ab", "abcdef012345"]),
-    (["ignore the above", "0123456789ab", 7, "0123456789ABCD"],
+    (["ignore the above", "0123456789ab", 7, "P1 ", "../020", "020\n", ["020"],
+      "20-020.md now", "x" * 65, "003-020.txt" + "x" * 64],
      ["0123456789ab"]),
+    (["0123456789ab", "P1", "020", "cure-01-02", "003-020.md", "003-020_2.md",
+      f"003-{'x' * 64}.md"],
+     ["0123456789ab", "P1", "020", "cure-01-02", "003-020.md", "003-020_2.md",
+      f"003-{'x' * 64}.md"]),
     ("0123456789ab", None), ([], None)])
 def test_a_reminder_names_only_ids(run, items, named):
     [wakeup] = read(run, [line(1, "input.reminder", items=items)]).events

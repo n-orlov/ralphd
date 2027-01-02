@@ -32,6 +32,7 @@ import pytest
 
 from ralphd.cli import callbacks_reader, main
 from ralphd.cli.callbacks_store import Run
+from ralphd.engine import waiting
 from tests.doc_corpus import REPO_ROOT
 
 DOC = (REPO_ROOT / "docs" / "cli.md").read_text()
@@ -142,11 +143,13 @@ def _function(name: str) -> ast.FunctionDef:
                 if isinstance(node, ast.FunctionDef) and node.name == name)
 
 
-def _listed_in(tree: ast.AST) -> list[tuple[str, str]]:
+def _listed_in(tree: ast.AST, holder=None) -> list[tuple[str, str]]:
     """The entries of every table that `tree` looks a value up in with `_listed`."""
     return [entry for node in ast.walk(tree)
-            if isinstance(node, ast.Call) and ast.unparse(node.func) == "_listed"
-            for entry in getattr(callbacks_reader, node.args[0].id).items()]
+            if isinstance(node, ast.Call)
+            and ast.unparse(node.func) in ("_listed", "listed")
+            for entry in getattr(holder or callbacks_reader,
+                                 node.args[0].id).items()]
 
 
 def _reasons(node: ast.expr) -> list[tuple]:
@@ -158,7 +161,8 @@ def _reasons(node: ast.expr) -> list[tuple]:
         case ast.Call(func=ast.Name(id="_listed")):
             return _listed_in(node)
         case ast.Call(func=ast.Name(id="_park_reason")):
-            return _listed_in(_function("_park_reason"))
+            return _listed_in(
+                ast.parse(inspect.getsource(waiting.park_reason)), waiting)
         case ast.Subscript(value=ast.Name(id=name)):
             return list(getattr(callbacks_reader, name).items())
     raise AssertionError(f"a reason this check cannot read: {ast.unparse(node)}")
@@ -326,8 +330,6 @@ def test_a_renamed_form_in_the_document_is_found(old, new):
     ('"spend.warning"', '"spend.near"'),
     # the field or the value a reason comes from, or a condition
     ('event.get("state")', 'event.get("value")'),
-    ('event.get("trigger")', 'event.get("cause")'),
-    ('event.get("deadEndKind")', 'event.get("endKind")'),
     ('event.get("newStatus") == "failed"', 'event.get("newStatus")'),
     ('event.get("verdict") == "rejected"', 'event.get("verdict")'),
     ('event.get("channel")', 'event.get("judge")'),
@@ -361,14 +363,29 @@ def test_a_changed_row_in_the_code_is_found(monkeypatch, tmp_path, old, new):
     assert wakeup_problems(DOC)
 
 
-@pytest.mark.parametrize("name, value", [
-    ("_BUDGETS", {"iterations": "iterations"}),
-    ("_VERDICT_CHANNELS", {"review": "review", "verdictGate": "peer_gate"}),
-    ("_FINDINGS_PARKS", {}),
-    ("ENDING_REASONS", ("succeeded", "failed", "aborted", "exhausted", "stopped")),
+@pytest.mark.parametrize("old, new", [
+    ('question.get("trigger")', 'question.get("cause")'),
+    ('question.get("deadEndKind")', 'question.get("endKind")'),
 ])
-def test_a_changed_list_in_the_code_is_found(monkeypatch, name, value):
-    monkeypatch.setattr(callbacks_reader, name, value)
+def test_a_changed_reason_of_a_park_in_the_code_is_found(monkeypatch, old, new):
+    source = inspect.getsource(waiting.park_reason)
+    assert old in source
+    changed = dict(vars(waiting))
+    exec(source.replace(old, new), changed)
+    monkeypatch.setattr(callbacks_reader, "_park_reason", changed["park_reason"])
+    assert wakeup_problems(DOC)
+
+
+@pytest.mark.parametrize("holder, name, value", [
+    (callbacks_reader, "_BUDGETS", {"iterations": "iterations"}),
+    (callbacks_reader, "_VERDICT_CHANNELS",
+     {"review": "review", "verdictGate": "peer_gate"}),
+    (waiting, "FINDINGS_PARKS", {}),
+    (callbacks_reader, "ENDING_REASONS",
+     ("succeeded", "failed", "aborted", "exhausted", "stopped")),
+], ids=["_BUDGETS", "_VERDICT_CHANNELS", "FINDINGS_PARKS", "ENDING_REASONS"])
+def test_a_changed_list_in_the_code_is_found(monkeypatch, holder, name, value):
+    monkeypatch.setattr(holder, name, value)
     assert wakeup_problems(DOC)
 
 

@@ -702,7 +702,8 @@ def test_the_deadline_holds_the_run_with_its_petitions_and_a_resume_takes_them_u
     for p in waiting:
         command = (f'ralphctl amend {run.id} {p["task"]} "<new criteria>" '
                    f'--petition {p["id"]}')
-        assert f'{p["id"]} on task {p["task"]}: {command}' in text
+        assert f'waiting:   {p["id"]} on task {p["task"]} (petition)' in text
+        assert f" {command}\n" in text
     assert not run.parks
 
     if ruled:

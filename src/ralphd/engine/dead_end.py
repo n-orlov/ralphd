@@ -41,6 +41,7 @@ import shlex
 
 from . import answer as answering
 from . import petitions
+from . import waiting as waiting_list
 
 KIND_UNREACHABLE = "unreachable"
 KIND_NO_SELECTABLE = "no_selectable"
@@ -267,13 +268,11 @@ def _held_text(held: list[dict]) -> list[str]:
     return lines
 
 
-def _petition_commands(run: str, held: list[dict]) -> list[dict]:
+def _petition_commands(run_id: str, held: list[dict]) -> list[dict]:
     """One `ralphctl amend` for each petition: only a ruling closes it."""
     return [{
-        "command": f"ralphctl amend {run} {shlex.quote(h['taskId'])} "
-                   '"<new criteria>"'
-                   + (f" --petition {h['petition']['id']}" if h["petition"]
-                      else ""),
+        "command": waiting_list.amend_command(
+            run_id, h["taskId"], h["petition"] and h["petition"]["id"]),
         "effect": "answer " + (f"petition {h['petition']['id']}"
                                if h["petition"] else "the petition")
                   + f": task {h['taskId']} is done by these criteria. In place "
@@ -335,10 +334,9 @@ def petition_question(run_id: str, held: list[dict],
     and what waits behind them (`held`, as `held_tasks` lists them): `heldTasks`,
     what the engine saw (`saw`), one command for each petition (`commands`), and
     all of it as `text`."""
-    run = shlex.quote(run_id)
     saw = ["nothing is left to do but petitioned tasks and what waits behind "
            "them", *_held_saw(held), *_gate_saw(gate_tasks)]
-    commands = _petition_commands(run, held)
+    commands = _petition_commands(run_id, held)
     return {"heldTasks": held, "saw": "; ".join(saw), "commands": commands,
             "text": _text(f"run {run_id} waits for your rulings", saw, commands,
                           held)}
@@ -414,7 +412,7 @@ def question(kind: str, task_ids, run_id: str, tasks: list,
 
     run = shlex.quote(run_id)
     commands = [c for d in dead for c in _dead_task_commands(run, d["taskId"])]
-    commands += _petition_commands(run, held)
+    commands += _petition_commands(run_id, held)
     if kind == KIND_VALIDATION_EXHAUSTED:
         on = (f"go on without {_ids(ids)}: what does not depend on it runs; "
               "then the run parks on what waits behind it, or is reviewed")

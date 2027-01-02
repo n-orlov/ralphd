@@ -1,5 +1,6 @@
 """`ralphctl status` shows the waits that `status.json`'s `operatorNeeded` holds
-as going on: the deferred task, the reason and since when."""
+as going on: the deferred task, the reason and since when. The whole waiting list
+is in `engine/test_waiting_list.py`."""
 
 from __future__ import annotations
 
@@ -81,9 +82,23 @@ def test_a_run_that_waits_for_nothing_shows_no_line(ctl, record):
     assert _waiting(ctl) == []
 
 
-@pytest.mark.parametrize("state, container_runs",
-                         [("aborted", True), ("running", False)],
-                         ids=["ended", "container gone"])
-def test_a_run_that_is_over_shows_no_line(ctl, state, container_runs):
-    _seed(ctl, {"waits": [_entry("004", "declared")]}, state=state)
-    assert _waiting(ctl, container_runs=container_runs) == []
+def test_a_run_that_is_over_shows_no_line(ctl):
+    _seed(ctl, {"waits": [_entry("004", "declared")]}, state="aborted")
+    assert _waiting(ctl) == []
+
+
+def test_a_wait_outlives_the_container(ctl):
+    """v0.46 R4.6: what waits can be found when the engine is gone."""
+    _seed(ctl, {"waits": [_entry("004", "declared")]})
+    assert _waiting(ctl, container_runs=False) == [_line("004", "declared")]
+
+
+@pytest.mark.parametrize("task, shown", [
+    ({"status": "pending", "deferredUntil": SINCE}, True),
+    ({"status": "pending"}, False), ({"status": "completed"}, False)],
+    ids=["deferred", "released", "done"])
+def test_the_plan_outranks_an_older_note(ctl, task, shown):
+    _seed(ctl, {"waits": [_entry("004", "declared")]})
+    (ctl.registry / "runs" / RUN / "tasks.json").write_text(
+        json.dumps({"tasks": [{"id": "004", **task}]}))
+    assert _waiting(ctl) == ([_line("004", "declared")] if shown else [])

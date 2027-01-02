@@ -74,6 +74,7 @@ from ..engine import petitions
 from ..engine import plan_ingestion
 from ..engine import docker_access
 from ..engine import spend_caps as spend_caps_mod
+from ..engine import waiting as waiting_mod
 from ..engine import privsep
 from ..engine import providers as providers_mod
 from ..engine.llm import (UnroutableHatModel, _tier_leaf_ref, check_declared_settings,
@@ -122,7 +123,6 @@ from ..engine.state import (
     names_another_run,
     EXHAUSTED_STATE,
     AWAITING_INPUT_STATE,
-    PAUSED_STATE,
     LEGACY_TIMED_OUT_STATE,
     amendment_entries,
     outstanding_refused_rulings,
@@ -5766,7 +5766,13 @@ def cmd_runs(args):
             if args.state and status.get("state") != args.state:
                 continue
             used = status.get("iterationsUsed", 0)
+            waits = _waiting_list(d.name, status)
             rows.append({"runId": d.name, "state": status.get("state"),
+                         # PRD v0.46 R4.6: how much waits for the supervisor,
+                         # and why; `ralphctl status <run>` has the entries
+                         "waiting": len(waits),
+                         "waitingReasons": list(dict.fromkeys(
+                             e["reason"] for e in waits)),
                          "verdict": status.get("verdict"),
                          "phase": status.get("phase"),
                          # Task 017 (PRD requirement A.7, #224): the SAME
@@ -5835,11 +5841,11 @@ def cmd_runs(args):
         print(json.dumps(rows, indent=2))
     else:
         fmt = ("{runId:<24} {state:<10} {verdict:<10} {phase:<9} {approach:<8} "
-               "{tasks:<12} {iterations:<7} {startedAt:<25} {cost}")
+               "{tasks:<12} {iterations:<7} {startedAt:<25} {cost}{waiting}")
         print(fmt.format(runId="RUN", state="STATE", verdict="VERDICT",
                          phase="PHASE", approach="APPROACH", tasks="TASKS",
                          iterations="ITER", startedAt="STARTED",
-                         cost="COST"))
+                         cost="COST", waiting=" WAITING"))
         for r in rows:
             state_display = str(r["stateDisplay"])
             if r.get("pauseMarker"):
@@ -5866,7 +5872,9 @@ def cmd_runs(args):
                 startedAt=format_local_time(r["startedAt"]),
                 # Task 011 (#296): the run header's total string, blank for
                 # a run with no usage.
-                cost=str(r["costDisplay"])))
+                cost=str(r["costDisplay"]),
+                waiting=f" {r['waiting']} ({', '.join(r['waitingReasons'])})"
+                if r["waiting"] else ""))
 
 
 def _format_reason_lines(reason) -> list[str]:
@@ -6628,28 +6636,35 @@ def _status_callbacks_line(said: dict) -> str:
     return "; ".join([line, *map(_failing_text, said["failing"])])
 
 
-def _format_operator_wait_lines(record) -> list[str]:
-    """v0.45 D.3: a `waiting:` line for each wait that `status.json`'s
-    `operatorNeeded` holds as going on now."""
-    if not isinstance(record, dict):
-        return []
-    waits, idle = record.get("waits"), record.get("idle")
-    going = [(w.get("taskId"), w.get("reason"), w.get("since"))
-             for w in (waits if isinstance(waits, list) else [])
-             if isinstance(w, dict) and w.get("waiting") is True]
-    if isinstance(idle, dict) and idle.get("taskId"):
-        going.append((idle["taskId"], "long_wait", idle.get("since")))
+def _format_waiting_lines(entries: list[dict],
+                          question_shown: bool = False) -> list[str]:
+    """PRD v0.46 R4.6: a `waiting:` line for each entry of the run's waiting
+    list, with the commands that answer it. `question_shown` where the park's
+    question stands below, with what it says and its commands."""
     lines = []
-    for task_id, reason, since in going:
+    for entry in entries:
+        since = entry["since"]
         try:
-            # `long_wait`'s start can carry a fraction of a second
+            # some times carry a fraction of a second
             since = datetime.fromisoformat(since).astimezone(UTC).strftime(
                 "%Y-%m-%dT%H:%M:%SZ")
         except (TypeError, ValueError):
             pass
-        lines.append(f"waiting:   task {task_id} ({reason}) since "
-                     f"{format_local_time(since)}")
+        said = waiting_mod.described({**entry, "text": ""})
+        line = f"waiting:   {said} since {format_local_time(since)}"
+        if question_shown and entry["kind"] == waiting_mod.PARK:
+            lines.append(line)
+            continue
+        lines.append(line + waiting_mod.described(entry)[len(said):])
+        lines += [f"           {command}" for command in entry["commands"]]
     return lines
+
+
+def _waiting_list(run_id: str, status: dict) -> list[dict]:
+    """What waits for the supervisor of a run, read from its records on this
+    host, with or without an engine."""
+    return waiting_mod.waiting_in(run_root(run_id), config_root(run_id),
+                                  run_id, status)
 
 
 def _format_question_lines(status: dict) -> list[str]:
@@ -6678,24 +6693,6 @@ def _format_question_lines(status: dict) -> list[str]:
         if isinstance(entry, dict):
             lines += [f"  answer:  {entry.get('command')}",
                       f"           {entry.get('effect')}"]
-    return lines
-
-
-def _format_open_petition_lines(run_id: str, status: dict) -> list[str]:
-    """The petitions that a held run ended with, and what rules on each."""
-    waiting = status.get("openPetitions")
-    if (status.get("state") != EXHAUSTED_STATE
-            or not isinstance(waiting, list) or not waiting):
-        return []
-    run = shlex.quote(run_id)
-    lines = ["petitions: open at the end; a ruling made now is applied when the "
-             "run is resumed"]
-    for p in waiting:
-        if isinstance(p, dict):
-            lines.append(
-                f"  {p.get('id')} on task {p.get('task')}: ralphctl amend {run} "
-                f"{shlex.quote(str(p.get('task')))} \"<new criteria>\" "
-                f"--petition {p.get('id')}")
     return lines
 
 
@@ -6885,7 +6882,9 @@ def cmd_status(args):
     status["refusedRulings"] = [
         {k: ev.get(k) for k in ("file", "taskId", "previous", "status",
                                 "reason")}
-        for ev in outstanding_refused_rulings(run_root(args.run_id))]
+        for ev in outstanding_refused_rulings(run_root(args.run_id),
+                                              config_root(args.run_id))]
+    status["waiting"] = _waiting_list(args.run_id, status)
 
     # v0.38 E.2 (#319 item 3): a run that is not running should have no
     # containers left. Ask docker only then (a running run's own siblings are
@@ -7053,13 +7052,6 @@ def cmd_status(args):
     # config dir alone) so a run that lost its socket says so.
     if isinstance(status.get("dockerAccess"), dict):
         lines.append(f"docker:    {status['dockerAccess'].get('line')}")
-    # v0.38 C.2: one line per operator status ruling the engine refused,
-    # until a later ruling for that task is applied.
-    for _ref in status.get("refusedRulings") or []:
-        lines.append(
-            f"warning:   operator status ruling {_ref.get('file')} for task "
-            f"{_ref.get('taskId')} (-> {_ref.get('status')}) was refused: "
-            f"{_ref.get('reason')}")
     # v0.38 E.2: containers still running for a run that is not running.
     if status.get("liveSiblings"):
         lines.append(
@@ -7155,14 +7147,13 @@ def cmd_status(args):
     # ordinary rejection.
     lines.extend(_format_gate_rejection_ending_lines(
         status.get("gateRejectionEnding")))
-    # v0.45 D.3: a run that has ended or whose container is gone waits for
-    # nobody, whatever its record still says.
-    if status.get("state") in ("running", PAUSED_STATE) and (
-            container_gone is None or container_gone["liveness"]
-            not in (CONTAINER_ABSENT, CONTAINER_EXITED)):
-        lines.extend(_format_operator_wait_lines(status.get("operatorNeeded")))
-    lines.extend(_format_question_lines(status))
-    lines.extend(_format_open_petition_lines(args.run_id, status))
+    _question_lines = _format_question_lines(status)
+    lines.extend(_format_waiting_lines(
+        status["waiting"], question_shown=bool(_question_lines)))
+    if status["waiting"] and status.get("state") == EXHAUSTED_STATE:
+        lines.append("           a ruling made now is applied when the run is "
+                     "resumed")
+    lines.extend(_question_lines)
     lines.append(f"tasks:     {_summarize_tasks(status.get('tasks') or {})}")
     # Task 014 (#156, requirement A.4): the per-task progress budget task
     # 013 persists on status.json -- named here so a corroborated
@@ -8133,6 +8124,10 @@ def _stream_logs_pretty_tailed(args, base_path: str, tty: bool, tail: int | None
 
 def cmd_watch(args):
     _say_prefix_problem(args.run_id)
+    if not args.json:       # each line there is one event
+        status = read_run_json(run_root(args.run_id), "status.json", {})
+        for line in _format_waiting_lines(_waiting_list(args.run_id, status)):
+            print(line, flush=True)
     _follow_events(args, args.run_id)
 
 

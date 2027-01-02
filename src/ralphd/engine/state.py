@@ -3874,11 +3874,25 @@ def ruling_superseded(events: list[dict], fname: str, task_id) -> bool:
                and (ev.get("file") or "") > fname for ev in events)
 
 
-def outstanding_refused_rulings(run_root: Path) -> list[dict]:
+def without_next_ruling(refused: list[dict], config_root: Path) -> list[dict]:
+    """The events of refused rulings that are still to be answered (v0.46 R4.4):
+    a next ruling on the task, whatever became of it, or one that was re-pointed,
+    ends the older refusal. Without the directory of the rulings nothing is
+    known of a next one."""
+    if not amendments_dir(config_root).is_dir():
+        return refused
+    newest = {str(e["taskId"]): e["file"]
+              for e in amendment_entries(config_root)}
+    return [ev for ev in refused
+            if newest.get(str(ev.get("taskId"))) == ev.get("file")]
+
+
+def outstanding_refused_rulings(run_root: Path,
+                                config_root: Path | None = None) -> list[dict]:
     """`refused_amendment_rulings` minus every refusal superseded by a later
-    operator ruling for the same task that took effect (v0.38 C.2:
-    `ralphctl status` names a refused ruling "until a later ruling for that
-    task is applied"). "Later" is the ruling's own order (its file name,
+    operator ruling for the same task that took effect, and, where the recorded
+    rulings can be read (`config_root`), by any next one
+    (`without_next_ruling`). "Later" is the ruling's own order (its file name,
     `ruling_superseded`); an applied operator event with no `file` (written
     before rulings carried one) counts as later when it comes after the
     refusal in the event stream. Oldest refusal first."""
@@ -3895,8 +3909,10 @@ def outstanding_refused_rulings(run_root: Path) -> list[dict]:
                       if r.get("taskId") == ev.get("taskId")
                       and (not ev.get("file") or ev.get("file") == f)]:
                 live.pop(f)
-    return [r for f, r in live.items()
-            if not ruling_superseded(events, f, r.get("taskId"))]
+    refused = [r for f, r in live.items()
+               if not ruling_superseded(events, f, r.get("taskId"))]
+    return refused if config_root is None else without_next_ruling(
+        refused, config_root)
 
 
 def task_status_change_refusal(current: str, target_status: str,

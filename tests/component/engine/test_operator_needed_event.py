@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from ralphd.engine import deferral_poll, state
+from ralphd.engine import deferral_poll, state, waiting
 from ralphd.engine import loop as loop_mod
 from ralphd.engine.deferral_poll import PollResult
 from ralphd.engine.runner import IterationResult
@@ -184,7 +184,7 @@ def test_a_declared_wait_behind_a_task_is_raised(tmp_path):
     "ls /run/ralphd/steering&",
 ])
 def test_a_command_that_names_an_operator_directory_matches(cmd):
-    assert deferral_poll.names_operator_files(cmd)
+    assert waiting.names_operator_files(cmd)
 
 
 @pytest.mark.parametrize("cmd", [
@@ -199,7 +199,7 @@ def test_a_command_that_names_an_operator_directory_matches(cmd):
     "ls x/config/amendments",
 ])
 def test_any_other_command_does_not_match(cmd):
-    assert not deferral_poll.names_operator_files(cmd)
+    assert not waiting.names_operator_files(cmd)
 
 
 # -- D.1: the silent cases ------------------------------------------------------
