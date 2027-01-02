@@ -581,8 +581,9 @@ def test_a_passing_phase_review_that_carries_the_refutation_waits_for_the_reveri
     """A phase review that passes while refuting a phase task's petition with
     a `form` remedy does not open the gate: it is held (`_phase_pass_blockers`)
     and the loop runs the re-verification first; once validated the phase is
-    reviewed again and its gate passes. The first review is called here: the
-    loop starts none over an open petition (v0.46 R4.1)."""
+    reviewed again and its gate passes. The first review is called here, with
+    the order switched off: the loop starts none over an open petition
+    (v0.46 R4.1)."""
     tasks = [
         {"id": HELD, "title": TITLE, "status": "petitioned", "phase": "one",
          "successCriteria": CRITERIA, "validationAttempts": 3},
@@ -601,7 +602,9 @@ def test_a_passing_phase_review_that_carries_the_refutation_waits_for_the_reveri
     seen: list = []
     review = [lambda s, p: _ok(next(reviews, {"verdict": "verified"}))]
     attach_runner(sup, ScriptedRunner({"review": review}))
+    sup._judge_sent_back = lambda: None
     asyncio.run(sup._run_phase_review("one"))
+    del sup._judge_sent_back
     assert sup.run.read_tasks()["phases"][0]["gate"] == "closed"
     runner = _run_worker(sup, {
         "review": review, "verify": [verify],

@@ -14363,11 +14363,15 @@ class LoopSupervisor:
 
     def _judge_sent_back(self) -> str | None:
         """The guard by which the judge about to be asked gives way to what a
-        ruling changed in its scope; `None` when it has the turn."""
+        ruling changed; `None` when it has the turn. A judge of a phase has it
+        only while its review is the next step of the whole plan (v0.46 R4.1):
+        a task that a ruling reopened in a passed phase runs first too."""
         if self._phase_review_scope is None:
             return self._changed_by_a_ruling()
-        return ("ruled_task_pending" if self._tasks_given_back(
-            self._phase_review_scope["planPhase"]) else None)
+        self._apply_operator_status_rulings()
+        step = self._next_step(self.run.read_tasks())
+        due = (scheduler.STEP_REVIEW, self._phase_review_scope["planPhase"])
+        return None if (step.kind, step.phase) == due else "other_step_first"
 
     async def _verdict_gate_read_reply(
             self, result) -> tuple[bool, dict | None, str | None]:

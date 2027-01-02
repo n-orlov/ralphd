@@ -3989,7 +3989,10 @@ goes to the worker loop (guard `other_step_first`), which does that and reaches 
 when it is due; the early verdict of a review that had stopped is dropped. The same holds
 for success: an answer that waives the last findings neither ends the run nor opens a phase
 gate while a petition in its scope is open. A judge that waits (for its endpoint, or to be
-asked again) gives way to a task that a ruling sends back to work meanwhile.
+asked again) gives way to a task that a ruling sends back to work meanwhile. The judge of
+a phase, the review or the peer gate, is asked and asked again only while that phase's
+review is what runs next in the whole plan: a task reopened in a passed phase runs first
+too, and the gate stays `closed` until the phase is reviewed anew.
 
 **Waiting is no fault (v0.46 R4.3).** Waiting for a deferral, a ruling or an answer
 starts no iteration, and counts neither as an iteration without progress nor as a graph

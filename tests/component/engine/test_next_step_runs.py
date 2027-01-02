@@ -367,6 +367,125 @@ def test_an_early_verdict_ends_no_run_past_a_task_that_a_ruling_reopened(
     assert "provisionalVerdict" not in run.sup.run.read_status()
 
 
+def in_the_third_phase(parked_run, judge, *replies, cfg=None) -> ParkedRun:
+    """Phase `one` has passed and the judge of phase `two` is asked: `replies`
+    are what it says, in order."""
+    verified = reply(verdict="verified")
+    run = parked_run(
+        task("001", "failed", phase="one"),
+        task("002", "validated", phase="two"),
+        task("003", phase="three"),
+        phases=["one", "two", "three"],
+        peer_verdict_gate=judge == "verdict_gate", **(cfg or {}),
+        script={"review": [verified], "verdict_gate": [verified],
+                judge: [*replies, verified]})
+    doc = run.sup.run.read_tasks()
+    doc["phases"][0]["gate"] = "passed"
+    run.sup.run.write_tasks(doc)
+    return run
+
+
+def dispatched_with(run) -> list[tuple[str, str]]:
+    """Each hat of `run` from now on, with the status of task 001 then."""
+    seen: list[tuple[str, str]] = []
+    real = run.sup._run_iteration_once
+
+    async def spy(phase, *args, **kwargs):
+        seen.append((phase, run.statuses()["001"]))
+        return await real(phase, *args, **kwargs)
+
+    run.sup._run_iteration_once = spy
+    return seen
+
+
+def reopen(run, task_id) -> None:
+    run.cli("amend", run.id, task_id, "--reopen", "the device is back")
+
+
+def cut_off_after_a_ruling(run):
+    """A truncated reply, for which the judge is asked again; the ruling on
+    task 001 came while it ran."""
+    def say(sup, prompt=""):
+        reopen(run[0], "001")
+        result = ok({})
+        result.final_text, result.output_truncated = "", True
+        return result
+    return say
+
+
+@pytest.mark.parametrize("wait", ["outage", "judge-retry"])
+@pytest.mark.parametrize("judge", ["review", "verdict_gate"])
+def test_a_phase_judge_gives_way_to_work_reopened_in_a_passed_phase(
+        parked_run, judge, wait):
+    made: list[ParkedRun] = []
+    first = _unreachable if wait == "outage" else cut_off_after_a_ruling(made)
+    run = in_the_third_phase(parked_run, judge, first,
+                             cfg={"infra_outage_budget_s": 60.0})
+    made.append(run)
+
+    async def backoff(seconds):
+        reopen(run, "001")
+        return seconds, False
+
+    run.sup._wait_out_backoff = backoff
+    seen = dispatched_with(run)
+    assert run.drive() == "succeeded"
+    at = [phase for phase, _ in seen].index(judge)
+    # the task is done before any judge is asked again, and phase `two` is then
+    # judged from its review on, before phase `three`'s work
+    again = ["review", "verdict_gate"] if judge == "verdict_gate" else ["review"]
+    assert seen[at:at + 3 + len(again)] == [
+        (judge, "failed"), ("worker", "in-progress"),
+        *((hat, "completed") for hat in again), ("worker", "completed")]
+    assert [e["planPhase"] for e in run.events("phase_gate.passed")] == [
+        "two"]
+
+
+@pytest.mark.parametrize("judge", ["review", "verdict_gate"])
+def test_a_phase_judge_is_not_asked_first_past_work_of_a_passed_phase(
+        parked_run, judge):
+    """The ruling came after the order was read, before the first question."""
+    run = in_the_third_phase(parked_run, judge)
+    name = {"review": "_run_review_iteration",
+            "verdict_gate": "_dispatch_verdict_gate"}[judge]
+    real = getattr(run.sup, name)
+
+    async def ruled_first(*args, **kwargs):
+        if run.statuses()["001"] == "failed":
+            reopen(run, "001")
+        return await real(*args, **kwargs)
+
+    setattr(run.sup, name, ruled_first)
+    seen = dispatched_with(run)
+    assert run.drive() == "succeeded"
+    assert (judge, "failed") not in seen and (judge, "pending") not in seen
+    hats = [phase for phase, _ in seen]
+    assert hats.index("worker") < hats.index(judge)
+
+
+@pytest.mark.parametrize("judge", ["review", "verdict_gate"])
+def test_a_phase_judge_is_asked_again_past_work_of_a_later_phase(
+        parked_run, judge):
+    """The ruling gives back nothing that runs before the phase's review."""
+    run = in_the_third_phase(parked_run, judge, _unreachable,
+                             cfg={"infra_outage_budget_s": 60.0})
+    doc = run.sup.run.read_tasks()
+    doc["tasks"][2]["status"] = "failed"
+    run.sup.run.write_tasks(doc)
+
+    async def backoff(seconds):
+        reopen(run, "003")
+        return seconds, False
+
+    run.sup._wait_out_backoff = backoff
+    seen = dispatched_with(run)
+    assert run.drive() == "succeeded"
+    hats = [phase for phase, _ in seen]
+    at = hats.index(judge)
+    assert hats[at:at + 2] == [judge, judge]
+    assert run.statuses()["003"] == "completed"
+
+
 # -- a circle through a gate (rows 5 and 6) -------------------------------------------
 
 def behind_a_later_phase() -> list[dict]:

@@ -501,6 +501,12 @@ def test_a_review_with_no_verdict_keeps_the_earlier_rounds_records(tmp_path):
     assert asyncio.run(sup._run_phase_review("one")) is None
     recorded = _records(sup)
     assert recorded == REVIEW_RECORDS
+    # the cure is done, so the review of the phase is due again
+    doc = sup.run.read_tasks()
+    for t in doc["tasks"]:
+        if t.get("origin") == "review-cure":
+            t["status"] = "validated"
+    sup.run.write_tasks(doc)
     truncate[0] = True
     # round 2: the review gives no verdict -- round 1's records stay
     assert asyncio.run(sup._run_phase_review("one")) == ("tail",)

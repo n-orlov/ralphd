@@ -124,6 +124,8 @@ def _verdict_gate(sup: LoopSupervisor, *, phase: bool) -> str:
                                       prompt_name=prompt_name))
 
     sup.run_iteration = capture  # type: ignore[method-assign]
+    # this plan has no phase whose review is due: the order is not the subject
+    sup._judge_sent_back = lambda: None  # type: ignore[method-assign]
 
     async def _dispatch():
         await asyncio.wait_for(sup._dispatch_verdict_gate(), scaled(10.0))
