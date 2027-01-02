@@ -2255,11 +2255,13 @@ that number waits for its `commit`; an `exited` state also carries its outcome, 
 same `start` sent again says how far its request is.
 
 The launcher compares the number with the assignment's permit before each step: as it takes the request,
-before it writes `starting`, before it signals a lower epoch, as it arms and before the spawn
-[`request_bound`]. A request that is not the current one ends there: no step, no record, and the reply is
-only the refusal `request_not_current`, so that the connection goes on. A permit that is absent, `revoked`
-or damaged makes no request current. A permit that cannot be read decides nothing: the request is
-`io_error`, and a waiting start is looked at again once per stop timeout.
+before it writes `starting`, before it signals a lower epoch, as it arms, before it answers that the start
+waits for a lower epoch, and before the spawn [`request_bound`]. A request that is not the current one ends
+there, whether it was replaced before it arrived or while the launcher carried it out: no step, no record
+and no answer. The connection goes on with the requests after it, and the `number` of an answer says which
+request it is to, so whoever replaces a request waits no longer for an answer to the older one. A permit
+that is absent, `revoked` or damaged makes no request current. A permit that cannot be read decides nothing:
+the request is `io_error`, and a waiting start is looked at again once per stop timeout.
 
 `start` writes `starting`, with the number and the stop timeout, which the record keeps in every later
 state, over a launcher's restart too. A `start` with a newer number takes over a `starting` record that has
@@ -3888,7 +3890,6 @@ A refused start serves nothing. A refused request changes no state.
 | a run id that is not one directory name, or starts with a dot | `bad_run` |
 | an id whose record or effect records name another run or epoch | `assignment_mismatch` |
 | no readable run-root marker | `marker_missing` |
-| a numbered start or a `commit` whose number is not the one of the assignment's permit, or whose permit is absent, `revoked` or damaged | `request_not_current` |
 | the launcher's disk fails, or it cannot read the permit of a numbered request | `io_error` |
 | the worker's run root or marker differs from the launcher's | `launcher_mismatch` |
 

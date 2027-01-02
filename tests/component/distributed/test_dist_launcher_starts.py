@@ -6,6 +6,7 @@ permit that the worker writes before it asks is written by the test.
 
 from __future__ import annotations
 
+import asyncio
 import errno
 import json
 import os
@@ -22,10 +23,11 @@ from ralphd.dist.lock import try_lock
 from ralphd.dist.protocol import authority_dir, codec, engine_records, launcher_wire
 from ralphd.dist.protocol.authority_dir import AuthorityDir
 from ralphd.dist.protocol.durable import Filesystem
+from ralphd.dist.worker.launcher_client import LauncherClient
 from ralphd.testing.distfake.clock import FakeClock
 from tests.component.distributed.test_dist_launcher import Spawns, provision
 from tests.component.distributed.test_dist_wire_version import exchange
-from tests.event_wait import wait_for_event
+from tests.event_wait import wait_bound, wait_for_event, wait_for_event_async
 
 pytestmark = pytest.mark.component
 
@@ -70,10 +72,8 @@ def answer(state: str = "starting", *, number: int = 1, armed: bool = False, rea
     return {"ok": True, "state": state, "reason": reason, "number": number, "armed": armed}
 
 
-NOT_CURRENT = {"ok": False, "reason": "request_not_current"}
-
-
-def ask(launcher: Launcher, request: dict) -> dict:
+def ask(launcher: Launcher, request: dict) -> dict | None:
+    """The answer, or ``None`` where the launcher gives none."""
     return launcher.handle(codec.canonical_dumps(request))
 
 
@@ -172,7 +172,7 @@ def test_without_a_permit_that_counts_nothing_is_started(root, state: str | None
         path = Path(AuthorityDir(root).path_of(authority_dir.PERMIT, {"assignment": "a-1"}))
         path.write_bytes(path.read_bytes()[:-2])
 
-    assert ask(launcher, start()) == ask(launcher, commit()) == NOT_CURRENT
+    assert ask(launcher, start()) == ask(launcher, commit()) is None
     assert record_of(root) is None
 
 
@@ -236,24 +236,30 @@ def test_a_start_with_a_newer_number_takes_over_and_the_older_one_ends_there(roo
     assert taken_over["number"] == 2
     permit(root, 2, "committed")
 
-    assert ask(launcher, start(1)) == ask(launcher, commit(1)) == NOT_CURRENT
+    assert ask(launcher, start(1)) == ask(launcher, commit(1)) is None
     assert record_of(root) == taken_over and spawns.argvs == []
     assert ask(launcher, commit(2)) == answer(number=2)
     assert len(spawns.argvs) == 1
 
 
-@pytest.mark.parametrize("step", ["taken", "starting", "kill", "arm", "spawn", "at_the_spawn"])
-def test_a_request_that_is_replaced_ends_at_its_next_step(root, monkeypatch, step: str) -> None:
+@pytest.mark.parametrize("step", ["taken", "starting", "kill", "arm", "answer", "arm_later", "spawn", "at_the_spawn"])
+def test_a_request_that_is_replaced_ends_at_its_next_step_without_an_answer(root, monkeypatch, step: str) -> None:
     spawns, clock, fs = Spawns(root), FakeClock(), Hooked()
     launcher = opened(root, spawn=spawns, clock=clock, fs=fs)
     signals: list[int] = []
-    monkeypatch.setattr(signal, "pidfd_send_signal", lambda handle, number: signals.append(number))
     replace = lambda state="asked": permit(root, 2, state)
+
+    def signalled(handle, number):
+        signals.append(number)
+        if step in ("arm", "answer"):  # replaced once the lower epoch is signalled
+            replace()
+
+    monkeypatch.setattr(signal, "pidfd_send_signal", signalled)
     permit(root, 1)
 
     if step == "taken":
         replace()
-        assert ask(launcher, start(1)) == NOT_CURRENT
+        assert ask(launcher, start(1)) is None
         assert record_of(root) is None
     elif step == "starting":  # replaced after the request was taken, before `starting`
         def reading(assignment, read=launcher._read):
@@ -261,17 +267,21 @@ def test_a_request_that_is_replaced_ends_at_its_next_step(root, monkeypatch, ste
             return read(assignment)
 
         monkeypatch.setattr(launcher, "_read", reading)
-        assert ask(launcher, start(1)) == NOT_CURRENT
+        assert ask(launcher, start(1)) is None
         assert record_of(root) is None
-    elif step == "kill":  # replaced once `starting` is written, before a lower epoch is signalled
-        fs.at, fs.hook = ("rename", state_path(root, "a-1")), replace
+    elif step in ("kill", "arm", "answer"):
+        if step == "kill":  # replaced once `starting` is written, before a lower epoch is signalled
+            fs.at, fs.hook = ("rename", state_path(root, "a-1")), replace
         monkeypatch.setattr(launcher, "_engine_on_lock", lambda run_dir: {
             "marker": "install-1", "epoch": 0, "pid": os.getpid(),
             "start_time": engine_records.proc_start_time(os.getpid()),
         })
-        assert ask(launcher, start(1)) == answer()
+        held = try_lock(str(root / "run-1")) if step == "answer" else None  # it would wait for the lower epoch
+        assert ask(launcher, start(1)) is None
         assert launcher.starts == {}
-    elif step == "arm":  # replaced while it waits for the lower epoch
+        if held is not None:
+            held.release()
+    elif step == "arm_later":  # replaced while it waits for the lower epoch
         held = try_lock(str(root / "run-1"))
         assert ask(launcher, start(1)) == answer()
         replace()
@@ -290,10 +300,67 @@ def test_a_request_that_is_replaced_ends_at_its_next_step(root, monkeypatch, ste
                 return observe(record)
 
             monkeypatch.setattr(launcher, "_observe", observing)
-        assert ask(launcher, commit(1)) == NOT_CURRENT
+        assert ask(launcher, commit(1)) is None
 
-    assert signals == [] and spawns.argvs == []
-    assert ask(launcher, commit(1)) == NOT_CURRENT
+    assert signals == ([signal.SIGKILL] if step in ("arm", "answer") else []) and spawns.argvs == []
+    left = record_of(root)
+    assert left is None or (left["state"], left["number"]) == ("starting", 1)  # from when it was current
+    assert ask(launcher, start(1)) is None and ask(launcher, commit(1)) is None
+    assert record_of(root) == left and launcher.starts == {}
+
+
+@pytest.fixture
+def short_dir():
+    with tempfile.TemporaryDirectory(prefix="ls-") as made:
+        yield Path(made)
+
+
+async def test_a_replaced_request_gets_no_line_and_its_connection_goes_on(root, short_dir) -> None:
+    fs = Hooked()
+    launcher = opened(root, fs=fs)
+    permit(root, 1)
+    # the first is replaced while the launcher carries it out, after its record is written
+    fs.at, fs.hook = ("rename", state_path(root, "a-1")), lambda: permit(root, 2)
+
+    async with await serve(launcher, str(short_dir / "s")):
+        reader, writer = await asyncio.open_unix_connection(str(short_dir / "s"))
+        try:
+            for request in (start(1), start(1), commit(1), start(2)):
+                writer.write(launcher_wire.line_of(request))
+            writer.write_eof()
+            lines = (await asyncio.wait_for(reader.read(), wait_bound())).splitlines()
+        finally:
+            writer.close()
+
+    assert [launcher_wire.message_of(line) for line in lines] == [answer(number=2, armed=True)]
+
+
+async def test_a_worker_that_gives_an_unanswered_request_up_gets_the_answer_to_its_next(
+    root, short_dir, monkeypatch
+) -> None:
+    launcher = opened(root)
+    permit(root, 2)
+    handled = []
+
+    def handle(request, handle=launcher.handle):
+        handled.append(handle(request))
+        return handled[-1]
+
+    monkeypatch.setattr(launcher, "handle", handle)
+    client = LauncherClient(socket_path=short_dir / "s", run_root=root, identity="install-1")
+
+    async with await serve(launcher, str(short_dir / "s")):
+        try:
+            await client.bind()
+            older = asyncio.create_task(client.request(start(1)))
+            newer = asyncio.create_task(client.request(start(2)))  # waits for its turn
+            await wait_for_event_async(lambda: None in handled or None, what="the older request to be handled")
+            older.cancel()
+            assert await asyncio.wait_for(newer, wait_bound()) == answer(number=2, armed=True)
+            with pytest.raises(asyncio.CancelledError):
+                await older
+        finally:
+            await client.close()
 
 
 # ---- a lower epoch --------------------------------------------------------------------------------

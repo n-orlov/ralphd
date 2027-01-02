@@ -6,7 +6,8 @@ timed out and reaped with no request.
 The configuration is one JSON object: ``socket`` and ``run_root`` (absolute paths),
 ``engine_command`` (the argument list an engine is started with, before its launch argument) and
 ``launch_timeout`` (whole seconds). The socket is mode ``0600``; each line a client sends is one
-request of `ralphd.dist.protocol.launcher_wire`, with its version, and gets one line back.
+request of `ralphd.dist.protocol.launcher_wire`, with its version, and gets one line back; a numbered
+request that is not the current one of its assignment gets none, and the connection goes on.
 
 The directory of the socket, the run root and its authority directory (``ralphd.dist.protocol.authority_dir``)
 are this user's alone: a start refuses one that is open
@@ -79,6 +80,8 @@ async def _connection(
                 reply = {"ok": False, "reason": "bad_request"}
             else:
                 reply = launcher.handle(request)
+                if reply is None:
+                    continue
             writer.write(launcher_wire.line_of(reply))
             await writer.drain()
     except ConnectionError:

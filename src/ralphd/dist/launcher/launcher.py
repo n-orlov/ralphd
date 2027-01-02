@@ -31,8 +31,8 @@ read is left as it is. A write or a lock that fails stops the start.
 With `numbered_starts`, which no process of the product passes yet, a start belongs to a request of
 the worker (PRD P.5.7, P.5.9) and takes two steps; a ``start`` without a number is ``bad_request``.
 Every step compares the request's number with the assignment's permit in the authority directory: a
-request that is not the current one is refused ``request_not_current``, with no step and no record, and
-what waits for it is let go [``request_bound``]. ``start`` writes ``starting``, with the number and the
+request that is not the current one ends there, with no step, no record and no answer, and what waits
+for it is let go [``request_bound``]. ``start`` writes ``starting``, with the number and the
 stop timeout, sends ``SIGKILL`` to each engine of a lower epoch of the run, and is armed once none is
 there: its own lower children are ended and the run's lock can be taken. Nothing waits for that. Until
 then `poll` looks; after a stop timeout the request says ``predecessor_alive`` and is tried again, the
@@ -174,7 +174,6 @@ REFUSAL_REASONS: tuple[str, ...] = (
     "generation_unreadable",
     "io_error",
     "launcher_mismatch",
-    "request_not_current",
     upgrade.UNDRAINED,
     *upgrade.MARK_REFUSALS,
     private.NOT_PRIVATE,
@@ -213,6 +212,10 @@ class LauncherRefused(Exception):
         super().__init__(f"{reason}: {detail}" if detail else reason)
         self.reason = reason
         self.detail = detail
+
+
+class NotCurrent(Exception):
+    """A numbered request is not the current one of its assignment: it ends, with no answer (P.5.7)."""
 
 
 @contextlib.contextmanager
@@ -390,8 +393,9 @@ class Launcher:
         if lock is not None:
             lock.release()
 
-    def handle(self, request: Any) -> dict[str, Any]:
-        """The reply to one request (a line or a decoded object) of `launcher_wire`."""
+    def handle(self, request: Any) -> dict[str, Any] | None:
+        """The reply to one request (a line or a decoded object) of `launcher_wire`; ``None``, for no
+        answer, where it is not the current one of its assignment, or is replaced while it is handled."""
         if self._lock is None:
             raise RuntimeError("the launcher is not open")
         try:
@@ -402,6 +406,8 @@ class Launcher:
                 return self._handle(decoded)
         except codec.CodecError:
             return {"ok": False, "reason": "bad_request"}
+        except NotCurrent:
+            return None
         except LauncherRefused as exc:
             return {"ok": False, "reason": exc.reason}
         except (OSError, UnreadableRecord):  # of a permit that was not read: nothing is decided
@@ -426,6 +432,8 @@ class Launcher:
                 try:
                     if not start.armed:
                         self._go_on(start)
+                except NotCurrent:  # let go
+                    continue
                 except (OSError, UnreadableRecord, LauncherRefused):
                     start.eager = start.look = False
                     start.due = self.clock.monotonic() + start.about["stop_timeout_seconds"]
@@ -1078,27 +1086,22 @@ class Launcher:
         reply.update(number=about["number"], armed=waiting and start.armed)
         return reply
 
-    def _current(self, about: Mapping[str, Any]) -> Permit | None:
-        """The assignment's permit, while the request of `about` is the current one (P.5.7)
-        [``request_bound``]; ``None`` otherwise. `UnreadableRecord` where it was not read."""
+    def _require_current(self, about: Mapping[str, Any]) -> Permit:
+        """Before a step of a request: the assignment's permit, where the request of `about` is the
+        current one (P.5.7) [``request_bound``]. Else `NotCurrent`: the request ends there, and what
+        waited for it is let go. `UnreadableRecord` where the permit was not read."""
         with self.authority.locked() as held:
             permit = held.permit(about["run"], about["epoch"], about["assignment"])
-        if permit is None or permit.state == "revoked":
-            return None
-        if permit.number != about["number"] and seam.enabled("request_bound"):
-            return None
-        return permit
-
-    def _require_current(self, about: Mapping[str, Any]) -> Permit:
-        """`_current`, before a step of a request: else the request ends there, and what waited for it
-        is let go."""
-        permit = self._current(about)
-        if permit is None:
-            start = self.starts.get(about["assignment"])
-            if start is not None and start.about["number"] == about["number"]:
-                del self.starts[about["assignment"]]
-            raise LauncherRefused("request_not_current", about["assignment"])
-        return permit
+        if (
+            permit is not None
+            and permit.state != "revoked"
+            and (permit.number == about["number"] or not seam.enabled("request_bound"))
+        ):
+            return permit
+        start = self.starts.get(about["assignment"])
+        if start is not None and start.about["number"] == about["number"]:
+            del self.starts[about["assignment"]]
+        raise NotCurrent(about["assignment"])
 
     def _waits(self, record: Mapping[str, Any]) -> bool:
         """Whether the record is of a numbered start that has no engine of this launcher."""
@@ -1120,8 +1123,9 @@ class Launcher:
         if start is None:
             start = self.starts[assignment] = Start(about, payload, history)
             start.due = self.clock.monotonic() + about["stop_timeout_seconds"]
-            if self._kill_lower(start):
-                self._ready(start)
+            self._kill_lower(start)
+            if not self._ready(start):
+                self._require_current(about)  # before it says that it waits
         return self._read(assignment)
 
     def _go_on(self, start: Start) -> None:
@@ -1135,17 +1139,16 @@ class Launcher:
         # not gone within the stop timeout: said, and tried again once per stop timeout
         start.alive, start.eager = True, False
         start.due = self.clock.monotonic() + start.about["stop_timeout_seconds"]
-        start.look = self._kill_lower(start)
+        self._kill_lower(start)
+        start.look = True
 
-    def _kill_lower(self, start: Start) -> bool:
+    def _kill_lower(self, start: Start) -> None:
         """Send ``SIGKILL`` to each engine of a lower epoch of the run: a child of this launcher, or
-        the identified holder of the run's lock. False where the request is not the current one any more,
-        and nothing was sent."""
+        the identified holder of the run's lock. `NotCurrent` where the request is not the current one
+        any more, and nothing was sent."""
         run, epoch = start.about["run"], start.about["epoch"]
         marker = self._marker()
-        if self._current(start.about) is None:  # before it kills a lower epoch
-            del self.starts[start.about["assignment"]]
-            return False
+        self._require_current(start.about)  # before it kills a lower epoch
         lower = {
             child.process.pid: child.start_time
             for child in self.children.values()
@@ -1156,11 +1159,11 @@ class Launcher:
             lower[holder["pid"]] = holder["start_time"]
         for pid, start_time in lower.items():
             self._send(pid, start_time, signal.SIGKILL)
-        return True
 
     def _ready(self, start: Start) -> bool:
         """Arm the start if no engine of a lower epoch is there: no lower child of this launcher runs,
-        and the run's lock is to be had. Whether nothing is left to wait for."""
+        and the run's lock is to be had. Whether nothing is left to wait for; `NotCurrent` where the
+        request is not the current one any more."""
         about = start.about
         assignment, run = about["assignment"], about["run"]
         if any(
@@ -1172,9 +1175,7 @@ class Launcher:
         if lock is None:
             return False
         try:
-            if self._current(about) is None:  # when it arms
-                del self.starts[assignment]
-                return True
+            self._require_current(about)  # when it arms
             record = self._read(assignment)
             if record is None or not self._waits(record):  # decided meanwhile
                 del self.starts[assignment]

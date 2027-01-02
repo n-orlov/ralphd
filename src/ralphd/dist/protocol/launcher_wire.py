@@ -21,10 +21,12 @@ also says the request ``number`` and ``stop_timeout_seconds``; it arms the reque
 ``{"ok": true, "state": ..., "reason": ..., "number": ..., "armed": ...}``: ``armed`` is true while the
 request of that number waits for its ``commit``, and ``reason`` is ``predecessor_alive`` while an engine
 of a lower epoch is not gone. The same ``start`` sent again says how far its request is. A request
-whose number is not the one of the assignment's permit is refused ``request_not_current``, with no
-step and no record. ``cancel`` and ``stop`` may say ``stop_timeout_seconds``.
+that is not the current one of the assignment's permit, as it arrives or at a later step, ends there:
+no step, no record and no answer. The connection goes on, and the ``number`` of an answer says which
+request it is to; whoever replaces a request waits no longer for the older one. ``cancel`` and
+``stop`` may say ``stop_timeout_seconds``.
 
-Every request is idempotent. A reply is ``{"ok": true, "state": ..., "reason": ...}``, the
+Every request is idempotent. Any other reply is ``{"ok": true, "state": ..., "reason": ...}``, the
 assignment's launcher state after the request, or ``{"ok": false, "reason": ...}``, a request that
 was refused and changed no state. A caller that lost a reply asks again with ``query``.
 
