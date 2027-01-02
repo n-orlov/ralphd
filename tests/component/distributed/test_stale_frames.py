@@ -8,9 +8,14 @@ The cases are every type of ``frames.FRAME_TYPES`` from each end that sends it, 
 itself, each after one reconnect, after two and after a restart of the controller. A frame of the first
 link is made to do harm if it were taken for the current one's: it names the run that is going on, the
 number its receiver waits for and call 1, which the current link has open. It is then given to its
-receiver: on the connection it belongs to, and on the current one with its own envelope. A type of the
-opening has no envelope: the worker's is read on its own connection, and after a restart, which ended
-that, as the first frame of one of the new process; the controller's goes to the link that is closed.
+receiver: on the connection it belongs to, and on the current one with its own envelope. So that the
+frame does arrive after a restart too, the new controller process goes on reading the connections of the
+one before it (`Linked.restart`), which no real one can.
+
+A type of the opening has no envelope, so only its connection says whose it is. It is given on that one,
+and those that can begin a connection also begin one of the new process. A `proof` or an `enrol` cannot:
+a connection that says one unasked is a new opening that is refused, and the refusal of that connection
+is counted (``test_dist_opening.py``, ``test_dist_enrolment.py``).
 """
 
 from __future__ import annotations
@@ -29,9 +34,7 @@ from ralphd.testing.distfake import manifests, needs
 
 needs.require_websockets()
 
-from ralphd.dist.controller import audit, commands, following, history, links, service
-from ralphd.dist.controller.controller import Controller
-from ralphd.dist.controller.ledger import Ledger
+from ralphd.dist.controller import audit, commands, following, history, links
 from ralphd.dist.controller.start import open_catalogue
 from ralphd.dist.protocol import cursors, frames
 from ralphd.dist.protocol.manifest import HISTORY_KIND
@@ -206,12 +209,16 @@ class Linked(Wire):
         return found
 
     async def restart(self) -> None:
-        """A new controller process over the same stores."""
-        await self.stop_serving()
+        """A new controller process over the same stores: nothing of the last one's memory is left. The
+        controller and the ledger are begun again in place, so what the old connections still bring is
+        read by the new process's."""
         self.controlling.conn.close()
         self.controlling.conn = open_catalogue(str(self.database))
-        self.ledger = self.controlling.ledger = Ledger(self.controlling.conn, die=pytest.fail)
-        self.controller = self.controlling.controller = Controller(clock=FakeClock(), node_auth="none")
+        for part in (self.ledger, self.controller):
+            vars(part).clear()
+        self.ledger.__init__(self.controlling.conn, die=pytest.fail)
+        self.controller.__init__(clock=FakeClock(), node_auth="none")
+        assert self.controller.links == {}
 
     async def interrupt(self, interruption: str) -> None:
         """The first link is over, and the worker is linked again as `interruption` says."""
@@ -390,6 +397,9 @@ SENDERS = {name: (spec.sender,) if spec.sender != frames.BOTH else (frames.WORKE
            for name, spec in frames.SPECS.items()}
 
 
+BEGIN = ("connect", "join")  # a worker's connection begins with one of these
+
+
 async def first_connection(linked: Linked, message: str) -> None:
     """`message` is the first frame of a new connection."""
     connection = End(message, None)
@@ -404,18 +414,17 @@ async def a_late_hello(linked: Linked, message: str) -> None:
     assert message in connection.got and connection.closed_with == "dropped"
 
 
-async def to_the_controller(linked: Linked, old: Leg, message: str, frame_type: str, interruption: str) -> None:
+async def to_the_controller(linked: Linked, old: Leg, message: str, frame_type: str) -> None:
     """Give a delayed frame of the worker's to the controller every way it can come."""
-    if interruption != "a_restart":
-        await old.c.read(message)  # on its own connection, which is read still
-        assert old.c.got[-1] == message
+    await old.c.read(message)  # on its own connection, which is read still
+    assert old.c.got[-1] == message and not old.serving_controller.done()
     if frames.SPECS[frame_type].linked:
         current = linked.leg.c
         await current.read(message)  # on the current one, with its own envelope
         assert current.got[-1] == message
     elif frame_type == "hello":
         await a_late_hello(linked, message)
-    elif interruption == "a_restart":
+    elif frame_type in BEGIN:
         await first_connection(linked, message)
 
 
@@ -427,14 +436,6 @@ async def to_the_worker(linked: Linked, old: Leg, message: str, frame_type: str)
         await linked.leg.w.read(message)
         assert linked.leg.w.got[-1] == message
         await settle()
-
-
-def but_refused_openings(kept: dict[str, Any]) -> dict[str, Any]:
-    """`kept` without what counting a refused connection writes: its audit row, and with that commit the
-    catalogue's position and a journal entry. No link, outage, verdict or record is any of these."""
-    counted = ('INSERT INTO "audit_log"', 'INSERT INTO "catalogue_meta"', 'INSERT INTO "sqlite_sequence"')
-    return {"catalogue": [line for line in kept["catalogue"] if not line.startswith(counted)],
-            "files": kept["files"]}
 
 
 @pytest.mark.parametrize("interruption", INTERRUPTIONS)
@@ -451,20 +452,17 @@ async def test_a_delayed_frame_changes_nothing(linked, frame_type: str, interrup
         message = delayed(frame_type, sender, first, state.assignment)
         linked.controller.clock.advance(0.5)
         linked.worker_clock.advance(0.5)
-        # a connection of its own that is not welcomed is refused and counted, and changes nothing else
-        opens = not frames.SPECS[frame_type].linked and frame_type != "hello" and interruption == "a_restart"
-        seen = but_refused_openings if opens else lambda kept: kept
-        kept, standing, call = seen(linked.kept()), linked.standing(), state_of(state.call)
+        kept, standing, call = linked.kept(), linked.standing(), state_of(state.call)
 
         if sender == frames.WORKER:
-            await to_the_controller(linked, first, message, frame_type, interruption)
+            await to_the_controller(linked, first, message, frame_type)
         else:
             await to_the_worker(linked, first, message, frame_type)
         await settle()
 
         assert state_of(state.call) == call
         assert linked.standing() == standing
-        assert seen(linked.kept()) == kept
+        assert linked.kept() == kept
 
     await runs_on(linked)
 
@@ -489,11 +487,8 @@ async def test_a_delayed_data_frame_reaches_no_new_call(linked, interruption: st
     message = frames.encode_data(state.call.id, b"stale")  # a call id of the first link too
     kept, standing, call = linked.kept(), linked.standing(), state_of(state.call)
 
-    if interruption == "a_restart":  # the old connection as the new process would see it
-        assert service.take_data(linked.controller, INSTALLATION, first.c, message)
-    else:
-        await first.c.read(message)
-        assert first.c.got[-1] == message
+    await first.c.read(message)
+    assert first.c.got[-1] == message
     await settle()
 
     assert (state_of(state.call), linked.standing(), linked.kept()) == (call, standing, kept)
@@ -569,9 +564,8 @@ async def test_a_dropped_verdict_is_given_again_on_the_new_connection(linked, in
     [again] = [message for message in linked.leg.up if decoded(message)["type"] == "finished"]
     assert decoded(again)["tuple"] == decoded(dropped)["tuple"]
     assert linked.rows("SELECT outcome FROM verdicts") == [("succeeded",)]
-    if interruption != "a_restart":
-        await nothing_of_it(linked, lambda: first.c.read(dropped))
-        assert first.c.got[-1] == dropped
+    await nothing_of_it(linked, lambda: first.c.read(dropped))
+    assert first.c.got[-1] == dropped
     await nothing_of_it(linked, lambda: linked.leg.c.read(dropped))
     assert linked.leg.c.got[-1] == dropped
 
