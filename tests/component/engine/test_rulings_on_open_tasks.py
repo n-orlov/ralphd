@@ -17,6 +17,7 @@ import pytest
 
 from ralphd.engine import state, transitions
 from ralphd.engine.loop import REJECTED_EVENT
+from ralphd.engine.plan_guard import PlanGuard
 from tests.component.engine.test_cure_invalidates import (
     RECORD_PATH, _blocking_curable_finding)
 from tests.component.engine.test_petition_filing import Died, _dies, left
@@ -460,31 +461,111 @@ def test_no_run_ends_verified_past_a_task_that_was_given_back(run_of, judge):
     assert f"**successCriteria**: {NEW}" in again
 
 
+def _approves(seen: list):
+    """A judge that notes its prompt and the criteria on record as it starts."""
+    def step(sup, prompt=""):
+        seen.append((prompt, sup.run.read_tasks()["tasks"][0]["successCriteria"]))
+        return ok({"verdict": "verified"})
+    return step
+
+
+def _ruled_after(monkeypatch, run, owner, name: str, only=None, rung=False):
+    """A ruling comes as soon as the engine's `name` has returned for the first
+    time: too late for what it returned, and before the hat starts. With `rung`
+    the bell applies it at once."""
+    told, came = getattr(owner, name), []
+
+    def then(*args, **kw):
+        result = told(*args, **kw)
+        if not came and only in (None, kw):
+            came.append(1)
+            run.amend(NEW)
+            if rung:
+                run.sup.apply_operator_reopen_rulings()
+        return result
+    monkeypatch.setattr(owner, name, then)
+    return came
+
+
+@pytest.mark.parametrize("rung", [False, True], ids=["", "rung"])
+@pytest.mark.parametrize("when", ["its prompt is made", "an outage"])
+@pytest.mark.parametrize("status", ["validated", "skipped"])
 @pytest.mark.parametrize("judge", ["review", "verdict_gate"])
-def test_a_judge_is_asked_again_with_the_criteria_as_ruled(
-        run_of, monkeypatch, judge):
-    """The ruling came while the endpoint was waited for."""
+def test_a_judge_reads_the_criteria_that_stand_when_it_starts(
+        run_of, monkeypatch, judge, status, when, rung):
+    """Whoever applied the ruling, and whether the task is done or is given back
+    to the worker by it."""
+    seen = []
     approve = reply(verdict="verified")
     script = {"review": [approve], "verdict_gate": [approve]}
-    script[judge] = [_unreachable, approve]
-    run = run_of("validated", origin="review-cure",
+    script[judge] = [*([_unreachable] if when == "an outage" else []),
+                     _approves(seen)]
+    run = run_of(status, origin="review-cure",
                  cfg={"peer_verdict_gate": True, **OUTAGE},
                  script={"worker": [_finishes], **script})
-    _becomes(run, "002", "completed")
+    _free(run)
     state.record_cure_pass_lineage(
         run.sup.run.root, approach=1, pre_cure_head="abc",
         findings_by_cure_task_id={"001": {"clause": "the export",
                                           "curedWhen": CRITERIA}})
-
-    async def backoff(seconds):
-        run.amend(NEW)
-        return seconds, False
-    monkeypatch.setattr(run.sup, "_wait_out_backoff", backoff)
+    if when == "an outage":
+        async def backoff(seconds):
+            run.amend(NEW)
+            if rung:
+                run.sup.apply_operator_reopen_rulings()
+            return seconds, False
+        monkeypatch.setattr(run.sup, "_wait_out_backoff", backoff)
+    else:
+        name, only = {
+            "review": ("_review_extra_context", {}),
+            "verdict_gate": ("_operator_amendment_review_context",
+                             {"audience": "verdict_gate"})}[judge]
+        _ruled_after(monkeypatch, run, run.sup, name, only, rung)
     assert run.drive() == "succeeded"
-    first, again = [prompt for phase, prompt in zip(
-        run.hats.phases_seen, run.hats.prompts) if phase == judge]
-    assert NEW not in first
-    assert NEW in again and CRITERIA not in again
+    if when == "an outage":
+        first = run.hats.prompts[run.hats.phases_seen.index(judge)]
+        assert NEW not in first
+    prompt, criteria = seen[0]
+    assert criteria == NEW
+    assert NEW in prompt and CRITERIA not in prompt
+    assert set(run.statuses().values()) <= {"completed", "validated"}
+
+
+def test_planning_is_told_of_a_ruling_that_comes_while_its_prompt_is_made(
+        run_of, monkeypatch):
+    def plan(sup, prompt=""):
+        state.atomic_write_json(sup.run.root / "plan-proposal.json", {
+            "version": 1, "tasks": [{"id": "001", "title": "export",
+                                     "dependsOn": [], "successCriteria": NEW}]})
+        return ok({"proposal_path": "plan-proposal.json", "summary": "planned"})
+    run = run_of(dependsOn=["002"], script={"worker": [_dies],
+                                            "planning": [plan]})
+    came = _ruled_after(monkeypatch, run, PlanGuard, "prompt")
+    left(run)
+    assert came and run.hats.phases_seen == ["planning", "worker"]
+    assert NEW in run.hats.prompts[0]
+
+
+@pytest.mark.parametrize("left_open", [False, True])
+def test_no_judge_is_asked_about_a_petition_that_was_just_answered(
+        tmp_path, monkeypatch, capsys, left_open):
+    other = petition("P2", "003", obligation="task 003 works")
+    run = Ruled(tmp_path, monkeypatch, capsys, "petitioned", petition(),
+                *([other] if left_open else []),
+                others=[task("003", "petitioned")] if left_open else [],
+                script={"worker": [_dies], "review": [_dies]})
+    came = _ruled_after(monkeypatch, run, run.sup, "_midrun_adjudication_extra")
+    used = run.sup.iterations_used_charged
+    left(run)
+    assert came and run.row["successCriteria"] == NEW
+    if left_open:
+        assert run.hats.phases_seen == ["review"]
+        [asked] = run.hats.prompts
+        assert other["obligation"] in asked
+        assert "**Obligation**: The export opens offline" not in asked
+    else:
+        assert run.hats.phases_seen == ["worker"]
+        assert run.sup.iterations_used_charged == used + 1
 
 
 def test_a_phase_gate_stays_closed_over_a_task_that_was_given_back(run_of):

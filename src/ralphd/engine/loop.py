@@ -824,8 +824,6 @@ class LoopSupervisor:
         # rulings are applied on; whether one came since to a worker's task.
         self._criteria_read: tuple | None = None
         self._report_superseded = False
-        # what the judge at work is told beside its prompt, made anew by a call
-        self._judge_context: Callable[[], str] | None = None
         # Descriptive note for the terminal `reason` some tail exits set
         # when they have something more specific to say than the ordinary
         # failed/unverified outcome -- kept separate from
@@ -3840,7 +3838,8 @@ class LoopSupervisor:
     async def run_iteration(self, phase: str, extra: str = "",
                              prompt_name: str | None = None,
                              tier: str | None = None,
-                             task_id: str | None = None):
+                             task_id: str | None = None,
+                             told: list | None = None):
         """Task 016 (#68 half 2, requirement I/J): `tier` is the effective
         tier THIS dispatch provisions at -- the in-hand task's effective
         tier for a task-scoped call (worker, per-task verify), one of the
@@ -3859,15 +3858,18 @@ class LoopSupervisor:
         dispatch in `_step_worker`; every other caller passes neither and
         `_run_iteration_once` records `None` for both, exactly like an
         omitted `tier` degrades to the default). Pure pass-through here too.
+
+        `told` comes with `extra` from `_tell`, for a hat that is told of the
+        plan's criteria or its rulings.
         """
         self._enforce_spend_caps(phase, tier)
-        self._take_rulings_around(phase)
         if phase not in self.INFRA_RETRY_PHASES:
+            extra = self._with_rulings_taken(phase, extra, told)
             result = await self._run_iteration_once(
                 phase, extra, prompt_name, tier, task_id=task_id)
         else:
             result = await self._run_iteration_with_infra_retry(
-                phase, extra, prompt_name, tier, task_id=task_id)
+                phase, extra, prompt_name, tier, task_id=task_id, told=told)
         self._take_rulings_around(phase)
         return result
 
@@ -3884,6 +3886,33 @@ class LoopSupervisor:
             return
         self._apply_operator_status_rulings()
 
+    def _rulings_read(self) -> tuple:
+        """What tells two readings of the rulings apart: those on record, and
+        what the engine made of them."""
+        return (self._operator_inputs(), state.amendment_entries(CONFIG_DIR),
+                state.ruled_files(self.run.read_tasks()),
+                set(self._refused_rulings or ()))
+
+    def _tell(self, make: Callable[[], str | None]) -> dict:
+        """The arguments of `run_iteration` for a hat that `make` tells of the
+        plan's criteria or its rulings. It is called again before an attempt
+        when a ruling came since; `None` from it means that the rulings left the
+        hat nothing to do, and it is not dispatched."""
+        read = self._rulings_read()
+        return {"extra": make(), "told": [make, read]}
+
+    def _with_rulings_taken(self, phase: str, extra: str | None,
+                            told: list | None) -> str | None:
+        """Apply the waiting rulings before an attempt and return what the hat
+        is told at it: the criteria that `tasks.json` holds then (PRD v0.46
+        R3.2), whoever applied the ruling that changed them."""
+        self._take_rulings_around(phase)
+        while told and (read := self._rulings_read()) != told[1]:
+            told[1] = read
+            extra = told[0]()
+            self._take_rulings_around(phase)
+        return extra
+
     # Task 001a: escalating backoff defaults live on JobConfig
     # (cfg.infra_retry_backoff_s / cfg.infra_retry_backoff_max_s /
     # cfg.infra_outage_budget_s / cfg.infra_retry_max), overridable via the
@@ -3896,7 +3925,8 @@ class LoopSupervisor:
     async def _run_iteration_with_infra_retry(self, phase: str, extra: str,
                                               prompt_name: str | None,
                                               tier: str | None = None,
-                                              task_id: str | None = None):
+                                              task_id: str | None = None,
+                                              told: list | None = None):
         """Runs `phase` via _run_iteration_once(), retrying THE SAME
         phase/iteration with escalating backoff whenever the result
         classifies as an infra fault (broken LLM endpoint/provider/network
@@ -3952,7 +3982,8 @@ class LoopSupervisor:
 
         A worker or a verifier whose task is ruled on during such a wait is not
         dispatched with its old prompt: the last attempt's result is returned,
-        or None when there was no attempt. A judge gets a new one.
+        or None when there was no attempt. Any other hat gets a new one
+        (`_with_rulings_taken`).
         """
         retry_max = self.cfg.infra_retry_max  # None == no explicit attempt cap
         budget = self._outage_budget_for(phase)
@@ -3981,10 +4012,9 @@ class LoopSupervisor:
                 # the prompt holds criteria that a ruling replaced during a
                 # wait: no (further) attempt is made with it
                 return result
-            if (phase in ("review", "verdict_gate")
-                    and self._apply_operator_status_rulings()
-                    and self._judge_context is not None):
-                extra = self._judge_context()
+            extra = self._with_rulings_taken(phase, extra, told)
+            if extra is None:
+                return None
             result = await self._run_iteration_once(phase, extra, prompt_name, tier,
                                                     task_id=task_id)
             if getattr(result, "spend_interrupted", False) is True:
@@ -12831,10 +12861,10 @@ class LoopSupervisor:
         return await self._run_side_call(
             hat, hat, prompt, transcript, usage_phase="contract")
 
-    async def _one_planning_attempt(self, extra: str):
-        """Run ONE `planning` iteration (with `extra` folded into the
-        prompt -- task 120's contract re-prompt carries the previous
-        attempt's specific validation errors here), retrying in place for
+    async def _one_planning_attempt(self, extra: str | Callable[[], str]):
+        """Run ONE `planning` iteration (with `extra`, or what it returns,
+        folded into the prompt -- task 120's contract re-prompt carries the
+        previous attempt's specific validation errors here), retrying in place for
         as long as it keeps hitting instant startup/infra failures -- an
         agent process that never reached the model at all is not a genuine
         "the plan proposal was rejected" situation, and must not be handed
@@ -12871,8 +12901,9 @@ class LoopSupervisor:
             # Task 016 (requirement I): planning has no task in hand -- its
             # ladder's designated tier is `tiers.DEFAULT_TIER`, unaffected
             # by any task's tier in the plan.
-            presult = await self.run_iteration("planning", extra=extra,
-                                               tier=tiers.DEFAULT_TIER)
+            presult = await self.run_iteration(
+                "planning", tier=tiers.DEFAULT_TIER,
+                **(self._tell(extra) if callable(extra) else {"extra": extra}))
             if self._check_instant_failure(presult, self.iterations_used):
                 return None  # abort_reason set; budget_left() now False
             if self._instant_failure_streak and self.budget_left():
@@ -13023,32 +13054,36 @@ class LoopSupervisor:
                 # the loop below decides what follows.
                 if self._abort_reason is not None or not self.budget_left():
                     raise _PlanningStopped
-                extra = ""
-                under_way = self._planning_step(approach) or {}
-                if under_way.get("objection"):
-                    extra += (
-                        "\n## Peer plan review objected to your previous "
-                        "plan\n\nRevise the plan to address this objection "
-                        "before resubmitting a proposal:\n"
-                        + under_way["objection"] + "\n")
-                if under_way.get("notes"):
-                    extra += (
-                        "\n## The supervisor's answer\n\nPlanning parked "
-                        "because it brought no acceptable plan, and the "
-                        "supervisor answered with this note. Follow it:\n\n"
-                        + "\n\n".join(under_way["notes"]) + "\n")
-                if pending_graph_fault:
-                    extra += pending_graph_fault
-                extra += PlanGuard(self.run).prompt()
-                if prior_errors:
-                    extra += (
-                        "\n## Your previous plan-proposal.json was "
-                        "rejected\n\nFix every problem below and resubmit "
-                        "a corrected proposal (a fresh `proposal_path` "
-                        "pointer, same or a new file):\n"
-                        + "\n".join(f"- {e}" for e in prior_errors))
+
+                def told() -> str:
+                    extra = ""
+                    under_way = self._planning_step(approach) or {}
+                    if under_way.get("objection"):
+                        extra += (
+                            "\n## Peer plan review objected to your previous "
+                            "plan\n\nRevise the plan to address this objection "
+                            "before resubmitting a proposal:\n"
+                            + under_way["objection"] + "\n")
+                    if under_way.get("notes"):
+                        extra += (
+                            "\n## The supervisor's answer\n\nPlanning parked "
+                            "because it brought no acceptable plan, and the "
+                            "supervisor answered with this note. Follow it:\n\n"
+                            + "\n\n".join(under_way["notes"]) + "\n")
+                    if pending_graph_fault:
+                        extra += pending_graph_fault
+                    extra += PlanGuard(self.run).prompt()
+                    if prior_errors:
+                        extra += (
+                            "\n## Your previous plan-proposal.json was "
+                            "rejected\n\nFix every problem below and resubmit "
+                            "a corrected proposal (a fresh `proposal_path` "
+                            "pointer, same or a new file):\n"
+                            + "\n".join(f"- {e}" for e in prior_errors))
+                    return extra
+
                 presult = asyncio.run_coroutine_threadsafe(
-                    self._one_planning_attempt(extra), event_loop).result()
+                    self._one_planning_attempt(told), event_loop).result()
                 if (presult is None
                         or self._iteration_cut_short_by_engine(presult)):
                     raise _PlanningStopped
@@ -13291,7 +13326,8 @@ class LoopSupervisor:
             return ("tail",)
         self.run.emit("phase", phase="plan_review", approach=approach)
         result = await self.run_iteration(
-            "plan_review", extra=PlanGuard(self.run).review_note())
+            "plan_review", **self._tell(
+                lambda: PlanGuard(self.run).review_note()))
         if result.interrupted and self.budget_left():
             # #161: an interrupted peer iteration (a `steer --now`, the
             # iteration cap, a signal) is not a verdict and must not be
@@ -13308,7 +13344,8 @@ class LoopSupervisor:
                     "interrupted before it could speak; asking the peer "
                     "again instead of spending a revision (#161)"))
             result = await self.run_iteration(
-                "plan_review", extra=PlanGuard(self.run).review_note())
+                "plan_review", **self._tell(
+                    lambda: PlanGuard(self.run).review_note()))
         raw_reply = result.final_text or ""
         parse_errors: list[str] = []
         try:
@@ -14358,15 +14395,12 @@ class LoopSupervisor:
             if retry_wording:
                 extra = (extra + "\n\n" if extra else "") + retry_wording
             return extra
-        extra = context()
-        self._judge_context = context
         self._judge_retry_step_down = step_down
         try:
             return await self.run_iteration(
-                "verdict_gate", extra=extra,
+                "verdict_gate", **self._tell(context),
                 tier=state.run_level_verify_tier())
         finally:
-            self._judge_context = None
             self._judge_retry_step_down = False
 
     async def _verdict_gate_read_reply(
@@ -18450,19 +18484,17 @@ class LoopSupervisor:
                 self._record_review_dispatch_key(
                     self._approach, self._review_state_key())
             return extra
-        extra = context()
-        self._judge_context = context
+        told = self._tell(context)
         self._judge_retry_step_down = step_down
         self._review_probe_dispatch = True
         try:
             result = await self.run_iteration(
-                "review", extra=extra,
+                "review", **told,
                 tier=state.run_level_verify_tier())
             if result is not None and not self._review_interrupted(result):
                 self._settle_review_dispatch_channel()
             return result
         finally:
-            self._judge_context = None
             self._judge_retry_step_down = False
             self._review_probe_dispatch = False
             self._review_probe_attempt = None
@@ -26318,8 +26350,8 @@ class LoopSupervisor:
 
         Returns True when the judge had its shot at an open petition -- the
         episode ran now, or an earlier pass of this process already gave the
-        same obligations theirs -- and False when there was nothing to
-        adjudicate (no open petition, or no budget left to run it). The
+        same obligations theirs, or rulings answered them all before it could
+        -- and False when there was nothing to adjudicate (no open petition, or no budget left to run it). The
         petition-held branch of `_step_worker` reads it (v0.38 A.4/A.5): a
         hold that outlives a True episode parks the run.
         """
@@ -26344,10 +26376,19 @@ class LoopSupervisor:
             # lands the run in the shared `exhausted`/null-verdict freeze
             # path this same pass.
             return False
-        open_petitions = petitions.open_unconfirmed_petitions(
-            self.workspace, self.run,
-            contract_text=self._contract_text(),
-            tasks=self.run.read_tasks().get("tasks") or [])
+
+        def unsettled() -> list[dict]:
+            return petitions.open_unconfirmed_petitions(
+                self.workspace, self.run,
+                contract_text=self._contract_text(),
+                tasks=self.run.read_tasks().get("tasks") or [])
+
+        def told() -> str | None:
+            # a ruling can have answered some of them, or all
+            asked = unsettled()
+            return self._midrun_adjudication_extra(asked) if asked else None
+
+        open_petitions = unsettled()
         if not open_petitions:
             return False
         obligations_now = {
@@ -26374,17 +26415,16 @@ class LoopSupervisor:
             self._review_probe_petition_only = True
             try:
                 result = await self.run_iteration(
-                    "review",
-                    extra=self._midrun_adjudication_extra(open_petitions),
+                    "review", **self._tell(told),
                     tier=state.run_level_verify_tier())
             finally:
                 self._review_probe_dispatch = False
                 self._review_probe_petition_only = False
                 self._review_probe_attempt = None
+            if result is None:    # rulings answered them all before it ran
+                return True
             self._refund_iteration("adjudication")
             self._petition_adjudication_seen |= obligations_now
-            if result is None:
-                return True
             result = await self._review_contract_ladder(
                 result, mid_run=True, petition_only=True)
             await self._settle_review_verdict(result, mid_run=True)
@@ -26645,7 +26685,6 @@ class LoopSupervisor:
         tasks_doc = self.run.read_tasks()
         if not self._mid_plan_review_due(tasks_doc):
             return
-        validated_tasks = self._mid_plan_review_validated_tasks(tasks_doc)
         await self._gate()
         self.run.emit("phase", phase="review", approach=approach,
                       midPlanReview=True)
@@ -26655,7 +26694,9 @@ class LoopSupervisor:
         self._review_probe_dispatch = True
         try:
             result = await self.run_iteration(
-                "review", extra=self._mid_plan_review_extra(validated_tasks),
+                "review", **self._tell(lambda: self._mid_plan_review_extra(
+                    self._mid_plan_review_validated_tasks(
+                        self.run.read_tasks()))),
                 tier=state.run_level_verify_tier())
             if result is not None and not self._review_interrupted(result):
                 self._settle_review_dispatch_channel()
