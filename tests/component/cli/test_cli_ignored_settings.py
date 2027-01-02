@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import pytest
 import yaml
+
+from ralphd.cli.main import RETIRED_SETTINGS
 from tests.component.cli.test_cli_docker import Ctl
 
 ENV = "RALPHD_TASK_ABSORPTION_MAX_ITERATIONS"
@@ -146,6 +148,45 @@ def test_each_resume_of_an_older_run_warns_once(ctl):
     assert path.read_text() == before  # read past, not rewritten
     assert _ignored(ctl.run("resume", "older", "--dead-end", "pause")) == [
         *names, "resolver", "--dead-end"]
+
+
+def test_a_job_yaml_edited_as_ordinary_yaml_resumes_with_one_warning(ctl):
+    assert _start(ctl, "by-hand").returncode == 0
+    path = _job_path(ctl, "by-hand")
+    path.write_text("# what the operator added\n" + path.read_text() + (
+        "dead_end: pause  # a plain word\n"
+        "'dead_end_resolutions' : 6\n"
+        "dead_end_resolutions_per_task:\n"
+        "task_absorption_max_iterations: 3\n"
+        "operator_input_needed_pause: no\n"
+        "harnesses:\n  resolver: codex\n  verify: pi\n"))
+    before = yaml.safe_load(path.read_text())
+    names = [*RETIRED_SETTINGS, "operator_input_needed_pause", "resolver"]
+
+    assert _ignored(ctl.run("resume", "by-hand", "--dead-end", "resolve")) == [
+        *names, "--dead-end"]
+    assert yaml.safe_load(path.read_text()) == before
+
+    # a top-up writes the file again and keeps what the operator set
+    assert _ignored(ctl.run("resume", "by-hand", "--iterations", "+5")) == names
+    after = yaml.safe_load(path.read_text())
+    assert after["iterations"] == before["iterations"] + 5
+    assert after["harnesses"] == {"resolver": "codex", "verify": "pi"}
+
+
+@pytest.mark.parametrize("line, said", [
+    ("api_token: [dummy-token\n", "is not valid YAML (line "),
+    (None, "must be a mapping")])
+def test_a_job_yaml_that_cannot_be_read_refuses_the_resume(ctl, line, said):
+    assert _start(ctl, "broken").returncode == 0
+    path = _job_path(ctl, "broken")
+    path.write_text("- dead_end\n" if line is None else path.read_text() + line)
+
+    res = ctl.run("resume", "broken")
+
+    assert res.returncode == 2
+    assert f"{path} {said}" in res.stderr
+    assert "dummy-token" not in res.stderr
 
 
 @pytest.mark.parametrize("command", ["start", "resume"])

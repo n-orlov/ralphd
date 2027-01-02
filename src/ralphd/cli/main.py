@@ -4361,16 +4361,19 @@ def _follow_events(args, run_id: str, fatal: bool = True):
 
 
 def _read_job_yaml(path: Path) -> dict:
-    """Parse the `key: json.dumps(value)`-per-line format `job.yaml` is
-    written in (see cmd_start) -- not real YAML, just JSON-per-line, kept
-    simple since the engine's own loader treats it the same way."""
-    job: dict = {}
-    for line in path.read_text().splitlines():
-        if not line.strip():
-            continue
-        key, _, val = line.partition(": ")
-        job[key] = json.loads(val)
-    return job
+    """A run's `job.yaml` with the values the engine's own loader gets from it:
+    `start` writes one `key: <json>` line per setting, but the file may be
+    edited by hand and is ordinary YAML. Dies 2 on one that is no mapping."""
+    try:
+        job = yaml.safe_load(path.read_text())
+    except yaml.YAMLError as e:
+        # the position alone: the error's text quotes the file, secrets too
+        mark = getattr(e, "problem_mark", None)
+        die(2, f"{path} is not valid YAML"
+               + (f" (line {mark.line + 1})" if mark else ""))
+    if job is not None and not isinstance(job, dict):
+        die(2, f"{path} must be a mapping")
+    return job or {}
 
 
 def _write_job_yaml(path: Path, job: dict) -> None:

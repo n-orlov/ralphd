@@ -6102,6 +6102,8 @@ job_timeout_s: 86400
 
 A hand-written or template `job.yaml` is ordinary YAML (comments and block
 structure are fine) — the JSON-per-line shape is just what the writer produces.
+`resume` and `budget` read it the same way, and exit 2 on a file that is no YAML
+mapping. A top-up writes the file again in the JSON-per-line shape, without comments.
 Every field:
 
 | key | type | default | meaning |
