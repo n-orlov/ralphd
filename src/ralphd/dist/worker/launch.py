@@ -12,6 +12,11 @@ With a `start_request` (PRD P.5.6), which no process of the product passes yet, 
 start instead: for each granted ``pending`` record it writes a new request number and the permit in the
 authority directory and only then sends the request. A grant asks once. A read error there decides
 nothing and is looked at again once per `look_again`, the stop timeout.
+
+With an authority directory it also tells the launcher each stop that is owed (`WorkerRecords.owed_stops`,
+PRD P.7.2): the start is withdrawn, and the launcher is sent a ``cancel``, or for a ``live`` record a
+``stop``. It stays owed until its record holds its completion tuple, and is told again once per
+`look_again`, so that a new launcher incarnation has it [``stop_owed``].
 """
 
 from __future__ import annotations
@@ -22,11 +27,11 @@ import sys
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
-from ralphd.dist.protocol import codec, seam
+from ralphd.dist.protocol import codec, launcher_wire, seam
 from ralphd.dist.protocol.clock import Clock, Timer
 from ralphd.dist.protocol.durable import UnreadableRecord
 from ralphd.dist.worker.launcher_client import LauncherMismatch
-from ralphd.dist.worker.records import ScanFailed, WorkerRecords, superseded
+from ralphd.dist.worker.records import OwedStop, ScanFailed, WorkerRecords, superseded
 
 # `request(message)`: the launcher's reply to that request (``launcher_wire``)
 Request = Callable[[Mapping[str, Any]], Awaitable[Any]]
@@ -61,6 +66,11 @@ class Launches:
         self._authority: set[str] = set()  # assignment ids, this process's alone
         self._taken: set[str] = set()  # those the launcher answered since they were granted
         self._wake = asyncio.Event()
+        self._told: set[str] = set()  # the owed stops the launcher has had since the last look
+        self._tell: Timer | None = None  # of the next telling of them
+        # assignment -> how many stops the launcher did not act on, each with an id of its own
+        self._unacted: dict[str, int] = {}
+        store.stop_due = self._wake.set
 
     def grant(self, assignment: str) -> None:
         """Launch authority for `assignment`, from a frame of the current welcomed link."""
@@ -106,20 +116,80 @@ class Launches:
         return True
 
     async def run(self) -> None:
-        """Start what there is authority to start, at once and at each grant, until cancelled."""
+        """Start what there is authority to start, at once and at each grant, and tell the launcher what
+        is owed a stop, until cancelled."""
         failures = 0
-        while True:
-            self._wake.clear()
-            if await self.start_pending():
-                failures = 0
-                await self._wake.wait()
-                continue
-            failures += 1
-            timer = self.clock.call_later(self.delay(failures), self._wake.set)
-            try:
-                await self._wake.wait()
-            finally:
-                timer.cancel()
+        try:
+            while True:
+                self._wake.clear()
+                stopped = await self.send_stops()  # before any start: what is refused is withdrawn
+                if await self.start_pending() and stopped:
+                    failures = 0
+                    await self._wake.wait()
+                    continue
+                failures += 1
+                timer = self.clock.call_later(self.delay(failures), self._wake.set)
+                try:
+                    await self._wake.wait()
+                finally:
+                    timer.cancel()
+        finally:
+            if self._tell is not None:
+                self._tell.cancel()
+                self._tell = None
+
+    async def send_stops(self) -> bool:
+        """Tell the launcher each owed stop that it has not had; false when one is still to be told."""
+        try:
+            owed = await self.store.owed_stops()
+        except _UNREADABLE as exc:
+            print(f"worker: what is owed a stop cannot be read: {exc}", file=sys.stderr, flush=True)
+            return False
+        self._told &= {stop.assignment for stop in owed}
+        self._unacted = {stop.assignment: self._unacted[stop.assignment]
+                         for stop in owed if stop.assignment in self._unacted}
+        done = True
+        for stop in owed:
+            self.revoke(stop.assignment)  # the start is withdrawn
+            if stop.assignment not in self._told:
+                done = await self._stop(stop) and done
+        if owed and self._tell is None:
+            self._tell = self.clock.call_later(self.look_again, self._tell_again)
+        return done
+
+    def _tell_again(self) -> None:
+        self._tell = None
+        # the order stays owed: the launcher that listens now may be a new one, which has not had it
+        if seam.enabled("stop_owed"):
+            self._told.clear()
+        self._wake.set()
+
+    async def _stop(self, stop: OwedStop) -> bool:
+        try:
+            record = self.store.durable_assignment(stop.assignment)
+        except _UNREADABLE:
+            record = None  # the refusal names it: it is stopped by what the launcher knows of it
+        pending = record is not None and record["state"] == "pending"
+        unacted = self._unacted.get(stop.assignment, 0)
+        command = f"{stop.command}#{unacted}" if unacted else stop.command
+        message = {
+            "verb": "cancel" if pending else "stop",
+            "run": stop.run,
+            "assignment": stop.assignment,
+            "epoch": stop.epoch,
+            "command": command,
+        }
+        try:
+            reply = launcher_wire.decode_end_reply(await self.request(message))
+        except (OSError, EOFError, codec.CodecError, LauncherMismatch) as exc:
+            print(f"worker: the stop of {stop.assignment} was not taken: {exc}", file=sys.stderr, flush=True)
+            return False
+        # an id repeats its effect: one that did nothing, at ``starting``, never acts
+        if reply["effect"] == "not_acted":
+            self._unacted[stop.assignment] = unacted + 1
+        self._told.add(stop.assignment)
+        self.taken(stop.assignment)  # it may have ended it, which its record is to say
+        return True
 
     async def start_pending(self) -> bool:
         """Ask the launcher to start every ``pending`` record that may be started and was not yet

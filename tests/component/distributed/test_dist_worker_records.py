@@ -354,6 +354,13 @@ def _number_a_request(records):
     return records.number_request(FRAME["run"], FRAME["assignment"])
 
 
+def _keeping_an_authority_directory(records):
+    root = Path(records.state_dir).parent / "runs"
+    root.mkdir(mode=0o700, exist_ok=True)  # a test that runs every write may have made it
+    records.authority = AuthorityDir(root, fs=records.fs)
+    return records
+
+
 WRITES = {
     "bind": lambda r: r.bind(manifests.CATALOGUE, 30),
     "see_generation": lambda r: r.see_generation(30),
@@ -377,6 +384,9 @@ WRITES = {
     "require_format": lambda r: _require_format_of_a_drained(r),
     "drop_trim_leftovers": lambda r: _drop_a_trim_leftover(r),
     "number_request": lambda r: _number_a_request(r),
+    "refuse": lambda r: _keeping_an_authority_directory(r).refuse("stop", "run-1", 1, "a-1", "copy"),
+    "retire": lambda r: _keeping_an_authority_directory(r).retire("removed", []),
+    "owed_stops": lambda r: _keeping_an_authority_directory(r).owed_stops(),
 }
 READS = {
     "binding": (),

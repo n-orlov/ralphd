@@ -49,10 +49,12 @@ RECORDS = {
         authority_dir.PERMIT,
         {"run": RUN, "epoch": 1, "assignment": "a-1", "number": 3, "state": "revoked", "reason": "abort"},
     ),
-    "refusal": (authority_dir.REFUSAL, {"run": RUN, "epoch": 1, "assignment": "a-1", "kind": "abort"}),
+    "refusal": (authority_dir.REFUSAL, manifests.refusal("abort")),
     "fence": (authority_dir.FENCE, {"run": RUN, "epoch": 4}),
     "floor": (authority_dir.FLOOR, {"run": RUN, "floor": 2}),
-    "retirement": (authority_dir.RETIREMENT, {"stops": [{"run": RUN, "epoch": 1, "assignment": "a-1"}]}),
+    "retirement": (
+        authority_dir.RETIREMENT, {"reason": "removed", "stops": [{"run": RUN, "epoch": 1, "assignment": "a-1"}]},
+    ),
 }
 
 
@@ -86,6 +88,8 @@ def put(authority: AuthorityDir, kind: authority_dir.Kind, record: dict) -> None
     with authority.locked() as held:
         if kind == authority_dir.REFUSAL:  # never replaced
             held.refuse(record)
+        elif kind == authority_dir.RETIREMENT:  # nor this one
+            held.retire(record)
         else:
             held.write(kind, record)
 
@@ -143,6 +147,8 @@ def test_a_file_that_says_other_names_than_its_place_is_damaged(tmp_path, name: 
     put(authority, kind, record)
     other = {**record, "run": "run-2", "assignment": "a-9"}
     other = {member: other[member] for member in record}
+    if "binding" in record:  # of the same command, which the record's names are
+        other["binding"] = {**record["binding"], "run": "run-2", "assignment": "a-9"}
 
     path = Path(authority.path_of(kind, record))
     path.write_bytes(codec.canonical_dumps(other))

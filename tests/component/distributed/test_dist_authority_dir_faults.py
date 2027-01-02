@@ -20,6 +20,7 @@ needs.require_websockets()
 
 from ralphd.dist.protocol import authority_dir, codec, private
 from ralphd.dist.protocol.durable import UnreadableRecord
+from ralphd.testing.distfake import manifests
 from ralphd.testing.distfake.faults import FaultingFilesystem
 from ralphd.testing.distfake.fs import PowerLossFilesystem
 from tests.component.distributed.test_dist_authority_dir import (
@@ -45,19 +46,21 @@ CHANGES = {
     ),
     "refusal": (
         authority_dir.REFUSAL,
-        {"run": RUN, "epoch": 1, "assignment": "a-1", "kind": "stop"},
-        {"run": RUN, "epoch": 1, "assignment": "a-1", "kind": "abort"},
+        manifests.refusal("stop"),
+        manifests.refusal("abort"),
     ),
     "fence": (authority_dir.FENCE, {"run": RUN, "epoch": 1}, {"run": RUN, "epoch": 2}),
     "floor": (authority_dir.FLOOR, {"run": RUN, "floor": 1}, {"run": RUN, "floor": 2}),
     "retirement": (
         authority_dir.RETIREMENT,
-        {"stops": []},
-        {"stops": [{"run": RUN, "epoch": 1, "assignment": "a-1"}]},
+        {"reason": "removed", "stops": []},
+        {"reason": "removed", "stops": [{"run": RUN, "epoch": 1, "assignment": "a-1"}]},
     ),
 }
-# a refusal is never replaced: the steps of its write are those of a publication, below
-REPLACED = [name for name in CHANGES if name != "refusal"]
+# a refusal, the retirement among them, is never replaced: the steps of its write are those of a
+# publication, below
+PUBLISHED = ["refusal", "retirement"]
+REPLACED = [name for name in CHANGES if name not in PUBLISHED]
 
 
 class Faulting(FaultingFilesystem, PowerLossFilesystem):
@@ -181,22 +184,26 @@ def test_a_directory_sync_that_fails_after_the_rename_leaves_nothing_to_rest_on(
 # ---- a step of the publication of a refusal fails --------------------------------------------------
 
 
-def publishing(tmp_path: Path, filesystem: type[Faulting] = Faulting) -> Stored:
+def publishing(tmp_path: Path, name: str, filesystem: type[Faulting] = Faulting) -> Stored:
     """One refusal stored, and another one to give: `target` is the name beside the first that it gets."""
-    one = Stored(tmp_path, "refusal", filesystem)
+    one = Stored(tmp_path, name, filesystem)
     one.target = one.target.removesuffix(".json") + ".1.json"
     return one
 
 
 def refused(one: Stored) -> list[dict]:
-    """The refusals stored of the assignment, by their kinds: the one given after comes first."""
+    """The refusals stored of the assignment, by their kinds, or the retirements, the longer list first:
+    the one given after comes first."""
     with one.authority.locked() as held:
+        if one.kind == authority_dir.RETIREMENT:
+            return sorted(held.retirements(), key=lambda retirement: -len(retirement["stops"]))
         return sorted(held.refusals(RUN, "a-1"), key=lambda refusal: refusal["kind"])
 
 
 @pytest.mark.parametrize("step", ["create_temp", "write", "fsync", "close", "rename_new"])
-def test_a_step_of_a_publication_fails_and_nothing_is_stored_or_replaced(tmp_path, step: str) -> None:
-    one = publishing(tmp_path)
+@pytest.mark.parametrize("name", PUBLISHED)
+def test_a_step_of_a_publication_fails_and_nothing_is_stored_or_replaced(tmp_path, name: str, step: str) -> None:
+    one = publishing(tmp_path, name)
     held = files(one.authority)
     one.fs.failing = one.on_the_write(step)
 
@@ -209,8 +216,9 @@ def test_a_step_of_a_publication_fails_and_nothing_is_stored_or_replaced(tmp_pat
     assert refused(one) == [one.new, one.old]
 
 
-def test_a_half_written_refusal_gets_no_name(tmp_path) -> None:
-    one = publishing(tmp_path, HalfWriting)
+@pytest.mark.parametrize("name", PUBLISHED)
+def test_a_half_written_refusal_gets_no_name(tmp_path, name: str) -> None:
+    one = publishing(tmp_path, name, HalfWriting)
     held = files(one.authority)
     one.fs.half = True
 
@@ -224,12 +232,17 @@ def test_a_half_written_refusal_gets_no_name(tmp_path) -> None:
 
 
 @pytest.mark.parametrize("names", ["kept", "lost"])
-def test_a_directory_sync_that_fails_after_a_publication_takes_no_refusal(tmp_path, names: str) -> None:
-    one = publishing(tmp_path)
+@pytest.mark.parametrize("name", PUBLISHED)
+def test_a_directory_sync_that_fails_after_a_publication_takes_no_refusal(tmp_path, name: str, names: str) -> None:
+    one = publishing(tmp_path, name)
     directory = os.path.dirname(one.target)
 
     def failing(step: str, path: str) -> bool:
         return step == "fsync_dir" and path == directory and any(op.target == one.target for op in one.fs.ops)
+
+    def published() -> int:
+        stem = os.path.basename(one.target).removesuffix(".1.json")
+        return sum(path.name.startswith(stem) for path in Path(directory).iterdir())
 
     del one.fs.ops[:]
     one.fs.failing = failing
@@ -237,7 +250,7 @@ def test_a_directory_sync_that_fails_after_a_publication_takes_no_refusal(tmp_pa
         with pytest.raises((UnreadableRecord, OSError), match="no fsync_dir"):
             one.replace()
     assert one.content() == codec.canonical_dumps(one.new)  # named, and no other beside it
-    assert len(list(Path(directory).iterdir())) == 2
+    assert published() == 2
 
     one.fs.failing = lambda step, path: False
     if names == "lost":

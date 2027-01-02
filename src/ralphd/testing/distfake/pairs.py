@@ -58,6 +58,7 @@ from typing import Any, NamedTuple
 
 from ralphd.dist.protocol import authority_dir, codec
 from ralphd.dist.protocol.durable import Filesystem, is_temporary
+from ralphd.testing.distfake import manifests
 from ralphd.testing.distfake.faults import STOPPED
 
 APPENDED = ".jsonl"  # the files that are appended to
@@ -653,7 +654,7 @@ def _assigned(run: str, assignment: str) -> dict[str, Any]:
 
 
 def _refusal(kind: str) -> dict[str, Any]:
-    return {"run": RUN, "assignment": ASSIGNMENT, "epoch": 1, "kind": kind}
+    return manifests.refusal(kind, run=RUN, assignment=ASSIGNMENT)
 
 
 def _refusals(world: World, refusal: Mapping[str, Any]) -> list[str]:

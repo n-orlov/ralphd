@@ -303,6 +303,10 @@ NOMINATED_WAVE: dict[tuple[str, str], str] = {
 NOMINATED_FENCING: dict[tuple[str, str], str] = {
     ("authority_lock", "a_permit_consumed_during_a_request"):
         "J1: a consumed permit was overwritten",
+    ("refusal_one_write", "a_retirement_cut_at_its_first_durable_change"):
+        "J1: a permit of a named assignment counted after a durable change of a retirement",
+    ("stop_owed", "a_new_launcher_after_the_stop_was_sent"):
+        "J1: a new launcher was not told the stop that is owed",
     ("request_number", "a_restart_between_two_grants"):
         "J1: a request number was used twice",
     ("unread_permit_never_unconsumed", "a_damaged_permit_at_a_new_grant"):

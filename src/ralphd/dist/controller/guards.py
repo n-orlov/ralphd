@@ -472,11 +472,15 @@ FENCING_GUARDS: dict[str, tuple[Witness, ...]] = {
         ),
     ),
     "second_change_fatal": (_row("ledger", "second_change_fatal", "a_second_decision_that_raises", DRAIN),),
+    "stop_owed": (_row("refusal", "stop_owed", "a_new_launcher_after_the_stop_was_sent", "J1"),),
     "tried_before_journal": (_row("ledger", "tried_before_journal", "a_change_the_catalogue_refuses", DRAIN),),
     "unreadable_mark_refuses": (
         _row("table", "unreadable_mark_refuses", "init_beside_a_damaged_mark", REFUSAL)._replace(
             codes=("mark_unreadable",)
         ),
+    ),
+    "refusal_one_write": (
+        _row("refusal", "refusal_one_write", "a_retirement_cut_at_its_first_durable_change", "J1"),
     ),
     "request_number": (_row("permit", "request_number", "a_restart_between_two_grants", "J1"),),
     "unread_authority_bars": (_row("permit", "unread_authority_bars", "a_damaged_refusal_at_a_grant", "J1"),),

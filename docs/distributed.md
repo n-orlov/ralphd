@@ -1391,18 +1391,19 @@ SHA-256 of the run id and `<a>` that of the assignment id.
 | `lock` | the authority lock, a `flock` |
 | `assignments/<r>/<a>.json` | an assignment: its run, id, job, epoch, node, installation, catalogue, generation, payload and digest |
 | `permits/<a>.json` | the permit of an assignment: run, epoch, id, request number, state (`asked`, `committed`, `consumed`, `revoked`) and the reason of `revoked` |
-| `refusals/<r>/<a>.json` | a refusal of one assignment: run, epoch, id and kind (`verdict`, `abort`, `stop`) |
+| `refusals/<r>/<a>.json` | a refusal of one assignment: run, epoch, id, kind (`verdict`, `abort`, `stop`) and reason; of an abort also its command id and binding, of a verdict what is owed after it (`stop` or `finished`) |
 | `refusals/<r>/<a>.<n>.json` | another refusal of that assignment, beside the first (`<n>` = 1, 2, ...) |
 | `fences/<r>.json` | the highest epoch of the run that a verdict or an abort ended |
 | `floors/<r>.json` | the lowest epoch that may still write into the run's directory |
-| `retirement.json` | the retirement of the installation, with the list of stops |
+| `retirement.json` | the retirement of the installation: its reason and the list of stops, run, epoch and id of each |
+| `retirement.<n>.json` | another retirement, beside the first (`<n>` = 1, 2, ...) |
 
 A record says the names that its place is made of, and one that says others is damaged. Only "not found"
 is an absence: a file that cannot be read, or that its fields refuse, is never taken for none
 [`unread_authority_bars`]. While it is there, nothing that it could bar is asked for or accepted, and no
 write replaces it. A refusal that is given again is still stored, beside it.
 
-No refusal replaces a file. It is written to a temporary file, which is then given its name by a rename that
+No refusal replaces a file, and neither does a retirement. It is written to a temporary file, which is then given its name by a rename that
 fails where the name is taken; the directory is synced after it. Where the rename says that the name is
 taken, the next number is tried. A name whose look fails is passed over, since something may be there, and
 after 16 such names the refusal is published at the later ones without a look, so that failing looks do not
@@ -1444,7 +1445,32 @@ things apart [`unread_permit_never_unconsumed`]:
 | a read error: a look or an opening that fails otherwise, or any error once the file is open | decides nothing, and looks again once per stop timeout |
 | damaged: read, and refused by its rules, one of another assignment, run or epoch or a newer format included | takes it for `consumed`: it asks for nothing, and the file stays |
 
-No process of the product keeps this directory's assignments or permits yet: a worker still checks a
+#### Refusals and owed stops
+
+A **refusal** is a verdict, an abort, a stop of one named assignment, or the retirement of the
+installation. The worker takes it under the authority lock by one atomic durable write that names the
+assignment, or, for a retirement, lists each one to stop, and that holds what the later records are made
+from [`refusal_one_write`]. For an abort that write is its `begin`: the command log's `begin` follows it.
+Before the write the refusal is not received, and a write that fails is given again. From it on no permit
+of a named assignment counts, whatever the permit file still says: the retirement, a refusal of the
+assignment and the fence each bar a request. Nothing else needs to be read or written for that, so a
+worker that cannot read its own records takes a refusal all the same.
+
+What follows can each be done again. The permit is marked `revoked`, with the refusal's reason, where it
+was read and is not `consumed`; a read error is tried again, and holds no stop up. The start is withdrawn,
+and the launcher is told to stop: `cancel`, or `stop` for a `live` record, under the abort's command id or
+else `refusal:<assignment id>`. A stop that did nothing because the assignment was `starting` is sent under
+a new id, since an id repeats its effect.
+
+The **stop stays owed** until the assignment's record holds its completion tuple [`stop_owed`]. Owed are
+the assignments that a refusal or a retirement names (not those of a verdict whose record was finished,
+which owes its report alone) and each lower epoch of a run that a higher one was assigned. The launcher
+is told at once and again once per stop timeout, so that a new launcher incarnation has it. Which stops are
+owed is held in memory. A worker that starts reads the stored refusals and retirements once, and of each
+run with an unfinished record its refusals and its assignments; it reads no record of an assignment for
+this.
+
+No process of the product keeps this directory's assignments, permits or refusals yet: a worker still checks a
 resumed assignment's predecessor as [below](#the-workers-records), starts an engine without a request,
 and nothing is launched by these files. The launcher's start, the worker's start and its `--init` each make
 the directory where it is missing, the worker's start only after all its checks.
@@ -3612,6 +3638,8 @@ The guards of the journal and of the fencing of launches are a third inventory:
 | (J1) one launch: a request was made over a permit that could not be read | [`unread_permit_never_unconsumed`] |
 | (J1) one launch: a request was made beside a file that could not be read | [`unread_authority_bars`] |
 | (J1) one launch: a request followed from a file that a listing missed | [`listing_never_proves_absence`] |
+| (J1) one launch: a permit of a refused assignment still counted after a part of the refusal was durable | [`refusal_one_write`] |
+| (J1) one launch: a launcher that is new was not told a stop that is owed | [`stop_owed`] |
 | service: a data frame of an earlier connection reached a call of the current one | [`current_connection_only`] |
 | leak: a credential was written into the journal | [`no_credential_journalled`] |
 

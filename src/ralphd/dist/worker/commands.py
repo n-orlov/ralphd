@@ -294,9 +294,16 @@ class Commands:
     # ---- execution -------------------------------------------------------------------------------
 
     async def _start(self, command: str, binding: Mapping[str, Any], generation: int) -> None:
-        """Register the execution, write ``begin`` and only then run it."""
+        """Register the execution, write ``begin`` and only then run it. With an authority directory an
+        abort is first taken there as a refusal (P.7.1): that one write is its ``begin``, and the log's
+        follows from it."""
         self._running[command], self._of[command] = None, binding["assignment"]
         try:
+            if binding["kind"] == frames.ABORT_KIND and self.store.authority is not None:
+                await self.store.refuse(
+                    "abort", binding["run"], binding["epoch"], binding["assignment"], "abort",
+                    command=command, binding=binding,
+                )
             await self.store.begin_command(command, binding, generation)
         except BaseException:
             del self._running[command]

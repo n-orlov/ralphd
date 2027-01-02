@@ -11,11 +11,12 @@ File                  Kind        Holds
 ``lock``                          the authority lock: a `flock`, no content
 assignments/r/a.json  ASSIGNMENT  what an `assignment` frame gave: `ASSIGNED_FIELDS`
 permits/a.json        PERMIT      the request number and how far it got (`PERMIT_STATES`)
-refusals/r/a.json     REFUSAL     a refusal of one assignment (`REFUSAL_KINDS`)
+refusals/r/a.json     REFUSAL     a refusal of one assignment (`REFUSAL_KINDS`, `REFUSAL_HOLDS`)
 refusals/r/a.n.json   REFUSAL     another one beside it, n = 1, 2, ...
 fences/r.json         FENCE       the highest epoch of the run that a verdict or an abort ended
 floors/r.json         FLOOR       the lowest epoch that may still write into the run's directory
 retirement.json       RETIREMENT  the installation's retirement, with the exact list of stops
+retirement.n.json     RETIREMENT  another one beside it, n = 1, 2, ...
 ====================  ==========  =============================================================
 
 A record is found by the names in it, so one that says other names than its place is damaged. A look
@@ -43,10 +44,15 @@ became ``consumed`` meanwhile is never overwritten [``authority_lock``] and no n
 ``consumed`` [``unread_permit_never_unconsumed``]. Any other file that is there and cannot be read, or
 is damaged, bars what it could bar and is not overwritten [``unread_authority_bars``].
 
-A refusal is never replaced (`Held.refuse`). It is published only at a name that nothing has
-(`durable.write_new_record`), so one given again beside a file that cannot be read, or beside a name
-that cannot be looked at, takes no file's place: where the publication says that a name is taken, the
-next one is tried. Every other failure of the write is a failed write.
+A refusal, the retirement among them, is never replaced (`Held.refuse`, `Held.retire`). It is published
+only at a name that nothing has (`durable.write_new_record`), so one given again beside a file that cannot
+be read, or beside a name that cannot be looked at, takes no file's place: where the publication says that
+a name is taken, the next one is tried. Every other failure of the write is a failed write.
+
+That one write takes the refusal: it names the assignment, or for a retirement the installation and each
+assignment to stop, and holds what the later records are made from, of an abort its command id and binding
+and of a verdict what is owed after it. From it on the assignments it names are barred (`Held.bar`),
+whatever their permits still say; `Held.revoke` then says so in each permit.
 """
 
 from __future__ import annotations
@@ -60,7 +66,7 @@ from collections.abc import Iterator, Mapping
 from typing import Any, NamedTuple
 
 from ralphd.dist.lock import RunLock
-from ralphd.dist.protocol import codec, equality, manifest, private, seam
+from ralphd.dist.protocol import codec, command_records, equality, manifest, private, seam
 from ralphd.dist.protocol.durable import (
     REAL,
     Filesystem,
@@ -70,7 +76,7 @@ from ralphd.dist.protocol.durable import (
     write_new_record,
     write_record,
 )
-from ralphd.dist.protocol.frames import array_of, object_of, one_of
+from ralphd.dist.protocol.frames import ABORT_KIND, array_of, object_of, one_of
 
 AUTHORITY_DIR = os.path.join(".launcher", "authority")  # under the run root
 LOCK_FILE = "lock"
@@ -79,6 +85,14 @@ PERMIT_STATES: tuple[str, ...] = ("asked", "committed", "consumed", "revoked")
 # a permit in one of these never becomes anything else
 FINAL_PERMIT_STATES: tuple[str, ...] = ("consumed", "revoked")
 REFUSAL_KINDS: tuple[str, ...] = ("verdict", "abort", "stop")
+# what a verdict owes after it: the stop of an engine that may run, or the report of a record that is finished
+OWED: tuple[str, ...] = ("stop", "finished")
+# what a refusal holds beside its names and its reason, by its kind
+REFUSAL_HOLDS: dict[str, dict[str, codec.Field]] = {
+    "verdict": {"owes": one_of(OWED)},
+    "abort": {"command": codec.STR, "binding": object_of(command_records.BINDING_FIELDS)},
+    "stop": {},
+}
 
 # what a worker takes from an `assignment` frame, and never changes
 ASSIGNED_FIELDS: dict[str, codec.Field] = {
@@ -100,10 +114,10 @@ PERMIT_FIELDS: dict[str, codec.Field] = {
     "state": one_of(PERMIT_STATES),
     "reason": codec.nullable(codec.STR),  # of `revoked`
 }
-REFUSAL_FIELDS: dict[str, codec.Field] = {**_ASSIGNMENT_NAMED, "kind": one_of(REFUSAL_KINDS)}
+REFUSAL_FIELDS: dict[str, codec.Field] = {**_ASSIGNMENT_NAMED, "kind": one_of(REFUSAL_KINDS), "reason": codec.STR}
 FENCE_FIELDS: dict[str, codec.Field] = {"run": codec.STR, "epoch": codec.POS}
 FLOOR_FIELDS: dict[str, codec.Field] = {"run": codec.STR, "floor": codec.POS}
-RETIREMENT_FIELDS: dict[str, codec.Field] = {"stops": array_of(object_of(_ASSIGNMENT_NAMED))}
+RETIREMENT_FIELDS: dict[str, codec.Field] = {"reason": codec.STR, "stops": array_of(object_of(_ASSIGNMENT_NAMED))}
 
 
 class Kind(NamedTuple):
@@ -113,17 +127,35 @@ class Kind(NamedTuple):
     directory: str
     fields: Mapping[str, codec.Field]
     names: tuple[str, ...]
+    # what a record holds beside `fields`, by its ``kind``
+    holds: Mapping[str, Mapping[str, codec.Field]] | None = None
+
+    def judged(self, record: Mapping[str, Any]) -> dict[str, Any]:
+        """`record` as this kind of file takes it; `CodecError` for any other."""
+        fields = self.fields
+        if self.holds is not None:
+            found = record.get("kind")
+            fields = {**fields, **next((more for kind, more in self.holds.items() if kind == found), {})}
+        judged = codec.decode_object(dict(record), fields)
+        binding = judged.get("binding")
+        if binding is not None and (
+            binding["kind"] != ABORT_KIND or any(binding[name] != judged[name] for name in _ASSIGNMENT_NAMED)
+        ):
+            raise codec.CodecError("not_allowed_value", "binding: of another command or assignment")
+        return judged
 
 
 ASSIGNMENT = Kind("assignments", ASSIGNED_FIELDS, ("run", "assignment"))
 PERMIT = Kind("permits", PERMIT_FIELDS, ("assignment",))
-REFUSAL = Kind("refusals", REFUSAL_FIELDS, ("run", "assignment"))
+REFUSAL = Kind("refusals", REFUSAL_FIELDS, ("run", "assignment"), REFUSAL_HOLDS)
 FENCE = Kind("fences", FENCE_FIELDS, ("run",))
 FLOOR = Kind("floors", FLOOR_FIELDS, ("run",))
 RETIREMENT = Kind("retirement", RETIREMENT_FIELDS, ())
 
 _RECORD_NAME = re.compile(r"[0-9a-f]{64}\.json\Z")
 _REFUSAL_NAME = re.compile(r"[0-9a-f]{64}(\.[1-9][0-9]*)?\.json\Z")  # also one written beside another
+_RETIREMENT_BESIDE = re.compile(r"retirement\.[1-9][0-9]*\.json\Z")
+_DIGEST_NAME = re.compile(r"[0-9a-f]{64}\Z")  # of a run's directory
 _BESIDE = re.compile(r"\.[1-9][0-9]*(?=\.json\Z)")
 
 # the reasons of an `UnreadableRecord` that say the file was not read; any other says that it was read,
@@ -150,7 +182,7 @@ DAMAGED_PERMIT = Permit("consumed", None)
 
 
 def _slot(path: str, slot: int) -> str:
-    """The `slot`-th file of the refusals whose first is at `path`."""
+    """The `slot`-th file of the refusals, or retirements, whose first is at `path`."""
     return f"{path[:-len('.json')]}.{slot}.json" if slot else path
 
 
@@ -209,10 +241,15 @@ class AuthorityDir:
 
     def _sound(self, kind: Kind, path: str) -> dict[str, Any] | None:
         """The record in the file at `path`, the file synced, its directory not yet."""
-        record = read_record(path, kind.fields, self.fs)
+        record = read_record(path, None if kind.holds else kind.fields, self.fs)
         if record is None:
             return None
-        home = _BESIDE.sub("", path) if kind == REFUSAL else path
+        if kind.holds:
+            try:
+                record = kind.judged(record)
+            except codec.CodecError as exc:
+                raise UnreadableRecord(path, exc.reason, exc.detail) from None
+        home = _BESIDE.sub("", path) if kind in (REFUSAL, RETIREMENT) else path
         if self.path_of(kind, record) != home:
             raise UnreadableRecord(path, "misnamed")
         try:
@@ -241,7 +278,7 @@ class AuthorityDir:
         return write_new_record(self._ready(kind, record, path), record, self.fs)
 
     def _ready(self, kind: Kind, record: Mapping[str, Any], path: str) -> str:
-        codec.decode_object(dict(record), kind.fields)  # what no reader takes is never written
+        kind.judged(record)  # what no reader takes is never written
         private.make_directories(os.path.dirname(path), fs=self.fs)
         return path
 
@@ -291,15 +328,15 @@ class Held:
 
     def write(self, kind: Kind, record: Mapping[str, Any]) -> None:
         """Replace the record of `kind` that `record` names, in one atomic durable write. Not a floor, and
-        not a refusal, which nothing replaces (`refuse`).
+        not a refusal or the retirement, which nothing replaces (`refuse`, `retire`).
 
         What is there and cannot be read is `UnreadableRecord` and stays. `Refused` for a permit that is
         ``consumed`` or ``revoked`` and would become something else.
         """
         if kind == FLOOR:
             raise RuntimeError("a floor is written under its run's lock")
-        if kind == REFUSAL:
-            raise RuntimeError("a refusal is stored by `refuse`, which replaces nothing")
+        if kind in (REFUSAL, RETIREMENT):
+            raise RuntimeError("a refusal is stored by `refuse` or `retire`, which replaces nothing")
         authority = self._holding()
         names = {name: record[name] for name in kind.names}
         if kind == PERMIT:
@@ -339,16 +376,28 @@ class Held:
         return listed if first is None or first in listed else [first, *listed]
 
     def refuse(self, refusal: Mapping[str, Any]) -> str:
+        """Take a verdict, an abort or a stop of one assignment by one atomic durable write, and say where
+        it stands (`_beside`) [``refusal_one_write``]."""
+        return self._beside(REFUSAL, refusal)
+
+    def retire(self, retirement: Mapping[str, Any]) -> str:
+        """Take the installation's retirement, with its exact list of stops, by one atomic durable write,
+        and say where it stands (`_beside`). One with another list is written beside the first: each stop
+        that any of them lists is owed."""
+        return self._beside(RETIREMENT, retirement)
+
+    def _beside(self, kind: Kind, record: Mapping[str, Any]) -> str:
         """Store a refusal, and say where it stands. It is published only at a name that nothing has, so
-        no file is replaced: where the assignment has a refusal that cannot be read, or that says something
-        else, this one is written beside it, and where the publication says that a name is taken the next
-        is tried. A name whose look fails is passed over, since something may be there, and after
+        no file is replaced: where there is one already that cannot be read, or that says something else,
+        this one is written beside it, and where the publication says that a name is taken the next is
+        tried. A name whose look fails is passed over, since something may be there, and after
         `FAILED_LOOKS` such names the later ones are published at without a look. Only a write that fails
         keeps it from being stored: `OSError`, or `UnreadableRecord` where it is there already and its
         directory cannot be synced."""
         authority = self._holding()
-        codec.decode_object(dict(refusal), REFUSAL_FIELDS)
-        first = authority.path_of(REFUSAL, refusal)
+        record = dict(record)
+        kind.judged(record)
+        first = authority.path_of(kind, record)
         failed = 0
         for slot in itertools.count():
             path = _slot(first, slot)
@@ -360,21 +409,79 @@ class Held:
                     continue
                 if there:
                     try:
-                        stored = authority._file_at(REFUSAL, path)
+                        stored = authority._file_at(kind, path)
                     except UnreadableRecord:
                         continue  # it stays as it is
                     if stored is not None:
-                        if stored != dict(refusal):
+                        if stored != record:
                             continue
                         authority._confirm(path)  # it is taken once its name is durable too
                         return path
-            if authority._publish(REFUSAL, refusal, path):
+            if authority._publish(kind, record, path):
                 return path
+
+    def retirements(self) -> list[dict[str, Any]]:
+        """The retirements stored, those written beside another included: the first is looked at by its
+        name, the others are listed. Whatever of them cannot be read is `UnreadableRecord`."""
+        first = self.read(RETIREMENT)
+        beside = self._each(RETIREMENT, self._holding().path, _RETIREMENT_BESIDE)
+        return ([] if first is None else [first]) + [one for one in beside if one != first]
+
+    def revoke(self, run: str, epoch: int, assignment: str, reason: str) -> None:
+        """Mark the permit of a refused assignment ``revoked`` where it was read and is not ``consumed``
+        (P.7.2). An absent one, a damaged one, which counts as consumed, and one that is final already
+        stay as they are. `UnreadableRecord` for a read error and `OSError` for a failed write: nothing is
+        decided, and the caller tries again."""
+        permit = self.permit(run, epoch, assignment)
+        if permit is None or permit.state in FINAL_PERMIT_STATES:
+            return
+        self.write(PERMIT, {
+            "run": run, "epoch": epoch, "assignment": assignment, "number": permit.number,
+            "state": "revoked", "reason": reason,
+        })
+
+    def refused(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
+        """Every refusal and every retirement stored, of all runs, and whether those are all: ``False``
+        where a listing failed or a file could not be read, which the caller looks at again. For what is
+        owed after a start, when the names of what was refused are not known; it reads no record of an
+        assignment."""
+        authority = self._holding()
+        root = os.path.join(authority.path, REFUSAL.directory)
+        refusals: list[dict[str, Any]] = []
+        retirements: list[dict[str, Any]] = []
+        complete = True
+        places = [(RETIREMENT, retirements, authority.path, _RETIREMENT_BESIDE)]
+        try:
+            runs = self._matching(root, _DIGEST_NAME)
+        except UnreadableRecord:
+            runs, complete = [], False
+        places += [(REFUSAL, refusals, os.path.join(root, name), _REFUSAL_NAME) for name in runs]
+        for kind, found, directory, pattern in places:
+            try:
+                names = self._matching(directory, pattern)
+            except UnreadableRecord:
+                complete = False
+                continue
+            for name in names:
+                try:
+                    record = authority._durable(kind, os.path.join(directory, name))
+                except UnreadableRecord:
+                    complete = False  # the others are owed all the same
+                    continue
+                if record is not None:
+                    found.append(record)
+        try:
+            first = self.read(RETIREMENT)
+        except UnreadableRecord:
+            first, complete = None, False
+        if first is not None:
+            retirements.insert(0, first)
+        return refusals, retirements, complete
 
     def bar(self, run: str, epoch: int, assignment: str) -> str | None:
         """What beside its permit bars a start of the assignment: ``retirement``, ``refusal``, ``fence``
         or ``floor``, ``None`` for nothing. What of these cannot be read is `UnreadableRecord`."""
-        if self.read(RETIREMENT) is not None:
+        if self.retirements():
             return "retirement"
         if self.refusals(run, assignment):
             return "refusal"
@@ -413,17 +520,13 @@ class Held:
         is `UnreadableRecord`. The lock shuts the writers out for it, so what it lacks is absent."""
         authority = self._holding()
         directory = os.path.dirname(authority.path_of(kind, {"run": run, "assignment": ""}))
-        try:
-            names = self._names(directory)
-        except FileNotFoundError as exc:
-            if is_there(directory, authority.fs):  # a link that points nowhere is no absence
-                raise UnreadableRecord(directory, "io_error", str(exc)) from None
-            names = []
-        except OSError as exc:
-            raise UnreadableRecord(directory, "io_error", str(exc)) from None
+        return self._each(kind, directory, _REFUSAL_NAME if kind == REFUSAL else _RECORD_NAME)
+
+    def _each(self, kind: Kind, directory: str, pattern: re.Pattern[str]) -> list[dict[str, Any]]:
+        """The records of `kind` in the files of `directory` that `pattern` names (`listed`)."""
+        authority = self._holding()
         records = []
-        pattern = _REFUSAL_NAME if kind == REFUSAL else _RECORD_NAME
-        for name in sorted(name for name in names if pattern.match(name)):
+        for name in self._matching(directory, pattern):
             path = os.path.join(directory, name)
             try:
                 record = authority._durable(kind, path)
@@ -434,9 +537,27 @@ class Held:
             if record is None:  # nothing is removed without the lock
                 raise UnreadableRecord(path, "gone")
             records.append(record)
-        if not records:
-            authority._confirm(os.path.join(directory, ""))
         return records
+
+    def _matching(self, directory: str, pattern: re.Pattern[str]) -> list[str]:
+        """The names in `directory` that `pattern` names, in order. That there are none rests on a
+        directory that is durable, as every absence here does."""
+        names = sorted(name for name in self._listing(directory) if pattern.match(name))
+        if not names:
+            self._holding()._confirm(os.path.join(directory, ""))
+        return names
+
+    def _listing(self, directory: str) -> list[str]:
+        """The names in `directory`, none where it is not there; `UnreadableRecord` otherwise."""
+        authority = self._holding()
+        try:
+            return self._names(directory)
+        except FileNotFoundError as exc:
+            if is_there(directory, authority.fs):  # a link that points nowhere is no absence
+                raise UnreadableRecord(directory, "io_error", str(exc)) from None
+            return []
+        except OSError as exc:
+            raise UnreadableRecord(directory, "io_error", str(exc)) from None
 
     def _names(self, directory: str) -> list[str]:
         authority = self._holding()
@@ -472,7 +593,7 @@ class Held:
         `UnreadableRecord`: it could bar this one.
         """
         run, epoch, assignment = assigned["run"], assigned["epoch"], assigned["assignment"]
-        retired = self.read(RETIREMENT)
+        retired = self.retirements()
         refused = self.refusals(run, assignment)
         fence = self.fence(run)
         stored = self.read(ASSIGNMENT, run=run, assignment=assignment)
@@ -482,7 +603,7 @@ class Held:
             ):
                 raise Refused(f"assignment {assignment} is stored otherwise")
             return
-        if retired is not None:
+        if retired:
             raise Refused("the installation is retired")
         if refused:
             raise Refused(f"assignment {assignment} was refused")

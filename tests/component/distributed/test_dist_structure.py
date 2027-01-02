@@ -893,15 +893,19 @@ CALLS: dict[str, str] = {
     " !worker_refuses_live_predecessor",
     "worker.records.WorkerRecords.accept": "WorkerRecords._accept worker.serializer.Serializer.write",
     "worker.records.WorkerRecords._accept": "superseded protocol.equality.same_assignment"
-    " WorkerRecords._store_authority",
+    " WorkerRecords._store_authority WorkerRecords._stop_due",
     # the authority directory, of a worker that keeps one
     "worker.records.WorkerRecords._store_authority": "protocol.authority_dir.Held.assign",
     "protocol.authority_dir.Held.assign":
-        "Held.fence Held.read Held.refusals protocol.equality.same_assignment !epoch_floor",
+        "Held.fence Held.read Held.refusals Held.retirements protocol.equality.same_assignment !epoch_floor",
     "protocol.authority_dir.Held.fence": "Held.read Held.listed",
     "protocol.authority_dir.Held.read": "protocol.authority_dir.AuthorityDir.read",
     "protocol.authority_dir.Held.refusals": "Held.read Held.listed",
-    "protocol.authority_dir.Held.listed": "Held._names !unread_authority_bars",
+    "protocol.authority_dir.Held.listed": "Held._each",
+    "protocol.authority_dir.Held.retirements": "Held.read Held._each",
+    "protocol.authority_dir.Held._each": "Held._matching !unread_authority_bars",
+    "protocol.authority_dir.Held._matching": "Held._listing",
+    "protocol.authority_dir.Held._listing": "Held._names",
     "protocol.authority_dir.Held._names": "!listing_never_proves_absence",
     "protocol.authority_dir.AuthorityDir.read": "AuthorityDir.path_of AuthorityDir._read_at",
     "protocol.authority_dir.AuthorityDir._read_at": "AuthorityDir._file_at",
@@ -917,8 +921,34 @@ CALLS: dict[str, str] = {
     "protocol.authority_dir.Held.request":
         "Held.read Held.permit Held.bar Held.write !request_number",
     "protocol.authority_dir.Held.permit": "protocol.authority_dir.AuthorityDir.read !unread_permit_never_unconsumed",
-    "protocol.authority_dir.Held.bar": "Held.read Held.refusals Held.fence",
+    "protocol.authority_dir.Held.bar": "Held.retirements Held.refusals Held.fence",
     "protocol.authority_dir.Held.write": "protocol.authority_dir.AuthorityDir.read Held.permit",
+    # a refusal, and the stops that are owed, of a worker that keeps one
+    "worker.records.WorkerRecords.refuse": "WorkerRecords._refuse worker.serializer.Serializer.write",
+    "worker.records.WorkerRecords._refuse":
+        "protocol.authority_dir.AuthorityDir.locked protocol.authority_dir.Held.refuse WorkerRecords._revoke*2"
+        " WorkerRecords._owe WorkerRecords._stop_due !refusal_one_write",
+    "worker.records.WorkerRecords.retire": "WorkerRecords._retire worker.serializer.Serializer.write",
+    "worker.records.WorkerRecords._retire":
+        "protocol.authority_dir.AuthorityDir.locked protocol.authority_dir.Held.retire WorkerRecords._revoke*2"
+        " WorkerRecords._owe WorkerRecords._stop_due !refusal_one_write",
+    "worker.records.WorkerRecords._revoke": "protocol.authority_dir.Held.revoke",
+    "worker.records.WorkerRecords.owed_stops": "&WorkerRecords._stops worker.serializer.Serializer.write",
+    "worker.records.WorkerRecords._stops":
+        "WorkerRecords._find_owed WorkerRecords._lower_owed WorkerRecords._owe WorkerRecords._revoke"
+        " protocol.authority_dir.AuthorityDir.locked",
+    "worker.records.WorkerRecords._find_owed":
+        "protocol.authority_dir.AuthorityDir.locked protocol.authority_dir.Held.refused"
+        " protocol.authority_dir.Held.refusals WorkerRecords._owe*2",
+    "worker.records.WorkerRecords._lower_owed":
+        "protocol.authority_dir.AuthorityDir.locked protocol.authority_dir.Held.listed",
+    "protocol.authority_dir.Held.refuse": "Held._beside",
+    "protocol.authority_dir.Held.retire": "Held._beside",
+    "protocol.authority_dir.Held.revoke": "Held.permit Held.write",
+    "protocol.authority_dir.Held.refused": "Held.read Held._matching*2",
+    "worker.launch.Launches.send_stops":
+        "worker.records.WorkerRecords.owed_stops Launches._stop &Launches._tell_again protocol.clock.SystemClock.call_later",
+    "worker.launch.Launches._tell_again": "!stop_owed",
     "worker.session.Session._link_acked": "Session._arm",
     "worker.session.Session._event_acked": "Session._committed Session._arm",
     "worker.session.Session._committed": "Session._refuse_position !ack_range_check",
@@ -935,7 +965,7 @@ CALLS: dict[str, str] = {
     "worker.commands.Commands._unlogged": "Commands._start _negative worker.records.superseded !command_admission"
     " !durable_negative_answer",
     "worker.commands._negative": "!finished_record_answer",
-    "worker.commands.Commands._start": "Commands._execute",
+    "worker.commands.Commands._start": "Commands._execute worker.records.WorkerRecords.refuse",
     "worker.commands.Commands._execute": "Commands._end Commands._apply",
     "worker.commands.Commands._end": "Commands._ask_end*2 !answer_from_evidence",
     "worker.commands.Commands._apply": "!answer_from_evidence",
@@ -961,7 +991,7 @@ CALLS: dict[str, str] = {
     "worker.records.WorkerRecords._complete": "WorkerRecords._move",
     "worker.records.WorkerRecords._move": "protocol.equality.same_tuple",
     "worker.completion.construct": "!never_started_tuple !completion_built_from_evidence",
-    "worker.launch.Launches.run": "Launches.start_pending",
+    "worker.launch.Launches.run": "Launches.send_stops Launches.start_pending",
     "worker.launch.Launches.start_pending": "worker.records.superseded Launches._ask !no_start_without_frame",
     # -- the launcher --
     "launcher.server.main": "check_directories serve_forever launcher.launcher.Launcher.open",
@@ -1312,10 +1342,12 @@ ENTRIES: dict[str, str] = {
     "worker.ingest.Ingestor.run":
         "completion_built_from_evidence final_mark_equals_source ingest_within_mark mark_required never_started_tuple "
         "prefix_verified_before_send record_equality",
-    # launches
+    # launches, and the stops that are owed
     "worker.launch.Launches.run":
         "authority_lock epoch_check listing_never_proves_absence no_start_without_frame request_number "
-        "unread_authority_bars unread_permit_never_unconsumed",
+        "stop_owed unread_authority_bars unread_permit_never_unconsumed",
+    # the installation's retirement at a worker, which no frame brings yet
+    "worker.records.WorkerRecords.retire": "refusal_one_write",
     # the launcher process
     "launcher.server.main":
         "abort_effect_per_id format_value_read launcher_probe_serialized launcher_scoped launcher_start_reconcile "

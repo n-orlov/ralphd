@@ -94,11 +94,18 @@ class Node:
             self.authority.raise_floor(record["run"], record["floor"])
             return
         with self.authority.locked() as held:
-            held.write(kind, record)
+            if kind == authority_dir.RETIREMENT:
+                held.retire(record)
+            else:
+                held.write(kind, record)
 
     def refuse(self, kind: str) -> Path:
         with self.authority.locked() as held:
-            return Path(held.refuse({**NAMES, "kind": kind}))
+            return Path(held.refuse(manifests.refusal(kind)))
+
+    def retire(self) -> Path:
+        with self.authority.locked() as held:
+            return Path(held.retire({"reason": "removed", "stops": []}))
 
     def stored(self) -> dict | None:
         return self.authority.read(authority_dir.PERMIT, assignment=ID)
@@ -332,9 +339,9 @@ async def test_a_damaged_permit_counts_as_consumed_and_stays(tmp_path, damage: s
 
 # kind -> a record of it that bars no start of the assignment
 OTHERS = {
-    "refusal": (authority_dir.REFUSAL, {**NAMES, "kind": "stop"}),
+    "refusal": (authority_dir.REFUSAL, manifests.refusal("stop")),
     "fence": (authority_dir.FENCE, {"run": RUN, "epoch": 1}),
-    "retirement": (authority_dir.RETIREMENT, {"stops": []}),
+    "retirement": (authority_dir.RETIREMENT, {"reason": "removed", "stops": []}),
     "assignment": (authority_dir.ASSIGNMENT, manifests.assignment_frame(1)),
     "floor": (authority_dir.FLOOR, {"run": RUN, "floor": 1}),
 }
@@ -393,7 +400,7 @@ async def test_a_file_that_cannot_be_read_bars_the_acceptance(tmp_path, name: st
 
 
 @pytest.mark.parametrize("how", ["damaged", "a_read_error"])
-@pytest.mark.parametrize("name", [one for one in OTHERS if one not in ("refusal", "floor")])
+@pytest.mark.parametrize("name", [one for one in OTHERS if one not in ("refusal", "retirement", "floor")])
 async def test_a_file_that_cannot_be_read_is_not_overwritten_by_a_write(tmp_path, name: str, how: str) -> None:
     node = await node_of(tmp_path, Failing())
     content = broken(node, name, how)
@@ -437,7 +444,7 @@ async def test_a_refusal_given_again_is_stored_beside_one_that_cannot_be_read(tm
     beside = node.refuse("abort")
 
     assert beside.name == first.name.replace(".json", ".1.json")
-    assert codec.decode(beside.read_bytes()) == {**NAMES, "kind": "abort"}
+    assert codec.decode(beside.read_bytes()) == manifests.refusal("abort")
     assert node.refuse("abort") == beside  # given once more, it is there
     assert first.read_bytes() == content
     assert sorted(path.name for path in first.parent.iterdir()) == sorted([first.name, beside.name])
@@ -475,11 +482,11 @@ async def test_a_refusal_is_stored_whatever_number_of_names_cannot_be_looked_at(
     after = {path.name: path.read_bytes() for path in first.parent.iterdir()}
     assert {name: after[name] for name in before} == before
     assert not {path.name for path in given} & before.keys()
-    assert all(codec.decode(path.read_bytes()) == {**NAMES, "kind": "abort"} for path in given)
+    assert all(codec.decode(path.read_bytes()) == manifests.refusal("abort") for path in given)
     assert await node.granted() == []
     node.fs.failing = lambda at, path: False
     with node.authority.locked() as held:  # each of them is one of this assignment's, whatever its number
-        assert held.refusals(RUN, ID) == [{**NAMES, "kind": "abort"}] * len(after)
+        assert held.refusals(RUN, ID) == [manifests.refusal("abort")] * len(after)
     assert await node.granted() == []
 
 
@@ -495,7 +502,7 @@ def contents(directory: Path) -> dict[str, object]:
 
 
 def given(kind: str) -> bytes:
-    return codec.canonical_dumps({**NAMES, "kind": kind})
+    return codec.canonical_dumps(manifests.refusal(kind))
 
 
 # what may have the names that a refusal comes to: each is something that publication must leave
@@ -546,7 +553,7 @@ async def test_a_refusal_published_past_failed_looks_is_durable(tmp_path) -> Non
     stem = str(first).removesuffix(".json")
     occupied = [Path(f"{stem}.{n}.json") for n in range(1, authority_dir.FAILED_LOOKS + 2)]
     for path in occupied:
-        assert write_new_record(path, {**NAMES, "kind": "stop"}, fs)
+        assert write_new_record(path, manifests.refusal("stop"), fs)
     fs.failing = lambda at, path: at == "lstat" and path.startswith(stem)
 
     stored = node.refuse("verdict")
@@ -662,7 +669,7 @@ async def test_no_write_replaces_a_refusal(tmp_path) -> None:
 
     for kind in ("abort", "stop"):
         with pytest.raises(RuntimeError, match="replaces nothing"):
-            node.put(authority_dir.REFUSAL, {**NAMES, "kind": kind})
+            node.put(authority_dir.REFUSAL, manifests.refusal(kind))
 
     assert files(node.authority) == stored
 
@@ -675,7 +682,7 @@ async def test_the_first_refusal_is_looked_at_by_its_name_whatever_the_listing_s
     node = await node_of(tmp_path, Failing())
     first = node.path(authority_dir.REFUSAL)
     with node.authority.locked() as held:  # the directory is there, and its listing does not hold the file
-        held.refuse({**NAMES, "assignment": "a-0", "kind": "stop"})
+        held.refuse(manifests.refusal("stop", assignment="a-0"))
     if not other:
         for path in first.parent.iterdir():
             path.unlink()
@@ -711,7 +718,7 @@ async def test_a_first_refusal_that_no_listing_holds_bars(tmp_path, kind: str) -
 
     with node.authority.locked() as held:
         assert held.listed(authority_dir.REFUSAL, RUN) == []
-        assert held.refusals(RUN, ID) == [{**NAMES, "kind": kind}]
+        assert held.refusals(RUN, ID) == [manifests.refusal(kind)]
         assert held.bar(RUN, 1, ID) == "refusal"
 
 
@@ -738,7 +745,7 @@ async def test_a_verdict_and_an_abort_raise_the_fence(tmp_path, kind: str, fence
 
 # what is there and bars, each on its own
 BARS = {
-    "retirement": lambda node: node.put(authority_dir.RETIREMENT, {"stops": []}),
+    "retirement": lambda node: node.retire(),
     "refusal": lambda node: node.refuse("stop"),
     "fence": lambda node: node.put(authority_dir.FENCE, {"run": RUN, "epoch": 1}),
     "floor": lambda node: node.put(authority_dir.FLOOR, {"run": RUN, "floor": 2}),
@@ -776,9 +783,9 @@ async def test_a_refused_assignment_and_a_retired_installation_take_no_new_one(t
     assigned = manifests.assignment_frame(1)
     with authority.locked() as held:
         if barred == "retirement":
-            held.write(authority_dir.RETIREMENT, {"stops": []})
+            held.retire({"reason": "removed", "stops": []})
         else:
-            held.refuse({**NAMES, "kind": "stop"})
+            held.refuse(manifests.refusal("stop"))
         stored = files(authority)
         with pytest.raises(authority_dir.Refused, match="retired" if barred == "retirement" else "was refused"):
             held.assign(assigned)
@@ -900,7 +907,7 @@ async def test_during_a_listing_a_writer_of_the_directory_waits_and_one_of_the_f
     def during_the_listing() -> None:
         def refuse(authority: AuthorityDir) -> None:
             with authority.locked() as held:
-                held.refuse({**NAMES, "kind": "abort"})
+                held.refuse(manifests.refusal("abort"))
 
         others.append(beside(node.authority.run_root, refuse))
         others.append(beside(node.authority.run_root, lambda authority: authority.raise_floor(RUN, 5)))

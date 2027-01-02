@@ -185,3 +185,12 @@ def hello(
     }
     fields["digest"] = manifest_digest(fields) if digest is None else digest
     return codec.canonical_dumps({"type": "hello", **fields}).decode()
+
+
+def refusal(kind: str, *, run: str = "run-1", assignment: str = "a-1", epoch: int = 1) -> dict[str, Any]:
+    """A refusal of one assignment as the authority directory keeps it (`authority_dir.REFUSAL`), with
+    what a refusal of `kind` holds."""
+    names = {"run": run, "epoch": epoch, "assignment": assignment}
+    binding = {**names, "kind": frames.ABORT_KIND, "arguments": "{}", "principal": None}
+    holds = {"verdict": {"owes": "stop"}, "abort": {"command": "c-1", "binding": binding}, "stop": {}}[kind]
+    return {**names, "kind": kind, "reason": kind, **holds}
