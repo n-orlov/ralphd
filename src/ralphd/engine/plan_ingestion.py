@@ -1642,19 +1642,24 @@ def _inline_markers(text: str) -> list[tuple[int, int]]:
     return spans if len(spans) >= 2 else []
 
 
-def _list_spans(criteria: str) -> tuple[
-        tuple[int, int], list[tuple[int, int]], tuple[int, int]] | None:
-    """The spans of `(text before, items, text after)` when `criteria` holds
-    a list with markers, else None. A line that is not indented and follows a
-    blank line ends a line list; any other line belongs to the item above it."""
+def _list_markers(criteria: str) -> tuple[list[tuple[int, int]], bool]:
+    """The spans of the markers of the list that `criteria` holds (none: no
+    list), and whether each opens a line."""
     markers = list(_LINE_MARKER_RE.finditer(_masked(criteria)))
     if markers:
         indent = min(len(m.group(1)) for m in markers)
         markers = [m for m in markers if len(m.group(1)) == indent]
     if len(markers) >= 2:
-        spans = [m.span() for m in markers]
-    else:
-        spans = _inline_markers(criteria)
+        return [m.span() for m in markers], True
+    return _inline_markers(criteria), False
+
+
+def _list_spans(criteria: str) -> tuple[
+        tuple[int, int], list[tuple[int, int]], tuple[int, int]] | None:
+    """The spans of `(text before, items, text after)` when `criteria` holds
+    a list with markers, else None. A line that is not indented and follows a
+    blank line ends a line list; any other line belongs to the item above it."""
+    spans, by_line = _list_markers(criteria)
     if not spans:
         return None
     size = len(criteria)
@@ -1662,7 +1667,7 @@ def _list_spans(criteria: str) -> tuple[
     items = [_narrowed(criteria, after, end)
              for (_, after), end in zip(spans, ends)]
     trailing = (size, size)
-    if len(markers) >= 2:
+    if by_line:
         start, end = items[-1]
         gap = re.search(r"\n[ \t]*\n(?=\S)", criteria[start:end])
         if gap:
@@ -1730,6 +1735,40 @@ def replace_clause(criteria: str, clause: str, new: str) -> str | None:
     if criteria[end:end + 1] and criteria[end] in _CLAUSE_END_MARKS.strip():
         new = new.rstrip(_CLAUSE_END_MARKS)
     return criteria[:start] + new + criteria[end:]
+
+
+def drop_clause(criteria: str, clause: str) -> str | None:
+    """`criteria` without the one clause, its end mark and its gap; the items
+    of a list after it move up by one marker. "" when it is the only clause;
+    None as in `replace_clause`."""
+    found = clause_positions(criteria, clause)
+    if len(found) != 1:
+        return None
+    if len(_clause_spans(criteria)) == 1:
+        return ""
+    (start, end), parts = found[0], _list_spans(criteria)
+    while criteria[end:end + 1] and criteria[end] in _CLAUSE_END_MARKS.strip():
+        end += 1
+    left, right = criteria[:start], criteria[end:]
+    if parts and any(s == start for s, _ in parts[1]):
+        spans, _ = _list_markers(criteria)
+        at = max(n for n, (_, after) in enumerate(spans) if after <= start)
+        markers = [criteria[s:e] for s, e in spans[:-1]]
+        texts = [criteria[e:s] for (_, e), (s, _) in zip(
+            spans, [*spans[1:], (len(criteria), 0)])]
+        del texts[at]
+        if len(texts) == 1:    # one item is no list
+            markers = [""]
+        left = criteria[:spans[0][0]] + "".join(
+            m + t for m, t in zip(markers, texts))
+        if at < len(texts):
+            return left
+    if not right.strip():
+        return left.rstrip().rstrip(",;")
+    if not left.strip():
+        return right.lstrip()
+    return (left.rstrip() + right if right[0] == "\n" else
+            left.rstrip(" \t") + " " * (left[-1] in " \t") + right.lstrip(" \t"))
 
 
 def criteria_lint(task_id: str, criteria: str) -> list[str]:
@@ -3242,6 +3281,14 @@ def lint_worker_split(proposed_tasks: Any, *, assigned_task_id: str | None,
 _REPOINTABLE_DEAD_STATUSES = ("failed", "skipped")
 
 
+def _is_dead_row(row: dict | None) -> bool:
+    """A task that will never satisfy its dependents. One that a ruling waived
+    does (`state.task_is_dead` is the same rule)."""
+    row = row or {}
+    return (row.get("status", "pending") in _REPOINTABLE_DEAD_STATUSES
+            and not row.get("waivedBy"))
+
+
 def lint_worker_task_updates(proposed_task_updates: Any, *,
                              assigned_task_id: str | None,
                              tasks: list[dict],
@@ -3408,9 +3455,7 @@ def lint_worker_task_updates(proposed_task_updates: Any, *,
         new = [d.strip() for d in candidate]
         dropped = [d for d in old if d not in new]
         live_drops = sorted({
-            d for d in dropped
-            if (by_id.get(d) or {}).get("status", "pending")
-            not in _REPOINTABLE_DEAD_STATUSES})
+            d for d in dropped if not _is_dead_row(by_id.get(d))})
         if live_drops:
             errors.append(
                 f"{where}: refuses to drop live dependency(ies) {live_drops} "
@@ -3419,9 +3464,7 @@ def lint_worker_task_updates(proposed_task_updates: Any, *,
                 "for is not a dead one")
             continue
         dead_kept = sorted({
-            d for d in new
-            if (by_id.get(d) or {}).get("status", "pending")
-            in _REPOINTABLE_DEAD_STATUSES})
+            d for d in new if _is_dead_row(by_id.get(d))})
         if dead_kept:
             errors.append(
                 f"{where}: refuses dependency(ies) {dead_kept} onto a "

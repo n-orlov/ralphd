@@ -112,6 +112,8 @@ def _wakeup_of(event: dict) -> tuple[str, str | None, str | None] | None:
             return "input_needed", "reminder", None
         case "petition.filed":
             return "input_needed", "petition", _petitioned_task_of(event)
+        case "amendment.refused":
+            return "input_needed", "ruling_refused", _petitioned_task_of(event)
         case "deferred_wait.operator_needed":
             return ("input_needed",
                     _listed(_OPERATOR_WAITS, event.get("reason")), None)

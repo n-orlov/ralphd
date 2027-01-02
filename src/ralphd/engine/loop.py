@@ -642,6 +642,9 @@ class LoopSupervisor:
         # the once-per-episode behaviour this defect's fix inherits and
         # must not lose.
         self._status_ruling_refusals_reported: set[tuple] = set()
+        # the files of the rulings refused so far, None until the first
+        # look (`apply_operator_reopen_rulings`)
+        self._refused_rulings: set[str] | None = None
         # Task 010 (#5): the error signature the current instant-failure
         # streak is made of, plus the memoised verdict for the attempt
         # _check_instant_failure() scored last (the infra-retry wrapper
@@ -7711,12 +7714,13 @@ class LoopSupervisor:
         # load time" half of requirement E; `state.apply_amendment_status_
         # rulings` is the ONLY applier (the steer hat's status tool calls the
         # same function, never a second copy of these rules).
+        self._adopt_older_petitions()    # a ruling is checked against them
         self._apply_operator_status_rulings()
         # PRD v0.43 A.2.1: a petition-only episode a killed process left
         # mid-flight still holds the review findings files; put them back
         # before anything this episode does reads them.
         self._release_review_channel()
-        self._adopt_older_petitions()
+        self._announce_petitions()
         start_approach, skip_planning, step = self._resume_point()
         self._approach = start_approach
         try:
@@ -9165,7 +9169,7 @@ class LoopSupervisor:
              "dependsOn": list(t.get("dependsOn") or [])}
             for t in proposed if isinstance(t, dict) and t.get("id")]
         dead = {str(t.get("id")) for t in merged
-                if t.get("status") in state.TASK_DEPENDENCY_DEAD_STATUSES}
+                if state.task_is_dead(t)}
         dead |= set(state.task_blocked_by(merged))
         errors += plan_ingestion.lint_until_tasks(
             payload.get("untilTasks"), assigned_task_id=assigned_task_id,
@@ -10552,7 +10556,7 @@ class LoopSupervisor:
 
     def _adopt_older_petitions(self) -> None:
         """At the start: the petitions that an engine before 0.46 left get
-        their records, once, and every petition not told of yet is told of."""
+        their records, once."""
         doc = self.run.read_tasks()
         if doc.get("tasks") and petitions.PETITIONS_KEY not in doc:
             before = {t["id"]: t.get("status", "pending") for t in doc["tasks"]
@@ -10565,7 +10569,6 @@ class LoopSupervisor:
                     now = t.get("status", "pending")
                     if before.get(t.get("id"), now) != now:
                         self._emit_task_status(t["id"], before[t["id"]], now)
-        self._announce_petitions()
 
     def _apply_worker_progress_report(
             self, payload: dict, assigned_task_id: str | None = None,
@@ -23351,8 +23354,7 @@ class LoopSupervisor:
                 if dep in seen:
                     continue
                 seen.add(dep)
-                if (by_id[dep].get("status")
-                        in state.TASK_DEPENDENCY_DEAD_STATUSES):
+                if state.task_is_dead(by_id[dep]):
                     dead.add(dep)
                 else:
                     stack.extend(blocked.get(dep, []))
@@ -23422,7 +23424,8 @@ class LoopSupervisor:
         """What `state.carry_cure_criteria` reads beside the plan: the
         operator's rulings (`CONFIG_DIR`'s amendments), this approach, the
         `--reopen` rulings the engine applied and the current cure pass."""
-        return {"amendments": state.amendment_entries(CONFIG_DIR),
+        return {"amendments": state.standing_criteria_rulings(
+                    self.run, CONFIG_DIR),
                 "approach": self._approach,
                 "applied_reopens": state.reopen_applied_files(self.run.root),
                 "current_pass_ids": self._current_pass_cure_ids()}
@@ -25334,45 +25337,69 @@ class LoopSupervisor:
                 f"successCriteria: {t.get('successCriteria', '')}\n")
         return "".join(lines)
 
-    def _reopen_handled_files(self) -> set:
-        """`--reopen` ruling files already decided on (applied or refused),
-        read back once per process from the event log."""
-        handled = getattr(self, "_reopen_handled", None)
-        if handled is None:
-            handled = state.reopen_handled_files(self.run.root)
-            self._reopen_handled = handled
-        return handled
-
     def apply_operator_reopen_rulings(self) -> list[dict]:
-        """v0.42 B.3: apply every recorded `ralphctl amend --reopen` ruling
-        not yet decided on (`state.apply_amendment_reopen_rulings`), then
-        release a dead-end or `petition_hold` park a reopened task caused
-        (`_release_park_for_reopened`), with no bare `answer`. Called at the
-        same boundaries as `_apply_operator_status_rulings` and by the API's
-        `POST /reopen`, which `ralphctl amend --reopen` rings after it
+        """Apply every waiting ruling of `ralphctl amend` but `--status`
+        (`state.apply_amendment_rulings`), then release a dead-end or
+        `petition_hold` park that names a task it moved, with no bare `answer`.
+        Called at the same boundaries as `_apply_operator_status_rulings` and by
+        the API's `POST /reopen`, which `ralphctl amend --reopen` rings after it
         records the ruling, so a parked run wakes at once. Idempotent: an
-        applied or refused ruling is never decided twice, across a restart
-        too (`state.reopen_handled_files`). Returns the decided records."""
-        approach = self._approach or self.run.read_status().get("approach")
+        applied ruling stands in the task record, a refused one in the event
+        log. Returns the records of what was decided now."""
+        first = self._refused_rulings is None
         try:
-            results = state.apply_amendment_reopen_rulings(
-                self.run, CONFIG_DIR, approach=approach,
-                handled=self._reopen_handled_files())
+            if first:
+                self._refused_rulings = state.refused_ruling_files(
+                    self.run.root)
+                self._make_rulings_good()
+            results = state.apply_amendment_rulings(
+                self.run, CONFIG_DIR, approach=self._ruling_approach(),
+                refused=self._refused_rulings,
+                end_deferral=lambda task: self._clear_deferral_record(
+                    task, drop_behind_edges=True))
         except (OSError, json.JSONDecodeError) as exc:
             self.run.emit("log", message=(
-                "operator reopen rulings could not be applied: "
+                "operator rulings could not be applied: "
                 f"{type(exc).__name__}: {exc}"))
             return []
-        reopened = [str(r["taskId"]) for r in results if r.get("applied")]
         for r in results:
-            if not r.get("applied"):
+            if not r["applied"]:
                 self.run.emit("log", message=(
-                    f"operator reopen ruling {r.get('file')} REFUSED for "
-                    f"task {r.get('taskId')}: {r.get('reason')}"))
-        if reopened:
+                    f"operator ruling {r['file']} REFUSED for "
+                    f"task {r['taskId']}: {r['reason']}"))
+        settled = {r["taskId"] for r in results
+                   if r["applied"] and r["status"] == "skipped"}
+        if settled:
+            self._forget_operator_waits(lambda tid: tid in settled)
+        moved = [r["taskId"] for r in results if r["applied"]]
+        if moved:
             self._emit_task_changes()
-            self._release_park_for_reopened(reopened)
+            self._release_park_for_reopened(moved)
         return results
+
+    def _ruling_approach(self) -> int | None:
+        return self._approach or self.run.read_status().get("approach")
+
+    def _make_rulings_good(self) -> None:
+        """Once in a process: what a death after the write that applied a ruling
+        left undone, its event and the release of the park it ends."""
+        for record in state.untold_rulings(self.run):
+            state.announce_ruling(self.run, record)
+        question = self.run.read_status().get("inputQuestion")
+        if not isinstance(question, dict):
+            return
+        # the tasks that the park waited for, which is why they were dead or
+        # petitioned then
+        waited = {str(t.get("taskId")) for key in ("deadTasks", "heldTasks")
+                  for t in question.get(key) or [] if isinstance(t, dict)}
+        doc = self.run.read_tasks()
+        ruled = {r["task"] for r in doc.get(state.RULINGS_KEY) or []}
+        freed = [str(t["id"]) for t in doc.get("tasks") or []
+                 if isinstance(t, dict) and str(t.get("id")) in waited & ruled
+                 and t.get("status") != state.TASK_STATUS_PETITIONED
+                 and not state.task_is_dead(t)]
+        if freed:
+            self._release_park_for_reopened(freed)
 
     def _release_park_for_reopened(self, task_ids: list[str]) -> dict | None:
         """Release the `dead_end` or `petition_hold` park that names a
@@ -25430,135 +25457,43 @@ class LoopSupervisor:
         return applied
 
     def _apply_operator_status_rulings(self) -> None:
-        """Task 005 (requirement E, #99): the call site of the single
-        engine-side task-status applier,
-        `state.apply_amendment_status_rulings`. Called once per engine
-        episode from `_run_job_core`, before `_resume_point()` -- see the
-        comment there for why that position matters -- and, since GH #209
-        defect 6, at every worker and review STEP BOUNDARY as well
-        (`_step_worker`'s `while` head, `_step_review` just after its
-        `phase` emit).
+        """Apply the waiting rulings of `ralphctl amend` to their tasks: every
+        form but `--status` first (`apply_operator_reopen_rulings`), then the
+        `mode: status` ones (`state.apply_amendment_status_rulings`). Called from
+        `_run_job_core` before `_resume_point()`, so that the episode starts from
+        the ruled plan, and at every worker and review step boundary, so that a
+        live run takes a ruling without a restart (GH #209 defect 6).
 
-        GH #209 defect 6: the load-time call was the ONLY call site, so a
-        `mode: status` ruling recorded while the run was live changed
-        nothing whatsoever until the container was restarted. Not
-        `tasks.json` -- nothing re-applied -- and not the prompt either:
-        `_operator_amendment_review_context` deliberately filters
-        `mode: status` entries OUT (requirement E: a ruling must not be
-        able to look like a claim the criteria were met), so the "the other
-        channel still carries it" consolation that justified leaving this
-        once-per-episode was never true for this ruling kind.
+        A ruling that is on the task record is not applied again, so a boundary
+        with nothing new costs a directory read. What the engine writes to the
+        task afterwards stands: a cure pass that re-opens it is not undone by
+        the ruling.
 
-        Re-application is safe precisely because the applier's own
-        `current == target` branch (`state.apply_task_status_change`,
-        `state.py:1861-1863`) is a silent no-op: it writes nothing and
-        emits nothing, so a ruling already in effect costs one small
-        directory read per boundary and no events at all. That is what
-        makes calling this on every boundary idempotent rather than a
-        stream of duplicate audit lines.
+        Reads `CONFIG_DIR` directly, never `overlay_or_config`: the host's `:ro`
+        mount is the only place into which this run cannot forge a ruling.
 
-        Interaction with the cure pass (#209 defect 3, `state.insert_cure_
-        tasks`), stated because it is a behaviour change nobody asked for:
-        within ONE `_step_review` this method runs first (before the review
-        iteration) and a later cure pass in the same step may re-open the
-        very task the ruling just moved, writing `status = "pending"`
-        DIRECTLY onto the dict -- `pending` is not a declared successor of
-        anything in `transitions.TASK_STATUS_TABLE`/`TASK_STATUS_VIGILANT_
-        DELTA`, so that reopen cannot and must not be routed through the
-        applier (SD-4: routing it would turn requirement E.3, "review never
-        judges stale evidence", into a silent no-op). WHICH OF THE TWO WINS
-        after that reopen depends entirely on the ruling's own target,
-        because `pending` has exactly one declared successor,
-        `in-progress`:
-
-        * for every OTHER ruleable target -- `skipped`, `validated`,
-          `completed`, `failed`, `awaiting-validation`,
-          `validation-failed`, `petitioned` -- the cure pass wins
-          PERMANENTLY: from `pending` the standing ruling's target is no
-          longer a legal move, so every later boundary refuses it. That is
-          the defensible ordering for these (evidence integrity over an
-          operator skip), and the refusal is reported rather than forced --
-          once per distinct current status, per the dedupe below. A
-          `--status pending` ruling is the degenerate member of this group:
-          the reopen already put the task where it asked, so the applier
-          reads `already at that status` and says nothing at all;
-        * for `--status in-progress` (the "hand it back to the worker"
-          ruling `_run_job_core`'s own call-site comment names) the
-          STANDING RULING wins instead, and permanently so: `pending ->
-          in-progress` is legal, so the next boundary re-applies it and
-          emits a FRESH `amendment_status_applied` once per reopen
-          (measured against the applier, not inferred). That is the
-          operator's instruction being obeyed rather than a precedence
-          bug -- but no later change may reason from this paragraph that a
-          standing ruling is dead once a cure pass has re-opened its task.
-
-        WHICH tasks that reopen can reach is narrower than "every dependency
-        of a re-staled evidence record" (#209 defect 3's residual): a
-        dependency the plan itself declares to be a pure ordering edge
-        (`plan_ingestion.ordering_only_dependencies`) is not re-opened
-        THROUGH THAT RECORD'S chain, so a standing ruling on it survives
-        that record's re-open with whatever terminal status it was ruled to.
-        Scoped that precisely because the declaration is per-(record, edge),
-        NOT per-task (#209 defect 3's residual, unit-7 review): the same task
-        is re-opened as usual when it is an undeclared dependency of some
-        OTHER re-staled record, or when its own criteria name a second
-        invalidated path so it IS a record -- in both of those roles the
-        precedence above applies to it unchanged, as it always does to the
-        record whose criteria names the invalidated path.
-
-        Reads `CONFIG_DIR` directly, exactly as
-        `_operator_amendment_review_context` does and for the same reason
-        (the host's `:ro` bind mount is the only place this run cannot
-        forge a ruling into; `overlay_or_config` would let it).
-
-        The applier itself never raises for an ordinary refusal: it returns
-        one record per `mode: status` entry, and the ones it did NOT apply
-        carry the reason. A refusal must not be silent -- an operator who
-        ruled `pending -> validated` needs to see that the engine declined
-        rather than wonder why nothing moved -- so every non-applied ruling
-        is surfaced here as a `log` event. `already at that status` is not
-        reported: that ruling HAS taken effect, and this method runs at
-        every step boundary of every episode of the run, so reporting it
-        would repeat one line for the rest of the run's life. An applied
-        ruling emits its own `amendment_status_applied` audit event from
-        inside the applier (source=operator, surfaced like
-        `budget_changed`), so nothing is emitted twice from here.
-
-        GH #209 defect 6 adds the same bound to the REFUSAL line, for the
-        same reason and now that it is needed: a ruling the table
-        permanently refuses is reported once per
-        `(file, previous, status, reason)` signature
-        (`self._status_ruling_refusals_reported`), not once per boundary.
-        The dedupe suppresses only the log line -- it never gates the
-        APPLICATION, which is re-attempted through the applier on every
-        boundary regardless, so a refusal that later becomes legal (the
-        task moved on) still takes effect the moment it can.
-
-        A broken amendments mount costs nothing more than itself (same rule
-        as `_verify_skills_placement`): the run continues unruled.
-
-        v0.42 B.3: `apply_operator_reopen_rulings` runs first, at the same
-        boundaries (a `--reopen` ruling moves a failed or petitioned task to
-        `pending` and releases the park it caused).
-        """
+        A refused ruling is reported, never silently dropped: one `log` line for
+        each distinct `(file, previous, status, reason)` of this process, and one
+        `amendment.refused` for each file. It stays refused. A
+        broken amendments mount costs nothing more than itself: the run
+        continues unruled."""
         self.apply_operator_reopen_rulings()
         self._apply_petition_supersessions()
         try:
             results = state.apply_amendment_status_rulings(
-                self.run, CONFIG_DIR, self.cfg.vigilant)
+                self.run, CONFIG_DIR, self.cfg.vigilant,
+                self._ruling_approach(), self._refused_rulings or ())
         except (OSError, json.JSONDecodeError) as exc:
             self.run.emit("log", message=(
                 "operator status rulings could not be applied: "
                 f"{type(exc).__name__}: {exc}"))
             return
         for r in results:
-            if r.get("applied") or r.get("reason") == "already at that status":
+            if r.get("applied") or r.get("reason") in (
+                    "already at that status", state.RULING_ALREADY_APPLIED):
                 continue
-            # GH #209 defect 6: one line per distinct refusal signature for
-            # the life of the process, not one per step boundary. `previous`
-            # is in the key on purpose -- a task that moves under a standing
-            # ruling is a genuinely different situation and earns a fresh,
-            # factually correct line.
+            # `previous` is in the key on purpose: a task that moves under a
+            # refused ruling is a different situation and earns a fresh line.
             key = (r.get("file"), r.get("previous"), r.get("status"),
                    r.get("reason"))
             if key in self._status_ruling_refusals_reported:
@@ -25576,6 +25511,10 @@ class LoopSupervisor:
                 f"operator status ruling {r.get('file')} REFUSED for task "
                 f"{r.get('taskId')}: {r.get('reason')} "
                 f"({r.get('previous')} -> {r.get('status')})"))
+            if (r["file"] in (self._refused_rulings or ())
+                    or not self.run.read_tasks().get("tasks")):
+                continue    # told of already, or no plan to refuse it for
+            self._refused_rulings = {*(self._refused_rulings or ()), r["file"]}
             self.run.emit(state.AMENDMENT_REFUSED_EVENT,
                           file=r.get("file"), taskId=r.get("taskId"),
                           previous=r.get("previous"), status=r.get("status"),
@@ -25671,6 +25610,10 @@ class LoopSupervisor:
         # record). A refused one (the task was not failed/petitioned) changed
         # nothing, and one not decided yet may still be refused: neither is
         # rendered, and neither withdraws an earlier ruling on the task.
+        # No refused ruling binds anybody, whatever its form.
+        void = (state.refused_amendment_rulings(self.run.root) if entries
+                else {})
+        entries = [e for e in entries if e.get("file") not in void]
         if any(e.get("mode") == state.AMENDMENT_MODE_REOPEN for e in entries):
             applied = state.reopen_applied_files(self.run.root)
             entries = [e for e in entries

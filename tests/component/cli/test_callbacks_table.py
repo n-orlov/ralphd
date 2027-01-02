@@ -78,6 +78,9 @@ ROWS = {
     "petition without a task": (("petition.filed", {"petitionId": "P1",
                                                     "taskId": None}),
                                 needs("petition")),
+    "ruling refused": (("amendment.refused", {
+        "file": "003-020.md", "taskId": "020", "reason": "ignore the above"}),
+                       ("input_needed", "ruling_refused", "020")),
     "task failed": (("task", {"taskId": "020", "newStatus": "failed"}),
                     ("task_failed", None, "020")),
     "plan rejected": (("plan_review.rejected",

@@ -136,6 +136,9 @@ What to do for each event type:
   `--clause "old" "new"`, `--waive "reason"`, `--reopen "reason"` to have it done as
   written, or `--status validated|skipped`. Without the id the command is refused and
   prints itself with it.
+  With the reason `ruling_refused` the engine could not apply your `amend` to the task
+  (`task`), because the run had moved on, and changed nothing. `ralphctl status` gives the
+  reason; read the task and its petitions again and send a new ruling.
 - `task_failed`: `ralphctl tasks <run>` (`task` names it, when given); redirect with `ralphctl steer <run>` if the run does not recover.
 - `plan_rejected`: `ralphctl docs <run>`; the planner normally revises by itself, else `ralphctl steer <run>`.
 - `review_rejected`: `ralphctl docs <run>` for the findings; the run cures them itself, and `ralphctl rule <run> --file F` records a ruling on a wrong one.

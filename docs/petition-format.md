@@ -17,8 +17,8 @@ Nothing else files one: text in a file is no petition. In one write the engine
 - gives the petition an id: `P1`, `P2` and so on, in the order of filing in the
   run, the same after a restart and a resume, and never used again;
 - adds its record to `petitions` in the run's `tasks.json`: `id`, `approach`,
-  `task`, `obligation`, `type`, `evidence`, `state` (`open`, or what settled it)
-  and `filedAt`;
+  `task`, `obligation`, `type`, `evidence`, `state` (`open`, or what settled it),
+  `filedAt` and, once a ruling settled it, `ruling` (that ruling's file);
 - moves the task to `petitioned`. The petition wins over a `complete`, a split or
   a deferral in the same report, the task's commits stay, and no task is skipped:
   neither this one nor another that the report names in `task_status`.
@@ -27,6 +27,11 @@ It then wakes the run's supervisor once (`petition.filed`, a callback
 `input_needed` with the reason `petition` and the task), and the run goes on
 with every other task. Nothing works on the petitioned task until the petition
 is settled.
+
+The supervisor settles it with `ralphctl amend <run> <task> --petition <id>`. The
+engine applies that ruling in the write that gives the petition its `state`:
+`replaced` (new criteria), `clause-replaced`, `clause-waived`, `waived`,
+`as-written` (`--reopen "<reason>"`), or `validated` or `skipped` (`--status`).
 
 ## Where the file lives
 

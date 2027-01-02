@@ -637,12 +637,12 @@ def test_a_reopen_is_idempotent_across_an_engine_restart(tmp_path):
     _record_reopen()
     assert [d["applied"] for d in sup.apply_operator_reopen_rulings()] == [True]
     # the task fails again after the reopen, then the engine restarts: the
-    # process cache is gone, the event log is what a new process reads
+    # process cache is gone, the record is what a new process reads
     doc = sup.run.read_tasks()
     doc["tasks"][0].update(status="failed", failureKind="validation-exhausted",
                            validationAttempts=3)
     sup.run.write_tasks(doc)
-    del sup._reopen_handled
+    sup._refused_rulings = None
 
     assert sup.apply_operator_reopen_rulings() == []
     assert _task_row(sup, "001")["status"] == "failed"

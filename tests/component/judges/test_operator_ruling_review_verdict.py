@@ -101,7 +101,10 @@ def _worker_marks_failed(run: RunDir, _prompt: str) -> IterationResult:
 
 def _worker_stuck(run: RunDir, _prompt: str) -> IterationResult:
     # No change at all -- the stagnation+blocked combination that routes
-    # straight to review (task 024, #33) rather than looping forever.
+    # straight to review (task 024, #33) rather than looping forever. With the
+    # waiver applied the task is settled, and the plan is done.
+    if all(t["status"] == "skipped" for t in run.read_tasks()["tasks"]):
+        return _ok(json.dumps({"verdict": "plan_complete"}))
     return _ok("still stuck on 001, nothing else to do")
 
 

@@ -23,7 +23,8 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Any, BinaryIO, Callable, Iterator, NamedTuple, TextIO
+from typing import (Any, BinaryIO, Callable, Collection, Iterator, NamedTuple,
+                    Sequence, TextIO)
 
 from ..siblings import DEFAULT_LABEL_PREFIX, valid_label_prefix
 from ..log_merge import (
@@ -3409,7 +3410,7 @@ AMENDMENT_MODE_STATUS = "status"
 # v0.42 B.3: a FOURTH ruling kind, `ralphctl amend <run> <task> --reopen
 # --file <ruling>`. The text is the task's replacement criteria (every
 # criteria reader treats it as a `replace` entry), and the engine
-# additionally applies it to the plan (`apply_amendment_reopen_rulings`):
+# additionally applies it to the plan (`apply_amendment_rulings`):
 # a `failed` or `petitioned` task goes back to `pending` with its attempts
 # reset and its criteria replaced.
 AMENDMENT_MODE_REOPEN = "reopen"
@@ -3423,6 +3424,13 @@ AMENDMENT_MODE_AS_WRITTEN = "as-written"
 # the waiver for one of the whole task.
 AMENDMENT_MODE_CLAUSE = "clause"
 AMENDMENT_MODE_CLAUSE_WAIVE = "clause-waive"
+# The `binds:` header line (v0.46). `task`: the engine applies the ruling to the
+# task, whatever its form. `judges`: it was recorded for a task that no plan
+# held then, and is text for the judges. A file without the line is of an older
+# engine, where new criteria and a waiver were text for the judges only; they
+# stay that.
+AMENDMENT_BINDS_TASK = "task"
+AMENDMENT_BINDS_JUDGES = "judges"
 
 # Task 017 (D.7, #196): the reserved `taskId` spelling a WAVE-SCOPED ruling
 # is written under -- `ralphctl amend --wave` (never a bare positional, so a
@@ -3491,7 +3499,7 @@ def add_amendment(config_root: Path, task_id: str, text: str, *,
                   waive: bool = False, status: str | None = None,
                   approach: int | None = None, reopen: bool = False,
                   as_written: bool = False, petition: str | None = None,
-                  clause: str | None = None,
+                  clause: str | None = None, in_plan: bool = True,
                   principal: str | None = None) -> str:
     """The caller holds `amendments_lock`.
 
@@ -3532,6 +3540,7 @@ def add_amendment(config_root: Path, task_id: str, text: str, *,
     `petition` (the id of the petition it answers, `P3`) and `clause` (the one
     clause it changes or, with `waive`, waives) are header lines, absent when
     not given. `as_written` says that the task is done again as it stands.
+    `in_plan` is False when no plan holds the task (`AMENDMENT_BINDS_JUDGES`).
 
     `principal` (who recorded it, PRD v0.44 D) is a header line, absent when
     nobody was named. `amendment_entries` does not return it, so no prompt is
@@ -3556,6 +3565,9 @@ def add_amendment(config_root: Path, task_id: str, text: str, *,
     header += f"ts: {utcnow()}\ntsEpoch: {epoch_now()!r}\n"
     if principal is not None:
         header += f"principal: {principal}\n"
+    if task_id != AMENDMENT_WAVE_TARGET:
+        header += ("binds: " + (AMENDMENT_BINDS_TASK if in_plan
+                                else AMENDMENT_BINDS_JUDGES) + "\n")
     atomic_write(adir / fname, header + "\n" + text.rstrip() + "\n")
     return fname
 
@@ -3601,12 +3613,14 @@ def repoint_amendment(config_root: Path, seq: int, new_target: str,
         if key.strip() == "task":
             new_lines.append(f"task: {new_target}")
             replaced = True
-        elif key.strip() != "petition":
+        elif key.strip() not in ("petition", "binds"):
             new_lines.append(line)
     if not replaced:
         new_lines.append(f"task: {new_target}")
     if petition is not None:
         new_lines.append(f"petition: {petition}")
+    if new_target != AMENDMENT_WAVE_TARGET:
+        new_lines.append(f"binds: {AMENDMENT_BINDS_TASK}")
     new_header = "\n".join(new_lines)
     new_fname = f"{seq:03d}-{new_target}.md"
     atomic_write(adir / new_fname, new_header + sep + body)
@@ -3676,9 +3690,10 @@ def amendment_entries(config_root: Path) -> list[dict]:
             # entry never carries a `status:` header line at all.
             "status": fields.get("status") if mode == AMENDMENT_MODE_STATUS else None,
             "approach": approach,
-            # The petition the ruling answers and the one clause it is about,
-            # where the header names them.
-            **{k: fields[k] for k in ("petition", "clause") if fields.get(k)},
+            # The petition the ruling answers, the one clause it is about and
+            # whom it binds, where the header says so.
+            **{k: fields[k] for k in ("petition", "clause", "binds")
+               if fields.get(k)},
             "ts": ts,
             # v0.42 B.6: the sub-second stamp beside `ts`, None when the header
             # has none or it disagrees with `ts` (`precise_epoch`).
@@ -3736,10 +3751,26 @@ def _operator_ruling_applied(ev: dict) -> bool:
 
 
 def applied_amendment_files(run_root: Path) -> set[str]:
-    """The ruling files whose effect on the plan is on the event log. A ruling
-    on a petition is named by the petition's own record too."""
+    """The ruling files whose effect on the plan is on the event log. What the
+    task record itself names is `ruled_files`."""
     return {str(ev["file"]) for ev in read_events(
         run_root, types=RULING_APPLIED_EVENTS) if ev.get("file")}
+
+
+# The rulings that the engine applied, oldest first, at the top of the task
+# record beside the petitions: one write changes the task, disposes of its
+# petition and records the ruling's file here, so no ruling is applied twice
+# and none is half applied. `RunDir.write_tasks` carries the list into every
+# later plan. Each entry: `file`, `task`, `approach`, `mode`, `petitions` (the
+# ids it answered), `previous` and `status` of the task, `reason`, `at`, and
+# `oldCriteria`/`newCriteria` where the criteria changed.
+RULINGS_KEY = "rulings"
+
+
+def ruled_files(tasks_doc: dict) -> set[str]:
+    """The files of the rulings that `tasks_doc` records as applied."""
+    return {str(r["file"]) for r in tasks_doc.get(RULINGS_KEY) or []
+            if isinstance(r, dict) and r.get("file")}
 
 
 def refused_amendment_rulings(run_root: Path) -> dict[str, dict]:
@@ -3854,8 +3885,8 @@ def operator_status_ruling_decision(run: "RunDir", task_id: str,
     held root-owned and unreadable from the host.
 
     Returns `{"taskId", "status", "authoritative", "found", "current",
-    "allowed", "reason", "petitions", "planned"}` (`planned`: there is a
-    plan), and for a task it holds `task`, its
+    "allowed", "reason", "petitions", "ruled", "planned"}` (`ruled`: the
+    files of the rulings that were applied; `planned`: there is a plan), and for a task it holds `task`, its
     `id`, `title`, `status` and `successCriteria`: what every form of
     `ralphctl amend` is checked against. `petitions` are the run's own, each
     without its evidence. `authoritative` is True only when the record was
@@ -3898,13 +3929,15 @@ def operator_status_ruling_decision(run: "RunDir", task_id: str,
     out["petitions"] = [
         {k: v for k, v in p.items() if k != "evidence"}
         for p in res.doc.get(PETITIONS_KEY) or [] if isinstance(p, dict)]
+    out["ruled"] = sorted(ruled_files(res.doc))
     if task is None:
         return {**out, "found": False, "current": None, "allowed": False,
                 "reason": "no matching task"}
     out["found"] = True
     current = task.get("status", "pending")
     out["task"] = {k: task[k] for k in (
-        "id", "title", "status", "successCriteria") if k in task}
+        "id", "title", "status", "successCriteria", WAIVED_BY_FIELD)
+        if k in task}
     refusal = task_status_change_refusal(
         current, target_status, vigilant, source="operator",
         justification=justification,
@@ -3917,8 +3950,15 @@ def operator_status_ruling_decision(run: "RunDir", task_id: str,
 def apply_task_status_change(run: "RunDir", task_id: str, target_status: str,
                              vigilant: bool, *, source: str,
                              reason: str = "", file: str | None = None,
-                             justification: str = "") -> dict:
-    """Task 010 (PRD requirement H, #98): THE one place that decides
+                             justification: str = "",
+                             ruling: dict | None = None,
+                             answers: Sequence[str] = ()) -> dict:
+    """`ruling` is the amendment entry of a supervisor's ruling and `answers`
+    the ids of the petitions it answers: both are recorded in the write that
+    moves the task. While another petition of the task is open (an older run),
+    the task stays `petitioned`.
+
+    Task 010 (PRD requirement H, #98): THE one place that decides
     whether a task's `status` may move, writes it when it may, and emits
     the audit event -- extracted from `apply_amendment_status_rulings`
     (task 029/#26, requirement E) so that function and the steer hat's
@@ -4004,8 +4044,16 @@ def apply_task_status_change(run: "RunDir", task_id: str, target_status: str,
         record.update(applied=False, reason=refusal)
         return record
     task["status"] = target_status
+    task.pop(WAIVED_BY_FIELD, None)
     if current == "failed" and target_status == "skipped":
         task["notes"] = effective_justification
+    if ruling is not None:
+        applied = _record_ruling(data, ruling, task, previous=current,
+                                 disposition=target_status, answers=answers)
+        run.write_tasks(data)
+        announce_ruling(run, applied)
+        record.update(applied=True, reason="", status=applied["status"])
+        return record
     run.write_tasks(data)
     if transitions.is_un_reopen_transition(current, target_status):
         extra = {"file": file} if file else {}
@@ -4133,58 +4181,160 @@ def apply_petition_supersessions(run: "RunDir", vigilant: bool) -> list[dict]:
     return out
 
 
+# -- applying a ruling to its task --------------------------------------------
+
+# On a `skipped` task: the file of the ruling that waived it. Such a task is
+# settled: it satisfies its dependents, where another skipped one is dead.
+WAIVED_BY_FIELD = "waivedBy"
+
+# What a petition is once a ruling of each form answered it (`--status`: the
+# status it gave the task).
+_DISPOSITIONS = {
+    AMENDMENT_MODE_REPLACE: "replaced", AMENDMENT_MODE_REOPEN: "replaced",
+    AMENDMENT_MODE_CLAUSE: "clause-replaced",
+    AMENDMENT_MODE_CLAUSE_WAIVE: "clause-waived",
+    AMENDMENT_MODE_WAIVE: "waived", AMENDMENT_MODE_AS_WRITTEN: "as-written"}
+
+RULING_ALREADY_APPLIED = "already applied"
+
+
+def _record_ruling(data: dict, entry: dict, task: dict, *, previous: str,
+                   disposition: str, answers: Sequence[str] = (),
+                   old: str | None = None) -> dict:
+    """Put the applied ruling `entry` into `data`, which holds `task` as the
+    ruling left it, and dispose of the petitions it answers. The caller makes
+    the one write. A task with another petition open (an older run only) stays
+    `petitioned`: the last ruling releases it."""
+    from . import petitions
+    of_task = [p for p in data.get(petitions.PETITIONS_KEY) or []
+               if p.get("task") == str(task["id"])
+               and p.get("state") == petitions.PETITION_OPEN]
+    for p in of_task:
+        if p["id"] in answers:
+            p.update(state=disposition, ruling=entry["file"])
+    if answers and any(p["id"] not in answers for p in of_task):
+        task["status"] = TASK_STATUS_PETITIONED
+        task.pop(WAIVED_BY_FIELD, None)
+    record = {"file": entry["file"], "task": str(task["id"]),
+              "approach": entry.get("approach"), "mode": entry["mode"],
+              "petitions": list(answers), "previous": previous,
+              "status": task["status"], "reason": entry.get("text") or "",
+              "at": epoch_now()}
+    new = task.get("successCriteria")
+    if old is not None and new != old:
+        record.update(oldCriteria=old, newCriteria=new)
+    data.setdefault(RULINGS_KEY, []).append(record)
+    return record
+
+
+def announce_ruling(run: "RunDir", record: dict) -> None:
+    """The event of an applied ruling, from its record: `task.reopened` for a
+    task that is to be done again, else the audit event of a status that a
+    ruling gave. Written after the record, so that a death in between leaves
+    an event that the next start makes good."""
+    common = {"taskId": record["task"], "previous": record["previous"],
+              "status": record["status"], "source": "operator",
+              "file": record["file"], "mode": record["mode"],
+              "petitions": record["petitions"]}
+    if record["mode"] == AMENDMENT_MODE_STATUS and \
+            transitions.is_un_reopen_transition(record["previous"],
+                                                record["status"]):
+        run.emit(UN_REOPEN_EVENT, reason=record["reason"], **common)
+    elif record["status"] == "pending":
+        run.emit(TASK_REOPENED_EVENT, approach=record["approach"],
+                 oldCriteria=record.get("oldCriteria"),
+                 newCriteria=record.get("newCriteria"), **common)
+    else:
+        run.emit("amendment_status_applied", field="status",
+                 reason=record["reason"], justification=record["reason"],
+                 **common)
+
+
+def untold_rulings(run: "RunDir") -> list[dict]:
+    """The applied rulings on record that the event log does not name."""
+    records = run.read_tasks().get(RULINGS_KEY) or []
+    if not records:
+        return []
+    told = applied_amendment_files(run.root)
+    return [r for r in records if r["file"] not in told]
+
+
+def _approach_refusal(run_root: Path, entry: dict,
+                      approach: int | None) -> str | None:
+    """None for a ruling on the approach in force, "" for one that is not
+    looked at: it was made for an approach to come, or while the one it names
+    was still in force. Else why it is refused: it came too late."""
+    made_for = entry.get("approach")
+    if made_for is None or approach is None or made_for == approach:
+        return None
+    if made_for > approach:
+        return ""
+    try:
+        over = stat_in_run_dir(
+            run_root, f"approaches/{made_for:02d}/tasks.json").st_mtime
+    except OSError:
+        return ""
+    made = entry.get("tsEpoch")
+    if made is None or made <= over:
+        return ""
+    return (f"it was made for approach {made_for}, which is over: the run is "
+            f"on approach {approach}")
+
+
 def apply_amendment_status_rulings(run: "RunDir", config_root: Path,
-                                   vigilant: bool) -> list[dict]:
-    """Task 029 (#26, requirement E): the single engine-side applier for an
-    operator's typed status ruling -- the E half of task 028's channel
-    that, before this, only bound review (`_operator_amendment_review_
-    context`) and never touched `tasks.json` at all (PRD: *"That is why the
-    `deck-phase3g` operator's amendment did nothing for the scheduler and a
-    prompt-overriding steer was still needed"*).
+                                   vigilant: bool,
+                                   approach: int | None = None,
+                                   refused: Collection[str] = ()) -> list[dict]:
+    """The engine's applier of `--status` (#26): each `mode: status` entry
+    under `<config_root>/amendments/`, oldest first, goes through
+    `apply_task_status_change`, once: the write that moves the task records the
+    ruling (`RULINGS_KEY`) and disposes of the petition it names.
 
-    Reads every `mode: status` entry recorded under
-    `<config_root>/amendments/` (`amendment_entries`, the same unforgeable
-    `:ro`-mounted channel `_operator_amendment_review_context` already
-    reads) and, for each one whose named task exists in `run`'s current
-    `tasks.json`, routes it through `apply_task_status_change` (`source=
-    "operator"`, `reason=` the ruling's own text, `file=` its own name) --
-    task 010 (requirement H) extracted the actual legality-check/write/
-    audit-event logic out of this function into that one, so this is now
-    a thin driver over `amendment_entries`, not a second copy of the rules.
-
-    Returns one record per `mode: status` entry found, oldest first, each
-    `{"file", "taskId", "status", "previous", "applied", "reason"}` --
-    `reason` is `""` for an applied ruling, and one of `"no matching
-    task"` / `"already at that status"` / `"illegal transition"`
-    otherwise, so a caller can report every ruling's fate without
-    re-deriving it.
-    """
+    Returns one record for each entry, `{"file", "taskId", "status",
+    "previous", "applied", "reason"}`. The caller reports a refused one and
+    names it in `refused` from then on: it stays refused. Only one that an older
+    engine's command recorded is tried again, as that engine did."""
+    from . import petitions
     entries = [e for e in amendment_entries(config_root)
-              if e.get("mode") == AMENDMENT_MODE_STATUS and e.get("status")]
+               if e.get("mode") == AMENDMENT_MODE_STATUS and e.get("status")
+               and not (e.get("binds") and e["file"] in refused)]
     if not entries:
         return []
     results: list[dict] = []
+    older: set[str] | None = None
     for e in entries:
-        task_id = e.get("taskId")
-        target = e.get("status")
-        record = apply_task_status_change(run, task_id, target, vigilant,
-                                          source="operator",
-                                          reason=e.get("text") or "",
-                                          file=e.get("file"))
-        record["file"] = e.get("file")
-        results.append(record)
+        data = run.read_tasks()
+        now = next((t.get("status", "pending") for t in data.get("tasks") or []
+                    if isinstance(t, dict) and t.get("id") == e["taskId"]),
+                   None)
+        record = {"taskId": e["taskId"], "status": e["status"],
+                  "previous": now, "applied": False, "file": e["file"]}
+        late = _approach_refusal(run.root, e, approach)
+        if late == "":
+            continue
+        if not e.get("binds") and older is None:
+            older = applied_amendment_files(run.root)
+        if e["file"] in ruled_files(data) or (
+                not e.get("binds") and e["file"] in (older or ())):
+            results.append({**record, "reason": (
+                "already at that status" if now == e["status"]
+                else RULING_ALREADY_APPLIED)})
+            continue
+        answers, unbound = petitions.answered_by(data, e, approach)
+        if late or unbound:
+            results.append({**record, "reason": late or unbound})
+            continue
+        results.append({**record, **apply_task_status_change(
+            run, e["taskId"], e["status"], vigilant, source="operator",
+            reason=e.get("text") or "", file=e["file"], ruling=e,
+            answers=answers)})
     return results
 
 
-def reopen_handled_files(run_root: Path) -> set[str]:
-    """The `--reopen` ruling files the engine already took a decision on
-    (applied, or refused for good), read from `events.jsonl`. A restarted
-    engine rebuilds its set from here, so a reopen is applied exactly once
-    however often the engine restarts."""
+def refused_ruling_files(run_root: Path) -> set[str]:
+    """Every ruling that the engine refused, whatever came after it."""
     return {str(ev["file"]) for ev in read_events(
-        run_root, types=(TASK_REOPENED_EVENT, AMENDMENT_REFUSED_EVENT))
-        if ev.get("file") and ev.get("mode", AMENDMENT_MODE_REOPEN)
-        == AMENDMENT_MODE_REOPEN}
+        run_root, types=(AMENDMENT_REFUSED_EVENT,)) if ev.get("file")}
 
 
 def reopen_applied_files(run_root: Path) -> set[str]:
@@ -4195,84 +4345,129 @@ def reopen_applied_files(run_root: Path) -> set[str]:
         run_root, types=(TASK_REOPENED_EVENT,)) if ev.get("file")}
 
 
-def apply_amendment_reopen_rulings(run: "RunDir", config_root: Path, *,
-                                   approach: int | None,
-                                   handled: set[str]) -> list[dict]:
-    """v0.42 B.3: the engine-side applier of `ralphctl amend --reopen`.
+def _ruled_criteria(entry: dict, criteria: str) -> tuple[str, str]:
+    """`(the criteria after the ruling, why it is refused)`. "" as the criteria
+    means that nothing is left to do: the task is waived."""
+    mode, text = entry["mode"], (entry.get("text") or "").strip()
+    if mode == AMENDMENT_MODE_WAIVE:
+        return "", ""
+    if mode == AMENDMENT_MODE_AS_WRITTEN:
+        return criteria, ""
+    if mode in (AMENDMENT_MODE_CLAUSE, AMENDMENT_MODE_CLAUSE_WAIVE):
+        clause = str(entry.get("clause") or "")
+        new = (plan_ingestion.drop_clause(criteria, clause)
+               if mode == AMENDMENT_MODE_CLAUSE_WAIVE
+               else plan_ingestion.replace_clause(criteria, clause, text))
+        if new is None:
+            return "", (f"the criteria no longer hold the clause {clause!r} "
+                        "as one whole clause, once")
+        return new, ""
+    return text, "" if text else "it holds no criteria"
 
-    Every `mode: reopen` entry under `<config_root>/amendments/` whose file is
-    not in `handled` and whose recorded approach is this one (or unrecorded)
-    is applied once, oldest first, then added to `handled`:
 
-    - a `failed`, `petitioned` or `skipped` task goes to `pending` in one
-      `run.write_tasks`: `validationAttempts` back to 0 (the spent count kept
-      as `priorValidationAttempts`), `failureKind`/`tierLadderExhausted`
-      dropped, `successCriteria` replaced by the ruling text with
-      `criteriaFingerprint`/`criteriaOfRecord` moved with it (a fresh
-      fingerprint, atomically, so the criteria-edit guard accepts it), and a
-      `task.reopened` event naming the file and the previous status;
-    - a task in any other status is refused for good: an `amendment.refused`
-      event whose reason names that status, and nothing is written;
-    - an entry naming a task the plan does not hold is refused the same way.
+def apply_amendment_rulings(run: "RunDir", config_root: Path, *,
+                            approach: int | None, refused: set[str],
+                            end_deferral: Callable[[dict], None]
+                            ) -> list[dict]:
+    """Apply every ruling of `ralphctl amend` but `--status` that waits, oldest
+    first, to its `failed`, `petitioned` or `skipped` task.
 
-    A `mode: as-written` entry (`--reopen "<reason>"`) is applied the same
-    way, except that the criteria stay.
+    New criteria (the whole text, or one clause changed or waived) and
+    `--reopen` send the task back to `pending` with its attempts reset
+    (`priorValidationAttempts` keeps the spent count); changed criteria move
+    their fingerprint and the criteria of record with them. A whole waiver, or
+    a waiver of the one clause that is left, settles the task: `skipped`, with
+    `WAIVED_BY_FIELD`, and its deferral ends (`end_deferral`). The task, the
+    petition's disposition and the ruling's file (`RULINGS_KEY`) land in ONE
+    write for all of them, the events after it. Later rulings on a task see what
+    the earlier ones made of it.
 
-    `pending` is not an edge of `transitions.TASK_STATUS_TABLE` out of either
-    status; this function, called only for a recorded operator ruling, is the
-    one path back. Returns one record per entry decided on this call:
-    `{"file", "taskId", "applied", "previous", "reason"}`."""
+    The binding is checked again here. A ruling for a petition that is closed,
+    that is not named, or that is about another task, for an approach that was
+    over, for a task outside the plan or for a clause that is gone is refused
+    for good: an `amendment.refused` event and nothing else. So is `--reopen` of
+    a task in another state. Any other form on such a task waits, and binds the
+    judges meanwhile.
+
+    `refused` holds the files refused before, and gets the new ones. Returns
+    one record for each ruling decided now: `{"file", "taskId", "applied",
+    "previous", "status", "reason"}`."""
+    from . import petitions
     entries = [e for e in amendment_entries(config_root)
-               if e.get("mode") in (AMENDMENT_MODE_REOPEN,
-                                    AMENDMENT_MODE_AS_WRITTEN)
-               and e.get("scope") == "task"
-               and e.get("file") not in handled
-               and (e.get("approach") is None or approach is None
-                    or e.get("approach") == approach)]
+               if e["scope"] == "task" and e["mode"] != AMENDMENT_MODE_STATUS
+               and e["file"] not in refused]
+    if not entries:
+        return []
+    data = run.read_tasks()
+    tasks = {str(t.get("id")): t for t in data.get("tasks") or []
+             if isinstance(t, dict)}
+    done = ruled_files(data)
+    if any(not e.get("binds") for e in entries):
+        done |= reopen_applied_files(run.root)
+    waiting = [e for e in entries if e["file"] not in done]
+    if not tasks or not waiting:
+        return []
+    applied: list[dict] = []
     results: list[dict] = []
-    for e in entries:
-        task_id = str(e.get("taskId"))
-        data = run.read_tasks()
-        task = next((t for t in data.get("tasks") or []
-                     if isinstance(t, dict) and str(t.get("id")) == task_id),
-                    None)
-        record = {"file": e.get("file"), "taskId": task_id, "applied": False,
-                  "previous": None, "reason": ""}
-        if task is None:
-            record["reason"] = "no matching task"
-        else:
-            current = task.get("status", "pending")
-            record["previous"] = current
-            record["reason"] = transitions.reopen_refusal(current) or ""
-        if record["reason"]:
-            run.emit(AMENDMENT_REFUSED_EVENT, file=e.get("file"),
-                     taskId=task_id, previous=record["previous"],
-                     status="pending", mode=AMENDMENT_MODE_REOPEN,
-                     reason=record["reason"])
-            handled.add(str(e.get("file")))
-            results.append(record)
+    moved: set[str] = set()
+    for e in waiting:
+        tid, mode = str(e["taskId"]), e["mode"]
+        again = mode in (AMENDMENT_MODE_REOPEN, AMENDMENT_MODE_AS_WRITTEN)
+        if (mode in (AMENDMENT_MODE_REPLACE, AMENDMENT_MODE_WAIVE)
+                and e.get("binds") != AMENDMENT_BINDS_TASK):
             continue
-        old = new = task.get("successCriteria")
+        why = _approach_refusal(run.root, e, approach)
+        if why == "":
+            continue
+        task, answers, new = tasks.get(tid), [], ""
+        current = (task or {}).get("status", "pending")
+        if not why and task is None:
+            why = "no matching task: the plan does not hold it"
+        if not why:
+            answers, why = petitions.answered_by(data, e, approach)
+        if not why and tid not in moved:
+            why = transitions.reopen_refusal(current)
+            if why and not again:
+                continue
+        if not why:
+            old = task.get("successCriteria")
+            new, why = _ruled_criteria(e, old if isinstance(old, str) else "")
+        results.append({"file": e["file"], "taskId": tid, "applied": not why,
+                        "previous": task and current, "reason": why or "",
+                        "mode": mode, "status": current})
+        if why:
+            continue
         reset_validation_attempts_for_reopen(task)
         task["validationAttempts"] = 0
-        task["status"] = "pending"
-        task.pop("failureKind", None)
-        task.pop(TASK_TIER_LADDER_EXHAUSTED_FIELD, None)
-        if e.get("mode") == AMENDMENT_MODE_REOPEN:
-            new = (e.get("text") or "").strip()
-            task["successCriteria"] = new
+        for field in ("failureKind", TASK_TIER_LADDER_EXHAUSTED_FIELD,
+                      WAIVED_BY_FIELD):
+            task.pop(field, None)
+        if new or mode == AMENDMENT_MODE_AS_WRITTEN:
+            task["status"] = "pending"
+        else:
+            task.update(status="skipped", **{WAIVED_BY_FIELD: e["file"]})
+            end_deferral(task)
+        if new and new != old:
+            task["successCriteria"] = task["criteriaOfRecord"] = new
             task["criteriaFingerprint"] = hashlib.sha256(
                 new.encode("utf-8")).hexdigest()
-            task["criteriaOfRecord"] = new
+        disposition = (_DISPOSITIONS[mode] if task["status"] == "pending"
+                       else _DISPOSITIONS[AMENDMENT_MODE_WAIVE])
+        applied.append(_record_ruling(
+            data, e, task, previous=current, disposition=disposition,
+            answers=answers, old=old))
+        moved.add(tid)
+        results[-1]["status"] = task["status"]
+    if applied:
         run.write_tasks(data)
-        run.emit(TASK_REOPENED_EVENT, taskId=task_id,
-                 previous=record["previous"], status="pending",
-                 source="operator", file=e.get("file"),
-                 approach=e.get("approach"), oldCriteria=old,
-                 newCriteria=new)
-        handled.add(str(e.get("file")))
-        record["applied"] = True
-        results.append(record)
+    for record in applied:
+        announce_ruling(run, record)
+    for r in results:
+        if not r["applied"]:
+            run.emit(AMENDMENT_REFUSED_EVENT, file=r["file"],
+                     taskId=r["taskId"], previous=r["previous"],
+                     status="pending", mode=r["mode"], reason=r["reason"])
+            refused.add(r["file"])
     return results
 
 
@@ -6621,23 +6816,42 @@ TASK_STATUS_PETITIONED = "petitioned"
 def task_dependency_satisfied(task_id, status, settled=()) -> bool:
     """True iff a `dependsOn` entry naming `task_id`, whose record holds
     `status`, is satisfied: `status` is in `TASK_DEPENDENCY_SATISFIED_
-    STATUSES`, or the task is `petitioned` and its id is in `settled` (the
-    set `settled_petitioned_task_ids` derives). `status` may be `None` for
+    STATUSES`, or the task is `petitioned`, or `skipped` by a waiver, and its
+    id is in `settled` (the set `settled_petitioned_task_ids` derives). `status` may be `None` for
     an id absent from the plan, which is never satisfied."""
     if status in TASK_DEPENDENCY_SATISFIED_STATUSES:
         return True
-    return (status == TASK_STATUS_PETITIONED and task_id is not None
-            and str(task_id) in settled)
+    return (status in (TASK_STATUS_PETITIONED, "skipped")
+            and task_id is not None and str(task_id) in settled)
+
+
+def waived_task_ids(tasks) -> frozenset[str]:
+    """The ids of the tasks that a ruling waived (`WAIVED_BY_FIELD`)."""
+    return frozenset(
+        str(t["id"]) for t in tasks or [] if isinstance(t, dict)
+        and t.get("status") == "skipped" and t.get(WAIVED_BY_FIELD)
+        and t.get("id") not in (None, ""))
+
+
+def task_is_dead(task: dict) -> bool:
+    """True for a task that never satisfies its dependents: failed, or skipped
+    and not waived by a ruling."""
+    return (task.get("status", "pending") in TASK_DEPENDENCY_DEAD_STATUSES
+            and not waived_task_ids([task]))
 
 
 def _settled_ids(petitioned, *, confirmed, amendments, waivers,
-                 approach) -> frozenset[str]:
+                 approach, refused) -> frozenset[str]:
     """The settled-rule core shared by the engine reader and the on-disk
     reader below: which of the `petitioned` task dicts are settled, given
     the CONFIRMED obligations, the operator's amendment entries, the
-    stored clause waivers and the approach the reader is on."""
+    stored clause waivers and the approach the reader is on. `refused` reads
+    the files of the rulings that the engine refused, which settle nothing."""
     from . import petitions
     latest: dict[str, dict] = {}
+    if any(e.get("waive") for e in amendments):
+        void = refused()
+        amendments = [e for e in amendments if e.get("file") not in void]
     for e in amendments:
         if e.get("scope") != "task":
             continue
@@ -6673,8 +6887,9 @@ def _petitioned_tasks(tasks) -> list:
 
 def settled_petitioned_task_ids(run: "RunDir", tasks, *, config_root: Path,
                                 approach: int | None = None) -> frozenset[str]:
-    """The ids of every `petitioned` task in `tasks` that is settled, read
-    from the three settling sources:
+    """The ids of every settled task in `tasks`: each that a ruling waived
+    (`waived_task_ids`), and each `petitioned` one that one of three sources
+    settles:
 
     - an applied task-level operator waiver (`<config_root>/amendments/`,
       `mode: waive`, `taskId` naming the task; the LAST ruling recorded
@@ -6691,17 +6906,19 @@ def settled_petitioned_task_ids(run: "RunDir", tasks, *, config_root: Path,
       tampered record counts as an empty set, failing towards blocking.
     """
     from . import petitions
-    petitioned = _petitioned_tasks(tasks)
+    petitioned, waived = _petitioned_tasks(tasks), waived_task_ids(tasks)
     if not petitioned:
-        return frozenset()
+        return waived
     if approach is None:
         approach = run.current_approach()
     confirmed, tampered = petitions.confirmed_obligations(run)
     if tampered:
         confirmed = set()
-    return _settled_ids(petitioned, confirmed=confirmed,
-                        amendments=amendment_entries(config_root),
-                        waivers=run.waiver_entries(), approach=approach)
+    return waived | _settled_ids(
+        petitioned, confirmed=confirmed,
+        amendments=amendment_entries(config_root),
+        waivers=run.waiver_entries(), approach=approach,
+        refused=lambda: refused_amendment_rulings(run.root))
 
 
 def settled_petitioned_task_ids_on_disk(run_root: Path, tasks, *,
@@ -6713,9 +6930,9 @@ def settled_petitioned_task_ids_on_disk(run_root: Path, tasks, *,
     through `petitions.confirmed_obligations_on_disk` (every unkeyed check,
     no writes). It feeds the blocked-by display only."""
     from . import petitions
-    petitioned = _petitioned_tasks(tasks)
+    petitioned, waived = _petitioned_tasks(tasks), waived_task_ids(tasks)
     if not petitioned:
-        return frozenset()
+        return waived
     root = Path(run_root)
     status = read_run_json(root, "status.json", {})
     try:
@@ -6723,10 +6940,11 @@ def settled_petitioned_task_ids_on_disk(run_root: Path, tasks, *,
                        .get("approach") or 1)
     except (TypeError, ValueError):
         approach = 1
-    return _settled_ids(petitioned,
-                        confirmed=petitions.confirmed_obligations_on_disk(root),
-                        amendments=amendment_entries(config_root),
-                        waivers=waiver_entries(root), approach=approach)
+    return waived | _settled_ids(
+        petitioned, confirmed=petitions.confirmed_obligations_on_disk(root),
+        amendments=amendment_entries(config_root),
+        waivers=waiver_entries(root), approach=approach,
+        refused=lambda: refused_amendment_rulings(root))
 
 # The one spelling of the status itself, so a caller outside this module
 # (`LoopSupervisor._all_tasks_completed`) names it rather than re-typing
@@ -7147,6 +7365,27 @@ def cure_root_cured_when(run_root: Path, tasks: list,
             and crit != CURE_CRITERIA_WITHOUT_CURED_WHEN):
         return crit
     return None
+
+
+def standing_criteria_rulings(run: "RunDir", config_root: Path) -> list[dict]:
+    """The rulings that `cure_ruling_for` reads: none that was refused, and one
+    about a single clause as what it made of all the criteria."""
+    entries = amendment_entries(config_root)
+    if not entries:
+        return []
+    void = refused_amendment_rulings(run.root)
+    made = {r["file"]: r for r in run.read_tasks().get(RULINGS_KEY) or []}
+    out = []
+    for e in entries:
+        record = made.get(e["file"])
+        if e["file"] in void or e.get("clause") and record is None:
+            continue
+        if e.get("clause"):
+            e = ({**e, "mode": AMENDMENT_MODE_REPLACE,
+                  "text": record["newCriteria"]} if record.get("newCriteria")
+                 else {**e, "mode": AMENDMENT_MODE_WAIVE})
+        out.append(e)
+    return out
 
 
 def cure_ruling_for(task_id: str, amendments: list | None, approach,
@@ -7752,8 +7991,7 @@ def _existing_retake_task(tasks: list, path: str) -> dict | None:
     path, exactly as it did before this change.
     """
     dead = {t.get("id") for t in tasks
-            if isinstance(t, dict)
-            and t.get("status", "pending") in TASK_DEPENDENCY_DEAD_STATUSES}
+            if isinstance(t, dict) and task_is_dead(t)}
     title = f"Re-take {path}"
     for t in tasks:
         if not isinstance(t, dict) or not is_review_cure_origin(t):
@@ -9228,8 +9466,8 @@ def task_blocked_by(tasks: list, *,
         depends_on[tid] = ([str(d) for d in raw_deps]
                             if isinstance(raw_deps, list) else [])
 
-    dead = {tid for tid, t in by_id.items()
-            if t.get("status", "pending") in TASK_DEPENDENCY_DEAD_STATUSES}
+    settled = {*settled, *waived_task_ids(tasks)}
+    dead = {tid for tid, t in by_id.items() if task_is_dead(t)}
     held: set[str] = set()
     if include_petitioned:
         # a SETTLED petitioned task (`settled_petitioned_task_ids`) satisfies
@@ -9304,8 +9542,10 @@ def task_blocked_by_chain(tasks: list, *, settled=(),
         raw = t.get("dependsOn")
         depends_on[tid] = ([str(d) for d in raw]
                            if isinstance(raw, list) else [])
+    settled = {*settled, *waived_task_ids(tasks)}
     roots = {tid for tid, status in status_by_id.items()
-             if status in TASK_DEPENDENCY_DEAD_STATUSES
+             if (status in TASK_DEPENDENCY_DEAD_STATUSES
+                 and tid not in settled)
              or (status == "petitioned"
                  and not task_dependency_satisfied(tid, status, settled))}
     reach: dict[str, set[str]] = {}
@@ -9477,7 +9717,8 @@ def format_task_status(task: dict, blocked_by: list | None = None,
     origin)` appended after the kind and before the blocked-by suffix, so
     every surface that already renders through this one function -- `ralphctl
     tasks`, the hub's task row and dialog -- marks an injected task without
-    each surface re-testing the `origin` field itself.
+    each surface re-testing the `origin` field itself. A task that a ruling
+    waived (`waived_task_ids`) says so: ` (waived)`.
 
     Task 021 (PRD requirement N, #102): the sibling case, `is_worker_
     origin()` (`task["origin"] == TASK_ORIGIN_WORKER`), gets ` (worker-
@@ -9510,6 +9751,8 @@ def format_task_status(task: dict, blocked_by: list | None = None,
     status = str(status) if status else "unknown"
     kind = task_failure_kind(task)
     text = f"{status} ({kind})" if kind else status
+    if waived_task_ids([task]):
+        text += " (waived)"
     if is_steering_origin(task):
         text += " (steering-origin)"
     elif is_worker_origin(task):
@@ -13847,15 +14090,16 @@ class RunDir:
                 self.update_status()
 
     def _keep_petitions(self, data: dict) -> None:
-        """The run's petitions outlive every plan: a document without them
-        gets those on record. A plan that an engine before 0.46 wrote has no
+        """The run's petitions and applied rulings outlive every plan: a
+        document without them gets those on record. A plan that an engine before 0.46 wrote has no
         such key, which tells the next start that they have no records yet."""
         from . import petitions
-        if petitions.PETITIONS_KEY not in data:
-            kept = self.read_tasks_result(persist=False).doc.get(
-                petitions.PETITIONS_KEY)
-            if kept is not None:
-                data[petitions.PETITIONS_KEY] = kept
+        missing = [k for k in (petitions.PETITIONS_KEY, RULINGS_KEY)
+                   if k not in data]
+        if missing:
+            on_record = self.read_tasks_result(persist=False).doc
+            data.update({k: on_record[k] for k in missing
+                         if on_record.get(k) is not None})
 
     def _report_external_edit(self) -> None:
         """PRD v0.42 B.3.2: immediately before `write_tasks` refreshes an

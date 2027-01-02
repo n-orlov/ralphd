@@ -289,11 +289,12 @@ def test_a_waiver_recorded_while_pending_cancels_the_record(tmp_path):
 
     assert not verify.seen, "a settled petition is not re-verified"
     held = _tasks(sup)[HELD]
-    assert held["status"] == "petitioned"           # the waiver settles it
+    assert held["status"] == "skipped"              # the waiver settles it
+    assert held["waivedBy"]
     assert petitions.FORM_REVERIFY_KEY not in held
     assert sup.run.read_debt() == []
-    assert [e["reason"] for e in
-            _events(sup, petitions.FORM_REVERIFY_CANCELLED_EVENT)] == ["settled"]
+    assert [e["reason"] for e in _events(
+        sup, petitions.FORM_REVERIFY_CANCELLED_EVENT)] == ["status_skipped"]
     assert seen and seen[0]["claimed"] == [DEP]
 
 
@@ -343,12 +344,12 @@ def test_a_ruling_that_lands_while_the_verify_runs_beats_its_verdict(tmp_path):
                       "review": [lambda s, p: _ok({"verdict": "verified"})]})
 
     held = _tasks(sup)[HELD]
-    assert held["status"] == "petitioned"
+    assert held["status"] == "skipped" and held["waivedBy"]
     assert petitions.FORM_REVERIFY_KEY not in held
     assert sup.run.read_debt() == []
     assert not _events(sup, petitions.FORM_REVERIFY_DECIDED_EVENT)
-    assert [e["reason"] for e in
-            _events(sup, petitions.FORM_REVERIFY_CANCELLED_EVENT)] == ["settled"]
+    assert [e["reason"] for e in _events(
+        sup, petitions.FORM_REVERIFY_CANCELLED_EVENT)] == ["status_skipped"]
 
 
 @pytest.mark.parametrize("ruling,expected", [
@@ -473,7 +474,7 @@ def _newer_successor(sup):
 
 
 @pytest.mark.parametrize("newer,reason,status", [
-    (_newer_waiver, "settled", "petitioned"),
+    (_newer_waiver, "status_skipped", "skipped"),
     (_newer_status_ruling, "status_skipped", "skipped"),
     (_newer_successor, "status_skipped", "skipped"),   # superseded first
 ], ids=["waiver", "status-ruling", "validated-successor"])
@@ -701,7 +702,7 @@ def test_an_early_verified_checkpoint_asks_the_form_reverification_question(
 
 
 @pytest.mark.parametrize("newer,reason,status", [
-    (_newer_waiver, "settled", "petitioned"),
+    (_newer_waiver, "status_skipped", "skipped"),
     (_newer_status_ruling, "status_skipped", "skipped"),
     (_newer_successor, "status_skipped", "skipped"),
 ], ids=["waiver", "status-ruling", "validated-successor"])

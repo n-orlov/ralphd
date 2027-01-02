@@ -127,6 +127,7 @@ from ..engine.state import (
     amendment_entries,
     outstanding_refused_rulings,
     refused_amendment_rulings,
+    ruled_files,
     task_status_change_refusal,
     archived_approach_dir,
     archived_approaches_dir,
@@ -230,6 +231,7 @@ from ..engine.state import (
     amendments_lock,
     applied_amendment_files,
     ruling_mode,
+    WAIVED_BY_FIELD,
     ARTIFACT_KIND_LINK,
     ARTIFACT_LINK,
     ARTIFACTS_DIR_NAME,
@@ -9215,6 +9217,7 @@ class _AmendBasis(NamedTuple):
     task: dict | None           # None: the plan holds no such task
     petitions: list             # the run's petitions
     refusal: str = ""           # the engine's rules refuse this `--status`
+    ruled: frozenset = frozenset()    # the files of the applied rulings
 
 
 def _amend_basis(run_id: str, task_id: str, status: str | None = None,
@@ -9234,7 +9237,8 @@ def _amend_basis(run_id: str, task_id: str, status: str | None = None,
             return _AmendBasis(
                 said.get("planned", True), "the engine's record", task, said.get("petitions") or [],
                 "" if said["allowed"] else str(
-                    said.get("reason") or "refused by the engine"))
+                    said.get("reason") or "refused by the engine"),
+                frozenset(said.get("ruled") or ()))
     if state != "ok":
         res = read_tasks_doc(run_root(run_id), persist=False)
         if not res.present:
@@ -9260,7 +9264,7 @@ def _amend_basis(run_id: str, task_id: str, status: str | None = None,
     return _AmendBasis(
         True, where, task,
         [p for p in doc.get(petitions.PETITIONS_KEY) or []
-         if isinstance(p, dict)], refusal or "")
+         if isinstance(p, dict)], refusal or "", frozenset(ruled_files(doc)))
 
 
 def _amend_form(args) -> dict:
@@ -9412,6 +9416,8 @@ def _amend_repeat(args, entries: list[dict], ruling: dict, text: str,
                     for p in basis.petitions)
         return next((e for e in same if waits or e["file"] in applied), None)
     task = basis.task or {}
+    if task.get(WAIVED_BY_FIELD) == same[-1]["file"]:
+        return same[-1]
     if same[-1] is about[-1]:
         again = (same[-1]["file"] in applied
                  and wanted[0] not in (AMENDMENT_MODE_WAIVE,
@@ -9537,7 +9543,7 @@ def _amend_task(args, form: dict) -> None:
     ruling = {"task_id": args.task_id, "approach": approach,
               "petition": petition and petition["id"], **form}
     cdir = config_root(args.run_id)
-    applied = applied_amendment_files(run_root(args.run_id)) | {
+    applied = basis.ruled | applied_amendment_files(run_root(args.run_id)) | {
         p["ruling"] for p in basis.petitions if p.get("ruling")}
 
     def repeated() -> dict | None:
@@ -9556,7 +9562,7 @@ def _amend_task(args, form: dict) -> None:
             before = repeated()
             if before is None:
                 fname = add_amendment(cdir, text=text, principal=_principal(),
-                                      **ruling)
+                                      in_plan=task is not None, **ruling)
     reopens = bool(form.get("reopen") or form.get("as_written"))
     rung = reopens and not done and _amend_ring(args.run_id)
     about = f"task {args.task_id}" + (
@@ -9590,14 +9596,21 @@ def _amend_task(args, form: dict) -> None:
         out(args, told_back,
             f"operator status ruling recorded: {fname} ({about} -> "
             f"{args.status}, applied by the engine at the LIVE run's next "
-            "worker/review step boundary -- no restart needed -- and again "
-            "at the top of every later episode)")
+            "worker/review step boundary, no restart needed, or at its "
+            "next start)")
     else:
+        moves = task is not None and reopen_refusal(task.get("status")) is None
         out(args, told_back,
             "operator ruling recorded "
             f"({'waiver' if form['waive'] else 'replacement'}"
             + (" of one clause" if form.get("clause") is not None else "")
-            + f"): {fname} (applies to {about} at review time)")
+            + f"): {fname} ("
+            + (f"{about} -> "
+               + ("settled" if plain and form["waive"] else
+                  "pending with what is left of its criteria" if form["waive"]
+                  else "pending with its new criteria")
+               + ", applied by the engine at its next step boundary or start)"
+               if moves else f"applies to {about} at review time)"))
 
 
 def _amend_file_text(path: str | None) -> str:
@@ -9685,12 +9698,14 @@ def _amend_repoint(args) -> None:
                f"(see `ralphctl amend {args.run_id} --list`)")
     held = entry.get("petition")
     basis = (_amend_basis(args.run_id, args.to or entry["taskId"])
-             if args.to or held else _AmendBasis(False, "", None, []))
+             if args.to or entry["scope"] == "task"
+             else _AmendBasis(False, "", None, []))
     if args.to and basis.planned and basis.task is None:
         die(2, f"task {new_target!r} is not in this run's current "
                f"plan ({basis.where}); cannot re-point onto it")
-    if entry["file"] in applied_amendment_files(run_root(args.run_id)) | {
-            p.get("ruling") for p in basis.petitions}:
+    if entry["file"] in basis.ruled | applied_amendment_files(
+            run_root(args.run_id)) | {
+                p.get("ruling") for p in basis.petitions}:
         die(2, f"ruling {entry['file']} was already applied to task "
                f"{entry['taskId']} and cannot be re-pointed; record a "
                "new one")

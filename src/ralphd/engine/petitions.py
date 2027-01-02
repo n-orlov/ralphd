@@ -872,6 +872,38 @@ def petition_of(tasks_doc: dict, approach: int, task_id: str,
                  and _normalize_obligation(r["obligation"]) == key), None)
 
 
+def answered_by(tasks_doc: dict, ruling: dict,
+                approach: int | None) -> tuple[list[str], str | None]:
+    """`(ids of the petitions that the amendment entry `ruling` answers, why it
+    is refused)`. A ruling on a task with an open petition names it: one that
+    does not was made by somebody who did not see it. An engine before 0.46
+    gave petitions no ids, so a ruling answers those without naming them."""
+    records = [r for r in tasks_doc.get(PETITIONS_KEY) or []
+               if isinstance(r, dict)]
+    task_id, named = str(ruling.get("taskId")), ruling.get("petition")
+    if named:
+        found = next((r for r in records if r["id"] == named), None)
+        if found is None:
+            return [], f"there is no petition {named}"
+        if found["task"] != task_id or found["approach"] not in (
+                None, approach or found["approach"]):
+            return [], (f"petition {named} is about task {found['task']} of "
+                        f"approach {found['approach']}")
+        if found["state"] != PETITION_OPEN:
+            by = found.get("ruling")
+            return [], (f"petition {named} is closed already: {found['state']}"
+                        + (f", by {by}" if by else ""))
+        return [named], None
+    still = [r for r in records if r["task"] == task_id
+             and r["state"] == PETITION_OPEN
+             and r["approach"] in (None, approach or r["approach"])]
+    unseen = [r["id"] for r in still if r.get("filedAt") is not None]
+    if unseen:
+        return [], (f"the task has the open petition {unseen[0]}, which the "
+                    f"ruling does not name (--petition {unseen[0]})")
+    return [r["id"] for r in still], None
+
+
 def adopt_older_petitions(run, tasks_doc: dict, *, approach: int,
                           settled: frozenset[str]) -> list[dict]:
     """Give the petitions that an engine before 0.46 left their records, in

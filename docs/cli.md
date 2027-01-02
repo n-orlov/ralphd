@@ -2692,9 +2692,19 @@ reaches the review or the verifier; a ruling does.
 | `--to TASK_ID` | the new task of `--repoint`; use `--wave` instead for the wave |
 | `--list` | **show** this run's recorded rulings instead of recording one |
 
-New criteria, a changed clause and a waiver bind the verifier, the review and the
-verdict gate from their next prompt on. `--reopen` and `--status` also move the
-task, as the sections on them say.
+**What the engine does with it.** At its next worker or review step boundary, or
+at its next start, the engine applies the ruling to a `failed`, `petitioned` or
+`skipped` task. In one write it changes the task, closes the petition with the
+ruling's file, and records that file. New criteria, a changed or waived clause
+and `--reopen` send the task back to `pending` with its attempts reset. `--waive`
+settles it: the task is `skipped (waived)`, its dependents and the gate of its
+phase go on, and a deferral of it ends. Waiving the one clause that is left is
+waiving the task. A run that is parked on the task goes on after `ralphctl answer`;
+with `--reopen` it goes on by itself. On a task in another state new criteria, a
+changed clause and a waiver bind the review, the verdict gate and the verifier
+from their next prompt on, and the engine applies them once the task is `failed`,
+`petitioned` or `skipped`. Each ruling is applied once, whatever restarts or is
+repeated.
 
 The text is the trailing argument, `--file <f>` or stdin, and may not be empty
 (`--status` needs none, and `--reopen` reads no stdin).
@@ -2711,7 +2721,8 @@ command prints the task's clauses and records nothing.
 **What is refused** exits `2` with the reason and records nothing: a petition
 that is closed already or is about another task, an approach that is over, a task
 that is not in the plan, a clause that is not there once, and a status that the
-form does not take. The engine checks the ruling again when it applies it.
+form does not take. The engine checks the ruling again when it applies it: see
+[a refusal the engine makes later](#a-refusal-the-engine-makes-later).
 
 **A repeated command** records nothing new and exits `0`: it says that the ruling
 was already applied, or already recorded while the engine has not applied it yet,
@@ -2836,7 +2847,7 @@ or `mode: as-written` with a reason
 ruling at its next step boundary or on its next start. A ruling applied on that
 start releases the park before the run resumes, so the run carries on at the
 worker with the reopened task, never at review. The engine decides a ruling
-once, across restarts too, and ignores one recorded against another approach.
+once, across restarts too.
 Review and the peer verdict gate are handed a reopen ruling as the task's
 criteria only once the engine applied it.
 
@@ -2844,10 +2855,7 @@ criteria only once the engine applied it.
 them, no task id, `--clause`, `--waive`, `--status`, `--wave`, `--list`, `--repoint`).
 On any other status the command is refused, naming the status, and nothing is
 recorded: `ralphctl amend run-1 003 --reopen --file r.md` on a `validated` task
-exits `2` with `reopen refused: task 003 is 'validated' ...`. A ruling the engine itself refuses
-when it applies it (the status changed in between) is an `amendment.refused`
-event with `mode: reopen`; a refused ruling changes nothing, so no judge is
-shown it and it does not withdraw an earlier ruling on the task.
+exits `2` with `reopen refused: task 003 is 'validated' ...`.
 
 An edit of the run dir's `tasks.json` by hand is not a fifth way to change the
 plan. That file is a read-only view of the engine's own record, and the engine
@@ -2883,8 +2891,8 @@ Applying the ruling to `tasks.json` is NOT this command's job —
 does read `tasks.json`/`status.json` there, read-only, for the echo and
 `--approach` default described above — task 036, #168). The engine applies it
 (`LoopSupervisor._apply_operator_status_rulings` →
-`engine.state.apply_amendment_status_rulings`) at the next worker or review
-step boundary of the LIVE run — and again at the top of every later episode —
+`engine.state.apply_amendment_status_rulings`) once, at the next worker or review
+step boundary of the LIVE run or at its next start,
 so a ruling recorded while the container is up takes effect without a restart
 (GH #209 defect 6, which is what made this true: before it, the applier ran
 once per episode and a ruling on a live run changed nothing at all, since
@@ -2924,22 +2932,27 @@ existed) is checked against the record the engine keeps in the run dir's
 `.tasks-protected/`, or against the run dir's `tasks.json` when that is the
 only record the run has.
 
-**A refusal the engine makes later (v0.38 C.2).** If the task's status moved
-after the ruling was recorded, the engine refuses the ruling when it applies
-it and emits `amendment.refused` (the ruling `file`, the `taskId` and the
-`reason`; once per distinct refusal). `ralphctl amend <run-id> --list` then
+<a id="a-refusal-the-engine-makes-later"></a>**A refusal the engine makes later.**
+The engine checks every ruling again when it applies it, because the run can have
+moved on since. It refuses one for a petition that is closed or about another task,
+one that does not name the open petition of its task, one that was made after its
+approach was over, one for a task that left the plan or for a clause that is gone,
+a `--reopen` of a task in another state, and a `--status` that the task's status does
+not allow. A refused ruling changes nothing: the petition stays open, no judge is
+shown the ruling, and an earlier ruling on the task stands. The engine emits one
+`amendment.refused` (the ruling `file`, the `taskId` and the `reason`), which
+[wakes you once](#run-callbacks-what-wakes-one-and-what-it-receives) with the reason
+`ruling_refused`. `ralphctl amend <run-id> --list` then
 shows that ruling with `refused: <reason>` ahead of its text in the `RULING`
 column (and `"refused": "<reason>"` in `--json`, `null` otherwise), and
 `ralphctl status` prints one `warning:` line per such ruling (and
 `refusedRulings` in `--json`) until a later ruling for that task is applied.
 "Later" is the order rulings are recorded in (the ruling file's sequence
-number): a later ruling that takes effect, whether as `amendment_status_applied`
-or, for a cure-reopened task, as `task.un_reopened` (both carry the ruling
-`file`), ends the warning for good. The engine still re-attempts the older
-ruling at every boundary, but refusing it again from the task's new status is
-not reported and does not bring the warning back; an older ruling applied
-after a later one was refused does not end the later one's warning. A refused
-ruling whose move later becomes legal is applied and stops showing as refused.
+number): a later ruling that takes effect (`task.reopened`,
+`amendment_status_applied` or `task.un_reopened`, which carry the ruling `file`)
+ends the warning for good; an older ruling applied
+after a later one was refused does not end the later one's warning. The refusal
+is final: to have the ruling after all, give it again.
 
 `ralphctl amend <run-id> --list`
 shows a recorded status ruling as `status  -> <status> (<reason>)` in the
@@ -6412,6 +6425,7 @@ nothing.
 | `input_needed` | from the park, below | `input.parked` | the run waits for an answer. Not when `timeoutAtPark` is true |
 | `input_needed` | `reminder` | `input.reminder` | each such event: the run is [still parked](#reminders-of-a-parked-run). `items` names what waits |
 | `input_needed` | `petition` | `petition.filed` | each such event: a worker petitioned about its task, which `task` names. The run is not parked: that task waits for your ruling and the others go on, see [below](#a-petition-wakes-you-at-once) |
+| `input_needed` | `ruling_refused` | `amendment.refused` | each such event, one for each refused ruling: the engine could not apply your `ralphctl amend` to the task, which `task` names. `ralphctl status` says why, see [above](#a-refusal-the-engine-makes-later); rule again |
 | `input_needed` | `declared`, `operator_files`, `long_wait` | `deferred_wait.operator_needed`, by `reason` (`declared`, `operator_files`, `long_wait`) | each such event. The run is not parked, see [below](#a-wait-that-is-not-a-park) |
 | `task_failed` | none; `task` names it | `task` with `newStatus: "failed"` | each such event |
 | `plan_rejected` | `peer_plan_review` | `plan_review.rejected` | each such event |
@@ -6487,7 +6501,7 @@ A callback reads one line of UTF-8 JSON on stdin, then end of file:
 | `events[].time` | the event's time, UTC. When its `ts` is no time with a zone, or lies in the future at the first read, the time of that first read, which stays the same while the event waits, until the [callback process](#the-callback-process) is started again and reads it anew |
 | `events[].type` | from the table |
 | `events[].reason` | from the table, where it gives one |
-| `events[].task` | the id of the failed task or of the petitioned one, each under its own rule. A failed task's id (`task_failed`) is delivered only when it matches `(cure-\|retake-)?[0-9]{1,6}(-[0-9]{1,6}){0,3}[a-z]?`. A petitioned task's id (reason `petition`) is delivered when it is one word, `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, as the ids of every plan are. An id that its rule does not admit is left out: find it with `ralphctl tasks` |
+| `events[].task` | the id of the failed task, or of the one that was petitioned or ruled on, each under its own rule. A failed task's id (`task_failed`) is delivered only when it matches `(cure-\|retake-)?[0-9]{1,6}(-[0-9]{1,6}){0,3}[a-z]?`. The id of a petitioned task or of one whose ruling was refused (reasons `petition` and `ruling_refused`) is delivered when it is one word, `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, as the ids of every plan are. An id that its rule does not admit is left out: find it with `ralphctl tasks` |
 | `events[].items` | only in a `reminder`: the ids of the parked questions that wait, 12 hexadecimal characters each |
 | `events[].stateDir` | the run's state directory, only when it is not `~/.ralphd` |
 

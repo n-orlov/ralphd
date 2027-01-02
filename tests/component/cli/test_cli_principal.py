@@ -347,6 +347,8 @@ def test_each_amendment_names_the_principal_in_its_header(ctl, monkeypatch, prin
 
     _, name, head, text = AMENDMENTS[kind]
     named = "" if principal is None else f"principal: {principal}\n"
+    if kind != "wave":    # which is no task that the engine could apply it to
+        named += "binds: task\n"
     assert _record(ctl, name) == f"{head}ts: T\ntsEpoch: E\n{named}\n{text}\n"
     assert heard == ([("POST", "/reopen", principal)] if kind == "reopen" else [])
 
@@ -363,7 +365,10 @@ def test_repoint_keeps_the_principal(ctl, monkeypatch, principal, target, new_na
     monkeypatch.setenv(VARIABLE, "someone else")
     _ok(ctl.run("amend", RUN, "--repoint", "1", *target))
 
-    assert _record(ctl, new_name) == before.replace("task: 001\n", f"task: {task}\n")
+    moved = before.replace("task: 001\n", f"task: {task}\n")
+    if task == "WAVE":
+        moved = moved.replace("binds: task\n", "")
+    assert _record(ctl, new_name) == moved
     assert ("principal:" in before) == (principal is not None)
 
 
