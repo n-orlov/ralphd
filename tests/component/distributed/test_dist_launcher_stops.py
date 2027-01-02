@@ -18,10 +18,11 @@ from pathlib import Path
 
 import pytest
 
-from ralphd.dist.launcher.launcher import Launcher, effect_path
-from ralphd.dist.lock import try_lock
+from ralphd.dist.launcher.launcher import Launcher, effect_path, state_path
+from ralphd.dist.lock import process_holds_lock, try_lock
 from ralphd.dist.protocol import authority_dir, codec, engine_records, frames, launcher_wire
 from ralphd.dist.protocol.authority_dir import AuthorityDir
+from ralphd.dist.protocol.durable import Filesystem
 from ralphd.dist.worker.launch import Launches
 from ralphd.dist.worker.records import WorkerRecords
 from ralphd.dist.worker.session import Session
@@ -526,8 +527,11 @@ def test_an_order_that_cannot_be_recorded_arms_nothing_and_is_taken_again(
     launcher, _ = running(node, children, "stubborn")
     disk = Unwritable(node, monkeypatch, step, "begin")
 
-    assert order(launcher, OWN, seconds=SECONDS) == {"ok": False, "reason": "io_error"}
-    advance(node, launcher, 2 * SECONDS)
+    for _ in range(2):  # the second use while it still fails
+        failed = disk.failed
+        assert order(launcher, OWN, seconds=SECONDS) == {"ok": False, "reason": "io_error"}
+        assert disk.failed > failed
+        advance(node, launcher, 2 * SECONDS)
     assert signals.sent == []
 
     disk.heal()
@@ -558,6 +562,219 @@ def test_a_stop_that_cannot_be_read_at_the_start_stays_to_be_taken_up(node, chil
 
     assert signals.sent == [("pidfd", pid, signal.SIGTERM)] and gone(children) == -signal.SIGTERM
     assert effects(node)["c-1"]["effect"] == "signalled"
+
+
+# ---- what an earlier launcher left is rested on only once it is durable ----------------------------
+
+
+class Found(Filesystem):
+    """The file system of a launcher that starts: the sync of `broken` fails until `heal`, but for its first
+    `passes`. `steps` holds each look at a record, each sync that happened and, by `signalling`, each signal."""
+
+    def __init__(self, broken: str | None = None, passes: int = 0) -> None:
+        self.broken, self.passes, self.failed = broken, passes, 0
+        self.steps: list[tuple[str, str]] = []
+
+    def heal(self) -> None:
+        self.broken = None
+
+    def signalling(self) -> None:
+        self.steps.append(("signal", ""))
+
+    def _sync(self, path: str) -> None:
+        if path == self.broken:
+            if self.passes:
+                self.passes -= 1
+            else:
+                self.failed += 1
+                raise OSError(errno.EIO, "fsync", path)
+        self.steps.append(("sync", path))
+
+    def open_read(self, path):
+        self.steps.append(("read", path))
+        return super().open_read(path)
+
+    def fsync(self, fd: int) -> None:
+        self._sync(os.readlink(f"/proc/self/fd/{fd}"))
+        super().fsync(fd)
+
+    def fsync_dir(self, directory: str) -> None:
+        self._sync(directory)
+        super().fsync_dir(directory)
+
+
+def places(node: Node) -> dict[str, tuple[str, int]]:
+    """What a resumed stop rests on, and how many syncs of it a start makes before it reads a record."""
+    effect, state = effect_path(node.root, "a-1", "c-1"), state_path(node.root, "a-1")
+    return {
+        "effect": (effect, 0),
+        "effect directory": (os.path.dirname(effect), 0),
+        "state": (state, 0),
+        "state directory": (os.path.dirname(state), 1),
+    }
+
+
+PLACES = ("effect", "effect directory", "state", "state directory")
+
+
+def left_undurable(node: Node, children, monkeypatch, what: str, seconds: int | None) -> int:
+    """A stop whose record of `what` is renamed into place, its directory never synced and nothing put
+    back, at the launcher's death, the engine alive; the engine's pid."""
+    launcher, pid = running(node, children)
+    with monkeypatch.context() as broken:
+        disk = Unwritable(node, broken, "sync directory", what)
+
+        def kept(path: str, **kwargs) -> None:
+            raise OSError(errno.EROFS, "unlink", path)
+
+        broken.setattr(os, "unlink", kept)
+        assert order(launcher, seconds=seconds) == {"ok": False, "reason": "io_error"}
+        assert disk.failed
+    launcher.close()
+    assert effects(node)["c-1"]["effect"] == what and children.processes[-1].poll() is None
+    return pid
+
+
+@pytest.mark.parametrize("seconds", [None, SECONDS], ids=["abort", "fenced"])
+@pytest.mark.parametrize("what", ["begin", "signalled"])
+@pytest.mark.parametrize("place", PLACES)
+def test_a_stop_that_was_never_synced_signals_nothing_until_it_is_durable(
+    node, children, signals, monkeypatch, place: str, what: str, seconds: int | None
+) -> None:
+    signals.delivering = False  # the signal of `signalled` left the engine alive
+    pid = left_undurable(node, children, monkeypatch, what, seconds)
+    sent, stored = len(signals.sent), effects(node)
+    path, passes = places(node)[place]
+
+    for restart in (1, 2):  # the second launcher finds it as the first did
+        fs = Found(path, passes)
+        signals.before = fs.signalling
+        launcher = node.open(fs=fs)
+        for use in range(3):  # each while it still fails
+            launcher.poll()
+            assert order(launcher, seconds=seconds) == {"ok": False, "reason": "io_error"}
+            advance(node, launcher, launcher_wire.STOP_TIMEOUT_DEFAULT)
+        assert fs.failed >= 6, f"restart {restart}: the start and each use try it again"
+        assert len(signals.sent) == sent and effects(node) == stored
+
+    signals.delivering = seconds is None
+    fs.heal()
+    fs.steps.clear()
+    advance(node, launcher, launcher_wire.STOP_TIMEOUT_DEFAULT)
+
+    assert signals.sent[sent:] == [("pidfd", pid, signal.SIGTERM)]
+    assert effects(node) == {"c-1": {**stored["c-1"], "effect": "signalled"}}
+    if place.startswith("effect"):
+        rests_on_what_is_durable(node, fs, "effect")
+    if seconds is not None:
+        signals.delivering = True
+        advance(node, launcher, seconds)
+    assert gone(children) == -(signal.SIGTERM if seconds is None else signal.SIGKILL)
+
+
+def rests_on_what_is_durable(node: Node, fs: Found, record: str) -> None:
+    """Before the first signal the `record` is read whole, and then it and its directory are synced."""
+    before = fs.steps[: fs.steps.index(("signal", ""))]
+    path, directory = places(node)[record][0], places(node)[f"{record} directory"][0]
+    synced = before.index(("sync", path))
+    assert ("read", path) in before[:synced] and ("sync", directory) in before[synced:]
+
+
+def test_a_launcher_that_starts_reads_each_record_then_syncs_it_and_its_directory(
+    node, children, signals
+) -> None:
+    launcher, _ = running(node, children)
+    stopped_until(node, signals, launcher, "begin")
+    fs = Found()
+    signals.before = fs.signalling
+
+    node.open(fs=fs)
+
+    for record in ("state", "effect"):
+        rests_on_what_is_durable(node, fs, record)
+
+
+@pytest.mark.parametrize("of", ["state", "effects"])
+def test_a_start_whose_common_directory_cannot_be_synced_signals_nothing_and_the_next_does(
+    node, children, signals, monkeypatch, of: str
+) -> None:
+    pid = left_undurable(node, children, monkeypatch, "begin", None)
+
+    for _ in range(2):
+        with pytest.raises(OSError):
+            node.open(fs=Found(str(node.root / ".launcher" / of)))
+        assert signals.sent == []
+    node.open()
+
+    assert signals.sent == [("pidfd", pid, signal.SIGTERM)] and gone(children) == -signal.SIGTERM
+
+
+@pytest.mark.parametrize("place", PLACES)
+def test_one_stop_that_is_not_durable_holds_up_no_other(node, children, signals, monkeypatch, place: str) -> None:
+    left_undurable(node, children, monkeypatch, "begin", None)
+    other = {"verb": "cancel", "run": "run-2", "assignment": "a-2", "epoch": 1, "command": "c-2"}
+
+    launcher = node.open(fs=Found(*places(node)[place]))
+
+    answer = launcher.handle(other)
+    if place == "state directory":  # the other's record is to be written there too
+        assert answer == {"ok": False, "reason": "io_error"}
+    else:
+        assert did(answer) == ("cancelled", "cancelled", None)
+    assert signals.sent == []
+
+
+@pytest.mark.parametrize("place", ["state", "state directory"])
+def test_a_fenced_copy_at_starting_that_could_not_be_settled_is_still_killed(
+    node, children, signals, place: str
+) -> None:
+    launcher = node.open(spawn=children, engine_command=ENGINES["stubborn"])
+    start = {"verb": "start", "run": "run-1", "assignment": "a-1", "epoch": 1, "payload": RELEASED}
+    assert launcher.handle(start)["state"] == "starting"
+    assert did(order(launcher, seconds=SECONDS)) == ("starting", "not_acted", None)
+    wait_for_event(lambda: identified(node, children) or None, what="the engine to hold the run's lock")
+    assert node.record()["state"] == "starting"
+
+    fs = Found(*places(node)[place])
+    again = node.open(fs=fs)
+    advance(node, again, launcher_wire.STOP_TIMEOUT_DEFAULT)
+    assert node.record()["state"] == "starting" and signals.sent == []
+    fs.heal()
+    advance(node, again, launcher_wire.STOP_TIMEOUT_DEFAULT)
+    assert node.record()["state"] == "live" and kills(signals) == 0
+    advance(node, again, SECONDS)
+
+    assert kills(signals) == 1 and gone(children) == -signal.SIGKILL
+
+
+def identified(node: Node, children) -> bool:
+    """Whether the engine has written its identity and holds the run's lock, which is not touched."""
+    written = os.path.exists(engine_records.identity_path(node.run_dir))
+    return written and process_holds_lock(children.processes[-1].pid, str(node.run_dir))
+
+
+@pytest.mark.parametrize("place", ["effect", "effect directory"])
+def test_a_begin_at_none_that_was_never_synced_is_finished_once_it_is_durable(
+    node, signals, monkeypatch, place: str
+) -> None:
+    launcher = node.open()
+
+    def unmade(*args, **kwargs):
+        raise Died
+
+    with monkeypatch.context() as broken:
+        broken.setattr(launcher, "_never_start", unmade)
+        with pytest.raises(Died):
+            order(launcher)
+    assert effects(node)["c-1"]["effect"] == "begin"
+
+    fs = Found(*places(node)[place])
+    again = node.open(fs=fs)
+    assert ask(again)["state"] == "none" and order(again) == {"ok": False, "reason": "io_error"}
+    fs.heal()
+    advance(node, again, launcher_wire.STOP_TIMEOUT_DEFAULT)
+
+    assert ask(again)["state"] == "cancelled" and effects(node)["c-1"]["effect"] == "cancelled"
 
 
 # ---- an id not yet started is cancelled for good --------------------------------------------------

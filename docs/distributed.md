@@ -2368,9 +2368,9 @@ launcher keeps the record in memory, answers with it, writes it at its next look
 holds: a `begin` whose engine still runs is signalled again, and one whose engine is gone proves no signal.
 
 A launcher that starts sends `SIGTERM` again to each `live` engine that an earlier one had set out to stop,
-by an effect of `begin` or `signalled`, without waiting for a request. An effect record that cannot be read
-then is looked at again once per default stop timeout, 30 seconds, and nothing is signalled for it until it
-reads.
+by an effect of `begin` or `signalled`, without waiting for a request. Where the assignment's state record
+or one of its effect records cannot be read then, or cannot be synced, they are looked at again once per
+default stop timeout, 30 seconds, and nothing is signalled for them until they read and are durable.
 
 A numbered start that has no process, waiting or armed, is cancelled for good by a `cancel` or `stop`
 (`cancelled`), once the run's lock can be taken; until then the reply is `not_acted`.
@@ -2394,9 +2394,14 @@ names another run or epoch), `marker_missing` (no readable run-root marker, so n
 `io_error` (the disk failed). A launcher never answers with a state whose write or sync it saw fail,
 even when its file can be read: the state before it stands, `query` reports that one, and a retry
 decides again. A spawn that failed with its `ambiguous` unwritten therefore stays `starting` until
-the next launcher start settles it. A launcher that opens a run root syncs the records it finds,
-effect records included, before it answers with one. It can find a record whose write failed under an
-earlier launcher: `starting`, which it then settles, `ambiguous`, which does not say the run never
+the next launcher start settles it.
+
+What an earlier launcher left, effect records included, is made durable before the launcher takes any fact
+from it: it reads the record whole, then syncs its file and its directory. While a sync fails, nothing rests
+on the record: no answer, no signal and no new state. A request that needs it is `io_error`, the next use
+reads and syncs it again, and the other assignments go on. Only a failed sync of a directory that all
+records share stops the launcher's start. A launcher can find a record whose write failed under an earlier
+one: `starting`, which it then settles, `ambiguous`, which does not say the run never
 starts, or a confirmed `cancelled` or `refused`, whose unconfirmed write was durable while the run's
 lock was held.
 

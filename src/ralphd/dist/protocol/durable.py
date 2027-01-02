@@ -238,6 +238,15 @@ def is_there(path: str, fs: Filesystem = REAL) -> bool:
         raise UnreadableRecord(path, "io_error", str(exc)) from None
 
 
+def sync_file(path: str, fs: Filesystem = REAL) -> None:
+    """Make durable what the file at `path` holds, its directory not yet."""
+    fd = fs.open_append(path)
+    try:
+        fs.fsync(fd)
+    finally:
+        fs.close(fd)
+
+
 def is_temporary(name: str) -> bool:
     """Whether a directory entry is a temporary file a crashed replacement left behind."""
     return name.startswith(".") and name.endswith(_TEMP_SUFFIX)

@@ -135,6 +135,7 @@ from ralphd.dist.protocol.durable import (
     read_record_in_turns,
     replace,
     status_of,
+    sync_file,
     write_record,
 )
 from ralphd.dist.protocol.frames import object_of, one_of
@@ -841,11 +842,7 @@ class WorkerRecords:
         self.fs.fsync_dir(self.state_dir)
 
     def _sync_file(self, path: str) -> None:
-        fd = self.fs.open_append(path)
-        try:
-            self.fs.fsync(fd)
-        finally:
-            self.fs.close(fd)
+        sync_file(path, self.fs)
 
     def _entries(self, name: str) -> list[str]:
         """The names in the directory `name`, none where it is not there. A listing that fails fails the

@@ -73,6 +73,7 @@ from ralphd.dist.protocol.durable import (
     UnreadableRecord,
     is_there,
     read_record,
+    sync_file,
     write_new_record,
     write_record,
 )
@@ -266,11 +267,7 @@ class AuthorityDir:
         if self.path_of(kind, record) != home:
             raise UnreadableRecord(path, "misnamed")
         try:
-            fd = self.fs.open_append(path)
-            try:
-                self.fs.fsync(fd)
-            finally:
-                self.fs.close(fd)
+            sync_file(path, self.fs)
         except OSError as exc:  # the file was read: whatever this says, it is no absence
             raise UnreadableRecord(path, "io_error", str(exc)) from None
         return record

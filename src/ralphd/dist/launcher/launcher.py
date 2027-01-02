@@ -26,7 +26,8 @@ own identity record holds the run's lock (`process_holds_lock`: that it runs is 
 ``exited`` (``record``) when the launcher can take the lock and the id's exit record is there, and
 otherwise ``ambiguous``. A ``begin`` alone at ``none``, which acted on nothing, has its never-started
 decision made under the lock: taken, ``cancelled``; not taken, ``ambiguous``. A record that cannot be
-read is left as it is. A write or a lock that fails stops the start.
+read, or not be made durable, is left as it is, and is settled at the first use that can. A write or a
+lock that fails stops the start, and so does a failed sync of a directory that all records share.
 
 With `numbered_starts`, which no process of the product passes yet, a start belongs to a request of
 the worker (PRD P.5.7, P.5.9) and takes two steps; a ``start`` without a number is ``bad_request``.
@@ -90,8 +91,10 @@ is durable, confirmed. An unconfirmed record is no state, whichever launcher fin
 was cut short leaves on disk never becomes a decision without the lock.
 
 A state whose write fails is not the assignment's state, even when its file can be read: the request
-is refused ``io_error``, the state before it stands, and the next request decides from there. A
-launcher syncs the records it finds when it opens, before it answers with one. It can find a record
+is refused ``io_error``, the state before it stands, and the next request decides from there. What an
+earlier launcher left is made durable before any fact is taken from it: a record is read whole, then its
+file and its directory are synced. While that fails nothing rests on the record, a signal and an answer
+included: the use that needs it is ``io_error``, and the next one begins again. A launcher can find a record
 whose write failed: ``starting``, which it then settles, ``ambiguous``, which does not say the run
 never starts, or a confirmed decision, whose unconfirmed write was durable under the lock.
 
@@ -146,6 +149,7 @@ from ralphd.dist.protocol.durable import (
     is_absent,
     is_temporary,
     read_record,
+    sync_file,
     write_record,
 )
 from ralphd.dist.protocol.frames import EXIT_EVIDENCE, object_of, one_of
@@ -407,6 +411,10 @@ class Launcher:
         self._sent: set[str] = set()  # assignments whose engine `stopping` signalled
         # effect directories whose stop is still to be taken up, and when each is looked at next
         self._untaken: dict[str, float] = {}
+        # what the launchers before this one left and this one has not yet made durable: paths of state
+        # records, and effect directories. No fact is taken from one before it is (`_confirm`)
+        self._owed: set[str] = set()
+        self._unsettled: set[str] = set()  # paths of state records that the start could not settle
         self._lock: RunLock | None = None
 
     def open(self) -> None:
@@ -427,9 +435,9 @@ class Launcher:
             self.fs.make_dir(os.path.join(self.run_root, AUTHORITY_DIR), 0o700)  # closed (P.6)
             with os.scandir(effects) as entries:
                 of_assignments = [entry.path for entry in entries if entry.is_dir()]
+            owed = {*_records_of(states), *of_assignments}
             parents = (os.path.dirname(states), self.run_root, os.path.dirname(self.run_root))
-            # `states` and each of effects: a record renamed but not yet synced
-            for directory in (states, *of_assignments, effects, *parents):
+            for directory in (states, effects, *parents):  # what these do not name is durably absent
                 self.fs.fsync_dir(directory)
             self._bump_generation()
             self.children.clear()
@@ -440,6 +448,8 @@ class Launcher:
             self.stopping.clear()
             self._sent.clear()
             self._untaken.clear()
+            self._unsettled.clear()
+            self._owed = owed
             if seam.enabled("launcher_start_reconcile"):
                 self._reconcile()
             else:  # disabled: an engine of an earlier launcher is taken to have died with it
@@ -717,7 +727,8 @@ class Launcher:
             if row is None or path != state_path(self.run_root, row["assignment"]):
                 return
             record = self._read(row["assignment"])
-        except UnreadableRecord:  # answered `unreadable`, never written over
+        except (OSError, UnreadableRecord):  # never written over; settled once it can be read and synced
+            self._unsettled.add(path)
             return
         if record is not None and record["state"] in ("starting", "live") and engine_records.is_run_id(record["run"]):
             if looked_at:
@@ -737,7 +748,8 @@ class Launcher:
         return assignment, self._effects(assignment)
 
     def _finish_begin(self, directory: str) -> None:
-        """The never-started decision of the assignment of `directory` that a `begin` alone left open."""
+        """The never-started decision of the assignment of `directory` that a `begin` alone left open. What
+        cannot be read or made durable now is left to `_carry_stops`."""
         try:
             found = self._effects_in(directory)
             if found is None:
@@ -745,8 +757,12 @@ class Launcher:
             assignment, effects = found
             if self._read(assignment) is not None:
                 return  # not at `none`
-        except UnreadableRecord:  # nothing is known to be undone: nothing is decided
+        except (OSError, UnreadableRecord):  # nothing is known to be undone: nothing is decided
             return
+        self._finish(effects)
+
+    def _finish(self, effects: Mapping[str, dict[str, Any]]) -> None:
+        """The never-started decision of a `begin` among the `effects` of an assignment at `none`."""
         for one in effects.values():
             if one["effect"] == "begin" and engine_records.is_run_id(one["run"]):
                 self._never_start({name: one[name] for name in _ABOUT}, one)
@@ -762,7 +778,10 @@ class Launcher:
             return
         assignment, effects = found
         record = self._read(assignment)
-        if record is None or record["state"] != "live":
+        if record is None:
+            self._finish(effects)  # which the start could not read
+            return
+        if self._observe(record)["state"] != "live":
             return
         acting = any(one["effect"] in ("begin", "signalled") for one in effects.values())
         if acting and seam.enabled("unfinished_stop_goes_on"):
@@ -836,8 +855,9 @@ class Launcher:
                 del self.children[assignment]  # reaped
             return record
         if child is None:
-            # an earlier launcher's engine; its `starting` was settled when this one started
-            return self._observe_adopted(record) if state == "live" else record
+            # an earlier launcher's engine; its `starting` was settled when this one started, if it could be
+            unsettled = state_path(self.run_root, assignment) in self._unsettled
+            return self._observe_adopted(record) if state == "live" or unsettled else record
         # the status first: an ended child writes no more, so the records read after it are final
         status = child.process.poll()
         if status is None:
@@ -1111,10 +1131,11 @@ class Launcher:
                 os.close(handle)
 
     def _effects(self, assignment: str) -> dict[str, dict[str, Any]]:
-        """The assignment's effect records by command id; `UnreadableRecord` when one cannot be read."""
+        """The assignment's effect records by command id; `UnreadableRecord` when one cannot be read, and
+        `OSError` when what an earlier launcher left cannot be made durable."""
         directory = os.path.dirname(effect_path(self.run_root, assignment, ""))
         try:
-            names = os.listdir(directory)
+            names = self.fs.list_dir(directory)
         except FileNotFoundError:
             return {}
         effects = {}
@@ -1135,7 +1156,18 @@ class Launcher:
             ):
                 raise UnreadableRecord(path, "other_assignment")
             effects[effect["command"]] = effect
+        if directory in self._owed:
+            self._confirm(directory, *(effect_path(self.run_root, assignment, command) for command in effects))
+            self._owed.discard(directory)
         return effects
+
+    def _confirm(self, directory: str, *paths: str) -> None:
+        """Make durable the records at `paths`, which were just read whole, and then the `directory` that
+        has their names. Until that succeeds they may be what a failed write or sync of an earlier launcher
+        left, which can still be lost: nothing rests on them, and the next use reads them again."""
+        for path in paths:
+            sync_file(path, self.fs)
+        self.fs.fsync_dir(directory)
 
     def _write_effect(
         self,
@@ -1214,11 +1246,12 @@ class Launcher:
             raise UnreadableRecord(path, "other_assignment")
         if record is not None and record["state"] == "exited" and None in (record["outcome"], record["evidence"]):
             raise UnreadableRecord(path, "exit_without_evidence")
-        if record is not None and not record["confirmed"]:
-            if record["state"] not in NEVER_STARTED:
-                raise UnreadableRecord(path, "unconfirmed_state", record["state"])
-            return None
-        return record
+        if record is not None and not record["confirmed"] and record["state"] not in NEVER_STARTED:
+            raise UnreadableRecord(path, "unconfirmed_state", record["state"])
+        if path in self._owed:
+            self._confirm(os.path.dirname(path), *(() if record is None else (path,)))
+            self._owed.discard(path)
+        return record if record is not None and record["confirmed"] else None
 
     def _write(
         self,
@@ -1251,6 +1284,7 @@ class Launcher:
                     write_record(path, former, self.fs)
             raise
         self._standing.pop(assignment, None)
+        self._unsettled.discard(path)
         return record
 
     def _write_exit(
