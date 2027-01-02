@@ -1325,10 +1325,11 @@ class WorkerRecords:
             return record is not None and record["state"] in manifest.COMPLETE_STATES
         return path in self._assigned and path not in self._unfinished
 
-    def _find_owed(self) -> None:
+    def _find_owed(self, records_read: bool) -> None:
         """What was refused before this process: every refusal and retirement stored, and of each run with
-        an unfinished record its refusals, by name, and its lower epochs. It reads the refusals once,
-        and no record of an assignment."""
+        an unfinished record its refusals, by name, and its lower epochs. It reads no record of an
+        assignment. Once is enough where all of that, and every record, could be read: while not, some
+        unfinished run may be unknown, and it is looked for again."""
         with self.authority.locked() as held:
             refusals, retirements, complete = held.refused()
             for path in sorted(self._unfinished):
@@ -1349,14 +1350,16 @@ class WorkerRecords:
                     one["run"], one["epoch"], one["assignment"], _own_command(one["assignment"]),
                     retirement["reason"],
                 ))
-        self._owed_found = complete
+        self._owed_found = complete and records_read
 
     @_writes
     def _stops(self) -> list[OwedStop]:
+        records_read = False
         with contextlib.suppress(ScanFailed, UnreadableRecord, OSError):  # what cannot be read is not finished
             self._resolve(None, self._not_owed)
+            records_read = True
         if not self._owed_found:
-            self._find_owed()
+            self._find_owed(records_read)
         for run in list(self._owed_lower):
             try:
                 lower = self._lower_owed(run)

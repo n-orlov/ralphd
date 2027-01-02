@@ -476,6 +476,21 @@ async def test_a_refusal_is_taken_and_its_stop_sent_beside_a_record_that_cannot_
     assert node.permit(RUN, ID) == ("revoked", "copy")
 
 
+async def test_a_lower_epoch_whose_record_could_not_be_read_at_the_start_is_owed_once_it_reads(tmp_path) -> None:
+    node = await node_of(tmp_path)
+    await node.records.accept(manifests.assignment_frame(1, epoch=2, assignment=NEXT))
+    await node.records.finish(NEXT, {**manifests.completion(1), "assignment": NEXT, "epoch": 2})
+    path = Path(node.records._assignment_path(ID))
+    content = path.read_bytes()
+    path.write_bytes(content[:-2])
+    node.restart()
+    assert await node.owed() == []  # no unfinished record says which run to look at
+
+    path.write_bytes(content)
+
+    assert await node.owed() == [ID]
+
+
 async def test_a_refusal_withdraws_the_start(tmp_path) -> None:
     node = await node_of(tmp_path)
     journalled.launch_grant(node.launches, ID)
