@@ -9309,8 +9309,8 @@ _AMEND_STATUS_TARGETS = OPERATOR_TASK_STATUS_EXITS["petitioned"]
 def _amend_command(args, petition: str) -> str:
     """This very command, with the petition's id."""
     words = ["ralphctl", *(["--json"] if args.json else []), "amend",
-             args.run_id, args.task_id]
-    for name in ("clause", "status", "approach"):
+             args.run_id, *([args.task_id] if args.task_id else [])]
+    for name in ("repoint", "to", "clause", "status", "approach"):
         value = getattr(args, name, None)
         if value is not None:
             words += [f"--{name}", str(value)]
@@ -9324,11 +9324,13 @@ def _amend_command(args, petition: str) -> str:
     return shlex.join(words)
 
 
-def _amend_petition(args, basis: _AmendBasis) -> dict | None:
-    """The petition this ruling answers. A task with an open one is ruled on
-    by naming it, so that no ruling answers a petition its author never saw."""
+def _amend_petition(args, basis: _AmendBasis, task_id: str,
+                    holds: str | None = None) -> dict | None:
+    """The petition a ruling about `task_id` answers. A task with an open one
+    is ruled on by naming it, so that no ruling answers a petition its author
+    never saw. `holds` is the petition that a recorded ruling names already."""
     of_task = [p for p in basis.petitions
-               if str(p.get("task")) == str(args.task_id)]
+               if str(p.get("task")) == str(task_id)]
     named = getattr(args, "petition", None)
     if named is not None:
         found = next((p for p in of_task if p.get("id") == named), None)
@@ -9338,19 +9340,47 @@ def _amend_petition(args, basis: _AmendBasis) -> dict | None:
             die(2, f"petition {named!r} "
                    + (f"is about task {other}" if other else
                       "is not one of this run's")
-                   + f", not about task {args.task_id} ({basis.where}); "
+                   + f", not about task {task_id} ({basis.where}); "
                      "nothing was recorded")
         return found
     waiting = [p for p in of_task if p.get("state") == petitions.PETITION_OPEN]
-    if waiting:
+    held = next((p for p in waiting if p.get("id") == holds), None)
+    if waiting and held is None:
         on_stdin = ("" if args.text or args.file or args.status
+                    or args.repoint is not None
                     else " (with the text on stdin)")
-        die(2, f"task {args.task_id} has an open petition, and the ruling "
+        die(2, f"task {task_id} has an open petition, and the ruling "
                "must name it; nothing was recorded. Run:\n" + "\n".join(
                    f"  {_amend_command(args, p['id'])}{on_stdin}\n"
                    f"      answers {p['id']}: {p.get('obligation')}"
                    for p in waiting))
-    return None
+    return held
+
+
+def _amend_closed_petition(petition: dict | None) -> None:
+    """End the command when `petition` has its disposition already."""
+    if petition is None or petition.get("state") == petitions.PETITION_OPEN:
+        return
+    by = petition.get("ruling")
+    die(2, f"petition {petition['id']} of task {petition.get('task')} is "
+           f"closed already: {petition.get('state')}"
+           + (f", by {by}" if by else "") + "; nothing was recorded")
+
+
+def _amend_one_clause(clause: str, task_id: str, basis: _AmendBasis) -> None:
+    """End the command, with the clauses of the task's criteria, unless
+    `clause` is one whole clause of them that stands there once."""
+    criteria = (basis.task or {}).get("successCriteria")
+    criteria = criteria if isinstance(criteria, str) else ""
+    times = len(plan_ingestion.clause_positions(criteria, clause))
+    if times != 1:
+        die(2, f"clause refused: {clause!r} "
+               + (f"stands {times} times in" if times else
+                  "is not one whole clause of")
+               + f" the criteria of task {task_id} ({basis.where}); "
+                 "nothing was recorded. Its clauses are:\n" + "\n".join(
+                   f"  {n}. {c}" for n, c in enumerate(
+                       plan_ingestion.clauses_of(criteria), 1)))
 
 
 def _amend_repeat(args, entries: list[dict], ruling: dict, text: str,
@@ -9399,11 +9429,7 @@ def _amend_refuse(args, ruling: dict, text: str, basis: _AmendBasis,
     """End the command when the engine would refuse this ruling, or when its
     clause is not in the criteria. Nothing is written before this."""
     said = "; nothing was recorded"
-    if petition is not None and petition.get("state") != petitions.PETITION_OPEN:
-        by = petition.get("ruling")
-        die(2, f"petition {petition['id']} of task {args.task_id} is closed "
-               f"already: {petition.get('state')}"
-               + (f", by {by}" if by else "") + said)
+    _amend_closed_petition(petition)
     task = basis.task
     if task is None:
         return
@@ -9424,18 +9450,7 @@ def _amend_refuse(args, ruling: dict, text: str, basis: _AmendBasis,
         if refusal:
             die(2, f"reopen refused: {at}; {refusal}{said}")
     elif ruling.get("clause") is not None:
-        criteria = task.get("successCriteria")
-        criteria = criteria if isinstance(criteria, str) else ""
-        times = len(plan_ingestion.clause_positions(
-            criteria, ruling["clause"]))
-        if times != 1:
-            die(2, f"clause refused: {ruling['clause']!r} "
-                   + (f"stands {times} times in" if times else
-                      "is not one whole clause of")
-                   + f" the criteria of task {args.task_id} ({basis.where})"
-                   + said + ". Its clauses are:\n" + "\n".join(
-                       f"  {n}. {c}" for n, c in enumerate(
-                           plan_ingestion.clauses_of(criteria), 1)))
+        _amend_one_clause(ruling["clause"], args.task_id, basis)
         if not ruling["waive"] and plan_ingestion.same_clause_key(
                 text) == plan_ingestion.same_clause_key(ruling["clause"]):
             die(2, "clause refused: the new clause is the old one; to have "
@@ -9515,7 +9530,7 @@ def _amend_task(args, form: dict) -> None:
               "current plan; recording the ruling anyway (--force)",
               file=sys.stderr)
     approach = _amend_resolve_approach(args)
-    petition = _amend_petition(args, basis)
+    petition = _amend_petition(args, basis, args.task_id)
     text = told if form.get("status") else _amend_text(args, args.text)
     ruling = {"task_id": args.task_id, "approach": approach,
               "petition": petition and petition["id"], **form}
@@ -9639,63 +9654,65 @@ def _amend_wave(args) -> None:
 
 def _amend_repoint(args) -> None:
     """Give a recorded ruling (the `SEQ` of `--list`) another target: a task
-    of the current plan, or the wave. One that was applied stays where it is,
-    and the checks of a new ruling hold for the new target."""
+    of the current plan, or the wave. Only one that was applied stays where it
+    is. The ruling is bound anew: it answers a petition of its new target or
+    none, and a `--clause` ruling needs its clause in the new criteria."""
     if (args.task_id or args.text or args.file or args.waive
             or args.status or args.force or args.list
-            or getattr(args, "petition", None) is not None
             or getattr(args, "clause", None) is not None):
         die(2, "--repoint only re-points an already-recorded ruling; "
                "drop the task id/text/--file/--waive/--status/--force/"
-               "--list/--petition/--clause")
+               "--list/--clause")
     if args.to and args.wave:
         die(2, "--repoint takes exactly one new target: --to <task-id> "
                "or --wave, not both")
     if not args.to and not args.wave:
         die(2, "--repoint needs a new target: --to <task-id> or --wave")
+    if args.wave and getattr(args, "petition", None) is not None:
+        die(2, "--petition names a petition of one task; --wave has none")
     new_target = AMENDMENT_WAVE_TARGET if args.wave else args.to
     cdir = config_root(args.run_id)
     entry = next((e for e in amendment_entries(cdir)
                   if e["seq"] == args.repoint), None)
-    basis = None if args.wave else _amend_basis(args.run_id, new_target)
-    if basis is not None and basis.planned and basis.task is None:
+    if entry is None:
+        die(2, f"no recorded ruling with seq {args.repoint} "
+               f"(see `ralphctl amend {args.run_id} --list`)")
+    held = entry.get("petition")
+    basis = (_amend_basis(args.run_id, args.to or entry["taskId"])
+             if args.to or held else _AmendBasis(False, "", None, []))
+    if args.to and basis.planned and basis.task is None:
         die(2, f"task {new_target!r} is not in this run's current "
                f"plan ({basis.where}); cannot re-point onto it")
-    if entry is not None:
-        recorded = f"ruling {entry['file']}"
-        if entry["file"] in applied_amendment_files(run_root(args.run_id)) | {
-                p.get("ruling") for p in (basis.petitions if basis else [])}:
-            die(2, f"{recorded} was already applied to task "
-                   f"{entry['taskId']} and cannot be re-pointed; record a "
-                   "new one")
-        if entry.get("petition"):
-            die(2, f"{recorded} answers petition {entry['petition']} of task "
-                   f"{entry['taskId']} and cannot be re-pointed; record a "
-                   "new one")
-        if entry.get("clause") and (basis is None or len(
-                plan_ingestion.clause_positions(
-                    (basis.task or {}).get("successCriteria") or "",
-                    entry["clause"])) != 1):
-            die(2, f"{recorded} is about the clause {entry['clause']!r}, "
-                   "which is not one whole clause of the new target's "
-                   "criteria; record a new one")
-    if basis is not None:
-        waiting = [p["id"] for p in basis.petitions
-                   if str(p.get("task")) == str(new_target)
-                   and p.get("state") == petitions.PETITION_OPEN]
-        if waiting:
-            die(2, f"task {new_target} has an open petition "
-                   f"({', '.join(waiting)}), which a ruling must name; "
-                   "record a new one with --petition")
+    if entry["file"] in applied_amendment_files(run_root(args.run_id)) | {
+            p.get("ruling") for p in basis.petitions}:
+        die(2, f"ruling {entry['file']} was already applied to task "
+               f"{entry['taskId']} and cannot be re-pointed; record a "
+               "new one")
+    petition = None
+    if args.to:
+        petition = _amend_petition(args, basis, new_target, held) or next(
+            (p for p in basis.petitions if p.get("id") == held
+             and str(p.get("task")) == str(new_target)), None)
+        _amend_closed_petition(petition)
+        if entry.get("clause"):
+            _amend_one_clause(entry["clause"], new_target, basis)
+    answers = petition and petition["id"]
     try:
         with amendments_lock(cdir):
-            fname = repoint_amendment(cdir, args.repoint, new_target)
+            fname = repoint_amendment(cdir, args.repoint, new_target, answers)
     except FileNotFoundError as e:
         die(2, str(e))
     target_desc = "the wave" if args.wave else f"task {new_target}"
-    out(args, {"file": fname, "taskId": new_target, "seq": args.repoint},
+    left = next((p for p in basis.petitions if p.get("id") == held
+                 and held != answers
+                 and p.get("state") == petitions.PETITION_OPEN), None)
+    out(args, {"file": fname, "taskId": new_target, "seq": args.repoint,
+               "petition": answers},
         f"operator ruling seq {args.repoint} re-pointed to "
-        f"{target_desc}: {fname}")
+        f"{target_desc}" + (f", petition {answers}" if answers else "")
+        + f": {fname}" + (
+            f"; petition {held} of task {left.get('task')} is still open and "
+            "waits for a ruling" if left else ""))
 
 
 def _amend_orphaned_task_ids(args) -> set[str] | None:
@@ -13471,8 +13488,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "instead of recording a new ruling (task 021, "
                         "D.12, #196); needs exactly one of --to/--wave, "
                         "and no task id/text/--file/--waive/--status/"
-                        "--force/--list. A ruling that was applied, or that "
-                        "names a petition, stays where it is")
+                        "--force/--list, but --petition where the new "
+                        "target has an open one. A ruling that was applied "
+                        "stays where it is")
     s.add_argument("--to", metavar="TASK_ID",
                    help="the new task id target for --repoint; refused "
                         "when the id is not in this run's current plan")

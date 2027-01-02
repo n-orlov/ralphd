@@ -412,29 +412,83 @@ def test_an_applied_ruling_cannot_be_repointed(run_of, apply, argv, target):
     run = run_of("petitioned", *([petition()] if "--petition" in argv else []))
     run.recorded(*argv)
     apply(run)
-    assert run.refused("--repoint", "1", *target, task=None)
+    assert "already applied" in run.refused("--repoint", "1", *target, task=None)
 
 
-def test_a_ruling_is_repointed_only_to_where_it_could_be_recorded(run_of):
+@pytest.mark.parametrize("target,file", [
+    (["--to", "002"], "001-002.md"), (["--wave"], "001-WAVE.md")],
+    ids=["task", "wave"])
+@pytest.mark.parametrize("form", list(FORMS))
+def test_a_ruling_that_waits_is_repointed_whatever_it_is(
+        run_of, tmp_path, monkeypatch, form, target, file):
+    argv, mode, text, clause = FORMS[form]
+    ruling = tmp_path / "ruling.md"
+    ruling.write_text(NEW)
     run = run_of("petitioned", petition())
-    run.recorded(NEW, "--petition", "P1")
-    run.recorded("Text for a task that is gone.", "--force", task="009")
-    run.recorded(NEW, task="002")
-    assert "P1" in run.refused("--repoint", "1", "--to", "002", task=None)
-    assert "P1" in run.refused("--repoint", "2", "--to", "001", task=None)
-    assert "009" in run.refused("--repoint", "2", "--to", "009", task=None)
+    for where in (run.cdir / "record", run.rdir):
+        run.doc["tasks"][1]["successCriteria"] = CRITERIA
+        state.atomic_write_json(where / "tasks.json", run.doc)
+    monkeypatch.setattr("sys.stdin", io.StringIO(NEW if form == "stdin" else ""))
+    was = run.recorded(*(a.format(file=ruling) for a in argv),
+                       "--petition", "P1")
 
-    for argv, file in ((["--to", "002"], "002-002.md"), (["--wave"], "002-WAVE.md")):
-        res = run.amend("--repoint", "2", *argv, task=None)
+    res = run.amend("--repoint", "1", *target, task=None)
+
+    assert res.returncode == 0, res.stderr
+    assert run.files() == [file]
+    [got] = run.entries()
+    assert (got["mode"], got["text"], got.get("clause")) == (mode, text, clause)
+    assert (got["approach"], got["ts"]) == (was["approach"], was["ts"])
+    # It answers P1 no more: that is a petition of the task it left.
+    assert "petition" not in got
+    assert "petition P1 of task 001 is still open" in res.stdout
+
+
+def test_a_ruling_is_repointed_onto_an_open_petition_by_naming_it(run_of):
+    run = run_of("petitioned", petition(), petition("P2", task="002"))
+    run.recorded("Text for a task that is gone.", "--force", task="009")
+    run.recorded(NEW, "--petition", "P1")
+    for seq, task, pid in (("1", "001", "P1"), ("2", "002", "P2")):
+        said = run.refused("--repoint", seq, "--to", task, task=None)
+        [printed] = [ln.strip() for ln in said.splitlines()
+                     if ln.strip().startswith("ralphctl amend")]
+        assert "stdin" not in printed
+        res = run.ctl.run(*shlex.split(printed)[1:])
         assert res.returncode == 0, res.stderr
-        assert file in run.files()
+        got = run.entries()[int(seq) - 1]
+        assert (got["taskId"], got["petition"]) == (task, pid)
+    assert run.files() == ["001-001.md", "002-002.md"]
+
+
+def test_a_ruling_repointed_to_its_own_task_keeps_its_petition(run_of):
+    run = run_of("petitioned", petition())
+    got = run.recorded(NEW, "--petition", "P1")
+    res = run.amend("--repoint", "1", "--to", "001", task=None)
+    assert res.returncode == 0, res.stderr
+    assert run.entries() == [got]
+
+    run.record("pending", petition(state="replanned"))
+    assert "replanned" in run.refused("--repoint", "1", "--to", "001", task=None)
+
+
+def test_a_ruling_is_not_repointed_to_what_no_ruling_may_name(run_of):
+    run = run_of("failed", petition("P1", state="waived"),
+                 petition("P2", task="002"))
+    run.recorded(NEW)
+    for argv, why in (
+            (["--to", "009"], "not in this run's current plan"),
+            (["--to", "001", "--petition", "P1"], "waived"),
+            (["--to", "001", "--petition", "P2"], "about task 002"),
+            (["--wave", "--petition", "P2"], "--wave has none")):
+        assert why in run.refused("--repoint", "1", *argv, task=None)
+    assert "seq 7" in run.refused("--repoint", "7", "--to", "001", task=None)
 
 
 def test_a_clause_is_repointed_only_to_a_task_that_has_it(run_of):
     run = run_of("failed")
     run.recorded("--clause", CLAUSES[1], "It opens.")
-    assert CLAUSES[1] in run.refused("--repoint", "1", "--to", "002", task=None)
-    assert CLAUSES[1] in run.refused("--repoint", "1", "--wave", task=None)
+    said = run.refused("--repoint", "1", "--to", "002", task=None)
+    assert CLAUSES[1] in said and "  1. It is there\n" in said
 
 
 def test_list_names_the_petition_and_the_clause(run_of):

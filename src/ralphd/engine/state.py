@@ -3560,7 +3560,8 @@ def add_amendment(config_root: Path, task_id: str, text: str, *,
     return fname
 
 
-def repoint_amendment(config_root: Path, seq: int, new_target: str) -> str:
+def repoint_amendment(config_root: Path, seq: int, new_target: str,
+                      petition: str | None = None) -> str:
     """The caller holds `amendments_lock`.
 
     Task 021 (D.12, #196): re-address an ALREADY-RECORDED ruling (found
@@ -3571,8 +3572,10 @@ def repoint_amendment(config_root: Path, seq: int, new_target: str) -> str:
     is a one-command fix rather than a hand-edit of the file under
     `config_root/amendments/`.
 
-    Rewrites the fixed header's `task:` line in place (mode/status/
-    approach/ts and the body text are untouched) and renames the file so
+    Rewrites the fixed header's `task:` line in place, and the `petition:`
+    line to `petition`, the one of the new target that the ruling answers
+    (none: the line goes, for a petition belongs to one task). Mode, status,
+    approach, clause, ts and the body text are untouched. The file is renamed, so that
     its own name (`NNN-<task-id>.md`) stays truthful about what
     `amendment_entries()['taskId']` will report for it -- the SEQ number
     never changes, only the target. Raises `FileNotFoundError` naming
@@ -3598,10 +3601,12 @@ def repoint_amendment(config_root: Path, seq: int, new_target: str) -> str:
         if key.strip() == "task":
             new_lines.append(f"task: {new_target}")
             replaced = True
-        else:
+        elif key.strip() != "petition":
             new_lines.append(line)
     if not replaced:
         new_lines.append(f"task: {new_target}")
+    if petition is not None:
+        new_lines.append(f"petition: {petition}")
     new_header = "\n".join(new_lines)
     new_fname = f"{seq:03d}-{new_target}.md"
     atomic_write(adir / new_fname, new_header + sep + body)

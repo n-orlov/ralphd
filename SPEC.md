@@ -9095,8 +9095,11 @@ grants nothing, since the engine checks a ruling again when it applies it. The
 same ruling given twice writes no second file: the command says that it was
 already applied, or already recorded, and exits `0`. Writers hold a lock on the
 directory, so two at a time get two files. Text that breaks a rule of the plan's
-lint is recorded, with a printed note. `--repoint` leaves a ruling that was
-applied, or that answers a petition, where it is.
+lint is recorded, with a printed note. `--repoint` moves any ruling but one that was
+applied. At its new target it answers that task's open petition, which
+`--petition` has to name, or none: the petition it answered before stays open, and
+the command says so. A `--clause` ruling moves to the wave, or to a task that has
+its clause once.
 
 `retry` targets a **degraded** run — `health: degraded` with a populated
 `infraWait`, sitting out an LLM-endpoint outage on an escalating backoff. It

@@ -2791,16 +2791,20 @@ orphaning D.11 escalates to the operator has a one-command fix rather than a
 text editor. Goes through `engine.state.repoint_amendment` — the same file's
 `task:` header line is rewritten in place and the file itself is renamed
 (`NNN-<old-target>.md` → `NNN-<new-target>.md`, same `NNN`) — never a second
-writer alongside `write_amendment`; `mode:`/`status:`/`approach:`/`ts:` and
-the ruling text are all untouched.
+writer alongside `write_amendment`; `mode:`/`status:`/`approach:`/`clause:`/`ts:`
+and the ruling text are all untouched.
 
-A ruling that was applied cannot be re-pointed, nor can one that answers a
-petition: record a new one (exit `2`, nothing changed). The same goes for a target
-with an open petition, which a ruling has to name, and for a `--clause` ruling
-whose clause is not one clause of the new target's criteria.
+A ruling that was applied cannot be re-pointed: record a new one (exit `2`, nothing
+changed). Any other can, also one that answers a petition. A petition belongs to
+one task, so the ruling names it no longer at its new target, and the command says
+that the petition is still open and waits for a ruling. Where the new target has
+an open petition itself, name it with `--petition <id>`; without it the command is
+refused and prints itself with the id. A `--clause` ruling goes to the wave, or to a
+task whose criteria hold its clause once; otherwise the command prints that task's
+clauses and changes nothing.
 
 `--repoint` is a distinct mode of its own, like `--list`: combining it with a
-task id, text, `--file`, `--waive`, `--status`, `--force` or `--list` is a
+task id, text, `--file`, `--waive`, `--status`, `--clause`, `--force` or `--list` is a
 usage error, exit `2`, before any file is touched. It needs EXACTLY one of
 `--to <task-id>`/`--wave` as the new target — neither, or both, is a usage
 error. `--to <task-id>` is refused, exit `2`, naming the id, when that id is
