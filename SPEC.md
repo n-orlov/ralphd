@@ -5601,7 +5601,14 @@ answers with its obligation and evidence. An applied `as-written` ruling, and a
 `status` ruling that answered a petition, are shown too, as rulings that keep
 the criteria. The worker is shown the rulings on its task, one that still
 waits among them, and the wave-wide ones. A confirmation review shows a
-cure's `cured_when` as a ruling replaced or waived it.
+cure's `cured_when` as a ruling replaced or waived it, also a ruling on a task
+that took the cure over, by `supersedes` or as a part of its split.
+A ruling on a task that is done moves no task and is on no record, so the
+prompts read the plan through `state.plan_as_ruled`: `tasks.json` with the
+rulings that still wait in its criteria (the phase review's list of tasks, a
+rule of a cure, the worker's and the verifier's criteria). A waiver of a whole
+task ends with any later ruling on that task, and what it had replaced stands
+again (`state.lifted_waivers`).
 A second exhaustion after the reopen is detected as a
 new dead end (a task that leaves `failed` is forgotten by `_answered_exhausted`,
 after an engine restart too). The command refuses, exit `2` and nothing

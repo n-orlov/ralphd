@@ -67,6 +67,11 @@ class AbsenceAssertion:
 
 ENUMERATED_ABSENCE_ASSERTIONS: tuple[AbsenceAssertion, ...] = (
     AbsenceAssertion(
+        "test_rulings_in_prompts.py", (226,),
+        ("The export opens offline. It holds every row of `data.csv`.",),
+        "the review and verdict-gate prompts of a run with a ruling on a done "
+        "task: the criteria that it replaced are not shown (v0.46 R3.3)", ALL),
+    AbsenceAssertion(
         "test_principal_prompts.py", (47, 60), ("principal-7f3a9c-unique",),
         "the rendered worker and review prompts of a run with an attributed "
         "steer or ruling: the engine does not put the sender's name into a prompt "

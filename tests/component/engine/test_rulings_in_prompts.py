@@ -10,10 +10,11 @@ import pytest
 
 from ralphd.engine import state
 from ralphd.engine.state import VALIDATION_ATTEMPT_LIMIT
-from tests.component.engine.test_rulings_applied import (CRITERIA, NEW, Ruled,
+from tests.component.engine.test_rulings_applied import (CRITERIA, NEW,
+                                                         ONE_LEFT, Ruled,
                                                          petition)
 from tests.covers import covers
-from tests.parklib import ok, reply
+from tests.parklib import ok, reply, task
 
 pytestmark = covers("SPEC §5.3")
 
@@ -151,6 +152,137 @@ def test_a_ruling_that_still_waits_reaches_the_worker_too(run_of):
 
     assert ruling_in(run, prompt)
     assert "binds no longer, also where the successCriteria above" in prompt
+
+
+def test_a_waiver_ends_when_the_task_is_to_be_done_after_all(run_of):
+    """What the waiver had replaced stands again."""
+    run = run_of(**judged())
+    first = run.amend(NEW)
+    run.boundary()
+    fail_again(run)
+    waiver = run.amend("--waive", "not needed", petition=None)
+    run.boundary()
+    run.amend("--reopen", "it is needed", petition=None)
+
+    assert run.drive() == "succeeded"
+
+    entries = {e["file"]: e for e in state.amendment_entries(run.config)}
+    prompts = built(run)
+    for hat in HATS:
+        binding = prompts[hat].split("### Historical rulings")[0]
+        assert state.ruling_text(entries[first], run.doc) in binding
+        assert "(WAIVE, recorded" not in binding
+        assert "it is needed" in prompts[hat]
+    assert "superseding this one" in prompts["review"].split(
+        state.ruling_text(entries[waiver], run.doc))[1]
+
+
+# -- a ruling on a task that is done: it binds the judges alone --------------
+
+RULE_OF_REVIEW = "the clause of the finding"
+# the ruling, and the rule that is left; None: none is
+ON_DONE = {
+    "new text": ([NEW], NEW),
+    "clause": (["--clause", OLD, ONLINE], f"{ONLINE}. {ONE_LEFT}"),
+    "clause waived": (["--clause", OLD, "--waive", "no viewer"], ONE_LEFT),
+    "waive": (["--waive", "not needed"], None),
+}
+OWN = "The reader is fast."
+# who carries the cure `cure` of review: the fields of the ruled task 001, what
+# its criteria hold beside the cure's rule, the status of the cure itself
+CARRIERS = {
+    "its replacement": ({"supersedes": ["cure"]}, OWN + " ", "failed"),
+    "a part of its split": ({"splitFrom": "cure"}, "", "superseded"),
+}
+
+
+def cured(run: Ruled, cure: str, **kw) -> Ruled:
+    state.record_cure_pass_lineage(
+        run.sup.run.root, approach=1, pre_cure_head="abc",
+        findings_by_cure_task_id={cure: {"clause": RULE_OF_REVIEW,
+                                         "curedWhen": CRITERIA}}, **kw)
+    return run
+
+
+@pytest.fixture
+def done(tmp_path, monkeypatch, capsys):
+    def make(**kw) -> Ruled:
+        return Ruled(tmp_path, monkeypatch, capsys, "validated", **kw)
+    return make
+
+
+@pytest.mark.parametrize("argv,left", ON_DONE.values(), ids=ON_DONE)
+def test_no_judge_is_held_to_what_a_ruling_on_a_done_cure_replaced(
+        done, argv, left):
+    run = cured(done(origin="review-cure", **judged()), "001")
+    run.amend(*argv)
+
+    assert run.drive() == "succeeded"
+
+    assert run.row["successCriteria"] == CRITERIA     # the task is not moved
+    prompts = built(run)
+    [entry] = state.amendment_entries(run.config)
+    for hat in ("review", "verdict_gate"):
+        assert CRITERIA not in prompts[hat]
+        assert state.ruling_text(entry, run.doc) in prompts[hat]
+    [listed] = [line for line in prompts["review"].splitlines()
+                if RULE_OF_REVIEW in line]
+    assert OLD not in listed
+    assert (left or "waived by an operator ruling") in listed
+
+
+@pytest.mark.parametrize("argv,left", ON_DONE.values(), ids=ON_DONE)
+@pytest.mark.parametrize("applied", [False, True], ids=["done", "applied"])
+@pytest.mark.parametrize("fields,own,status", CARRIERS.values(), ids=CARRIERS)
+def test_a_ruling_on_the_task_that_took_a_cure_over_changes_its_rule(
+        done, fields, own, status, applied, argv, left):
+    split = "splitFrom" in fields
+    others = [task("cure", status, origin="review-cure",
+                   successCriteria=CRITERIA)]
+    if split:
+        others.append(task("003", "validated", splitFrom="cure",
+                           successCriteria=ONE_LEFT))
+    run = cured(done(criteria=f"{OLD}. It closes." if split
+                     else own + CRITERIA, others=others, **fields), "cure")
+    if applied:
+        fail_again(run)
+    before = run.sup._confirmation_review_context()
+    assert repr(CRITERIA) in before
+    run.amend(*argv)
+    if applied:
+        run.boundary()
+        assert run.row["status"] in ("pending", "skipped")
+
+    section = run.sup._confirmation_review_context()
+
+    assert OLD not in section
+    if split:
+        assert ONE_LEFT in section
+        left = left and left.replace(ONE_LEFT, "It closes.")
+    assert (left or "waived") in section
+
+
+def test_a_ruling_beside_the_rule_of_a_cure_leaves_the_rule(done):
+    run = cured(done(criteria=OWN + " " + CRITERIA, supersedes=["cure"],
+                     others=[task("cure", "failed", origin="review-cure")]),
+                "cure")
+    before = run.sup._confirmation_review_context()
+    run.amend("--clause", OWN, "The reader takes a second.")
+    assert run.sup._confirmation_review_context() == before
+
+
+def test_a_phase_review_reads_the_criteria_that_a_ruling_on_a_done_task_left(
+        done):
+    run = done(phase="p1")
+    doc = run.doc
+    doc["phases"] = [{"id": "p1", "title": "one"}, {"id": "p2", "title": "two"}]
+    run.sup.run.write_tasks(doc)
+    run.sup._phase_review_scope = {"planPhase": "p1", "round": 1}
+    run.amend("--clause", OLD, ONLINE)
+    run.amend("--clause", ONE_LEFT, "--waive", "no rows")
+    section = run.sup._phase_review_context()
+    assert f"- successCriteria: {ONLINE}.\n" in section
+    assert OLD not in section and ONE_LEFT not in section
 
 
 # -- R2.7 ----------------------------------------------------------------------

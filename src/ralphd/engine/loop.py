@@ -10838,7 +10838,7 @@ class LoopSupervisor:
             f"- **id**: {task.get('id', '')}\n"
             f"- **title**: {task.get('title', '')}\n"
             f"- **status**: {task.get('status', '')}\n"
-            f"- **successCriteria**: {task.get('successCriteria', '')}\n")
+            f"- **successCriteria**: {self._criteria_as_ruled(task)}\n")
         block += self._worker_rulings_context(task)
         # Task 015 (requirement F.2, #145): a re-dispatch at
         # `validationAttempts > 0` is a RETRY, not a fresh pick -- the
@@ -19455,7 +19455,7 @@ class LoopSupervisor:
         scope = self._phase_review_scope
         if scope is None:
             return ""
-        data = self.run.read_tasks()
+        data = self._plan_as_ruled()
         phase = state.phase_entry(data, scope["planPhase"]) or {}
         pid = scope["planPhase"]
 
@@ -22682,6 +22682,14 @@ class LoopSupervisor:
             str(task.get("id")), current)
         root_id = lineage[-1]
         by_id = {t.get("id"): t for t in tasks if isinstance(t, dict)}
+        ruling, kw = self._cure_ruling(tasks, task), self._cure_criteria_kwargs()
+        if ruling is None and any(state.cure_ruling_for(
+                tid, kw["amendments"], kw["approach"], kw["applied_reopens"])
+                for tid in lineage):
+            # a ruling changed the rule of an earlier pass: the one that binds
+            # is what the later review asks of the cure that this task replaces
+            root_id = state.cure_replacement_chain_ids(
+                tasks, lineage[0], current)[-1]
         cured_when = state.cure_root_cured_when(
             self.run.root, tasks, root_id) or "unknown"
         events = state.read_events(self.run.root,
@@ -22701,8 +22709,7 @@ class LoopSupervisor:
                                 "attempt": r.get("attempt"),
                                 "reason": str(r.get("reason") or "")[:800]})
         return {"rootId": root_id, "curedWhen": cured_when,
-                "history": history,
-                "ruling": self._cure_ruling(tasks, task)}
+                "history": history, "ruling": ruling}
 
     def _cure_ruling(self, tasks: list, task: dict) -> dict | None:
         """PRD v0.43 A.4: the operator ruling that replaced or waived the
@@ -23517,7 +23524,7 @@ class LoopSupervisor:
         operator's rulings (`CONFIG_DIR`'s amendments), this approach, the
         `--reopen` rulings the engine applied and the current cure pass."""
         return {"amendments": state.standing_criteria_rulings(
-                    self.run, CONFIG_DIR),
+                    self.run, CONFIG_DIR, self._approach),
                 "approach": self._approach,
                 "applied_reopens": state.reopen_applied_files(self.run.root),
                 "current_pass_ids": self._current_pass_cure_ids()}
@@ -25391,7 +25398,7 @@ class LoopSupervisor:
         Returns '' when no task is flagged (the common case), so review
         prompts are unaffected until this ever actually triggers.
         """
-        data = self.run.read_tasks()
+        data = self._plan_as_ruled()
         flagged = [t for t in data.get("tasks", [])
                    if t.get("criteriaEditedAfterValidationFailure")]
         if not flagged:
@@ -25692,6 +25699,7 @@ class LoopSupervisor:
                        or str(e.get("file")) in applied]
         if not entries:
             return [], [], []
+        lifted = state.lifted_waivers(self._plan_as_ruled())
         tasks_read = self.run.read_tasks_result()
         plan_exists = tasks_read.present
         plan_ids = {str(t.get("id")) for t in tasks_read.tasks}
@@ -25713,7 +25721,8 @@ class LoopSupervisor:
         # oldest first (its own contract), so the last index wins.
         # A ruling on one clause leaves the rest standing: it takes the place
         # of an earlier one on that clause only, and a later ruling on the
-        # whole task takes the place of both.
+        # whole task takes the place of both. A waiver of the whole task ends
+        # with any later ruling on it, and what it had replaced stands again.
         def target_key(e: dict) -> tuple[str, str, str | None]:
             if e.get("scope") == "wave":
                 return ("wave", "", None)
@@ -25721,11 +25730,13 @@ class LoopSupervisor:
 
         latest_on_target: dict[tuple, int] = {}
         for i, e in enumerate(entries):
-            latest_on_target[target_key(e)] = i
+            if e.get("file") not in lifted:
+                latest_on_target[target_key(e)] = i
         for i, e in enumerate(entries):
             key = target_key(e)
-            if i < max(latest_on_target[key],
-                       latest_on_target.get((*key[:2], None), -1)):
+            if e.get("file") in lifted or i < max(
+                    latest_on_target[key],
+                    latest_on_target.get((*key[:2], None), -1)):
                 superseded.append((e, "replaced"))
                 continue
             # Task 018 (D.8, #196): a wave-scoped entry has no task id a
@@ -25868,7 +25879,7 @@ class LoopSupervisor:
         kept = self._criteria_keeping_rulings()
         if not (binding or orphaned or superseded or kept):
             return ""
-        doc = self.run.read_tasks()
+        doc = self._plan_as_ruled()
         current_approach = self._approach
         orphan_ids = [str(e.get("taskId")) for e in orphaned]
         if orphan_ids:
@@ -25993,6 +26004,15 @@ class LoopSupervisor:
             lines.extend(map(render, kept))
         return "".join(lines)
 
+    def _plan_as_ruled(self) -> dict:
+        return state.plan_as_ruled(self.run, CONFIG_DIR, self._approach)
+
+    def _criteria_as_ruled(self, task: dict) -> str:
+        """The criteria of `task` with the rulings on it that still wait."""
+        _records, texts = state.waiting_rulings(
+            self.run, CONFIG_DIR, self._approach, self.run.read_tasks())
+        return texts.get(str(task.get("id")), task.get("successCriteria", ""))
+
     def _criteria_keeping_rulings(self) -> list[dict]:
         """The applied rulings of this approach that changed no criteria: a
         task to be done as written, and the status that answered a petition.
@@ -26015,8 +26035,7 @@ class LoopSupervisor:
         tid = str(task.get("id", ""))
         binding, _orphaned, _superseded = self._sort_operator_amendments()
         binding += self._criteria_keeping_rulings()
-        doc = self.run.read_tasks()
-        applied = state.ruled_files(doc)
+        applied = state.ruled_files(self.run.read_tasks())
         rulings = [
             e for e in binding
             if e.get("scope") == "wave" or str(e.get("taskId")) == tid
@@ -26024,6 +26043,7 @@ class LoopSupervisor:
                  or e.get("binds") != state.AMENDMENT_BINDS_TASK)]
         if not rulings:
             return ""
+        doc = self._plan_as_ruled()
         return (
             "\n## Rulings of the operator on this task\n\n"
             "Each one binds this task: what it replaces or waives binds no "
@@ -26924,23 +26944,11 @@ class LoopSupervisor:
             lines.append(
                 "### Every blocking finding of the previous granted "
                 "pass\n\n")
-        tasks = self.run.read_tasks().get("tasks") or []
-
-        def rule(cure_task_id: str, payload: dict) -> str:
-            # PRD v0.46 R3.3: a replaced rule is not checked off
-            ruled = self._cure_ruling(tasks, {"id": cure_task_id})
-            if ruled is None:
-                return f"`cured_when`: {_confirmation_cured_when(payload)}"
-            if ruled["waived"]:
-                return "`cured_when`: waived by an operator ruling"
-            return ("`cured_when`, as an operator ruling replaced it: "
-                    f"{ruled['rule']!r}")
-
         for cure_task_id, payload in findings_by_id.items():
             clause = payload.get("clause", "")
             lines.append(
                 f"- `{cure_task_id}` -- clause: {clause!r}, "
-                f"{rule(cure_task_id, payload)}\n")
+                f"{self._confirmation_rule(cure_task_id, payload)}\n")
         if remedy_by_id:
             lines.append(
                 "\n### Petition remedy task(s) inserted since the last "
@@ -26949,7 +26957,7 @@ class LoopSupervisor:
                 lines.append(
                     f"- `{cure_task_id}` -- clause: "
                     f"{payload.get('clause', '')!r}, "
-                    f"{rule(cure_task_id, payload)}\n")
+                    f"{self._confirmation_rule(cure_task_id, payload)}\n")
         lines.append(f"\n### Diff range\n\n{diff_range}\n\n")
         lines.append(self._confirmation_probe_tests_context(findings_by_id))
         lines.append(
@@ -26982,6 +26990,50 @@ class LoopSupervisor:
             "`clause`/`evidence` text does not, on its own, claim either "
             "exception -- only the explicit field does.\n")
         return "".join(lines)
+
+    def _confirmation_rule(self, cure_id: str, payload: dict) -> str:
+        """The rule that a confirmation review checks a listed cure against:
+        its `cured_when`, or what the rulings on the cure made of it
+        (PRD v0.46 R3.3). The rulings on the tasks that took the cure over, by
+        `supersedes` or as parts of its split, count too: once they changed a
+        clause of the rule, the criteria of these tasks stand in its place."""
+        tasks = self._plan_as_ruled().get("tasks") or []
+        waived = "`cured_when`: waived by an operator ruling"
+        ruled = self._cure_ruling(tasks, {"id": cure_id})
+        if ruled is not None and ruled["waived"]:
+            return waived
+        rule = ruled["rule"] if ruled is not None else payload.get("curedWhen")
+        said = (f"`cured_when`: {_confirmation_cured_when(payload)}"
+                if ruled is None else
+                f"`cured_when`, as an operator ruling replaced it: {rule!r}")
+        entry = {"cureTaskIds": [cure_id]}
+        kw = self._cure_criteria_kwargs()
+        rulings = {}
+        for t in pre_review_gate.pass_lineage(tasks, entry):
+            ruling = str(t["id"]) != cure_id and state.cure_ruling_for(
+                str(t["id"]), kw["amendments"], self._approach,
+                kw["applied_reopens"])
+            if ruling:
+                rulings[str(t["id"])] = ruling["mode"]
+        if not rulings:
+            return said
+        ended = [tid for tid, mode in rulings.items()
+                 if mode == state.AMENDMENT_MODE_WAIVE]
+        carried = {str(t["id"]): str(t.get("successCriteria") or "") for t in
+                   pre_review_gate.surviving_tasks(tasks, entry)
+                   if str(t["id"]) not in ended}
+        held = {plan_ingestion.same_clause_key(c) for text in carried.values()
+                for c in plan_ingestion.clauses_of(text)}
+        if isinstance(rule, str) and rule.strip() and all(
+                plan_ingestion.same_clause_key(c) in held
+                for c in plan_ingestion.clauses_of(rule)):
+            return said
+        if not carried:
+            return waived
+        return ("`cured_when`, as operator rulings left it with the tasks "
+                "that took this cure over: " + "; ".join(
+                    [f"`{tid}`: {text!r}" for tid, text in carried.items()]
+                    + [f"`{tid}`: waived" for tid in ended]))
 
     def _confirmation_probe_tests_context(self, findings_by_id: dict) -> str:
         """PRD v0.43 A.2: the confirmation review's list of the previous
@@ -27241,7 +27293,7 @@ class LoopSupervisor:
                      "`REPLACE` replaces the criteria with its text; one that "
                      "names ONE CLAUSE does so for that clause alone. `AS "
                      "WRITTEN` keeps the criteria as they stand.\n")
-        doc = self.run.read_tasks()
+        doc = self._plan_as_ruled()
         return text + "".join(state.ruling_text(e, doc) for e in amendments)
 
     def _verify_task_extra(self, task: dict,
@@ -27255,7 +27307,7 @@ class LoopSupervisor:
         """
         tid = task.get("id", "")
         title = task.get("title", "")
-        criteria = task.get("successCriteria", "")
+        criteria = self._criteria_as_ruled(task)
         attempts = task.get("validationAttempts", 0)
         # Task 004 (requirement A.1, #154): verify receives the SAME
         # resolved materiality rubric review does -- inline, adopted by

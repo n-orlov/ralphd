@@ -503,6 +503,20 @@ def test_the_confirmation_review_checks_off_no_replaced_rule(
     assert ("waived by an operator ruling" in section) is waive
 
 
+@pytest.mark.parametrize("waive", [False, True])
+@pytest.mark.parametrize("ruled", ["cure-01-01", "002"])
+def test_a_rule_replaced_in_an_earlier_pass_is_no_root_rule(
+        tmp_path, config_dir, ruled, waive):
+    """v0.46 R3.3: the cure that reopened the finding says what binds now."""
+    sup, hop2 = _two_pass_run(tmp_path)
+    _ruling(config_dir, RULED, waive=waive, task=ruled)
+    for prompt in _built(sup, hop2):
+        assert ROOT_CURED_WHEN not in _cure_section(prompt)
+        assert ("root `cured_when`**: pass-2 cured_when of the reopened "
+                "finding") in prompt
+        assert "pass-1 probe: 0o17 still lexes" in prompt
+
+
 # Every directive that tells a worker or verifier to test, generalise,
 # petition or reject on the rule `cured_when` states.
 RULE_DIRECTIVES = (

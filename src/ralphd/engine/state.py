@@ -7387,14 +7387,93 @@ def cure_root_cured_when(run_root: Path, tasks: list,
     return None
 
 
-def standing_criteria_rulings(run: "RunDir", config_root: Path) -> list[dict]:
-    """The rulings that `cure_ruling_for` reads: none that was refused, and one
-    about a single clause as what it made of all the criteria."""
+def waiting_rulings(run: "RunDir", config_root: Path, approach: int | None,
+                    doc: dict) -> tuple[list[dict], dict[str, str]]:
+    """The criteria rulings that stand and that `doc` does not record as
+    applied, as the records they would leave, and the criteria they make of
+    their tasks. One on a task that is done stays such a ruling: it binds the
+    judges and moves no task (PRD v0.46 R3.2)."""
+    entries = [e for e in amendment_entries(config_root)
+               if e["scope"] == "task" and e["mode"] not in (
+                   AMENDMENT_MODE_STATUS, AMENDMENT_MODE_AS_WRITTEN)]
+    applied = {r["file"]: r for r in doc.get(RULINGS_KEY) or []}
+    if all(e["file"] in applied for e in entries):
+        return [], {}
+    void = refused_amendment_rulings(run.root)
+    reopened = reopen_applied_files(run.root)
+    texts = {str(t.get("id")): str(t.get("successCriteria") or "")
+             for t in doc.get("tasks") or [] if isinstance(t, dict)}
+    edited: dict[str, tuple] = {}
+    changed: set[str] = set()
+    records = []
+    for e in entries:
+        tid, file = str(e["taskId"]), e["file"]
+        if (tid not in texts or file in void
+                or e.get("approach") not in (None, approach)):
+            continue
+        if file in applied or file in reopened:
+            texts[tid] = (applied[file].get("newCriteria") or texts[tid]
+                          if file in applied else e["text"])
+            edited.pop(tid, None)
+            changed.discard(tid)
+            continue
+        if e["mode"] == AMENDMENT_MODE_REOPEN:
+            continue
+        old = texts[tid]
+        new, why, edits = _ruled_criteria(e, old, edited.get(tid) or (old, {}))
+        if why:
+            continue
+        edited[tid] = edits
+        record = {"file": file, "task": tid, "mode": e["mode"],
+                  "approach": e.get("approach") or approach,
+                  "status": "pending" if new else "skipped"}
+        if new and new != old:
+            record["newCriteria"] = texts[tid] = new
+            changed.add(tid)
+        records.append(record)
+    return records, {tid: texts[tid] for tid in changed}
+
+
+def plan_as_ruled(run: "RunDir", config_root: Path, approach: int | None
+                  ) -> dict:
+    """`tasks.json` as the judges are to read it: with the `waiting_rulings`
+    in its criteria and among its rulings, in the order they were given. For
+    the prompts only, never to be written."""
+    doc = run.read_tasks()
+    records, texts = waiting_rulings(run, config_root, approach, doc)
+    if not records:
+        return doc
+    for t in doc["tasks"]:
+        if str(t.get("id")) in texts:
+            t["successCriteria"] = texts[str(t["id"])]
+    given = [e["file"] for e in amendment_entries(config_root)]
+    doc[RULINGS_KEY] = sorted(
+        [*(doc.get(RULINGS_KEY) or []), *records],
+        key=lambda r: given.index(r["file"]) if r["file"] in given else -1)
+    return doc
+
+
+def lifted_waivers(doc: dict) -> set[str]:
+    """The files of the rulings that waived a whole task to which a later
+    ruling gave its work back."""
+    last = {(r["task"], r["approach"]): r["file"]
+            for r in doc.get(RULINGS_KEY) or []}
+    return {r["file"] for r in doc.get(RULINGS_KEY) or []
+            if r["status"] == "skipped" and r["mode"] != AMENDMENT_MODE_STATUS
+            and last[r["task"], r["approach"]] != r["file"]}
+
+
+def standing_criteria_rulings(run: "RunDir", config_root: Path,
+                              approach: int | None) -> list[dict]:
+    """The rulings that `cure_ruling_for` reads: none that was refused or whose
+    waiver was lifted, and one about a single clause as what it made of all the
+    criteria."""
     entries = amendment_entries(config_root)
     if not entries:
         return []
-    void = refused_amendment_rulings(run.root)
-    made = {r["file"]: r for r in run.read_tasks().get(RULINGS_KEY) or []}
+    doc = plan_as_ruled(run, config_root, approach)
+    void = {*refused_amendment_rulings(run.root), *lifted_waivers(doc)}
+    made = {r["file"]: r for r in doc.get(RULINGS_KEY) or []}
     out = []
     for e in entries:
         record = made.get(e["file"])
