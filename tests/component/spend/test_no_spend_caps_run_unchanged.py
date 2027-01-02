@@ -518,6 +518,8 @@ def test_every_event_dispatch_and_status_line_is_the_one_0_39_produced(
     golden["status"] = _without_planning_death(golden["status"])
     golden["statusJson"][1] = _without_planning_death(golden["statusJson"][1])
     got = capture(name, tmp_path, monkeypatch, capsys)
+    # v0.46 R4.6 adds the list of what waits: nothing does in these runs
+    assert got["statusJson"][1].pop("waiting") == []
     for key in ("final", "order", "dispatched", "statusText", "statusJson",
                 "status"):
         assert got[key] == golden[key], key

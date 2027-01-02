@@ -198,7 +198,8 @@ def test_a_run_that_waits_for_nobody_lists_nothing(run_of):
     assert "waiting:" not in run.cli("status", run.id)
     [row] = json.loads(run.cli("--json", "runs"))
     assert (row["waiting"], row["waitingReasons"]) == (0, [])
-    assert "(" not in run.cli("runs")
+    header, row = run.cli("runs").splitlines()
+    assert header.endswith(" COST") and "(" not in row
 
 
 def test_the_printed_commands_empty_the_list(run_of):

@@ -5845,7 +5845,8 @@ def cmd_runs(args):
         print(fmt.format(runId="RUN", state="STATE", verdict="VERDICT",
                          phase="PHASE", approach="APPROACH", tasks="TASKS",
                          iterations="ITER", startedAt="STARTED",
-                         cost="COST", waiting=" WAITING"))
+                         cost="COST", waiting=" WAITING" if any(
+                             r["waiting"] for r in rows) else ""))
         for r in rows:
             state_display = str(r["stateDisplay"])
             if r.get("pauseMarker"):

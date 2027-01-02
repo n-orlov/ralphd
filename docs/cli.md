@@ -786,10 +786,11 @@ Columns: run ID, state, verdict, phase, approach, tasks, iterations
 used/budget, started (absolute local time via the shared formatter, see
 `status` below), cost (the run header's total string, e.g. `$0.5600`,
 `$0.2500+ (partial, rest unavailable)` or `unavailable`; blank for a run with
-no `usage`; `--json` carries it as `costDisplay` beside the raw `costUSD`), and
-what waits for you: how many items the run's [waiting list](#what-waits-for-you)
-has and their reasons, `2 (petition, declared)`, blank when nothing waits
-(`waiting` and `waitingReasons` in `--json`).
+no `usage`; `--json` carries it as `costDisplay` beside the raw `costUSD`).
+When something waits for you in a listed run, a last column **waiting** shows how
+many items that run's [waiting list](#what-waits-for-you) has and their reasons,
+`2 (petition, declared)`, blank for a run where nothing waits (`waiting` and
+`waitingReasons` in every `--json` row).
 The **approach** column renders the counter against its limit (task 007,
 issue #16): `2/3` for a run with `maxApproaches` recorded, a bare `2` for a
 pre-v0.6 run dir where the limit is unknown (the live config's limit is never

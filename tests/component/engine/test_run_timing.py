@@ -161,8 +161,7 @@ def test_runs_columns_are_unchanged(tmp_path):
     res = _ctl(registry, "runs")
     assert res.returncode == 0, (res.stdout, res.stderr)
     header = res.stdout.splitlines()[0].split()
-    # COST (#296) and what waits (v0.46 R4.6) are the last columns; the timing
-    # columns are still only STARTED
-    assert header[-3:] == ["STARTED", "COST", "WAITING"], header
+    # COST (#296) is the last column; the timing columns are still only STARTED
+    assert header[-2:] == ["STARTED", "COST"], header
     for word in ("WALL", "ACTIVE", "RESUMED"):
         assert word not in header
