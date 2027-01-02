@@ -1392,7 +1392,7 @@ SHA-256 of the run id and `<a>` that of the assignment id.
 | `assignments/<r>/<a>.json` | an assignment: its run, id, job, epoch, node, installation, catalogue, generation, payload and digest |
 | `permits/<a>.json` | the permit of an assignment: run, epoch, id, request number, state (`asked`, `committed`, `consumed`, `revoked`) and the reason of `revoked` |
 | `refusals/<r>/<a>.json` | a refusal of one assignment: run, epoch, id and kind (`verdict`, `abort`, `stop`) |
-| `refusals/<r>/<a>.<n>.json` | another refusal of that assignment, beside the first (`<n>` = 1, 2, ..., or a random number) |
+| `refusals/<r>/<a>.<n>.json` | another refusal of that assignment, beside the first (`<n>` = 1, 2, ...) |
 | `fences/<r>.json` | the highest epoch of the run that a verdict or an abort ended |
 | `floors/<r>.json` | the lowest epoch that may still write into the run's directory |
 | `retirement.json` | the retirement of the installation, with the list of stops |
@@ -1400,10 +1400,16 @@ SHA-256 of the run id and `<a>` that of the assignment id.
 A record says the names that its place is made of, and one that says others is damaged. Only "not found"
 is an absence: a file that cannot be read, or that its fields refuse, is never taken for none
 [`unread_authority_bars`]. While it is there, nothing that it could bar is asked for or accepted, and no
-write replaces it. A refusal that is given again is still stored, beside it, also where only the look at
-the name failed; where that look fails at 16 names, `<n>` is a random number of 128 bits, which no file
-there has, and the refusal is stored without a look. Only a failed write keeps it from being taken. What
-is read is made durable before anything rests on it, so a file whose directory sync failed after the
+write replaces it. A refusal that is given again is still stored, beside it.
+
+No refusal replaces a file. It is written to a temporary file, which is then given its name by a rename that
+fails where the name is taken; the directory is synced after it. Where the rename says that the name is
+taken, the next number is tried. A name whose look fails is passed over, since something may be there, and
+after 16 such names the refusal is published at the later ones without a look, so that failing looks do not
+keep it from being stored. Any other failure of a write or a sync is a failed write, and the refusal is not
+taken. The file system of the run root has to offer that rename (`renameat2` with `RENAME_NOREPLACE`).
+
+What is read is made durable before anything rests on it, so a file whose directory sync failed after the
 rename decides nothing until a sync succeeds. The same holds of an absence: the directory that lacks the
 file, or the nearest one above it that is there, is synced with each entry up to it, and while that fails
 the look fails and says no absence.

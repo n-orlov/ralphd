@@ -21,13 +21,13 @@ needs.require_websockets()
 from ralphd.dist.lock import try_lock_file, wait_lock_file
 from ralphd.dist.protocol import authority_dir, codec
 from ralphd.dist.protocol.authority_dir import AuthorityDir
-from ralphd.dist.protocol.durable import REAL, Filesystem, UnreadableRecord
+from ralphd.dist.protocol.durable import REAL, Filesystem, UnreadableRecord, write_new_record
 from ralphd.dist.worker.launch import Launches
 from ralphd.dist.worker.records import WorkerRecords
 from ralphd.testing.distfake import manifests
 from ralphd.testing.distfake.clock import FakeClock
 from ralphd.testing.distfake.faults import FaultingFilesystem
-from ralphd.testing.distfake.fs import RecordingFilesystem
+from ralphd.testing.distfake.fs import PowerLossFilesystem, RecordingFilesystem
 from tests.component.distributed import journalled
 from tests.component.distributed.test_dist_authority_dir import authority_of, files
 from tests.event_wait import scaled
@@ -481,6 +481,190 @@ async def test_a_refusal_is_stored_whatever_number_of_names_cannot_be_looked_at(
     with node.authority.locked() as held:  # each of them is one of this assignment's, whatever its number
         assert held.refusals(RUN, ID) == [{**NAMES, "kind": "abort"}] * len(after)
     assert await node.granted() == []
+
+
+# ---- a refusal is published where nothing is ----------------------------------------------------------
+
+
+def contents(directory: Path) -> dict[str, object]:
+    """What is at each name of `directory`: of a link where it points, of a file its bytes."""
+    return {
+        path.name: os.readlink(path) if path.is_symlink() else None if path.is_dir() else path.read_bytes()
+        for path in directory.iterdir()
+    }
+
+
+def given(kind: str) -> bytes:
+    return codec.canonical_dumps({**NAMES, "kind": kind})
+
+
+# what may have the names that a refusal comes to: each is something that publication must leave
+OCCUPIED = {
+    "another_refusal": lambda path: path.write_bytes(given("stop")),
+    "a_damaged_one": lambda path: path.write_bytes(given("abort")[:-2]),
+    "an_empty_file": lambda path: path.write_bytes(b""),
+    "a_directory": lambda path: path.mkdir(),
+    "a_link_to_nowhere": lambda path: path.symlink_to(path.parent / "nowhere"),
+}
+
+
+@pytest.mark.parametrize("occupant", OCCUPIED)
+@pytest.mark.parametrize("failed", ["lstat", "open_read"])
+async def test_after_failed_looks_a_refusal_takes_no_occupied_name(tmp_path, failed: str, occupant: str) -> None:
+    node = await node_of(tmp_path, Failing())
+    first = node.refuse("abort")
+    stem = str(first).removesuffix(".json")
+    # every name that is looked at, and the first ones that are published at without a look
+    for n in range(1, authority_dir.FAILED_LOOKS + 4):
+        OCCUPIED[occupant](Path(f"{stem}.{n}.json"))
+    with node.authority.locked() as held:
+        held.raise_fence(RUN, 1)
+    fence = node.path(authority_dir.FENCE).read_bytes()
+    before = contents(first.parent)
+    node.fs.failing = lambda at, path: at == failed and path.startswith(stem)
+
+    stored = node.refuse("verdict")
+
+    after = contents(first.parent)
+    assert after.pop(stored.name) == given("verdict") and stored.name not in before
+    assert after == before  # the first refusal among them, and no temporary file
+    assert node.path(authority_dir.FENCE).read_bytes() == fence
+    assert await node.granted() == []
+    assert (node.sent, node.stored()) == ([], None)
+    node.fs.failing = lambda at, path: False
+    assert await node.granted() == []
+
+
+async def test_a_refusal_published_past_failed_looks_is_durable(tmp_path) -> None:
+    class Lossy(FaultingFilesystem, PowerLossFilesystem):
+        pass
+
+    (tmp_path / "root").mkdir()
+    fs = Lossy(tmp_path / "root")
+    node = await node_of(tmp_path / "root", fs)
+    first = node.refuse("abort")
+    stem = str(first).removesuffix(".json")
+    occupied = [Path(f"{stem}.{n}.json") for n in range(1, authority_dir.FAILED_LOOKS + 2)]
+    for path in occupied:
+        assert write_new_record(path, {**NAMES, "kind": "stop"}, fs)
+    fs.failing = lambda at, path: at == "lstat" and path.startswith(stem)
+
+    stored = node.refuse("verdict")
+
+    fs.failing = lambda at, path: False
+    fs.power_loss()
+    assert stored not in occupied and (first.read_bytes(), stored.read_bytes()) == (given("abort"), given("verdict"))
+    assert {path.read_bytes() for path in occupied} == {given("stop")}
+    node.restart()
+    assert await node.granted() == []
+
+
+class Taken(RecordingFilesystem):
+    """A name of `names` gets `content` after it was looked at and before the publication there, which
+    must be made under the authority lock."""
+
+    def __init__(self, lock_path: str, names: list[str], content: bytes) -> None:
+        super().__init__()
+        self.lock_path, self.names, self.content = lock_path, names, content
+        self.published: list[str] = []
+
+    def rename_new(self, source: str, target: str) -> None:
+        assert try_lock_file(self.lock_path) is None, "a publication without the authority lock"
+        self.published.append(target)
+        if target in self.names:
+            Path(target).write_bytes(self.content)
+        super().rename_new(source, target)
+
+
+@pytest.mark.parametrize("taken", [1, 3])
+async def test_a_name_that_the_publication_finds_taken_is_left_and_the_next_one_tried(tmp_path, taken: int) -> None:
+    node = await node_of(tmp_path)
+    first = node.path(authority_dir.REFUSAL)
+    stem = str(first).removesuffix(".json")
+    names = [str(first), *(f"{stem}.{n}.json" for n in range(1, taken))]
+    fs = Taken(os.path.join(node.authority.path, authority_dir.LOCK_FILE), names, given("stop"))
+    node.authority = AuthorityDir(node.authority.run_root, fs=fs)
+
+    stored = node.refuse("abort")
+
+    assert fs.published == [*names, str(stored)] == [*names, f"{stem}.{taken}.json"]
+    assert contents(first.parent) == {
+        **{Path(name).name: given("stop") for name in names}, stored.name: given("abort")
+    }
+    assert await node.granted() == []
+
+
+# a step of a publication that fails with what would say "taken" of the naming, or with another error of it
+NOT_COLLISIONS = [
+    ("create_temp", errno.EEXIST), ("write", errno.EEXIST), ("fsync", errno.EEXIST), ("fsync_dir", errno.EEXIST),
+    ("rename_new", errno.EIO), ("rename_new", errno.EACCES), ("rename_new", errno.EINVAL),
+    ("rename_new", errno.ENOSYS), ("rename_new", errno.ENOSPC),
+]
+
+
+@pytest.mark.parametrize(("step", "code"), NOT_COLLISIONS, ids=[f"{s}-{errno.errorcode[c]}" for s, c in NOT_COLLISIONS])
+async def test_no_other_failure_of_a_publication_is_taken_for_a_collision(tmp_path, step: str, code: int) -> None:
+    class Once(RecordingFilesystem):
+        failed = 0
+        refusal: str | None = None  # the start of the name of each file that a refusal is written to
+
+        def fail(self, at: str, path: str) -> None:
+            if self.refusal and at == step and os.path.basename(path).lstrip(".").startswith(self.refusal):
+                self.failed += 1
+                assert self.failed < 3, "the failed write was tried at name after name"
+                raise OSError(code, f"no {step}", path)
+
+        def create_temp(self, directory: str, name: str) -> tuple[int, str]:
+            self.fail("create_temp", name)
+            return super().create_temp(directory, name)
+
+        def write(self, fd: int, data: bytes) -> None:
+            self.fail("write", self._open[fd])
+            super().write(fd, data)
+
+        def fsync(self, fd: int) -> None:
+            if os.path.basename(self._open[fd]).startswith("."):  # of the temporary file: a reading syncs too
+                self.fail("fsync", self._open[fd])
+            super().fsync(fd)
+
+        def rename_new(self, source: str, target: str) -> None:
+            self.fail("rename_new", target)
+            super().rename_new(source, target)
+
+        def fsync_dir(self, directory: str) -> None:
+            if self.refusal and any(op.op == "rename_new" for op in self.ops):
+                self.fail("fsync_dir", self.refusal)
+            super().fsync_dir(directory)
+
+    fs = Once()
+    node = await node_of(tmp_path, fs)
+    first = node.refuse("abort")
+    original = first.read_bytes()
+    del fs.ops[:]
+    fs.refusal = first.name.removesuffix(".json")
+
+    with pytest.raises(OSError, match=f"no {step}"):
+        node.refuse("stop")
+
+    assert fs.failed == 1
+    assert first.read_bytes() == original
+    named = {first.name: original}
+    if step == "fsync_dir":  # it has its name, and was not said to be stored
+        named[first.name.replace(".json", ".1.json")] = given("stop")
+    assert contents(first.parent) == named
+    assert await node.granted() == []
+
+
+async def test_no_write_replaces_a_refusal(tmp_path) -> None:
+    node = await node_of(tmp_path)
+    node.refuse("stop")
+    stored = files(node.authority)
+
+    for kind in ("abort", "stop"):
+        with pytest.raises(RuntimeError, match="replaces nothing"):
+            node.put(authority_dir.REFUSAL, {**NAMES, "kind": kind})
+
+    assert files(node.authority) == stored
 
 
 @pytest.mark.parametrize("fault", [("lstat", errno.EIO), ("open_read", errno.EIO), ("open_read", errno.EACCES)])

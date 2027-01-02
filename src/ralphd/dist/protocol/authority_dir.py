@@ -12,7 +12,7 @@ File                  Kind        Holds
 assignments/r/a.json  ASSIGNMENT  what an `assignment` frame gave: `ASSIGNED_FIELDS`
 permits/a.json        PERMIT      the request number and how far it got (`PERMIT_STATES`)
 refusals/r/a.json     REFUSAL     a refusal of one assignment (`REFUSAL_KINDS`)
-refusals/r/a.n.json   REFUSAL     another one beside it, n = 1, 2, ... or drawn at random
+refusals/r/a.n.json   REFUSAL     another one beside it, n = 1, 2, ...
 fences/r.json         FENCE       the highest epoch of the run that a verdict or an abort ended
 floors/r.json         FLOOR       the lowest epoch that may still write into the run's directory
 retirement.json       RETIREMENT  the installation's retirement, with the exact list of stops
@@ -41,9 +41,12 @@ became ``consumed`` meanwhile is never overwritten [``authority_lock``] and no n
 [``request_number``]. Of the permit an absent one, a read error and a damaged one are three things
 (`Held.permit`): only "not found" is absent, a read error decides nothing, and a damaged one counts as
 ``consumed`` [``unread_permit_never_unconsumed``]. Any other file that is there and cannot be read, or
-is damaged, bars what it could bar and is not overwritten [``unread_authority_bars``]; a refusal given
-again is then stored beside it (`Held.refuse`), however many names cannot be looked at: nothing but a
-failed write keeps it from being taken.
+is damaged, bars what it could bar and is not overwritten [``unread_authority_bars``].
+
+A refusal is never replaced (`Held.refuse`). It is published only at a name that nothing has
+(`durable.write_new_record`), so one given again beside a file that cannot be read, or beside a name
+that cannot be looked at, takes no file's place: where the publication says that a name is taken, the
+next one is tried. Every other failure of the write is a failed write.
 """
 
 from __future__ import annotations
@@ -53,7 +56,6 @@ import hashlib
 import itertools
 import os
 import re
-import secrets
 from collections.abc import Iterator, Mapping
 from typing import Any, NamedTuple
 
@@ -65,6 +67,7 @@ from ralphd.dist.protocol.durable import (
     UnreadableRecord,
     is_there,
     read_record,
+    write_new_record,
     write_record,
 )
 from ralphd.dist.protocol.frames import array_of, object_of, one_of
@@ -127,8 +130,8 @@ _BESIDE = re.compile(r"\.[1-9][0-9]*(?=\.json\Z)")
 # and refused by the rules of its kind: it is damaged
 READ_ERRORS: tuple[str, ...] = ("io_error", "not_a_file", "gone")
 
-# at so many names a look may fail before a refusal is stored under a number drawn at random instead,
-# which no file here has, so that no look decides it
+# at so many names a look may fail before a refusal is published at the ones after them without a
+# look, which the publication needs none of to replace nothing
 FAILED_LOOKS = 16
 
 
@@ -229,11 +232,18 @@ class AuthorityDir:
         except OSError as exc:
             raise UnreadableRecord(path, "io_error", str(exc)) from None
 
-    def _write(self, kind: Kind, record: Mapping[str, Any], path: str | None = None) -> None:
-        codec.decode_object(dict(record), kind.fields)  # what no reader takes is never written
-        path = path or self.path_of(kind, record)
-        private.make_directories(os.path.dirname(path), fs=self.fs)
+    def _write(self, kind: Kind, record: Mapping[str, Any]) -> None:
+        path = self._ready(kind, record, self.path_of(kind, record))
         write_record(path, record, self.fs)
+
+    def _publish(self, kind: Kind, record: Mapping[str, Any], path: str) -> bool:
+        """Write `record` at `path` only where nothing is (`write_new_record`)."""
+        return write_new_record(self._ready(kind, record, path), record, self.fs)
+
+    def _ready(self, kind: Kind, record: Mapping[str, Any], path: str) -> str:
+        codec.decode_object(dict(record), kind.fields)  # what no reader takes is never written
+        private.make_directories(os.path.dirname(path), fs=self.fs)
+        return path
 
     @contextlib.contextmanager
     def locked(self) -> Iterator[Held]:
@@ -280,13 +290,16 @@ class Held:
         return self._holding().read(kind, **names)
 
     def write(self, kind: Kind, record: Mapping[str, Any]) -> None:
-        """Replace the record of `kind` that `record` names, in one atomic durable write. Not a floor.
+        """Replace the record of `kind` that `record` names, in one atomic durable write. Not a floor, and
+        not a refusal, which nothing replaces (`refuse`).
 
         What is there and cannot be read is `UnreadableRecord` and stays. `Refused` for a permit that is
         ``consumed`` or ``revoked`` and would become something else.
         """
         if kind == FLOOR:
             raise RuntimeError("a floor is written under its run's lock")
+        if kind == REFUSAL:
+            raise RuntimeError("a refusal is stored by `refuse`, which replaces nothing")
         authority = self._holding()
         names = {name: record[name] for name in kind.names}
         if kind == PERMIT:
@@ -326,10 +339,11 @@ class Held:
         return listed if first is None or first in listed else [first, *listed]
 
     def refuse(self, refusal: Mapping[str, Any]) -> str:
-        """Store a refusal, and say where it stands. Nothing is overwritten: where the assignment has a
-        refusal that cannot be read, or that says something else, this one is written beside it. So it is
-        where a look at a name fails, since something may be there, and where that look fails at
-        `FAILED_LOOKS` names it gets a name that needs none. Only storage that takes no durable write
+        """Store a refusal, and say where it stands. It is published only at a name that nothing has, so
+        no file is replaced: where the assignment has a refusal that cannot be read, or that says something
+        else, this one is written beside it, and where the publication says that a name is taken the next
+        is tried. A name whose look fails is passed over, since something may be there, and after
+        `FAILED_LOOKS` such names the later ones are published at without a look. Only a write that fails
         keeps it from being stored: `OSError`, or `UnreadableRecord` where it is there already and its
         directory cannot be synced."""
         authority = self._holding()
@@ -338,27 +352,24 @@ class Held:
         failed = 0
         for slot in itertools.count():
             path = _slot(first, slot)
-            try:
-                there = is_there(path, authority.fs)  # looked at by its name
-            except UnreadableRecord:
-                failed += 1
-                if failed < FAILED_LOOKS:
+            if failed < FAILED_LOOKS:
+                try:
+                    there = is_there(path, authority.fs)  # looked at by its name
+                except UnreadableRecord:
+                    failed += 1
                     continue
-                path = _slot(first, 1 + secrets.randbits(128))
-                break
-            if not there:
-                break
-            try:
-                stored = authority._file_at(REFUSAL, path)
-            except UnreadableRecord:
-                continue  # it stays as it is
-            if stored is None:
-                break
-            if stored == dict(refusal):
-                authority._confirm(path)  # it is taken once its name is durable too
+                if there:
+                    try:
+                        stored = authority._file_at(REFUSAL, path)
+                    except UnreadableRecord:
+                        continue  # it stays as it is
+                    if stored is not None:
+                        if stored != dict(refusal):
+                            continue
+                        authority._confirm(path)  # it is taken once its name is durable too
+                        return path
+            if authority._publish(REFUSAL, refusal, path):
                 return path
-        authority._write(REFUSAL, refusal, path)
-        return path
 
     def bar(self, run: str, epoch: int, assignment: str) -> str | None:
         """What beside its permit bars a start of the assignment: ``retirement``, ``refusal``, ``fence``

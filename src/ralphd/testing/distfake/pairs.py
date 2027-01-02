@@ -63,9 +63,9 @@ from ralphd.testing.distfake.faults import STOPPED
 APPENDED = ".jsonl"  # the files that are appended to
 READS = ("read_open", "read_range")
 LOOKS = ("lstat", "list_dir")
-WRITES = ("create", "create_temp", "write", "rename", "truncate")
+WRITES = ("create", "create_temp", "write", "rename", "rename_new", "truncate")
 CHECKS = (*LOOKS, "open_read", *READS, "close_read", "open_append")
-PREPARES = ("make_dir", "create", "create_temp", "rename")  # these too come before a file is changed
+PREPARES = ("make_dir", "create", "create_temp", "rename", "rename_new")  # these too come before a file is changed
 SYNCS = ("fsync", "close", "fsync_dir")  # what makes a change durable; the same one again is a check
 
 
@@ -131,7 +131,7 @@ class PairFilesystem(Filesystem):
 
     def _try(self, step: str, path: str) -> None:
         # on a new file that has not taken the place of one that is appended to, which stays as it was
-        beside = step == "create_temp" or (step != "rename" and path in self._target)
+        beside = step == "create_temp" or (step not in ("rename", "rename_new") and path in self._target)
         path = self._target.get(path, path)
         beside = beside and path.endswith(APPENDED)
         fault, at = self.fault, len(self.noted)
@@ -235,7 +235,7 @@ class PairFilesystem(Filesystem):
         elif step == "fsync":
             if self.owed.get(path) == 1:
                 self.owed[path] = 2
-        elif step == "rename":  # a new file, synced before this
+        elif step in ("rename", "rename_new"):  # a new file, synced before this
             if path in self.owed:
                 self.owed[path] = 2
         elif step == "fsync_dir":
@@ -362,6 +362,13 @@ class PairFilesystem(Filesystem):
 
     def rename(self, source: str, target: str) -> None:
         self._try("rename", target)
+        self._files[target] = self._at(source)
+        del self._files[source]
+
+    def rename_new(self, source: str, target: str) -> None:
+        self._try("rename_new", target)
+        if target in self._files:
+            raise FileExistsError(errno.EEXIST, "it is there", target)
         self._files[target] = self._at(source)
         del self._files[source]
 

@@ -84,7 +84,10 @@ def put(authority: AuthorityDir, kind: authority_dir.Kind, record: dict) -> None
         authority.raise_floor(record["run"], record["floor"])
         return
     with authority.locked() as held:
-        held.write(kind, record)
+        if kind == authority_dir.REFUSAL:  # never replaced
+            held.refuse(record)
+        else:
+            held.write(kind, record)
 
 
 def files(authority: AuthorityDir) -> dict[str, bytes]:

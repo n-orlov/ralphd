@@ -4,7 +4,8 @@ A record is one JSON object in canonical form. `write_record` replaces it whole:
 the same directory is written and fsync'd, renamed over the old one, and then the directory is
 fsync'd. It returns only after all of that, so the caller's next step never runs ahead of the record.
 A crash leaves the old record or the new one, and possibly a temporary file (`is_temporary`) that no
-reader takes for a record.
+reader takes for a record. `write_new_record` writes the same way but replaces nothing: it names the
+file only where nothing has the name.
 
 A record nests at most `MAX_NESTING` deep. `write_record` refuses a deeper value and `read_record`
 finds one unreadable. The bound is a record's alone: a frame carries any nesting the codec decodes.
@@ -246,19 +247,33 @@ def replace(path: str | os.PathLike[str], data: bytes, fs: Filesystem = REAL) ->
     """Replace the file at `path` with `data`, durably and atomically."""
     target = os.fspath(path)
     directory = os.path.dirname(target) or "."
-    fd, temp = fs.create_temp(directory, os.path.basename(target))
+    temp = _written(directory, os.path.basename(target), data, fs)
+    try:
+        fs.rename(temp, target)
+    except BaseException:
+        _discard(temp, fs)
+        raise
+    fs.fsync_dir(directory)
+
+
+def _written(directory: str, name: str, data: bytes, fs: Filesystem) -> str:
+    """A temporary file beside the record `name` that holds `data`, synced: its path."""
+    fd, temp = fs.create_temp(directory, name)
     try:
         try:
             fs.write(fd, data)
             fs.fsync(fd)
         finally:
             fs.close(fd)
-        fs.rename(temp, target)
     except BaseException:
-        with contextlib.suppress(OSError):
-            fs.unlink(temp)
+        _discard(temp, fs)
         raise
-    fs.fsync_dir(directory)
+    return temp
+
+
+def _discard(temp: str, fs: Filesystem) -> None:
+    with contextlib.suppress(OSError):
+        fs.unlink(temp)
 
 
 def _check_nesting(record: Any) -> None:
@@ -282,9 +297,36 @@ def write_record(path: str | os.PathLike[str], record: Mapping[str, Any], fs: Fi
     A value the codec refuses, or one nested too deep for a record, raises `CodecError` before any
     file is touched.
     """
+    replace(path, _bytes_of(record), fs)
+
+
+def write_new_record(path: str | os.PathLike[str], record: Mapping[str, Any], fs: Filesystem = REAL) -> bool:
+    """Put `record` at `path` durably and atomically, only where nothing is there (`Filesystem.rename_new`).
+
+    ``False``, with what is there left as it is, where the naming says that something has the name; any
+    other failure raises, as in `write_record`. A failed sync of the directory leaves the record named
+    and not yet durable.
+    """
+    data = _bytes_of(record)
+    target = os.fspath(path)
+    directory = os.path.dirname(target) or "."
+    temp = _written(directory, os.path.basename(target), data, fs)
+    try:
+        fs.rename_new(temp, target)
+    except FileExistsError:  # of the naming alone: no other step's failure says that the name is taken
+        _discard(temp, fs)
+        return False
+    except BaseException:
+        _discard(temp, fs)
+        raise
+    fs.fsync_dir(directory)
+    return True
+
+
+def _bytes_of(record: Mapping[str, Any]) -> bytes:
     data = codec.canonical_dumps(dict(record))
     _check_nesting(record)
-    replace(path, data, fs)
+    return data
 
 
 def read_record(

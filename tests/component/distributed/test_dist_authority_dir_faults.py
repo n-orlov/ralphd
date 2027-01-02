@@ -56,6 +56,8 @@ CHANGES = {
         {"stops": [{"run": RUN, "epoch": 1, "assignment": "a-1"}]},
     ),
 }
+# a refusal is never replaced: the steps of its write are those of a publication, below
+REPLACED = [name for name in CHANGES if name != "refusal"]
 
 
 class Faulting(FaultingFilesystem, PowerLossFilesystem):
@@ -102,7 +104,7 @@ class Stored:
         def failing(tried: str, path: str) -> bool:
             if tried != step:
                 return False
-            if step in ("create_temp", "rename"):
+            if step in ("create_temp", "rename", "rename_new"):
                 return path == self.target
             return os.path.basename(path).startswith(f".{name}.")
 
@@ -113,7 +115,7 @@ class Stored:
 
 
 @pytest.mark.parametrize("step", ["create_temp", "write", "fsync", "close", "rename"])
-@pytest.mark.parametrize("name", CHANGES)
+@pytest.mark.parametrize("name", REPLACED)
 def test_a_step_before_the_rename_fails_and_the_old_file_stays(tmp_path, name: str, step: str) -> None:
     one = Stored(tmp_path, name)
     held = one.content()
@@ -128,7 +130,7 @@ def test_a_step_before_the_rename_fails_and_the_old_file_stays(tmp_path, name: s
     assert one.read() == one.new
 
 
-@pytest.mark.parametrize("name", CHANGES)
+@pytest.mark.parametrize("name", REPLACED)
 def test_a_half_written_file_is_never_taken_for_the_real_one(tmp_path, name: str) -> None:
     one = Stored(tmp_path, name, HalfWriting)
     one.fs.half = True
@@ -143,7 +145,7 @@ def test_a_half_written_file_is_never_taken_for_the_real_one(tmp_path, name: str
 
 
 @pytest.mark.parametrize("names", ["kept", "lost"])
-@pytest.mark.parametrize("name", CHANGES)
+@pytest.mark.parametrize("name", REPLACED)
 def test_a_directory_sync_that_fails_after_the_rename_leaves_nothing_to_rest_on(
     tmp_path, name: str, names: str
 ) -> None:
@@ -176,6 +178,76 @@ def test_a_directory_sync_that_fails_after_the_rename_leaves_nothing_to_rest_on(
     assert one.read() == one.new
 
 
+# ---- a step of the publication of a refusal fails --------------------------------------------------
+
+
+def publishing(tmp_path: Path, filesystem: type[Faulting] = Faulting) -> Stored:
+    """One refusal stored, and another one to give: `target` is the name beside the first that it gets."""
+    one = Stored(tmp_path, "refusal", filesystem)
+    one.target = one.target.removesuffix(".json") + ".1.json"
+    return one
+
+
+def refused(one: Stored) -> list[dict]:
+    """The refusals stored of the assignment, by their kinds: the one given after comes first."""
+    with one.authority.locked() as held:
+        return sorted(held.refusals(RUN, "a-1"), key=lambda refusal: refusal["kind"])
+
+
+@pytest.mark.parametrize("step", ["create_temp", "write", "fsync", "close", "rename_new"])
+def test_a_step_of_a_publication_fails_and_nothing_is_stored_or_replaced(tmp_path, step: str) -> None:
+    one = publishing(tmp_path)
+    held = files(one.authority)
+    one.fs.failing = one.on_the_write(step)
+
+    with pytest.raises(OSError, match=f"no {step}"):
+        one.replace()
+
+    one.fs.failing = lambda tried, path: False
+    assert files(one.authority) == held  # no temporary file is left either
+    one.replace()
+    assert refused(one) == [one.new, one.old]
+
+
+def test_a_half_written_refusal_gets_no_name(tmp_path) -> None:
+    one = publishing(tmp_path, HalfWriting)
+    held = files(one.authority)
+    one.fs.half = True
+
+    with pytest.raises(OSError, match="no room"):
+        one.replace()
+
+    one.fs.half = False
+    assert files(one.authority) == held
+    one.fs.power_loss()
+    assert refused(one) == [one.old]
+
+
+@pytest.mark.parametrize("names", ["kept", "lost"])
+def test_a_directory_sync_that_fails_after_a_publication_takes_no_refusal(tmp_path, names: str) -> None:
+    one = publishing(tmp_path)
+    directory = os.path.dirname(one.target)
+
+    def failing(step: str, path: str) -> bool:
+        return step == "fsync_dir" and path == directory and any(op.target == one.target for op in one.fs.ops)
+
+    del one.fs.ops[:]
+    one.fs.failing = failing
+    for _ in range(2):  # given again while the sync still fails
+        with pytest.raises((UnreadableRecord, OSError), match="no fsync_dir"):
+            one.replace()
+    assert one.content() == codec.canonical_dumps(one.new)  # named, and no other beside it
+    assert len(list(Path(directory).iterdir())) == 2
+
+    one.fs.failing = lambda step, path: False
+    if names == "lost":
+        one.fs.power_loss()
+        assert refused(one) == [one.old]
+    one.replace()
+    one.fs.power_loss()
+    assert refused(one) == [one.new, one.old]
+
+
 @pytest.mark.parametrize("step", ["make_dir", "fsync_dir"])
 @pytest.mark.parametrize("name", CHANGES)
 def test_a_new_directory_that_cannot_be_made_durable_holds_nothing(tmp_path, name: str, step: str) -> None:
@@ -192,7 +264,7 @@ def test_a_new_directory_that_cannot_be_made_durable_holds_nothing(tmp_path, nam
         # a floor is looked at first, and that look rests on the same sync
         with pytest.raises((UnreadableRecord, OSError), match=f"no {step}"):
             put(authority, kind, new)
-        assert not any(op.target == authority.path_of(kind, new) for op in fs.ops)
+        assert not any(op.target == authority.path_of(kind, new) for op in fs.ops)  # renamed to it: never
 
     fs.failing = lambda tried, path: False
     put(authority, kind, new)
