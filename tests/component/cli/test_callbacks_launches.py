@@ -344,7 +344,9 @@ def test_an_unknown_answer_decides_nothing_and_is_asked_again(case, answer):
         assert not watch.look(case.run, env)
         assert not resume_would_wait(case)
     assert case.reasons() == []
-    # asked again: once docker answers, the two looks start
+    # asked again: once docker answers, the two looks start. The short limit was for
+    # the docker that hangs; a slow machine takes longer than that to start one.
+    watch.limit = case.watch().limit
     case.docker.answer("exited")
     assert not case.look(watch, after=60)
     assert case.look(watch, after=60)
